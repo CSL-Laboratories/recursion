@@ -2,12 +2,15 @@
 """Unit tests for tools/ci_gate.py path classification, run_full and the lightweight checks."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -516,6 +519,225 @@ class TestInventoryTests(unittest.TestCase):
                 ci_gate.run_test_file("tools/test_async.py", root=repo)
         finally:
             shutil.rmtree(repo, ignore_errors=True)
+
+
+class StrictAreaTests(unittest.TestCase):
+    """A green gate means the proofs of every STRICT area ran, not only that they were collected."""
+
+    PASSING_GATE_TEST = (
+        "import unittest\n"
+        "class Gate(unittest.TestCase):\n"
+        "    def test_ok(self):\n"
+        "        pass\n"
+    )
+    ALL_SKIPPED = (
+        "import unittest\n"
+        "class Signed(unittest.TestCase):\n"
+        "    @unittest.skip('the signing backend is not installed')\n"
+        "    def test_signed(self):\n"
+        "        pass\n"
+        "    @unittest.skip('the signing backend is not installed')\n"
+        "    def test_verified(self):\n"
+        "        pass\n"
+    )
+    ONE_RUN_ONE_SKIPPED = (
+        "import unittest\n"
+        "class Signed(unittest.TestCase):\n"
+        "    def test_runs(self):\n"
+        "        pass\n"
+        "    @unittest.skip('the signing backend is not installed')\n"
+        "    def test_skipped(self):\n"
+        "        pass\n"
+    )
+    AREA_FILE = "core/area_892/tests/test_signed.py"
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory(prefix="ci-gate-strict-")
+        self.addCleanup(scratch.cleanup)
+        self.repo = Path(scratch.name)
+
+    def area(self, *prefixes: str, expected_skip=()):
+        return ci_gate_area("area 892", prefixes, expected_skip)
+
+    def run_gate(self, files: dict[str, str], areas) -> str:
+        """Run run_suite on a temporary repository; return what the gate printed."""
+        write(self.repo / "tools" / "test_ci_gate.py", self.PASSING_GATE_TEST)
+        for rel, text in files.items():
+            write(self.repo / rel, text)
+        tests = sorted(["tools/test_ci_gate.py", *files])
+        out = io.StringIO()
+        with mock.patch.object(ci_gate, "ROOT", self.repo), mock.patch.object(
+            ci_gate, "STRICT_AREAS", areas, create=True
+        ), mock.patch.object(ci_gate, "run_lightweight"), mock.patch.object(
+            ci_gate, "byte_compile"
+        ), mock.patch.object(ci_gate, "suite_test_files", return_value=tests), mock.patch.object(
+            ci_gate, "contract_programs", return_value=[]
+        ), contextlib.redirect_stdout(out):
+            try:
+                ci_gate.run_suite()
+            except SystemExit as exc:
+                raise SystemExit(f"{exc}\n--- printed ---\n{out.getvalue()}") from None
+        return out.getvalue()
+
+    def test_t1_area_whose_tests_all_skipped_fails_naming_it(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: self.ALL_SKIPPED}, areas)
+        words = str(raised.exception)
+        self.assertIn("STRICT area 'area 892' ran no test", words)
+        self.assertIn(self.AREA_FILE, words)
+        self.assertIn("the signing backend is not installed", words)
+        self.assertIn("What to do next", words)
+        self.assertNotIn("CI_GATE_PASS", words)
+
+    def test_t2_area_with_one_test_run_passes_and_says_how_many_ran(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        printed = self.run_gate({self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED}, areas)
+        self.assertIn("STRICT area 'area 892': 1 of 2 tests ran (1 skipped) in 1 file(s)", printed)
+        self.assertIn("CI_GATE_PASS", printed)
+
+    def test_t3_area_with_no_test_file_fails(self) -> None:
+        areas = (self.area("core/area_892/tests/", "core/area_gone/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED}, areas)
+        self.assertIn("STRICT area 'area 892' has no test file under core/area_gone/tests/", str(raised.exception))
+        empty = (self.area("core/area_gone/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({"tools/test_other.py": self.PASSING_GATE_TEST}, empty)
+        self.assertIn("has no test file under core/area_gone/tests/", str(raised.exception))
+
+    def test_t4_area_file_the_gate_cannot_count_fails_naming_it(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        script = "core/area_892/tests/test_script.py"
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate(
+                {
+                    self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED,
+                    script: 'if __name__ == "__main__":\n    assert 1 + 1 == 2\n',
+                },
+                areas,
+            )
+        words = str(raised.exception)
+        self.assertIn(script, words)
+        self.assertIn("could not count", words)
+        silent = "core/area_892/tests/test_exits.py"
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate(
+                {
+                    self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED,
+                    silent: "import os\nos._exit(0)\n",
+                },
+                areas,
+            )
+        words = str(raised.exception)
+        self.assertIn(f"could not count the tests of {silent}", words)
+        self.assertIn("wrote no counts", words)
+
+    def counts_of(self, rel: str, text: str):
+        write(self.repo / rel, text)
+        return ci_gate.run_test_file(rel, root=self.repo, count=True)
+
+    def test_t5_counts_come_from_the_runner_file_on_both_roads(self) -> None:
+        counts = self.counts_of(
+            "tools/test_cases.py",
+            "import atexit, unittest\n"
+            "atexit.register(print, '{\"collected\": 9, \"run\": 9, \"skipped\": 0, \"skipped_run\": 0, "
+            "\"expected_failures\": 0, \"first_skip_reason\": \"\"}')\n"
+            "print('{\"collected\": 7, \"run\": 7, \"skipped\": 0, \"skipped_run\": 0, "
+            "\"expected_failures\": 0, \"first_skip_reason\": \"\"}')\n"
+            "class Cases(unittest.TestCase):\n"
+            "    def test_runs(self):\n"
+            "        pass\n"
+            "    @unittest.skip('no backend')\n"
+            "    def test_skipped(self):\n"
+            "        pass\n"
+            "    @unittest.expectedFailure\n"
+            "    def test_known(self):\n"
+            "        self.fail('known')\n",
+        )
+        self.assertEqual(
+            (counts.collected, counts.run, counts.skipped, counts.expected_failures, counts.executed),
+            (3, 3, 1, 1, 2),
+        )
+        self.assertEqual(counts.first_skip_reason, "no backend")
+        self.assertEqual(counts.error, "")
+        counts = self.counts_of(
+            "tools/test_functions.py",
+            "import unittest\n"
+            "def test_runs():\n"
+            "    pass\n"
+            "def test_skipped():\n"
+            "    raise unittest.SkipTest('no device')\n",
+        )
+        self.assertEqual((counts.collected, counts.run, counts.skipped, counts.executed), (2, 2, 1, 1))
+        self.assertEqual(counts.first_skip_reason, "no device")
+        counts = self.counts_of(
+            "tools/test_class_skip.py",
+            "import unittest\n"
+            "class Whole(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        raise unittest.SkipTest('no service manager')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    def test_b(self):\n"
+            "        pass\n",
+        )
+        self.assertEqual((counts.collected, counts.skipped, counts.executed), (2, 1, 0))
+        self.assertEqual(counts.first_skip_reason, "no service manager")
+        counts = self.counts_of(
+            "tools/test_scripted.py",
+            "from __future__ import annotations\n"
+            "import dataclasses, unittest\n"
+            "@dataclasses.dataclass\n"
+            "class Row:\n"
+            "    name: str\n"
+            "class Scripted(unittest.TestCase):\n"
+            "    def test_runs(self):\n"
+            "        pass\n"
+            'if __name__ == "__main__":\n'
+            "    raise SystemExit(3)\n",
+        )
+        self.assertEqual((counts.collected, counts.executed), (1, 1))
+
+    def test_t6_area_expected_to_skip_on_this_platform_passes_and_says_so(self) -> None:
+        areas = (self.area("core/area_892/tests/", expected_skip=((sys.platform, "needs a host with the backend"),)),)
+        printed = self.run_gate({self.AREA_FILE: self.ALL_SKIPPED}, areas)
+        self.assertIn(
+            f"STRICT area 'area 892' skipped whole on {sys.platform}, as STRICT_AREAS expects there: "
+            "needs a host with the backend",
+            printed,
+        )
+        self.assertIn("CI_GATE_PASS", printed)
+        other = "linux" if sys.platform != "linux" else "win32"
+        areas = (self.area("core/area_892/tests/", expected_skip=((other, "elsewhere only"),)),)
+        with self.assertRaises(SystemExit):
+            self.run_gate({self.AREA_FILE: self.ALL_SKIPPED}, areas)
+
+    def test_t7_every_strict_prefix_has_a_test_file_in_the_tree(self) -> None:
+        run = ci_gate.assert_tests_accounted()
+        names = [area.name for area in ci_gate.STRICT_AREAS]
+        self.assertTrue(names)
+        self.assertEqual(len(names), len(set(names)))
+        platforms = {"linux", "win32", "darwin"}
+        for area in ci_gate.STRICT_AREAS:
+            self.assertTrue(area.prefixes, area.name)
+            for prefix in area.prefixes:
+                with self.subTest(area=area.name, prefix=prefix):
+                    self.assertFalse(prefix.startswith("/") or "\\" in prefix or ".." in prefix.split("/"))
+                    self.assertTrue(prefix.endswith("/") or prefix.endswith(".py"))
+                    under = [path for path in run if (path.startswith(prefix) if prefix.endswith("/") else path == prefix)]
+                    self.assertTrue(under, f"no test file under {prefix}")
+            for platform, reason in area.expected_skip:
+                self.assertIn(platform, platforms, area.name)
+                self.assertTrue(reason.strip(), area.name)
+
+
+def ci_gate_area(name, prefixes, expected_skip):
+    area_type = getattr(ci_gate, "StrictArea", None)
+    if area_type is None:
+        return types.SimpleNamespace(name=name, prefixes=tuple(prefixes), expected_skip=tuple(expected_skip))
+    return area_type(name, tuple(prefixes), tuple(expected_skip))
 
 
 if __name__ == "__main__":

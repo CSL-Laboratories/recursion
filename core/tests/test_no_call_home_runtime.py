@@ -511,6 +511,110 @@ class SuiteHookTests(unittest.TestCase):
             status = self.audit.main(["--", "env", sys.executable, "-B", "-c", "pass"])
         self.assertEqual(status, 0, buf.getvalue())
 
+    def _roads(self, folder):
+        """Commands by which a Python process once ran without the hook while the audit printed PROVEN with
+        status 0 (seven roads, and an os.exec that drops the hook's folder from PYTHONPATH). The process run
+        without the hook only writes a marker file in the test's temporary folder."""
+        py = os.path.realpath(sys.executable)
+        mark = Path(folder) / "ran"
+        m = Path(folder) / "m.py"
+        m.write_text("open(%r, 'w').write('x')\n" % str(mark), encoding="utf-8")
+        fake = Path(folder) / "python3"  # a shell script named like Python: one hooked child, one with -I
+        fake.write_text("#!/bin/sh\n'%s' -B -c pass\n'%s' -I '%s'\n" % (py, py, m), encoding="utf-8")
+        os.chmod(fake, 0o700)
+        bang = Path(folder) / "python3.12"  # an interpreter line with -I under a name like Python
+        bang.write_text("#!%s -I\nimport subprocess, sys\nexec(open(%r).read())\n"
+                        "subprocess.run([sys.executable, '-B', '-c', 'pass'], timeout=30)\n" % (py, str(m)),
+                        encoding="utf-8")
+        os.chmod(bang, 0o700)
+        nopp = ("import os, subprocess; e = dict(os.environ); e.pop('PYTHONPATH', None); "
+                "subprocess.run([%r, '-B', %r], env=e, timeout=30)" % (py, str(m)))
+        run = "import subprocess; subprocess.run(%r, timeout=30)"
+        execs = ("import os; e = dict(os.environ); e.pop('PYTHONPATH', None); os.execve(%r, [%r, '-B', %r], e)"
+                 % (py, py, str(m)))
+        return mark, {
+            "R1 env as the command, a child without PYTHONPATH": ["env", py, "-B", "-c", nopp],
+            "R2 env as the command, a child under env -u PYTHONPATH": [
+                "env", py, "-B", "-c", run % ["env", "-u", "PYTHONPATH", py, str(m)]],
+            "R3 env as the command, a child under env -u RECURSION_AUDIT_DIR": [
+                "env", py, "-B", "-c", run % ["env", "-u", "RECURSION_AUDIT_DIR", py, str(m)]],
+            "R4 a shell script named python3": [py, "-B", "-c", run % [str(fake)]],
+            "R5 an interpreter line with -I in a file named python3.12": [py, "-B", "-c", run % [str(bang)]],
+            "R6 sh as the command, an -I child, then exec Python": [
+                "sh", "-c", "'%s' -I '%s'; exec '%s' -B -c pass" % (py, m, py)],
+            "R7 sh as the command, env -u PYTHONPATH, then exec Python": [
+                "sh", "-c", "env -u PYTHONPATH '%s' '%s'; exec '%s' -B -c pass" % (py, m, py)],
+            "E1 an os.exec into Python without the hook's folder": [py, "-B", "-c", execs],
+        }
+
+    def _main(self, *argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = self.audit.main(list(argv))
+        return status, out.getvalue()
+
+    def test_a_python_process_run_without_the_hook_by_a_known_road_is_not_proven(self):
+        # Each road printed PROVEN with status 0 while its child ran without the hook: a launcher or a shell as the
+        # command balanced the count, a script named like Python was counted as a Python start, the command was
+        # never judged, and an os.exec into Python was not counted.
+        want = {"R1": "did not load the audit hook", "R2": "did not load the audit hook",
+                "R3": "did not load the audit hook",
+                "R4": "named like Python but its file is not a Python interpreter",
+                "R5": "named like Python but its file is not a Python interpreter",
+                "R6": "(this audit, starting the command): started 'sh', a program that is not Python",
+                "R7": "(this audit, starting the command): started 'sh', a program that is not Python",
+                "E1": "did not load the audit hook"}
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark, roads = self._roads(name)
+            for road, command in roads.items():
+                with self.subTest(road=road):
+                    if mark.exists():
+                        mark.unlink()
+                    status, out = self._main("--", *command)
+                    self.assertTrue(mark.exists(), out)  # the process without the hook really ran
+                    self.assertEqual(status, 1, out)
+                    self.assertIn(want[road[:2]], out)
+                    self._no_proven(out)
+
+    def test_the_command_is_judged_as_a_start_and_named_when_it_is_not_python(self):
+        py = os.path.realpath(sys.executable)
+        command = ["sh", "-c", "exec '%s' -B -c pass" % py]
+        status, out = self._main("--", *command)
+        self.assertEqual(status, 1, out)
+        self.assertIn("sh (the command) 1", out)
+        self._no_proven(out)
+        status, out = self._main("--allow-program", "sh", "--", *command)
+        self.assertEqual(status, 0, out)  # allowed by name: named, and the first item of the list
+        self.assertIn("sh (the command) 1", out)
+        status, out = self._main("--", py, "-B", "-c", "pass")
+        self.assertEqual(status, 0, out)
+        self.assertNotIn("(the command)", out)
+
+    def test_the_proven_line_says_what_was_counted_and_names_what_the_run_cannot_see(self):
+        status, out = self._run("pass")
+        self.assertEqual(status, 0, out)
+        proven = [line for line in out.splitlines() if line.startswith("PROVEN")]
+        self.assertEqual(len(proven), 1, out)
+        for words in ("equal the loads of the hook", "seen by the hook and the command",
+                      "It does not mean that no Python process ran without the hook"):
+            self.assertIn(words, proven[0])
+        doc = " ".join(self.audit.__doc__.split())
+        section = " ".join(ReadmeWordsTests._section(self).split())
+        rows = {row["id"]: " ".join(row["words"].split()) for row in ReadmeWordsTests._gaps(self)["gap"]}
+        self.assertIn(rows["G22"], doc)  # the same list in the docstring as in the row and the README
+        self.assertIn(rows["G22"], section)
+        self.assertEqual(len(self.audit.CANNOT_SEE), 6)
+        for name in self.audit.CANNOT_SEE:
+            with self.subTest(name=name):
+                self.assertIn(name, out)
+                self.assertIn(name, rows["G22"])
+        for claim in ("every Python process", "any Python process", "only Python processes"):
+            with self.subTest(absent=claim):
+                self.assertNotIn(claim, doc)
+                self.assertNotIn(claim, section)
+
     def test_the_readme_says_what_the_audit_counts_and_refuses_to_start_with(self):
         page = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
         for words in ("a relative or empty `PATH` entry taken from that folder",
@@ -1460,6 +1564,29 @@ class EngineEnvironmentAddressTests(unittest.TestCase):
         child = spawn([sys.executable, "-I", "-B", str(engine), str(out)], env, cwd=str(self.tmp))
         self.assertEqual(child.wait(timeout=START_SECONDS), 0)
         self.assertEqual(json.loads(out.read_text(encoding="utf-8")), given)
+
+    def test_the_readme_names_each_proxy_form_the_product_refuses_and_hands_on_a_lone_slash(self):
+        section = " ".join(ReadmeWordsTests._section(self).split())
+        for words in ("such as `http://proxy:3128/`, is handed on too", "a user name, with or without a password",
+                      "`http://user@proxy:3128`", "a query (`http://proxy:3128?x=1`)",
+                      "a space, also at the start or the end of the value", "`ftp://proxy:21` in `ALL_PROXY`",
+                      "`socks4`, `socks4a`, `socks5` or `socks5h` in `ALL_PROXY`"):
+            with self.subTest(words=words):
+                self.assertIn(words, section)
+        refused = (("ALL_PROXY", "ftp://proxy.example:21"), ("all_proxy", "ftp://proxy.example:21"),
+                   ("HTTP_PROXY", " http://proxy.example:3128"), ("https_proxy", "http://proxy.example:3128 "),
+                   ("HTTPS_PROXY", "http://proxy.example:3128?x=1"), ("http_proxy", "http://user@proxy.example:3128"),
+                   ("ALL_PROXY", "http://proxy.example:3128/path"))
+        for path in self.paths:
+            for name, value in refused:
+                with self.subTest(path=path, name=name, value=value):
+                    why = self._refusal(path, "claude_code", {"PATH": "/usr/bin:/bin", name: value})
+                    self.assertIsNotNone(why)
+                    self.assertIn(name, why)
+            for name in sorted(self.PROXY_NAMES):
+                with self.subTest(path=path, name=name, value="one slash"):
+                    env = self.paths[path]("claude_code", {"PATH": "/usr/bin:/bin", name: "http://proxy.example:3128/"})
+                    self.assertEqual(env.get(name), "http://proxy.example:3128/")
 
     def test_the_readme_says_when_a_proxy_refuses_the_engine(self):
         section = " ".join(ReadmeWordsTests._section(self).split())

@@ -327,6 +327,18 @@ class StaticProofTests(unittest.TestCase):
                 problems = nr.check(nr.scan(root), self.listing)
                 self.assertTrue(any(rule in p and where in p for p in problems), (name, rule, problems[:5]))
 
+    def test_a_dotted_receivers_own_built_name_is_refused_by_that_check(self):
+        # getattr on a dotted receiver: the receiver is not visited as an attribute, so a built name among its own
+        # attributes (a module's globals through __dict__) is refused by the check of the receiver's attributes,
+        # and by no other rule of the scan.
+        body = "from .. import routing as _r\ndef go(name):\n    return getattr(_r.__dict__, 'get')(name)\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _copy_package(Path(tmp))
+            _plant(root, WARM, "new", body)
+            problems = [p for p in nr.check(nr.scan(root), self.listing) if "warm.py" in p]
+            self.assertTrue(problems, problems)
+            self.assertTrue(all("built-name" in p and "__dict__" in p for p in problems), problems)
+
     def test_the_environment_read_through_getattr_is_not_refused(self):
         body = ("import os\ndef go():\n    return (getattr(os, 'environ').get('X'), getattr(os.environ, 'get')('X'),\n"
                 "            getattr(os, 'environ')['HOME'], 'X' in getattr(os, 'environ'))\n")

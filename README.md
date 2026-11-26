@@ -27,10 +27,16 @@ product puts no address of its own into an engine's environment: the one address
 base address that you configured (the daemon's own launcher adds none). A proxy you set in your own
 environment, `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (in capital or small letters, with `NO_PROXY`
 for the hosts that skip it), is handed on to the engine as you set it when it names no user name or
-password: a proxy written as `[scheme://]host[:port]`. One that holds a user name and password (such as
-`http://user:pw@proxy:3128`) or a path, or a scheme other than `http` or `https` in `HTTP_PROXY` or
-`HTTPS_PROXY` (a `socks` address is taken only in `ALL_PROXY`), makes the product refuse to start the
-engine, and the refusal names the variable; so does a `NO_PROXY` entry it cannot read for sure or that
+password and is written as `[scheme://]host[:port]` with at most one `/` at its end (a proxy with one `/`
+at its end, such as `http://proxy:3128/`, is handed on too), its scheme `http` or `https` in `HTTP_PROXY`
+and `HTTPS_PROXY`, and `http`, `https`, `socks4`, `socks4a`, `socks5` or `socks5h` in `ALL_PROXY` (a `socks`
+address is taken only in `ALL_PROXY`). Each of these forms makes the product refuse to start the engine,
+and the refusal names the variable: a user name, with or without a password (`http://user:pw@proxy:3128`,
+`http://user@proxy:3128`); a path longer than that one `/` (`http://proxy:3128/path`); a query
+(`http://proxy:3128?x=1`); a space, also at the start or the end of the value; a scheme the variable does
+not take (`ftp://proxy:21` in `ALL_PROXY`, a `socks` address in `HTTP_PROXY`); a port of 0 or above
+65535; a host with a sign other than a letter, a digit, `.`, `_` or `-` (an address in brackets aside).
+Other forms may be refused too, each with the variable named; so does a `NO_PROXY` entry it cannot read for sure or that
 would send the engine around the proxy (to every host, to one of the engine's own hosts, or to a
 route's base address that is not on this machine). Whether an engine sends its traffic through the proxy is that engine's own setting,
 and no test here checks an engine; what an engine program reaches on its own is that program's
@@ -113,8 +119,8 @@ What is proven, and what is not:
   each was shut or named; more may exist; the list of known ways is in tools/network_gaps.toml.
 - The whole-suite run: every test file the hosted gate runs (the list `TEST_GLOBS` of
   `tools/ci_gate.py` less its `TEST_EXCLUDE`, read from that file when the command runs, and each file
-  run by the gate's own `run_test_file`) can also be run once with the hook in every Python
-  process it starts: `python3 tools/network_audit.py`. A command that ends with a status other than 0
+  run by the gate's own `run_test_file`) can also be run once with the hook handed to
+  the Python processes it starts (through `PYTHONPATH`): `python3 tools/network_audit.py`. A command that ends with a status other than 0
   (a test of the list failed, or the command you gave could not run) makes the run NOT PROVEN, and the
   run names the status. On a clean checkout today it prints NOT
   PROVEN, and says why: the product's own tests start Python children with `-I` or with a cleared
@@ -126,28 +132,34 @@ What is proven, and what is not:
   on that count either. So the
   whole-suite run is not a proof today; it
   names what it could not watch. Like the second command, it runs nothing while the scan finds such a
-  file or folder under `core/`. It names a program that is not Python and refuses one that is not
-  listed in `tools/network_audit.toml`. A program started through another program (`env`,
+  file or folder under `core/`. It names each program that is not Python whose start it sees (the command
+  itself is judged as such a start) and refuses one that is not listed in `tools/network_audit.toml`. A program started through another program (`env`,
   `unshare`) is judged by the program it starts, its line read by an exact grammar of what the
   launcher accepts (a word holding `=` before the program, after a `--` included, is read only as an
   assignment of a plain name to `env`, and any other such word is refused; a split-string option of `env`, also inside a group
   such as `-iS`, is refused, and so is any option of a launcher that is not exactly one of the option
   words of its row in `tools/network_audit.toml`, an abbreviation such as `--split` included; a
   launcher's start with more arguments than the hook looks at, the setting
-  `RECURSION_AUDIT_MAX_ARGS`, is refused), a program is taken for Python by its name (`python3`,
-  `python3.N`), or by its file whatever its name, looked at when it starts (looked for from the folder
-  the start runs in and every folder a launcher it names changes to, a relative or empty `PATH` entry
-  taken from that folder), a Python process that
-  does not load the hook (started with `-I`, `-S` or `-E`, or with a cleared environment) is
-  refused, and a hooked process still running when the command ends makes the run NOT PROVEN (a
+  `RECURSION_AUDIT_MAX_ARGS`, is refused), a program is taken for Python by its file whatever its name,
+  looked at when it starts (looked for from the folder the start runs in and every folder a launcher it
+  names changes to, a relative or empty `PATH` entry taken from that folder), and a program named like
+  Python (`python3`, `python3.N`) whose file is not an interpreter is a program that is not Python (a
+  program is taken for Python by its name only in an event made by hand that holds no look at its file),
+  a Python process that does not load the hook (started with `-I`, `-S` or `-E`, or with a cleared
+  environment) is refused when its start is seen, the command's own start included, and a hooked process still running when the command ends makes the run NOT PROVEN (a
   child forked without a new start is such a process, and so is one given the hook's events folder
   under another spelling), except in the run-time ways of the list
   below. The run counts the Python starts the hook saw (a start through `_posixsubprocess.fork_exec`,
-  the way `multiprocessing` starts a child, included) against the processes that loaded the hook: a
-  difference either way makes the run NOT PROVEN with status 1 (fewer: a start did not load the hook;
+  the way `multiprocessing` starts a child, included, and an `os.exec` into Python, whose new program loads
+  the hook anew in the same process), and the command when it is a Python program or its process loaded the
+  hook, against the loads of the hook: a difference either way makes the run NOT PROVEN with status 1 (fewer: a start did not load the hook;
   more: a process was started by a way the hook does not see, so one started that way without the hook
   would not be counted either). The audit runs nothing when its own `PATH` holds a relative or empty
-  entry: take that entry out, or write its folder as an absolute path. Not watched: code that hides from the hook. That run is not part of the hosted gate.
+  entry: take that entry out, or write its folder as an absolute path. Its word PROVEN means: every
+  address that a process which loaded the hook reached or looked up was a door on this machine, and the two
+  counts were equal; it does not mean that no Python process ran without the hook: what the whole-suite run
+  cannot see is the last item of the list below (row G22 of `tools/network_gaps.toml`). That run is not part
+  of the hosted gate.
 - Known ways past the proofs, not built (the rows of `tools/network_gaps.toml`, with their reasons):
   - past the scan: builtins, a frame or a function's globals reached through an object's attributes
     (`len.__self__`); a spelling of attribute access the scan does not list (dynamic attribute access and its kin can always take a new one), and the process environment held in a container and taken out (`[os.environ][0]`); the process environment handed on as a value (an argument such as `f(os.environ)`, or a name bound to it through a conditional expression) and stored into there; a module of the package used as a path to what that module imports (`from
@@ -163,10 +175,22 @@ What is proven, and what is not:
     writes its own events file; what a unit started by systemd-run runs; the program row claude
     allows the name of a real engine program; an interpreter started by a program that is neither
     Python nor a launcher (the system's program loader copied under an allowed name); a process that
-    was running before the run began, or outside the run's processes, that the run asks to act; a
-    Python process started without the hook by a way of starting that the hook does not see (a copy of
-    the module `_posixsubprocess` made anew, or a program you allow by name that starts one), which the
-    run neither sees nor counts.
+    was running before the run began, or outside the run's processes, that the run asks to act; and
+    what the whole-suite run cannot see, so that a Python process can run without the hook under a
+    PROVEN line: (1) a start by a program that is not Python: what such a program starts is not seen
+    (the command itself when it is not Python and you allow it by name, a shell, a static binary,
+    the system's program loader, a program you allow by name), so a Python process it starts without
+    the hook is neither seen nor counted; (2) a program judged by its name: a program you allow by
+    name, and a launcher (`env`, `unshare`), is taken for what its name says and is not looked at by
+    its file; (3) a count made equal by a second process: the run compares how many Python starts it
+    counted with how many times the hook loaded, not each process with the start that made it, so
+    one start whose process did not load the hook is balanced by one hooked process that a way of
+    (1), (2), (4) or (5) started; (4) code that runs before the hook loads, or code that hides from
+    the hook: a `.pth` file of a site folder runs in a Python process before the hook loads, and
+    code that switches the hook off or calls the operating system directly is not seen (the hook
+    sees only what Python code reports to it); (5) a way of starting a process that reports nothing
+    to the hook: a copy of the module `_posixsubprocess` made anew, a unit started by `systemd-run`;
+    (6) a process outside the run that the run asks to act.
 - Not proven: the engines' own traffic to the addresses you configured, and anything else an
   engine program reaches by itself; what a plugin does under a grant you gave (the plugin checks'
   proof); what the operating system does by itself (its own name lookups and services); what any

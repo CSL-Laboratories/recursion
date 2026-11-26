@@ -1,34 +1,57 @@
-"""Run a command with the interpreter's audit hook in every Python process it starts, and judge
-every network address those processes reached.
+"""Run a command with the interpreter's audit hook handed to the Python processes it starts (through
+PYTHONPATH), and judge the network addresses that the processes which loaded the hook reported.
 
 Usage: python3 tools/network_audit.py [--allow-program NAME ...] [--] [command ...]
        (no command: every test file the hosted gate runs, the list TEST_GLOBS of tools/ci_gate.py less its
        TEST_EXCLUDE, read from that file when the command runs and run one file at a time by the gate's own
        run_test_file, with the programs of tools/network_audit.toml allowed)
 
-A temporary folder holds a sitecustomize module that each Python process of the command loads at
-start (through PYTHONPATH); it records every socket connection, bind, name lookup, program start and
-foreign-function load into the folder. After the command ends, each reached address must be a door on
-this machine: a Unix socket path, or a loopback address. A Python process started with -I, -S, -E or a
-cleared environment does not load the hook, and is refused; so is a run whose count of hooked processes
-differs from the count of Python starts the hook saw (fewer: some did not load it; more: some were started by
-a way the hook did not see, so one started that way without the hook would not be counted either). A real
-interpreter is taken for Python: by its name (python3, python3.N, python3.Nt), or by its file whatever its
-name (this interpreter's own file, or a program file that holds the interpreter's entry point; the hook
-looks at the file when the start happens, found under every PATH and folder the start and a launcher it
-names may use, a relative or empty PATH entry taken from that folder). The audit refuses to start at all
-when its own PATH holds a relative or empty entry. A start through the low-level function
-_posixsubprocess.fork_exec (what multiprocessing uses) reports no event of its own before CPython 3.14:
-the hook wraps it at start so that it is seen and counted like any other start. A hooked process still running when the
-command ends makes the run NOT PROVEN, a child forked without a new start included (the hook gives it an
-events file of its own at the fork). A program that is not Python is not watched at all: the report names each one, and
+A temporary folder holds a sitecustomize module that each Python process of the command loads at start
+(through PYTHONPATH); it records the socket connections, binds, name lookups, program starts and
+foreign-function loads that its process reports into the folder. After the command ends, each reached
+address must be a door on this machine: a Unix socket path, or a loopback address. The command itself is
+judged as a start of this audit, by the rules of a start the hook sees. A Python process whose start is seen
+(the command's included) and that is started with -I, -S, -E or a cleared environment does not load the
+hook, and is refused. The run counts two things and compares them: the Python starts it saw (those the hook
+saw, an os.exec into Python included, whose new program loads the hook anew in the same process, and the
+command when it is a Python program or its process loaded the hook), and the loads of the hook (one line
+each in the events folder). Fewer loads (a start did not load the hook) or more (a process was started by a
+way the hook did not see, so one started that way without the hook would not be counted either) make the run
+NOT PROVEN. A program is taken for Python by its file whatever its name (this interpreter's own file, or a
+program file that holds the interpreter's entry point; the hook looks at the file when the start happens,
+found under every PATH and folder the start and a launcher it names may use, a relative or empty PATH entry
+taken from that folder); a program named like Python (python3, python3.N, python3.Nt) whose file is not an
+interpreter is a program that is not Python. An event made by hand that holds no look at the file is judged
+by the program's name. The audit refuses to start at all when its own PATH holds a relative or empty entry.
+A start through the low-level function _posixsubprocess.fork_exec (what multiprocessing uses) reports no
+event of its own before CPython 3.14: the hook wraps it at start so that it is seen and counted like any
+other start. A hooked process still running when the command ends makes the run NOT PROVEN, a child forked
+without a new start included (the hook gives it an events file of its own at the fork). A program that is
+not Python is not watched at all: the report names each one whose start it sees, the command included, and
 each must be allowed by name (--allow-program, or the list file for the suite); a program that starts
-another (a [[launcher]] row: env, unshare) is judged by the program it starts; an option of it that is
-not exactly one of its row's option words, or a start with more arguments than the hook looks at
-(RECURSION_AUDIT_MAX_ARGS), is refused. Exit status 1
-when an address that is not local was reached or looked up, a program not allowed was started, a
-foreign-function module was loaded, or no process was seen at all (a hook that saw nothing is a broken
-hook), or the command itself ended with a status other than 0 (what it did not run was not watched).
+another (a [[launcher]] row: env, unshare) is judged by the program it starts; an option of it that is not
+exactly one of its row's option words, or a start with more arguments than the hook looks at
+(RECURSION_AUDIT_MAX_ARGS), is refused. Exit status 1 when an address that is not local was reached or
+looked up, a program not allowed was started, a foreign-function module was loaded, the counts differ, or no
+process was seen at all (a hook that saw nothing is a broken hook), or the command itself ended with a
+status other than 0 (what it did not run was not watched).
+
+PROVEN means: every address that a process which loaded the hook reached or looked up was a door on this
+machine, and the two counts above were equal. It does not mean that no Python process ran without the hook.
+The list, as the README and row G22 of tools/network_gaps.toml give it: what the whole-suite run cannot see,
+so that a Python process can run without the hook under a PROVEN line: (1) a start by a program that is not
+Python: what such a program starts is not seen (the command itself when it is not Python and you allow it by
+name, a shell, a static binary, the system's program loader, a program you allow by name), so a Python
+process it starts without the hook is neither seen nor counted; (2) a program judged by its name: a program
+you allow by name, and a launcher (`env`, `unshare`), is taken for what its name says and is not looked at
+by its file; (3) a count made equal by a second process: the run compares how many Python starts it counted
+with how many times the hook loaded, not each process with the start that made it, so one start whose
+process did not load the hook is balanced by one hooked process that a way of (1), (2), (4) or (5) started;
+(4) code that runs before the hook loads, or code that hides from the hook: a `.pth` file of a site folder
+runs in a Python process before the hook loads, and code that switches the hook off or calls the operating
+system directly is not seen (the hook sees only what Python code reports to it); (5) a way of starting a
+process that reports nothing to the hook: a copy of the module `_posixsubprocess` made anew, a unit started
+by `systemd-run`; (6) a process outside the run that the run asks to act.
 """
 from __future__ import annotations
 
@@ -40,6 +63,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 
 try:
     import tomllib
@@ -284,6 +308,37 @@ def is_python(prog: str) -> bool:
     return os.path.sep in prog and os.path.realpath(prog) == os.path.realpath(sys.executable)
 
 
+# What the whole-suite run cannot see: the names of the list that the README, the docstring and row G22 of
+# tools/network_gaps.toml give in full. A PROVEN line names them.
+CANNOT_SEE = ('a start by a program that is not Python', 'a program judged by its name', 'a count made equal by a second process', 'code that runs before the hook loads, or code that hides from the hook', 'a way of starting a process that reports nothing to the hook', 'a process outside the run that the run asks to act')
+
+
+def _start_look():
+    """The hook's own functions that look at the file a start runs (_folder, _py, _places), taken from the
+    hook's text, so that the command is looked at exactly as the hook looks at a start it sees."""
+    begin = HOOK.index("    def _folder(cwd):")
+    end = HOOK.index("    def _hook(event, args):")
+    look = {"os": os, "sys": sys, "_this": os.path.realpath(sys.executable), "_seen_files": {}}
+    exec(textwrap.dedent(HOOK[begin:end]), look)
+    return look
+
+
+def command_record(command, env, launchers):
+    """The record of the command's own start, made as the hook makes one for a start it sees: whether its
+    program's file is a Python interpreter, and for a launcher which of its arguments name one."""
+    look = _start_look()
+    path = env.get("PATH")
+    cwd = str(ROOT)
+    bound = int(env.get("RECURSION_AUDIT_MAX_ARGS", "64"))
+    launcher = os.path.basename(command[0]) in launchers
+    return {"PATH": path, "audit": env.get("RECURSION_AUDIT_DIR") is not None,
+            "py_prog": look["_py"](command[0], path, look["_folder"](cwd)),
+            "py_args": [k for k in range(1, min(len(command), bound))
+                        if any(look["_py"](command[k], p, d) for p, d in look["_places"](command, path, cwd))]
+            if launcher else [],
+            "py_args_cut": bool(launcher and len(command) > bound)}
+
+
 def _argv(event, args):
     """The program and its arguments of a start, as far as the hook recorded them."""
     if event in ("subprocess.Popen", "recursion.fork_exec"):
@@ -368,28 +423,32 @@ def _inner(argv, row):
 
 
 def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, depth=0, base=0, pystarts=None):
+    """Judge one start; True when its program is taken for Python. The program is taken for Python by its file,
+    which the hook looked at when the start happened; a record made by hand that holds no such look is judged by
+    the program's name."""
     name = os.path.basename(prog) if prog else "an unnamed program"
     record = start if isinstance(start, dict) else {}
+    looked = ("py_prog" in record) if base == 0 else ("py_args" in record)
     by_file = record.get("py_prog") if base == 0 else (base in (record.get("py_args") or ()))
-    if prog and (is_python(prog) or by_file):
+    if prog and (by_file if looked else is_python(prog)):
         if pystarts is not None:
             pystarts.append(pid)
         why = _python_unhooked([prog] + argv[1:], start)
         if why:
             problems.append(f"process {pid}: started the Python program {prog!r}, which does not load the "
                             f"audit hook ({why}): what it reaches is not watched")
-        return
+        return True
     if name in launchers:
         if record.get("py_args_cut"):
             problems.append(f"process {pid}: started {name!r} with {len(argv)} arguments, more than the hook "
                             f"looks at (RECURSION_AUDIT_MAX_ARGS): its arguments were not all looked at, so "
                             f"which program it starts cannot be told for sure: refused")
-            return
+            return False
         inner = _inner([prog] + argv[1:], launchers[name])
         if not inner or depth > 8:
             problems.append(f"process {pid}: started {name!r}, which starts another program, and which one "
                             f"cannot be told from {argv!r}: refused")
-            return
+            return False
         # env -i clears the environment (also inside a group, -vi): a Python program it starts does not
         # carry the hook.
         before = [prog] + argv[1:]
@@ -398,18 +457,20 @@ def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, 
                                         a.startswith("--") and "i" in a[1:]) for a in before)
         _judge_start(pid, inner[0], inner, dict(record, audit=False) if cleared else start, allowed_programs,
                      launchers, problems, depth + 1, base + len(before) + 1, pystarts)
-        return
+        return False
     if prog and record.get("py_prog", False) is None and base == 0:
         problems.append(f"process {pid}: started {name!r}, whose file could not be read when it started, so "
                         f"whether it is a Python interpreter cannot be told: refused")
-        return
+        return False
     if name not in allowed_programs:
-        problems.append(f"process {pid}: started {name!r}, a program that is not Python and is not "
+        named = (f"{name!r}, named like Python but its file is not a Python interpreter,"
+                 if prog and looked and is_python(prog) else f"{name!r},")
+        problems.append(f"process {pid}: started {named} a program that is not Python and is not "
                         f"allowed: what it reaches is not watched (allow it by name only if it "
                         f"reaches no network)")
+    return False
 
-
-def judge(events, allowed_programs=(), launchers=None, pystarts=None):
+def judge(events, allowed_programs=(), launchers=None, pystarts=None, others=None):
     """Every reach that is not a door on this machine, and every program that is not watched and not
     allowed, as words. A launcher (a program that starts another, such as env or unshare) is judged by
     the program it starts."""
@@ -442,15 +503,19 @@ def judge(events, allowed_programs=(), launchers=None, pystarts=None):
             if not _is_local_host(host):
                 problems.append(f"process {pid}: {event} {target}")
         elif event == "os.system":
+            if others is not None:
+                others["a shell (os.system)"] = others.get("a shell (os.system)", 0) + 1
             if "a shell (os.system)" not in allowed_programs:
                 problems.append(f"process {pid}: started a shell (os.system): what it reaches is not watched")
         elif event.startswith(("subprocess.Popen", "os.posix_spawn", "os.exec", "recursion.fork_exec")):
             prog, argv = _argv(event, args)
             start = args[3] if len(args) > 3 and isinstance(args[3], dict) else None
-            # os.exec keeps its process (and its events file): it is not a new Python start to count.
-            _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems,
-                         pystarts=pystarts if event in ("subprocess.Popen", "os.posix_spawn",
-                                                        "recursion.fork_exec") else None)
+            # os.exec keeps its process and its events file, but a Python program it runs loads the hook anew
+            # (one more line hook.start in that file): it is counted like any other Python start.
+            taken = _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, pystarts=pystarts)
+            if others is not None and not taken:
+                p = program_of(event, args)
+                others[p] = others.get(p, 0) + 1
         elif event.startswith("ctypes."):
             problems.append(f"process {pid}: {event}: a foreign-function call; what it reaches is not watched")
     return problems
@@ -634,32 +699,44 @@ def main(argv=None):
         env["RECURSION_AUDIT_LAUNCHERS"] = ",".join(sorted(load_launchers(ROOT)))
         env["PYTHONPATH"] = os.pathsep.join([str(hook_dir), str(ROOT / "core")] +
                                             ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+        launchers = load_launchers(ROOT)
+        record = command_record(command, env, launchers)
         done = subprocess.run(command, cwd=str(ROOT), env=env)
         events, pids = read(events_dir)
-        pystarts = []
-        problems = judge(events, allowed, pystarts=pystarts)
+        pystarts, others = [], {}
+        problems = judge(events, allowed, launchers=launchers, pystarts=pystarts, others=others)
+        # The command is a start of this audit: judged by the rules of a start the hook sees, and named when it
+        # is not taken for Python.
+        own, own_starts = [], []
+        if not _judge_start(f"{os.getpid()} (this audit, starting the command)", command[0], command, record,
+                            allowed, launchers, own, pystarts=own_starts):
+            label = f"{os.path.basename(command[0])} (the command)"
+            others[label] = others.get(label, 0) + 1
+        problems = own + problems
         running = still_running(pids, events_dir)
         if running:
             problems.append(f"{len(running)} hooked process(es) still running when the command ended (pid "
                             f"{', '.join(str(p) for p in running[:10])}): what they reach later is not watched")
-        # Every Python start must have a process that wrote an events file; fewer means some did not load it.
+        # Every Python start counted must be matched by a load of the hook (a line hook.start), and every load by
+        # a start: the starts the hook saw, and the command when it is taken for Python or its process (the one
+        # whose parent is this audit) loaded the hook. A forked child writes no hook.start: it is not a start.
         starts = len(pystarts)
-        expected = starts + (1 if command and is_python(command[0]) else 0)
-        forked = {pid for pid, event, _args in events if event == "os.fork.child"}
-        seen = len(pids - forked)  # a forked child has a file of its own but is not a start
-        # The command itself (a launcher such as env may become the Python program) is the process whose parent
-        # is this one; every other hooked process must be a start the hook saw.
+        loads = sum(1 for _pid, event, _args in events if event == "hook.start")
         me = os.getpid()
-        top = {pid for pid, event, args in events if event == "hook.start" and args[:1] == [me]} - forked
-        if seen < expected:
-            problems.append(f"{expected - seen} Python process(es) did not load the audit hook "
-                            f"({expected} started, {seen} seen): what they reached is not watched")
-        elif seen - len(top) > starts:
-            problems.append(f"{seen - len(top) - starts} hooked Python process(es) that no start the hook saw "
-                            f"accounts for ({starts} Python start(s) seen, {seen - len(top)} hooked child "
+        top = any(event == "hook.start" and args[:1] == [me] for _pid, event, args in events)
+        own_count = 1 if (own_starts or top) else 0
+        expected = starts + own_count
+        counted = f"{starts} seen by the hook" + (" and the command" if own_count else "")
+        if loads < expected:
+            problems.append(f"{expected - loads} Python process(es) did not load the audit hook "
+                            f"({expected} started, {loads} seen; the starts: {counted}; the seen: the loads of "
+                            f"the hook): what they reached is not watched")
+        elif loads > expected:
+            problems.append(f"{loads - expected} hooked Python process(es) that no start the hook saw "
+                            f"accounts for ({starts} Python start(s) seen, {loads - own_count} hooked child "
                             f"process(es)): they were started by a way the hook does not see, so a process "
                             f"started the same way without the hook would not have been counted either")
-    kinds, hosts, programs = {}, set(), {}
+    kinds, hosts = {}, set()
     for _pid, event, args in events:
         kinds[event] = kinds.get(event, 0) + 1
         if event in ("socket.connect", "socket.sendto", "socket.bind") and len(args) > 1 \
@@ -669,14 +746,10 @@ def main(argv=None):
             hosts.add(str(args[0]))
         elif event == "http.client.connect" and len(args) > 1:
             hosts.add(str(args[1]))
-        if event.startswith(("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec",
-                             "recursion.fork_exec")):
-            p = program_of(event, args)
-            programs[p] = programs.get(p, 0) + 1
     print(f"command exit status {done.returncode}; Python processes seen by the hook: {len(pids)}; "
           f"events: {', '.join(f'{k} {v}' for k, v in sorted(kinds.items())) or 'none'}")
     print(f"hosts and addresses seen: {', '.join(sorted(hosts)) or 'none'} (Unix socket paths not shown)")
-    other = {p: n for p, n in programs.items() if not is_python(p)}
+    other = others
     print(f"programs started that are not Python (what they reach is not watched): "
           f"{', '.join(f'{p} {n}' for p, n in sorted(other.items())) or 'none'}")
     for p in problems:
@@ -691,19 +764,26 @@ def main(argv=None):
         return 1
     if problems:
         print(f"NOT PROVEN: {len(problems)} problem(s): a reach of an address that is not on this machine, "
-              f"a program that is not watched and not allowed, or a foreign-function call.")
+              f"a program that is not watched and not allowed, a foreign-function call, or Python starts and "
+              f"loads of the hook that differ; each is named above.")
         note = whole_suite_note(problems) if suite else None
         if note:
             print(note)
         return 1
     if failed:
         return 1
-    print("PROVEN: every address reached or looked up by a watched process was a door on this machine; "
-          "the programs that are not Python are named above and are not watched.")
+    print(f"PROVEN: every address reached or looked up by a process that loaded the hook was a door on this "
+          f"machine, and the Python starts counted ({expected}: {counted}) equal the loads of the hook ({loads}); "
+          f"the programs that are not Python are named above and are not watched. It does not mean that no "
+          f"Python process ran without the hook.")
     print("Not watched by this run: code that hides from the hook (it sees only what Python code reports; "
           "the tests themselves are not scanned), what a unit started by systemd-run runs, and the other "
           "run-time ways past it that are known and not built: the rows of tools/network_gaps.toml, named "
           "in the README.")
+    print("What this run cannot see, so that a Python process may have run without the hook under this line: "
+          + "; ".join(f"({k}) {w}" for k, w in enumerate(CANNOT_SEE, 1))
+          + ". Each is told in the README (section 'What Recursion connects to', the list 'what the whole-suite "
+          "run cannot see') and in row G22 of tools/network_gaps.toml.")
     return 0
 
 

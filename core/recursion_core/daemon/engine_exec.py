@@ -37,9 +37,11 @@ standard library and nothing from ``recursion_core``. Any failure exits 127 with
 running the engine.
 """
 import errno
+import fcntl
 import json
 import os
 import signal
+import socket
 import sys
 
 MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's write never blocks
@@ -54,8 +56,9 @@ NAMESPACES = (('user', 'CLONE_NEWUSER'), ('mnt', 'CLONE_NEWNS'), ('cgroup', 'CLO
 FORWARDED = ('SIGINT', 'SIGTERM', 'SIGHUP')
 # mount(2) flags from the kernel's ABI.
 MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 16384, 1 << 18
-# prctl(2) option from the kernel's ABI.
+# prctl(2) option and fcntl(2) command from the kernel's ABI.
 PR_SET_CHILD_SUBREAPER = 36
+F_SETOWN = getattr(fcntl, 'F_SETOWN', 8)
 
 
 def _read_frame(path):
@@ -189,8 +192,13 @@ def _line(fd):
     return data.decode('ascii', 'replace').strip()
 
 
-def _first(executable, argv, env, isolated, go_r, ready_w, status_w):
+def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover):
     """The run's first process: pid 1 of the run, or its child subreaper. Never returns."""
+    for name in FORWARDED:
+        # Never delivered here: the unit's stop reaches every process of the run itself, and this process
+        # must stay to adopt until the stop ends it. The main forwards what only it was sent.
+        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, _held())
     try:
         if _line(go_r) != 'go':  # the main read this process's start time (before /proc is replaced)
             os._exit(127)
@@ -207,44 +215,81 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w):
     if _line(go_r) != 'run':  # the main put this process on the report first
         os._exit(127)
     os.close(go_r)
-    engine = [0]
-
-    def forward(signum, _frame):
-        if engine[0]:
-            try:
-                os.kill(engine[0], signum)
-            except OSError:
-                pass
-    for name in FORWARDED:
-        # pid 1 of the run forwards; the subreaper ignores them, as the unit's stop already reaches
-        # every process the run left in the unit, and it must stay to adopt until the stop ends it.
-        signal.signal(getattr(signal, name), forward if isolated else signal.SIG_IGN)
     pid = os.fork()
     if pid == 0:
         try:
             for name in FORWARDED:
                 signal.signal(getattr(signal, name), signal.SIG_DFL)
             os.close(status_w)
+            handover.close()
             os.execve(executable, argv, env)
         except BaseException as exc:  # noqa: BLE001 - as in main(): the class only, then 127
             sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
         os._exit(127)
-    engine[0] = pid
+    try:
+        engine = os.pidfd_open(pid)
+        socket.send_fds(handover, [b'e'], [engine])  # the main forwards to the engine by this pidfd
+        os.close(engine)
+    except OSError:
+        pass  # the main then forwards nothing; the unit's stop still reaches the engine
+    handover.close()
     while True:
         try:
             child, status = os.wait()
         except ChildProcessError:
             break  # no child left: nothing of the run lives but this process
         if child == pid and status_w is not None:
-            engine[0] = 0
             os.write(status_w, b'%d\n' % status)
             os.close(status_w)
             status_w = None
     os._exit(0)
 
 
+def _forwarded():
+    return {getattr(signal, name) for name in FORWARDED}
+
+
+def _held():
+    """What the main holds and takes with sigwaitinfo: FORWARDED, and SIGIO from its status pipe."""
+    return _forwarded() | {signal.SIGIO}
+
+
+def _wait_status(status_r, engine, manager):
+    """The engine's status line, or '' when the first process ended first. Meanwhile each of FORWARDED
+    that this process is sent goes on to the engine, unless the unit's manager sent it: under
+    KillMode=control-group the manager signals every process of the unit itself, so the engine already
+    has its own. One interrupt reaches the run either way. One thread only: a process that unshared a
+    pid namespace cannot start another."""
+    os.set_blocking(status_r, False)
+    fcntl.fcntl(status_r, F_SETOWN, os.getpid())
+    fcntl.fcntl(status_r, fcntl.F_SETFL, fcntl.fcntl(status_r, fcntl.F_GETFL) | os.O_ASYNC)
+    data = b''
+    while True:
+        try:
+            chunk = os.read(status_r, 64)
+        except BlockingIOError:
+            chunk = None
+        if chunk == b'':
+            return ''
+        if chunk:
+            data += chunk
+            if data.endswith(b'\n'):
+                return data.decode('ascii', 'replace').strip()
+            continue
+        info = signal.sigwaitinfo(_held())
+        if info.si_signo == signal.SIGIO or engine is None or info.si_pid == manager:
+            continue
+        try:
+            signal.pidfd_send_signal(engine, info.si_signo)
+        except OSError:
+            pass
+
+
 def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     """Start the run under its first process. Exits with the engine's status; never returns."""
+    manager = os.getppid()  # the unit's manager started this process
+    # Held from here on (and inherited by the first process, which ignores them): one forwarder takes them.
+    signal.pthread_sigmask(signal.SIG_BLOCK, _held())
     report = os.open(report_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     if isolated:
         refusal = enter_namespaces(unshare, probe)
@@ -256,19 +301,19 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     go_r, go_w = os.pipe()
     ready_r, ready_w = os.pipe()
     status_r, status_w = os.pipe()
+    handover, handover_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     first = os.fork()
     if first == 0:
         for fd in (report, go_w, ready_r, status_r):
             os.close(fd)
+        handover.close()
         try:
-            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w)
+            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w, handover_child)
         finally:
             os._exit(127)
     for fd in (go_r, ready_w, status_w):
         os.close(fd)
-    for name in FORWARDED:
-        # The unit's stop reaches every process of the run; this process waits for the engine's status.
-        signal.signal(getattr(signal, name), signal.SIG_IGN)
+    handover_child.close()
     with open('/proc/%d/stat' % first) as f:
         stat = f.read()
     start = stat[stat.rindex(')') + 2:].split()[19]
@@ -283,14 +328,20 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     os.close(report)
     os.write(go_w, b'run\n')
     os.close(go_w)
-    line = _line(status_r)
+    try:
+        _, fds, _, _ = socket.recv_fds(handover, 1, 1)
+    except OSError:
+        fds = []
+    handover.close()
+    line = _wait_status(status_r, fds[0] if fds else None, manager)
     if not line.isdigit():
         os._exit(127)  # the first process ended before the engine did
     status = int(line)
     if os.WIFSIGNALED(status):
         signum = os.WTERMSIG(status)
         signal.signal(signum, signal.SIG_DFL)
-        os.kill(os.getpid(), signum)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+        signal.raise_signal(signum)
     os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 127)
 
 

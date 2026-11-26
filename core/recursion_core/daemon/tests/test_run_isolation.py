@@ -362,5 +362,116 @@ class LiveRunIsolationTest(unittest.TestCase):
         self.assertEqual(self.stop(group), (EMPTY, False))
 
 
+# Test values (named under 'Figures'): how long the tool stand-in sleeps, and how long its cleanup takes.
+FORWARD_TOOL_LIFE_S = 8
+FORWARD_CLEANUP_S = 0.5
+
+TOOL = r"""
+import signal, sys, time
+log = sys.argv[1]
+def note(s):
+    with open(log, "a") as f:
+        f.write(s + "\n")
+n = [0]
+default = signal.getsignal(signal.SIGINT)
+def count(signum, frame):
+    n[0] += 1
+    note("sigint %%d" %% n[0])
+    default(signum, frame)
+signal.signal(signal.SIGINT, count)
+note("ready")
+try:
+    time.sleep(%(life)d)
+    note("slept through")
+except KeyboardInterrupt:
+    note("cleanup start")
+    try:
+        time.sleep(%(cleanup)s)  # a tool writing its state down after the first interrupt
+        note("cleanup done")
+    except KeyboardInterrupt:
+        note("cleanup cut off")
+"""
+
+MANAGER = r"""
+import os, signal, subprocess, sys
+# Stands in for the unit's manager: starts engine_exec as its child and, on SIGUSR1, sends SIGINT to every
+# pid in the file it was given, as a stop under KillMode=control-group does.
+pids, argv = sys.argv[1], sys.argv[2:]
+def stop(*_):
+    for pid in open(pids).read().split():
+        try:
+            os.kill(int(pid), signal.SIGINT)
+        except OSError:
+            pass
+signal.signal(signal.SIGUSR1, stop)
+sys.exit(subprocess.Popen(argv).wait())
+"""
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the first process is Linux')
+class OneInterruptTest(unittest.TestCase):
+    """At the process level, no unit: every process is this case's own and ends by itself."""
+
+    def launch(self, isolated):
+        tmp = Path(tempfile.mkdtemp(prefix='rc-forward-'))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / 'tool.py').write_text(TOOL % {'life': FORWARD_TOOL_LIFE_S, 'cleanup': FORWARD_CLEANUP_S})
+        (tmp / 'manager.py').write_text(MANAGER)
+        self.log, self.pids = tmp / 'log', tmp / 'pids'
+        fds = []
+        for name in ('env.fifo', engine_exec.REPORT_FIFO):
+            os.mkfifo(tmp / name, 0o600)
+            fds.append(os.open(tmp / name, os.O_RDWR | os.O_NONBLOCK))
+            self.addCleanup(os.close, fds[-1])
+        payload = json.dumps({'PATH': '/usr/bin:/bin'}).encode()
+        os.write(fds[0], (engine_exec.ISOLATED_MARK if isolated else b'') + b'%d\n' % len(payload) + payload)
+        self.manager = subprocess.Popen([sys.executable, '-I', '-S', str(tmp / 'manager.py'), str(self.pids),
+                                         sys.executable, '-I', '-S', engine_exec.__file__, str(tmp / 'env.fifo'), '--',
+                                         sys.executable, '-I', '-S', str(tmp / 'tool.py'), str(self.log)])
+        self.addCleanup(lambda: (self.manager.poll() is None and self.manager.kill(), self.manager.wait(10)))
+        deadline = time.monotonic() + STANDIN_LIFE_S
+        report = b''
+        while not report.endswith(b'\n') and time.monotonic() < deadline:
+            try:
+                report += os.read(fds[1], 128)
+            except BlockingIOError:
+                time.sleep(0.02)
+        while (not self.log.exists() or 'ready' not in self.log.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        first = int(report.split()[1])
+        main = daemon_module.proc_children(self.manager.pid)[0]
+        engine = daemon_module.proc_children(first)[0]
+        return main, first, engine
+
+    def notes(self):
+        self.assertEqual(self.manager.wait(STANDIN_LIFE_S), 0)  # the tool's own end after its cleanup
+        return [line for line in self.log.read_text().splitlines() if line != 'ready']
+
+    def one_interrupt_under_a_stop_of_the_whole_unit(self, isolated):
+        main, first, engine = self.launch(isolated)
+        self.pids.write_text('%d %d %d' % (main, first, engine))
+        self.manager.send_signal(signal.SIGUSR1)
+        self.assertEqual(self.notes(), ['sigint 1', 'cleanup start', 'cleanup done'])
+
+    def an_interrupt_to_the_main_alone_reaches_the_engine(self, isolated):
+        main, _, _ = self.launch(isolated)
+        os.kill(main, signal.SIGINT)  # this case is not the manager that started the main
+        self.assertEqual(self.notes(), ['sigint 1', 'cleanup start', 'cleanup done'])
+
+    def test_unit_only_a_stop_of_the_whole_unit_gives_the_engine_one_interrupt(self):
+        self.one_interrupt_under_a_stop_of_the_whole_unit(False)
+
+    def test_unit_only_an_interrupt_to_the_main_alone_is_forwarded(self):
+        self.an_interrupt_to_the_main_alone_reaches_the_engine(False)
+
+    @unittest.skipUnless(LIVE, 'namespaces: set RECURSION_RUN_ISOLATION_CELLS=1 where unprivileged namespaces work')
+    def test_namespaces_a_stop_of_the_whole_unit_gives_the_engine_one_interrupt(self):
+        self.one_interrupt_under_a_stop_of_the_whole_unit(True)
+
+    @unittest.skipUnless(LIVE, 'namespaces: set RECURSION_RUN_ISOLATION_CELLS=1 where unprivileged namespaces work')
+    def test_namespaces_an_interrupt_to_the_main_alone_is_forwarded(self):
+        self.an_interrupt_to_the_main_alone_reaches_the_engine(True)
+
+
 if __name__ == '__main__':
     unittest.main()

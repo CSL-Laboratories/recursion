@@ -8,9 +8,12 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -560,8 +563,11 @@ class StrictAreaTests(unittest.TestCase):
     def area(self, *prefixes: str, expected_skip=()):
         return ci_gate_area("area 892", prefixes, expected_skip)
 
-    def run_gate(self, files: dict[str, str], areas) -> str:
-        """Run run_suite on a temporary repository; return what the gate printed."""
+    def run_gate(self, files: dict[str, str], areas, contract=()) -> str:
+        """Run run_suite on a temporary repository; return what the gate printed.
+
+        contract: the single-file programs the contract road hands the gate (none by default).
+        """
         write(self.repo / "tools" / "test_ci_gate.py", self.PASSING_GATE_TEST)
         for rel, text in files.items():
             write(self.repo / rel, text)
@@ -572,7 +578,7 @@ class StrictAreaTests(unittest.TestCase):
         ), mock.patch.object(ci_gate, "run_lightweight"), mock.patch.object(
             ci_gate, "byte_compile"
         ), mock.patch.object(ci_gate, "suite_test_files", return_value=tests), mock.patch.object(
-            ci_gate, "contract_programs", return_value=[]
+            ci_gate, "contract_programs", return_value=list(contract)
         ), contextlib.redirect_stdout(out):
             try:
                 ci_gate.run_suite()
@@ -921,6 +927,151 @@ class StrictAreaTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             self.run_gate({self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED, silent: "import os\nos._exit(0)\n"}, areas)
         self.assertIn(f"could not count the tests of {silent}: it wrote no counts", str(raised.exception))
+
+    def test_k1_skipped_subtests_of_one_file_cannot_cancel_the_tests_another_file_ran(self) -> None:
+        two_ran = (
+            "import unittest\n"
+            "class Ran(unittest.TestCase):\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    def test_b(self):\n"
+            "        pass\n"
+        )
+        three_skipped_subtests = (
+            "import unittest\n"
+            "class Cases(unittest.TestCase):\n"
+            "    def test_three_cases(self):\n"
+            "        for case in range(3):\n"
+            "            with self.subTest(case=case):\n"
+            "                self.skipTest('no service manager')\n"
+        )
+        ran_file = "core/area_892/tests/test_a_ran.py"
+        subtests_file = "core/area_892/tests/test_b_subtests.py"
+        areas = (self.area("core/area_892/tests/"),)
+        printed = self.run_gate({ran_file: two_ran, subtests_file: three_skipped_subtests}, areas)
+        self.assertIn("STRICT area 'area 892': 2 of 3 tests ran (3 skipped) in 2 file(s)", printed)
+        counts = ci_gate.run_test_file(subtests_file, root=self.repo, count=True)
+        self.assertEqual(
+            (counts.collected, counts.run, counts.skipped, counts.skipped_run, counts.executed),
+            (1, 1, 3, 3, 0),
+        )
+
+    # Seconds the counted road is handed for a file that never ends, in the time-limit test.
+    HANG_LIMIT_SECONDS = 2
+    # Seconds the time-limit test waits past that limit before it calls the limit lost.
+    HANG_GRACE_SECONDS = 20
+
+    def test_k1_a_counted_file_that_never_ends_is_ended_at_its_limit_and_fails_the_gate(self) -> None:
+        pid_file = self.repo / "never_ends.pid"
+        never_ends = (
+            "import os, time, unittest\n"
+            "class Hangs(unittest.TestCase):\n"
+            "    def test_never_ends(self):\n"
+            f"        with open({str(pid_file)!r}, 'w') as handle:\n"
+            "            handle.write(str(os.getpid()))\n"
+            "        while True:\n"
+            "            time.sleep(1)\n"
+        )
+        write(self.repo / self.AREA_FILE, never_ends)
+        for count in (True, False):
+            with self.subTest(counted=count):
+                pid_file.unlink(missing_ok=True)
+                outcome: dict[str, object] = {}
+
+                def gate() -> None:
+                    try:
+                        ci_gate.run_test_file(
+                            self.AREA_FILE, root=self.repo, timeout=self.HANG_LIMIT_SECONDS, count=count
+                        )
+                    except BaseException as exc:  # the gate's failure is what this test reads
+                        outcome["error"] = exc
+
+                thread = threading.Thread(target=gate, daemon=True)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    thread.start()
+                    thread.join(self.HANG_LIMIT_SECONDS + self.HANG_GRACE_SECONDS)
+                    if thread.is_alive():
+                        if pid_file.exists():
+                            os.kill(int(pid_file.read_text()), signal.SIGTERM)
+                        thread.join(self.HANG_GRACE_SECONDS)
+                        self.fail("the gate did not end a test file that never ends at its time limit")
+                error = outcome.get("error")
+                self.assertIsInstance(error, SystemExit, repr(error))
+                words = str(error)
+                self.assertIn(
+                    f"gate failed: unittest {self.AREA_FILE} did not end within "
+                    f"{self.HANG_LIMIT_SECONDS} seconds and was stopped",
+                    words,
+                )
+                self.assertIn("RUN_TIMEOUT", words)
+                self.assertTrue(pid_file.exists(), "the file never started")
+                if os.name == "posix":
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid_file.read_text()), 0)
+
+    def test_k1_the_counts_file_is_never_read_past_its_limit(self) -> None:
+        # The seam: read_counts opens the file through the name `open` of the gate module.
+        asked: list[object] = []
+        given: list[int] = []
+        real_open = open
+
+        class Watched:
+            def __init__(self, handle) -> None:
+                self.handle = handle
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc) -> None:
+                self.handle.close()
+
+            def read(self, size=-1):
+                asked.append(size)
+                data = self.handle.read(size)
+                given.append(len(data))
+                return data
+
+        def watched_open(*args, **kwargs):
+            return Watched(real_open(*args, **kwargs))
+
+        limit = ci_gate.COUNTS_FILE_MAX_BYTES
+        line = json.dumps(self.COUNTS_LINE)
+        huge = self.counts_file(line + " " * (limit * 16) + "\n")
+        self.assertGreater(huge.stat().st_size, limit * 16)
+        with mock.patch.object(ci_gate, "open", watched_open, create=True):
+            counts = ci_gate.read_counts(huge)
+        self.assertIn("longer than COUNTS_FILE_MAX_BYTES", counts.error)
+        self.assertTrue(asked, "the counts file was not read through the seam")
+        self.assertLessEqual(sum(given), limit + 1)
+        for size in asked:
+            self.assertIsInstance(size, int)
+            self.assertTrue(0 <= size <= limit + 1, size)
+        asked.clear()
+        given.clear()
+        with mock.patch.object(ci_gate, "open", watched_open, create=True):
+            counts = ci_gate.read_counts(self.counts_file(line + "\n"))
+        self.assertEqual((counts.error, counts.collected, counts.executed), ("", 2, 1))
+        self.assertLessEqual(sum(given), limit + 1)
+
+    def test_k1_a_file_entry_of_the_table_takes_that_file_only(self) -> None:
+        entry = "core/area_892/tests/test_signed.py"
+        tests = [entry, "core/area_892/tests/test_signed.py/test_inner.py", "core/area_892/tests/test_signed_more.py"]
+        areas = (self.area(entry), self.area_named("folder 892", "core/area_892/tests/"))
+        files = ci_gate.strict_area_files(tests, areas)
+        self.assertEqual(files["area 892"], [entry])
+        self.assertEqual(files["folder 892"], tests)
+
+    def area_named(self, name: str, *prefixes: str):
+        return ci_gate_area(name, prefixes, ())
+
+    def test_k1_a_strict_file_on_the_road_of_the_contract_programs_is_counted(self) -> None:
+        rel = f"scripts/tests/v3/{ci_gate.M1_AREAS[0]}/test_strict_892.py"
+        self.assertNotIn((rel,), ci_gate.extra_suite_programs(["tools/test_ci_gate.py", rel]))
+        areas = (self.area(rel),)
+        printed = self.run_gate({rel: self.ONE_RUN_ONE_SKIPPED}, areas, contract=[(rel,)])
+        self.assertIn(f"RUN unittest {rel} (counted: STRICT area)", printed)
+        self.assertIn("STRICT area 'area 892': 1 of 2 tests ran (1 skipped) in 1 file(s)", printed)
+        self.assertIn("CI_GATE_PASS", printed)
 
     STRICT_KINDS = {
         "the breaker": (

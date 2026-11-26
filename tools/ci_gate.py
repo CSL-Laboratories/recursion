@@ -451,28 +451,22 @@ def run_test_file(
         )
     if not count:
         print(f"RUN {display}", flush=True)
-        result = subprocess.run(
-            [sys.executable, "-X", "utf8", "-B", *cmd],
-            cwd=base,
-            timeout=timeout,
-            check=False,
-            env=env,
-        )
+        result = _run_bounded(display, [sys.executable, "-X", "utf8", "-B", *cmd], base, timeout, env)
         if result.returncode:
             raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
         return None
     with tempfile.TemporaryDirectory(prefix="ci-gate-counts-") as scratch:
         counts_path = Path(scratch) / "counts.json"
         print(f"RUN {display} (counted: STRICT area)", flush=True)
-        result = subprocess.run(
+        result = _run_bounded(
+            display,
             [
                 sys.executable, "-X", "utf8", "-B", *cmd,
                 str(counts_path), counted_module_name(rel, base),
             ],
-            cwd=base,
-            timeout=timeout,
-            check=False,
-            env=env,
+            base,
+            timeout,
+            env,
         )
         counts = read_counts(counts_path)
     if result.returncode:
@@ -486,6 +480,20 @@ def run_test_file(
             )
         raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
     return counts
+
+
+def _run_bounded(
+    display: str, args: list[str], cwd: Path, timeout: int, env: dict[str, str] | None
+) -> subprocess.CompletedProcess:
+    """Run one test file; a file that outlasts its time limit is ended and fails the gate."""
+    try:
+        return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
+    except subprocess.TimeoutExpired:
+        raise SystemExit(
+            f"gate failed: {display} did not end within {timeout} seconds and was stopped "
+            "(the limit is RUN_TIMEOUT in tools/ci_gate.py). Look for a test that waits for "
+            "something that never comes: a process, a socket, a lock or input."
+        ) from None
 
 
 def counted_module_name(rel: str, root: Path | None = None) -> str:

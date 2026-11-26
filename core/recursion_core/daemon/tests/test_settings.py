@@ -12,6 +12,7 @@ import contextlib
 import functools
 import inspect
 import io
+import itertools
 import json
 import logging
 import math
@@ -1111,6 +1112,31 @@ def _past(row: settings.Setting, edge: int | float, way: int) -> int | float:
     return math.nextafter(float(edge), way * math.inf)
 
 
+def _rules_of(name: str) -> list:
+    """The declared rules between rows (``settings.TOGETHER``) that bind the row ``name``; empty for most rows."""
+    return [rule for rule in settings.TOGETHER if name in rule.names]
+
+
+def _fitting(row: settings.Setting, value: object) -> dict:
+    """Values for the other rows bound to ``row`` by a declared rule, so that ``row`` at ``value`` fits with them.
+    Empty where every rule holds with the others at their defaults, and always for a row that no rule binds."""
+    chosen: dict = {}
+    for rule in _rules_of(row.name):
+        others = [settings.DECLARED[name] for name in rule.names if name != row.name]
+        tries = [[other.default, *(edge for edge in (other.floor, other.ceiling) if edge is not None)]
+                 for other in others]
+        for values in itertools.product(*tries):  # the defaults first, so a rule that holds as it is adds nothing
+            found = {**{n: settings.DECLARED[n].default for n in rule.names}, **chosen,
+                     **{other.name: v for other, v in zip(others, values)}, row.name: value}
+            if rule.holds(found):
+                chosen.update({other.name: v for other, v in zip(others, values) if v != other.default})
+                break
+        else:
+            raise AssertionError(f"no values of {', '.join(o.name for o in others)} let {row.name} = "
+                                 f"{settings._shown(value)} fit the rule {rule.says!r}; give the rule values that fit")
+    return chosen
+
+
 def _row_faults(row: settings.Setting, names: list) -> list[str]:
     """What ``row`` lacks, in words that name the row, what it lacks and what to give it; empty for a whole row.
     ``names`` are the names of every row of the registry it belongs to."""
@@ -1164,7 +1190,8 @@ def _registry(case: unittest.TestCase, rows) -> None:
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
 class EveryRowOfTheRegistry(_Folder):
-    """Seven cases for each row of ``settings.SETTINGS``, each made from the row itself."""
+    """Seven cases for each row of ``settings.SETTINGS``, each made from the row itself, and an eighth for each row
+    that a declared rule binds to other rows (``settings.TOGETHER``)."""
 
     def read(self, text: str):
         self.put(text)
@@ -1225,13 +1252,43 @@ class EveryRowOfTheRegistry(_Folder):
                 edges += [(row.ceiling, True), (_past(row, row.ceiling, 1), False)]
             for value, taken in edges:
                 with self.subTest(row=row.name, value=value):
-                    loaded = self.read(f"version = 1\n{row.name} = {_toml(value)}\n")
+                    # A row bound to others by a declared rule is tried at its edge with them at values that fit.
+                    bound = "".join(f"{n} = {_toml(v)}\n" for n, v in _fitting(row, value).items()) if taken else ""
+                    loaded = self.read(f"version = 1\n{row.name} = {_toml(value)}\n{bound}")
                     found = (self.codes(loaded), loaded[row.name], loaded.values[row.name].source)
                     if taken:
                         self.assertEqual(([], value, settings.SOURCE_FILE), found)
                     else:
                         self.assertEqual(([settings.OUT_OF_RANGE], row.default, settings.SOURCE_DEFAULT), found)
                         self.assertIn(f"; allowed: {_allowed_words(row)}; ", loaded.notes[0].detail)
+
+    def test_every_row_bound_by_a_rule_is_refused_at_its_edge_alone_with_the_rules_words(self) -> None:
+        names = [row.name for row in settings.SETTINGS]
+        for rule in settings.TOGETHER:
+            with self.subTest(rule=rule.names):
+                self.assertEqual([], [n for n in rule.names if n not in names], "a rule names a row that is not "
+                                 "declared; name only rows of the registry")
+                self.assertEqual([], [n for n in rule.names if n not in rule.says], "the rule's words do not name "
+                                 "each row it binds; name them")
+            refused = 0
+            for name in rule.names:
+                row = settings.DECLARED[name]
+                for value in (row.floor, row.ceiling, _another_value(row)):
+                    found = {**{n: settings.DECLARED[n].default for n in rule.names}, name: value}
+                    if value is None or value == row.default or rule.holds(found):
+                        continue  # alone it fits: the edge case takes it
+                    refused += 1
+                    with self.subTest(row=name, value=value):
+                        loaded = self.read(f"version = 1\n{name} = {_toml(value)}\n")
+                        self.assertEqual([settings.DO_NOT_FIT], self.codes(loaded))
+                        self.assertEqual([(settings.DECLARED[n].default, settings.SOURCE_DEFAULT) for n in rule.names],
+                                         [(loaded[n], loaded.values[n].source) for n in rule.names])
+                        note = loaded.notes[0]
+                        self.assertTrue(note.warns)
+                        self.assertIn(f"{name} = {settings._shown(value)}", note.detail)
+                        self.assertIn(rule.says, note.detail)
+            self.assertTrue(refused, f"no edge of a row the rule {rule.says!r} binds breaks it alone, so no case "
+                                     "shows the rule refusing; give the rule a row whose edge breaks it")
 
     def test_every_rows_undeclared_neighbour_is_skipped_and_never_applied(self) -> None:
         for row in settings.SETTINGS:

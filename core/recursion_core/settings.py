@@ -27,8 +27,9 @@ The rules this module keeps:
   (``"plugin_host.gil_check" = ...``): it is never a second spelling of a setting. A value of the wrong type
   or outside its floor and ceiling keeps that setting's default, never a clamped value
   (``settings_value_out_of_range``). Each note names the key, the value found and what is allowed.
-  Rows that must hold together (``TOGETHER``) and do not keep their defaults, all of them
-  (``settings_values_do_not_fit``, a warning that names each row, its value and the rule).
+  Rows that must hold together (``TOGETHER``, declared beside the rows with the rule in a person's words) and
+  do not keep their defaults, all of them (``settings_values_do_not_fit``, a warning that names each row, its
+  value and the rule in those words).
 * SHOWN. ``python -m recursion_core.settings`` prints the file path and the values a daemon started
   from this environment would take, with their defaults, sources and any notes. It takes no argument
   and writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
@@ -66,6 +67,24 @@ EXIT_WARNED = 1      # the command's end when a note warns: a key, a table or th
 
 
 @dataclass(frozen=True)
+class Together:
+    """Rows bound by one rule: the parts may add up to at most the whole. ``says`` is the rule in the words a
+    person reads in the note when values in the file break it; it names every row it binds."""
+
+    whole: str
+    parts: tuple[str, ...]
+    says: str
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.whole, *self.parts)
+
+    def holds(self, values) -> bool:
+        """Whether ``values`` (each bound row's name to its value) keep the rule."""
+        return sum(values[name] for name in self.parts) <= values[self.whole]
+
+
+@dataclass(frozen=True)
 class Setting:
     """One declared setting: its dotted name, type, default, floor and ceiling (numbers only), and what it does."""
 
@@ -97,13 +116,13 @@ SETTINGS: tuple[Setting, ...] = (
             "at least 1.", floor=1),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
-# Rows whose values must hold together: the names, the test of their values, and the rule a note says. Values that
-# fail it are not used: each of those rows keeps its default.
-TOGETHER = (
-    (("daemon.stop_reserved_connections", "daemon.stop_reserved_local", "daemon.stop_reserved_per_peer"),
-     lambda total, local, per_peer: local + per_peer <= total,
-     "{1} plus {2} may be at most {0}, so that the share kept for this machine and one paired key's share both "
-     "fit"),
+# Rows whose values must hold together, each rule declared once here, in data, with its words. Values that break a
+# rule are not used: each row it binds keeps its default, and the note says the rule in these words.
+TOGETHER: tuple[Together, ...] = (
+    Together("daemon.stop_reserved_connections", ("daemon.stop_reserved_local", "daemon.stop_reserved_per_peer"),
+             "daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most "
+             "daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share "
+             "both fit"),
 )
 
 
@@ -291,15 +310,16 @@ def load(environ) -> Loaded:
                                             f"the default {_shown(row.default)} stays in force"))
         else:
             values[name] = Value(name, found, row.default, SOURCE_FILE)
-    for names, holds, rule in TOGETHER:
+    for rule in TOGETHER:
+        names = rule.names
         if not all(name in values for name in names) or all(values[n].source == SOURCE_DEFAULT for n in names):
             continue
         found = [values[n].value for n in names]
-        if holds(*found):
+        if rule.holds(dict(zip(names, found))):
             continue
         shown = ", ".join(f"{n} = {_shown(v)}" for n, v in zip(names, found))
         defaults = [_shown(DECLARED[n].default) for n in names]
-        notes.append(Note(DO_NOT_FIT, f"{shown} do not fit together: {rule.format(*names)}; the defaults "
+        notes.append(Note(DO_NOT_FIT, f"{shown} do not fit together: {rule.says}; the defaults "
                                       f"{', '.join(defaults[:-1])} and {defaults[-1]} stay in force; change the "
                                       "file so that they fit", warns=True))
         for n in names:

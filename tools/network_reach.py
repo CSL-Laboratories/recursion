@@ -409,15 +409,26 @@ class _Scanner(ast.NodeVisitor):
         self.findings.append(Finding("call", self.rel, self._fn(), dotted, how, getattr(node, "lineno", 0)))
 
     def _environment(self, env, dotted, node):
-        """True when the use of the process environment is a store (or the environment handed on to be stored)."""
+        """True when the use of the process environment is a store, also through an and/or or a branch of a
+        conditional expression (or the environment bound to a name, to be stored into). Not refused: the
+        environment handed on as an argument, or bound to a name through a conditional expression (a row of
+        tools/network_gaps.toml): shipped code does both."""
         parent = getattr(node, "_nr_parent", None)
         if dotted != env:
             return dotted[len(env) + 1:].split(".")[0] not in ENV_READS
         if isinstance(getattr(node, "ctx", None), (ast.Store, ast.Del)):
             return True
-        if isinstance(parent, ast.Subscript) and parent.value is node:
-            return isinstance(parent.ctx, (ast.Store, ast.Del))
-        return isinstance(parent, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)) and parent.value is node
+        # Through an and/or or a branch of a conditional expression the environment is still the object stored
+        # into: (os.environ or {})[name] = value and (os.environ if c else {}).update(...) are stores.
+        top, above = node, parent
+        while isinstance(above, ast.BoolOp) or (isinstance(above, ast.IfExp) and above.test is not top):
+            top, above = above, getattr(above, "_nr_parent", None)
+        if isinstance(above, ast.Subscript) and above.value is top:
+            return isinstance(above.ctx, (ast.Store, ast.Del))
+        if top is not node and isinstance(above, ast.Attribute) and above.value is top:
+            return above.attr not in ENV_READS
+        return top is node and isinstance(above, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)) \
+            and above.value is top
 
     def _taken(self, dotted, node):
         """Each name taken from a module along a dotted name: pinned by the module's row, private ones refused."""
@@ -610,6 +621,11 @@ class _Scanner(ast.NodeVisitor):
             self._construct("built-name", f".{node.attr}", node)
         dotted = self._dotted(node)
         if dotted is not None:
+            inner = node.value  # the inner attributes of a dotted name are not visited one by one
+            while isinstance(inner, ast.Attribute):
+                if inner.attr in BUILT_NAME_ATTRS:
+                    self._construct("built-name", f".{inner.attr}", inner)
+                inner = inner.value
             self._reference(dotted, node)
             return
         self.generic_visit(node)
@@ -631,7 +647,16 @@ class _Scanner(ast.NodeVisitor):
             return True
         if isinstance(parent, (ast.If, ast.While, ast.IfExp, ast.Assert)) and parent.test is node:
             return True
-        return isinstance(parent, ast.BoolOp) and isinstance(getattr(parent, "_nr_parent", None), (ast.If, ast.While, ast.IfExp, ast.Assert, ast.UnaryOp))
+        # Inside an and/or: only when that whole expression is itself the test (or under not), never a branch.
+        if isinstance(parent, ast.BoolOp):
+            top = parent
+            while isinstance(getattr(top, "_nr_parent", None), ast.BoolOp):
+                top = top._nr_parent
+            above = getattr(top, "_nr_parent", None)
+            if isinstance(above, ast.UnaryOp) and isinstance(above.op, ast.Not):
+                return True
+            return isinstance(above, (ast.If, ast.While, ast.IfExp, ast.Assert)) and above.test is top
+        return False
 
     def visit_Name(self, node):
         if not isinstance(node.ctx, ast.Load):
@@ -664,8 +689,15 @@ class _Scanner(ast.NodeVisitor):
                 self._construct("built-name", f"{func.id}(<object>, <a name decided at run time>)", node,
                                 ast.unparse(node))
             elif isinstance(receiver, ast.Name) and receiver.id in self.aliases:
-                # getattr(socket, "AF_UNIX", None): the same as the attribute written out.
-                self._reference(f"{self.aliases[receiver.id]}.{name.value}", node)
+                # getattr(socket, "AF_UNIX", None): the same as the attribute written out. When the result is a
+                # module it stands as a value wherever it is (getattr(os, "path").os is not written in place).
+                dotted = f"{self.aliases[receiver.id]}.{name.value}"
+                whole = _RESOLVER.path(dotted)
+                if func.id == "getattr" and len(whole) == len(dotted.split(".")) \
+                        and isinstance(whole[-1][1], type(sys)) and not self._presence_test(node):
+                    self._construct("built-name", f"module {dotted} (handed on as a value, from getattr)", node,
+                                    ast.unparse(node))
+                self._reference(dotted, node)
                 for extra in node.args[2:]:
                     self.visit(extra)
                 return

@@ -147,3 +147,10 @@ reason = "The whole-suite run prints NOT PROVEN on a clean checkout today."
 [[claim]]
 text = "only a real interpreter is taken for Python"
 reason = "Once said; an interpreter started by a program that is neither Python nor a launcher is not seen (row G19)."
+
+
+[[gap]]
+id = "environment-handed-on"
+proof = "static"
+words = "the process environment handed on as a value (an argument such as `f(os.environ)`, or a name bound to it through a conditional expression) and stored into there"
+reason = "The scan refuses a store into os.environ where it stands, also through an and-or expression or a branch of a conditional expression. Refusing it everywhere but a read would refuse seven places of the shipped code that hand os.environ on as an argument or bind it to a name through a conditional expression; that needs a change of product code first."

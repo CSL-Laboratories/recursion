@@ -52,7 +52,16 @@ Run the proof on your own machine:
   module anywhere under `core/` whatever its suffix, a compiled file with no source beside it, an
   extension module (machine code the scan cannot read), or a folder outside the package, named like
   a standard module or a listed module (the interpreter may import it in place of that module); a
-  change of a file it cannot parse (its row holds the file's digest).
+  change of a file it cannot parse (its row holds the file's digest). What this scan is: it finds the
+  kinds of call it knows and refuses them; it does not show that there is no other way. Hostile reads
+  have found ways past it; the three found most recently (a module reached by `getattr` and handed on,
+  a function's globals reached inside a name of the package itself, a module handed on through an
+  `and`/`or` expression) are refused now by a rule that ends their kind: a module may stand only where
+  an attribute is read from it in place, or as the whole test of an `if`, a `while`, a conditional
+  expression or an `assert`, under `not`, or in an `is None` test; every attribute of a dotted name is
+  checked. Until a check that does not read the source stands, take this scan as a tripwire for the
+  kinds it knows, not as proof that nothing else exists: run it, and read `tools/network_gaps.toml` for
+  the known ways it does not refuse.
 - `python3 core/tests/test_no_call_home_runtime.py` (Linux, CPython 3.12 or later) starts a daemon
   of its own in a temporary folder, leaves it idle, asks its status and stops it, while the
   interpreter's audit hook watches that it reaches no address and looks up no name; then it starts
@@ -86,7 +95,8 @@ What is proven, and what is not:
   checks what the first command checks and plants each refused kind, and the file of the second
   command) run in the hosted gate (CPython 3.12 on Linux). So a later change of a kind those tests
   plant (each kind is listed in `core/tests/test_network_reach.py`) goes red there; a way the scan
-  cannot see is not caught. Other ways past the proofs exist: the known ones that are not built are
+  cannot see is not caught: the scan is a tripwire for the kinds of call it knows, not a proof that
+  there is no other. Other ways past the proofs exist: the known ones that are not built are
   the rows of `tools/network_gaps.toml`, each with its reason, and each is named in the list below.
   There may be more. Five independent hostile reads of this proof each found a few new ways past it;
   each was shut or named; more may exist; the list of known ways is in tools/network_gaps.toml.
@@ -122,7 +132,7 @@ What is proven, and what is not:
   below. Not watched: code that hides from the hook. That run is not part of the hosted gate.
 - Known ways past the proofs, not built (the rows of `tools/network_gaps.toml`, with their reasons):
   - past the scan: builtins, a frame or a function's globals reached through an object's attributes
-    (`len.__self__`); a module of the package used as a path to what that module imports (`from
+    (`len.__self__`); the process environment handed on as a value (an argument such as `f(os.environ)`, or a name bound to it through a conditional expression) and stored into there; a module of the package used as a path to what that module imports (`from
     recursion_core.daemon.gui import socket`); a network method taken as a value (`c = s.connect`);
     a guarded place reached through an object of its class, or a place that takes its program from
     its caller; a name a module row allows is allowed in every file; and a file beside the scan's

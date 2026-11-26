@@ -114,6 +114,26 @@ if _dir:
             return answer
         except Exception:
             return None
+    def _places(argv, path, cwd):
+        """Every (PATH, folder) under which a launcher may look for the program it starts: the start's own, a
+        PATH= the launcher sets, the system's default search path (env -i, env -u PATH), and a folder the
+        launcher changes to (-C, --chdir, -w, --wd). A name alone does not hide a Python interpreter."""
+        paths, dirs = [path, None], [cwd]
+        words = []
+        for word in argv:
+            try:
+                words.append(os.fsdecode(word))
+            except Exception:
+                words.append("")
+        for k, word in enumerate(words):
+            if word.startswith("PATH="):
+                paths.append(word[5:])
+            for opt in ("--chdir=", "--wd=", "-C", "-w"):
+                if word.startswith(opt) and len(word) > len(opt):
+                    dirs.append(word[len(opt):])
+            if word in ("-C", "--chdir", "-w", "--wd") and k + 1 < len(words):
+                dirs.append(words[k + 1])
+        return [(p, d) for p in paths for d in dirs]
     def _hook(event, args):
         if event.startswith("ctypes."):
             if event in _once:
@@ -136,7 +156,8 @@ if _dir:
                 plain.append({"PATH": path,
                               "audit": (env.get("RECURSION_AUDIT_DIR") is not None) if hasattr(env, "get") else True,
                               "py_prog": _py(exe, path, cwd),
-                              "py_args": [k for k in range(1, min(len(argv), _MAX_ARGS)) if _py(argv[k], path, cwd)]
+                              "py_args": [k for k in range(1, min(len(argv), _MAX_ARGS))
+                                          if any(_py(argv[k], p, d) for p, d in _places(argv, path, cwd))]
                                           if _launcher(exe) else [],
                               "py_args_cut": bool(_launcher(exe) and len(argv) > _MAX_ARGS)})
             line = json.dumps([event, plain])

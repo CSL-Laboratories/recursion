@@ -403,6 +403,22 @@ class SuiteHookTests(unittest.TestCase):
         self.assertEqual(status, 1, out)
         self.assertIn("cannot be told", out)
 
+    def test_a_copy_of_the_interpreter_found_through_a_path_or_folder_a_launcher_sets_is_taken_for_python(self):
+        # A copy named sleep, found only under the PATH that env sets (or the folder unshare changes to), once
+        # ran without the hook while the audit printed PROVEN: the file was looked for under the start's PATH.
+        import shutil
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            copy = Path(name) / "sleep"
+            shutil.copyfile(os.path.realpath(sys.executable), copy)
+            os.chmod(copy, 0o700)
+            for argv in (["env", "PATH=" + name, "sleep", "-I", "-c", "pass"],
+                         ["unshare", "--wd", name, "./sleep", "-I", "-c", "pass"]):
+                with self.subTest(argv=argv[:2]):
+                    status, out = self._run("import subprocess; subprocess.run(%r)" % argv, "--allow-program", "sleep")
+                    self.assertEqual(status, 1, out)
+                    self.assertIn("does not load the audit hook", out)
+                    self.assertFalse([l for l in out.splitlines() if l.startswith("PROVEN")], out)
+
     def test_a_copy_of_the_interpreter_under_an_allowed_name_is_taken_for_python(self):
         import shutil
         with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:

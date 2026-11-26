@@ -137,6 +137,24 @@ CLOSURE_PLANTS = {
     "B20 breakpoint() calls what an environment variable names": (WARM, "new", "def go(u):\n    breakpoint(['cu' + 'rl', '-s', u])\n", "refused (interpreter-hook)", "warm.py"),
 }
 
+# Ways past the scan found by hostile reads after the closure reads, and one case per place the rule on module
+# values names. Each was refused by no rule before (H01 to H04, H09, H11, H12: no problem at all) and must now be
+# refused by the rule named in it.
+HOSTILE_PLANTS = {
+    "H01 a module from a literal getattr, bound to a name": (WARM, "new", "import os\ndef go(u):\n    m = getattr(os, 'path')\n    return m.os.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H02 a function's globals inside a name of the package itself": (WARM, "new", "from .. import routing as _r\ndef go(t):\n    return _r.__init__.__globals__.get('__builtins__').get('exec')(t)\n", "refused (built-name)", "warm.py"),
+    "H03 a module handed on through an and-or expression": (WARM, "new", "import os\ndef go(u):\n    m = (os and os) if True else None\n    return m.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H04 a store into the process environment through an and-or expression": (WARM, "new", "import os\ndef go(d):\n    (os.environ or {})['PYTHON' + 'PATH'] = d\n", "refused (interpreter-hook)", "warm.py"),
+    "H05 a module through a branch of a conditional expression": (WARM, "new", "import os\ndef go(u, c):\n    m = os if c else None\n    return m.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H06 a module as an argument": (WARM, "new", "import os\ndef _k(m, u):\n    return m.system(u)\ndef go(u):\n    return _k(os, " + C + ")\n", "refused (built-name)", "warm.py"),
+    "H07 a module through a return": (WARM, "new", "import os\ndef _m():\n    return os.path\ndef go(u):\n    return _m().os.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H08 a module in a container": (WARM, "new", "import os\ndef go(u):\n    return [os][0].system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H09 a module from a literal getattr, read in place": (WARM, "new", "import os\ndef go(u):\n    return getattr(os, 'path').os.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H10 a module as one side of an and-or expression": (WARM, "new", "import os\ndef go(u, x):\n    return (x or os).system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H11 the process environment through a branch, stored into": (WARM, "new", "import os\ndef go(d, c):\n    (os.environ if c else {})['PYTHON' + 'PATH'] = d\n", "refused (interpreter-hook)", "warm.py"),
+    "H12 the process environment through an and-or expression, a store method": (WARM, "new", "import os\ndef go(d):\n    (os.environ or {}).update({'LD_' + 'PRELOAD': d})\n", "refused (interpreter-hook)", "warm.py"),
+}
+
 
 def _copy_package(dst: Path) -> Path:
     shutil.copytree(ROOT / nr.PACKAGE, dst / nr.PACKAGE,
@@ -268,6 +286,24 @@ class StaticProofTests(unittest.TestCase):
                 _plant(root, rel, mode, body)
                 problems = nr.check(nr.scan(root), self.listing)
                 self.assertTrue(any(rule in p and where in p for p in problems), (name, rule, where, problems[:5]))
+
+    def test_every_way_a_hostile_read_got_past_the_scan_is_refused_by_its_rule(self):
+        self.assertEqual(len(HOSTILE_PLANTS), 12)
+        for name, (rel, mode, body, rule, where) in HOSTILE_PLANTS.items():
+            with self.subTest(plant=name), tempfile.TemporaryDirectory() as tmp:
+                root = _copy_package(Path(tmp))
+                _plant(root, rel, mode, body)
+                problems = nr.check(nr.scan(root), self.listing)
+                self.assertTrue(any(rule in p and where in p for p in problems), (name, rule, problems[:5]))
+
+    def test_a_module_only_tested_and_the_environment_only_read_are_not_refused(self):
+        body = ("import os\ndef go():\n    if os and not os.sep:\n        return None\n"
+                "    return ('HOME' in os.environ, os.environ['HOME'], os.environ.get('X'),\n"
+                "            (os.environ if go else {}).get('X'))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _copy_package(Path(tmp))
+            _plant(root, WARM, "new", body)
+            self.assertEqual([p for p in nr.check(nr.scan(root), self.listing) if "warm.py" in p], [])
 
     def test_a_compiled_file_that_is_its_source_is_not_refused(self):
         # The control of B08b and B08c: the interpreter's own compiled file of an unchanged source.

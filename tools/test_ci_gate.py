@@ -1079,6 +1079,115 @@ class StrictAreaTests(unittest.TestCase):
         self.assertIn("STRICT area 'area 892': 1 of 2 tests ran (1 skipped) in 1 file(s)", printed)
         self.assertIn("CI_GATE_PASS", printed)
 
+    def test_k1_a_counts_file_of_exactly_its_limit_is_read_and_one_byte_more_is_refused(self) -> None:
+        limit = ci_gate.COUNTS_FILE_MAX_BYTES
+        line = json.dumps(self.COUNTS_LINE)
+        exact = line + " " * (limit - len(line) - 1) + "\n"
+        self.assertEqual(len(exact.encode("utf-8")), limit)
+        counts = ci_gate.read_counts(self.counts_file(exact))
+        self.assertEqual((counts.error, counts.collected, counts.run, counts.executed), ("", 2, 2, 1))
+        one_more = line + " " * (limit - len(line)) + "\n"
+        self.assertEqual(len(one_more.encode("utf-8")), limit + 1)
+        counts = ci_gate.read_counts(self.counts_file(one_more))
+        self.assertIn(f"longer than COUNTS_FILE_MAX_BYTES ({limit} bytes)", counts.error)
+        self.assertEqual((counts.collected, counts.executed), (0, 0))
+
+    def test_k1_a_file_entry_whose_file_is_gone_fails_though_a_longer_name_begins_with_it(self) -> None:
+        longer = f"{self.AREA_FILE}.orig.py"
+        areas = (self.area(self.AREA_FILE),)
+        failures, report = ci_gate.check_strict_areas([longer], {}, platform="linux", areas=areas)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn(f"STRICT area 'area 892' has no test file under {self.AREA_FILE}, so", failures[0])
+        self.assertEqual(report, [])
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({longer: self.ONE_RUN_ONE_SKIPPED}, areas)
+        words = str(raised.exception)
+        self.assertIn(f"has no test file under {self.AREA_FILE}, so", words)
+        self.assertNotIn("CI_GATE_PASS", words)
+
+    def test_k1_a_counted_file_whose_tests_were_collected_but_none_ran_fails_with_its_exit(self) -> None:
+        cases = {
+            "setUpModule": (
+                "import unittest\n"
+                "def setUpModule():\n"
+                "    raise RuntimeError('the module could not be set up')\n"
+                "class Signed(unittest.TestCase):\n"
+                "    def test_a(self):\n"
+                "        pass\n"
+                "    def test_b(self):\n"
+                "        pass\n"
+            ),
+            "setUpClass": (
+                "import unittest\n"
+                "class Signed(unittest.TestCase):\n"
+                "    @classmethod\n"
+                "    def setUpClass(cls):\n"
+                "        raise RuntimeError('the class could not be set up')\n"
+                "    def test_a(self):\n"
+                "        pass\n"
+                "    def test_b(self):\n"
+                "        pass\n"
+            ),
+        }
+        for name, text in cases.items():
+            with self.subTest(failing=name):
+                write(self.repo / self.AREA_FILE, text)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+                words = str(raised.exception)
+                self.assertEqual(words, f"gate failed: unittest {self.AREA_FILE} (exit 1)")
+                self.assertNotIn("could not count", words)
+
+    def test_k1_the_failure_words_repeat_the_first_of_two_skip_reasons(self) -> None:
+        two_reasons = (
+            "import unittest\n"
+            "class Signed(unittest.TestCase):\n"
+            "    @unittest.skip('the first reason: no signing backend')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    @unittest.skip('the second reason: no service manager')\n"
+            "    def test_b(self):\n"
+            "        pass\n"
+        )
+        areas = (self.area("core/area_892/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: two_reasons}, areas)
+        words = str(raised.exception)
+        self.assertIn(f"{self.AREA_FILE}: 2 collected, 2 run, 2 skipped; first skip reason: the first reason", words)
+        self.assertNotIn("the second reason", words)
+
+    def test_k1_the_details_of_an_area_that_ran_nothing_give_collected_run_and_skipped_each_in_its_place(
+        self,
+    ) -> None:
+        # A class skipped whole (three tests collected, none started) and one test that skips
+        # itself: 4 collected, 1 run, 2 skipped, 0 ran; the three numbers differ.
+        text = (
+            "import unittest\n"
+            "class AWhole(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        raise unittest.SkipTest('no service manager')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    def test_b(self):\n"
+            "        pass\n"
+            "    def test_c(self):\n"
+            "        pass\n"
+            "class BOne(unittest.TestCase):\n"
+            "    def test_d(self):\n"
+            "        self.skipTest('no device')\n"
+        )
+        areas = (self.area("core/area_892/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: text}, areas)
+        words = str(raised.exception)
+        self.assertIn("STRICT area 'area 892' ran no test on", words)
+        self.assertIn(
+            f"\n  {self.AREA_FILE}: 4 collected, 1 run, 2 skipped; first skip reason: no service manager\n",
+            words,
+        )
+
     STRICT_KINDS = {
         "the breaker": (
             "core/recursion_core/daemon/tests/test_adv2_breaker.py",

@@ -59,8 +59,10 @@ FORBIDDEN_GITHUB_PATH = re.compile(
 # ---- shown form (begin) ----
 # This block is the same text in both scripts under .github/scripts; a test in
 # each of their test files compares the two copies, so they cannot drift.
-# Every text that leaves the run (a printed line, an exception's text, a body
-# posted to GitHub or Linear) passes the URLs it carries through shown_text.
+# Every foreign text that leaves the run (in a printed line, an exception's
+# text, a body posted to GitHub or Linear) passes shown_foreign: shown_text's
+# reading of its URLs, then the last gate. A text a script builds from its own
+# words and numbers with foreign values in it is made by said.
 SIGN_IN_HIDDEN = "<sign-in hidden>"
 VALUE_HIDDEN = "<hidden>"
 # The query keys these two scripts put into their own URLs, each with the exact
@@ -96,6 +98,60 @@ SHOWN_TEXT_CUT = (
     "the rest is withheld so that a long text cannot hold up the run; "
     "SHOWN_TEXT_LIMIT at the top of this script sets the length>"
 )
+# THE LAST GATE. A text these scripts did not build themselves (an
+# exception's words, a service's answer, a URL or a name that came from
+# outside) is read by shown_text and then passes last_gate: it is cut into
+# words at the space, the tab, the line feed and the carriage return only, and
+# a word is shown only if it has one of three shapes; any other word becomes
+# WORD_HIDDEN, which says how many characters were hidden and nothing of them.
+# The gate decides by the shape of what is shown, never by recognising what
+# to hide. The three shapes:
+#  (i) a plain word: ASCII letters and digits, with '-', '_' and '.' inside,
+#      and only the punctuation of prose at its two ends (_PROSE), at most
+#      SHOWN_WORD_LIMIT characters in all;
+#  (ii) a URL of a form these scripts build or write (SHOWN_URL_FORMS), with
+#      no sign-in, each path part at most SHOWN_WORD_LIMIT characters;
+#  (iii) a mark of these scripts: VALUE_HIDDEN, or WORD_HIDDEN itself.
+# SHOWN_WORD_LIMIT (int; default 30): the longest word the gate shows. A guess,
+# named as one: words of prose and the names these scripts print are shorter,
+# and a long run of letters and digits is what a token looks like (the tokens
+# GitHub and Linear issue run to 40 characters and more), so a longer word is
+# hidden. A secret of this length or less that stands alone as a plain word is
+# still shown: no shape can tell it from a word.
+SHOWN_WORD_LIMIT = 30
+# ANSWER_SHOWN_LIMIT (int; default 300): the most characters of a service's
+# error answer that are read after its hiding and shown with the HTTP status
+# (the figure these scripts have always used); a word the cut splits is left
+# out whole.
+ANSWER_SHOWN_LIMIT = 300
+WORD_HIDDEN = "<{count}-characters-hidden>"
+_WORD_HIDDEN_RE = re.compile(r"<[0-9]+-characters-hidden>")
+_PROSE = "[.,;:!?()\\[\\]'\"]"
+_PLAIN_WORD_RE = re.compile(_PROSE + "*[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?" + _PROSE + "*")
+_SHOWN_MEMBER = "(?:state=open|per_page=[0-9]+|page=[0-9]+)"
+# Each form with the place that builds or writes it (both scripts unless named):
+SHOWN_URL_FORMS = (
+    # GITHUB_API and the pages built from it: the open pull requests
+    # (?state=open&per_page=100&page=N), their reviews (?per_page=100&page=N)
+    # and a pull request in linear_pr_sync.py; graphql, user, an issue's
+    # comments and labels in stuck_thread_watch.py.
+    re.compile(
+        "https://api\\.github\\.com(?:/[A-Za-z0-9._-]+)*/?"
+        "(?:\\?" + _SHOWN_MEMBER + "(?:&" + _SHOWN_MEMBER + ")*)?"
+    ),
+    # LINEAR_API, the one Linear page both scripts call.
+    re.compile("https://api\\.linear\\.app/graphql"),
+    # A pull request's page, and a review comment's link with its discussion
+    # anchor, that the scripts write into their comments (comment_body;
+    # mediation_body and linear_description); GitHub's answer gives them.
+    re.compile("https://github\\.com(?:/[A-Za-z0-9._-]+)*/?(?:#discussion_r[0-9]+)?"),
+    # A Linear issue's page that stuck_thread_watch.py writes into its
+    # comment and its log (mediation_body, upsert_linear_rollup); Linear's
+    # answer gives it.
+    re.compile("https://linear\\.app(?:/[A-Za-z0-9._-]+)*/?"),
+)
+_URL_PART_RE = re.compile(r"[/?&=#]")
+_WORD_END_RE = re.compile(r"([ \t\n\r]+)")
 _SCHEME_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _SCHEME_CHARS = _SCHEME_LETTERS | frozenset("0123456789+.-")
 _SPACE_RE = re.compile(r"\s")
@@ -124,7 +180,13 @@ def shown_text(text: str, limit: int | None = None) -> str:
     comes back unchanged. Every search moves forward only, so the time grows
     with the length of the text.
     """
-    text = str(text)
+    hidden, note = _read(text, limit)
+    return hidden + note
+
+
+def _read(value: object, limit: int | None) -> tuple[str, str]:
+    """(the text cut to its limit and read by shown_text's rule, the cut's words)."""
+    text = str(value)
     bound = SHOWN_TEXT_LIMIT if limit is None else limit
     if bound is not None and bound < 0:
         raise ValueError(f"the limit of shown_text is a length and cannot be negative: {bound}")
@@ -132,7 +194,7 @@ def shown_text(text: str, limit: int | None = None) -> str:
     if bound is not None and len(text) > bound:
         note = SHOWN_TEXT_CUT.format(limit=bound, length=len(text))
         text = text[:bound]
-    return _ShownReading(text, cut=bool(note)).shown() + note
+    return _ShownReading(text, cut=bool(note)).shown(), note
 
 
 class _ShownReading:
@@ -294,11 +356,84 @@ def _shown_rest(rest: str) -> str:
     return path
 
 
+def last_gate(text: str) -> str:
+    """Show each word of an already hidden text only if it has a shown shape.
+
+    Words end at the space, the tab, the line feed and the carriage return
+    only; these stay as they are. Every other word becomes WORD_HIDDEN.
+    """
+    parts = _WORD_END_RE.split(text)
+    for index in range(0, len(parts), 2):
+        word = parts[index]
+        if word and not _shown_shape(word):
+            parts[index] = WORD_HIDDEN.format(count=len(word))
+    return "".join(parts)
+
+
+def _shown_shape(word: str) -> bool:
+    if word == VALUE_HIDDEN or _WORD_HIDDEN_RE.fullmatch(word):
+        return True
+    if len(word) <= SHOWN_WORD_LIMIT and _PLAIN_WORD_RE.fullmatch(word):
+        return True
+    if any(form.fullmatch(word) for form in SHOWN_URL_FORMS):
+        parts = _URL_PART_RE.split(word.partition("://")[2])
+        return all(len(part) <= SHOWN_WORD_LIMIT for part in parts)
+    return False
+
+
+def shown_foreign(value: object, limit: int | None = None, shown: int | None = None) -> str:
+    """A text these scripts did not build themselves, as it may leave the run.
+
+    The text is cut to limit (by default SHOWN_TEXT_LIMIT) before anything
+    else, read by shown_text's rule, cut to shown characters if shown is given
+    (a word the cut splits is left out whole), and then passes last_gate;
+    SHOWN_TEXT_CUT follows when the first cut was made.
+    """
+    hidden, note = _read(value, limit)
+    if shown is not None and len(hidden) > shown:
+        if _WORD_END_RE.match(hidden, shown):
+            hidden = hidden[:shown]
+        else:
+            hidden = hidden[: max(hidden.rfind(end, 0, shown) for end in " \t\n\r") + 1]
+    return last_gate(hidden) + note
+
+
+class Said(str):
+    """A text a script built itself, in which every foreign value has passed
+    shown_foreign; made by said, and shown as it is."""
+
+
+def said(template: str, *values: object) -> Said:
+    """Fill the script's own template ('{}' for each value) with values.
+
+    A whole number is shown in digits; a Said, or an exception made from one,
+    is the script's own and shown as it is; every other value is a foreign
+    text and passes shown_foreign.
+    """
+    parts: list[str] = []
+    for value in values:
+        if isinstance(value, int) and not isinstance(value, bool):
+            parts.append(str(value))
+        elif isinstance(value, Said):
+            parts.append(value)
+        elif isinstance(value, BaseException) and len(value.args) == 1 and isinstance(value.args[0], Said):
+            parts.append(value.args[0])
+        else:
+            parts.append(shown_foreign(value))
+    return Said(template.format(*parts))
+
+
+def shown_message(message: object) -> str:
+    """A message as notice and log print it: a Said as it is; any other text
+    is taken as foreign and passes shown_foreign whole."""
+    return message if isinstance(message, Said) else shown_foreign(message)
+
+
 def stopped(exc: BaseException) -> int:
     """Print an error nobody caught in its shown form and return the exit code 1."""
     print(
         f"::error::The run stopped on an error it did not expect: "
-        f"{type(exc).__name__}: {shown_text(exc)}. The full error and its "
+        f"{type(exc).__name__}: {said("{}", exc)}. The full error and its "
         "traceback are withheld because they may carry a sign-in; check the "
         "step's settings and the services' answers, then run it again.",
         flush=True,
@@ -308,11 +443,11 @@ def stopped(exc: BaseException) -> int:
 
 
 def notice(message: str) -> None:
-    print(f"::notice::{shown_text(message)}", flush=True)
+    print(f"::notice::{shown_message(message)}", flush=True)
 
 
 def log(message: str) -> None:
-    print(shown_text(message), flush=True)
+    print(shown_message(message), flush=True)
 
 
 def env_int(name: str, default: int) -> int:
@@ -328,7 +463,7 @@ def extract_csl_key(title: str) -> str:
 def csl_number(key: str) -> int:
     match = CSL_KEY_RE.search(key or "")
     if not match:
-        raise ValueError(f"not a CSL key: {key!r}")
+        raise ValueError(said("not a CSL key: {}", repr(key)))
     return int(match.group(1))
 
 
@@ -483,7 +618,7 @@ def comment_body(pull: PullSnapshot, cfg: Config) -> str:
         f"{marker}\n"
         f"{LINEAR_FIRST}\n\n"
         f"## GitHub PR {repo_short_name(cfg.repo)}#{pull.number}\n\n"
-        f"- **PR:** {shown_text(pull.url)}\n"
+        f"- **PR:** {shown_foreign(pull.url)}\n"
         f"- **Author:** {pull.author or '(unknown)'}\n"
         f"- **Status:** {status}\n"
         f"- **Mergeable:** `{mergeable}`\n"
@@ -508,13 +643,16 @@ class GitHubClient:
         self._mergeable_deadline_s = MERGEABLE_DEADLINE_S
 
     def _request(self, url: str, *, method: str = "GET", timeout: float = 60) -> Any:
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.netloc != "api.github.com":
-            raise RuntimeError(shown_text(f"{REFUSED_URL_WORDS} {url}"))
+        try:
+            parsed = urlparse(url)
+        except ValueError:  # its own words would carry the URL unread
+            parsed = None
+        if parsed is None or parsed.scheme != "https" or parsed.netloc != "api.github.com":
+            raise RuntimeError(Said(shown_foreign(f"{REFUSED_URL_WORDS} {url}"))) from None
         if FORBIDDEN_GITHUB_PATH.search(parsed.path):
-            raise RuntimeError("refusing GitHub merge/resolve endpoint")
+            raise RuntimeError(said("refusing GitHub merge/resolve endpoint"))
         if method != "GET":
-            raise RuntimeError(f"refusing GitHub method {method}")
+            raise RuntimeError(said("refusing GitHub method {}", method))
         headers = {
             "Accept": "application/vnd.github+json",
             "Authorization": f"Bearer {self.cfg.github_token}",
@@ -526,9 +664,10 @@ class GitHubClient:
             with self._opener(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            # Shown before the cut: a cut inside a sign-in could drop its '@'.
-            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
-            raise RuntimeError(f"GitHub HTTP {exc.code} on {parsed.path}: {detail}") from exc
+            # Cut after the reading (a cut inside a sign-in could drop its '@')
+            # and before the last gate, so that only whole words are shown.
+            detail = Said(shown_foreign(exc.read().decode("utf-8", errors="replace"), shown=ANSWER_SHOWN_LIMIT))
+            raise RuntimeError(said("GitHub HTTP {} on {}: {}", exc.code, parsed.path, detail)) from exc
         return json.loads(body) if body else {}
 
     def list_open_pr_numbers(self) -> list[int]:
@@ -647,7 +786,7 @@ class GitHubClient:
             try:
                 data = self._request(self._pr_url(out[index].number), timeout=timeout)
             except Exception as exc:  # noqa: BLE001 — keep refreshing later PRs
-                notice(f"PR #{out[index].number} mergeable refresh skipped: {exc}")
+                notice(said("PR #{} mergeable refresh skipped: {}", out[index].number, exc))
                 continue
             if not isinstance(data, dict) or not data.get("number"):
                 continue
@@ -668,7 +807,7 @@ class LinearClient:
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.cfg.linear_api_key:
-            raise RuntimeError("LINEAR_API_KEY missing")
+            raise RuntimeError(said("LINEAR_API_KEY missing"))
         payload = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
         req = urllib.request.Request(
             LINEAR_API,
@@ -684,12 +823,13 @@ class LinearClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            # Shown before the cut: a cut inside a sign-in could drop its '@'.
-            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
-            raise RuntimeError(f"Linear HTTP {exc.code}: {detail}") from exc
+            # Cut after the reading (a cut inside a sign-in could drop its '@')
+            # and before the last gate, so that only whole words are shown.
+            detail = Said(shown_foreign(exc.read().decode("utf-8", errors="replace"), shown=ANSWER_SHOWN_LIMIT))
+            raise RuntimeError(said("Linear HTTP {}: {}", exc.code, detail)) from exc
         data = json.loads(body) if body else {}
         if data.get("errors"):
-            raise RuntimeError(f"Linear GraphQL errors: {shown_text(repr(data['errors']))}")
+            raise RuntimeError(said("Linear GraphQL errors: {}", repr(data['errors'])))
         return data.get("data") or {}
 
     def resolve_issue(self, key: str) -> str:
@@ -706,7 +846,7 @@ class LinearClient:
         )
         nodes = ((data.get("issues") or {}).get("nodes")) or []
         if not nodes:
-            raise RuntimeError(f"Linear issue {key} not found")
+            raise RuntimeError(said("Linear issue {} not found", key))
         return str(nodes[0]["id"])
 
     def list_comments(self, issue_id: str) -> list[dict[str, str]]:
@@ -757,7 +897,7 @@ class LinearClient:
             {"input": {"issueId": issue_id, "body": body}},
         )
         if not ((data.get("commentCreate") or {}).get("success")):
-            raise RuntimeError("Linear commentCreate failed")
+            raise RuntimeError(said("Linear commentCreate failed"))
 
     def update_comment(self, comment_id: str, body: str) -> None:
         if self.cfg.dry_run:
@@ -775,7 +915,7 @@ class LinearClient:
             {"id": comment_id, "input": {"body": body}},
         )
         if not ((data.get("commentUpdate") or {}).get("success")):
-            raise RuntimeError("Linear commentUpdate failed")
+            raise RuntimeError(said("Linear commentUpdate failed"))
 
 
 def upsert_comment(linear: LinearClient, issue_id: str, marker: str, body: str) -> str:
@@ -789,16 +929,16 @@ def upsert_comment(linear: LinearClient, issue_id: str, marker: str, body: str) 
 
 def sync_pull(pull: PullSnapshot, cfg: Config, linear: LinearClient) -> str:
     if pull.head_repo.casefold() != cfg.repo.casefold():
-        log(f"skip PR #{pull.number}: fork head")
+        log(said("skip PR #{}: fork head", pull.number))
         return "skipped-fork"
     key = extract_csl_key(pull.title)
     if not key:
-        log(f"skip PR #{pull.number}: no CSL key in title")
+        log(said("skip PR #{}: no CSL key in title", pull.number))
         return "skipped-no-key"
     marker = sync_marker(cfg.repo, pull.number)
     issue_id = linear.resolve_issue(key)
     action = upsert_comment(linear, issue_id, marker, comment_body(pull, cfg))
-    log(f"{action} Linear comment on {key} for PR #{pull.number}")
+    log(said("{} Linear comment on {} for PR #{}", action, key, pull.number))
     return action
 
 
@@ -814,11 +954,11 @@ def scan(cfg: Config, github: GitHubClient, linear: LinearClient | None) -> int:
         try:
             pull = github.load_pull(number, wait=False)
             if pull is None:
-                notice(f"PR #{number} not found")
+                notice(said("PR #{} not found", number))
                 continue
             loaded.append(pull)
         except Exception as exc:  # noqa: BLE001 — keep refreshing later PRs
-            notice(f"PR #{number} load skipped: {exc}")
+            notice(said("PR #{} load skipped: {}", number, exc))
             continue
     settle = getattr(github, "settle_mergeable", None)
     if callable(settle) and loaded:
@@ -827,11 +967,11 @@ def scan(cfg: Config, github: GitHubClient, linear: LinearClient | None) -> int:
         try:
             result = sync_pull(pull, cfg, linear)
         except Exception as exc:  # noqa: BLE001 — keep refreshing later PRs
-            notice(f"PR #{pull.number} sync skipped: {exc}")
+            notice(said("PR #{} sync skipped: {}", pull.number, exc))
             continue
         if result in {"created", "updated"}:
             synced += 1
-    log(f"linear-pr-sync: synced={synced}")
+    log(said("linear-pr-sync: synced={}", synced))
     return 0
 
 

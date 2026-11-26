@@ -854,7 +854,7 @@ class ShownFormTests(unittest.TestCase):
         mod.sync_pull(pull(url=FAKE_SIGN_IN_URL), cfg(), linear)
         body = linear.comments["issue-uuid-87"][0]["body"]
         self.assert_none_of(body, *FAKE_SECRETS)
-        self.assertIn("https://<sign-in hidden>@github.com/CSL-Laboratories/recursion/pull/191", body)
+        self.assertRegex(body, r"\*\*PR:\*\* " + GATE_MARK_RE + " " + GATE_MARK_RE + "\n")
         self.assert_none_of(mod.comment_body(pull(url=FAKE_SIGN_IN_URL), cfg()), *FAKE_SECRETS)
 
     def test_notice_and_log_print_the_shown_form(self) -> None:
@@ -864,7 +864,7 @@ class ShownFormTests(unittest.TestCase):
                 with redirect_stdout(out):
                     printer(f"PR #1 load skipped: GitHub said {FAKE_SIGN_IN_URL}?access_token=abc")
                 self.assert_none_of(out.getvalue(), *FAKE_SECRETS, "abc")
-                self.assertIn("<sign-in hidden>", out.getvalue())
+                self.assertRegex(out.getvalue(), GATE_MARK_RE)
 
     def test_main_withholds_an_uncaught_error(self) -> None:
         boom = RuntimeError(f"boom at {FAKE_SIGN_IN_URL}?access_token=abc")
@@ -1219,7 +1219,7 @@ class JoinedUrlAndQueryTests(unittest.TestCase):
                 with self.subTest(road=road, given=given):
                     for secret in MADE_UP_SECRETS:
                         self.assertNotIn(secret, text)
-                    self.assertTrue("<sign-in hidden>" in text or "<hidden>" in text)
+                    self.assertRegex(text, GATE_MARK_RE)
 
     def test_generated_inputs_never_show_a_made_up_secret(self) -> None:
         leaks: list[tuple[str, str]] = []
@@ -1330,12 +1330,13 @@ def early_end_inputs():
 
 
 def every_road(text: str) -> dict[str, str]:
-    """The text through every road of this script, through shown_text itself,
-    after the refusal's own words, and inside the repr of a GraphQL errors list."""
+    """The text through every road of this script, and as a foreign text read
+    by shown_foreign alone, after the refusal's own words, and inside the repr
+    of a GraphQL errors list; each of them ends in the last gate."""
     outputs = road_outputs(text)
-    outputs["shown_text"] = mod.shown_text(text)
-    outputs["refusal words"] = mod.shown_text(f"{mod.REFUSED_URL_WORDS} {text}")
-    outputs["repr"] = mod.shown_text(repr([{"message": text}]))
+    outputs["shown_text"] = mod.shown_foreign(text)
+    outputs["refusal words"] = mod.shown_foreign(f"{mod.REFUSED_URL_WORDS} {text}")
+    outputs["repr"] = mod.shown_foreign(repr([{"message": text}]))
     return outputs
 
 
@@ -1452,6 +1453,428 @@ class EarlyEndAndTimeTests(unittest.TestCase):
             mod.shown_text("abc", limit=-1)
 # The roads every_road sends a text through in this file.
 ROAD_COUNT = 11
+
+
+# ---- the last gate: a property of what is shown ----
+# The property below is written from the three shapes alone and uses nothing
+# of the scripts' gate: a word of an output is shown only if it is a plain
+# word, a URL of a form the scripts build, or one of the scripts' marks.
+GATE_USER, GATE_PASSWORD, GATE_TOKEN = "zzuser", "zzpass42", "zztok42"
+GATE_SECRETS = (GATE_USER, GATE_PASSWORD, GATE_TOKEN)
+SHOWN_WORD_BOUND = 30
+PROPERTY_WORD_ENDS = " \t\n\r"
+PROPERTY_PROSE = frozenset(".,;:!?()[]'\"")
+PROPERTY_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+PROPERTY_INSIDE = PROPERTY_ALNUM | frozenset("-_.")
+PROPERTY_DIGITS = frozenset("0123456789")
+GATE_MARK_RE = r"<[0-9]+-characters-hidden>"
+
+
+def property_words(text: str) -> list[str]:
+    """The words of a text, cut at the space, tab, line feed and carriage return only."""
+    words, word = [], []
+    for char in text:
+        if char in PROPERTY_WORD_ENDS:
+            if word:
+                words.append("".join(word))
+            word = []
+        else:
+            word.append(char)
+    if word:
+        words.append("".join(word))
+    return words
+
+
+def property_plain(word: str) -> bool:
+    if not word or len(word) > SHOWN_WORD_BOUND:
+        return False
+    first, last = 0, len(word)
+    while first < last and word[first] in PROPERTY_PROSE:
+        first += 1
+    while last > first and word[last - 1] in PROPERTY_PROSE:
+        last -= 1
+    core = word[first:last]
+    return (
+        bool(core) and core[0] in PROPERTY_ALNUM and core[-1] in PROPERTY_ALNUM
+        and all(char in PROPERTY_INSIDE for char in core)
+    )
+
+
+def property_digits(text: str) -> bool:
+    return 0 < len(text) <= SHOWN_WORD_BOUND and all(char in PROPERTY_DIGITS for char in text)
+
+
+def property_built_url(word: str) -> bool:
+    if not word.startswith("https://"):
+        return False
+    rest = word[len("https://"):]
+    ends = [place for place in (rest.find("/"), rest.find("?"), rest.find("#")) if place >= 0]
+    host_end = min(ends) if ends else len(rest)
+    host, tail = rest[:host_end], rest[host_end:]
+    ends = [place for place in (tail.find("?"), tail.find("#")) if place >= 0]
+    path_end = min(ends) if ends else len(tail)
+    path, extra = tail[:path_end], tail[path_end:]
+    if path:
+        if not path.startswith("/"):
+            return False
+        parts = path[1:].split("/")
+        if parts[-1] == "":
+            parts = parts[:-1]
+        for part in parts:
+            if not part or len(part) > SHOWN_WORD_BOUND or any(char not in PROPERTY_INSIDE for char in part):
+                return False
+    if host == "api.github.com":
+        if not extra:
+            return True
+        if not extra.startswith("?"):
+            return False
+        for member in extra[1:].split("&"):
+            key, _, value = member.partition("=")
+            if member == "state=open":
+                continue
+            if key in ("page", "per_page") and member.startswith(key + "=") and property_digits(value):
+                continue
+            return False
+        return True
+    if host == "github.com":
+        anchor = "#discussion_r"
+        return not extra or (
+            extra.startswith(anchor) and property_digits(extra[len(anchor):])
+            and len(extra) - 1 <= SHOWN_WORD_BOUND
+        )
+    if host == "api.linear.app":
+        return path == "/graphql" and not extra
+    if host == "linear.app":
+        return not extra
+    return False
+
+
+def property_mark(word: str) -> bool:
+    if word == "<hidden>":
+        return True
+    head, tail = "<", "-characters-hidden>"
+    return (
+        word.startswith(head) and word.endswith(tail)
+        and len(word) > len(head) + len(tail)
+        and all(char in PROPERTY_DIGITS for char in word[len(head):-len(tail)])
+    )
+
+
+def property_breakers(text: str) -> list[str]:
+    """The words of an output that are of none of the three shapes."""
+    return [
+        word for word in property_words(text)
+        if not (property_plain(word) or property_built_url(word) or property_mark(word))
+    ]
+
+
+PIECE_OPEN, PIECE_SHUT, PIECE_SLOT = "\U000f0001", "\U000f0002", "\U000f0003"
+
+
+def gated_roads(text: str) -> dict[str, tuple[str, list[str], str]]:
+    """Every road's output for text as (the script's own frame, the pieces
+    that came out of the last gate, the whole output). The gate's output is
+    fenced so that the rest of the output can be told apart; the fences are
+    taken out again before anything is judged."""
+    gate = mod.last_gate
+    with mock.patch.object(mod, "last_gate", lambda value: PIECE_OPEN + gate(value) + PIECE_SHUT):
+        outputs = every_road(text)
+    split: dict[str, tuple[str, list[str], str]] = {}
+    for road, output in outputs.items():
+        frame, pieces, rest = [], [], output
+        while PIECE_OPEN in rest:
+            before, _, rest = rest.partition(PIECE_OPEN)
+            piece, shut, rest = rest.partition(PIECE_SHUT)
+            if not shut or PIECE_OPEN in piece:
+                raise AssertionError(f"{road}: unbalanced gate output")
+            frame.append(before + PIECE_SLOT)
+            pieces.append(piece)
+        frame.append(rest)
+        whole = output.replace(PIECE_OPEN, "").replace(PIECE_SHUT, "")
+        split[road] = ("".join(frame), pieces, whole)
+    return split
+
+
+HARMLESS_FRAMES = None
+# Harmless texts, one for each way a road may go: a plain word, and a pull
+# request's page (from which the roll-up takes the repository's name).
+HARMLESS_TEXTS = ("zzplain", "https://github.com/o/r/pull/1")
+
+
+def property_failures(text: str) -> list[str]:
+    """Each way the outputs of every road for text break the rule: a piece of
+    gate output with a word of no shown shape, a frame that is none of the
+    frames for the harmless texts (a foreign text outside the gate), or a made-up
+    value anywhere other than as a plain word standing alone."""
+    global HARMLESS_FRAMES
+    if HARMLESS_FRAMES is None:
+        HARMLESS_FRAMES = {}
+        for harmless in HARMLESS_TEXTS:
+            for road, parts in gated_roads(harmless).items():
+                HARMLESS_FRAMES.setdefault(road, set()).add(parts[0])
+    failures = []
+    roads = gated_roads(text)
+    if len(roads) != ROAD_COUNT:
+        failures.append(f"{len(roads)} roads")
+    for road, (frame, pieces, whole) in roads.items():
+        if frame not in HARMLESS_FRAMES[road]:
+            failures.append(f"{road}: foreign text outside the gate")
+        for piece in pieces:
+            for word in property_breakers(piece):
+                failures.append(f"{road}: shape {word!r}")
+        for word in property_words(whole):
+            alone = word.strip("".join(PROPERTY_PROSE)) in GATE_SECRETS
+            if any(secret in word for secret in GATE_SECRETS) and not alone:
+                failures.append(f"{road}: made-up value in {word!r}")
+    return failures
+
+
+def check_inputs():
+    """The 246 inputs of the last check of these scripts: early ends,
+    white space, allowed forms as cover, authorities, joins."""
+    user, password, token = GATE_SECRETS
+    host = "https://h.example"
+    signed = f"https://{user}:{password}@b.example/y"
+    for char in [")", "]", "}", "{", "|", "^", "\\", '"', "'", "`", "<", ">", "\x7f", "\x00", "\u200b", "\x1b"]:
+        yield f"{host}/x?q=a{char}b&access_token={token}"
+        yield f"{host}/a{char}b?access_token={token}"
+        yield f"{host}/x#a{char}b&access_token={token}"
+        yield f"https://{user}{char}:{password}@h.example/x?q={token}"
+    for quote in ("'", '"'):
+        yield f"{quote}{host}/x?q=a{quote}b&access_token={token}{quote}"
+        yield f"{quote}{host}/x#a{quote}b&access_token={token}{quote}"
+    for space in ["\t", "\n", "\r\n", "\f", "\v", "\xa0", "\u2028", "\u2029", "\u200b", "\x1c", "\x1f", "\x85",
+                  "\u3000", "\u202f", "\u180e", "\u2060", "\ufeff"]:
+        yield f"{host}/x?q=a{space}access_token={token}"
+        yield f"{host}/x?page=1{space}{signed}"
+        yield f"https://{user}:zz{space}pass42@h.example/x"
+        yield f"https://a.example{space}{signed}"
+        yield f"{host}/x#discussion_r1{space}&access_token={token}"
+    for tail in ["?page=1zztok42", "?page=1&zztok42", "?state=open%26token=zztok42", "?per_page=10;token=zztok42",
+                 "#discussion_r1zztok42", "?page=1&page=zztok42", "?page=zztok42&page=1", "?PAGE=zztok42",
+                 "?Page=1&State=zztok42", "?page=1?token=zztok42", "?page=1?page=1&zztok42",
+                 "?page=1#discussion_r1#zztok42", "#discussion_r1#discussion_r2zztok42",
+                 "#discussion_r1?page=1&zztok42",
+                 "?page==zztok42", "?page=1=zztok42", "?=zztok42", "?&&page=1&&zztok42&", "?page=1;&zztok42",
+                 "?zztok42&page=1", "?page=1\\u0026access_token=zztok42", "?page=\uff11zztok42", "?page=1%00zztok42",
+                 "?per_page=10&amp;token=zztok42", "?page[]=zztok42", "?state=open&per_page=10&page=2",
+                 "?page=1%26zztok42", "?page%3D1&zztok42", "?page=1\x00zztok42", "?page=1\u200bzztok42", "?page=1#",
+                 "#?page=1&zztok42", "?page=0x1zztok42", "?page=\u0661zztok42", "?state=open\nzztok42"]:
+        yield f"{host}/x{tail}"
+    for given in [
+        f"https://a@b@{user}:{password}@h.example/x", f"https://{user}:{password}%40h.example/x",
+        f"https://{user}:{password}\\u0040h.example/x", f"https://{user}:{password}&#64;h.example/x",
+        f"https://{user}:{password}\uff20h.example/x", f"https://{token}@h.example/x",
+        f"https://{user}:zz/pass42@h.example/x", f"https://{user}:zz?pass42@h.example/x",
+        f"https://{user}:zz#pass42@h.example/x", f"https://{user}:zz\npass42@h.example/x",
+        f"https://{user}:zz\rpass42@h.example/x", f"HTTPS://{user}:{password}@h.example/x",
+        f"HtTp://{user}:{password}@h.example/x", f"ftp://{user}:{password}@h.example/x",
+        f"ssh://{user}:{password}@h.example/x", f"git+ssh://{user}:{password}@h.example/x",
+        f"//{user}:{password}@h.example/x", f"https://[::1]/x?access_token={token}",
+        f"https://{user}:{password}@[::1]:8080/x", f"https://[{user}:{password}@::1]/x",
+        f"https:///{user}:{password}@h.example/x", f"https:/{user}:{password}@h.example/x",
+        f"https:\\\\{user}:{password}@h.example/x", f"https:{user}:{password}@h.example/x",
+        f"https://\\{user}:{password}@h.example/x", f"https:\\/\\/{user}:{password}@h.example\\/x",
+        f"1://{user}:{password}@h.example/x", f"+://{user}:{password}@h.example/x",
+        f"://{user}:{password}@h.example/x", f"h\u00e9://{user}:{password}@h.example/x",
+        f"https\u200b://{user}:{password}@h.example/x", f"{host}/1://{user}:{password}@b.example/y",
+        f"{host}//{user}:{password}@b.example/y", f"https://{user}:{password}@h.example:443?x",
+        f"mailto:{user}:{password}@h.example", f"{user}:{password}@h.example/x",
+    ]:
+        yield given
+    refusal = "refusing a URL whose host is not api.github.com:"
+    for given in [
+        f"{host}/x,{signed}", f"{host}/x{signed}", f"{host}/x?page=1,{signed}", f"{host}/x?page=1{signed}",
+        f"({host}/x)({signed})", f'"{host}/x","{signed}"', f'{{"u":"https:\\/\\/{user}:{password}@b.example\\/y"}}',
+        f"[t]({signed})", f"[{host}/x]({signed})", f"<{signed}>", f"<{host}/x?page=1><{signed}>", f"{host},{signed}",
+        f"https://a.example,https://{user}:{password}@b.example", f"{host}/x#discussion_r1{signed}",
+        f"{host}/x#discussion_r1,{signed}", f"[t]({host}/x?page=1)[u]({signed})",
+        f'{{"a":"{host}/x?page=1","t":"{token}"}}', f"{host}/x?page=1)\n{token}",
+        f"{refusal} {user}:{password}@h.example/x", f"{refusal} \n{user}:{password}@h.example/x",
+        f"{refusal} https:/{user}:{password}@h.example/x", f"{refusal} ///{user}:{password}@h.example/x",
+    ]:
+        yield given
+
+
+CHECK_INPUT_COUNT = 246
+# The two inputs of the check in which a made-up token stands alone as a word
+# after a line break: shown as that word, as 'Points to settle' says.
+STANDING_ALONE = (
+    "https://h.example/x?state=open\nzztok42",
+    "https://h.example/x?page=1)\nzztok42",
+)
+
+# Every ASCII punctuation mark, the control characters, the no-break and
+# zero-width spaces, the line and paragraph separators, the fullwidth at sign
+# and colon, and the escapes and character references of '@', ':' and '/'.
+BREAKERS = (
+    [chr(code) for code in range(0x21, 0x7F) if not chr(code).isalnum()]
+    + [chr(code) for code in range(0x20)] + ["\x7f", " "]
+    + ["\xa0", "\u200b", "\u2028", "\u2029", "\uff20", "\uff1a"]
+    + ["%40", "%3A", "%2F", "&#64;", "&#58;", "&#47;"]
+)
+
+
+def breaker_inputs():
+    """The made-up values in sign-in shapes, each with one breaker put in at
+    one place; every value keeps a ':', '@', '=', '&' or '#' on one side."""
+    user, password, token = GATE_SECRETS
+    for char in BREAKERS:
+        yield f"https{char}//{user}:{password}@h.example/x"
+        yield f"https:{char}/{user}:{password}@h.example/x"
+        yield f"https://{char}{user}:{password}@h.example/x"
+        yield f"https://{user}{char}:{password}@h.example/x"
+        yield f"https://{user}:{char}{password}@h.example/x"
+        yield f"https://{user}:{password}{char}@h.example/x"
+        yield f"https://{user}:{password}{char}h.example/x"
+        yield f"https://{user}{char}{password}@h.example/x"
+        yield f"https://h.example/x?q=1{char}access_token={token}"
+        yield f"https://h.example/x?access_token{char}{token}&page=1"
+        yield f"https://h.example/x?access_token={char}{token}#discussion_r1"
+        yield f"https://h.example/x#discussion_r1{char}{token}@"
+        yield f"{user}:{password}{char}h.example"
+        yield f"https:{char}{user}:{password}@h.example/x"
+        yield f"{char}https://{user}:{password}@h.example/x{char}"
+        yield f"token={token}{char}"
+        yield f"{user}@{password}{char}"
+
+
+BREAKER_COUNT = 1_326
+
+# Harmless foreign words that the gate now hides (old: shown_text alone).
+HARMLESS_TABLE = [
+    ("No such file or directory: '/home/runner/work/x.log'",
+     "No such file or directory: <25-characters-hidden>",
+     "No such file or directory: '/home/runner/work/x.log'"),
+    ("connect to h.example:8443 refused",
+     "connect to <14-characters-hidden> refused",
+     "connect to h.example:8443 refused"),
+    ("Linear said: \u0444\u0430\u0439\u043b not found",
+     "Linear said: <4-characters-hidden> not found",
+     "Linear said: \u0444\u0430\u0439\u043b not found"),
+]
+OWN_FORMS = [
+    "https://api.github.com/repos/o/r/pulls?state=open&per_page=100&page=2",
+    "https://api.github.com/repos/o/r/pulls/7/reviews?per_page=100&page=1",
+    "https://api.github.com/repos/o/r/pulls/7",
+    "https://api.github.com/graphql",
+    "https://api.github.com/user",
+    "https://api.github.com/repos/o/r/issues/7/comments",
+    "https://api.github.com/repos/o/r/issues/7/labels",
+    "https://api.linear.app/graphql",
+    "https://github.com/CSL-Laboratories/recursion/pull/191",
+    "https://github.com/CSL-Laboratories/recursion/pull/212#discussion_r4298169520",
+    "https://linear.app/csl-laboratories/issue/CSL-99",
+]
+
+
+class LastGateTests(unittest.TestCase):
+    """What leaves the script is decided by the shape of what is shown."""
+
+    def test_the_property_knows_its_shapes(self) -> None:
+        for word in ["word", "(no", "failure).", "'ABC'", "a.b-c_d", "x" * 30, "<hidden>", "<12-characters-hidden>",
+                     *OWN_FORMS]:
+            with self.subTest(word=word):
+                self.assertEqual(property_breakers(word), [])
+        for word in ["x" * 31, "a:b", "a@b", "a/b", "a\\b", "a%b", "a&b", "a#b", "a=b", "a?b", "-a", "a\x1fb",
+                     "\u0444", "a\u200bb", "<hidden", "<-characters-hidden>", "https://zzuser@github.com/x",
+                     "https://github.com/x?page=1", "https://api.github.com/x?page=1&zztok42",
+                     "https://linear.app/x#discussion_r1", "https://h.example/x", "http://github.com/x",
+                     "https://api.linear.app/other", "https://github.com//x", "https://github.com/" + "x" * 31]:
+            with self.subTest(word=word):
+                self.assertEqual(property_breakers(word), [word])
+
+    def test_the_bound_and_the_forms(self) -> None:
+        self.assertEqual(mod.SHOWN_WORD_LIMIT, SHOWN_WORD_BOUND)
+        self.assertEqual(mod.ANSWER_SHOWN_LIMIT, 300)
+        for form in OWN_FORMS:
+            with self.subTest(form=form):
+                self.assertEqual(mod.last_gate(form), form)
+                self.assertEqual(mod.shown_foreign(form), form)
+
+    def test_harmless_words_hidden_by_the_gate(self) -> None:
+        for given, gated, old in HARMLESS_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), old)
+                self.assertEqual(mod.shown_foreign(given), gated)
+
+    def test_the_gate_cuts_at_four_characters_only(self) -> None:
+        self.assertEqual(mod.last_gate("a b\tc\nd\re"), "a b\tc\nd\re")
+        for char in ["\f", "\v", "\x1c", "\x1f", "\x85", "\xa0", "\u2028", "\u200b", "\x00"]:
+            with self.subTest(char=char):
+                self.assertEqual(mod.last_gate(f"ab{char}cd"), "<5-characters-hidden>")
+
+    def test_the_cut_comes_before_the_gate(self) -> None:
+        text = "word " * 30
+        shown = mod.shown_foreign(text, limit=12)
+        self.assertTrue(shown.startswith("word word wo <cut: only the first 12 of 150 "), shown)
+        self.assertEqual(mod.shown_foreign("aa bbbb cc", shown=6), "aa ")
+        self.assertEqual(mod.shown_foreign("aa bbbb cc", shown=7), "aa bbbb")
+
+    def test_said_shows_its_own_words_and_gates_each_value(self) -> None:
+        own = mod.said("PR #{} load skipped: {}", 7, RuntimeError(f"see https://{GATE_USER}:{GATE_PASSWORD}@h.example"))
+        self.assertIsInstance(own, mod.Said)
+        self.assertEqual(own, "PR #7 load skipped: see <16-characters-hidden> <17-characters-hidden>")
+        inner = RuntimeError(mod.said("GitHub HTTP {} on {}: {}", 401, "/repos/a/b", "nope"))
+        self.assertEqual(mod.said("{}", inner), "GitHub HTTP 401 on <10-characters-hidden>: nope")
+        self.assertEqual(mod.shown_message("plain words"), "plain words")
+        self.assertEqual(mod.shown_message("a/b c"), "<3-characters-hidden> c")
+
+    def test_the_check_inputs_through_every_road(self) -> None:
+        given = list(check_inputs())
+        self.assertEqual(len(given), CHECK_INPUT_COUNT)
+        failures = {text: property_failures(text) for text in given}
+        broken = {text: found[:3] for text, found in failures.items() if found}
+        self.assertEqual(broken, {})
+        alone = [
+            text for text in given
+            if any(secret in output for output in every_road(text).values() for secret in GATE_SECRETS)
+        ]
+        self.assertEqual(alone, list(STANDING_ALONE))
+
+    def test_the_generators_of_the_rounds_before_through_every_road(self) -> None:
+        count = 0
+        broken: list[tuple[str, list[str]]] = []
+        for given in list(leak_inputs()) + list(query_leak_inputs()) + list(early_end_inputs()):
+            count += 1
+            found = property_failures(given)
+            for road, output in every_road(given).items():
+                if any(secret in output for secret in MADE_UP_SECRETS):
+                    found.append(f"{road}: made-up value")
+            if found:
+                broken.append((given, found[:3]))
+        self.assertEqual(count, GENERATED_COUNT + EARLY_END_GENERATED_COUNT)
+        self.assertEqual(broken[:5], [], f"{len(broken)} inputs")
+
+    def test_the_breaker_generator_through_every_road(self) -> None:
+        count = 0
+        broken: list[tuple[str, list[str]]] = []
+        for given in breaker_inputs():
+            count += 1
+            found = property_failures(given)
+            for road, output in every_road(given).items():
+                if any(secret in output for secret in GATE_SECRETS):
+                    found.append(f"{road}: made-up value")
+            if found:
+                broken.append((given, found[:3]))
+        self.assertEqual(count, BREAKER_COUNT)
+        self.assertEqual(broken[:5], [], f"{len(broken)} inputs")
+
+    def test_a_megabyte_passes_the_gate_in_time(self) -> None:
+        import time
+
+        slow: list[tuple[str, int, float]] = []
+        for unit, text in timed_texts(MEGABYTE):
+            with mock.patch.object(mod, "SHOWN_TEXT_LIMIT", None):
+                began = time.perf_counter()
+                shown = mod.shown_foreign(text)
+                took = time.perf_counter() - began
+            for secret in MADE_UP_SECRETS:
+                self.assertNotIn(secret, shown, unit)
+            if took > SECONDS_PER_MEGABYTE * len(text) / MEGABYTE:
+                slow.append((unit, len(text), round(took, 2)))
+                break
+        self.assertEqual(slow, [])
 
 
 if __name__ == "__main__":

@@ -174,8 +174,10 @@ def utc_day_start(now: datetime) -> datetime:
 # ---- shown form (begin) ----
 # This block is the same text in both scripts under .github/scripts; a test in
 # each of their test files compares the two copies, so they cannot drift.
-# Every text that leaves the run (a printed line, an exception's text, a body
-# posted to GitHub or Linear) passes the URLs it carries through shown_text.
+# Every foreign text that leaves the run (in a printed line, an exception's
+# text, a body posted to GitHub or Linear) passes shown_foreign: shown_text's
+# reading of its URLs, then the last gate. A text a script builds from its own
+# words and numbers with foreign values in it is made by said.
 SIGN_IN_HIDDEN = "<sign-in hidden>"
 VALUE_HIDDEN = "<hidden>"
 # The query keys these two scripts put into their own URLs, each with the exact
@@ -211,6 +213,60 @@ SHOWN_TEXT_CUT = (
     "the rest is withheld so that a long text cannot hold up the run; "
     "SHOWN_TEXT_LIMIT at the top of this script sets the length>"
 )
+# THE LAST GATE. A text these scripts did not build themselves (an
+# exception's words, a service's answer, a URL or a name that came from
+# outside) is read by shown_text and then passes last_gate: it is cut into
+# words at the space, the tab, the line feed and the carriage return only, and
+# a word is shown only if it has one of three shapes; any other word becomes
+# WORD_HIDDEN, which says how many characters were hidden and nothing of them.
+# The gate decides by the shape of what is shown, never by recognising what
+# to hide. The three shapes:
+#  (i) a plain word: ASCII letters and digits, with '-', '_' and '.' inside,
+#      and only the punctuation of prose at its two ends (_PROSE), at most
+#      SHOWN_WORD_LIMIT characters in all;
+#  (ii) a URL of a form these scripts build or write (SHOWN_URL_FORMS), with
+#      no sign-in, each path part at most SHOWN_WORD_LIMIT characters;
+#  (iii) a mark of these scripts: VALUE_HIDDEN, or WORD_HIDDEN itself.
+# SHOWN_WORD_LIMIT (int; default 30): the longest word the gate shows. A guess,
+# named as one: words of prose and the names these scripts print are shorter,
+# and a long run of letters and digits is what a token looks like (the tokens
+# GitHub and Linear issue run to 40 characters and more), so a longer word is
+# hidden. A secret of this length or less that stands alone as a plain word is
+# still shown: no shape can tell it from a word.
+SHOWN_WORD_LIMIT = 30
+# ANSWER_SHOWN_LIMIT (int; default 300): the most characters of a service's
+# error answer that are read after its hiding and shown with the HTTP status
+# (the figure these scripts have always used); a word the cut splits is left
+# out whole.
+ANSWER_SHOWN_LIMIT = 300
+WORD_HIDDEN = "<{count}-characters-hidden>"
+_WORD_HIDDEN_RE = re.compile(r"<[0-9]+-characters-hidden>")
+_PROSE = "[.,;:!?()\\[\\]'\"]"
+_PLAIN_WORD_RE = re.compile(_PROSE + "*[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?" + _PROSE + "*")
+_SHOWN_MEMBER = "(?:state=open|per_page=[0-9]+|page=[0-9]+)"
+# Each form with the place that builds or writes it (both scripts unless named):
+SHOWN_URL_FORMS = (
+    # GITHUB_API and the pages built from it: the open pull requests
+    # (?state=open&per_page=100&page=N), their reviews (?per_page=100&page=N)
+    # and a pull request in linear_pr_sync.py; graphql, user, an issue's
+    # comments and labels in stuck_thread_watch.py.
+    re.compile(
+        "https://api\\.github\\.com(?:/[A-Za-z0-9._-]+)*/?"
+        "(?:\\?" + _SHOWN_MEMBER + "(?:&" + _SHOWN_MEMBER + ")*)?"
+    ),
+    # LINEAR_API, the one Linear page both scripts call.
+    re.compile("https://api\\.linear\\.app/graphql"),
+    # A pull request's page, and a review comment's link with its discussion
+    # anchor, that the scripts write into their comments (comment_body;
+    # mediation_body and linear_description); GitHub's answer gives them.
+    re.compile("https://github\\.com(?:/[A-Za-z0-9._-]+)*/?(?:#discussion_r[0-9]+)?"),
+    # A Linear issue's page that stuck_thread_watch.py writes into its
+    # comment and its log (mediation_body, upsert_linear_rollup); Linear's
+    # answer gives it.
+    re.compile("https://linear\\.app(?:/[A-Za-z0-9._-]+)*/?"),
+)
+_URL_PART_RE = re.compile(r"[/?&=#]")
+_WORD_END_RE = re.compile(r"([ \t\n\r]+)")
 _SCHEME_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _SCHEME_CHARS = _SCHEME_LETTERS | frozenset("0123456789+.-")
 _SPACE_RE = re.compile(r"\s")
@@ -239,7 +295,13 @@ def shown_text(text: str, limit: int | None = None) -> str:
     comes back unchanged. Every search moves forward only, so the time grows
     with the length of the text.
     """
-    text = str(text)
+    hidden, note = _read(text, limit)
+    return hidden + note
+
+
+def _read(value: object, limit: int | None) -> tuple[str, str]:
+    """(the text cut to its limit and read by shown_text's rule, the cut's words)."""
+    text = str(value)
     bound = SHOWN_TEXT_LIMIT if limit is None else limit
     if bound is not None and bound < 0:
         raise ValueError(f"the limit of shown_text is a length and cannot be negative: {bound}")
@@ -247,7 +309,7 @@ def shown_text(text: str, limit: int | None = None) -> str:
     if bound is not None and len(text) > bound:
         note = SHOWN_TEXT_CUT.format(limit=bound, length=len(text))
         text = text[:bound]
-    return _ShownReading(text, cut=bool(note)).shown() + note
+    return _ShownReading(text, cut=bool(note)).shown(), note
 
 
 class _ShownReading:
@@ -409,11 +471,84 @@ def _shown_rest(rest: str) -> str:
     return path
 
 
+def last_gate(text: str) -> str:
+    """Show each word of an already hidden text only if it has a shown shape.
+
+    Words end at the space, the tab, the line feed and the carriage return
+    only; these stay as they are. Every other word becomes WORD_HIDDEN.
+    """
+    parts = _WORD_END_RE.split(text)
+    for index in range(0, len(parts), 2):
+        word = parts[index]
+        if word and not _shown_shape(word):
+            parts[index] = WORD_HIDDEN.format(count=len(word))
+    return "".join(parts)
+
+
+def _shown_shape(word: str) -> bool:
+    if word == VALUE_HIDDEN or _WORD_HIDDEN_RE.fullmatch(word):
+        return True
+    if len(word) <= SHOWN_WORD_LIMIT and _PLAIN_WORD_RE.fullmatch(word):
+        return True
+    if any(form.fullmatch(word) for form in SHOWN_URL_FORMS):
+        parts = _URL_PART_RE.split(word.partition("://")[2])
+        return all(len(part) <= SHOWN_WORD_LIMIT for part in parts)
+    return False
+
+
+def shown_foreign(value: object, limit: int | None = None, shown: int | None = None) -> str:
+    """A text these scripts did not build themselves, as it may leave the run.
+
+    The text is cut to limit (by default SHOWN_TEXT_LIMIT) before anything
+    else, read by shown_text's rule, cut to shown characters if shown is given
+    (a word the cut splits is left out whole), and then passes last_gate;
+    SHOWN_TEXT_CUT follows when the first cut was made.
+    """
+    hidden, note = _read(value, limit)
+    if shown is not None and len(hidden) > shown:
+        if _WORD_END_RE.match(hidden, shown):
+            hidden = hidden[:shown]
+        else:
+            hidden = hidden[: max(hidden.rfind(end, 0, shown) for end in " \t\n\r") + 1]
+    return last_gate(hidden) + note
+
+
+class Said(str):
+    """A text a script built itself, in which every foreign value has passed
+    shown_foreign; made by said, and shown as it is."""
+
+
+def said(template: str, *values: object) -> Said:
+    """Fill the script's own template ('{}' for each value) with values.
+
+    A whole number is shown in digits; a Said, or an exception made from one,
+    is the script's own and shown as it is; every other value is a foreign
+    text and passes shown_foreign.
+    """
+    parts: list[str] = []
+    for value in values:
+        if isinstance(value, int) and not isinstance(value, bool):
+            parts.append(str(value))
+        elif isinstance(value, Said):
+            parts.append(value)
+        elif isinstance(value, BaseException) and len(value.args) == 1 and isinstance(value.args[0], Said):
+            parts.append(value.args[0])
+        else:
+            parts.append(shown_foreign(value))
+    return Said(template.format(*parts))
+
+
+def shown_message(message: object) -> str:
+    """A message as notice and log print it: a Said as it is; any other text
+    is taken as foreign and passes shown_foreign whole."""
+    return message if isinstance(message, Said) else shown_foreign(message)
+
+
 def stopped(exc: BaseException) -> int:
     """Print an error nobody caught in its shown form and return the exit code 1."""
     print(
         f"::error::The run stopped on an error it did not expect: "
-        f"{type(exc).__name__}: {shown_text(exc)}. The full error and its "
+        f"{type(exc).__name__}: {said("{}", exc)}. The full error and its "
         "traceback are withheld because they may carry a sign-in; check the "
         "step's settings and the services' answers, then run it again.",
         flush=True,
@@ -424,11 +559,11 @@ def stopped(exc: BaseException) -> int:
 
 def notice(message: str) -> None:
     # GitHub Actions notice annotation; also readable in a local run.
-    print(f"::notice::{shown_text(message)}", flush=True)
+    print(f"::notice::{shown_message(message)}", flush=True)
 
 
 def log(message: str) -> None:
-    print(shown_text(message), flush=True)
+    print(shown_message(message), flush=True)
 
 
 def env_int(name: str, default: int) -> int:
@@ -1695,7 +1830,7 @@ def mediation_body(
             "hours after Claude's last reply."
         ),
     }.get(reason, "This Devin thread is stuck after Claude's reply.")
-    linear_bit = f"\nLinear record: {shown_text(linear_url)}\n" if linear_url else "\n"
+    linear_bit = f"\nLinear record: {shown_foreign(linear_url)}\n" if linear_url else "\n"
     thread_url = ""
     if claude and claude.url:
         thread_url = claude.url
@@ -1708,9 +1843,9 @@ def mediation_body(
         "Mediate this stuck GitHub review thread. Do **not** push code, commit, "
         "merge, or resolve the thread. Say which side is right and propose the "
         "minimal fix as text only.\n\n"
-        f"PR: {shown_text(pull.url)}\n"
+        f"PR: {shown_foreign(pull.url)}\n"
         f"Thread id: `{thread.id}`\n"
-        f"Thread: {code_location(loc)}{(' — ' + shown_text(thread_url)) if thread_url else ''}\n"
+        f"Thread: {code_location(loc)}{(' — ' + shown_foreign(thread_url)) if thread_url else ''}\n"
         f"{reason_line}\n"
         f"{linear_bit}"
         "Finish your review with the verdict section: for each thread you were "
@@ -1767,7 +1902,8 @@ def repo_short_name(pull: Pull) -> str:
     if "github.com" in parts:
         idx = parts.index("github.com")
         if idx + 2 < len(parts):
-            return parts[idx + 2]
+            # A part of a URL that came from outside: it passes the gate.
+            return shown_foreign(parts[idx + 2])
     return "repo"
 
 
@@ -1947,13 +2083,13 @@ def linear_description(
         url = thread_url(thread, cfg)
         label = code_location(loc)
         if url:
-            label = f"[{code_location(loc)}]({shown_text(url)})"
+            label = f"[{code_location(loc)}]({shown_foreign(url)})"
         box = "x" if thread.id in checked else " "
         items.append(f"- [{box}] {label} — `{reason}` <!-- thread:{thread.id} -->")
     checklist = "\n".join(items) if items else "- (none)"
     return (
         f"{marker}\n"
-        f"**PR:** {shown_text(pull.url)}\n\n"
+        f"**PR:** {shown_foreign(pull.url)}\n\n"
         "One roll-up for stuck Devin/Claude threads on this PR. Codex mediates "
         "(MEDIATE updates this checklist). Do **not** file a Linear issue per "
         "thread. A human decides.\n\n"
@@ -1985,19 +2121,22 @@ class GitHubClient:
         method: str = "GET",
         allow_thread_write: bool = False,
     ) -> Any:
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or parsed.netloc != "api.github.com":
-            raise RuntimeError(shown_text(f"{REFUSED_URL_WORDS} {url}"))
+        try:
+            parsed = urlparse(url)
+        except ValueError:  # its own words would carry the URL unread
+            parsed = None
+        if parsed is None or parsed.scheme != "https" or parsed.netloc != "api.github.com":
+            raise RuntimeError(Said(shown_foreign(f"{REFUSED_URL_WORDS} {url}"))) from None
         if FORBIDDEN_GITHUB_PATH.search(parsed.path):
-            raise RuntimeError("refusing GitHub merge/resolve endpoint")
+            raise RuntimeError(said("refusing GitHub merge/resolve endpoint"))
         if payload and isinstance(payload.get("query"), str):
             query = payload["query"]
             if FORBIDDEN_GITHUB_PATH.search(query):
-                raise RuntimeError("refusing GitHub merge GraphQL")
+                raise RuntimeError(said("refusing GitHub merge GraphQL"))
             if any(name in query for name in THREAD_WRITE_MUTATIONS) and not allow_thread_write:
-                raise RuntimeError("refusing GitHub merge/resolve GraphQL")
+                raise RuntimeError(said("refusing GitHub merge/resolve GraphQL"))
         if method not in {"GET", "POST"}:
-            raise RuntimeError(f"refusing GitHub method {method}")
+            raise RuntimeError(said("refusing GitHub method {}", method))
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         headers = {
             "Accept": "application/vnd.github+json",
@@ -2012,9 +2151,10 @@ class GitHubClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            # Shown before the cut: a cut inside a sign-in could drop its '@'.
-            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
-            raise RuntimeError(f"GitHub HTTP {exc.code} on {parsed.path}: {detail}") from exc
+            # Cut after the reading (a cut inside a sign-in could drop its '@')
+            # and before the last gate, so that only whole words are shown.
+            detail = Said(shown_foreign(exc.read().decode("utf-8", errors="replace"), shown=ANSWER_SHOWN_LIMIT))
+            raise RuntimeError(said("GitHub HTTP {} on {}: {}", exc.code, parsed.path, detail)) from exc
         return json.loads(body) if body else {}
 
     def graphql(
@@ -2034,7 +2174,7 @@ class GitHubClient:
             allow_thread_write=allow_thread_write,
         )
         if data.get("errors"):
-            raise RuntimeError(f"GitHub GraphQL errors: {shown_text(repr(data['errors']))}")
+            raise RuntimeError(said("GitHub GraphQL errors: {}", repr(data['errors'])))
         return data.get("data") or {}
 
     def list_open_pr_numbers(self) -> list[int]:
@@ -2244,16 +2384,16 @@ class GitHubClient:
 
     def post_comment(self, number: int, body: str) -> None:
         if self.cfg.dry_run:
-            log(f"dry-run: would comment on PR #{number} ({len(body)} chars)")
+            log(said("dry-run: would comment on PR #{} ({} chars)", number, len(body)))
             return
         if not self.cfg.codex_pat:
-            raise RuntimeError("CODEX_TRIGGER_PAT missing at post_comment")
+            raise RuntimeError(said("CODEX_TRIGGER_PAT missing at post_comment"))
         url = f"{GITHUB_API}/repos/{self.cfg.owner}/{self.cfg.name}/issues/{number}/comments"
         self._request(url, token=self.cfg.codex_pat, payload={"body": body}, method="POST")
 
     def add_labels(self, number: int, labels: list[str]) -> None:
         if self.cfg.dry_run:
-            log(f"dry-run: would label PR #{number} {labels}")
+            log(said("dry-run: would label PR #{} {}", number, labels))
             return
         url = f"{GITHUB_API}/repos/{self.cfg.owner}/{self.cfg.name}/issues/{number}/labels"
         self._request(
@@ -2356,7 +2496,7 @@ class GitHubClient:
                 self.cfg.github_token,
             )
         except Exception as exc:  # noqa: BLE001 — fail closed
-            notice(f"required-check lookup skipped: {exc}")
+            notice(said("required-check lookup skipped: {}", exc))
             return "", False
         pr = ((data.get("repository") or {}).get("pullRequest")) or {}
         live_head = normalize_sha(str(pr.get("headRefOid") or ""))
@@ -2378,10 +2518,10 @@ class GitHubClient:
         github-actions[bot].
         """
         if self.cfg.dry_run:
-            log(f"dry-run: would reply on thread {thread_id} ({len(body)} chars)")
+            log(said("dry-run: would reply on thread {} ({} chars)", thread_id, len(body)))
             return
         if not self.cfg.codex_pat:
-            raise RuntimeError("CODEX_TRIGGER_PAT missing at reply_on_thread")
+            raise RuntimeError(said("CODEX_TRIGGER_PAT missing at reply_on_thread"))
         mutation = """
         mutation($id: ID!, $body: String!) {
           addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $id, body: $body}) {
@@ -2399,10 +2539,10 @@ class GitHubClient:
     def resolve_thread(self, thread_id: str) -> None:
         """Resolve a review thread. Uses CODEX_TRIGGER_PAT (see reply_on_thread)."""
         if self.cfg.dry_run:
-            log(f"dry-run: would resolve thread {thread_id}")
+            log(said("dry-run: would resolve thread {}", thread_id))
             return
         if not self.cfg.codex_pat:
-            raise RuntimeError("CODEX_TRIGGER_PAT missing at resolve_thread")
+            raise RuntimeError(said("CODEX_TRIGGER_PAT missing at resolve_thread"))
         mutation = """
         mutation($id: ID!) {
           resolveReviewThread(input: {threadId: $id}) {
@@ -2454,7 +2594,7 @@ class LinearClient:
 
     def graphql(self, query: str, variables: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self.cfg.linear_api_key:
-            raise RuntimeError("LINEAR_API_KEY missing")
+            raise RuntimeError(said("LINEAR_API_KEY missing"))
         payload = json.dumps({"query": query, "variables": variables or {}}).encode("utf-8")
         req = urllib.request.Request(
             LINEAR_API,
@@ -2470,12 +2610,13 @@ class LinearClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            # Shown before the cut: a cut inside a sign-in could drop its '@'.
-            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
-            raise RuntimeError(f"Linear HTTP {exc.code}: {detail}") from exc
+            # Cut after the reading (a cut inside a sign-in could drop its '@')
+            # and before the last gate, so that only whole words are shown.
+            detail = Said(shown_foreign(exc.read().decode("utf-8", errors="replace"), shown=ANSWER_SHOWN_LIMIT))
+            raise RuntimeError(said("Linear HTTP {}: {}", exc.code, detail)) from exc
         data = json.loads(body) if body else {}
         if data.get("errors"):
-            raise RuntimeError(f"Linear GraphQL errors: {shown_text(repr(data['errors']))}")
+            raise RuntimeError(said("Linear GraphQL errors: {}", repr(data['errors'])))
         return data.get("data") or {}
 
     def _meta_bundle(self) -> dict[str, Any]:
@@ -2496,7 +2637,7 @@ class LinearClient:
         )
         teams = ((team_data.get("teams") or {}).get("nodes")) or []
         if not teams:
-            raise RuntimeError(f"Linear team {self.cfg.linear_team_key!r} not found")
+            raise RuntimeError(said("Linear team {} not found", repr(self.cfg.linear_team_key)))
         team = teams[0]
         triage_id = ""
         canceled_id = ""
@@ -2626,7 +2767,7 @@ class LinearClient:
 
     def create_triage_issue(self, *, title: str, description: str) -> LinearIssue | None:
         if self.cfg.dry_run:
-            log(f"dry-run: would file Linear issue {title!r}")
+            log(said("dry-run: would file Linear issue {}", repr(title)))
             return None
         meta = self._meta_bundle()
         payload: dict[str, Any] = {
@@ -2654,7 +2795,7 @@ class LinearClient:
         issue = ((data.get("issueCreate") or {}).get("issue")) or {}
         url = str(issue.get("url") or "")
         if not url:
-            raise RuntimeError("Linear issueCreate returned no URL")
+            raise RuntimeError(said("Linear issueCreate returned no URL"))
         return LinearIssue(
             id=str(issue.get("id") or ""),
             url=url,
@@ -2678,7 +2819,7 @@ class LinearClient:
             {"id": issue_id, "input": {"description": description}},
         )
         if not (data.get("issueUpdate") or {}).get("success"):
-            raise RuntimeError("Linear issueUpdate failed")
+            raise RuntimeError(said("Linear issueUpdate failed"))
 
     def cancel_issue(self, issue_id: str) -> None:
         if self.cfg.dry_run:
@@ -2687,7 +2828,7 @@ class LinearClient:
         meta = self._meta_bundle()
         canceled_id = meta.get("canceled_id") or ""
         if not canceled_id:
-            raise RuntimeError("Linear Canceled state not found")
+            raise RuntimeError(said("Linear Canceled state not found"))
         data = self.graphql(
             """
             mutation($id: String!, $input: IssueUpdateInput!) {
@@ -2699,7 +2840,7 @@ class LinearClient:
             {"id": issue_id, "input": {"stateId": canceled_id}},
         )
         if not (data.get("issueUpdate") or {}).get("success"):
-            raise RuntimeError("Linear issue cancel failed")
+            raise RuntimeError(said("Linear issue cancel failed"))
 
 
 @dataclass
@@ -2843,10 +2984,12 @@ def checklist_section(description: str) -> tuple[list[str], int, int] | None:
             if not notes_slot:
                 break
             raise AmbiguousChecklist(
-                f"two unfenced {CHECKLIST_HEADING!r} / {DECISION_HEADING!r} pairs "
-                "with author notes; the generated checklist cannot be told from "
-                "a copied one, so the roll-up is left unchanged until the copy "
-                "is fenced or removed"
+                said(
+                    f"two unfenced {CHECKLIST_HEADING!r} / {DECISION_HEADING!r} pairs "
+                    "with author notes; the generated checklist cannot be told from "
+                    "a copied one, so the roll-up is left unchanged until the copy "
+                    "is fenced or removed"
+                )
             )
         selected = (lines, index, end)
         index = _next_candidate_after_decision(lines, end + 1, notes_slot=notes_slot)
@@ -2859,16 +3002,19 @@ def failure_handoff_ids(issue: LinearIssue | None) -> set[str]:
     try:
         section = checklist_section(issue.description)
     except AmbiguousChecklist as exc:
-        raise AmbiguousChecklist(f"{shown_text(issue.identifier or issue.url)}: {exc}") from None
+        raise AmbiguousChecklist(said("{}: {}", issue.identifier or issue.url, exc)) from None
     if section is None:
         # A fence spanning notes and decision can hide the entire generated
         # section. Missing boundaries do not prove its handoffs were resolved.
         if any(_generated_heading(line, CHECKLIST_HEADING)
                for line in (issue.description or "").replace("\r\n", "\n").split("\n")):
             raise AmbiguousChecklist(
-                f"{shown_text(issue.identifier or issue.url)}: {CHECKLIST_HEADING!r} has no "
-                "unambiguous section boundary; the roll-up is left unchanged "
-                "until the checklist is repaired"
+                said(
+                    "{}: " + repr(CHECKLIST_HEADING) + " has no "
+                    "unambiguous section boundary; the roll-up is left unchanged "
+                    "until the checklist is repaired",
+                    issue.identifier or issue.url,
+                )
             )
         return set()
     lines, start, end = section
@@ -2887,9 +3033,12 @@ def failure_handoff_ids(issue: LinearIssue | None) -> set[str]:
                 # could be a pasted example or the genuine checklist. Do not
                 # retain the copy and do not drop the genuine row: fail closed.
                 raise AmbiguousChecklist(
-                    f"{shown_text(issue.identifier or issue.url)}: unclosed code fence inside "
-                    f"{CHECKLIST_HEADING!r}; retained handoffs are ambiguous, so "
-                    "the roll-up is left unchanged until the checklist is repaired"
+                    said(
+                        "{}: unclosed code fence inside " + repr(CHECKLIST_HEADING) + "; "
+                        "retained handoffs are ambiguous, so "
+                        "the roll-up is left unchanged until the checklist is repaired",
+                        issue.identifier or issue.url,
+                    )
                 )
             index = closer + 1
             continue
@@ -2946,16 +3095,16 @@ def upsert_linear_rollup(
             created = linear.create_triage_issue(title=title, description=description)
             if created:
                 counters.linear += 1
-                log(f"refiled Linear roll-up for PR #{pull.number}: {created.url}")
+                log(said("refiled Linear roll-up for PR #{}: {}", pull.number, created.url))
                 return created.url
             return existing.url
         linear.update_issue(existing.id, description=description)
-        log(f"updated Linear roll-up for PR #{pull.number}: {existing.url}")
+        log(said("updated Linear roll-up for PR #{}: {}", pull.number, existing.url))
         return existing.url
     created = linear.create_triage_issue(title=title, description=description)
     if created:
         counters.linear += 1
-        log(f"filed Linear roll-up for PR #{pull.number}: {created.url}")
+        log(said("filed Linear roll-up for PR #{}: {}", pull.number, created.url))
         return created.url
     return ""
 
@@ -2965,7 +3114,7 @@ def cancel_linear_rollup(issue: LinearIssue, linear: LinearClient, counters: Cou
         return
     linear.cancel_issue(issue.id)
     counters.linear += 1
-    log(f"canceled Linear roll-up {issue.identifier or issue.url}")
+    log(said("canceled Linear roll-up {}", issue.identifier or issue.url))
 
 
 def mediate_thread(
@@ -2983,17 +3132,17 @@ def mediate_thread(
             github.add_labels(pull.number, [NEEDS_DECISION_LABEL])
             counters.labeled += 1
         except Exception as exc:  # noqa: BLE001 — comment still proceeds
-            notice(f"needs-decision label skipped: {exc}")
+            notice(said("needs-decision label skipped: {}", exc))
 
     body = mediation_body(pull, thread, cfg, reason=reason, linear_url=linear_url)
     try:
         github.post_comment(pull.number, body)
     except Exception as exc:  # noqa: BLE001 — keep scanning later PRs/threads
-        notice(f"mediation comment skipped: {exc}")
+        notice(said("mediation comment skipped: {}", exc))
         counters.comment_failed += 1
         return False
     counters.mediated += 1
-    log(f"mediated PR #{pull.number} thread {thread.id} ({reason})")
+    log(said("mediated PR #{} thread {} ({})", pull.number, thread.id, reason))
     return True
 
 
@@ -3020,17 +3169,17 @@ def resolve_eligible_thread(
             pull = refresher(pull)
             live_sha = pull.head_sha or pull.head_oid
         except Exception as exc:  # noqa: BLE001 — fail closed
-            notice(f"head refresh skipped: {exc}")
+            notice(said("head refresh skipped: {}", exc))
             counters.skipped_stale += 1
             return pull, False
     reason = classify_resolve(pull, thread, cfg)
     if reason == "stale-sha":
         counters.skipped_stale += 1
-        log(f"skip (stale SHA after refresh): PR #{pull.number} {thread.id}")
+        log(said("skip (stale SHA after refresh): PR #{} {}", pull.number, thread.id))
         return pull, False
     if reason == "checks":
         counters.skipped_checks += 1
-        log(f"skip (required checks after refresh): PR #{pull.number} {thread.id}")
+        log(said("skip (required checks after refresh): PR #{} {}", pull.number, thread.id))
         return pull, False
     if reason not in {"resolve", "retry-resolve"}:
         return pull, False
@@ -3043,13 +3192,13 @@ def resolve_eligible_thread(
                 thread.id, resolve_reply_body(thread, verdict, live_sha)
             )
         except Exception as exc:  # noqa: BLE001 — do not resolve without a citation
-            notice(f"thread reply skipped: {exc}")
+            notice(said("thread reply skipped: {}", exc))
             counters.resolve_failed += 1
             return pull, False
     try:
         github.resolve_thread(thread.id)
     except Exception as exc:  # noqa: BLE001 — keep scanning later threads
-        notice(f"resolveReviewThread skipped: {exc}")
+        notice(said("resolveReviewThread skipped: {}", exc))
         counters.resolve_failed += 1
         return pull, False
     marked = False
@@ -3057,26 +3206,30 @@ def resolve_eligible_thread(
         github.post_comment(pull.number, resolve_success_body(thread, live_sha))
         marked = True
     except Exception as exc:  # noqa: BLE001 — try an on-thread success marker next
-        notice(f"resolve success marker skipped: {exc}")
+        notice(said("resolve success marker skipped: {}", exc))
         try:
             github.reply_on_thread(
                 thread.id, resolve_success_body(thread, live_sha)
             )
             marked = True
         except Exception as reply_exc:  # noqa: BLE001
-            notice(f"resolve success marker reply skipped: {reply_exc}")
+            notice(said("resolve success marker reply skipped: {}", reply_exc))
     if not marked:
         counters.resolve_failed += 1
         notice(
-            f"resolved PR #{pull.number} {thread.id} without a success marker; "
-            "cap consumed, but not counted as success so a later reopen "
-            "cannot be auto-closed"
+            said(
+                "resolved PR #{} {} without a success marker; "
+                "cap consumed, but not counted as success so a later reopen "
+                "cannot be auto-closed",
+                pull.number,
+                thread.id,
+            )
         )
         # True: GraphQL resolve succeeded, so this run and later scans
         # (via the on-thread cite) consume a daily-cap slot.
         return pull, True
     counters.resolved += 1
-    log(f"resolved PR #{pull.number} thread {thread.id} on {live_sha[:12]}")
+    log(said("resolved PR #{} thread {} on {}", pull.number, thread.id, live_sha[:12]))
     return pull, True
 
 
@@ -3094,7 +3247,7 @@ def with_failure_evidence(pull, cfg, collector):
             thread = replace(thread, failure_evidence=proof["description"])
         threads.append(thread)
     if failures and not evidence.fresh():
-        raise RuntimeError("failure evidence changed")
+        raise RuntimeError(said("failure evidence changed"))
     return replace(pull, threads=tuple(threads)), evidence if failures else None
 
 def scan(
@@ -3119,7 +3272,7 @@ def scan(
             try:
                 login = getter() or ""
             except Exception as exc:  # noqa: BLE001 — fail closed; do not trust markers
-                notice(f"PAT login lookup skipped: {exc}")
+                notice(said("PAT login lookup skipped: {}", exc))
                 login = ""
         if login:
             cfg = replace(cfg, mediator_login=login)
@@ -3134,7 +3287,7 @@ def scan(
     for number in numbers:
         pull = github.load_pr(number)
         if pull is None:
-            notice(f"PR #{number} not found")
+            notice(said("PR #{} not found", number))
             continue
         seen_prs.add(pull.number)
         skip = skip_pr_reason(pull)
@@ -3148,10 +3301,10 @@ def scan(
                     if existing:
                         cancel_linear_rollup(existing, linear, counters)
                 except Exception as extra_exc:  # noqa: BLE001
-                    notice(f"Linear cancel skipped: {extra_exc}")
+                    notice(said("Linear cancel skipped: {}", extra_exc))
             continue
         if skip == "approved-green":
-            log(f"skip (approved on head with green checks): PR #{pull.number}")
+            log(said("skip (approved on head with green checks): PR #{}", pull.number))
             if linear is not None:
                 try:
                     existing = linear.find_by_marker(
@@ -3165,12 +3318,12 @@ def scan(
                     elif existing and not rollup:
                         cancel_linear_rollup(existing, linear, counters)
                 except Exception as extra_exc:  # noqa: BLE001
-                    notice(f"Linear cancel skipped: {extra_exc}")
+                    notice(said("Linear cancel skipped: {}", extra_exc))
             continue
         try:
             pull, failure_evidence = with_failure_evidence(pull, cfg, failure_collector)
         except Exception:  # noqa: BLE001 - refuse new intake, retain ordinary mediation/resolution
-            notice(f"PR #{pull.number}: failure evidence unverified; ordinary routes retained")
+            notice(said("PR #{}: failure evidence unverified; ordinary routes retained", pull.number))
             failure_evidence = None
         rollup = stuck_threads(pull, cfg, for_rollup=True)
         linear_url = ""
@@ -3195,7 +3348,7 @@ def scan(
                     elif existing:
                         cancel_linear_rollup(existing, linear, counters)
             except Exception as exc:  # noqa: BLE001 — mediation still proceeds
-                notice(f"Linear roll-up skipped: {exc}")
+                notice(said("Linear roll-up skipped: {}", exc))
         used_today = mediations_today(pull.issue_comments, cfg)
         remaining = max(0, cfg.max_per_pr_per_day - used_today)
         counters.stuck += len(rollup)
@@ -3205,23 +3358,20 @@ def scan(
             if not reason.startswith("stuck-"):
                 continue
             if not cfg.codex_pat:
-                log(f"skip (no PAT): PR #{pull.number} {thread.id} {reason}")
+                log(said("skip (no PAT): PR #{} {} {}", pull.number, thread.id, reason))
                 continue
             if not cfg.mediator_login:
-                log(f"skip (no PAT login): PR #{pull.number} {thread.id} {reason}")
+                log(said("skip (no PAT login): PR #{} {} {}", pull.number, thread.id, reason))
                 continue
             if remaining <= 0:
                 counters.skipped_cap += 1
-                log(
-                    f"skip (daily cap {cfg.max_per_pr_per_day}): "
-                    f"PR #{pull.number} {thread.id}"
-                )
+                log(said("skip (daily cap {}): PR #{} {}", cfg.max_per_pr_per_day, pull.number, thread.id))
                 continue
             if thread.failure_evidence:
                 try:
                     fresh = failure_evidence is not None and failure_evidence.fresh()
                 except Exception:  # noqa: BLE001 - independently eligible ordinary threads continue
-                    notice(f"PR #{pull.number}: failure evidence recheck unavailable")
+                    notice(said("PR #{}: failure evidence recheck unavailable", pull.number))
                     fresh = False
                 if not fresh:
                     thread = replace(thread, failure_evidence="")
@@ -3252,11 +3402,11 @@ def scan(
             reason = classify_resolve(pull, thread, cfg)
             if reason in {"stale-sha"}:
                 counters.skipped_stale += 1
-                log(f"skip (stale SHA): PR #{pull.number} {thread.id}")
+                log(said("skip (stale SHA): PR #{} {}", pull.number, thread.id))
                 continue
             if reason == "checks":
                 counters.skipped_checks += 1
-                log(f"skip (required checks): PR #{pull.number} {thread.id}")
+                log(said("skip (required checks): PR #{} {}", pull.number, thread.id))
                 continue
             if reason == "render-unverified":
                 # Visible in the run annotations: a GitHub markup change would
@@ -3265,23 +3415,31 @@ def scan(
                 verdict = latest_thread_verdict(thread.id, pull_verdict_comments(pull), cfg)
                 problem = verdict.render_problem if verdict else "no-verdict"
                 notice(
-                    f"auto-resolve skipped (rendered verdict unverified: {problem}): "
-                    f"PR #{pull.number} {thread.id}"
+                    said(
+                        "auto-resolve skipped (rendered verdict unverified: {}): PR #{} {}",
+                        problem,
+                        pull.number,
+                        thread.id,
+                    )
                 )
                 continue
             if reason not in {"resolve", "retry-resolve"}:
                 continue
             if not cfg.codex_pat:
-                log(f"skip resolve (no PAT): PR #{pull.number} {thread.id}")
+                log(said("skip resolve (no PAT): PR #{} {}", pull.number, thread.id))
                 continue
             if not cfg.mediator_login:
-                log(f"skip resolve (no PAT login): PR #{pull.number} {thread.id}")
+                log(said("skip resolve (no PAT login): PR #{} {}", pull.number, thread.id))
                 continue
             if resolve_remaining <= 0:
                 counters.skipped_resolve_cap += 1
                 log(
-                    f"skip resolve (daily cap {cfg.max_resolves_per_pr_per_day}): "
-                    f"PR #{pull.number} {thread.id}"
+                    said(
+                        "skip resolve (daily cap {}): PR #{} {}",
+                        cfg.max_resolves_per_pr_per_day,
+                        pull.number,
+                        thread.id,
+                    )
                 )
                 continue
             pull, posted = resolve_eligible_thread(
@@ -3328,7 +3486,7 @@ def scan(
                     try:
                         extra, extra_evidence = with_failure_evidence(extra, cfg, failure_collector)
                     except Exception:  # noqa: BLE001 - preserve this roll-up and inspect the next PR
-                        notice(f"PR #{extra.number}: retain current handoffs; failure evidence unavailable")
+                        notice(said("PR #{}: retain current handoffs; failure evidence unavailable", extra.number))
                     remaining = stuck_threads(extra, cfg, for_rollup=True)
                     if open_failure_handoffs(extra, issue) or (remaining and failure_handoff_ids(issue)):
                         if cfg.linear_api_key:
@@ -3336,10 +3494,11 @@ def scan(
                     elif not remaining:
                         cancel_linear_rollup(issue, linear, counters)
                 except Exception as issue_exc:  # noqa: BLE001 - this roll-up stays unchanged
-                    notice(f"Linear roll-up {issue.identifier or issue.url} skipped: {issue_exc}")
+                    notice(said("Linear roll-up {} skipped: {}", issue.identifier or issue.url, issue_exc))
         except Exception as extra_exc:  # noqa: BLE001
-            notice(f"Linear roll-up sweep skipped: {extra_exc}")
+            notice(said("Linear roll-up sweep skipped: {}", extra_exc))
     log(
+        said(
         "stuck-thread-watch: "
         f"scanned={counters.scanned} stuck={counters.stuck} "
         f"mediated={counters.mediated} resolved={counters.resolved} "
@@ -3349,6 +3508,7 @@ def scan(
         f"failed={counters.comment_failed} resolve_failed={counters.resolve_failed} "
         f"login_skip={counters.skipped_login} "
         f"linear={counters.linear} labeled={counters.labeled}"
+        )
     )
     return counters
 
@@ -3380,7 +3540,7 @@ def load_failure_collector():
     except (OSError, ImportError, ValueError, AttributeError, SyntaxError, TypeError):
         notice("Failure intake unavailable; ordinary watcher routes remain enabled.")
         def unavailable(*_args):
-            raise RuntimeError("failure intake unavailable")
+            raise RuntimeError(said("failure intake unavailable"))
         return unavailable
 
 def main(argv: list[str] | None = None) -> int:

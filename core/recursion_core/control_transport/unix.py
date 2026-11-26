@@ -64,8 +64,9 @@ NOT_ADMITTED_FRAME = encode_frame(
 )
 # A connection on a reserved slot must send its one priority request within this long.
 RESERVED_TIMEOUT_S = 2.0
-# The names a refusal and an error give the three counts of the reserved slots; the layer above passes the names
-# a person changes (the daemon: its settings rows).
+# The names of the three counts of the reserved slots: the server's refusal of its own arguments always uses these.
+# The busy words of a reserved slot use the names the layer above passes, those a person changes (the daemon: its
+# settings rows).
 RESERVED_NAMES = ("reserved_connections", "reserved_local", "reserved_per_peer")
 # What a priority request is counted under when ``peer_of`` cannot name its peer: a peer, never this machine.
 UNNAMED_PEER = "(unreadable)"
@@ -260,22 +261,22 @@ def _seconds(name: str, value: object) -> float:
     return seconds
 
 
-def check_reserved_shares(total: int, local: int, per_peer: int | None,
-                          names: tuple[str, str, str] = RESERVED_NAMES) -> None:
-    """Refuse shares of the reserved slots that cannot all hold: ``local`` (kept for requests that name no peer)
+def check_reserved_shares(total: int, local: int, per_peer: int | None) -> None:
+    """Refuse arguments of the reserved slots that cannot all hold: ``local`` (kept for requests that name no peer)
     and ``per_peer`` (what one peer may hold; None: no bound of its own) are whole numbers, 0 or more, and this
-    machine's share plus one peer's share fit in ``total``. The words name the three counts by ``names``."""
+    machine's share plus one peer's share fit in ``total``. A guard of the server's own arguments: the words name
+    them by their own names (``RESERVED_NAMES``) with their values. Whoever builds the server answers a person
+    before that (the daemon: its settings rows and the rule they hold, which hand it only counts that fit)."""
 
-    for name, value in ((names[1], local), (names[2], per_peer)):
-        if value is None and name == names[2]:
+    total_name, local_name, per_peer_name = RESERVED_NAMES
+    for name, value in ((local_name, local), (per_peer_name, per_peer)):
+        if value is None and name == per_peer_name:
             continue
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"{name} must be a whole number, 0 or more; found {value!r}")
     if local + (per_peer or 0) > total:
-        raise ValueError(
-            f"{names[1]} ({local}) plus {names[2]} ({per_peer}) is more than {names[0]} ({total}): the share kept "
-            f"for this machine and one paired key's share must both fit in the connections kept for Stop; lower "
-            f"{names[1]} or {names[2]}, or raise {names[0]}")
+        raise ValueError(f"{local_name} ({local}) plus {per_peer_name} ({per_peer}) is more than {total_name} "
+                         f"({total}); a server is not made with arguments that do not fit together")
 
 
 class UnixControlServer:
@@ -328,7 +329,7 @@ class UnixControlServer:
             raise ValueError("max_connections must be positive")
         if reserved_connections < 0 or (reserved_connections and priority is None):
             raise ValueError("reserved_connections needs a priority test and cannot be negative")
-        check_reserved_shares(reserved_connections, reserved_local, reserved_per_peer, reserved_names)
+        check_reserved_shares(reserved_connections, reserved_local, reserved_per_peer)
         idle_timeout_s = _seconds("idle_timeout_s", idle_timeout_s)
         # Checked only when it is used: a server with no reserved slots ignores it, as before.
         if reserved_connections:
@@ -626,14 +627,16 @@ class UnixControlServer:
         with self._lock:
             held = self._peer_held.get(peer, 0)
             if (per_peer is not None and per_peer <= 0) or self._peer_room <= 0:
-                # No reserved slot is open to any peer: neither waiting nor sending again helps, only the counts.
+                # No reserved slot is open to any peer. The request is still served on an ordinary slot once one is
+                # free, so sending it again can help (the frame says retryable); the counts open reserved slots.
                 reason, limit, setting = SHARE_REASONS[2], 0, per_peer_name
+                raised = ([f"{total_name} above {local_name}"] if self._peer_room <= 0 else []) + (
+                    [f"{per_peer_name} to 1 or more"] if per_peer is not None and per_peer <= 0 else [])
                 words = (f"busy: no connection kept for Stop is open to a paired key ({per_peer_name} = "
-                         f"{per_peer}, {local_name} = {local}, {total_name} = {total}); request of paired key "
-                         f"{peer} not delivered, and sending it again does not help; to open such connections "
-                         f"to paired keys, raise {per_peer_name} and keep {local_name} plus {per_peer_name} at "
-                         f"most {total_name} (lower {local_name} or raise {total_name}); a Stop from this "
-                         f"machine is not affected")
+                         f"{per_peer}, {local_name} = {local}, {total_name} = {total}); this Stop of paired key "
+                         f"{peer} was not delivered; it is served on an ordinary connection as soon as one is free, "
+                         f"so sending it again can help; a Stop from this machine is not affected; so that a paired "
+                         f"key's Stop gets a connection kept for Stop, raise {' and '.join(raised)}")
             elif per_peer is not None and held >= per_peer:
                 reason, limit, setting = SHARE_REASONS[0], per_peer, per_peer_name
                 words = (f"busy: paired key {peer} already holds its share of the connections kept for Stop "

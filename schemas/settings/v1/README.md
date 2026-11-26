@@ -25,8 +25,10 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 - A value of the wrong type or outside its range keeps the default (`settings_value_out_of_range`); a
   value is never clamped.
 - Rows that must hold together and do not keep their defaults, all of them, with a warning that names each
-  row, its value and the rule (`settings_values_do_not_fit`): `daemon.stop_reserved_local` plus
-  `daemon.stop_reserved_per_peer` may be at most `daemon.stop_reserved_connections`.
+  row, its value and the rule (`settings_values_do_not_fit`). The rule, in the words of that warning:
+  daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most
+  daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share both
+  fit.
 - On a system without an owner check (Windows) no file is read (`settings_not_read_on_this_system`).
 - `python -m recursion_core.settings` shows each setting, its value in force, its default and its source,
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.

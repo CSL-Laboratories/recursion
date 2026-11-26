@@ -116,14 +116,29 @@ SETTINGS: tuple[Setting, ...] = (
             "at least 1.", floor=1),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
+
+
+def _naming_declared_rows(rules: tuple[Together, ...], declared) -> tuple[Together, ...]:
+    """``rules`` as they are when each names only rows of ``declared``. A rule that names a row the registry does
+    not declare (a misspelled name, a row taken out) stops the import here with that row's name: it is never
+    skipped in silence."""
+    for rule in rules:
+        missing = [name for name in rule.names if name not in declared]
+        if missing:
+            raise ValueError(f"settings.TOGETHER: the rule {rule.says!r} names {', '.join(missing)}, which no row of "
+                             "settings.SETTINGS declares; declare that row or name a declared one")
+    return tuple(rules)
+
+
 # Rows whose values must hold together, each rule declared once here, in data, with its words. Values that break a
-# rule are not used: each row it binds keeps its default, and the note says the rule in these words.
-TOGETHER: tuple[Together, ...] = (
+# rule are not used: each row it binds keeps its default, and the note says the rule in these words. The README's
+# section 'What holds for the file' and the schema's description give each rule in the same words.
+TOGETHER: tuple[Together, ...] = _naming_declared_rows((
     Together("daemon.stop_reserved_connections", ("daemon.stop_reserved_local", "daemon.stop_reserved_per_peer"),
              "daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most "
              "daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share "
              "both fit"),
-)
+), DECLARED)
 
 
 @dataclass(frozen=True)
@@ -312,6 +327,7 @@ def load(environ) -> Loaded:
             values[name] = Value(name, found, row.default, SOURCE_FILE)
     for rule in TOGETHER:
         names = rule.names
+        # Every rule names declared rows (checked at import); a registry a test sets in place of SETTINGS may lack them.
         if not all(name in values for name in names) or all(values[n].source == SOURCE_DEFAULT for n in names):
             continue
         found = [values[n].value for n in names]

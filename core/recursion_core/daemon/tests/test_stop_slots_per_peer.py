@@ -19,11 +19,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if sys.platform.startswith("linux"):
     from recursion_core import settings
     from recursion_core.control_transport import TransportBusy, UnixControlClient
     from recursion_core.control_transport.framing import MAX_FRAME_BYTES, read_frame, write_frame
+    from recursion_core.control_transport import unix
     from recursion_core.control_transport.unix import MAX_CONNECTIONS, UnixControlServer
     from recursion_core.daemon import control_adapter
 
@@ -232,6 +234,39 @@ class AnImpossibleSetOfRowsIsRefused(_Socket):
         for name in ("reserved_connections", "reserved_local", "reserved_per_peer"):
             self.assertIn(name, str(caught.exception))
 
+    def test_the_socket_refuses_its_own_arguments_by_their_names_and_values_and_tells_no_person_what_to_change(self):
+        loaded = {**dict(zip(ROWS, (2, 2, 1))), control_adapter.STOP_SILENT_ROW: 2000}  # handed past the settings
+        with self.assertRaises(ValueError) as caught:
+            control_adapter.control_server(self.sock_dir, self.handler, loaded)
+        words = str(caught.exception)
+        for part in ("reserved_local (2)", "reserved_per_peer (1)", "reserved_connections (2)"):
+            self.assertIn(part, words)
+        for advice in ("daemon.", "setting", "lower", "raise"):
+            self.assertNotIn(advice, words)
+
+    def test_values_in_the_file_that_do_not_fit_get_the_rules_words_and_never_reach_the_sockets_refusal(self):
+        loaded = self.rows("stop_reserved_connections = 2\nstop_reserved_local = 2\nstop_reserved_per_peer = 1\n")
+        notes = [note for note in loaded.notes if note.code == settings.DO_NOT_FIT]
+        self.assertEqual(1, len(notes), loaded.notes)
+        self.assertTrue(settings.TOGETHER)
+        for rule in settings.TOGETHER:
+            self.assertIn(rule.says, notes[0].detail)
+        seen = []
+        check = unix.check_reserved_shares
+
+        def watched(*args, **kwargs):
+            try:
+                check(*args, **kwargs)
+            except Exception as exc:
+                seen.append(("refused", str(exc)))
+                raise
+            seen.append(("taken", args[:3]))
+
+        with mock.patch.object(unix, "check_reserved_shares", watched):
+            server = self.serve(loaded)
+        self.assertEqual([("taken", (4, 2, 1))], seen, "the socket was handed counts the settings did not take")
+        self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "qlocal"}, self.local_stop(server))
+
 
 class StopsOfThisMachineAreAsBefore(_Socket):
     def test_d5_an_untagged_flood_takes_every_reserved_slot_as_today(self):
@@ -273,7 +308,15 @@ class WhenNoStopConnectionIsOpenToAPairedKeyTheWordsSaySo(_Socket):
     paired key: a relayed Stop that meets full ordinary connections is told that, the rows and their values, and
     what to change; never that its key holds a share or that sending it again helps."""
 
-    def words_when(self, text, shown):
+    def words_and_retryable_agree(self, frame):
+        """One assertion ties the busy frame's ``retryable`` to its words, so the two cannot part."""
+        error = frame["error"]
+        says_it_helps = ("so sending it again can help" in error["detail"]
+                         and "does not help" not in error["detail"])
+        self.assertEqual((True, True), (error["retryable"], says_it_helps),
+                         f"the frame's retryable and its words part: {error!r}")
+
+    def words_when(self, text, shown, advice):
         server = self.serve(self.rows(text))
         self.flood(server, ["device-a"], count=MAX_CONNECTIONS + 3)
         self.assertEqual(3, len(self.refusals()))
@@ -281,22 +324,49 @@ class WhenNoStopConnectionIsOpenToAPairedKeyTheWordsSaySo(_Socket):
         self.assertIn("no connection kept for Stop is open to a paired key", words)
         for part in shown:
             self.assertIn(part, words)
-        self.assertIn("request of paired key device-a not delivered", words)
-        self.assertIn("raise daemon.stop_reserved_per_peer", words)
-        self.assertIn("lower daemon.stop_reserved_local or raise daemon.stop_reserved_connections", words)
-        self.assertIn("a Stop from this machine is not affected", words)
+        self.assertIn("this Stop of paired key device-a was not delivered; it is served on an ordinary connection "
+                      "as soon as one is free, so sending it again can help; a Stop from this machine is not "
+                      "affected; so that a paired key's Stop gets a connection kept for Stop, raise " + advice, words)
         self.assertNotIn("already holds", words)
-        self.assertNotIn("send it again", words)
+        self.assertNotIn("does not help", words)
+        frame = _once(server.path, _stop_run("again", "device-a"))
+        self.assertEqual("no_peer_share", frame["error"]["reason"])
+        self.words_and_retryable_agree(frame)
         self.assertEqual({}, server.peer_shares)
         self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "qlocal"}, self.local_stop(server))
 
     def test_with_the_per_key_row_at_0_the_words_name_it_and_what_to_change(self):
-        self.words_when("stop_reserved_per_peer = 0\n", ["daemon.stop_reserved_per_peer = 0"])
+        self.words_when("stop_reserved_per_peer = 0\n", ["daemon.stop_reserved_per_peer = 0"],
+                        "daemon.stop_reserved_per_peer to 1 or more")
 
     def test_with_the_local_row_equal_to_the_total_the_words_name_the_three_rows(self):
         self.words_when("stop_reserved_connections = 4\nstop_reserved_local = 4\nstop_reserved_per_peer = 0\n",
                         ["daemon.stop_reserved_per_peer = 0", "daemon.stop_reserved_local = 4",
-                         "daemon.stop_reserved_connections = 4"])
+                         "daemon.stop_reserved_connections = 4"],
+                        "daemon.stop_reserved_connections above daemon.stop_reserved_local and "
+                        "daemon.stop_reserved_per_peer to 1 or more")
+
+    def test_a_refused_stop_sent_again_once_an_ordinary_connection_is_free_is_served(self):
+        server = self.serve(self.rows("stop_reserved_per_peer = 0\n"))
+        held = self.flood(server, ["device-b"], count=MAX_CONNECTIONS)
+        self.assertEqual(MAX_CONNECTIONS, len(held), "every ordinary connection is held")
+        message = _stop_run("again", "device-a")
+        refused = _once(server.path, message)
+        self.assertEqual(("busy", "no_peer_share", False), tuple(refused["error"].get(k) for k in
+                                                              ("code", "reason", "delivered")))
+        self.words_and_retryable_agree(refused)
+        self.assertEqual([], [key for key in self.handler.held if key == "device-a"])
+        self.join()  # the held Stops are answered and their clients go: the ordinary connections are free
+        deadline, tries = time.monotonic() + SETTLE_S, 0
+        while True:
+            tries += 1
+            reply = _once(server.path, message, drain=False)
+            if reply.get("ok") or time.monotonic() > deadline or tries >= 200:
+                break
+            self.assertEqual("no_peer_share", reply["error"]["reason"])
+            time.sleep(0.05)
+        self.assertEqual({"ok": True, "result": {"code": "pending"}, "id": "q-again"}, reply, f"after {tries} tries")
+        self.assertIn("device-a", self.handler.held)
 
 
 def _stop_run(run, key=None):

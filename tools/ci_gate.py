@@ -214,6 +214,25 @@ STRICT_AREAS: tuple[StrictArea, ...] = (
         "the developer key install",
         ("core/recursion_core/daemon/tests/test_install_developer_key.py",),
     ),
+    StrictArea(
+        "the daemon's plugin host",
+        (
+            "core/recursion_core/daemon/tests/test_plugins.py",
+            "core/recursion_core/daemon/tests/test_adv2_plugins.py",
+        ),
+    ),
+    StrictArea(
+        "the daemon's control socket, CLI and GUI door",
+        ("core/recursion_core/daemon/tests/test_adv1_socket_cli_gui.py",),
+    ),
+    StrictArea(
+        "Stop under a flood of output",
+        ("core/recursion_core/tui/tests/test_stop_load.py",),
+    ),
+    StrictArea(
+        "a run's unit under the real service manager",
+        ("core/recursion_core/daemon/tests/test_adv1_real_manager.py",),
+    ),
 )
 
 

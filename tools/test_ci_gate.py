@@ -1098,6 +1098,111 @@ class StrictAreaTests(unittest.TestCase):
                 self.assertIn(name, by_area)
                 self.assertEqual(sorted(by_area[name]), list(paths))
 
+    MORE_STRICT_KINDS = {
+        "the daemon's plugin host": (
+            "core/recursion_core/daemon/tests/test_adv2_plugins.py",
+            "core/recursion_core/daemon/tests/test_plugins.py",
+        ),
+        "the daemon's control socket, CLI and GUI door": (
+            "core/recursion_core/daemon/tests/test_adv1_socket_cli_gui.py",
+        ),
+        "Stop under a flood of output": ("core/recursion_core/tui/tests/test_stop_load.py",),
+        "a run's unit under the real service manager": (
+            "core/recursion_core/daemon/tests/test_adv1_real_manager.py",
+        ),
+    }
+
+    def test_k2_the_plugin_host_the_control_door_stop_under_load_and_the_real_manager_are_areas(self) -> None:
+        by_area = ci_gate.strict_area_files(ci_gate.assert_tests_accounted())
+        for name, paths in self.MORE_STRICT_KINDS.items():
+            with self.subTest(area=name):
+                self.assertIn(name, by_area)
+                self.assertEqual(sorted(by_area[name]), list(paths))
+                area = next(area for area in ci_gate.STRICT_AREAS if area.name == name)
+                self.assertEqual(area.expected_skip, ())
+
+    # Every area of the table with its prefixes and the platforms where it may skip whole:
+    # an area, a prefix or a mark leaves the table only with an edit of this list too.
+    WHOLE_TABLE = {
+        "plugin signing and install": (("core/recursion_core/plugin_security/tests/",), ()),
+        "plugin signatures made and checked with the signing backend": (
+            (
+                "core/recursion_core/plugin_security/tests/test_authority.py",
+                "core/recursion_core/plugin_security/tests/test_authority_toctou.py",
+                "core/recursion_core/plugin_security/tests/test_authority_verify_cache.py",
+                "core/recursion_core/plugin_security/tests/test_mutants.py",
+                "core/recursion_core/plugin_security/tests/test_r4_harness.py",
+                "core/recursion_core/daemon/tests/test_r4_entry.py",
+            ),
+            (),
+        ),
+        "Stop and the run's processes": (
+            ("core/recursion_core/cgroup_leaf/tests/", "core/recursion_core/control/tests/"),
+            (),
+        ),
+        "the run's process leaf on Linux": (
+            ("core/recursion_core/cgroup_leaf/tests/test_cgroup_leaf.py",),
+            ("win32", "darwin"),
+        ),
+        "paired devices and the relay": (("core/recursion_core/control_transport/tests/",), ()),
+        "what a run's child process is given": (("core/recursion_core/child_env/tests/",), ()),
+        "subscription sign-in and the owner's calls": (("core/recursion_core/subscription_routes/tests/",), ()),
+        "the person's settings and the secrets they guard": (
+            ("core/recursion_core/daemon/tests/test_settings.py",),
+            (),
+        ),
+        "the breaker": (
+            (
+                "core/recursion_core/daemon/tests/test_breaker.py",
+                "core/recursion_core/daemon/tests/test_adv2_breaker.py",
+                "core/recursion_core/routes/tests/test_breaker.py",
+            ),
+            (),
+        ),
+        "the engine user": (("core/recursion_core/daemon/tests/test_engine_user.py",), ()),
+        "Stop on the daemon's side": (
+            (
+                "core/recursion_core/daemon/tests/test_stop_crash.py",
+                "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
+            ),
+            (),
+        ),
+        "the start path and the launch guards": (
+            (
+                "core/recursion_core/daemon/tests/test_start_path.py",
+                "core/recursion_core/routes/tests/test_launch_guards.py",
+            ),
+            (),
+        ),
+        "the developer key install": (("core/recursion_core/daemon/tests/test_install_developer_key.py",), ()),
+        "the daemon's plugin host": (
+            (
+                "core/recursion_core/daemon/tests/test_plugins.py",
+                "core/recursion_core/daemon/tests/test_adv2_plugins.py",
+            ),
+            (),
+        ),
+        "the daemon's control socket, CLI and GUI door": (
+            ("core/recursion_core/daemon/tests/test_adv1_socket_cli_gui.py",),
+            (),
+        ),
+        "Stop under a flood of output": (("core/recursion_core/tui/tests/test_stop_load.py",), ()),
+        "a run's unit under the real service manager": (
+            ("core/recursion_core/daemon/tests/test_adv1_real_manager.py",),
+            (),
+        ),
+    }
+
+    def test_k2_the_table_is_whole_area_by_area(self) -> None:
+        table = {
+            area.name: (tuple(area.prefixes), tuple(platform for platform, _ in area.expected_skip))
+            for area in ci_gate.STRICT_AREAS
+        }
+        self.assertEqual(sorted(table), sorted(self.WHOLE_TABLE))
+        for name, pinned in self.WHOLE_TABLE.items():
+            with self.subTest(area=name):
+                self.assertEqual(table[name], pinned)
+
 
 def ci_gate_area(name, prefixes, expected_skip):
     area_type = getattr(ci_gate, "StrictArea", None)

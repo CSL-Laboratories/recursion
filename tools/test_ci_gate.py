@@ -879,6 +879,12 @@ class StrictAreaTests(unittest.TestCase):
         counts = ci_gate.read_counts(self.counts_file({**self.COUNTS_LINE, "first_skip_reason": reason}))
         self.assertEqual(counts.first_skip_reason, "r" * ci_gate.SKIP_REASON_MAX_CHARS)
 
+    def test_k1_a_first_skip_reason_that_is_not_text_is_read_as_text(self) -> None:
+        for value, text in ((7, "7"), (None, "None"), (["no", "backend"], "['no', 'backend']")):
+            with self.subTest(value=value):
+                counts = ci_gate.read_counts(self.counts_file({**self.COUNTS_LINE, "first_skip_reason": value}))
+                self.assertEqual((counts.error, counts.first_skip_reason), ("", text))
+
     def test_k1_a_failing_test_of_a_strict_area_fails_the_gate(self) -> None:
         areas = (self.area("core/area_892/tests/"),)
         with self.assertRaises(SystemExit) as raised:

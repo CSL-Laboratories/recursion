@@ -307,9 +307,12 @@ def has_script_entry(path: Path) -> bool:
 # unittest tests are collected, so free-standing ``test_*`` functions cannot pass silently.
 # Given a second argument (a file of a STRICT area), it writes one JSON line of counts
 # there. A file, not stdout: a test's own output can never stand in for the counts.
+# A third argument is the file's module name: it is then imported by that name, so the
+# processes a test starts itself (a spawn or forkserver start) can import it again.
 UNITTEST_FILE_RUNNER = (
     "import importlib.util, sys, unittest\n"
     "counts_path = sys.argv[2] if len(sys.argv) > 2 else None\n"
+    "module_name = sys.argv[3] if len(sys.argv) > 3 else ''\n"
     "def write_counts(collected, run=0, skipped=0, skipped_run=0, expected_failures=0, reason=''):\n"
     "    if counts_path:\n"
     "        import json\n"
@@ -317,11 +320,17 @@ UNITTEST_FILE_RUNNER = (
     "                  'expected_failures': expected_failures, 'first_skip_reason': reason}\n"
     "        with open(counts_path, 'w', encoding='utf-8') as handle:\n"
     "            handle.write(json.dumps(counts) + '\\n')\n"
-    "spec = importlib.util.spec_from_file_location('gate_test_module', sys.argv[1])\n"
-    "mod = importlib.util.module_from_spec(spec)\n"
-    "if counts_path:\n"
-    "    sys.modules[spec.name] = mod  # a script-style file's dataclasses look their module up\n"
-    "spec.loader.exec_module(mod)\n"
+    "if module_name:\n"
+    "    import os\n"
+    "    mod = importlib.import_module(module_name)\n"
+    "    if os.path.realpath(mod.__file__) != os.path.realpath(sys.argv[1]):\n"
+    "        raise SystemExit(f'{module_name} loads {mod.__file__}, not {sys.argv[1]}')\n"
+    "else:\n"
+    "    spec = importlib.util.spec_from_file_location('gate_test_module', sys.argv[1])\n"
+    "    mod = importlib.util.module_from_spec(spec)\n"
+    "    if counts_path:\n"
+    "        sys.modules[spec.name] = mod  # a script-style file's dataclasses look their module up\n"
+    "    spec.loader.exec_module(mod)\n"
     "suite = unittest.defaultTestLoader.loadTestsFromModule(mod)\n"
     "if suite.countTestCases() == 0:\n"
     "    import asyncio, inspect\n"
@@ -425,7 +434,10 @@ def run_test_file(
         counts_path = Path(scratch) / "counts.json"
         print(f"RUN {display} (counted: STRICT area)", flush=True)
         result = subprocess.run(
-            [sys.executable, "-X", "utf8", "-B", *cmd, str(counts_path)],
+            [
+                sys.executable, "-X", "utf8", "-B", *cmd,
+                str(counts_path), counted_module_name(rel, base),
+            ],
             cwd=base,
             timeout=timeout,
             check=False,
@@ -443,6 +455,22 @@ def run_test_file(
             )
         raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
     return counts
+
+
+def counted_module_name(rel: str, root: Path | None = None) -> str:
+    """The dotted name a core/ test file imports under, or "" when it has none."""
+    base = root or ROOT
+    parts = rel.split("/")
+    if len(parts) < 3 or parts[0] != CORE_ROOT or not parts[-1].endswith(".py"):
+        return ""
+    package = parts[1:-1]
+    for depth in range(1, len(package) + 1):
+        if not (base / CORE_ROOT / Path(*package[:depth]) / "__init__.py").is_file():
+            return ""
+    names = [*package, parts[-1][: -len(".py")]]
+    if not all(name.isidentifier() for name in names):
+        return ""
+    return ".".join(names)
 
 
 def _under(path: str, prefix: str) -> bool:

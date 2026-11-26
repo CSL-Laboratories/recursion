@@ -700,6 +700,35 @@ class StrictAreaTests(unittest.TestCase):
         )
         self.assertEqual((counts.collected, counts.executed), (1, 1))
 
+    def test_t5_a_core_file_is_counted_under_its_module_name(self) -> None:
+        write(self.repo / "core" / "pkg_892" / "__init__.py", "")
+        write(self.repo / "core" / "pkg_892" / "tests" / "__init__.py", "")
+        rel = "core/pkg_892/tests/test_spawn.py"
+        self.assertEqual(ci_gate.counted_module_name(rel, self.repo), "pkg_892.tests.test_spawn")
+        self.assertEqual(ci_gate.counted_module_name("tools/test_spawn.py", self.repo), "")
+        self.assertEqual(ci_gate.counted_module_name("core/loose/test_spawn.py", self.repo), "")
+        counts = self.counts_of(
+            rel,
+            "import multiprocessing, os, tempfile, unittest\n"
+            "def mark(path):\n"
+            "    open(path, 'w').close()\n"
+            "class Spawned(unittest.TestCase):\n"
+            "    def test_a_spawned_child_imports_this_module(self):\n"
+            "        with tempfile.TemporaryDirectory() as scratch:\n"
+            "            path = os.path.join(scratch, 'mark')\n"
+            "            child = multiprocessing.get_context('spawn').Process(target=mark, args=(path,))\n"
+            "            child.start()\n"
+            "            child.join(120)\n"
+            "            if child.exitcode is None:\n"
+            "                child.kill()\n"
+            "                child.join()\n"
+            "            self.assertEqual(child.exitcode, 0)\n"
+            "            self.assertTrue(os.path.exists(path))\n"
+            'if __name__ == "__main__":\n'
+            "    unittest.main()\n",
+        )
+        self.assertEqual((counts.collected, counts.executed, counts.error), (1, 1, ""))
+
     def test_t6_area_expected_to_skip_on_this_platform_passes_and_says_so(self) -> None:
         areas = (self.area("core/area_892/tests/", expected_skip=((sys.platform, "needs a host with the backend"),)),)
         printed = self.run_gate({self.AREA_FILE: self.ALL_SKIPPED}, areas)

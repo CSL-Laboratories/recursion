@@ -18,14 +18,14 @@ person's run isolation setting):
 
 * a plain header (``unit_only``, the shipped default): the first process is the kernel's
   child subreaper of the run, so every orphan of the run becomes its child wherever its
-  cgroup is. At Stop the daemon walks that tree before the unit is stopped, again and again
-  until a walk finds nothing new, stops each member outside the unit, and ends every member,
-  also one that moved out of the unit. It answers stopped only where it knows the whole run:
-  where the run ended its own first process (the same user can), the daemon was started
-  again during the Stop, or the walk passed its bound, it answers that it could not confirm.
-  What Stop can still miss here: a process the run moves out of the unit while the unit is
-  being stopped, after the last walk, when the process that started it ends before the first
-  process does. When the first process ends on its own, with no child left, it says so through
+  cgroup is. At Stop the daemon gives the run its one interrupt, freezes the unit and walks
+  that tree with every member frozen or stopped, again and again until a walk finds nothing
+  new, and ends every member, also one that moved out of the unit; only then does the unit's
+  stop end the first process. It answers stopped only where it knows the whole run: where the
+  run ended its own first process (the same user can), a walk passed its bound or could not be
+  finished, the unit could not be frozen, or the first process ended while no daemon ran, it
+  answers that it could not confirm, and that answer stays. When the first process ends on its
+  own, with no child left, it says so through
   the mark channel (``MARK_SOCKET``, in the run's folder of the daemon's owner-only state
   folder) and waits until the daemon says it took the mark, sending again while no daemon
   answers (``MARK_RESEND``: how often and for how long, from the person's settings). The daemon

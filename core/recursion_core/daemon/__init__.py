@@ -50,6 +50,8 @@ UNIT = re.compile(r'recursion-run-[a-zA-Z0-9_-]{1,64}\.service')
 # Nothing is relaunched: workload restart after reboot needs a founder policy.
 TERMINAL = frozenset({'terminated', 'lost_reboot'})
 SCHEMA_VERSION = 1
+# How much of an observation's detail a run's row keeps (Registry.state); words longer than this are cut there.
+ROW_DETAIL_MAX = 500
 # A delegated unit cgroup is shallow. Past either bound the walk is not a
 # positive empty result: callers treat None as unknown, never as terminated.
 CGROUP_WALK_MAX_DEPTH = 64
@@ -309,24 +311,40 @@ _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
 _INIT_TABLE = ('CREATE TABLE IF NOT EXISTS run_inits '
                '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL, '
                "kind TEXT NOT NULL DEFAULT 'pidns', ended TEXT NOT NULL DEFAULT '')")
-# What a person reads when Stop cannot know that every process of a run has ended. It is not 'stopped'.
-UNCONFIRMED = ('Stop could not confirm that every process of run {run} has ended: {why}. It saw {seen} of them '
-               'alive and ended them; what it could not see may still run. Look for them with '
-               '`ps -u "$USER" -o pid,ppid,lstart,args`, end them yourself (they are your own processes) and press '
-               'Stop again, or set run isolation to "namespaces", under which Stop can follow every process of a run.')
-WHY_FIRST_GONE = ("the run's first process had ended before Stop could walk what it adopted, and it did not end on "
-                  'its own (a process of the run, or another one with your rights, ended it), so what it had adopted '
-                  'could no longer be followed')
-WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds} rounds (the daemon's "
-             'walk bound, WALK_ROUNDS)')
+# What a person reads when Stop cannot know that every process of a run has ended. It is not 'stopped', and it is
+# the run's row detail, which keeps ROW_DETAIL_MAX characters: unconfirmed_words keeps it whole within that, so the
+# two sentences that say what the person can do always stand at its end. The row is the run's own, so the words
+# name no run id (the log line does). The answer stays: no later look, also of a daemon started again, makes the
+# run known (Daemon._carry_unconfirmed), so the words do not ask for another Stop.
+UNCONFIRMED = ('Stop could not confirm that every process of this run ended: {why}. It ended the {seen} it saw; '
+               'others may still run, and this answer stays. Find them with `ps -u "$USER" -o pid,ppid,lstart,args` '
+               "and end them yourself. To keep a run's processes in its unit, set isolation = \"namespaces\" under "
+               '[run] in your settings file and start the daemon again.')
+UNCONFIRMED_HEAD = UNCONFIRMED.split('{why}')[0]
+WHY_FIRST_GONE = ("the run's first process had ended before Stop walked what it adopted, ended by a process of the run "
+                  'or another one with your rights')
+WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds} rounds (the setting "
+             'stop.walk_rounds)')
 WHY_UNREAD = "a walk of the run's processes could not be finished"
 WHY_HELD = ("a walk of the run's processes could not be finished: the run had more of them than Stop holds at once "
-            '({held}, the held bound, HELD_MAX)')
+            '({held}, the setting stop.held_max)')
 WHY_UNENDED = '{left} of them could not be ended ({pids})'
 WHY_UNFROZEN = ("the run's unit could not be frozen while Stop walked the run, so a process of the run could have "
                 'left the unit unseen')
-WHY_RESTART = ('the daemon was started again while this Stop was in flight, and the run\'s first process ended '
-               'while no daemon walked what it adopted; what the earlier daemon had found was ended by its record')
+WHY_RESTART = ("the daemon was started again during this Stop and the run's first process ended while no daemon "
+               'walked it; what the earlier daemon had found was ended')
+
+
+def unconfirmed_words(why, seen):
+    """The row's words for a Stop that could not be confirmed, whole within ROW_DETAIL_MAX characters: where they
+    would be longer (a long list of processes that could not be ended), the reason is shortened, never the
+    sentences that say what the person can do."""
+    words = UNCONFIRMED.format(why=why, seen=seen)
+    over = len(words) - ROW_DETAIL_MAX
+    if over > 0:
+        why = why[:max(0, len(why) - over - 3)] + '...'
+        words = UNCONFIRMED.format(why=why, seen=seen)
+    return words
 
 
 def _duration_s(text):
@@ -838,7 +856,7 @@ class Registry:
             db.execute("UPDATE runs SET state=CASE WHEN stop=1 AND ?='running' "
                        "THEN 'stopping' ELSE ? END, detail=?, updated=? WHERE run_id=? "
                        "AND state NOT IN ('terminated', 'lost_reboot')",
-                       (value, value, detail[:500], time.time(), run_id))
+                       (value, value, detail[:ROW_DETAIL_MAX], time.time(), run_id))
 
     # Control-API run records (CSL-798 record shape), one JSON document per run. They share
     # this file and its publish discipline, so a control record and the run row it belongs
@@ -1386,17 +1404,33 @@ class Daemon:
     def _unconfirm(self, run_id, why, unknowable=True):
         """Keep why ``run_id``'s Stop cannot be confirmed, log it, and answer None (not stopped). What Stop holds of
         the run is ended first and every handle of it let go. The answer stays: no later look of this daemon makes
-        the whole run known (Daemon.stop_unconfirmed), and the first reason is the one kept."""
+        the whole run known (Daemon.stop_unconfirmed), and the first reason is the one kept, also the one a daemon
+        before this one put on the run's row (``_carry_unconfirmed``)."""
         if run_id in self._trees:
             self._end_held(run_id)
             self._release(run_id)
+        self._carry_unconfirmed(run_id)
         if run_id in self._unknowable:
             return None
         self._unknowable.add(run_id)
-        words = UNCONFIRMED.format(run=run_id, why=why, seen=self._ended_count.get(run_id, 0))
-        log.warning('%s', words)
+        words = unconfirmed_words(why, self._ended_count.get(run_id, 0))
+        log.warning('run %s: %s', run_id, words)
         self._unconfirmed[run_id] = words
         return None
+
+    def _carry_unconfirmed(self, run_id):
+        """A Stop of ``run_id`` that a daemon before this one answered as not confirmed stays so, with its first
+        reason: the words on the run's row are taken back as they are, so a daemon started again never re-words them
+        or turns them into 'stopped'. Under the lock."""
+        if run_id in self._unknowable:
+            return
+        try:
+            detail = self.registry.get(run_id).detail
+        except KeyError:
+            return
+        if detail.startswith(UNCONFIRMED_HEAD):
+            self._unknowable.add(run_id)
+            self._unconfirmed[run_id] = detail
 
     def _release(self, run_id):
         """Let go of every handle Stop holds of ``run_id``'s members. Under the lock."""
@@ -1667,6 +1701,7 @@ class Daemon:
         """A subreaper run's first process is gone, under its Stop. True only when nothing the run started can
         still live: every member held is ended, and either the tree was walked to its end while the first process
         lived, or the first process ended on its own (with no child left). Else the third answer. Under the lock."""
+        self._carry_unconfirmed(run_id)
         earlier = self._load_held(run_id)
         cleared = self._tree_cleared(run_id)
         if run_id in self._unknowable:
@@ -1847,7 +1882,7 @@ class Daemon:
             detail = detail or 'process still alive; termination not attested'
         # An observation that changes nothing is not written: every write is a full publish
         # of the registry file (ADV1-6).
-        if (state, detail[:500]) != (run.state, run.detail):
+        if (state, detail[:ROW_DETAIL_MAX]) != (run.state, run.detail):
             self.registry.state(run.run_id, state, detail)
 
     def _recorded_cgroup_clear(self, run, cgroup=None):

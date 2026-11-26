@@ -1,9 +1,8 @@
 """Stop answers 'stopped' only once what the run started and Stop can follow is gone (run isolation).
 
-What it cannot follow is named: under 'unit_only' a process moved out of the unit while the unit is being
-stopped, after Stop's last walk, whose parent ends before the first process (where Stop cannot know the whole
-run it answers that it could not confirm, never stopped); under both values a process the run asked the person's service manager or
-message bus to start (live cases marked as a known open gap).
+What it cannot follow is named: under 'unit_only', where Stop cannot know the whole run, it answers that it could
+not confirm, never stopped, and that answer stays; under both values a process the run asked the person's service
+manager or message bus to start (live cases marked as a known open gap).
 
 The fake cases run on every Linux host. The live cases start real transient units in the
 running ``systemd --user`` manager and run only where ``RECURSION_RUN_ISOLATION_CELLS=1``.
@@ -222,7 +221,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual(answer, UNKNOWN)
         self.assertLessEqual(len(opened), 2)
         self.assertEqual([pid for pid in opened if alive(pid)], [])
-        self.assertIn('HELD_MAX', self.daemon.stop_unconfirmed(self.run_id))
+        self.assertIn('stop.held_max', self.daemon.stop_unconfirmed(self.run_id))
 
     def test_a_subreaper_run_member_left_after_its_first_process_is_ended_before_stopped(self):
         first, child = self.first_with_a_child()
@@ -368,7 +367,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertIn('could not confirm', words)
         self.assertIn('first process had ended before', words)
         self.assertIn('namespaces', words)  # what the person can do
-        self.assertIn(self.registry.get(self.run_id).detail, words)
+        self.assertEqual(self.registry.get(self.run_id).detail, words)  # stored whole, not a cut prefix
 
     def test_a_walk_past_its_bound_is_never_stopped(self):
         self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=1)
@@ -435,6 +434,78 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertFalse(alive(child))
         self.assertIn('started again', restarted.stop_unconfirmed(self.run_id))
         self.assertEqual(restarted.registry.get(self.run_id).state, 'unknown')
+
+    LAST_SENTENCE = ('To keep a run\'s processes in its unit, set isolation = "namespaces" under [run] in your '
+                     'settings file and start the daemon again.')
+
+    def first_gone_on_a_run_of(self, length):
+        """A subreaper run whose id has ``length`` characters and whose first process the run itself ended: its
+        Stop's answer and the words stored on its row."""
+        run_id = ('r%d-' % length).ljust(length, 'x')
+        self.run_id, self.group = run_id, '/user.slice/test/recursion-run-%s.service' % run_id
+        self.daemon.start(run_id, ['standin'])
+        with mock.patch.object(daemon_module, 'proc_cgroup', return_value=self.group + '/engine'):
+            first, child = self.first_with_a_child()
+            first.kill()  # the run ends its own first process
+            first.wait(10)
+            answer = self.stop_and_confirm(self.daemon, 5.0)
+        return answer, self.registry.get(run_id).detail
+
+    def test_the_stored_words_end_with_what_the_person_can_do_whatever_the_run_id(self):
+        for length in (15, 64):  # 64: the longest run id (RUN_ID)
+            with self.subTest(length=length):
+                answer, stored = self.first_gone_on_a_run_of(length)
+                self.assertEqual(answer, UNKNOWN)
+                self.assertEqual(stored, self.daemon.stop_unconfirmed(self.run_id))  # stored whole
+                self.assertTrue(stored.endswith(self.LAST_SENTENCE), stored[-160:])
+                self.assertIn('and end them yourself.', stored)
+
+    def test_no_reason_pushes_the_words_past_the_row(self):
+        whys = (daemon_module.WHY_FIRST_GONE, daemon_module.WHY_RESTART, daemon_module.WHY_UNREAD,
+                daemon_module.WHY_UNFROZEN, daemon_module.WHY_BOUND.format(rounds=100000),
+                daemon_module.WHY_HELD.format(held=65536),
+                daemon_module.WHY_UNENDED.format(left=4096, pids=', '.join(str(n) for n in range(4096))))
+        for why in whys:
+            with self.subTest(why=why[:40]):
+                words = daemon_module.unconfirmed_words(why, 65536)
+                self.assertLessEqual(len(words), daemon_module.ROW_DETAIL_MAX)
+                self.assertTrue(words.endswith(self.LAST_SENTENCE))
+                for gone in ('press Stop', 'Stop again', 'every process of a run', 'set run isolation'):
+                    self.assertNotIn(gone, words)
+        for why in whys[:-1]:  # every reason but a long list of processes stands whole
+            self.assertIn(why, daemon_module.unconfirmed_words(why, 65536))
+        self.registry.state(self.run_id, 'unknown', 'y' * (daemon_module.ROW_DETAIL_MAX + 100))
+        self.assertEqual(len(self.registry.get(self.run_id).detail), daemon_module.ROW_DETAIL_MAX)
+
+    def test_a_daemon_started_again_keeps_the_first_reason_and_the_answer(self):
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=1)
+        pool = [subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+                for _ in range(GROW_POOL)]
+        for member in pool:
+            self.addCleanup(lambda m=member: (m.poll() is None and m.kill(), m.wait(10)))
+        shown = []
+
+        def children(pid):  # the first process seems to have started one more child before every walk
+            if pid != self.init.pid:
+                return []
+            if len(shown) < len(pool):
+                shown.append(pool[len(shown)].pid)
+            return list(shown)
+
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+            self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
+                                    'subreaper')
+            self.daemon.stop(self.run_id, cgroup=self.group)
+            self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0), UNKNOWN)
+        first = self.daemon.stop_unconfirmed(self.run_id)
+        self.assertIn('rounds', first)
+        self.assertEqual(self.registry.get(self.run_id).detail, first)
+        self.daemon.close()
+        restarted = Daemon(Registry(self.registry.directory), self.manager, boot_id=lambda: 'boot-ri')
+        self.addCleanup(restarted.close)
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
+        self.assertEqual(restarted.stop_unconfirmed(self.run_id), first)  # not re-worded as a restart
+        self.assertEqual(restarted.registry.get(self.run_id).detail, first)
 
     def test_what_a_stop_holds_is_on_record_with_its_start_time(self):
         first, child = self.first_with_a_child()
@@ -533,14 +604,14 @@ class RunIsolationSettingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state', run_isolation='off')
         built = launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state')
-        self.assertEqual(built.run_isolation, launcher.RUN_ISOLATION)
+        self.assertEqual(built.run_isolation, settings.run_isolation_default())
         self.assertEqual(launcher.run_isolation_status('unit_only'),
                          {'run_isolation': 'unit_only', 'words': launcher.UNIT_ONLY_WORDS + ' ' + launcher.BUS_GAP_WORDS})
         self.assertEqual(launcher.run_isolation_status('namespaces'),
                          {'run_isolation': 'namespaces', 'words': launcher.NAMESPACES_WORDS + ' ' + launcher.BUS_GAP_WORDS})
         words = launcher.run_isolation_words('user', 'EPERM')
         for part in ('refused to create the user namespace (EPERM)', 'run isolation setting "namespaces"',
-                     'allow unprivileged user namespaces', '"unit_only"', 'Stop can miss a process the run moves out of its unit'):
+                     'allow unprivileged user namespaces', '"unit_only"', 'a process the run starts can leave its unit'):
             self.assertIn(part, words)
 
 
@@ -600,6 +671,10 @@ PROMISES = (
     ('unit_only', 'Stop ends what the run started that it can follow, also outside its unit',
      ((engine_exec._first, ('become_subreaper',)), (Daemon.stop, ('_hold_tree', '_reconcile')),
       (Daemon.init_cleared, ('_hold_tree', '_first_gone')), (Daemon._first_gone, ('_tree_cleared',)))),
+    ('unit_only', 'It answers stopped only where it can know the whole run',
+     ((Daemon._first_gone, ('_carry_unconfirmed', '_tree_cleared', '_ended_clean')),
+      (Daemon._chase, ('interrupt', 'freeze', '_hold_tree', 'thaw')),
+      (Daemon.init_cleared, ('_init_alive', '_take_mark', '_first_gone')))),
 )
 
 
@@ -628,9 +703,19 @@ class StopWordsTest(unittest.TestCase):
                      'systemctl --user stop'):
             self.assertIn(part, launcher.BUS_GAP_WORDS)
         unit_only = launcher.run_isolation_status('unit_only')['words']
-        for part in ('It can miss a process the run moved out of its unit', 'set run isolation to "namespaces"'):
+        for part in ('A process the run starts can leave its unit', launcher.set_isolation_words('namespaces')):
             self.assertIn(part, unit_only)
         self.assertNotIn('can miss', launcher.run_isolation_status('namespaces')['words'])
+
+    def test_stopped_rests_only_on_a_counted_walk_or_the_proven_mark(self):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(Daemon._first_gone)))
+        returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)
+                   and isinstance(node.value, ast.Constant) and node.value.value is True]
+        self.assertEqual(len(returns), 1)
+        guards = [node for node in ast.walk(tree) if isinstance(node, ast.If) and returns[0] in node.body]
+        self.assertEqual([ast.unparse(node.test) for node in guards],
+                         ['run_id in self._walked or self._ended_clean(run_id)'])
+        self.assertIn('answers stopped only where it knows the whole run', ' '.join(engine_exec.__doc__.split()))
 
     def test_the_road_stop_does_not_end_is_kept_in_view_by_marked_live_cases(self):
         marked = {name for name in dir(LiveRunIsolationTest)
@@ -655,6 +740,89 @@ class StopWordsTest(unittest.TestCase):
                 self.assertIn(part, words)
                 self.assertNotIn('%s namespace' % what if what != 'pid' else 'no such words', words)
                 self.assertIn('To go on', words)
+
+
+class RunIsolationDefaultTest(unittest.TestCase):
+    """The shipped default of run isolation is said in ONE place, and every caller reads it there; the words that
+    say how to set the row set it."""
+
+    VALUES = frozenset(launcher.RUN_ISOLATION_VALUES)
+
+    def test_every_caller_reads_the_one_default(self):
+        self.assertEqual(settings.run_isolation_default(), 'unit_only')
+        self.assertEqual(settings.DECLARED['run.isolation'].default, settings.run_isolation_default())
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(settings, 'run_isolation_default', return_value='namespaces'):
+            self.assertEqual(launcher.run_isolation_status()['run_isolation'], 'namespaces')
+            built = launcher.ProductionLauncher('claude_code', None, None, Path(tmp) / 'state')
+            self.assertEqual(built.run_isolation, 'namespaces')
+
+    def defaults(self, path):
+        """Each place in the module at ``path`` that supplies a run isolation value as a default of its own."""
+        tree = ast.parse(path.read_text(encoding='utf-8'))
+        value = (lambda node: isinstance(node, ast.Constant) and isinstance(node.value, str)
+                 and node.value in self.VALUES)
+        found = []
+        for node in ast.walk(tree):
+            hits = []
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and value(node.value):
+                hits.append(node.value)
+            elif isinstance(node, ast.arguments):
+                hits.extend(d for d in node.defaults + node.kw_defaults if d is not None and value(d))
+            elif isinstance(node, ast.IfExp):
+                hits.extend(n for n in (node.body, node.orelse) if value(n))
+            elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+                hits.extend(n for n in node.values if value(n))
+            elif isinstance(node, ast.Call):
+                name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', None)
+                hits.extend(k.value for k in node.keywords if k.arg == 'default' and value(k.value))
+                at = {'Setting': 2, 'get': 1, 'getattr': 2, 'setdefault': 1, 'pop': 1}.get(name)
+                if at is not None and len(node.args) > at and value(node.args[at]):
+                    hits.append(node.args[at])
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not (
+                    node.name == 'run_isolation_default' and path.name == 'settings.py'):
+                hits.extend(n.value for n in ast.iter_child_nodes(node) if isinstance(n, ast.Return) and value(n.value))
+                hits.extend(n.value for n in ast.walk(node) if isinstance(n, ast.Return) and value(n.value)
+                            and n not in node.body)
+            found.extend('%s:%d' % (path.name, hit.lineno) for hit in hits)
+        return found
+
+    def test_no_second_default_in_the_code(self):
+        root = Path(settings.__file__).parent
+        found = []
+        for path in sorted(root.rglob('*.py')):
+            if 'tests' not in path.relative_to(root).parts:
+                found.extend(self.defaults(path))
+        self.assertEqual(sorted(set(found)), [], 'a second default of run isolation')
+        own = [node for node in ast.walk(ast.parse(Path(settings.__file__).read_text(encoding='utf-8')))
+               if isinstance(node, ast.FunctionDef) and node.name == 'run_isolation_default']
+        self.assertEqual(len(own), 1)
+
+    def test_the_words_set_the_row_as_they_say(self):
+        for value in launcher.RUN_ISOLATION_VALUES:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                self.assertIn('set isolation = "%s" under [run] in your settings file' % value,
+                              launcher.set_isolation_words(value))
+                folder = Path(tmp) / 'recursion'
+                folder.mkdir(mode=0o700)
+                path = folder / 'settings.toml'
+                path.write_text('version = 1\n[run]\nisolation = "%s"\n' % value)
+                os.chmod(path, 0o600)
+                self.assertEqual(settings.load({'XDG_CONFIG_HOME': tmp})['run.isolation'], value)
+        self.assertIn(launcher.set_isolation_words('namespaces'), launcher.run_isolation_status('unit_only')['words'])
+        self.assertIn('set isolation = "namespaces" under [run] in your settings file', daemon_module.UNCONFIRMED)
+        for what in ('subreaper', 'first', 'user'):
+            with self.subTest(what=what):
+                words = launcher.run_isolation_words(what, 'EPERM')
+                self.assertIn('under [run] in your settings file', words)
+                self.assertNotIn('set run isolation to', words)
+        for value in launcher.RUN_ISOLATION_VALUES:
+            with self.subTest(status=value):
+                words = launcher.run_isolation_status(value)['words']
+                for gone in ('can miss', 'write the mark', 'set run isolation to', 'every process of a run'):
+                    self.assertNotIn(gone, words)
+        for gone in ('press Stop', 'Stop again', 'every process of a run'):
+            self.assertNotIn(gone, daemon_module.UNCONFIRMED)
 
 
 STANDIN = r'''
@@ -1161,7 +1329,7 @@ class StopSettingsRows(unittest.TestCase):
     ROWS = {'stop.walk_rounds': (int, daemon_module.WALK_ROUNDS), 'stop.held_max': (int, daemon_module.HELD_MAX),
             'stop.mark_resend_every_s': (float, daemon_module.MARK_RESEND_EVERY_S),
             'stop.mark_resend_for_s': (float, daemon_module.MARK_RESEND_FOR_S),
-            'run.isolation': (str, launcher.RUN_ISOLATION)}
+            'run.isolation': (str, 'unit_only')}
 
     def test_each_figure_is_a_row_whose_default_is_the_shipped_value(self):
         for name, (kind, value) in self.ROWS.items():

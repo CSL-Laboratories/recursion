@@ -55,6 +55,7 @@ from recursion_core.child_env.launch import _resolve_executable
 from recursion_core.control.registry import EMPTY, POPULATED, TIMEOUT, UNKNOWN
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
+from recursion_core import settings as _settings
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, bind_mark, require_posix
 from .engine_exec import ISOLATED_MARK, MARK_RESEND, MARK_SOCKET, MAX_ENV_BYTES, REPORT_FIFO
@@ -70,9 +71,11 @@ SEND_TIMEOUT_S = 30.0
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
 VERBATIM_ARGV_MIN_SYSTEMD = 254
 _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
-# The person's run isolation setting. It becomes a row of the person's one settings file; until that file
-# is at the base this one value is the row's shipped default. It guards what Stop can see, so it is the
-# person's alone: never a plugin's, a project file's or a run's, and it is shown in status.
+# The person's run isolation setting: the row run.isolation of the person's one settings file, read when the
+# daemon starts. Where no value of the person's is given, every caller asks ONE function for the shipped
+# default (recursion_core.settings.run_isolation_default); nothing here keeps a default of its own. It guards
+# what Stop can see, so it is the person's alone: never a plugin's, a project file's or a run's, and it is shown
+# in status.
 #   'namespaces': engine_exec starts the run in namespaces of its own (user, mount, cgroup, pid) under a
 #                 first process of its own (pid 1 of the run): the kernel refuses a move of the run's
 #                 processes out of the unit, and Stop ends every descendant of the run wherever its cgroup is;
@@ -80,27 +83,34 @@ _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123
 #                 its tree it saw, also outside the unit (UNIT_ONLY_WORDS says what it can miss).
 # In neither value does Stop end a process that the run asked the person's service manager or message bus to
 # start: it is not a descendant of the run (BUS_GAP_WORDS, a known open gap).
-# The row ships 'unit_only' at this commit: the test harnesses that stand in for a unit with a bare child
-# process (and end only that child) launch through this default. Moving it to 'namespaces' is a point to
-# settle.
-RUN_ISOLATION = 'unit_only'
+# The default is 'unit_only' at this commit: the test harnesses that stand in for a unit with a bare child
+# process (and end only that child) launch through it. Moving it to 'namespaces' where an install is known to be
+# an enterprise or high-security one is that function's to answer, once such an install can be known.
 RUN_ISOLATION_VALUES = ('namespaces', 'unit_only')
 RUN_ISOLATION_UNAVAILABLE = 'run_isolation_unavailable'
 # What status shows for each value of the row: what Stop does, what it does not, and what the person can do.
 NAMESPACES_WORDS = ('Run isolation "namespaces": no process the run starts can leave its unit, and Stop answers '
                     'stopped only after every one of them has ended.')
-UNIT_ONLY_GAP = ('Stop can miss a process the run moves out of its unit while the unit is being stopped, after Stop '
-                 'last walked the run, when the process that started it ends before the run\'s first process does; '
-                 'where Stop cannot know the whole run it answers that it could not confirm, never stopped')
+# How a person sets the row, word for word as the settings file takes it (a test loads a file written so).
+def set_isolation_words(value):
+    """The sentence that tells a person how to set run isolation to ``value``."""
+    return (f'set isolation = "{value}" under [run] in your settings file (python -m recursion_core.settings '
+            f'shows where it is; a new file begins with version = 1) and start the daemon again')
+
+
+UNIT_ONLY_GAP = ('a process the run starts can leave its unit, and where Stop cannot know the whole run (the run '
+                 'ended its own first process, a walk passed its bound or could not be finished, the unit could not '
+                 'be frozen, or the first process ended while no daemon ran) it answers that it could not confirm '
+                 'the run ended, never stopped')
 UNIT_ONLY_WORDS = ('Run isolation "unit_only": Stop ends what the run started that it can follow, also outside its '
-                   'unit, before it answers stopped: it walks the run again and again, stopping each process it finds '
-                   'outside the unit, until a walk finds nothing new. It answers stopped only where it can know the '
-                   'whole run. Where it cannot (the run ended its own first process, the daemon was started again '
-                   'during the Stop, or the walk passed its bound) it answers that it could not confirm the run ended, '
-                   'says why, and what you can do. It can miss a process the run moved out of its unit while the unit '
-                   'was being stopped, after Stop last walked the run, when the process that started it ended before '
-                   'the run\'s first process did; and a run can write the mark of a first process that ended on its '
-                   'own itself. To take that gap away, set run isolation to "namespaces".')
+                   'unit, before it answers stopped: after the run\'s one interrupt it walks the run with every '
+                   'process of it frozen or stopped, again and again until a walk finds nothing new, and ends each '
+                   'process it found. It answers stopped only where it can know the whole run. Where it cannot (the '
+                   'run ended its own first process, a walk passed its bound or could not be finished, the unit could '
+                   'not be frozen, a process could not be ended, or the first process ended while no daemon ran) it '
+                   'answers that it could not confirm the run ended, says why and what you can do, and that answer '
+                   'stays. A process the run starts can leave its unit; to keep every one inside it, '
+                   + set_isolation_words('namespaces') + '.')
 BUS_GAP_WORDS = ('In either value, Stop does not end a process the run asked your service manager to start '
                  '(systemd-run --user, or a call on your user message bus): it is not part of the run and keeps '
                  'running after Stop answers stopped. End it yourself with systemctl --user stop and its unit name.')
@@ -117,7 +127,7 @@ _TOKEN = re.compile(r'[A-Za-z0-9_]{1,32}')
 
 def run_isolation_status(value=None):
     """The row as status shows it: its value, what Stop does under it, and what Stop does not end."""
-    value = RUN_ISOLATION if value is None else value
+    value = _settings.run_isolation_default() if value is None else value
     words = NAMESPACES_WORDS if value == 'namespaces' else UNIT_ONLY_WORDS
     return {'run_isolation': value, 'words': words + ' ' + BUS_GAP_WORDS}
 
@@ -131,17 +141,18 @@ def run_isolation_words(what, error):
     if what == 'subreaper':
         return (f"The engine was not started: this host refused to make the run's first process the adopter of "
                 f"the run's orphans (prctl PR_SET_CHILD_SUBREAPER, {error}), which the run isolation setting "
-                f'"unit_only" needs so that Stop can end what the run started outside its unit. To go on, set run '
-                f'isolation to "namespaces" where this host allows unprivileged user namespaces, or find what '
-                f'forbids that call for your user (a seccomp filter or a security module).')
+                f'"unit_only" needs so that Stop can end what the run started outside its unit. To go on, '
+                f'{set_isolation_words("namespaces")}, where this host allows unprivileged user namespaces; or find '
+                f'what forbids that call for your user (a seccomp filter or a security module).')
     if what == 'first':
         return ("The engine was not started: the run's first process ended before it was ready, so Stop could not "
-                'have followed what the run started. To go on, start the run again; if it is refused again, try '
-                'the other value of the run isolation setting ("namespaces" or "unit_only").')
+                'have followed what the run started. To go on, start the run again; if it is refused again, '
+                'try the other value of run isolation: ' + set_isolation_words('namespaces') + ', or with '
+                '"unit_only" in its place.')
     refused = _REFUSED.get(what, f'part of what run isolation needs ({what})')
     return (f'The engine was not started: this host refused {refused} ({error}), which the run isolation '
-            f'setting "namespaces" needs. To go on, either allow unprivileged user namespaces on this host, or set '
-            f'run isolation to "unit_only", under which {UNIT_ONLY_GAP}.')
+            f'setting "namespaces" needs. To go on, either allow unprivileged user namespaces on this host, or '
+            f'{set_isolation_words("unit_only")}; under "unit_only", {UNIT_ONLY_GAP}.')
 
 _current = threading.local()
 
@@ -445,7 +456,7 @@ class ProductionLauncher:
         require_launcher_platform()
         if engine not in ENGINE_PROFILES:
             raise ValueError(engine)
-        run_isolation = RUN_ISOLATION if run_isolation is None else run_isolation
+        run_isolation = _settings.run_isolation_default() if run_isolation is None else run_isolation
         if run_isolation not in RUN_ISOLATION_VALUES:
             raise ValueError('run_isolation')
         self.run_isolation = run_isolation

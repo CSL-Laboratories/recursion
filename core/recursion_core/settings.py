@@ -76,6 +76,17 @@ class Setting:
     choices: tuple | None = None
 
 
+def run_isolation_default() -> str:
+    """The shipped default of the row run.isolation: the ONE place that says it, read by every caller that has no
+    value of the person's (this row, each launcher, the status words). Its only answer today is 'unit_only'.
+
+    'namespaces' is to be the default where an install is known to be an enterprise or a high-security one, and
+    'unit_only' stays offered there; how an install is known to be one is not yet built, and nothing here guesses
+    it. A person's own value in the settings file always wins over this default.
+    """
+    return "unit_only"
+
+
 # Append-only. The type is bool, int, float or str. A row that loosens safety has the safe value as its default,
 # so a file that cannot be read as a whole, which leaves every default in force, can never loosen anything.
 SETTINGS: tuple[Setting, ...] = (
@@ -97,7 +108,7 @@ SETTINGS: tuple[Setting, ...] = (
             "For how long, in seconds, a unit_only run's first process keeps sending that mark while no daemon "
             "answers; a mark no daemon took leaves Stop's answer at not confirmed, never stopped.",
             0.0, 3600.0),
-    Setting("run.isolation", str, "unit_only",
+    Setting("run.isolation", str, run_isolation_default(),
             "How a run is kept apart: 'unit_only' (no namespace; Stop follows what it can and says when it cannot "
             "confirm) or 'namespaces' (user, mount, cgroup and pid namespaces of its own, so that no process of "
             "the run can leave its unit). Read when the daemon starts, for runs started after that.",

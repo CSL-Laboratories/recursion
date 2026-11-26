@@ -1260,6 +1260,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
+    Every launcher takes the person's run isolation from ``daemon.run_isolation`` (None: its shipped default).
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1298,7 +1299,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     adapters = {}
     for engine, cls in (('claude_code', ClaudeCodeAdapter), ('codex', CodexAdapter)):
         entry = routes.get(engine)
-        launcher = ProductionLauncher(engine, daemon, manager, state_dir)
+        launcher = ProductionLauncher(engine, daemon, manager, state_dir,
+                                      run_isolation=getattr(daemon, 'run_isolation', None))
         options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
         adapters[engine] = cls(launcher, clock, no_custody, environ, **options)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)

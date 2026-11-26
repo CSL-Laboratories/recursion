@@ -51,7 +51,11 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
         for line in settings.lines(loaded):
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
         injected = client is not None or door is not None
-        daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())
+        daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager(),
+                        walk_rounds=loaded['stop.walk_rounds'], held_max=loaded['stop.held_max'],
+                        mark_resend_every_s=loaded['stop.mark_resend_every_s'],
+                        mark_resend_for_s=loaded['stop.mark_resend_for_s'],
+                        run_isolation=loaded['run.isolation'])
         gui = composed = None
         try:
             daemon.sweep()

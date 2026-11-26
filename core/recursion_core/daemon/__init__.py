@@ -57,13 +57,12 @@ CGROUP_WALK_MAX_NODES = 4096
 # How long to re-read a recorded cgroup after its processes were sent SIGKILL.
 RECORDED_KILL_WAIT_S = 2.0
 # How many rounds Stop walks a unit_only run's processes (stopping each one it finds outside the unit) before it
-# gives up on knowing the whole run; past it Stop answers that it could not confirm, never that it stopped. It
-# becomes a row of the person's settings file (stop.walk_rounds); a row added there today would turn the settings
-# file's own tests red, which pin its table of one row. A Daemon may be given another value.
+# gives up on knowing the whole run; past it Stop answers that it could not confirm, never that it stopped. The
+# shipped default of the person's settings row stop.walk_rounds; the daemon's start hands the Daemon the value in force.
 WALK_ROUNDS = 64
 # How many members of one run Stop holds by a pidfd at once. Past it Stop opens no more, ends what it holds and
 # answers that it could not confirm the run ended: the daemon's descriptors serve every other run and its socket
-# too. It becomes a row of the person's settings file (stop.held_max). A Daemon may be given another value.
+# too. The shipped default of the person's settings row stop.held_max; the Daemon is given the value in force.
 HELD_MAX = 512
 # How often the first process of a unit_only run sends its clean mark again while no daemon answers it (the daemon is
 # being started again, or not yet bound), and for how long, in seconds: rows of the person's settings
@@ -991,8 +990,12 @@ class Daemon:
                  boot_id: Callable[[], str | None] = read_boot_id,
                  clock: Callable[[], float] = time.monotonic, walk_rounds: int | None = None,
                  held_max: int | None = None, mark_resend_every_s: float | None = None,
-                 mark_resend_for_s: float | None = None):
+                 mark_resend_for_s: float | None = None, run_isolation: str | None = None):
+        """``walk_rounds``, ``held_max``, ``mark_resend_every_s`` and ``mark_resend_for_s`` are the person's settings
+        rows of those names under ``stop.``; ``run_isolation`` is the row ``run.isolation``, which the launchers this
+        daemon serves read here (None: their shipped default)."""
         require_posix()
+        self.run_isolation = run_isolation
         self.walk_rounds = WALK_ROUNDS if walk_rounds is None else walk_rounds
         self.held_max = HELD_MAX if held_max is None else held_max
         self.mark_resend_every_s = MARK_RESEND_EVERY_S if mark_resend_every_s is None else mark_resend_every_s

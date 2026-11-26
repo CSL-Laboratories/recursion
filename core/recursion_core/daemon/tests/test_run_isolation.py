@@ -29,6 +29,7 @@ import unittest
 from unittest import mock
 
 from recursion_core import daemon as daemon_module
+from recursion_core import settings
 from recursion_core.control import api as control_api
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
 from recursion_core.daemon import Daemon, Registry, engine_exec, launcher
@@ -1153,6 +1154,58 @@ except OSError:
 os.kill(os.getppid(), signal.SIGKILL)
 time.sleep(max(0.0, END - time.monotonic()))
 '''
+
+class StopSettingsRows(unittest.TestCase):
+    """The figures Stop and run isolation rest on are rows of the person's one settings file, and reach the daemon."""
+
+    ROWS = {'stop.walk_rounds': (int, daemon_module.WALK_ROUNDS), 'stop.held_max': (int, daemon_module.HELD_MAX),
+            'stop.mark_resend_every_s': (float, daemon_module.MARK_RESEND_EVERY_S),
+            'stop.mark_resend_for_s': (float, daemon_module.MARK_RESEND_FOR_S),
+            'run.isolation': (str, launcher.RUN_ISOLATION)}
+
+    def test_each_figure_is_a_row_whose_default_is_the_shipped_value(self):
+        for name, (kind, value) in self.ROWS.items():
+            with self.subTest(row=name):
+                row = settings.DECLARED[name]
+                self.assertEqual((row.type, row.default), (kind, value))
+                self.assertTrue(row.says)
+        self.assertEqual(set(settings.DECLARED['run.isolation'].choices), set(launcher.RUN_ISOLATION_VALUES))
+
+    def test_a_value_from_the_file_is_in_force_and_a_text_outside_the_choices_keeps_the_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'recursion'
+            folder.mkdir(mode=0o700)
+            path = folder / 'settings.toml'
+            path.write_text('version = 1\n[stop]\nwalk_rounds = 3\nmark_resend_for_s = 2.5\n'
+                            '[run]\nisolation = "namespaces"\n')
+            os.chmod(path, 0o600)
+            loaded = settings.load({'XDG_CONFIG_HOME': tmp})
+            self.assertEqual((loaded['stop.walk_rounds'], loaded['stop.mark_resend_for_s'], loaded['run.isolation']),
+                             (3, 2.5, 'namespaces'))
+            path.write_text('version = 1\n[run]\nisolation = "containers"\n')
+            loaded = settings.load({'XDG_CONFIG_HOME': tmp})
+            self.assertEqual(loaded['run.isolation'], 'unit_only')
+            self.assertEqual([note.code for note in loaded.notes], [settings.OUT_OF_RANGE])
+            self.assertIn("allowed: one of 'unit_only', 'namespaces'", loaded.notes[0].detail)
+
+    def test_the_daemon_start_hands_each_row_to_the_daemon_and_the_launcher(self):
+        source = Path(daemon_module.__file__).with_name('__main__.py').read_text()
+        calls = {node.func.id: {k.arg: ast.unparse(k.value) for k in node.keywords}
+                 for node in ast.walk(ast.parse(source))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                 and node.func.id in ('Daemon', 'compose_control')}
+        self.assertEqual({k: v for k, v in calls['Daemon'].items()},
+                         {'walk_rounds': "loaded['stop.walk_rounds']", 'held_max': "loaded['stop.held_max']",
+                          'mark_resend_every_s': "loaded['stop.mark_resend_every_s']",
+                          'mark_resend_for_s': "loaded['stop.mark_resend_for_s']",
+                          'run_isolation': "loaded['run.isolation']"})
+        adapter = ast.parse(Path(daemon_module.__file__).with_name('control_adapter.py').read_text())
+        launchers = [{k.arg: ast.unparse(k.value) for k in node.keywords} for node in ast.walk(adapter)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == 'ProductionLauncher']
+        self.assertEqual(launchers, [{'run_isolation': "getattr(daemon, 'run_isolation', None)"}])
+        self.assertIsNone(Daemon.__init__.__defaults__[-1])  # no row given: the launcher's shipped default
+
 
 # An engine that ends at once with nothing left.
 CLEAN = r'''

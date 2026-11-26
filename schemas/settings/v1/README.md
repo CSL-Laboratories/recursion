@@ -8,6 +8,11 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
+| `stop.walk_rounds` | integer from 1 to 100000 | `64` | How many rounds Stop walks a unit_only run's processes, stopping each one it finds outside the run's unit, before it gives up on knowing the whole run and answers that it could not confirm the run ended. |
+| `stop.held_max` | integer from 1 to 65536 | `512` | How many processes of one run Stop holds a handle to at once; past it Stop opens no more, ends what it holds and answers that it could not confirm the run ended. |
+| `stop.mark_resend_every_s` | number from 0.01 to 60.0 | `0.5` | How often, in seconds, a unit_only run's first process sends again the mark that it ended on its own while no daemon answers it (while the daemon is being started again). |
+| `stop.mark_resend_for_s` | number from 0.0 to 3600.0 | `30.0` | For how long, in seconds, a unit_only run's first process keeps sending that mark while no daemon answers; a mark no daemon took leaves Stop's answer at not confirmed, never stopped. |
+| `run.isolation` | string, one of `"unit_only"`, `"namespaces"` | `"unit_only"` | How a run is kept apart: 'unit_only' (no namespace; Stop follows what it can and says when it cannot confirm) or 'namespaces' (user, mount, cgroup and pid namespaces of its own, so that no process of the run can leave its unit). Read when the daemon starts, for runs started after that. |
 
 ## What holds for the file
 

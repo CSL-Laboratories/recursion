@@ -64,7 +64,8 @@ EXIT_WARNED = 1      # the command's end when a note warns: a key, a table or th
 
 @dataclass(frozen=True)
 class Setting:
-    """One declared setting: its dotted name, type, default, floor and ceiling (numbers only), and what it does."""
+    """One declared setting: its dotted name, type, default, floor and ceiling (numbers only), what it does, and the
+    texts it may take (a text setting whose values are a closed list; any other text keeps the default)."""
 
     name: str
     type: type
@@ -72,6 +73,7 @@ class Setting:
     says: str
     floor: int | float | None = None
     ceiling: int | float | None = None
+    choices: tuple | None = None
 
 
 # Append-only. The type is bool, int, float or str. A row that loosens safety has the safe value as its default,
@@ -79,6 +81,27 @@ class Setting:
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+    Setting("stop.walk_rounds", int, 64,
+            "How many rounds Stop walks a unit_only run's processes, stopping each one it finds outside the run's "
+            "unit, before it gives up on knowing the whole run and answers that it could not confirm the run ended.",
+            1, 100000),
+    Setting("stop.held_max", int, 512,
+            "How many processes of one run Stop holds a handle to at once; past it Stop opens no more, ends what it "
+            "holds and answers that it could not confirm the run ended.",
+            1, 65536),
+    Setting("stop.mark_resend_every_s", float, 0.5,
+            "How often, in seconds, a unit_only run's first process sends again the mark that it ended on its own "
+            "while no daemon answers it (while the daemon is being started again).",
+            0.01, 60.0),
+    Setting("stop.mark_resend_for_s", float, 30.0,
+            "For how long, in seconds, a unit_only run's first process keeps sending that mark while no daemon "
+            "answers; a mark no daemon took leaves Stop's answer at not confirmed, never stopped.",
+            0.0, 3600.0),
+    Setting("run.isolation", str, "unit_only",
+            "How a run is kept apart: 'unit_only' (no namespace; Stop follows what it can and says when it cannot "
+            "confirm) or 'namespaces' (user, mount, cgroup and pid namespaces of its own, so that no process of "
+            "the run can leave its unit). Read when the daemon starts, for runs started after that.",
+            choices=("unit_only", "namespaces")),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 
@@ -148,6 +171,8 @@ def _shown(value: object) -> str:
 def _allowed(row: Setting) -> str:
     if row.type is bool:
         return "true or false"
+    if row.choices is not None:
+        return "one of " + ", ".join(_shown(choice) for choice in row.choices)
     kind = {int: "a whole number", float: "a number", str: "a text"}[row.type]
     if row.floor is not None and row.ceiling is not None:
         return f"{kind} from {_shown(row.floor)} to {_shown(row.ceiling)}"
@@ -158,7 +183,7 @@ def _fits(row: Setting, value: object) -> bool:
     if row.type is bool:
         return isinstance(value, bool)
     if row.type is str:
-        return isinstance(value, str)
+        return isinstance(value, str) and (row.choices is None or value in row.choices)
     if isinstance(value, bool) or not isinstance(value, (int, float) if row.type is float else int):
         return False
     if isinstance(value, float) and not math.isfinite(value):

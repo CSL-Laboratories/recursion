@@ -22,6 +22,55 @@
         }
       },
       "additionalProperties": true
+    },
+    "stop": {
+      "type": "object",
+      "properties": {
+        "walk_rounds": {
+          "type": "integer",
+          "default": 64,
+          "description": "How many rounds Stop walks a unit_only run's processes, stopping each one it finds outside the run's unit, before it gives up on knowing the whole run and answers that it could not confirm the run ended.",
+          "minimum": 1,
+          "maximum": 100000
+        },
+        "held_max": {
+          "type": "integer",
+          "default": 512,
+          "description": "How many processes of one run Stop holds a handle to at once; past it Stop opens no more, ends what it holds and answers that it could not confirm the run ended.",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "mark_resend_every_s": {
+          "type": "number",
+          "default": 0.5,
+          "description": "How often, in seconds, a unit_only run's first process sends again the mark that it ended on its own while no daemon answers it (while the daemon is being started again).",
+          "minimum": 0.01,
+          "maximum": 60.0
+        },
+        "mark_resend_for_s": {
+          "type": "number",
+          "default": 30.0,
+          "description": "For how long, in seconds, a unit_only run's first process keeps sending that mark while no daemon answers; a mark no daemon took leaves Stop's answer at not confirmed, never stopped.",
+          "minimum": 0.0,
+          "maximum": 3600.0
+        }
+      },
+      "additionalProperties": true
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "isolation": {
+          "type": "string",
+          "default": "unit_only",
+          "description": "How a run is kept apart: 'unit_only' (no namespace; Stop follows what it can and says when it cannot confirm) or 'namespaces' (user, mount, cgroup and pid namespaces of its own, so that no process of the run can leave its unit). Read when the daemon starts, for runs started after that.",
+          "enum": [
+            "unit_only",
+            "namespaces"
+          ]
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

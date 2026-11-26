@@ -1,7 +1,8 @@
 """Stop answers 'stopped' only once what the run started and Stop can follow is gone (run isolation).
 
-What it cannot follow is named: under 'unit_only' a process moved out of the unit after Stop last looked
-while the first process lived; under both values a process the run asked the person's service manager or
+What it cannot follow is named: under 'unit_only' a process moved out of the unit while the unit is being
+stopped, after Stop's last walk, whose parent ends before the first process (where Stop cannot know the whole
+run it answers that it could not confirm, never stopped); under both values a process the run asked the person's service manager or
 message bus to start (live cases marked as a known open gap).
 
 The fake cases run on every Linux host. The live cases start real transient units in the

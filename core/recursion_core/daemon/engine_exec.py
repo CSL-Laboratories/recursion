@@ -18,11 +18,15 @@ person's run isolation setting):
 
 * a plain header (``unit_only``, the shipped default): the first process is the kernel's
   child subreaper of the run, so every orphan of the run becomes its child wherever its
-  cgroup is. At Stop the daemon walks that tree before the unit is stopped and ends every
-  member of it, also one that moved out of the unit. What Stop can miss here: a process the
-  run moves out of the unit after the daemon last walked the tree while the first process
-  lived, and anything the run moves out after it ended its own first process (the same user
-  can);
+  cgroup is. At Stop the daemon walks that tree before the unit is stopped, again and again
+  until a walk finds nothing new, stops each member outside the unit, and ends every member,
+  also one that moved out of the unit. It answers stopped only where it knows the whole run:
+  where the run ended its own first process (the same user can), the daemon was started
+  again during the Stop, or the walk passed its bound, it answers that it could not confirm.
+  What Stop can still miss here: a process the run moves out of the unit while the unit is
+  being stopped, after the last walk, when the process that started it ends before the first
+  process does. When the first process ends on its own, with no child left, it writes that to
+  ``FIRST_END``; a process of the run can write it too;
 * a header that starts with ``ISOLATED_MARK`` (``namespaces``): this process moves into a
   user namespace that maps only its own uid and gid, a mount namespace, a cgroup namespace
   rooted at the unit's own cgroup and a pid namespace, and the first process is pid 1 of the

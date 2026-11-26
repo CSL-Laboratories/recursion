@@ -140,9 +140,13 @@ Workload checkpoint and restart after reboot is not implemented.
   lives. This is a known open gap, kept in view by live tests marked as such in
   `tests/test_run_isolation.py`. A run can also write another `cgroup.procs` it owns:
   under `namespaces` the kernel refuses the move out of the unit; under `unit_only` (the
-  shipped default) the move is allowed, and Stop ends the moved process while it is in
-  the tree of the run's first process (a child subreaper), but misses one moved out after
-  Stop last looked while that process lived, or after the run ended its own first process.
+  shipped default) the move is allowed, and Stop walks the tree of the run's first process
+  (a child subreaper) until a walk finds nothing new, stopping each process found outside
+  the unit, and ends all of them. It answers `stopped` only where it knows the whole run;
+  where the run ended its own first process, the daemon was started again during the Stop,
+  or the walk passed its bound (`WALK_ROUNDS`), the answer is not confirmed (`unknown`),
+  with words that say why and what to do. It can still miss a process moved out while the
+  unit is being stopped, after the last walk, whose parent ends before the first process.
   A process that is still in a descendant cgroup, including one the run created
   because the unit has `Delegate=yes`, is inside the subtree: it is not that gap,
   and it blocks `terminated`. An unfinished walk of the subtree is `unknown`,

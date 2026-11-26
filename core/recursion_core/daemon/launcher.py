@@ -88,12 +88,18 @@ RUN_ISOLATION_UNAVAILABLE = 'run_isolation_unavailable'
 # What status shows for each value of the row: what Stop does, what it does not, and what the person can do.
 NAMESPACES_WORDS = ('Run isolation "namespaces": no process the run starts can leave its unit, and Stop answers '
                     'stopped only after every one of them has ended.')
-UNIT_ONLY_GAP = ('Stop can miss a process the run moves out of its unit after Stop last looked while the run\'s '
-                 'first process lived, and anything the run moves out after it ended its own first process')
+UNIT_ONLY_GAP = ('Stop can miss a process the run moves out of its unit while the unit is being stopped, after Stop '
+                 'last walked the run, when the process that started it ends before the run\'s first process does; '
+                 'where Stop cannot know the whole run it answers that it could not confirm, never stopped')
 UNIT_ONLY_WORDS = ('Run isolation "unit_only": Stop ends what the run started that it can follow, also outside its '
-                   'unit, before it answers stopped. It can miss a process the run moved out of its unit after Stop '
-                   'last looked while the run\'s first process lived, and anything the run moved out after it ended '
-                   'its own first process. To take that gap away, set run isolation to "namespaces".')
+                   'unit, before it answers stopped: it walks the run again and again, stopping each process it finds '
+                   'outside the unit, until a walk finds nothing new. It answers stopped only where it can know the '
+                   'whole run. Where it cannot (the run ended its own first process, the daemon was started again '
+                   'during the Stop, or the walk passed its bound) it answers that it could not confirm the run ended, '
+                   'says why, and what you can do. It can miss a process the run moved out of its unit while the unit '
+                   'was being stopped, after Stop last walked the run, when the process that started it ended before '
+                   'the run\'s first process did; and a run can write the mark of a first process that ended on its '
+                   'own itself. To take that gap away, set run isolation to "namespaces".')
 BUS_GAP_WORDS = ('In either value, Stop does not end a process the run asked your service manager to start '
                  '(systemd-run --user, or a call on your user message bus): it is not part of the run and keeps '
                  'running after Stop answers stopped. End it yourself with systemctl --user stop and its unit name.')
@@ -680,8 +686,10 @@ class UnitKillTree:
 
         Under run isolation 'namespaces' the kernel ends every process of the run's pid namespace
         before its first process is gone, wherever their cgroups are, so a gone first process
-        attests that no descendant of the run still lives. Under 'unit_only' the daemon holds what
-        it saw of the first process's tree and ends each member still alive. A first process that is
+        attests that no descendant of the run still lives. Under 'unit_only' the daemon walks the first
+        process's tree until a walk finds nothing new and ends each member, and answers ``EMPTY`` only
+        where it knows the whole run; where it cannot (``Daemon.stop_unconfirmed`` says why) the answer is
+        ``UNKNOWN`` at once. A first process that is
         still alive is ended through its pidfd and read again (``Daemon.cgroup_clear``, which asks
         ``Daemon.init_cleared``). In neither value is a process that the run asked the person's
         service manager or message bus to start a descendant of the run: it is not seen here and may

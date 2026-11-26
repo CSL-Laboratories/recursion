@@ -20,6 +20,7 @@ from typing import Any
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github" / "scripts" / "linear_pr_sync.py"
@@ -1127,6 +1128,35 @@ def query_leak_inputs():
                 yield f"https://h.example/p?{first}={one}{separator}{second}={two}#{token}"
 
 
+# No test sends a request to any service. Every road that could reach an
+# opener is given a stand-in, and the real opener of urllib is replaced for
+# the whole suite by one that counts the call and raises; the guard test at
+# the end of this file asks for a count of nought.
+REAL_OPENER_CALLS: list[str] = []
+_REAL_OPENER_OPEN = urllib.request.OpenerDirector.open
+
+
+def _real_opener_called(self, fullurl, *args, **kwargs):
+    REAL_OPENER_CALLS.append("called")
+    raise AssertionError("a test reached the real opener of urllib; no test may send a request")
+
+
+def setUpModule() -> None:
+    urllib.request.OpenerDirector.open = _real_opener_called  # type: ignore[method-assign]
+
+
+def tearDownModule() -> None:
+    urllib.request.OpenerDirector.open = _REAL_OPENER_OPEN  # type: ignore[method-assign]
+    if REAL_OPENER_CALLS:
+        raise AssertionError(f"the real opener was called {len(REAL_OPENER_CALLS)} times")
+
+
+def refused_opener(req: Request, timeout: float = 0):
+    """The refusal road's opener: it sends nothing and answers 401 with no
+    body, so that a text which passes the host check reaches no service."""
+    raise HTTPError(req.full_url, 401, "stand-in", hdrs=None, fp=BytesIO(b""))  # type: ignore[arg-type]
+
+
 def road_outputs(text: str) -> dict[str, str]:
     """What each road by which text leaves linear_pr_sync.py makes of the text."""
     outputs: dict[str, str] = {}
@@ -1142,7 +1172,7 @@ def road_outputs(text: str) -> dict[str, str]:
         raise HTTPError(req.full_url, 401, "nope", hdrs=None, fp=BytesIO(text.encode("utf-8")))  # type: ignore[arg-type]
 
     answer = json.dumps({"errors": [{"message": text}]}).encode("utf-8")
-    outputs["refusal"] = raised(lambda: mod.GitHubClient(cfg())._request(text))
+    outputs["refusal"] = raised(lambda: mod.GitHubClient(cfg(), opener=refused_opener)._request(text))
     outputs["github body"] = raised(
         lambda: mod.GitHubClient(cfg(), opener=http_error)._request("https://api.github.com/repos/a/b/pulls/1")
     )
@@ -1891,6 +1921,12 @@ class LastGateTests(unittest.TestCase):
                 slow.append((unit, len(text), round(took, 2)))
                 break
         self.assertEqual(slow, [])
+
+
+# Named to sort after every other test class, so that it runs last.
+class ZzNoRequestGuardTests(unittest.TestCase):
+    def test_no_test_called_the_real_opener(self) -> None:
+        self.assertEqual(REAL_OPENER_CALLS, [])
 
 
 if __name__ == "__main__":

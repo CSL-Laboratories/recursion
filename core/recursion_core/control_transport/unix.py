@@ -69,8 +69,9 @@ RESERVED_TIMEOUT_S = 2.0
 RESERVED_NAMES = ("reserved_connections", "reserved_local", "reserved_per_peer")
 # What a priority request is counted under when ``peer_of`` cannot name its peer: a peer, never this machine.
 UNNAMED_PEER = "(unreadable)"
-# The reasons of the busy frame a reserved connection sends when the peer's share is in use; the client reads them.
-SHARE_REASONS = ("peer_share_in_use", "peer_shares_in_use")
+# The reasons of the busy frame a reserved connection sends when the peer's share is in use, or when no reserved
+# slot is open to a peer at all (the per peer count is 0, or the local count is the total); the client reads them.
+SHARE_REASONS = ("peer_share_in_use", "peer_shares_in_use", "no_peer_share")
 _ACCEPT_POLL_S = 0.1
 # Linux sun_path is 108 bytes including the trailing NUL.
 _MAX_SUN_PATH = 107
@@ -624,7 +625,16 @@ class UnixControlServer:
         total_name, local_name, per_peer_name = self._reserved_names
         with self._lock:
             held = self._peer_held.get(peer, 0)
-            if per_peer is not None and held >= per_peer:
+            if (per_peer is not None and per_peer <= 0) or self._peer_room <= 0:
+                # No reserved slot is open to any peer: neither waiting nor sending again helps, only the counts.
+                reason, limit, setting = SHARE_REASONS[2], 0, per_peer_name
+                words = (f"busy: no connection kept for Stop is open to a paired key ({per_peer_name} = "
+                         f"{per_peer}, {local_name} = {local}, {total_name} = {total}); request of paired key "
+                         f"{peer} not delivered, and sending it again does not help; to open such connections "
+                         f"to paired keys, raise {per_peer_name} and keep {local_name} plus {per_peer_name} at "
+                         f"most {total_name} (lower {local_name} or raise {total_name}); a Stop from this "
+                         f"machine is not affected")
+            elif per_peer is not None and held >= per_peer:
                 reason, limit, setting = SHARE_REASONS[0], per_peer, per_peer_name
                 words = (f"busy: paired key {peer} already holds its share of the connections kept for Stop "
                          f"({per_peer_name} = {per_peer}); request not delivered; send it again once that key's "

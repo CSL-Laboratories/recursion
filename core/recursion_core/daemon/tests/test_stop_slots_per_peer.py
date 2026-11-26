@@ -1,5 +1,5 @@
 """The daemon's Stop connections are kept per peer: a paired key cannot take them all, and a Stop from this
-machine always has one.
+machine finds one while paired keys flood. A key's share comes back however its Stop ends.
 
 Every case runs the real control socket the daemon serves (``control_adapter.control_server`` over
 ``UnixControlServer``) in a temporary folder, with clients of the test's own, one connection each. The
@@ -11,6 +11,7 @@ temporary folder.
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -21,6 +22,7 @@ from pathlib import Path
 if sys.platform.startswith("linux"):
     from recursion_core import settings
     from recursion_core.control_transport import TransportBusy, UnixControlClient
+    from recursion_core.control_transport.framing import MAX_FRAME_BYTES, read_frame, write_frame
     from recursion_core.control_transport.unix import MAX_CONNECTIONS, UnixControlServer
     from recursion_core.daemon import control_adapter
 
@@ -263,6 +265,187 @@ class TheMemberIsAKeyId(unittest.TestCase):
         reply = control_adapter.DaemonControl.handle(object(), {**_stop(1), "relayed_for": "no spaces"}, Conn())
         self.assertEqual("request_invalid", reply["error"]["code"])
         self.assertIn("relayed_for", reply["error"]["detail"])
+
+
+class WhenNoStopConnectionIsOpenToAPairedKeyTheWordsSaySo(_Socket):
+    """With the per key row at 0, or the local row equal to the total, no connection kept for Stop is open to a
+    paired key: a relayed Stop that meets full ordinary connections is told that, the rows and their values, and
+    what to change; never that its key holds a share or that sending it again helps."""
+
+    def words_when(self, text, shown):
+        server = self.serve(self.rows(text))
+        self.flood(server, ["device-a"], count=MAX_CONNECTIONS + 3)
+        self.assertEqual(3, len(self.refusals()))
+        words = str(self.refusals()[0])
+        self.assertIn("no connection kept for Stop is open to a paired key", words)
+        for part in shown:
+            self.assertIn(part, words)
+        self.assertIn("request of paired key device-a not delivered", words)
+        self.assertIn("raise daemon.stop_reserved_per_peer", words)
+        self.assertIn("lower daemon.stop_reserved_local or raise daemon.stop_reserved_connections", words)
+        self.assertIn("a Stop from this machine is not affected", words)
+        self.assertNotIn("already holds", words)
+        self.assertNotIn("send it again", words)
+        self.assertEqual({}, server.peer_shares)
+        self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "qlocal"}, self.local_stop(server))
+
+    def test_with_the_per_key_row_at_0_the_words_name_it_and_what_to_change(self):
+        self.words_when("stop_reserved_per_peer = 0\n", ["daemon.stop_reserved_per_peer = 0"])
+
+    def test_with_the_local_row_equal_to_the_total_the_words_name_the_three_rows(self):
+        self.words_when("stop_reserved_connections = 4\nstop_reserved_local = 4\nstop_reserved_per_peer = 0\n",
+                        ["daemon.stop_reserved_per_peer = 0", "daemon.stop_reserved_local = 4",
+                         "daemon.stop_reserved_connections = 4"])
+
+
+def _stop_run(run, key=None):
+    message = {"op": "control", "method": "run.stop", "params": {"run_id": run}, "id": f"q-{run}"}
+    if key is not None:
+        message["relayed_for"] = key
+    return message
+
+
+def _once(path, message, close_early=False, drain=True):
+    """One request on a connection of its own: its answer, read after the socket has closed the connection (so its
+    reserved connection and its key's share are back by then; ``drain`` False: not waited for, as an ordinary
+    connection stays open for a next request). ``close_early``: closed before any answer."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(SETTLE_S)
+    try:
+        sock.connect(path)
+        write_frame(sock, message)
+        if close_early:
+            return None
+        reply = read_frame(sock, deadline=time.monotonic() + SETTLE_S)
+        while drain and sock.recv(4096):
+            pass
+        return reply
+    finally:
+        sock.close()
+
+
+class _Ways:
+    """A stand-in handler whose answer the Stop's run id chooses: ``hold``, ``late``, ``share`` and ``full`` wait on
+    their own event; ``raise`` raises; ``list`` answers something that is no object; ``nan`` an answer that is not
+    JSON; ``big`` an answer over the frame's size. Any other Stop is answered at once, and one whose relayed_for is
+    not a key id is refused, as the daemon refuses it."""
+
+    def __init__(self):
+        self.lock = threading.Condition()
+        self.waiting = 0
+        self.events = {name: threading.Event() for name in ("hold", "late", "share", "full")}
+
+    def __call__(self, request, conn):
+        kind = request["params"]["run_id"].split("-")[0]
+        if kind in self.events:
+            with self.lock:
+                self.waiting += 1
+                self.lock.notify_all()
+            self.events[kind].wait(SETTLE_S)
+            with self.lock:
+                self.waiting -= 1
+                self.lock.notify_all()
+            return {"ok": True, "result": {"code": "pending"}}
+        if kind == "raise":
+            raise RuntimeError("the stand-in handler fails")
+        if kind == "list":
+            return ["not", "an", "object"]
+        if kind == "nan":
+            return {"ok": True, "result": {"code": float("nan")}}
+        if kind == "big":
+            return {"ok": True, "result": {"code": "x" * (MAX_FRAME_BYTES + 1)}}
+        if control_adapter.relayed_for(request) == control_adapter.RELAYED_FOR_UNREADABLE:
+            return {"ok": False, "error": {"code": "request_invalid"}}
+        return {"ok": True, "result": {"code": "stopped"}}
+
+    def until(self, count):
+        deadline = time.monotonic() + SETTLE_S
+        with self.lock:
+            while self.waiting != count:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise AssertionError(f"the stand-in holds {self.waiting} Stops, not {count}")
+                self.lock.wait(min(left, 0.2))
+
+    def release(self):
+        for event in self.events.values():
+            event.set()
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), LINUX_ONLY)
+class AKeysShareComesBackHoweverItsStopEnds(unittest.TestCase):
+    """Every ordinary connection is held, so each keyed Stop here is served on a connection kept for Stop. Each
+    fails in its own way; then no key holds a share, the count kept for Stop is whole, and a fresh keyed Stop is
+    served on one of them. A share that is not given back would fill the paired keys' room for the life of the
+    daemon, and every later relayed Stop would be answered busy."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        environ = {"XDG_CONFIG_HOME": str(Path(tmp.name) / "config"), "HOME": tmp.name}
+        self.ways = _Ways()
+        self.addCleanup(self.ways.release)
+        self.server = _daemon_socket(str(Path(tmp.name) / "s"), self.ways, settings.load(environ))
+        self.server.start()
+        self.addCleanup(self.server.close)
+        self.threads = []
+        self.addCleanup(self.join)
+
+    def join(self):
+        self.ways.release()
+        for thread in self.threads:
+            thread.join(SETTLE_S)
+
+    def held(self, message):
+        thread = threading.Thread(target=_once, args=(self.server.path, message), kwargs={"drain": False},
+                                  daemon=True)
+        self.threads.append(thread)
+        thread.start()
+
+    def test_a_keys_share_is_given_back_after_every_way_its_stop_can_fail(self):
+        path = self.server.path
+        for i in range(MAX_CONNECTIONS):
+            self.held(_stop_run(f"hold-{i}"))
+        self.ways.until(MAX_CONNECTIONS)
+        for run, key, code in (("raise", "device-k1", "internal_error"), ("list", "device-k2", "internal_error"),
+                               ("nan", "device-k3", "internal_error"), ("big", "device-k4", "response_too_large")):
+            answer = _once(path, _stop_run(run, key))
+            self.assertEqual(code, answer.get("error", {}).get("code"), (run, answer))
+            self.assertEqual({}, self.server.peer_shares, f"a share is still held after the Stop {run!r} ended")
+        _once(path, _stop_run("late-1", "device-k5"), close_early=True)  # the client goes before the answer
+        self.ways.until(MAX_CONNECTIONS + 1)
+        self.ways.events["late"].set()
+        self.ways.until(MAX_CONNECTIONS)
+        self.settled("the Stop whose client went before the answer")
+        self.held(_stop_run("share-1", "device-k6"))
+        self.ways.until(MAX_CONNECTIONS + 1)
+        over = _once(path, _stop_run("over-1", "device-k6"))  # over its key's share
+        self.assertEqual("peer_share_in_use", over["error"]["reason"])
+        self.ways.events["share"].set()
+        self.ways.until(MAX_CONNECTIONS)
+        self.settled("a refusal over the key's share")
+        member = _once(path, _stop_run("member-1", "not a key!"))  # a malformed member
+        self.assertEqual("request_invalid", member["error"]["code"])
+        self.assertEqual({}, self.server.peer_shares, "a share is still held after the malformed member's Stop")
+        fresh = _once(path, _stop_run("fresh-1", "device-k1"))
+        self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "q-fresh-1"}, fresh)
+        # The count kept for Stop is whole: two keys and two Stops of this machine hold all four, a fifth is busy.
+        self.held(_stop_run("full-1", "device-x"))
+        self.held(_stop_run("full-2", "device-y"))
+        self.ways.until(MAX_CONNECTIONS + 2)
+        self.held(_stop_run("full-3"))
+        self.held(_stop_run("full-4"))
+        self.ways.until(MAX_CONNECTIONS + 4)
+        self.assertEqual({"device-x": 1, "device-y": 1}, self.server.peer_shares)
+        with self.assertRaises(TransportBusy), UnixControlClient(path, timeout_s=SETTLE_S) as client:
+            client.request(_stop_run("fifth-1"))
+
+    def settled(self, what):
+        """The worker of a Stop the case cannot read the close of ends on its own: wait for it, bounded."""
+        deadline = time.monotonic() + SETTLE_S
+        while self.server.peer_shares and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual({}, self.server.peer_shares, f"a share is still held after {what}")
 
 
 if __name__ == "__main__":

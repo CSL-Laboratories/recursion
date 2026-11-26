@@ -83,7 +83,8 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
     Setting("daemon.stop_reserved_connections", int, 4,
-            "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none.", floor=0),
+            "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with "
+            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0),
     Setting("daemon.stop_reserved_local", int, 2,
             "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it "
             "may be at most daemon.stop_reserved_connections.", floor=0),

@@ -17,7 +17,9 @@ The socket keeps connections for ``run.stop`` when every ordinary one is taken, 
 settings file (``STOP_RESERVE_ROWS``): how many in all, how many of those only a Stop from this machine may
 use, and how many one paired key may hold at once. A request a relay forwards for a paired key names that key
 in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
-every such connection, and a Stop made on this machine always finds one.
+every such connection, and a Stop made on this machine finds one while paired keys flood. It may still be
+answered busy in the instant when every such connection has been accepted and its request is not yet read,
+and while local connections that send nothing hold them, each until it is cut.
 
 What a surface reads is the stored record plus what the daemon last observed of the unit
 (``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and

@@ -29,7 +29,7 @@
         "stop_reserved_connections": {
           "type": "integer",
           "default": 4,
-          "description": "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none.",
+          "description": "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.",
           "minimum": 0
         },
         "stop_reserved_local": {

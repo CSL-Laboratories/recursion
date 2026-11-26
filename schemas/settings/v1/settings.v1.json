@@ -43,6 +43,12 @@
           "default": 1,
           "description": "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them.",
           "minimum": 0
+        },
+        "stop_reserved_silent_ms": {
+          "type": "integer",
+          "default": 2000,
+          "description": "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1.",
+          "minimum": 1
         }
       },
       "additionalProperties": true

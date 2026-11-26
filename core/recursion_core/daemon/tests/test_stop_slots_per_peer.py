@@ -1,5 +1,6 @@
 """The daemon's Stop connections are kept per peer: a paired key cannot take them all, and a Stop from this
-machine finds one while paired keys flood. A key's share comes back however its Stop ends.
+machine finds one while paired keys flood. A key's share comes back however its Stop ends, and a connection
+kept for Stop that stays silent is cut after the row that says how long.
 
 Every case runs the real control socket the daemon serves (``control_adapter.control_server`` over
 ``UnixControlServer``) in a temporary folder, with clients of the test's own, one connection each. The
@@ -446,6 +447,83 @@ class AKeysShareComesBackHoweverItsStopEnds(unittest.TestCase):
         while self.server.peer_shares and time.monotonic() < deadline:
             time.sleep(0.05)
         self.assertEqual({}, self.server.peer_shares, f"a share is still held after {what}")
+
+
+SILENT_MS = 400                         # the row in these cases: a silent connection is cut after 0.4 s
+SILENT_BOUND_S = SILENT_MS / 1000 + 1.0  # the named bound: a local Stop is served within the row and one second
+COME_BACK_S = 0.1                       # a silent connection that was cut comes back after this long
+TRY_EVERY_S = 0.02                      # the local Stop is sent again this often while it is answered busy
+SILENT_ROUNDS = 60                      # the most times one silent connection comes back
+
+
+class SilentConnectionsHoldAStopConnectionOnlyAsLongAsTheRowSays(_Socket):
+    """Local connections that send nothing take every connection kept for Stop; the socket cuts each after
+    ``daemon.stop_reserved_silent_ms`` and they come back. A local Stop sent again while it is answered busy is
+    served within ``SILENT_BOUND_S`` of its first try, while they still come and go."""
+
+    def test_the_row_is_read_with_its_default(self):
+        loaded = self.rows()
+        self.assertEqual(2000, loaded["daemon.stop_reserved_silent_ms"])
+        self.assertEqual(settings.SOURCE_DEFAULT, loaded.values["daemon.stop_reserved_silent_ms"].source)
+        self.assertEqual(SILENT_MS, self.rows(f"stop_reserved_silent_ms = {SILENT_MS}\n")[
+            "daemon.stop_reserved_silent_ms"])
+        self.assertEqual(2000, self.rows("stop_reserved_silent_ms = 0\n")["daemon.stop_reserved_silent_ms"])
+
+    def test_a_local_stop_is_served_while_silent_local_connections_come_and_go(self):
+        loaded = self.rows(f"stop_reserved_silent_ms = {SILENT_MS}\n")
+        server = self.serve(loaded)
+        self.flood(server, ["device-a"], count=MAX_CONNECTIONS)  # every ordinary connection held
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        cuts = []
+        cut_lock = threading.Lock()
+
+        def silent():
+            for _ in range(SILENT_ROUNDS):
+                if stop.is_set():
+                    return
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(SETTLE_S)
+                try:
+                    sock.connect(server.path)
+                    while sock.recv(4096):  # it sends nothing and waits until the socket cuts it
+                        pass
+                    with cut_lock:
+                        cuts.append(time.monotonic())
+                except OSError:
+                    pass
+                finally:
+                    sock.close()
+                stop.wait(COME_BACK_S)
+
+        silent_threads = [threading.Thread(target=silent, daemon=True)
+                          for _ in range(loaded["daemon.stop_reserved_connections"])]
+        for thread in silent_threads:
+            thread.start()
+        deadline = time.monotonic() + SETTLE_S
+        while server.accepted < MAX_CONNECTIONS + len(silent_threads):
+            self.assertLess(time.monotonic(), deadline, "the silent connections were not accepted")
+            time.sleep(0.01)
+        began = time.monotonic()
+        first, reply = None, None
+        while time.monotonic() - began < SETTLE_S:
+            try:
+                reply = self.local_stop(server)
+                break
+            except TransportBusy as exc:
+                first = first or exc
+                time.sleep(TRY_EVERY_S)
+        took = time.monotonic() - began
+        self.assertIsNotNone(first, "the silent connections did not hold every connection kept for Stop")
+        self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "qlocal"}, reply)
+        self.assertLess(took, SILENT_BOUND_S, f"the local Stop was served after {took:.2f} s")
+        deadline = time.monotonic() + SETTLE_S
+        while len(cuts) < 2 * len(silent_threads) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertGreaterEqual(len(cuts), 2 * len(silent_threads), "they came back and were cut again")
+        stop.set()
+        for thread in silent_threads:
+            thread.join(SETTLE_S)
 
 
 if __name__ == "__main__":

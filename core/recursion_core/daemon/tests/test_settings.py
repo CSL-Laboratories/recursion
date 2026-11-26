@@ -113,7 +113,8 @@ class TheFileAndItsDefaults(_Folder):
         self.assertEqual(["plugin_host.gil_check = false (default true; source: settings file)",
                           "daemon.stop_reserved_connections = 4 (default 4; source: default)",
                           "daemon.stop_reserved_local = 2 (default 2; source: default)",
-                          "daemon.stop_reserved_per_peer = 1 (default 1; source: default)"],
+                          "daemon.stop_reserved_per_peer = 1 (default 1; source: default)",
+                          "daemon.stop_reserved_silent_ms = 2000 (default 2000; source: default)"],
                          settings.lines(loaded))
 
     def test_a_dotted_key_is_the_same_setting(self) -> None:
@@ -353,6 +354,7 @@ class OwnerOnlyAndWrongFiles(_Folder):
                 self.assertEqual(["daemon.stop_reserved_connections = 4 (default 4; source: default)",
                                   "daemon.stop_reserved_local = 2 (default 2; source: default)",
                                   "daemon.stop_reserved_per_peer = 1 (default 1; source: default)",
+                                  "daemon.stop_reserved_silent_ms = 2000 (default 2000; source: default)",
                                   f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
 
     def test_the_command_ends_non_zero_when_a_key_or_table_was_skipped(self) -> None:
@@ -379,6 +381,7 @@ class OwnerOnlyAndWrongFiles(_Folder):
                 self.assertEqual(["daemon.stop_reserved_connections = 4 (default 4; source: default)",
                                   "daemon.stop_reserved_local = 2 (default 2; source: default)",
                                   "daemon.stop_reserved_per_peer = 1 (default 1; source: default)",
+                                  "daemon.stop_reserved_silent_ms = 2000 (default 2000; source: default)",
                                   f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
 
     def test_the_command_ends_non_zero_for_a_file_that_cannot_be_read_as_a_whole(self) -> None:

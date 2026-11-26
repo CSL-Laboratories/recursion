@@ -19,7 +19,8 @@ use, and how many one paired key may hold at once. A request a relay forwards fo
 in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
 every such connection, and a Stop made on this machine finds one while paired keys flood. It may still be
 answered busy in the instant when every such connection has been accepted and its request is not yet read,
-and while local connections that send nothing hold them, each until it is cut.
+and while local connections that send nothing hold them, each until it is cut: how long such a connection
+may stay silent is the row ``STOP_SILENT_ROW``.
 
 What a surface reads is the stored record plus what the daemon last observed of the unit
 (``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and
@@ -99,6 +100,8 @@ STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
 # many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
 STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
                      'daemon.stop_reserved_per_peer')
+# The settings row of how long, in milliseconds, a connection kept for run.stop may stay silent before it is cut.
+STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
 # The member of a control request by which a relay names the paired key it forwards the request for. A request
 # without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
 # a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
@@ -1180,11 +1183,12 @@ def relayed_for(message):
 def control_server(directory, handler, loaded):
     """The owner-only control socket as the daemon serves it, its Stop connections set by the settings in force
     (``loaded``, from ``settings.load``): ``STOP_RESERVE_ROWS`` in all, of those some only for this machine's Stop,
-    and at most so many at once for one paired key, named by ``relayed_for``."""
+    and at most so many at once for one paired key, named by ``relayed_for``; one that sends nothing is cut after
+    ``STOP_SILENT_ROW``."""
     total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
     return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
                              reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
-                             reserved_names=STOP_RESERVE_ROWS)
+                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000)
 
 
 def peer_is_engine(pid):
@@ -1366,7 +1370,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
         loaded_settings = settings_file.load(environ)
     server = control_server(directory, with_ping_health(control.handle), loaded_settings)
     log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
-                                                         for name in STOP_RESERVE_ROWS))
+                                                         for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
     def release():
         door.close()  # removes only a token file this door wrote
         for item in (plugins, breaker):

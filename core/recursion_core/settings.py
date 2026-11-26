@@ -91,6 +91,10 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("daemon.stop_reserved_per_peer", int, 1,
             "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
             "them.", floor=0),
+    Setting("daemon.stop_reserved_silent_ms", int, 2000,
+            "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent "
+            "its whole Stop in this long is closed, so connections that send nothing hold one only this long; "
+            "at least 1.", floor=1),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 # Rows whose values must hold together: the names, the test of their values, and the rule a note says. Values that

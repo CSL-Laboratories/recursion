@@ -1,10 +1,13 @@
-"""Static proof that the product reaches no network address a person did not give it.
+"""A static scan of the shipped source for the spellings it lists of a reach of a network address a person
+did not give the product. It is one net: it catches the spellings it lists and the tests plant, and it does not
+show that there is no other way (the known ways past it are the rows of tools/network_gaps.toml).
 
 Usage: python3 tools/network_reach.py            check the shipped package against the list
        python3 tools/network_reach.py --findings  print every finding, listed or not
 
 The scan reads every shipped Python file of ``core/recursion_core`` (not the tests) by its
-syntax tree. It is a list of the ONLY things allowed, not a list of bad things it knows:
+syntax tree. Its modules, names and calls are a list of the only things allowed; its refused constructs are a
+list of the spellings it knows:
 
 * every module a shipped file imports, or reaches through another module's attribute, must
   have a ``[[module]]`` row of ``tools/network_reach.toml`` with its reason (the package's own
@@ -156,6 +159,7 @@ IMPORT_BY_NAME = {"importlib.import_module", "importlib.util.find_spec", "import
 INTERPRETER_FILES = ("*.pth",)
 
 OWN_PACKAGE = "recursion_core"
+_CANON = None  # id of the object of each name of IMPORT_PATH_NAMES, ENV_NAMES and ENV_STORE_CALLS: that name
 
 
 @dataclass(frozen=True, order=True)
@@ -425,8 +429,9 @@ class _Scanner(ast.NodeVisitor):
             top, above = above, getattr(above, "_nr_parent", None)
         if isinstance(above, ast.Subscript) and above.value is top:
             return isinstance(above.ctx, (ast.Store, ast.Del))
-        if top is not node and isinstance(above, ast.Attribute) and above.value is top:
-            return above.attr not in ENV_READS
+        if (top is not node or isinstance(node, ast.Call)) and isinstance(above, ast.Attribute) \
+                and above.value is top:
+            return above.attr not in ENV_READS  # getattr(os, "environ").update(...) is a store too
         return top is node and isinstance(above, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)) \
             and above.value is top
 
@@ -462,20 +467,40 @@ class _Scanner(ast.NodeVisitor):
             else:
                 self.findings.append(Finding("name", self.rel, self._fn(), attr, prefix, getattr(node, "lineno", 0)))
 
+    @staticmethod
+    def _canonical(dotted):
+        """The dotted name read by the object it reaches: a prefix that reaches the places modules are loaded
+        from or the process environment under another name (os.path.os.environ, os.sys.path) is written as
+        that name."""
+        global _CANON
+        if _CANON is None:
+            _CANON = {}
+            for name in IMPORT_PATH_NAMES + ENV_NAMES + ENV_STORE_CALLS:
+                path = _RESOLVER.path(name)
+                if len(path) == len(name.split(".")):
+                    _CANON[id(path[-1][1])] = name
+        path = _RESOLVER.path(dotted)
+        for prefix, obj in reversed(path):
+            name = _CANON.get(id(obj))
+            if name is not None:
+                return name + dotted[len(prefix):]
+        return dotted
+
     def _reference(self, dotted, node):
         if dotted.split(".")[0] == OWN_PACKAGE:
             self._own_use(dotted, node)
             return
         if dotted.split(".")[0] in SAFE_MODULES:
             return
-        if dotted in IMPORT_PATH_NAMES or dotted.startswith(tuple(n + "." for n in IMPORT_PATH_NAMES)):
+        canon = self._canonical(dotted)
+        if canon in IMPORT_PATH_NAMES or canon.startswith(tuple(n + "." for n in IMPORT_PATH_NAMES)):
             self._construct("interpreter-hook", f"{dotted} (the places modules are loaded from)", node)
             return
-        if dotted in ENV_STORE_CALLS:
+        if canon in ENV_STORE_CALLS:
             self._construct("interpreter-hook", f"{dotted} (a store into the process environment)", node)
             return
-        env = next((n for n in ENV_NAMES if dotted == n or dotted.startswith(n + ".")), None)
-        if env and self._environment(env, dotted, node):
+        env = next((n for n in ENV_NAMES if canon == n or canon.startswith(n + ".")), None)
+        if env and self._environment(env, canon, node):
             self._construct("interpreter-hook", f"{dotted} (a store into the process environment)", node)
             return
         whole = _RESOLVER.path(dotted)
@@ -678,6 +703,14 @@ class _Scanner(ast.NodeVisitor):
         elif node.id in self.local_defs:
             self._own_use(f"{self.own_module}.{node.id}", node)
 
+    def _receiver(self, node):
+        """The dotted name of a getattr receiver that is a module alias or a dotted name, or None."""
+        if isinstance(node, ast.Name):
+            return self.aliases.get(node.id)
+        if isinstance(node, ast.Attribute):
+            return self._dotted(node)
+        return None
+
     def visit_Call(self, node):
         func = node.func
         if isinstance(func, ast.Name) and func.id in BUILT_NAME_CALLS and node.args:
@@ -688,10 +721,16 @@ class _Scanner(ast.NodeVisitor):
             if not literal:
                 self._construct("built-name", f"{func.id}(<object>, <a name decided at run time>)", node,
                                 ast.unparse(node))
-            elif isinstance(receiver, ast.Name) and receiver.id in self.aliases:
-                # getattr(socket, "AF_UNIX", None): the same as the attribute written out. When the result is a
-                # module it stands as a value wherever it is (getattr(os, "path").os is not written in place).
-                dotted = f"{self.aliases[receiver.id]}.{name.value}"
+            elif self._receiver(receiver) is not None:
+                # getattr(socket, "AF_UNIX", None) and getattr(os.path, "sep"): the same as the attribute written
+                # out. When the result is a module it stands as a value wherever it is (getattr(os, "path").os and
+                # getattr(os.path, "os").system are not written in place).
+                dotted = f"{self._receiver(receiver)}.{name.value}"
+                inner = receiver  # the receiver's own attributes are checked as a dotted name's are
+                while isinstance(inner, ast.Attribute):
+                    if inner.attr in BUILT_NAME_ATTRS:
+                        self._construct("built-name", f".{inner.attr}", inner)
+                    inner = inner.value
                 whole = _RESOLVER.path(dotted)
                 if func.id == "getattr" and len(whole) == len(dotted.split(".")) \
                         and isinstance(whole[-1][1], type(sys)) and not self._presence_test(node):
@@ -1141,7 +1180,9 @@ def main(argv=None):
     n_mod = len(listing.get("module", []))
     print(f"PROVEN: all {len(findings)} finding(s) of the shipped package have a row; it imports only the "
           f"{n_mod} module(s) of the allow list; no address comes from the code itself.")
-    print("This is proven of the kinds the tests plant (core/tests/test_network_reach.py); the known ways "
+    print("PROVEN here means only that none of the spellings this scan lists was found, the spellings of the "
+          "kinds the tests plant (core/tests/test_network_reach.py); it does not show that there is no other "
+          "way. The known ways "
           "past this scan that are not built are the rows of tools/network_gaps.toml, named in the README.")
     return 0
 

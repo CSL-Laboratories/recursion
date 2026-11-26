@@ -113,6 +113,13 @@ example = "tools/json.py or tools/ast.pyc: python3 tools/network_reach.py puts t
 reason = "The scan judges what is under core/; its own folder is not scanned, and a file there named like a module the scan imports runs in the scan itself. It can be built: the scan's script takes its own folder off its import path before it imports anything, as the run-time proof's file does."
 
 [[gap]]
+id = "G23"
+proof = "static"
+words = "a spelling of attribute access the scan does not list (dynamic attribute access and its kin can always take a new one), and the process environment held in a container and taken out (`[os.environ][0]`)"
+example = "a module or the environment reached by an attribute access the scan does not follow; e = [os.environ][0]; e['LD_PRELOAD'] = d"
+reason = "The scan reads source text against the spellings it lists: getattr with a literal name on a module name or a dotted name, the attribute written out, and the environment by the object a dotted name reaches. Each spelling found is a planted case, but text can always spell the same act another way; only a net that does not read the source, such as a run where the system itself gives the code no way off the machine, can end such a kind."
+
+[[gap]]
 id = "G22"
 proof = "run-time"
 words = "a Python process started without the hook by a way of starting that the hook does not see (a copy of the module `_posixsubprocess` made anew, or a program you allow by name that starts one), which the run neither sees nor counts"

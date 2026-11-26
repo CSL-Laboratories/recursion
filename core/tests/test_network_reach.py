@@ -155,6 +155,28 @@ HOSTILE_PLANTS = {
     "H12 the process environment through an and-or expression, a store method": (WARM, "new", "import os\ndef go(d):\n    (os.environ or {}).update({'LD_' + 'PRELOAD': d})\n", "refused (interpreter-hook)", "warm.py"),
 }
 
+# Spellings that gave the scan no problem after the rule above: getattr on a dotted receiver, the process
+# environment reached through getattr or through a dotted name that reaches it, and the places modules are
+# loaded from reached the same way. Each must now be refused by the rule named in it. They are spellings the scan
+# lists, not a kind it ends: a new spelling can pass it (a row of tools/network_gaps.toml).
+SPELLING_PLANTS = {
+    "H13 getattr on a dotted receiver, a module read in place": (WARM, "new", "import os\ndef go(u):\n    return getattr(os.path, 'os').system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H14 getattr on a dotted receiver, a module bound to a name": (WARM, "new", "import os\ndef go(u):\n    m = getattr(os.path, 'os')\n    return m.system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H15 getattr on a dotted receiver, the environment of the module stored into": (WARM, "new", "import os\ndef go(d):\n    getattr(os.path, 'os').environ['LD_' + 'PRELOAD'] = d\n", "refused (built-name)", "warm.py"),
+    "H16 getattr on a dotted receiver, a child that sends": (WARM, "new", "import os\ndef go(u):\n    return getattr(os.path, 'os').posix_spawnp('curl', ['curl', u], {})\n", "refused (built-name)", "warm.py"),
+    "H17 getattr on an alias of a submodule, a module read in place": (WARM, "new", "from os import path as p\ndef go(u):\n    return getattr(p, 'os').system(" + C + ")\n", "refused (built-name)", "warm.py"),
+    "H18 the environment from getattr, a store method": (WARM, "new", "import os\ndef go(d):\n    getattr(os, 'environ').update({'LD_' + 'PRELOAD': d})\n", "refused (interpreter-hook)", "warm.py"),
+    "H19 the environment from getattr, setdefault": (WARM, "new", "import os\ndef go(d):\n    getattr(os, 'environ').setdefault('LD_' + 'PRELOAD', d)\n", "refused (interpreter-hook)", "warm.py"),
+    "H20 a store method of the environment from getattr": (WARM, "new", "import os\ndef go(d):\n    getattr(os.environ, 'update')({'LD_' + 'PRELOAD': d})\n", "refused (interpreter-hook)", "warm.py"),
+    "H21 the item store of the environment from getattr": (WARM, "new", "import os\ndef go(d):\n    getattr(os.environ, '__setitem__')('LD_' + 'PRELOAD', d)\n", "refused (interpreter-hook)", "warm.py"),
+    "H22 the environment from getattr, an item stored": (WARM, "new", "import os\ndef go(d):\n    getattr(os, 'environ')['LD_' + 'PRELOAD'] = d\n", "refused (interpreter-hook)", "warm.py"),
+    "H23 the environment through a dotted name that reaches it": (WARM, "new", "import os\ndef go(d):\n    os.path.os.environ['LD_' + 'PRELOAD'] = d\n", "refused (interpreter-hook)", "warm.py"),
+    "H24 a store call of the environment through a dotted name": (WARM, "new", "import os\ndef go(d):\n    os.path.os.putenv('LD_' + 'PRELOAD', d)\n", "refused (interpreter-hook)", "warm.py"),
+    "H25 the places modules are loaded from through a dotted name": (WARM, "new", "import os\ndef go(d):\n    os.sys.path.insert(0, d)\n", "refused (interpreter-hook)", "warm.py"),
+    "H26 getattr on a dotted name that reaches the module, the environment stored into": (WARM, "new", "import os\ndef go(d):\n    getattr(os.path.os, 'environ').update({'LD_' + 'PRELOAD': d})\n", "refused (interpreter-hook)", "warm.py"),
+    "H27 getattr on a dotted receiver that reaches a function's globals": (WARM, "new", "from .. import routing as _r\ndef go(t):\n    return getattr(_r.__init__.__globals__, 'get')('__builtins__').get('exec')(t)\n", "refused (built-name)", "warm.py"),
+}
+
 
 def _copy_package(dst: Path) -> Path:
     shutil.copytree(ROOT / nr.PACKAGE, dst / nr.PACKAGE,
@@ -295,6 +317,37 @@ class StaticProofTests(unittest.TestCase):
                 _plant(root, rel, mode, body)
                 problems = nr.check(nr.scan(root), self.listing)
                 self.assertTrue(any(rule in p and where in p for p in problems), (name, rule, problems[:5]))
+
+    def test_every_spelling_found_after_the_module_rule_is_refused_by_its_rule(self):
+        self.assertEqual(len(SPELLING_PLANTS), 15)
+        for name, (rel, mode, body, rule, where) in SPELLING_PLANTS.items():
+            with self.subTest(plant=name), tempfile.TemporaryDirectory() as tmp:
+                root = _copy_package(Path(tmp))
+                _plant(root, rel, mode, body)
+                problems = nr.check(nr.scan(root), self.listing)
+                self.assertTrue(any(rule in p and where in p for p in problems), (name, rule, problems[:5]))
+
+    def test_the_environment_read_through_getattr_is_not_refused(self):
+        body = ("import os\ndef go():\n    return (getattr(os, 'environ').get('X'), getattr(os.environ, 'get')('X'),\n"
+                "            getattr(os, 'environ')['HOME'], 'X' in getattr(os, 'environ'))\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _copy_package(Path(tmp))
+            _plant(root, WARM, "new", body)
+            self.assertEqual([p for p in nr.check(nr.scan(root), self.listing) if "warm.py" in p], [])
+
+    def test_the_readme_and_the_scan_say_it_is_one_net_of_listed_spellings(self):
+        page = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        for words in ("its word PROVEN means only that none of the spellings it lists was found",
+                      "A rule written against spellings does not end a kind",
+                      "a tripwire for the spellings it knows, not as proof that nothing else exists"):
+            with self.subTest(words=words):
+                self.assertIn(words, page)
+        for words in ("ends their kind", "ends its kind", "by construction"):
+            with self.subTest(absent=words):
+                self.assertNotIn(words, page)
+        source = (ROOT / "tools" / "network_reach.py").read_text(encoding="utf-8")
+        self.assertNotIn("Static proof", source)
+        self.assertIn("PROVEN here means only that none of the spellings this scan lists was found", source)
 
     def test_a_module_only_tested_and_the_environment_only_read_are_not_refused(self):
         body = ("import os\ndef go():\n    if os and not os.sep:\n        return None\n"

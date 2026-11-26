@@ -221,6 +221,28 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertIn('rounds', self.daemon.stop_unconfirmed(self.run_id))
         self.assertNotEqual(self.registry.get(self.run_id).state, 'terminated')
 
+    def test_a_daemon_started_again_during_stop_ends_what_the_earlier_one_held_and_never_says_stopped(self):
+        first, child = self.first_with_a_child(ended=self.ended_file(''))
+        self.manager.observe = lambda unit: 'running'  # the unit has not ended when this daemon goes away
+        self.daemon.stop(self.run_id, cgroup=self.group)  # the walk holds the child
+        self.daemon.close()
+        first.kill()  # the unit's stop ends the first process while no daemon runs
+        first.wait(10)
+        del self.manager.observe
+        restarted = Daemon(Registry(self.registry.directory), self.manager, boot_id=lambda: 'boot-ri')
+        self.addCleanup(restarted.close)
+        self.assertTrue(alive(child))
+        self.assertEqual(launcher.UnitKillTree(restarted, poll_s=0.05).confirm(self.group, 5.0), UNKNOWN)
+        self.assertFalse(alive(child))
+        self.assertIn('started again', restarted.stop_unconfirmed(self.run_id))
+        self.assertEqual(restarted.registry.get(self.run_id).state, 'unknown')
+
+    def test_what_a_stop_holds_is_on_record_with_its_start_time(self):
+        first, child = self.first_with_a_child()
+        self.manager.observe = lambda unit: 'running'
+        self.daemon.stop(self.run_id, cgroup=self.group)
+        self.assertEqual(self.registry.run_held(self.run_id), [(0, '0'), (child, daemon_module.proc_start(child))])
+
     def test_the_walk_bound_is_one_named_value_and_a_daemon_may_take_another(self):
         self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri').walk_rounds,
                          daemon_module.WALK_ROUNDS)
@@ -719,6 +741,7 @@ class LiveRunIsolationTest(unittest.TestCase):
         lives = alive(self.leftover)
         self.assertFalse(answer == EMPTY and lives, 'stopped while a process of the run lives')
         self.assertFalse(self.daemon.registry.get(self.run_id).state == 'terminated' and lives)
+        self.assertFalse(lives)  # ended by the daemon that walked, or by the record it left
 
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's

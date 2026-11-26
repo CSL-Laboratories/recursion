@@ -299,12 +299,19 @@ WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds
              'walk bound, WALK_ROUNDS)')
 WHY_UNREAD = "a walk of the run's processes could not be finished"
 WHY_UNENDED = '{left} of them could not be ended ({pids})'
+WHY_RESTART = ('the daemon was started again while this Stop was in flight, and the run\'s first process ended '
+               'while no daemon walked what it adopted; what the earlier daemon had found was ended by its record')
 
 
 def _ended(fd):
     """Whether the process behind the pidfd ``fd`` has ended (a pidfd reads ready then)."""
     return bool(select.select([fd], [], [], 0)[0])
 INIT_KINDS = ('pidns', 'subreaper')
+# Every member of a subreaper run's tree a Stop held (pid and start time, so a reused number never matches), and
+# one row with pid 0 for each run whose tree a daemon walked under its Stop. A daemon started again during the Stop
+# reads them. Additive, as run_inits.
+_HELD_TABLE = ('CREATE TABLE IF NOT EXISTS run_held '
+               '(run_id TEXT NOT NULL, pid INTEGER NOT NULL, start TEXT NOT NULL, PRIMARY KEY (run_id, pid))')
 
 
 def proc_start(pid):
@@ -822,6 +829,32 @@ class Registry:
             row = self.db.execute('SELECT pid, start, kind FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
         return None if row is None else (int(row[0]), str(row[1]), str(row[2]))
 
+    def run_held_put(self, run_id, members):
+        """Put ``members`` (pairs of pid and start time) on record as held under ``run_id``'s Stop."""
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            raise ValueError('Invalid run id')
+        rows = [(run_id, pid, start) for pid, start in members]
+        if not all(isinstance(pid, int) and pid >= 0 and isinstance(start, str) and start.isdigit()
+                   for _, pid, start in rows):
+            raise ValueError('run held')
+        if not rows:
+            return
+        with self._write() as db:
+            db.execute(_HELD_TABLE)
+            db.executemany('INSERT OR IGNORE INTO run_held VALUES (?, ?, ?)', rows)
+
+    def run_held(self, run_id):
+        """The pairs of pid and start time on record as held under ``run_id``'s Stop (pid 0: a walk was made)."""
+        with self.lock:
+            self._ensure_open()
+            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='run_held'").fetchone()
+            if table is None:
+                return []
+            rows = self.db.execute('SELECT pid, start FROM run_held WHERE run_id=? ORDER BY rowid',
+                                   (run_id,)).fetchall()
+        return [(int(pid), str(start)) for pid, start in rows]
+
     def run_init_ended(self, run_id):
         """The path of the file ``run_id``'s first process writes when it ends on its own, or ''."""
         with self.lock:
@@ -892,6 +925,8 @@ class Daemon:
         self._bound = set()
         self._unconfirmed = {}
         self._unknowable = set()  # runs whose whole tree no later look can know: the answer stays not confirmed
+        self._marked = set()  # runs this daemon put on record as walked under their Stop
+        self._loaded = {}  # run_id -> whether an earlier daemon put the run on record as walked (read once)
         self._ended_count = {}
 
     def _open(self):
@@ -1048,6 +1083,28 @@ class Daemon:
         it can start nothing more while it waits to be ended. True: a round found nothing new. False: the person's
         bound (``walk_rounds``) passed first. None: a walk could not be finished. Under the lock."""
         held = self._trees.setdefault(run_id, {})
+        found = []
+        try:
+            return self._walk_rounds(run_id, roots, groups, stop_all, held, found)
+        finally:
+            self._keep_held(run_id, found)
+
+    def _keep_held(self, run_id, found):
+        """Put what a walk found on the durable record, so that a daemon started again can end it."""
+        members = []
+        for pid in found:
+            try:
+                start = proc_start(pid)
+            except OSError:
+                start = None
+            if start is not None:
+                members.append((pid, start))
+        try:
+            self.registry.run_held_put(run_id, members)
+        except Exception:  # noqa: BLE001 - this daemon still holds them; only a restart would lose them
+            log.exception('what Stop holds of run %s could not be put on record', run_id)
+
+    def _walk_rounds(self, run_id, roots, groups, stop_all, held, found):
         for _ in range(self.walk_rounds):
             new = False
             todo = list(roots) + [pid for pid, fd in held.items() if not _ended(fd)]
@@ -1065,6 +1122,7 @@ class Daemon:
                             held[child] = os.pidfd_open(child)
                         except ProcessLookupError:
                             continue
+                        found.append(child)
                         new = True
             except OSError:
                 log.exception('the walk of the tree of run %s could not be finished', run_id)
@@ -1094,6 +1152,13 @@ class Daemon:
             alive = None
         if alive is not True:
             return
+        self._load_held(run_id)
+        if run_id not in self._marked:
+            try:
+                self.registry.run_held_put(run_id, [(0, '0')])
+                self._marked.add(run_id)
+            except Exception:  # noqa: BLE001
+                log.exception('the walk of run %s could not be put on record', run_id)
         try:
             own = proc_cgroup(pid)
         except OSError:
@@ -1178,10 +1243,45 @@ class Daemon:
         finally:
             os.close(fd)
 
+    def _load_held(self, run_id):
+        """Once per daemon: hold again every member an earlier daemon put on record under this Stop, alive with
+        its start time. True when an earlier daemon put the run on record as walked."""
+        if run_id in self._loaded:
+            return self._loaded[run_id]
+        held = self._trees.setdefault(run_id, {})
+        earlier = False
+        try:
+            rows = self.registry.run_held(run_id)
+        except Exception:  # noqa: BLE001
+            log.exception('what Stop held of run %s could not be read', run_id)
+            self._tree_unread.add(run_id)
+            rows = []
+        for pid, start in rows:
+            if pid == 0:
+                earlier = earlier or run_id not in self._marked
+                continue
+            if pid in held:
+                continue
+            try:
+                fd = os.pidfd_open(pid)
+            except OSError:
+                continue  # gone
+            try:
+                now = proc_start(pid)
+            except OSError:
+                now = None
+            if now != start:
+                os.close(fd)  # gone, or the number names another process now
+                continue
+            held[pid] = fd
+        self._loaded[run_id] = earlier
+        return earlier
+
     def _first_gone(self, run_id):
         """A subreaper run's first process is gone, under its Stop. True only when nothing the run started can
         still live: every member held is ended, and either the tree was walked to its end while the first process
         lived, or the first process ended on its own (with no child left). Else the third answer. Under the lock."""
+        earlier = self._load_held(run_id)
         cleared = self._tree_cleared(run_id)
         if run_id in self._unknowable:
             return None  # what is held is still ended above; what was not seen stays unknown
@@ -1192,6 +1292,8 @@ class Daemon:
             return True
         if run_id in self._bound:
             return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds), unknowable=True)
+        if earlier:
+            return self._unconfirm(run_id, WHY_RESTART, unknowable=True)
         return self._unconfirm(run_id, WHY_FIRST_GONE, unknowable=True)
 
     def _init_alive(self, run_id, pid, start):

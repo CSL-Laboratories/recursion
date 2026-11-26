@@ -8,10 +8,10 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
-| `daemon.stop_reserved_connections` | integer, 0 or more | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. |
-| `daemon.stop_reserved_local` | integer, 0 or more | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. |
-| `daemon.stop_reserved_per_peer` | integer, 0 or more | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. |
-| `daemon.stop_reserved_silent_ms` | integer, 1 or more | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. |
+| `daemon.stop_reserved_connections` | integer | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. Allowed: a whole number, 1 or more. |
 
 ## What holds for the file
 

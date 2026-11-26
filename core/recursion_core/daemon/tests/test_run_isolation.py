@@ -78,7 +78,7 @@ class GoneManager:
         return True
 
     def interrupt(self, unit, group, keep):
-        pass
+        return True
 
     def freeze(self, group):
         return True
@@ -165,6 +165,61 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))  # this case's own
         self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
         return first, child
+
+    def first_with_children(self, n):
+        """A stand-in first process of a subreaper run with ``n`` children of its own; all this case's."""
+        first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
+                                  'import os, time\nfor _ in range(%d):\n    if os.fork() == 0:\n'
+                                  '        time.sleep(%d)\n        os._exit(0)\ntime.sleep(%d)'
+                                  % (n, STANDIN_LIFE_S, STANDIN_LIFE_S)])
+        self.addCleanup(lambda: (first.poll() is None and first.kill(), first.wait(10)))
+        deadline = time.monotonic() + 10
+        while len(daemon_module.proc_children(first.pid)) < n and time.monotonic() < deadline:
+            time.sleep(0.02)
+        children = daemon_module.proc_children(first.pid)
+        for child in children:
+            self.addCleanup(lambda c=child: alive(c) and os.kill(c, signal.SIGKILL))  # this case's own
+        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))  # as the unit's stop
+        return first, children
+
+    def counted_opens(self, fail_after=None):
+        """pidfd_open as the daemon calls it, with the pids it opened; past ``fail_after`` it fails as EMFILE does."""
+        opened, real = [], os.pidfd_open
+
+        def pidfd_open(pid, *args):
+            if fail_after is not None and len(opened) >= fail_after:
+                raise OSError(errno.EMFILE, 'Too many open files')
+            fd = real(pid, *args)
+            opened.append(pid)
+            return fd
+        return opened, mock.patch.object(daemon_module.os, 'pidfd_open', side_effect=pidfd_open)
+
+    def test_a_walk_that_runs_out_of_descriptors_ends_what_it_holds_and_lets_go_of_every_handle(self):
+        first, children = self.first_with_children(4)
+        before = open_pidfds()
+        opened, limit = self.counted_opens(fail_after=2)
+        with limit:
+            self.daemon.stop(self.run_id, cgroup=self.group)
+            answer = launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0)
+        self.assertEqual(answer, UNKNOWN)
+        self.assertEqual(len(opened), 2)
+        self.assertEqual([pid for pid in opened if alive(pid)], [])  # every member it held is ended
+        self.assertLess(open_pidfds(), before)  # every handle it held is let go, the first process's too
+        self.assertIn('could not be finished', self.daemon.stop_unconfirmed(self.run_id))
+
+    def test_past_the_held_count_stop_opens_no_more_and_ends_what_it_holds(self):
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', held_max=2)
+        self.addCleanup(self.daemon.close)
+        first, children = self.first_with_children(4)
+        opened, count = self.counted_opens()
+        with count:
+            self.daemon.stop(self.run_id, cgroup=self.group)
+            answer = launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0)
+        self.assertEqual(answer, UNKNOWN)
+        self.assertLessEqual(len(opened), 2)
+        self.assertEqual([pid for pid in opened if alive(pid)], [])
+        self.assertIn('HELD_MAX', self.daemon.stop_unconfirmed(self.run_id))
 
     def test_a_subreaper_run_member_left_after_its_first_process_is_ended_before_stopped(self):
         first, child = self.first_with_a_child()
@@ -302,6 +357,11 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri').walk_rounds,
                          daemon_module.WALK_ROUNDS)
         self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=3).walk_rounds, 3)
+
+    def test_the_held_count_is_one_named_value_and_a_daemon_may_take_another(self):
+        self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri').held_max,
+                         daemon_module.HELD_MAX)
+        self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', held_max=3).held_max, 3)
 
     def test_runs_that_end_without_a_stop_hold_no_handle(self):
         before = open_pidfds()

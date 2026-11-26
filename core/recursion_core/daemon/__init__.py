@@ -59,6 +59,10 @@ RECORDED_KILL_WAIT_S = 2.0
 # becomes a row of the person's settings file (stop.walk_rounds); a row added there today would turn the settings
 # file's own tests red, which pin its table of one row. A Daemon may be given another value.
 WALK_ROUNDS = 64
+# How many members of one run Stop holds by a pidfd at once. Past it Stop opens no more, ends what it holds and
+# answers that it could not confirm the run ended: the daemon's descriptors serve every other run and its socket
+# too. It becomes a row of the person's settings file (stop.held_max). A Daemon may be given another value.
+HELD_MAX = 512
 # A stop request that failed (systemctl hung, exited oddly or is missing) is sent again by
 # the sweep only after a wait that doubles from the base to the cap (ADV1-6). A Stop the
 # operator asks for is always sent.
@@ -300,6 +304,8 @@ WHY_FIRST_GONE = ("the run's first process had ended before Stop could walk what
 WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds} rounds (the daemon's "
              'walk bound, WALK_ROUNDS)')
 WHY_UNREAD = "a walk of the run's processes could not be finished"
+WHY_HELD = ("a walk of the run's processes could not be finished: the run had more of them than Stop holds at once "
+            '({held}, the held bound, HELD_MAX)')
 WHY_UNENDED = '{left} of them could not be ended ({pids})'
 WHY_UNFROZEN = ("the run's unit could not be frozen while Stop walked the run, so a process of the run could have "
                 'left the unit unseen')
@@ -920,9 +926,11 @@ class ServiceManager(Protocol):
 class Daemon:
     def __init__(self, registry: Registry, manager: ServiceManager,
                  boot_id: Callable[[], str | None] = read_boot_id,
-                 clock: Callable[[], float] = time.monotonic, walk_rounds: int | None = None):
+                 clock: Callable[[], float] = time.monotonic, walk_rounds: int | None = None,
+                 held_max: int | None = None):
         require_posix()
         self.walk_rounds = WALK_ROUNDS if walk_rounds is None else walk_rounds
+        self.held_max = HELD_MAX if held_max is None else held_max
         self.registry, self.manager, self.boot_id = registry, manager, boot_id
         self.lock = threading.RLock()
         self.closed = False
@@ -933,6 +941,7 @@ class Daemon:
         # runs whose walk could not be finished. Held until the confirm step sees each one gone.
         self._trees = {}
         self._tree_unread = set()
+        self._tree_full = set()  # runs whose walk stopped at the held bound
         # Runs whose tree was walked to its end while their first process lived, under the Stop; runs whose walk
         # passed the bound instead; why a run's Stop cannot be confirmed; how many members Stop ended.
         self._walked = set()
@@ -1139,6 +1148,9 @@ class Daemon:
 
     def _walk_rounds(self, run_id, roots, groups, stop_all, held, found):
         for _ in range(self.walk_rounds):
+            for pid, fd in list(held.items()):
+                if _ended(fd):  # seen ended: its handle is let go at once
+                    os.close(held.pop(pid))
             new = False
             todo = list(roots) + [pid for pid, fd in held.items() if not _ended(fd)]
             seen = set(todo)
@@ -1151,10 +1163,19 @@ class Daemon:
                         todo.append(child)
                         if child in held:
                             continue
+                        if len(held) >= self.held_max:
+                            log.warning('the walk of run %s stopped at the held bound (%d)', run_id, self.held_max)
+                            self._tree_full.add(run_id)
+                            self._tree_unread.add(run_id)
+                            return None
                         try:
-                            held[child] = os.pidfd_open(child)
+                            fd = os.pidfd_open(child)
                         except ProcessLookupError:
                             continue
+                        if _ended(fd):  # already ended (a child its stopped parent has not reaped): nothing to hold
+                            os.close(fd)
+                            continue
+                        held[child] = fd
                         found.append(child)
                         new = True
             except OSError:
@@ -1195,11 +1216,16 @@ class Daemon:
                 self._marked.add(run_id)
             except Exception:  # noqa: BLE001
                 log.exception('the walk of run %s could not be put on record', run_id)
-        # Only the unit's cgroup is inside: a first process the run moved out of the unit is held like any member,
-        # and its new cgroup is never counted as inside.
+        # A walk that counts stops every member: nothing is inside for it, and a first process the run moved out of
+        # the unit is stopped and walked like any member. The walk before the stop, which does not count, leaves
+        # members in the unit and in the first process's own cgroup to the unit's interrupt.
         group = self._group_of(run_id, cgroup)
-        groups = (group,) if group else ()
-        if counted and groups and self._outside(pid, groups):
+        try:
+            own = proc_cgroup(pid)
+        except OSError:
+            own = None
+        groups = tuple(g for g in (group, own) if g)
+        if counted and group and self._outside(pid, (group,)):
             fd = self._inits.get(run_id)
             if fd is not None:
                 try:
@@ -1234,12 +1260,14 @@ class Daemon:
         group = self._group_of(run_id, cgroup)
         interrupt, freeze, thaw = (getattr(self.manager, name, None) for name in ('interrupt', 'freeze', 'thaw'))
         if not (group and callable(interrupt) and callable(freeze) and callable(thaw)):
-            self._unconfirm(run_id, WHY_UNFROZEN, unknowable=True)
-            return
+            return  # no unit to chase: no walk counts until the unit's stop was sent (Daemon.init_cleared)
         try:
-            interrupt(self.registry.get(run_id).unit, group, pid)
-        except Exception:  # noqa: BLE001 - the freeze below still holds the run; the unit's stop still interrupts
+            sent = interrupt(self.registry.get(run_id).unit, group, pid)
+        except Exception:  # noqa: BLE001 - the unit's own stop still interrupts; no walk of this one counts
             log.exception('the interrupt of run %s could not be sent', run_id)
+            return
+        if sent is not True:
+            return  # the unit has no cgroup on this host: nothing in it to interrupt or to freeze
         try:
             frozen = freeze(group)
         except Exception:  # noqa: BLE001
@@ -1278,16 +1306,25 @@ class Daemon:
         self._ended_count[run_id] = self._ended_count.get(run_id, 0) + len(live) - len(left_now)
         return left_now
 
-    def _unconfirm(self, run_id, why, unknowable=False):
-        """Keep why ``run_id``'s Stop cannot be confirmed, log it, and answer None (not stopped). ``unknowable``:
-        no later look can make the whole run known (Daemon.stop_unconfirmed)."""
-        if unknowable:
-            self._unknowable.add(run_id)
+    def _unconfirm(self, run_id, why, unknowable=True):
+        """Keep why ``run_id``'s Stop cannot be confirmed, log it, and answer None (not stopped). What Stop holds of
+        the run is ended first and every handle of it let go. The answer stays: no later look of this daemon makes
+        the whole run known (Daemon.stop_unconfirmed), and the first reason is the one kept."""
+        if run_id in self._trees:
+            self._end_held(run_id)
+            self._release(run_id)
+        if run_id in self._unknowable:
+            return None
+        self._unknowable.add(run_id)
         words = UNCONFIRMED.format(run=run_id, why=why, seen=self._ended_count.get(run_id, 0))
-        if self._unconfirmed.get(run_id) != words:
-            log.warning('%s', words)
+        log.warning('%s', words)
         self._unconfirmed[run_id] = words
         return None
+
+    def _release(self, run_id):
+        """Let go of every handle Stop holds of ``run_id``'s members. Under the lock."""
+        for fd in self._trees.pop(run_id, {}).values():
+            os.close(fd)
 
     def stop_unconfirmed(self, run_id):
         """Why Stop cannot confirm that every process of ``run_id`` has ended, or None. Once set, no later look
@@ -1305,8 +1342,9 @@ class Daemon:
         wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
         for _ in range(self.walk_rounds):
             outcome = self._walk(run_id, [], (), stop_all=True) if held else True
+            held = self._trees.get(run_id, {})  # the walk let go of what it saw ended
             if outcome is None:
-                return self._unconfirm(run_id, WHY_UNREAD)
+                return self._unconfirm(run_id, self._why_unread(run_id))
             live = [pid for pid, fd in reversed(list(held.items())) if not _ended(fd)]
             if not live:
                 if outcome is True:
@@ -1331,10 +1369,12 @@ class Daemon:
         else:
             return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds))
         if run_id in self._tree_unread:
-            return self._unconfirm(run_id, WHY_UNREAD)
-        for fd in self._trees.pop(run_id, {}).values():
-            os.close(fd)
+            return self._unconfirm(run_id, self._why_unread(run_id))
+        self._release(run_id)
         return True
+
+    def _why_unread(self, run_id):
+        return WHY_HELD.format(held=self.held_max) if run_id in self._tree_full else WHY_UNREAD
 
     def _ended_clean(self, run_id):
         """Whether the run's first process (now gone) said, through its mark channel, that it ended on its own.
@@ -1726,7 +1766,10 @@ class SystemdUserManager:
     def interrupt(self, unit, group, keep):
         """Send the unit's own KillSignal to every process of ``unit`` (as its stop does, from the service manager,
         so the run's main forwards nothing more), then wait up to the unit's TimeoutStopSec until no process but
-        ``keep`` (the run's first process) is left in ``group``."""
+        ``keep`` (the run's first process) is left in ``group``. True when sent; False when ``group`` is absent (the
+        unit holds nothing to interrupt). A failed call raises."""
+        if not (self.cgroup_root / group.lstrip('/')).is_dir():
+            return False
         props = dict(line.split('=', 1) for line in self._call(
             ['systemctl', '--user', 'show', '-p', 'KillSignal', '-p', 'TimeoutStopUSec', '--', unit]).splitlines()
             if '=' in line)
@@ -1737,7 +1780,7 @@ class SystemdUserManager:
             left = deadline - time.monotonic()
             others = self._unit_pids(group) - {keep}
             if not others or left <= 0:
-                return
+                return True
             fds = []
             try:
                 for pid in others:

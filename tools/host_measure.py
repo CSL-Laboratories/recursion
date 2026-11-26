@@ -5,8 +5,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import queue
+import select
 import statistics
 import subprocess
 import sys
@@ -17,10 +19,12 @@ from pathlib import Path
 READY_TIMEOUT_S = 10.0
 STOP_TIMEOUT_S = 5.0
 # Named values to settle (a guess each, not a measured budget): the size of one read of the
-# host's output after its ready line, and how long the main path waits for the reader after
-# the host is stopped.
+# host's output, how long the main path waits for the reader to end after the host is
+# stopped, and the longest single wait of the reader for the pipe to be readable (the most
+# it takes the reader to see the stop mark).
 DRAIN_CHUNK_BYTES = 65536
 READER_JOIN_S = 0.5
+READER_WAIT_S = 0.05
 
 
 def builtin_command() -> list[str]:
@@ -79,13 +83,14 @@ def stop_host(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
-def drain_output(stream, chunk_bytes: int, should_stop=lambda: False) -> int:
+def drain_output(stream, chunk_bytes: int, should_stop=lambda: False, counted: int = 0) -> int:
     """Read stream to its end in chunks, discard every byte, return how many were read.
 
     No byte is kept: memory is bounded by one chunk whatever the host writes. An error
-    while reading ends the drain quietly; it is never a failed measurement.
+    while reading ends the drain quietly; it is never a failed measurement. counted is
+    what was already read and dropped after the ready line.
     """
-    total = 0
+    total = counted
     while not should_stop():
         try:
             chunk = stream.read1(chunk_bytes)
@@ -98,10 +103,48 @@ def drain_output(stream, chunk_bytes: int, should_stop=lambda: False) -> int:
     return total
 
 
+class PipeOutput:
+    """The read end of the host's output, read only when bytes are there.
+
+    read1 never sits in a read that only the far end can finish: it waits for the pipe to
+    be readable for at most wait_s at a time, looks at the stop mark between waits, and
+    then reads what is there without blocking. It returns b"" at the end of the output or
+    once the stop mark is set. It never closes the pipe, and it holds the pipe's file object,
+    so the descriptor cannot be released and its number reused while a reader still uses it.
+    """
+
+    def __init__(self, stream, wait_s: float, stop: threading.Event) -> None:
+        self.stream = stream
+        fd = self.fd = stream.fileno()
+        self.wait_s = wait_s
+        self.stop = stop
+        os.set_blocking(fd, False)
+        if hasattr(select, "poll"):
+            self.poller = select.poll()
+            self.poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+        else:
+            self.poller = None
+
+    def readable(self) -> bool:
+        if self.poller is not None:
+            return bool(self.poller.poll(self.wait_s * 1000.0))
+        return bool(select.select([self.fd], [], [], self.wait_s)[0])
+
+    def read1(self, size: int) -> bytes:
+        while not self.stop.is_set():
+            if not self.readable():
+                continue
+            try:
+                return os.read(self.fd, size)
+            except BlockingIOError:
+                continue
+        return b""
+
+
 def measure_once(
     command: list[str], *, idle_s: float = 2.0, proc_root: str | Path = "/proc",
     ready_timeout_s: float = READY_TIMEOUT_S, drain_chunk_bytes: int = DRAIN_CHUNK_BYTES,
-    reader_join_s: float = READER_JOIN_S,
+    reader_join_s: float = READER_JOIN_S, reader_wait_s: float = READER_WAIT_S,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
     started = time.monotonic()
@@ -111,39 +154,48 @@ def measure_once(
         reason = f"cannot start child: {exc}"
         return None, None, None, reason
     ready_lines: queue.Queue = queue.Queue(maxsize=1)
-    # Who closes the read end: exactly one side, under this lock, and only when no read is
-    # under way. The reader never closes while it reads; the main path closes only after the
-    # reader has ended. If a descendant keeps the pipe open the reader is still inside a
-    # read when the main path finishes (a close then can raise or block, most of all on the
-    # free-threaded build), so the main path leaves the close to the reader, which closes
-    # when it reaches the end of the output. The reader is a daemon thread.
-    lock = threading.Lock()
-    state = {"reader_ended": False, "main_finished": False, "closed": False}
-
-    def close_once() -> None:  # call with the lock held
-        if not state["closed"]:
-            state["closed"] = True
-            try:
-                process.stdout.close()
-            except Exception:
-                pass
+    # The reader never waits without a bound, so it can always be ended: it waits for the
+    # pipe to be readable for at most reader_wait_s at a time, looks at the stop mark between
+    # waits and reads only what is there. Only the main path closes the read end: in every
+    # outcome it stops the host, sets the stop mark, joins the reader within reader_join_s
+    # and then closes the read end itself, once, after the reader has ended, so the close
+    # never races a read (on the free-threaded build such a race can raise or block). After
+    # a run the tool holds the threads and the descriptors it held before it. Should the
+    # reader not have ended within reader_join_s (it waits at most reader_wait_s at a time,
+    # so only a thread that is not scheduled for that long can be late), the main path does
+    # not shut the read end under it; the reader holds the file object, which is released
+    # when the reader ends.
+    stop = threading.Event()
+    try:
+        output = PipeOutput(process.stdout, reader_wait_s, stop)
+    except Exception as exc:
+        stop_host(process)
+        process.stdout.close()
+        return None, None, None, f"cannot read ready line: {exc}"
 
     def read_ready() -> None:
-        try:
+        pending = bytearray()  # the ready line while it is gathered, never a byte after it
+        while True:
             try:
-                line = process.stdout.readline()
+                chunk = output.read1(drain_chunk_bytes)
             except Exception as exc:  # surfaced as data, never as a failing measurement
-                line = exc
-            ready_lines.put((line, time.monotonic()))
-            if isinstance(line, bytes) and line.endswith(b"\n"):
-                drain_output(
-                    process.stdout, drain_chunk_bytes, lambda: state["main_finished"],
-                )
-        finally:
-            with lock:
-                state["reader_ended"] = True
-                if state["main_finished"]:
-                    close_once()
+                ready_lines.put((exc, time.monotonic()))
+                return
+            arrived = time.monotonic()
+            if not chunk:
+                if not stop.is_set():  # the end of the output before a complete line
+                    ready_lines.put((bytes(pending), arrived))
+                return
+            newline = chunk.find(b"\n")
+            if newline < 0:
+                pending += chunk
+                continue
+            pending += chunk[:newline + 1]
+            ready_lines.put((bytes(pending), arrived))
+            del pending
+            # After the ready line every byte is dropped: the rest of this chunk is counted.
+            drain_output(output, drain_chunk_bytes, stop.is_set, len(chunk) - newline - 1)
+            return
 
     reader = threading.Thread(target=read_ready, daemon=True)
     reader.start()
@@ -170,23 +222,27 @@ def measure_once(
         return start_ms, rss_kib, peak_kib, None
     finally:
         stop_host(process)
+        stop.set()
         reader.join(timeout=reader_join_s)
-        with lock:
-            state["main_finished"] = True
-            if state["reader_ended"]:
-                close_once()
+        if not reader.is_alive():
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
 
 
 def measure_runs(
     command: list[str], *, runs: int = 5, idle_s: float = 2.0,
     proc_root: str | Path = "/proc", ready_timeout_s: float = READY_TIMEOUT_S,
     drain_chunk_bytes: int = DRAIN_CHUNK_BYTES, reader_join_s: float = READER_JOIN_S,
+    reader_wait_s: float = READER_WAIT_S,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
     """Measure sequential child processes."""
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,
             drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
+            reader_wait_s=reader_wait_s,
         )
         for _ in range(runs)
     ]

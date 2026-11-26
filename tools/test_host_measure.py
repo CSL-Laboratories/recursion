@@ -8,6 +8,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -444,6 +445,192 @@ class DrainPromiseTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(threads, threads_before, "the reader thread is still running")
         self.assertEqual(fds, fds_before, "the read end of the pipe is still open")
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires /proc/self/fd")
+class NothingIsLeftTests(unittest.TestCase):
+    """After every run the tool has the threads and the open descriptors it had before it."""
+
+    # Named bounds of these tests (a guess each, chosen far from the figures they judge).
+    DESCENDANT_LIFE_S = 20.0  # a stand-in descendant ends itself after this long
+    DESCENDANT_WRITE_EVERY_S = 0.3  # a writing descendant writes 1 KiB this often
+    READY_TIME_TOLERANCE_MS = 25.0  # the most the ready time may move when the host writes at once
+    READY_TIME_RUNS = 3  # runs of each host; the least start time of each is compared
+    WRITTEN_BYTES = 256 * 1024 * 1024  # what the host of the process-memory test writes
+    PROCESS_PEAK_BOUND_KIB = 64 * 1024  # the most the measuring process may reach at its peak
+    CHILD_TIMEOUT_S = 180.0  # the most the measuring process of that test may run
+
+    SILENT = "import time\ntime.sleep({life})\n"
+    WRITING = (
+        "import os, time\n"
+        "end = time.monotonic() + {life}\n"
+        "while time.monotonic() < end:\n"
+        "    os.write(1, b'x' * 1024)\n"
+        "    time.sleep({every})\n"
+    )
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.pidfile = self.tmp / "descendant"
+        self.addCleanup(self.end_descendant)
+
+    def end_descendant(self) -> None:
+        try:
+            os.kill(int(self.pidfile.read_text()), 9)
+        except (OSError, ValueError):
+            pass
+
+    def with_descendant(self, descendant: str, after: str) -> list[str]:
+        """A host that starts a descendant holding its stdout, then runs `after`."""
+        source = descendant.format(life=self.DESCENDANT_LIFE_S, every=self.DESCENDANT_WRITE_EVERY_S)
+        return host_program(
+            "import subprocess\n"
+            f"child = subprocess.Popen([sys.executable, '-I', '-B', '-c', {source!r}],"
+            " stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"with open({str(self.pidfile)!r}, 'w') as f: f.write(str(child.pid))\n"
+            + after
+        )
+
+    def descendant_alive(self) -> bool:
+        try:
+            os.kill(int(self.pidfile.read_text()), 0)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def measure_and_count(self, command: list[str], **options) -> tuple:
+        """Run measure_once; hold that threads, descriptors and the read end are as before."""
+        handles = []
+        original_start = host_measure.start_host
+
+        def keep_handle(cmd: list[str]):
+            child = original_start(cmd)
+            handles.append(child)
+            return child
+
+        def release() -> None:
+            self.end_descendant()
+            for child in handles:
+                if child.poll() is None:
+                    host_measure.stop_host(child)
+                if not child.stdout.closed:
+                    child.stdout.close()
+
+        self.addCleanup(release)
+        threads_before = set(threading.enumerate())
+        fds_before = sorted(os.listdir("/proc/self/fd"))
+        with mock.patch.object(host_measure, "start_host", side_effect=keep_handle):
+            result = host_measure.measure_once(command, **options)
+        threads_after = set(threading.enumerate())
+        fds_after = sorted(os.listdir("/proc/self/fd"))
+        closed = [child.stdout.closed for child in handles]
+        descendant_alive = self.descendant_alive()
+        self.assertEqual(len(handles), 1)
+        self.assertEqual(closed, [True], "the read end of the pipe is still open")
+        self.assertEqual(threads_after - threads_before, set(), "a reader thread is still running")
+        self.assertEqual(fds_after, fds_before, "a descriptor is still open")
+        return result, descendant_alive
+
+    def test_nothing_is_left_after_a_good_run_with_a_silent_descendant(self) -> None:
+        command = self.with_descendant(self.SILENT, "os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        result, alive = self.measure_and_count(command, idle_s=0.2, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertTrue(alive, "the descendant should still hold the pipe")
+
+    def test_nothing_is_left_after_a_good_run_with_a_descendant_that_keeps_writing(self) -> None:
+        command = self.with_descendant(self.WRITING, "os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        result, alive = self.measure_and_count(command, idle_s=0.2, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertTrue(alive, "the descendant should still hold the pipe")
+
+    def test_nothing_is_left_after_a_timed_out_start_with_a_silent_descendant(self) -> None:
+        command = self.with_descendant(self.SILENT, "time.sleep(120)\n")
+        result, alive = self.measure_and_count(command, idle_s=0, ready_timeout_s=1)
+        self.assertEqual(result, (None, None, None, "no ready line within 1 seconds"))
+        self.assertTrue(alive, "the descendant should still hold the pipe")
+
+    def test_nothing_is_left_after_a_fragment(self) -> None:
+        # A fragment and then the end of the output (nothing holds the pipe).
+        result, _ = self.measure_and_count(
+            host_program("os.write(1, b'rea')\n"), idle_s=0, ready_timeout_s=10,
+        )
+        self.assertIn("unterminated fragment, not a ready line", result[3])
+        # A fragment, and the host ends while a silent descendant holds the pipe.
+        command = self.with_descendant(self.SILENT, "os.write(1, b'rea')\n")
+        result, alive = self.measure_and_count(command, idle_s=0, ready_timeout_s=1)
+        self.assertEqual(result, (None, None, None, "no ready line within 1 seconds"))
+        self.assertTrue(alive, "the descendant should still hold the pipe")
+
+    def test_the_ready_time_does_not_move_when_the_host_writes_at_once(self) -> None:
+        quiet = host_program("os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        loud = host_program(
+            "os.write(1, b'ready\\n')\n"
+            "put(1024 * 1024)\n"
+            "for _ in range(10):\n"
+            "    time.sleep(0.1)\n"
+            "    put(65536)\n"
+            "time.sleep(120)\n"
+        )
+        starts: dict[str, list[float]] = {"quiet": [], "loud": []}
+        for _ in range(self.READY_TIME_RUNS):
+            for name, command in (("quiet", quiet), ("loud", loud)):
+                result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
+                self.assertIsNone(result[3])
+                starts[name].append(result[0])
+        quiet_ms, loud_ms = min(starts["quiet"]), min(starts["loud"])
+        print(f"ready time: quiet {quiet_ms:.2f} ms, loud {loud_ms:.2f} ms", file=sys.stderr)
+        self.assertLess(abs(loud_ms - quiet_ms), self.READY_TIME_TOLERANCE_MS)
+
+    @unittest.skipUnless(os.path.isfile("/proc/self/status"), "requires /proc/self/status")
+    def test_the_measuring_process_does_not_grow_with_what_the_host_writes(self) -> None:
+        # The tool runs in a child process of its own; its peak resident size (VmHWM) is read
+        # by that process when the run is over. Every page the tool keeps counts here, whatever
+        # holds it (a list, one buffer, a memory map). A temporary file on disk is not memory
+        # of the process and is not counted.
+        marker = self.tmp / "written"
+        host = host_program(
+            "os.write(1, b'ready\\n')\n"
+            f"put({self.WRITTEN_BYTES})\n"
+            f"open({str(marker)!r}, 'w').close()\n"
+            "time.sleep(120)\n"
+        )
+        measuring = (
+            "import importlib.util, json, sys, time, types\n"
+            "tool, marker, host = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])\n"
+            "spec = importlib.util.spec_from_file_location('host_measure', tool)\n"
+            "hm = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(hm)\n"
+            "import os\n"
+            "def peak():\n"
+            "    for line in open('/proc/self/status'):\n"
+            "        if line.startswith('VmHWM:'):\n"
+            "            return int(line.split()[1])\n"
+            "def wait_for_the_write(_seconds):\n"
+            "    deadline = time.monotonic() + 120\n"
+            "    while not os.path.exists(marker) and time.monotonic() < deadline:\n"
+            "        time.sleep(0.05)\n"
+            "    time.sleep(0.5)\n"
+            "hm.time = types.SimpleNamespace(monotonic=time.monotonic, sleep=wait_for_the_write)\n"
+            "before = peak()\n"
+            "result = hm.measure_once(host, idle_s=1.0, ready_timeout_s=10)\n"
+            "print(json.dumps({'before': before, 'after': peak(), 'error': result[3],"
+            " 'written': os.path.exists(marker)}))\n"
+        )
+        options = [f"-X{key}={value}" for key, value in sys._xoptions.items() if key == "gil"]
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", *options, "-c", measuring,
+             str(ROOT / "tools" / "host_measure.py"), str(marker), json.dumps(host)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=self.CHILD_TIMEOUT_S,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        figures = json.loads(done.stdout.strip().splitlines()[-1])
+        print(f"measuring process: peak {figures['before']} KiB before, "
+              f"{figures['after']} KiB after {self.WRITTEN_BYTES >> 20} MiB", file=sys.stderr)
+        self.assertIsNone(figures["error"])
+        self.assertTrue(figures["written"], "the host did not finish writing")
+        self.assertLess(figures["after"], self.PROCESS_PEAK_BOUND_KIB)
 
 
 if __name__ == "__main__":

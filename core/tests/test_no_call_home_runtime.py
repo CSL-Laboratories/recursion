@@ -1247,6 +1247,49 @@ class SuiteHookTests(unittest.TestCase):
         self.assertTrue(self._problems(out, "hook load in process", "no_number", "no start of this run accounts for it"),
                         out)
 
+    def test_a_hooked_process_that_replaced_itself_without_the_folder_setting_is_still_running(self):
+        # A hooked process inside an exec reads as one whose environment holds no folder setting of the hook, and so
+        # does one that execs a program with an environment that holds none: the audit took such a process for
+        # another that was given the number since, and printed PROVEN while it ran on. A process of the run is now
+        # told by its start time, which an exec does not change. The process is held by a latch (a named pipe that
+        # the test opens only after the run), never by a wait.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            latch = Path(name) / "latch"
+            os.mkfifo(latch)
+            pid_file = Path(name) / "child.pid"
+            child = ("import os\n"
+                     "e = {k: v for k, v in os.environ.items() if k != 'RECURSION_AUDIT_DIR'}\n"
+                     "os.execve('/bin/sh', ['sh', '-c', 'echo up; read x < %s'], e)\n" % latch)
+            code = ("import select, subprocess, sys\n"
+                    "c = subprocess.Popen([sys.executable, '-B', '-c', %r], stdout=subprocess.PIPE, "
+                    "start_new_session=True)\n"
+                    "ready = select.select([c.stdout], [], [], %r)[0]\n"
+                    "assert ready and c.stdout.readline() == b'up\\n'\n"
+                    "open(%r, 'w').write(str(c.pid))\n" % (child, START_SECONDS, str(pid_file)))
+            try:
+                status, out = self._run(code, "--allow-program", "sh")
+                self.assertTrue(pid_file.exists(), out)
+                self.assertEqual(status, 1, out)
+                self._no_proven(out)
+                self.assertIn("still running when the command ended", out)
+            finally:
+                # The latch, opened for reading and writing, never waits: whenever the child's shell opens it, the
+                # shell reads the one line and ends. The test holds it open until the child has ended.
+                fd = os.open(latch, os.O_RDWR)
+                try:
+                    os.write(fd, b"x\n")
+                    if pid_file.exists():
+                        child_pid = int(pid_file.read_text())
+                        deadline = time.monotonic() + START_SECONDS
+                        while time.monotonic() < deadline:  # the child ends by itself after its line
+                            try:
+                                os.kill(child_pid, 0)
+                            except ProcessLookupError:
+                                break
+                            time.sleep(0.1)
+                finally:
+                    os.close(fd)
+
     def _starts(self, *argvs, allowed=(), audit=True):
         events = [(1, "subprocess.Popen", [a[0], list(a), None, {"PATH": None, "audit": audit}]) for a in argvs]
         return self.audit.judge(events, allowed_programs=allowed)

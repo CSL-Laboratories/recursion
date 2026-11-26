@@ -958,10 +958,18 @@ def not_judged(root: Path = ROOT):
 
 def still_running(pids, events_dir):
     """The hooked processes that are still running (not ended, not a zombie) and are of this run: what they
-    reach after the run is judged is not watched. A live process of the events set is dropped only when
-    its environment can be read and carries no folder setting of the hook at all (its number was given to
-    another process); one whose setting names the folder in any spelling, or whose environment cannot be
-    read, is taken as still running."""
+    reach after the run is judged is not watched. A live process of the events set is told by its start time (field
+    22 of /proc/<pid>/stat, which an exec does not change and which reads during an exec): it is of this run when the
+    events folder holds that start time for its number (a load of the hook or a fork), and another process, given
+    the number since, when the folder holds only other start times for it. Only where the folder holds no start time
+    for the number at all is a live process dropped when its environment can be read and carries no folder setting
+    of the hook. One whose start time or environment cannot be read is taken as still running."""
+    known = {}
+    try:
+        for number, started in read_processes(Path(events_dir)):
+            known.setdefault(number, set()).add(started)
+    except Exception:  # the events cannot be read: each number is told by its environment, as below
+        known = {}
     running = []
     for pid in sorted(pids):
         try:
@@ -972,13 +980,20 @@ def still_running(pids, events_dir):
             pass
         try:
             with open(f"/proc/{pid}/stat", "rb") as fh:
-                if fh.read().rsplit(b")", 1)[-1].split()[:1] == [b"Z"]:
-                    continue
+                rest = fh.read().rsplit(b")", 1)[-1].split()
+            if rest[:1] == [b"Z"]:
+                continue
+            times = known.get(pid)
+            if times:
+                if None not in times and int(rest[19]) not in times:
+                    continue  # another start time: the number was given to another process since
+                running.append(pid)
+                continue
             with open(f"/proc/{pid}/environ", "rb") as fh:
                 if not any(v.startswith(b"RECURSION_AUDIT_DIR=") and len(v) > len(b"RECURSION_AUDIT_DIR=")
                            for v in fh.read().split(b"\x00")):
                     continue  # it carries no folder of the hook: the number was given to another process since
-        except OSError:
+        except (OSError, ValueError, IndexError):
             pass  # cannot be told: it is taken as still running
         running.append(pid)
     return running

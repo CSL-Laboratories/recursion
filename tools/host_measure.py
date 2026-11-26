@@ -16,6 +16,11 @@ from pathlib import Path
 
 READY_TIMEOUT_S = 10.0
 STOP_TIMEOUT_S = 5.0
+# Named values to settle (a guess each, not a measured budget): the size of one read of the
+# host's output after its ready line, and how long the main path waits for the reader after
+# the host is stopped.
+DRAIN_CHUNK_BYTES = 65536
+READER_JOIN_S = 0.5
 
 
 def builtin_command() -> list[str]:
@@ -74,9 +79,29 @@ def stop_host(process: subprocess.Popen[bytes]) -> None:
         process.wait()
 
 
+def drain_output(stream, chunk_bytes: int, should_stop=lambda: False) -> int:
+    """Read stream to its end in chunks, discard every byte, return how many were read.
+
+    No byte is kept: memory is bounded by one chunk whatever the host writes. An error
+    while reading ends the drain quietly; it is never a failed measurement.
+    """
+    total = 0
+    while not should_stop():
+        try:
+            chunk = stream.read1(chunk_bytes)
+        except Exception:
+            break
+        if not chunk:
+            break
+        total += len(chunk)
+        del chunk
+    return total
+
+
 def measure_once(
     command: list[str], *, idle_s: float = 2.0, proc_root: str | Path = "/proc",
-    ready_timeout_s: float = READY_TIMEOUT_S,
+    ready_timeout_s: float = READY_TIMEOUT_S, drain_chunk_bytes: int = DRAIN_CHUNK_BYTES,
+    reader_join_s: float = READER_JOIN_S,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
     started = time.monotonic()
@@ -86,13 +111,39 @@ def measure_once(
         reason = f"cannot start child: {exc}"
         return None, None, None, reason
     ready_lines: queue.Queue = queue.Queue(maxsize=1)
+    # Who closes the read end: exactly one side, under this lock, and only when no read is
+    # under way. The reader never closes while it reads; the main path closes only after the
+    # reader has ended. If a descendant keeps the pipe open the reader is still inside a
+    # read when the main path finishes (a close then can raise or block, most of all on the
+    # free-threaded build), so the main path leaves the close to the reader, which closes
+    # when it reaches the end of the output. The reader is a daemon thread.
+    lock = threading.Lock()
+    state = {"reader_ended": False, "main_finished": False, "closed": False}
+
+    def close_once() -> None:  # call with the lock held
+        if not state["closed"]:
+            state["closed"] = True
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
 
     def read_ready() -> None:
         try:
-            line = process.stdout.readline()
-        except Exception as exc:  # surfaced as data, never as a failing measurement
-            line = exc
-        ready_lines.put((line, time.monotonic()))
+            try:
+                line = process.stdout.readline()
+            except Exception as exc:  # surfaced as data, never as a failing measurement
+                line = exc
+            ready_lines.put((line, time.monotonic()))
+            if isinstance(line, bytes) and line.endswith(b"\n"):
+                drain_output(
+                    process.stdout, drain_chunk_bytes, lambda: state["main_finished"],
+                )
+        finally:
+            with lock:
+                state["reader_ended"] = True
+                if state["main_finished"]:
+                    close_once()
 
     reader = threading.Thread(target=read_ready, daemon=True)
     reader.start()
@@ -106,6 +157,10 @@ def measure_once(
             return None, None, None, f"cannot read ready line: {line}"
         if not line:
             return None, None, None, "child exited before printing a ready line"
+        if not line.endswith(b"\n"):
+            return None, None, None, (
+                "child ended its output after an unterminated fragment, not a ready line"
+            )
         start_ms = (printed_at - started) * 1000.0
         time.sleep(idle_s)
         try:
@@ -115,18 +170,23 @@ def measure_once(
         return start_ms, rss_kib, peak_kib, None
     finally:
         stop_host(process)
-        if not reader.is_alive():
-            process.stdout.close()
+        reader.join(timeout=reader_join_s)
+        with lock:
+            state["main_finished"] = True
+            if state["reader_ended"]:
+                close_once()
 
 
 def measure_runs(
     command: list[str], *, runs: int = 5, idle_s: float = 2.0,
     proc_root: str | Path = "/proc", ready_timeout_s: float = READY_TIMEOUT_S,
+    drain_chunk_bytes: int = DRAIN_CHUNK_BYTES, reader_join_s: float = READER_JOIN_S,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
     """Measure sequential child processes."""
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,
+            drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
         )
         for _ in range(runs)
     ]

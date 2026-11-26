@@ -169,5 +169,174 @@ class FollowUpTests(unittest.TestCase):
         self.assertEqual(line.strip(), b"ready")
 
 
+PIPE_SIZE_LINES = (
+    "import fcntl, os, sys, time\n"
+    "try:\n"
+    "    size = fcntl.fcntl(1, getattr(fcntl, 'F_GETPIPE_SZ', 1032))\n"
+    "except Exception:\n"
+    "    size = 1048576\n"
+    "def put(count):\n"
+    "    block = b'x' * 65536\n"
+    "    while count > 0:\n"
+    "        count -= os.write(1, block[:min(count, 65536)])\n"
+)
+
+
+def host_program(body: str) -> list[str]:
+    return [sys.executable, "-I", "-B", "-c", PIPE_SIZE_LINES + body]
+
+
+class DrainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+
+    def test_t1_a_host_that_fills_the_pipe_is_not_measured_while_blocked(self) -> None:
+        marker = self.tmp / "written"
+        body = (
+            "os.write(1, b'ready\\n')\n"
+            "put(3 * size)\n"
+            f"open({str(marker)!r}, 'w').close()\n"
+            "block = b'y' * (32 * 1024 * 1024)\n"
+            "time.sleep(60)\n"
+        )
+        start, rss, peak, error = host_measure.measure_once(
+            host_program(body), idle_s=1.5, ready_timeout_s=10,
+        )
+        self.assertIsNone(error)
+        self.assertTrue(marker.exists())
+        self.assertGreaterEqual(rss, 32 * 1024)
+        self.assertGreaterEqual(peak, rss)
+
+    def test_t2_the_drain_counts_the_bytes_and_keeps_none(self) -> None:
+        marker = self.tmp / "written"
+        body = (
+            "os.write(1, b'ready\\n')\n"
+            "put(64 * size)\n"
+            f"open({str(marker)!r}, 'w').close()\n"
+            "time.sleep(60)\n"
+        )
+        counts = []
+        real = host_measure.drain_output
+
+        def counting(*args, **kwargs):
+            total = real(*args, **kwargs)
+            counts.append(total)
+            return total
+
+        with mock.patch.object(host_measure, "drain_output", counting):
+            result = host_measure.measure_once(host_program(body), idle_s=1.5, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertTrue(marker.exists())
+        self.assertEqual(len(counts), 1)
+        self.assertGreaterEqual(counts[0], 64 * 65536)
+
+    def test_t2_the_drain_holds_one_chunk_at_a_time(self) -> None:
+        import gc
+        import weakref
+
+        class Chunk(bytearray):
+            pass
+
+        class Stream:
+            def __init__(self) -> None:
+                self.refs: list = []
+                self.sizes: list[int] = []
+                self.peak_alive = 0
+                self.left = 500
+
+            def read1(self, size: int) -> bytes:
+                gc.collect()
+                alive = sum(1 for ref in self.refs if ref() is not None)
+                self.peak_alive = max(self.peak_alive, alive)
+                self.sizes.append(size)
+                if self.left == 0:
+                    return b""
+                self.left -= 1
+                chunk = Chunk(size)
+                self.refs.append(weakref.ref(chunk))
+                return chunk
+
+        stream = Stream()
+        total = host_measure.drain_output(stream, 1000)
+        self.assertEqual(total, 500 * 1000)
+        self.assertEqual(set(stream.sizes), {1000})
+        self.assertLessEqual(stream.peak_alive, 1)
+        gc.collect()
+        self.assertEqual(sum(1 for ref in stream.refs if ref() is not None), 0)
+
+    def test_an_error_while_draining_is_not_a_failed_measurement(self) -> None:
+        class Broken:
+            def read1(self, size: int) -> bytes:
+                raise ValueError("boom")
+
+        self.assertEqual(host_measure.drain_output(Broken(), 10), 0)
+
+    def test_t3_a_fragment_then_end_of_output_is_a_failed_start(self) -> None:
+        command = host_program("os.write(1, b'rea')\n")
+        result = host_measure.measure_once(command, idle_s=0, ready_timeout_s=10)
+        self.assertIsNone(result[0])
+        self.assertIn("unterminated fragment, not a ready line", result[3])
+        rows = {r["name"]: r for r in host_measure.result_rows([result], command)}
+        for row in rows.values():
+            self.assertEqual(row["status"], "unavailable")
+            self.assertIn("unterminated fragment", row["detail"])
+        counted = host_measure.result_rows([result, (1.0, 5, 6, None)], command)
+        for row in counted:
+            self.assertIn("successful_runs=1/2", row["detail"])
+
+    def test_t4_a_line_with_a_newline_is_counted(self) -> None:
+        command = host_program("os.write(1, b'ready\\n')\ntime.sleep(60)\n")
+        result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertIsNotNone(result[0])
+        self.assertIsNotNone(result[1])
+
+    def test_t5_a_fragment_while_the_host_keeps_running_times_out(self) -> None:
+        command = host_program("os.write(1, b'rea')\ntime.sleep(60)\n")
+        result = host_measure.measure_once(command, idle_s=0, ready_timeout_s=0.5)
+        self.assertEqual(result, (None, None, None, "no ready line within 0.5 seconds"))
+
+    def test_a_slow_line_counts_once_it_is_complete(self) -> None:
+        command = host_program(
+            "os.write(1, b'rea')\ntime.sleep(0.6)\nos.write(1, b'dy\\n')\ntime.sleep(60)\n"
+        )
+        result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertGreaterEqual(result[0], 600)
+
+    def test_a_lone_newline_is_a_ready_line(self) -> None:
+        command = host_program("os.write(1, b'\\n')\ntime.sleep(60)\n")
+        result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+
+    def test_the_ready_time_is_the_readline_return_not_a_drained_chunk(self) -> None:
+        body = (
+            "os.write(1, b'ready\\n')\n"
+            "time.sleep(1.0)\n"
+            "put(2 * size)\n"
+            "time.sleep(60)\n"
+        )
+        result = host_measure.measure_once(host_program(body), idle_s=1.5, ready_timeout_s=10)
+        self.assertIsNone(result[3])
+        self.assertLess(result[0], 900)
+
+    @unittest.skipUnless(shutil.which("sh"), "requires a POSIX shell")
+    def test_bound_holds_with_a_grandchild_and_a_host_that_writes_after_ready(self) -> None:
+        command = [
+            sys.executable, "-I", "-B", "-c",
+            "import os, subprocess, sys, time\n"
+            "subprocess.Popen(['sleep', '6'])\n"
+            "os.write(1, b'ready\\n')\n"
+            "os.write(1, b'x' * 300000)\n"
+            "time.sleep(60)\n",
+        ]
+        began = time.monotonic()
+        result = host_measure.measure_once(command, idle_s=0.5, ready_timeout_s=1)
+        self.assertLess(time.monotonic() - began, 3)
+        self.assertIsNone(result[3])
+
+
 if __name__ == "__main__":
     unittest.main()

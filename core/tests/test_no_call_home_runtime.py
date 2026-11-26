@@ -925,13 +925,18 @@ class SuiteHookTests(unittest.TestCase):
                 env = {k: v for k, v in os.environ.items() if k != "RECURSION_AUDIT_DIR"}
                 if spelling is not None:
                     env["RECURSION_AUDIT_DIR"] = spelling
-                c = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%r)" % START_SECONDS], env=env)
-                try:  # Popen returns once the child runs the interpreter, with its own environment
+                c = subprocess.Popen([sys.executable, "-c", "import time; print('up', flush=True); time.sleep(%r)"
+                                      % START_SECONDS], env=env, stdout=subprocess.PIPE)
+                try:  # the child says it is up: its environment is laid out before its first line runs
+                    import select
+                    ready = select.select([c.stdout], [], [], START_SECONDS)[0]
+                    self.assertTrue(ready and c.stdout.readline() == b"up\n", "the child did not start")
                     with self.subTest(spelling=spelling):
                         self.assertEqual(c.pid in self.audit.still_running([c.pid], Path(name)), counted)
                 finally:
                     c.terminate()
                     c.wait(timeout=START_SECONDS)
+                    c.stdout.close()
 
     def test_the_audit_runs_nothing_beside_a_compiled_file_without_source(self):
         # A compiled file core/json.pyc with no source passed the scan; every process of the audit has core/

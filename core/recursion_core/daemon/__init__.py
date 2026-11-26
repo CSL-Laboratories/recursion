@@ -299,8 +299,20 @@ WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds
              'walk bound, WALK_ROUNDS)')
 WHY_UNREAD = "a walk of the run's processes could not be finished"
 WHY_UNENDED = '{left} of them could not be ended ({pids})'
+WHY_UNFROZEN = ("the run's unit could not be frozen while Stop walked the run, so a process of the run could have "
+                'left the unit unseen')
 WHY_RESTART = ('the daemon was started again while this Stop was in flight, and the run\'s first process ended '
                'while no daemon walked what it adopted; what the earlier daemon had found was ended by its record')
+
+
+def _duration_s(text):
+    """Seconds in a systemd time span as ``systemctl show`` prints it ('2s', '1min 30s', '500ms'); 0 for
+    'infinity' or what cannot be read (the unit's own stop then waits no grace either way)."""
+    units = {'us': 1e-6, 'ms': 1e-3, 's': 1.0, 'min': 60.0, 'h': 3600.0}
+    total = 0.0
+    for number, unit in re.findall(r'(\d+(?:\.\d+)?)\s*(us|ms|min|s|h)', text):
+        total += float(number) * units[unit]
+    return total
 
 
 def _ended(fd):
@@ -962,8 +974,11 @@ class Daemon:
             self._open()
             self.registry.request_stop(run_id)
             # Before the unit is stopped: the stop ends the first process, and with it the knowledge of
-            # what it adopted outside the unit.
+            # what it adopted outside the unit. This first walk stops what it finds outside the unit and does not
+            # count toward 'stopped': members inside the unit can still fork and move. The chase then freezes the
+            # unit and walks again, and only that walk counts.
             self._hold_tree(run_id, cgroup)
+            self._chase(run_id, cgroup)
             self._reconcile(self.registry.get(run_id), send_stop=True, cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -976,7 +991,7 @@ class Daemon:
             self._open()
             self._let_go_of_ended_inits()
             if self.registry.get(run_id).stop_requested:
-                self._hold_tree(run_id, cgroup)  # while the first process lives, what it adopted since
+                self._hold_tree(run_id, cgroup, counted=True)  # while the first process lives, what it adopted since
             self._reconcile(self.registry.get(run_id), cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -1138,10 +1153,13 @@ class Daemon:
                 return True
         return False
 
-    def _hold_tree(self, run_id, cgroup=None):
+    def _hold_tree(self, run_id, cgroup=None, counted=False):
         """While a subreaper run's first process lives, walk its tree to its end (``_walk``) and hold every member.
-        Members outside the unit are stopped; members inside it are left to the unit's own stop (its interrupt
-        first). Under the lock."""
+        Not ``counted``: members outside the unit are stopped; members inside it are left to the unit's own stop
+        (its interrupt first), so they can still fork and move, and the walk does not count toward 'stopped'.
+        ``counted``: every member is stopped (the unit is frozen by the chase, or its stop has already been sent),
+        a first process outside the unit is stopped too, and a walk that finds nothing new counts. A walk that
+        passes the bound takes back any walk that counted. Under the lock."""
         recorded = self.registry.run_init(run_id)
         if recorded is None or recorded[2] != 'subreaper':
             return
@@ -1159,17 +1177,88 @@ class Daemon:
                 self._marked.add(run_id)
             except Exception:  # noqa: BLE001
                 log.exception('the walk of run %s could not be put on record', run_id)
-        try:
-            own = proc_cgroup(pid)
-        except OSError:
-            own = None
-        groups = tuple(group for group in (self._group_of(run_id, cgroup), own) if group)
-        outcome = self._walk(run_id, [pid], groups, stop_all=False)
-        if outcome is True:
+        # Only the unit's cgroup is inside: a first process the run moved out of the unit is held like any member,
+        # and its new cgroup is never counted as inside.
+        group = self._group_of(run_id, cgroup)
+        groups = (group,) if group else ()
+        if counted and groups and self._outside(pid, groups):
+            fd = self._inits.get(run_id)
+            if fd is not None:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                except OSError:
+                    pass
+        outcome = self._walk(run_id, [pid], groups, stop_all=counted)
+        if outcome is True and counted:
             self._walked.add(run_id)
             self._bound.discard(run_id)
         elif outcome is False:
             self._bound.add(run_id)
+            self._walked.discard(run_id)
+
+    def _chase(self, run_id, cgroup=None):
+        """Before the unit's stop of a subreaper run whose first process lives: give the run the unit's one
+        interrupt and its grace (the manager's ``interrupt``: the unit's own KillSignal and TimeoutStopSec), freeze
+        the unit's cgroup so that nothing in it can fork or move, walk the first process's tree to its end with
+        every member stopped (a walk that counts), end what is held from the leaves, and thaw the unit; only then
+        does the unit's stop end the first process. Where the unit cannot be frozen, the answer is that Stop could
+        not confirm the run ended, never 'stopped'. Under the lock."""
+        recorded = self.registry.run_init(run_id)
+        if recorded is None or recorded[2] != 'subreaper':
+            return
+        pid, start, _ = recorded
+        try:
+            alive, _ = self._init_alive(run_id, pid, start)
+        except OSError:
+            alive = None
+        if alive is not True:
+            return
+        group = self._group_of(run_id, cgroup)
+        interrupt, freeze, thaw = (getattr(self.manager, name, None) for name in ('interrupt', 'freeze', 'thaw'))
+        if not (group and callable(interrupt) and callable(freeze) and callable(thaw)):
+            self._unconfirm(run_id, WHY_UNFROZEN, unknowable=True)
+            return
+        try:
+            interrupt(self.registry.get(run_id).unit, group, pid)
+        except Exception:  # noqa: BLE001 - the freeze below still holds the run; the unit's stop still interrupts
+            log.exception('the interrupt of run %s could not be sent', run_id)
+        try:
+            frozen = freeze(group)
+        except Exception:  # noqa: BLE001
+            log.exception('the unit of run %s could not be frozen', run_id)
+            frozen = False
+        try:
+            if frozen is True:
+                self._hold_tree(run_id, cgroup, counted=True)
+                self._end_held(run_id)
+            else:
+                self._unconfirm(run_id, WHY_UNFROZEN, unknowable=True)
+        finally:
+            try:
+                thaw(group)
+            except Exception:  # noqa: BLE001 - the unit's stop still ends what is in it
+                log.exception('the unit of run %s could not be thawed', run_id)
+
+    def _end_held(self, run_id):
+        """End every live member held for ``run_id`` from the leaves of what was seen (SIGKILL by pidfd) and wait
+        the recorded kill wait for them. Under the lock."""
+        held = self._trees.get(run_id, {})
+        live = [pid for pid, fd in reversed(list(held.items())) if not _ended(fd)]
+        for pid in live:
+            try:
+                signal.pidfd_send_signal(held[pid], signal.SIGKILL)
+            except OSError:
+                pass
+        wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+        deadline = time.monotonic() + wait
+        while True:
+            left_now = [pid for pid in live if not _ended(held[pid])]
+            left = deadline - time.monotonic()
+            if not left_now or left <= 0:
+                break
+            select.select([held[pid] for pid in left_now], [], [], left)
+        self._ended_count[run_id] = self._ended_count.get(run_id, 0) + len(live) - len(left_now)
+        return left_now
 
     def _unconfirm(self, run_id, why, unknowable=False):
         """Keep why ``run_id``'s Stop cannot be confirmed, log it, and answer None (not stopped). ``unknowable``:
@@ -1339,7 +1428,7 @@ class Daemon:
                 return True
             pid, start, kind = recorded
             if kind == 'subreaper' and run.stop_requested:
-                self._hold_tree(run_id, cgroup)
+                self._hold_tree(run_id, cgroup, counted=True)
             alive, fd = self._init_alive(run_id, pid, start)
             if alive is True and run.stop_requested:
                 try:
@@ -1583,6 +1672,87 @@ class SystemdUserManager:
             if exc.returncode == 5 and f'Unit {unit} not loaded' in (exc.stderr or ''):
                 raise UnitNotLoaded(unit) from exc
             raise
+
+    def _unit_pids(self, group):
+        """Every pid in ``group``'s subtree now (an absent cgroup has none). Other read errors raise OSError."""
+        pids = set()
+        for directory, _, _ in os.walk(self.cgroup_root / group.lstrip('/')):
+            try:
+                pids.update(int(word) for word in Path(directory, 'cgroup.procs').read_text().split())
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                    raise
+        return pids
+
+    def interrupt(self, unit, group, keep):
+        """Send the unit's own KillSignal to every process of ``unit`` (as its stop does, from the service manager,
+        so the run's main forwards nothing more), then wait up to the unit's TimeoutStopSec until no process but
+        ``keep`` (the run's first process) is left in ``group``."""
+        props = dict(line.split('=', 1) for line in self._call(
+            ['systemctl', '--user', 'show', '-p', 'KillSignal', '-p', 'TimeoutStopUSec', '--', unit]).splitlines()
+            if '=' in line)
+        self._call(['systemctl', '--user', 'kill', '--kill-whom=all', '--signal=' + props.get('KillSignal', '15'),
+                    '--', unit])
+        deadline = time.monotonic() + _duration_s(props.get('TimeoutStopUSec', ''))
+        while True:
+            left = deadline - time.monotonic()
+            others = self._unit_pids(group) - {keep}
+            if not others or left <= 0:
+                return
+            fds = []
+            try:
+                for pid in others:
+                    try:
+                        fds.append(os.pidfd_open(pid))
+                    except ProcessLookupError:
+                        pass
+                if fds:
+                    select.select(fds, [], [], left)  # one of them ended (or the grace is over): look again
+            except OSError:
+                select.select([], [], [], max(0.0, deadline - time.monotonic()))  # no handle: the rest of the grace
+            finally:
+                for fd in fds:
+                    os.close(fd)
+
+    def freeze(self, group):
+        """Freeze ``group`` (cgroup.freeze; the unit has Delegate=yes) and wait up to the recorded kill wait for
+        the kernel to say it is frozen. True when frozen or absent (an absent cgroup holds nothing that could
+        fork; ENODEV: the kernel is taking it away), else False."""
+        directory = self.cgroup_root / group.lstrip('/')
+        try:
+            Path(directory, 'cgroup.freeze').write_text('1')
+            events = os.open(directory / 'cgroup.events', os.O_RDONLY | os.O_CLOEXEC)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODEV):
+                return True
+            raise
+        try:
+            watch = select.poll()
+            watch.register(events, select.POLLPRI | select.POLLERR)
+            deadline = time.monotonic() + getattr(self, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+            while True:
+                os.lseek(events, 0, os.SEEK_SET)
+                try:
+                    if b'frozen 1' in os.read(events, 4096).splitlines():
+                        return True
+                except OSError as exc:
+                    if exc.errno in (errno.ENOENT, errno.ENODEV):
+                        return True
+                    raise
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                watch.poll(left * 1000)
+        finally:
+            os.close(events)
+
+    def thaw(self, group):
+        """Thaw ``group``; an absent cgroup is left as it is."""
+        try:
+            Path(self.cgroup_root / group.lstrip('/'), 'cgroup.freeze').write_text('0')
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                raise
 
     def pid_alive(self, pid):
         """True when alive, False when gone, None when the read did not say.

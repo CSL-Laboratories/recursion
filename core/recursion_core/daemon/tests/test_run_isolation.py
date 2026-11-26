@@ -76,6 +76,15 @@ class GoneManager:
     def recorded_cgroup_clear(self, unit, group):
         return True
 
+    def interrupt(self, unit, group, keep):
+        pass
+
+    def freeze(self, group):
+        return True
+
+    def thaw(self, group):
+        pass
+
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'pidfd and /proc are Linux')
 class RecordedInitConfirmTest(unittest.TestCase):
@@ -222,10 +231,36 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertIn('rounds', self.daemon.stop_unconfirmed(self.run_id))
         self.assertNotEqual(self.registry.get(self.run_id).state, 'terminated')
 
+    def test_a_walk_past_its_bound_after_a_walk_that_counted_is_never_stopped(self):
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=2)
+        self.addCleanup(self.daemon.close)
+        pool = [subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+                for _ in range(GROW_POOL)]
+        for member in pool:
+            self.addCleanup(lambda m=member: (m.poll() is None and m.kill(), m.wait(10)))
+        shown = [pool[0].pid]
+        grow = []
+
+        def children(pid):  # steady under the Stop; then the first process seems to start one more before every walk
+            if pid != self.init.pid:
+                return []
+            if grow and len(shown) < len(pool):
+                shown.append(pool[len(shown)].pid)
+            return list(shown)
+
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+            self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
+                                    'subreaper')
+            self.manager.stop = lambda unit: grow.append(True)  # from the unit's stop on, every walk finds more
+            self.daemon.stop(self.run_id, cgroup=self.group)  # the chase's walk found nothing new
+            self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0), UNKNOWN)
+        self.assertNotEqual(self.registry.get(self.run_id).state, 'terminated')
+
     def test_a_daemon_started_again_during_stop_ends_what_the_earlier_one_held_and_never_says_stopped(self):
         first, child = self.first_with_a_child(ended=self.ended_file(''))
         self.manager.observe = lambda unit: 'running'  # the unit has not ended when this daemon goes away
-        self.daemon.stop(self.run_id, cgroup=self.group)  # the walk holds the child
+        with mock.patch.object(Daemon, '_chase'):  # this daemon goes away after its first walk, before the chase
+            self.daemon.stop(self.run_id, cgroup=self.group)  # the walk holds the child
         self.daemon.close()
         first.kill()  # the unit's stop ends the first process while no daemon runs
         first.wait(10)
@@ -240,9 +275,10 @@ class RecordedInitConfirmTest(unittest.TestCase):
 
     def test_what_a_stop_holds_is_on_record_with_its_start_time(self):
         first, child = self.first_with_a_child()
+        start = daemon_module.proc_start(child)
         self.manager.observe = lambda unit: 'running'
         self.daemon.stop(self.run_id, cgroup=self.group)
-        self.assertEqual(self.registry.run_held(self.run_id), [(0, '0'), (child, daemon_module.proc_start(child))])
+        self.assertEqual(self.registry.run_held(self.run_id), [(0, '0'), (child, start)])
 
     def test_the_walk_bound_is_one_named_value_and_a_daemon_may_take_another(self):
         self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri').walk_rounds,
@@ -744,6 +780,52 @@ class LiveRunIsolationTest(unittest.TestCase):
         self.assertFalse(self.daemon.registry.get(self.run_id).state == 'terminated' and lives)
         self.assertFalse(lives)  # ended by the daemon that walked, or by the record it left
 
+    def run_script(self, text):
+        """Launch a unit_only run whose engine is ``text``; ``(the run's cgroup, the file its helper reports to)``."""
+        self.addCleanup(self.stop_unit, f'recursion-run-{self.run_id}.service')
+        self.addCleanup(self.kill_unit, self.side)  # every process the script left in the side unit, by its name
+        script = self.tmp / 'script.py'
+        script.write_text(text % {'life': UNIT_LIFE_S})
+        out = self.tmp / 'helper'
+        ctx = launcher.RunContext(self.run_id)
+        with launcher.bound_run(ctx):
+            process = BoundedLauncher('claude_code', self.daemon, self.manager, self.tmp / 'state',
+                                      run_isolation='unit_only')(
+                [sys.executable, '-I', '-S', str(script), str(out), self.side_group], env={'PATH': '/usr/bin:/bin'})
+        self.addCleanup(process.close)
+        return ctx.cgroup, out
+
+    def wait_for(self, path, s=15):
+        deadline = time.monotonic() + s
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return path.exists()
+
+    def test_unit_only_a_process_moved_out_in_the_units_stop_window_is_ended_before_stopped(self):
+        group, out = self.run_script(LATE)
+        self.assertTrue(self.wait_for(Path(str(out) + '.ready')))
+        kill = launcher.UnitKillTree(self.daemon)
+        kill.request_stop(group)
+        answer = kill.confirm(group, 10.0)
+        self.assertTrue(self.wait_for(out, 5), 'the helper never reported')
+        helper, moved = out.read_text().split()
+        self.leftover = int(helper)
+        self.assertEqual(moved, 'moved')
+        lives = alive(self.leftover)
+        self.assertFalse(answer == EMPTY and lives, 'stopped while a process the run started lives')
+        self.assertFalse(lives)  # the chase ends it
+
+    def test_unit_only_a_first_process_moved_out_of_the_unit_is_held_and_ended_with_what_shares_its_cgroup(self):
+        group, out = self.run_script(FIRST_OUT)
+        self.assertTrue(self.wait_for(out))
+        member, moved = out.read_text().split()
+        self.leftover = int(member)
+        self.assertEqual(moved, 'moved')
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        self.assertNotIn(group, Path(f'/proc/{first}/cgroup').read_text())  # the run moved its first process out
+        answer, lives = self.stop(group)
+        self.assertEqual((answer, lives, alive(first)), (EMPTY, False, False))
+
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's
         own, then Stop the run. ``(Stop's answer, the asked unit's main pid, whether it lives after Stop)``."""
@@ -793,6 +875,62 @@ class LiveRunIsolationTest(unittest.TestCase):
     @known_open_gap(OUTSIDE_GAP)
     def test_unit_only_a_unit_asked_on_the_message_bus_outlives_stop(self):
         self.see_the_gap('unit_only', 'message-bus')
+
+
+# The engine, on the unit's interrupt, forks a helper that takes a session of its own, ignores the interrupt and
+# moves itself into the case's side unit: in the unit's stop window, after any walk made before the stop.
+LATE = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+END = time.monotonic() + %(life)d
+def on_int(signum, frame):
+    if os.fork() == 0:
+        os.setsid()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+                f.write(str(os.getpid()))
+            moved = "moved"
+        except OSError as exc:
+            moved = "refused:%%d" %% exc.errno
+        with open(out + ".tmp", "w") as f:
+            f.write("%%d %%s\n" %% (os.getpid(), moved))
+        os.rename(out + ".tmp", out)
+        time.sleep(max(0.0, END - time.monotonic()))
+        os._exit(0)
+    os._exit(0)
+signal.signal(signal.SIGINT, on_int)
+with open(out + ".ready", "w") as f:
+    f.write("ready\n")
+time.sleep(max(0.0, END - time.monotonic()))
+'''
+
+# The engine moves the run's first process (its parent) into the case's side unit, then forks a member that moves
+# itself there too, takes a session of its own and ignores the interrupt.
+FIRST_OUT = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+END = time.monotonic() + %(life)d
+with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+    f.write(str(os.getppid()))
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+            f.write(str(os.getpid()))
+        moved = "moved"
+    except OSError as exc:
+        moved = "refused:%%d" %% exc.errno
+    with open(out + ".tmp", "w") as f:
+        f.write("%%d %%s\n" %% (os.getpid(), moved))
+    os.rename(out + ".tmp", out)
+    time.sleep(max(0.0, END - time.monotonic()))
+    os._exit(0)
+time.sleep(max(0.0, END - time.monotonic()))
+'''
 
 
 # Test values (named under 'Figures'): how long the tool stand-in sleeps, and how long its cleanup takes.

@@ -5,6 +5,7 @@ start_new_session). It exercises the real trampoline, pidfd and evidence logic; 
 not prove kernel cgroup behaviour. Set RECURSION_CGROUP_ROOT to a writable delegated
 cgroup v2 directory containing this process to run the live cell.
 """
+import errno
 import inspect
 import os
 from pathlib import Path
@@ -499,6 +500,7 @@ class RealCgroupTests(unittest.TestCase):
                              'sleep 60 & echo $! > gc; setsid sleep 60 & wait'], cwd=work) as run:
                 gc = int(wait_file(Path(work) / 'gc'))
             self.assertEqual(run.outcome.state, 'leaf_empty')
+            wait_exit(gc)
             self.assertFalse(alive(gc))
 
     @unittest.skipUnless(os.environ.get('RECURSION_CGROUP_ROOT'), 'no delegated cgroup root')
@@ -516,6 +518,7 @@ class RealCgroupTests(unittest.TestCase):
                     assert_detached(self, gc, run.pid)
                     self.assertEqual(root.fs.member(gc), leaf)  # setsid() did not leave the leaf
                 self.assertEqual(run.outcome.state, 'leaf_empty')
+                wait_exit(gc)
                 self.assertFalse(alive(gc))
                 self.assertFalse(leaf.exists())
             finally:
@@ -570,21 +573,73 @@ def marked(pid, leaf):
     return f'{LEAF_MARK}{leaf}'.encode() in parts
 
 
+def started(pid):
+    """The start time of pid (field 22 of /proc/<pid>/stat), or None once it is gone: pid and start
+    time together name one process, so a later process with the same number never matches."""
+    try:
+        return stat_fields(pid)[19]
+    except (OSError, IndexError):
+        return None
+
+
+# A process that was killed can read its command line empty while /proc still shows it running,
+# and the kernel can read a cgroup unpopulated a moment before the process turns into a zombie.
+# So after an empty answer a test waits up to EXIT_WAIT_S for the grandchild to read Z or gone
+# before it asserts that it is gone. A test value: it decides no result of the product.
+EXIT_WAIT_S = 2.0
+
+
+def wait_exit(pid, timeout=EXIT_WAIT_S):
+    """Wait, bounded, until pid reads Z or gone in /proc; the assertion that follows says which."""
+    deadline = time.monotonic() + timeout
+    while alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
 def end_own(pid, leaf):
     """SIGKILL pid only while it carries this leaf's mark: a stand-in of this test, never another process.
 
-    The pidfd pins the process, so the mark read after opening it belongs to the process signalled.
+    The mark is read after the pidfd is opened, and the signal goes through that pidfd: it can reach
+    only the process opened, never a later process given the same number. A pid already gone is
+    nothing to end; any other error fails the caller with its own words.
     """
     try:
         fd = os.pidfd_open(pid)
-    except OSError:
+    except ProcessLookupError:
         return
     try:
         if marked(pid, leaf):
             signal.pidfd_send_signal(fd, signal.SIGKILL)
-    except OSError:
+    except ProcessLookupError:
         pass
     finally:
+        os.close(fd)
+
+
+def marked_pids(leaf):
+    """Every process whose command line carries this leaf's mark: the stand-ins a test ends."""
+    return [int(entry.name) for entry in Path('/proc').iterdir()
+            if entry.name.isdigit() and marked(int(entry.name), leaf)]
+
+
+def end_marked(leaf):
+    """End every stand-in of this leaf that still runs, whether or not a fake counts it a member."""
+    for pid in marked_pids(leaf):
+        end_own(pid, leaf)
+
+
+def close_run(run):
+    """run.close(), looked up when the cleanup runs, so a test that replaced close is honoured."""
+    run.close()
+
+
+def reap(run):
+    """End a run's main and drop its pidfd, whatever a fixture under test left of them."""
+    if run.proc is not None and run.proc.returncode is None:
+        run.proc.kill()
+        run.proc.wait(5)
+    if run.pidfd is not None:
+        fd, run.pidfd = run.pidfd, None
         os.close(fd)
 
 
@@ -601,21 +656,38 @@ def assert_detached(case, gc, main):
 class InheritedCgroup(FakeCgroup):
     """Membership the way cgroup v2 keeps it: inherited at fork, kept through setsid() and through
     the exit of a parent. FakeCgroup models the leaf as the main's process group, so a setsid()
-    grandchild is outside it there; here it stays inside. A process is a member while its command
-    line carries the leaf's mark (detached_tree_argv). kill() ends every member, as cgroup.kill does.
+    grandchild is outside it there; here it stays inside. Membership is inherited from a recorded
+    attach: only once the leaf's cgroup.procs names the main (the trampoline's write) does a process
+    whose command line carries the leaf's mark (detached_tree_argv) join it, so a launch that never
+    attaches leaves the leaf without members. The mark is read once, when a scan first sees the
+    process alive (every stand-in is forked with it); from then on the process is a member until it
+    reads Z or gone, by its pid and start time, never by a command line read while it exits.
+    kill() ends every member, as cgroup.kill does.
     ``empty_reads`` records, for each populated() that answered False, whether ``watch`` was alive.
     """
     def __init__(self, mount):
         super().__init__(mount)
         self.watch = None
         self.empty_reads = []
+        self.joined = {}  # leaf -> {pid: start time}, filled only after the attach was recorded
 
     def members(self, leaf):
-        found = []
+        try:
+            attached = self.main(leaf) is not None
+        except OSError:
+            attached = False  # the leaf is gone
+        if not attached:
+            return []  # no attach recorded: nothing inherited the leaf
+        joined = self.joined.setdefault(leaf, {})
         for entry in Path('/proc').iterdir():
-            if entry.name.isdigit() and marked(int(entry.name), leaf) and alive(int(entry.name)):
-                found.append(int(entry.name))
-        return found
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid in joined and joined[pid] == started(pid):
+                continue  # already a member: its mark is not read again
+            if marked(pid, leaf) and alive(pid):
+                joined[pid] = started(pid)
+        return [pid for pid, start in joined.items() if alive(pid) and started(pid) == start]
 
     def kill(self, leaf):
         if self.interrupts:
@@ -640,7 +712,10 @@ class InheritedCgroup(FakeCgroup):
 class DetachedGrandchildLeafTests(unittest.TestCase):
     """The double fork with the middle process exited, on every Linux host (fake cgroupfs)."""
     def setUp(self):
+        # Each cleanup is registered as soon as its object exists, and every one runs even when an
+        # earlier one raises: a failing step leaves no folder, no open pidfd and no live stand-in.
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         base = Path(os.path.realpath(self.temp.name))
         self.mount = base / 'cgroup'
         self.root_path = self.mount / 'user.slice' / 'delegated'
@@ -652,15 +727,12 @@ class DetachedGrandchildLeafTests(unittest.TestCase):
         self.fs = InheritedCgroup(self.mount)
         self.root = DelegatedRoot(self.root_path, self.fs)
         self.leaf = self.root.leaf('run-a')
-
-    def tearDown(self):
-        for pid in self.fs.members(self.leaf):
-            end_own(pid, self.leaf)
-        self.temp.cleanup()
+        self.addCleanup(end_marked, self.leaf)
 
     def launch(self, **kw):
         run = self.root.launch('run-a', detached_tree_argv(self.work / 'gc', self.leaf),
                                cwd=self.work, **kw)
+        self.addCleanup(close_run, run)
         gc = int(wait_file(self.work / 'gc'))
         self.fs.watch = gc
         return run, gc
@@ -677,9 +749,13 @@ class DetachedGrandchildLeafTests(unittest.TestCase):
         self.assertEqual(run.outcome.state, 'leaf_empty')
         self.assertIs(run.outcome.populated, False)
         self.assertTrue(run.outcome.main_exit_seen)
+        wait_exit(gc)
         self.assertFalse(alive(gc))
         self.assertTrue(self.fs.empty_reads)
-        self.assertFalse(any(self.fs.empty_reads))  # empty was read only once gc was gone
+        # A check of the fake itself: its populated() reads empty only once gc reads Z or gone.
+        # The product's side is the outcome and alive(gc) above (and, over the control API,
+        # LeafKillTree.empty_with_grandchild_alive, which a real leaf fills too).
+        self.assertFalse(any(self.fs.empty_reads))
         self.assertEqual(self.leaves(), [])
 
     def test_spared_grandchild_keeps_the_leaf_running_until_a_later_kill(self):
@@ -699,10 +775,109 @@ class DetachedGrandchildLeafTests(unittest.TestCase):
         self.assertEqual(self.leaves(), ['run-a'])  # a populated leaf is never removed
         retried = run.close()  # the kill restored: the next close reaches the grandchild
         self.assertEqual(retried.state, 'leaf_empty')
+        wait_exit(gc)
         self.assertFalse(alive(gc))
         self.assertTrue(self.fs.empty_reads)
         self.assertFalse(any(self.fs.empty_reads))
         self.assertEqual(self.leaves(), [])
+
+
+@unittest.skipIf(NOT_LINUX, LINUX_ONLY)
+class DetachedGrandchildFixtureTests(unittest.TestCase):
+    """The fixtures of the detached-grandchild cases: they fail with words, they leave nothing
+    behind when a step fails, and the fake does not read a member gone while it exits."""
+
+    WINDOW_READS = 10  # test value: how many liveness reads the made exit window lasts
+
+    def inner(self):
+        """A fresh DetachedGrandchildLeafTests case, set up; this test runs its ending itself."""
+        case = DetachedGrandchildLeafTests('test_double_forked_setsid_grandchild_ends_with_the_leaf')
+        case.setUp()
+        self.addCleanup(end_marked, case.leaf)
+        self.addCleanup(case.doCleanups)  # a no-op once finish() ran them
+        return case
+
+    @staticmethod
+    def finish(case):
+        """What unittest does after a test: tearDown, then every cleanup the case registered."""
+        try:
+            case.tearDown()
+        finally:
+            case.doCleanups()
+
+    def test_end_own_fails_with_words_when_the_pidfd_cannot_be_opened(self):
+        leaf = Path(f'/csl-test-end-own-{os.getpid()}')  # only the text of the mark
+        stand_in = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)',
+                                     f'{LEAF_MARK}{leaf}'])
+        self.addCleanup(stand_in.wait, 5)
+        self.addCleanup(stand_in.kill)
+        refused = PermissionError(errno.EPERM, 'pidfd_open refused by the test')
+        with patch.object(os, 'pidfd_open', side_effect=refused):
+            with self.assertRaisesRegex(PermissionError, 'pidfd_open refused by the test'):
+                end_own(stand_in.pid, leaf)
+        self.assertTrue(alive(stand_in.pid))
+
+    def test_launch_that_fails_waiting_leaves_no_open_pidfd_and_no_live_main(self):
+        case = self.inner()
+        launched = []
+        launch = case.root.launch
+
+        def keep(*args, **kw):
+            launched.append(launch(*args, **kw))
+            return launched[-1]
+
+        never = AssertionError('gc never written (the test makes wait_file raise)')
+        with patch.object(case.root, 'launch', keep), \
+                patch.object(sys.modules[__name__], 'wait_file', side_effect=never):
+            with self.assertRaises(AssertionError):
+                case.launch()
+        wait_file(case.work / 'gc')  # every stand-in exists before the case ends
+        run = launched[0]
+        self.addCleanup(reap, run)
+        self.finish(case)
+        self.assertIsNotNone(run.outcome)  # the run was closed
+        self.assertIsNone(run.pidfd)
+        self.assertFalse(alive(run.pid))
+
+    def test_member_whose_mark_reads_empty_before_it_reads_z_is_still_a_member(self):
+        # The seam: the module's /proc readers marked, alive and stat_fields. Once the fake's kill
+        # has reached gc, gc's mark reads empty while gc still reads running for WINDOW_READS reads
+        # of alive (the window a killed process shows in /proc before it turns into a zombie).
+        case = self.inner()
+        module = sys.modules[__name__]
+        window = {'gc': None, 'fields': None, 'reads': 0}
+        real_marked, real_alive, real_stat, real_kill = marked, alive, stat_fields, case.fs.kill
+
+        def open_now(pid):
+            return pid == window['gc'] and window['reads'] < self.WINDOW_READS
+
+        def kill(leaf):
+            fields = real_stat(case.fs.watch) if window['gc'] is None else None
+            real_kill(leaf)
+            if fields is not None:
+                window['gc'], window['fields'] = case.fs.watch, ['R'] + fields[1:]
+
+        def windowed_marked(pid, leaf):
+            return False if pid == window['gc'] else real_marked(pid, leaf)
+
+        def windowed_alive(pid):
+            if open_now(pid):
+                window['reads'] += 1
+                return True
+            return real_alive(pid)
+
+        def windowed_stat(pid):
+            return list(window['fields']) if open_now(pid) else real_stat(pid)
+
+        try:
+            with patch.object(case.fs, 'kill', kill), \
+                    patch.object(module, 'marked', windowed_marked), \
+                    patch.object(module, 'alive', windowed_alive), \
+                    patch.object(module, 'stat_fields', windowed_stat):
+                case.test_double_forked_setsid_grandchild_ends_with_the_leaf()
+        finally:
+            self.finish(case)
+        self.assertIsNotNone(window['gc'])  # the window was made
 
 
 if __name__ == '__main__':

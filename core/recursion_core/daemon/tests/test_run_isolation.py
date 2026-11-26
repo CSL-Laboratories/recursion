@@ -665,6 +665,39 @@ class RecordedInitConfirmTest(unittest.TestCase):
             self.assertIn(why, words)
             self.assertTrue(words.endswith(self.LAST_SENTENCE))
 
+    def test_a_walk_before_the_units_stop_never_counts_where_the_chase_cannot(self):
+        first, child = self.first_with_a_child()
+        self.manager.interrupt = mock.Mock(side_effect=OSError(errno.EIO, 'the manager did not answer'))
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))
+        with mock.patch.object(daemon_module, 'proc_children', return_value=[]):  # its child comes after that walk
+            answer = self.stop_and_confirm(self.daemon, 5.0)
+        self.assertEqual(answer, UNKNOWN)
+        self.assertTrue(alive(child))  # never seen, so never ended: the answer says so
+
+    def stop_with_a_freeze(self, freeze):
+        first, child = self.first_with_a_child()
+        self.manager.freeze = freeze
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))
+        return self.stop_and_confirm(self.daemon, 5.0), self.daemon.stop_unconfirmed(self.run_id) or ''
+
+    def test_a_freeze_that_answers_no_is_never_taken_as_frozen(self):
+        answer, words = self.stop_with_a_freeze(mock.Mock(return_value=False))
+        self.assertEqual(answer, UNKNOWN)
+        self.assertIn('could not be frozen', words)
+
+    def test_a_freeze_that_raises_is_never_taken_as_frozen(self):
+        answer, words = self.stop_with_a_freeze(mock.Mock(side_effect=OSError(errno.EBUSY, 'busy')))
+        self.assertEqual(answer, UNKNOWN)
+        self.assertIn('could not be frozen', words)
+
+    def test_a_not_confirmed_answer_ends_what_it_holds_and_lets_go_of_every_handle(self):
+        first, child = self.first_with_a_child()
+        self.manager.freeze = mock.Mock(return_value=False)  # not confirmed in the chase, with the child held
+        self.manager.observe = lambda unit: 'running'  # no later look ends it: only the answer itself
+        self.daemon.stop(self.run_id, cgroup=self.group)
+        self.assertFalse(alive(child))
+        self.assertNotIn(self.run_id, self.daemon._trees)
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'namespaces are Linux')
 class RunIsolationSettingTest(unittest.TestCase):
     def setUp(self):

@@ -3,8 +3,8 @@
 What it cannot follow is named: under 'unit_only', where Stop cannot know the whole run, it answers that it could
 not confirm, never stopped, and that answer stays; under both values a process the run asked a server of the
 person's that already runs outside the run to start (the service manager and the message bus: live cases marked as
-a known open gap). The road a run's row keeps as the daemon's restart has always reported it (a first process that
-ended without the daemon that looks having heard its mark) is pinned as it reads by two live cases.
+a known open gap). A run's row is never terminated while a process the run moved out may live, also where its first
+process ended without the daemon that looks having heard its mark (two live cases).
 
 The fake cases run on every Linux host. The live cases start real transient units in the
 running ``systemd --user`` manager and run only where ``RECURSION_RUN_ISOLATION_CELLS=1``.
@@ -660,8 +660,8 @@ class RecordedInitConfirmTest(unittest.TestCase):
                    and isinstance(node.value, ast.Constant) and node.value.value is True]
         guards = [ast.unparse(node.test) for node in ast.walk(tree) if isinstance(node, ast.If)
                   and returns and returns[0] in node.body]
-        # The second half is the one road kept as the restart has reported it (a point to settle).
-        self.assertEqual((len(returns), guards), (1, ['self._ended_clean(run_id) or run_id in self._unheard']))
+        # The proven clean mark alone: a first process this daemon did not hear end is no proof (no road is kept).
+        self.assertEqual((len(returns), guards), (1, ['self._ended_clean(run_id)']))
 
     def test_a_first_process_that_ended_while_no_daemon_listened_is_given_that_reason(self):
         first = self.marking_first()
@@ -1464,23 +1464,25 @@ class LiveRunIsolationTest(unittest.TestCase):
                           'the case waits)' % (unit, SETTLE_WAIT_S))
             time.sleep(SETTLE_POLL_S)
 
-    def see_the_kept_road(self, while_no_daemon_ran):
-        """THE KEPT ROAD, pinned as it reads today: the row says terminated, with no words, while the member the run
-        moved out lives; a Stop then answers that it could not confirm, and the row stays terminated."""
+    def see_it_never_terminated(self, while_no_daemon_ran):
+        """The row is never terminated while the member the run moved out lives: it reads unknown with the words of
+        a Stop that could not confirm and the reason that the first process ended before this daemon listened; a
+        Stop then answers that it could not confirm, and the row keeps those words."""
         group, row, seen = self.unheard_end(while_no_daemon_ran)
-        self.assertEqual((row.state, row.detail), ('terminated', ''), seen)
-        self.assertIn(('terminated', True), seen)
+        self.assertNotIn(('terminated', True), seen, 'the row said the run ended while a process it started lived')
+        self.assertEqual(row.state, 'unknown', seen)
+        self.assertEqual(row.detail, daemon_module.unconfirmed_words(daemon_module.WHY_UNHEARD, 0))
         answer, lives = self.stop(group)
         self.assertEqual((answer, lives), (UNKNOWN, True))
         self.assertIn(daemon_module.WHY_UNHEARD, self.daemon.stop_unconfirmed(self.run_id))
         after = self.daemon.registry.get(self.run_id)
-        self.assertEqual((after.state, after.detail), ('terminated', ''))
+        self.assertEqual((after.state, after.detail), ('unknown', self.daemon.stop_unconfirmed(self.run_id)))
 
     def test_unit_only_a_first_process_the_run_ended_while_no_daemon_ran(self):
-        self.see_the_kept_road(while_no_daemon_ran=True)
+        self.see_it_never_terminated(while_no_daemon_ran=True)
 
     def test_unit_only_a_first_process_the_run_ended_while_a_daemon_listened_that_went_away_before_its_look(self):
-        self.see_the_kept_road(while_no_daemon_ran=False)
+        self.see_it_never_terminated(while_no_daemon_ran=False)
 
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's

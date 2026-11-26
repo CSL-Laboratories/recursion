@@ -1246,7 +1246,7 @@ class ComposedDaemonTest(unittest.TestCase):
         runs = {r['run_id']: r for r in api.call('run.list')['runs']}
         self.assertEqual(set(runs), {survivor, ended, cut_short, stopped})
         self.assertEqual((runs[survivor]['state'], runs[survivor]['observed']['state']), ('running', 'running'))
-        self.assertEqual((runs[ended]['state'], runs[ended]['recorded_state']), ('ended', 'running'))
+        self.assertEqual((runs[ended]['state'], runs[ended]['recorded_state']), ('unknown', 'running'))
         self.assertEqual(runs[stopped]['state'], 'stopped')
         self.assertEqual(runs[stopped]['stop_attestation']['proof'], 'empty')
         # The sweep replayed the Stop, and the control record got its attested receipt.

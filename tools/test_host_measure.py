@@ -6,10 +6,14 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
+import tracemalloc
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -336,6 +340,110 @@ class DrainTests(unittest.TestCase):
         result = host_measure.measure_once(command, idle_s=0.5, ready_timeout_s=1)
         self.assertLess(time.monotonic() - began, 3)
         self.assertIsNone(result[3])
+
+
+class DrainPromiseTests(unittest.TestCase):
+    """What the drain keeps, and what the reader does once the measurement has ended."""
+
+    # Named bounds of these tests (a guess each, chosen far from the figures they judge).
+    WRITTEN_BYTES = 256 * 1024 * 1024  # what the stand-in host writes after its ready line
+    KEPT_BOUND_BYTES = 4 * 1024 * 1024  # the most the tool may hold at its peak: 64 default chunks
+    WRITE_WAIT_S = 120.0  # the most the test waits for the host to finish writing
+    READER_END_S = 5.0  # the most the test waits for the reader to end after the run
+    DESCENDANT_LIFE_S = 30.0  # a stand-in descendant ends itself after this long
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+
+    def test_k1_the_tools_own_peak_memory_does_not_grow_with_what_the_host_writes(self) -> None:
+        # Measured with tracemalloc in this process: it traces every allocation of the reader
+        # thread, a list of chunks and one growing buffer of bytes alike, so a drain that keeps
+        # its bytes in any form raises the traced peak by what it keeps. The host is a child
+        # process and is not traced.
+        marker = self.tmp / "written"
+        body = (
+            "os.write(1, b'ready\\n')\n"
+            f"put({self.WRITTEN_BYTES})\n"
+            f"open({str(marker)!r}, 'w').close()\n"
+            "time.sleep(120)\n"
+        )
+
+        def wait_for_the_write(_seconds: float) -> None:
+            # The idle time of the run lasts until the host has written everything.
+            deadline = time.monotonic() + self.WRITE_WAIT_S
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)  # the drain reads the last chunks
+
+        clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=wait_for_the_write)
+        tracemalloc.start()
+        try:
+            base, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            began = time.monotonic()
+            with mock.patch.object(host_measure, "time", clock):
+                result = host_measure.measure_once(
+                    host_program(body), idle_s=1.0, ready_timeout_s=10,
+                )
+            took = time.monotonic() - began
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        print(f"k1: {self.WRITTEN_BYTES >> 20} MiB drained in {took:.1f} s, "
+              f"traced peak {(peak - base) / 1024:.0f} KiB", file=sys.stderr)
+        self.assertIsNone(result[3])
+        self.assertTrue(marker.exists(), "the host did not finish writing")
+        self.assertLess(peak - base, self.KEPT_BOUND_BYTES)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires /proc/self/fd")
+    def test_k2_the_reader_ends_and_the_read_end_is_shut_once_the_run_is_over(self) -> None:
+        # The module promises: once the run is over the reader stops draining at the next
+        # chunk and shuts the read end itself. A descendant that keeps writing gives it that
+        # chunk; a descendant that stays silent keeps the reader inside its read (known, not
+        # promised, and not tested here).
+        pidfile = self.tmp / "descendant"
+        descendant = (
+            "import os, time\n"
+            f"end = time.monotonic() + {self.DESCENDANT_LIFE_S}\n"
+            "while time.monotonic() < end:\n"
+            "    os.write(1, b'x' * 1024)\n"
+            "    time.sleep(0.01)\n"
+        )
+        body = (
+            "import subprocess\n"
+            f"child = subprocess.Popen([sys.executable, '-I', '-B', '-c', {descendant!r}],"
+            " stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+            "os.write(1, b'ready\\n')\n"
+            "time.sleep(120)\n"
+        )
+
+        def end_descendant() -> None:
+            try:
+                os.kill(int(pidfile.read_text()), 9)
+            except (OSError, ValueError):
+                pass
+
+        self.addCleanup(end_descendant)
+        threads_before = threading.active_count()
+        fds_before = len(os.listdir("/proc/self/fd"))
+        result = host_measure.measure_once(
+            host_program(body), idle_s=0.3, ready_timeout_s=10, reader_join_s=0.2,
+        )
+        self.assertIsNone(result[3])
+        descendant_pid = int(pidfile.read_text())
+        os.kill(descendant_pid, 0)  # the descendant is still alive and still writing
+        deadline = time.monotonic() + self.READER_END_S
+        while time.monotonic() < deadline:
+            threads = threading.active_count()
+            fds = len(os.listdir("/proc/self/fd"))
+            if threads == threads_before and fds == fds_before:
+                break
+            time.sleep(0.05)
+        self.assertEqual(threads, threads_before, "the reader thread is still running")
+        self.assertEqual(fds, fds_before, "the read end of the pipe is still open")
 
 
 if __name__ == "__main__":

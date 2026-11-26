@@ -1128,6 +1128,125 @@ class SuiteHookTests(unittest.TestCase):
         self.assertTrue(self._problems(out, "unhooked_beside_a_reload", "did not load the audit hook"), out)
         self.assertTrue(self._problems(out, "hook load in process", "no start of this run accounts for"), out)
 
+    MOVED = "import os, subprocess, sys\ne = dict(os.environ)\ne['MOVED_PYTHONPATH'] = e.pop('PYTHONPATH')\n"
+
+    def _seen(self, folder):
+        """The program m.py of the tests of a start matched by the identity of its own process: it writes the marker
+        file 'unhooked-<its number>' when it runs without the hook and 'hooked-<its number>' when it loaded it."""
+        folder = Path(folder)
+        (folder / "m.py").write_text(
+            "import os, sys\n"
+            "kind = 'hooked' if hasattr(sys.modules.get('sitecustomize'), '_out') else 'unhooked'\n"
+            "open(os.path.join(%r, '%%s-%%d' %% (kind, os.getpid())), 'w').write('x')\n" % str(folder),
+            encoding="utf-8")
+        return os.path.realpath(sys.executable), str(folder / "m.py")
+
+    def _marks(self, folder):
+        """(numbers of the processes of m.py that ran without the hook, numbers of those that loaded it)."""
+        return ([int(p.name.split("-")[1]) for p in Path(folder).glob("unhooked-*")],
+                [int(p.name.split("-")[1]) for p in Path(folder).glob("hooked-*")])
+
+    def _naming(self, out, pid):
+        import re
+        return [line for line in out.splitlines() if re.search(r"\b%d\b" % pid, line)]
+
+    def _one_named(self, out, unhooked, hooked):
+        """The run names the process of m.py that ran without the hook, by its own number, and never the hooked one."""
+        self.assertEqual((len(unhooked), len(hooked)), (1, 1), out)  # both ran, one of them without the hook
+        named = self._problems(out, "did not load the audit hook", "m.py")
+        self.assertTrue(named, out)
+        for line in named:
+            self.assertTrue(self._naming(line, unhooked[0]), out)
+        self.assertFalse(self._naming(out, hooked[0]), out)
+
+    def test_a_process_without_the_hook_is_not_hidden_by_a_hooked_one_with_its_parent_and_command_line(self):
+        # The command starts m.py without the hook (its start is seen), then an allowed shell that becomes, by an exec,
+        # the hooked m.py, with the same parent and the same command line. Matched by its parent and its command line,
+        # the hooked process took the place of the one without the hook: PROVEN with status 0. A load of the hook is
+        # now matched to a start only by the number and start time of the process that start made.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            py, m = self._seen(name)
+            code = (self.MOVED + "subprocess.run([%r, '-B', %r], env=e, timeout=%r)\n"
+                    "subprocess.run(['sh', '-c', \"exec '%s' -B '%s'\"], timeout=%r)\n"
+                    % (py, m, START_SECONDS, py, m, START_SECONDS))
+            status, out = self._run(code, "--allow-program", "sh")
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self._one_named(out, *self._marks(name))
+
+    def test_a_process_without_the_hook_is_not_hidden_by_a_script_named_like_a_program_row(self):
+        # The same in the whole-suite run needs no option: a test's script named `sleep`, a program row of
+        # tools/network_audit.toml, that execs the hooked m.py with the command line of the one without the hook.
+        self.assertIn("sleep", self.audit.load_programs(ROOT))
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            py, m = self._seen(name)
+            script = Path(name) / "sleep"
+            script.write_text("#!/bin/sh\nexec '%s' -B '%s'\n" % (py, m), encoding="utf-8")
+            script.chmod(0o755)
+            code = (self.MOVED + "subprocess.run([%r, '-B', %r], env=e, timeout=%r)\n"
+                    "subprocess.run([%r], timeout=%r)\n" % (py, m, START_SECONDS, str(script), START_SECONDS))
+            status, out = self._run(code, "--allow-program", "sleep")
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self._one_named(out, *self._marks(name))
+
+    def test_of_two_starts_of_one_command_line_the_process_without_the_hook_is_named_by_its_own_number(self):
+        # One parent starts m.py twice with the same command line, one of the two without the hook: the run names the
+        # process that did not load the hook by its own number, in either order, and never the hooked one.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            py, m = self._seen(name)
+            for order in ("e, None", "None, e"):
+                with self.subTest(order=order):
+                    for old in Path(name).glob("*hooked-*"):
+                        old.unlink()
+                    code = (self.MOVED + "for env in (%s):\n    subprocess.run([%r, '-B', %r], env=env, timeout=%r)\n"
+                            % (order, py, m, START_SECONDS))
+                    status, out = self._run(code)
+                    self.assertEqual(status, 1, out)
+                    self._no_proven(out)
+                    self._one_named(out, *self._marks(name))
+
+    def test_a_load_in_a_process_given_the_number_again_is_not_matched_to_the_start(self):
+        # Made by hand in the events folder: the command records a Python start whose process had the number 4194402
+        # and the start time 7, and a load of the hook in a process with the number 4194402 and the start time 9 (the
+        # number given again). Matched by the parent and the command line, the two balanced: PROVEN with status 0.
+        # (4194402 lies above the largest process number Linux gives, so it cannot be running.)
+        code = ("import json, os, sys\n"
+                "d = os.environ['RECURSION_AUDIT_DIR']\n"
+                "def ident(pid):\n"
+                "    with open('/proc/%d/stat' % pid, 'rb') as fh:\n"
+                "        return [pid, int(fh.read().rsplit(b')', 1)[1].split()[19])]\n"
+                "me = ident(os.getpid())\n"
+                "a = [sys.executable, '-B', '-c', 'pass  # given_again']\n"
+                "sys.audit('subprocess.Popen', sys.executable, a, None, None)\n"
+                "own = os.path.join(d, 'events-%d.jsonl' % os.getpid())\n"
+                "start = json.loads(open(own).read().splitlines()[-1])[1][3]\n"
+                "with open(own, 'a') as fh:\n"
+                "    fh.write(json.dumps(['recursion.child', [start.get('n'), [4194402, 7]]]) + '\\n')\n"
+                "with open(os.path.join(d, 'events-4194402.jsonl'), 'a') as fh:\n"
+                "    fh.write(json.dumps(['hook.start', [me[0], [4194402, 9], me, ['python3'], a, 'main']]) + '\\n')\n")
+        status, out = self._run(code)
+        self.assertEqual(status, 1, out)
+        self._no_proven(out)
+        self.assertTrue(self._problems(out, "started the Python program", "given_again", "as process 4194402",
+                                       "did not load the audit hook"), out)
+        self.assertTrue(self._problems(out, "hook load in process 4194402", "no start of this run accounts for it"), out)
+
+    def test_a_start_whose_process_number_was_not_read_is_matched_to_no_load(self):
+        # A start by a way that gives the run no number: subprocess given the low-level function the hook wraps,
+        # unwrapped. The child loads the hook, with the parent and the command line of the start; it was matched
+        # by those: PROVEN with status 0. A start whose process's number and start time were not read is named.
+        code = ("import subprocess, sys, sitecustomize\n"
+                "subprocess._fork_exec = sitecustomize._real_fork_exec\n"
+                "subprocess.run([sys.executable, '-B', '-c', 'pass  # no_number'], timeout=%r)\n" % START_SECONDS)
+        status, out = self._run(code)
+        self.assertEqual(status, 1, out)
+        self._no_proven(out)
+        self.assertTrue(self._problems(out, "no_number", "could not be read when it started",
+                                       "did not load the audit hook"), out)
+        self.assertTrue(self._problems(out, "hook load in process", "no_number", "no start of this run accounts for it"),
+                        out)
+
     def _starts(self, *argvs, allowed=(), audit=True):
         events = [(1, "subprocess.Popen", [a[0], list(a), None, {"PATH": None, "audit": audit}]) for a in argvs]
         return self.audit.judge(events, allowed_programs=allowed)

@@ -12,12 +12,16 @@ foreign-function loads that its process reports into the folder. After the comma
 address must be a door on this machine: a Unix socket path, or a loopback address. The command itself is
 judged as a start of this audit, by the rules of a start the hook sees. A Python process whose start is seen
 (the command's included) and that is started with -I, -S, -E or a cleared environment does not load the
-hook, and is refused. The run counts two things and compares them: the Python starts it saw (those the hook
-saw, an os.exec into Python included, whose new program loads the hook anew in the same process, and the
-command when it is a Python program or its process loaded the hook), and the loads of the hook (one line
-each in the events folder). Fewer loads (a start did not load the hook) or more (a process was started by a
-way the hook did not see, so one started that way without the hook would not be counted either) make the run
-NOT PROVEN. A program is taken for Python by its file whatever its name (this interpreter's own file, or a
+hook, and is refused.  The run matches each process to a load of the hook of its own, never by a sum: each load
+carries its process's identity (its number and its start time, which two processes of one run cannot share), its
+parent's identity and its own command line; a Python start the hook saw (an os.exec into Python included, whose
+new program loads the hook anew in the same process) is matched by a load whose parent is the starting process
+and whose command line is the start's, the command by the load in the process this audit started, and a forked
+child by its fork from a hooked process. A start that no load matches (its process did not load the hook), a
+process without the hook that is the parent of a hooked one, and a load that no start accounts for (a process
+started by a way the hook did not see, so one started that way without the hook would not be counted either) are
+each named and make the run NOT PROVEN. A sub-interpreter loads the hook again inside its process: it is not a
+process, and what it reaches is judged with the rest. A program is taken for Python by its file whatever its name (this interpreter's own file, or a
 program file that holds the interpreter's entry point; the hook looks at the file when the start happens,
 found under every PATH and folder the start and a launcher it names may use, a relative or empty PATH entry
 taken from that folder); a program named like Python (python3, python3.N, python3.Nt) whose file is not an
@@ -37,16 +41,17 @@ process was seen at all (a hook that saw nothing is a broken hook), or the comma
 status other than 0 (what it did not run was not watched).
 
 PROVEN means: every address that a process which loaded the hook reached or looked up was a door on this
-machine, and the two counts above were equal. It does not mean that no Python process ran without the hook.
+machine, and every process that ran was matched to a load of the hook of its own as above. It does not mean that no Python process ran without the hook.
 The list, as the README and row G22 of tools/network_gaps.toml give it: what the whole-suite run cannot see,
 so that a Python process can run without the hook under a PROVEN line: (1) a start by a program that is not
 Python: what such a program starts is not seen (the command itself when it is not Python and you allow it by
 name, a shell, a static binary, the system's program loader, a program you allow by name), so a Python
 process it starts without the hook is neither seen nor counted; (2) a program judged by its name: a program
 you allow by name, and a launcher (`env`, `unshare`), is taken for what its name says and is not looked at
-by its file; (3) a count made equal by a second process: the run compares how many Python starts it counted
-with how many times the hook loaded, not each process with the start that made it, so one start whose
-process did not load the hook is balanced by one hooked process that a way of (1), (2), (4) or (5) started;
+by its file;  (3) a process that ran without the hook and then put itself in the place of a hooked one: the run
+matches each process to its own load of the hook by its number, its start time and its command line, and an
+`os.exec` with the same command line keeps all three, so a Python process that runs code without the hook and
+then runs itself again with the hook by such an `os.exec` is matched as one hooked process;
 (4) code that runs before the hook loads, or code that hides from the hook: a `.pth` file of a site folder
 runs in a Python process before the hook loads, and code that switches the hook off or calls the operating
 system directly is not seen (the hook sees only what Python code reports to it); (5) a way of starting a
@@ -80,7 +85,45 @@ if _dir:
     _lock = threading.Lock()
     _path = os.path.join(_dir, "events-%d.jsonl" % os.getpid())
     _out = open(_path, "a", buffering=1, encoding="utf-8")  # the file says the process loaded the hook
-    _out.write(json.dumps(["hook.start", [os.getppid()]]) + "\n")  # its parent: the run tells the command from a child
+    _MAX_ARGS = int(os.environ.get("RECURSION_AUDIT_MAX_ARGS", "64"))
+    def _ident(pid):
+        """A process's identity in this run: its number and its start time (clock ticks after boot, field 22 of
+        /proc/<pid>/stat). A number is given again only after its process ended, and then with a later start
+        time, so two processes of one run never share both. [pid, None] when the start time cannot be read."""
+        try:
+            with open("/proc/%d/stat" % pid, "rb") as fh:
+                return [pid, int(fh.read().rsplit(b")", 1)[1].split()[19])]
+        except Exception:
+            return [pid, None]
+    def _cmdline(pid):
+        """The command line a process runs (its first RECURSION_AUDIT_MAX_ARGS words), or None."""
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                words = fh.read().split(b"\x00")[:-1]
+            return [w.decode("utf-8", "replace") for w in words[:_MAX_ARGS]]
+        except Exception:
+            return None
+    def _interpreter():
+        """'main' in a process's main interpreter, 'sub' in a sub-interpreter (which loads site and this hook again
+        inside the same process), None when it cannot be told."""
+        try:
+            try:
+                import _interpreters as _i
+            except ImportError:
+                import _xxsubinterpreters as _i
+            cur, main = _i.get_current(), _i.get_main()
+            cur, main = (cur[0] if isinstance(cur, tuple) else cur), (main[0] if isinstance(main, tuple) else main)
+            return "main" if int(cur) == int(main) else "sub"
+        except Exception:
+            return None
+    _kind = _interpreter()
+    _parent = os.getppid()
+    # The load: its parent's number (the run tells the command from a child), this process's identity, its parent's
+    # identity and command line, its own command line, and the interpreter it runs in. A sub-interpreter's load is an
+    # event of its own: a sub-interpreter is not a process.
+    _out.write(json.dumps(["hook.subinterpreter" if _kind == "sub" else "hook.start",
+                           [_parent, _ident(os.getpid()), _ident(_parent), _cmdline(_parent),
+                            list(getattr(sys, "orig_argv", sys.argv)), _kind]]) + "\n")
     _once = set()
     def _plain(v):
         if isinstance(v, (str, int, float, bool)) or v is None:
@@ -96,7 +139,6 @@ if _dir:
                 "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr", "socket.getnameinfo",
                 "subprocess.Popen", "urllib.Request", "http.client.connect", "os.system", "os.posix_spawn",
                 "os.exec", "_posixsubprocess.fork_exec", "recursion.fork_exec")
-    _MAX_ARGS = int(os.environ.get("RECURSION_AUDIT_MAX_ARGS", "64"))
     _launchers = set(filter(None, os.environ.get("RECURSION_AUDIT_LAUNCHERS", "").split(",")))
     def _launcher(exe):
         try:
@@ -239,7 +281,7 @@ if _dir:
         _lock = threading.Lock()
         try:
             _out = open(os.path.join(_dir, "events-%d.jsonl" % os.getpid()), "a", buffering=1, encoding="utf-8")
-            _out.write(json.dumps(["os.fork.child", [os.getppid()]]) + "\n")
+            _out.write(json.dumps(["os.fork.child", [os.getppid(), _ident(os.getpid()), _ident(os.getppid())]]) + "\n")
         except Exception:
             pass
     os.register_at_fork(after_in_child=_forked)
@@ -310,7 +352,7 @@ def is_python(prog: str) -> bool:
 
 # What the whole-suite run cannot see: the names of the list that the README, the docstring and row G22 of
 # tools/network_gaps.toml give in full. A PROVEN line names them.
-CANNOT_SEE = ('a start by a program that is not Python', 'a program judged by its name', 'a count made equal by a second process', 'code that runs before the hook loads, or code that hides from the hook', 'a way of starting a process that reports nothing to the hook', 'a process outside the run that the run asks to act')
+CANNOT_SEE = ('a start by a program that is not Python', 'a program judged by its name', 'a process that ran without the hook and then put itself in the place of a hooked one', 'code that runs before the hook loads, or code that hides from the hook', 'a way of starting a process that reports nothing to the hook', 'a process outside the run that the run asks to act')
 
 
 def _start_look():
@@ -422,10 +464,12 @@ def _inner(argv, row):
     return rest
 
 
-def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, depth=0, base=0, pystarts=None):
+def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, depth=0, base=0, pystarts=None,
+                 argvs=None):
     """Judge one start; True when its program is taken for Python. The program is taken for Python by its file,
     which the hook looked at when the start happened; a record made by hand that holds no such look is judged by
-    the program's name."""
+    the program's name. argvs, when given, receives the command line the Python program is started with (after a
+    launcher, the part it starts): the run matches it to the command line its process loads the hook with."""
     name = os.path.basename(prog) if prog else "an unnamed program"
     record = start if isinstance(start, dict) else {}
     looked = ("py_prog" in record) if base == 0 else ("py_args" in record)
@@ -433,6 +477,8 @@ def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, 
     if prog and (by_file if looked else is_python(prog)):
         if pystarts is not None:
             pystarts.append(pid)
+        if argvs is not None:
+            argvs.append(list(argv) if argv else [prog])
         why = _python_unhooked([prog] + argv[1:], start)
         if why:
             problems.append(f"process {pid}: started the Python program {prog!r}, which does not load the "
@@ -456,7 +502,7 @@ def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, 
         cleared = name == "env" and any(a in ("--ignore-environment", "-") or (a.startswith("-") and not
                                         a.startswith("--") and "i" in a[1:]) for a in before)
         _judge_start(pid, inner[0], inner, dict(record, audit=False) if cleared else start, allowed_programs,
-                     launchers, problems, depth + 1, base + len(before) + 1, pystarts)
+                     launchers, problems, depth + 1, base + len(before) + 1, pystarts, argvs)
         return False
     if prog and record.get("py_prog", False) is None and base == 0:
         problems.append(f"process {pid}: started {name!r}, whose file could not be read when it started, so "
@@ -531,6 +577,185 @@ def read(folder: Path):
                 event, args = json.loads(line)
                 events.append((pid, event, args))
     return events, pids
+
+
+def _same(argv):
+    """A command line as the run compares it: each word as the bytes it stands for, read as UTF-8 (a word the hook
+    could not decode is compared with its replacement characters)."""
+    words = []
+    for word in argv or ():
+        word = str(word)
+        try:
+            word = word.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+        except UnicodeError:
+            pass
+        words.append(word)
+    return tuple(words)
+
+
+def _identity(value, pid):
+    """An identity as the hook writes it ([number, start time]), as a pair; (pid, None) when it is not one."""
+    if isinstance(value, list) and len(value) == 2 and isinstance(value[0], int) and not isinstance(value[0], bool) \
+            and (value[1] is None or (isinstance(value[1], int) and not isinstance(value[1], bool))):
+        return (value[0], value[1])
+    return (pid, None)
+
+
+def read_processes(folder: Path):
+    """The processes of the run that loaded the hook, keyed by identity (number, start time), each with what its
+    events file holds for it, in order: its loads of the hook (each with its parent's identity and command line and
+    its own command line) and its events, the hooked process it was forked from, and how many sub-interpreters
+    loaded the hook in it. A number given again in the run begins another process in the same file, at its own
+    line hook.start or os.fork.child."""
+    procs = {}
+    for path in sorted(folder.glob("events-*.jsonl")):
+        pid = int(path.stem.split("-", 1)[1])
+        current = None
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not line.strip():
+                continue
+            event, args = json.loads(line)
+            args = args if isinstance(args, list) else []
+            if event in ("hook.start", "os.fork.child", "hook.subinterpreter"):
+                current = _identity(args[1] if len(args) > 1 else None, pid)
+                p = procs.setdefault(current, {"seq": [], "fork": None, "subs": 0})
+                ppid = args[0] if args and isinstance(args[0], int) else None
+                parent = _identity(args[2] if len(args) > 2 else None, ppid)
+                if event == "hook.start":
+                    p["seq"].append(("load", {"parent": parent, "parent_cmd": args[3] if len(args) > 3 else None,
+                                              "argv": args[4] if len(args) > 4 and isinstance(args[4], list) else None,
+                                              "kind": args[5] if len(args) > 5 else None}))
+                elif event == "os.fork.child":
+                    p["fork"] = parent
+                else:
+                    p["subs"] += 1
+                continue
+            who = current if current is not None else (pid, None)
+            procs.setdefault(who, {"seq": [], "fork": None, "subs": 0})["seq"].append(("event", (pid, event, args)))
+    return procs
+
+
+def _words(argv):
+    return repr(list(argv)) if isinstance(argv, list) else "not readable"
+
+
+def account(procs, me, command_pid, own_argvs, allowed_programs=(), launchers=None, own_refused=False):
+    """Match each process of the run to a load of the hook of its own, by its identity and its command line, never
+    by a sum: a Python start seen by the hook is matched by a load whose parent is the starting process and whose
+    command line is the start's (an os.exec into Python by a later load in the same process), the command by the
+    load in the process this audit started, and a forked child by its fork from a hooked process. A
+    sub-interpreter loads the hook inside a process that is accounted for already: it is not a process.
+    Returns (problems, Python starts seen, loads of the hook, 1 when the command is accounted for, sub-interpreters).
+    """
+    launchers = load_launchers(ROOT) if launchers is None else launchers
+    problems, births, spawned, unhooked = [], [], {}, {}
+    starts = loads = subs = 0
+    hooked = {who for who, p in procs.items() if p["fork"] is not None or any(k == "load" for k, _ in p["seq"])}
+    for who, p in sorted(procs.items(), key=lambda kv: (kv[0][0], kv[0][1] if kv[0][1] is not None else -1)):
+        subs += p["subs"]
+        if who[1] is None:
+            problems.append(f"hook load in process {who[0]}: its number and start time could not be read, so no start "
+                            f"of this run can be matched to it and what it did cannot be vouched for")
+            continue
+        if who not in hooked:
+            problems.append(f"process {who[0]}: events were written for it with no load of the hook before them, by "
+                            f"a way the hook does not see: no start of this run accounts for them")
+            continue
+        if p["fork"] is not None and p["fork"] not in hooked:
+            unhooked.setdefault(p["fork"], []).append((who, None))
+        pending, born = [], p["fork"] is not None
+        for kind, item in p["seq"]:
+            if kind == "event":
+                pid, event, args = item
+                if not event.startswith(("subprocess.Popen", "os.posix_spawn", "os.exec", "recursion.fork_exec")):
+                    continue
+                prog, argv = _argv(event, args)
+                start = args[3] if len(args) > 3 and isinstance(args[3], dict) else None
+                said, got = [], []
+                _judge_start(pid, prog, argv, start, allowed_programs, launchers, said, argvs=got)
+                if any("does not load the audit hook" in line for line in said):
+                    continue  # the judge names it already
+                for line in got:
+                    starts += 1
+                    entry = [_same(line), pid, os.path.basename(str(line[0])) if line else str(prog), line]
+                    (pending if event.startswith("os.exec") else spawned.setdefault(who, [])).append(entry)
+                continue
+            loads += 1
+            if item["kind"] != "main":
+                problems.append(f"hook load in process {who[0]} ({_words(item['argv'])}): no start of this run accounts "
+                                f"for it: whether it is a sub-interpreter or a new program cannot be told (the "
+                                f"interpreter's own module for it could not be read)")
+                continue
+            key = _same(item["argv"])
+            hit = next((e for e in pending if e[0] == key), None)
+            if hit is not None:
+                pending.remove(hit)  # the new program of an os.exec into Python
+            elif not born:
+                born = True
+                births.append((who, item))
+            else:
+                problems.append(f"hook load in process {who[0]} ({_words(item['argv'])}): no start of this run "
+                                f"accounts for it: the process loaded the hook anew with no os.exec into Python of "
+                                f"this command line before it, so it was not a new program started by a way the "
+                                f"hook sees, and the run cannot vouch for what ran before it")
+        for e in pending:
+            problems.append(f"process {e[1]}: ran the Python program {e[2]!r} ({_words(e[3])}) by an os.exec, and it "
+                            f"did not load the audit hook: no later load of the hook in this process has that command "
+                            f"line, so what it ran is not watched")
+    own = 0
+    own_keys = [_same(a) for a in own_argvs]
+    for who, load in births:
+        parent, key = load["parent"], _same(load["argv"])
+        if parent == me and who[0] == command_pid and not own:
+            if own_keys and key not in own_keys:
+                problems.append(f"hook load in process {who[0]} ({_words(load['argv'])}): no start of this run "
+                                f"accounts for it: it is the process this audit started, but its command line is "
+                                f"not the command's, so the command ran something else before it")
+                continue
+            own = 1
+            continue
+        if parent in hooked:
+            mine = spawned.get(parent, [])
+            hit = next((e for e in mine if e[0] == key), None)
+            if hit is not None:
+                mine.remove(hit)
+                continue
+            problems.append(f"hook load in process {who[0]} ({_words(load['argv'])}): no start of this run accounts "
+                            f"for it: its parent, process {parent[0]}, loaded the hook and recorded no Python start "
+                            f"of this command line, so it was started by a way the hook does not see, and a process "
+                            f"started the same way without the hook would not have been counted either")
+        elif parent == me:
+            problems.append(f"hook load in process {who[0]} ({_words(load['argv'])}): no start of this run accounts "
+                            f"for it: its parent is this audit, which started only the command")
+        else:
+            unhooked.setdefault(parent, []).append((who, load))
+    for parent, kids in sorted(unhooked.items(), key=lambda kv: (kv[0][0] or 0, kv[0][1] or 0)):
+        cmd = next((l["parent_cmd"] for _w, l in kids if l and isinstance(l.get("parent_cmd"), list)), None)
+        problems.append(f"process {parent[0]}: did not load the audit hook, and it is the parent of the hooked Python "
+                        f"process(es) {', '.join(str(w[0]) for w, _l in kids)}: no start the hook saw accounts for "
+                        f"them, so what process {parent[0]} ran is not watched, nor what it started without the hook "
+                        f"(its command line: {_words(cmd)}; a process that took in a child whose parent had ended is "
+                        f"named the same way)")
+    for who, mine in sorted(spawned.items()):
+        for e in mine:
+            problems.append(f"process {e[1]}: started the Python program {e[2]!r} ({_words(e[3])}), whose process "
+                            f"did not load the audit hook: no load of the hook in this run has this process for parent "
+                            f"and that command line, so what that process ran is not watched")
+    if own_argvs and not own and not own_refused:
+        name = os.path.basename(str(own_argvs[0][0])) if own_argvs[0] else "the command"
+        problems.append(f"{os.getpid()} (this audit, starting the command): started the Python program {name!r} "
+                        f"({_words(own_argvs[0])}), whose process did not load the audit hook: what it ran is not "
+                        f"watched")
+    return problems, starts, loads, own, subs
+
+
+def own_identity():
+    """This process's identity, read as the hook reads one (the hook's own function, taken from its text)."""
+    look = {"os": os}
+    begin = HOOK.index("    def _ident(pid):")
+    end = HOOK.index("    def _cmdline(pid):")
+    exec(textwrap.dedent(HOOK[begin:end]), look)
+    return tuple(look["_ident"](os.getpid()))
 
 
 def load_programs(root: Path = ROOT):
@@ -701,15 +926,17 @@ def main(argv=None):
                                             ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
         launchers = load_launchers(ROOT)
         record = command_record(command, env, launchers)
-        done = subprocess.run(command, cwd=str(ROOT), env=env)
+        me = own_identity()
+        with subprocess.Popen(command, cwd=str(ROOT), env=env) as done:
+            done.wait()
         events, pids = read(events_dir)
         pystarts, others = [], {}
         problems = judge(events, allowed, launchers=launchers, pystarts=pystarts, others=others)
         # The command is a start of this audit: judged by the rules of a start the hook sees, and named when it
         # is not taken for Python.
-        own, own_starts = [], []
+        own, own_starts, own_argvs = [], [], []
         if not _judge_start(f"{os.getpid()} (this audit, starting the command)", command[0], command, record,
-                            allowed, launchers, own, pystarts=own_starts):
+                            allowed, launchers, own, pystarts=own_starts, argvs=own_argvs):
             label = f"{os.path.basename(command[0])} (the command)"
             others[label] = others.get(label, 0) + 1
         problems = own + problems
@@ -717,25 +944,15 @@ def main(argv=None):
         if running:
             problems.append(f"{len(running)} hooked process(es) still running when the command ended (pid "
                             f"{', '.join(str(p) for p in running[:10])}): what they reach later is not watched")
-        # Every Python start counted must be matched by a load of the hook (a line hook.start), and every load by
-        # a start: the starts the hook saw, and the command when it is taken for Python or its process (the one
-        # whose parent is this audit) loaded the hook. A forked child writes no hook.start: it is not a start.
-        starts = len(pystarts)
-        loads = sum(1 for _pid, event, _args in events if event == "hook.start")
-        me = os.getpid()
-        top = any(event == "hook.start" and args[:1] == [me] for _pid, event, args in events)
-        own_count = 1 if (own_starts or top) else 0
+        # Each process that ran is matched to a load of the hook of its own, by its identity (number and start time)
+        # and its command line: a Python start the hook saw, the command, and a forked child. A process without a
+        # load of its own, and a load that no start accounts for, are each named; a sum that balances is no proof.
+        matched, starts, loads, own_count, subs = account(
+            read_processes(events_dir), me, done.pid, own_argvs, allowed, launchers,
+            own_refused=any("does not load the audit hook" in line for line in own))
+        problems.extend(matched)
         expected = starts + own_count
         counted = f"{starts} seen by the hook" + (" and the command" if own_count else "")
-        if loads < expected:
-            problems.append(f"{expected - loads} Python process(es) did not load the audit hook "
-                            f"({expected} started, {loads} seen; the starts: {counted}; the seen: the loads of "
-                            f"the hook): what they reached is not watched")
-        elif loads > expected:
-            problems.append(f"{loads - expected} hooked Python process(es) that no start the hook saw "
-                            f"accounts for ({starts} Python start(s) seen, {loads - own_count} hooked child "
-                            f"process(es)): they were started by a way the hook does not see, so a process "
-                            f"started the same way without the hook would not have been counted either")
     kinds, hosts = {}, set()
     for _pid, event, args in events:
         kinds[event] = kinds.get(event, 0) + 1
@@ -748,6 +965,9 @@ def main(argv=None):
             hosts.add(str(args[1]))
     print(f"command exit status {done.returncode}; Python processes seen by the hook: {len(pids)}; "
           f"events: {', '.join(f'{k} {v}' for k, v in sorted(kinds.items())) or 'none'}")
+    if subs:
+        print(f"{subs} sub-interpreter(s) loaded the hook inside a process of the run; a sub-interpreter is not a "
+              f"process, so its load is not counted as one, and what it reached is judged with the rest")
     print(f"hosts and addresses seen: {', '.join(sorted(hosts)) or 'none'} (Unix socket paths not shown)")
     other = others
     print(f"programs started that are not Python (what they reach is not watched): "
@@ -773,7 +993,9 @@ def main(argv=None):
     if failed:
         return 1
     print(f"PROVEN: every address reached or looked up by a process that loaded the hook was a door on this "
-          f"machine, and the Python starts counted ({expected}: {counted}) equal the loads of the hook ({loads}); "
+          f"machine, and each Python process that ran was matched to a load of the hook of its own by its number, "
+          f"its start time and its command line: the Python starts counted ({expected}: {counted}) equal the loads "
+          f"of the hook ({loads}), one to one; "
           f"the programs that are not Python are named above and are not watched. It does not mean that no "
           f"Python process ran without the hook.")
     print("Not watched by this run: code that hides from the hook (it sees only what Python code reports; "

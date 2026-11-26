@@ -963,6 +963,166 @@ class SuiteHookTests(unittest.TestCase):
             listener.accept()  # the plant never ran
         self.assertEqual(self.audit.not_judged(ROOT), [])  # and the checkout itself holds no such place
 
+    def _scripts(self, folder):
+        """Programs of the test, each a file in its temporary folder: the command starts the file it is given as a
+        Python child whose environment moves PYTHONPATH to another name (it does not load the hook; its start is
+        seen and counted); a process run without the hook writes the marker file 'ran' and nothing else."""
+        folder = Path(folder)
+        mark = folder / "ran"
+        files = {
+            "start.py": "import os, subprocess, sys\n"
+                        "e = dict(os.environ)\ne['MOVED_PYTHONPATH'] = e.pop('PYTHONPATH')\n"
+                        "subprocess.run([sys.executable, '-B'] + sys.argv[1:], env=e, timeout=30)\n",
+            "child.py": "import os, sys\n"
+                        "open(os.path.join(sys.argv[1], '%s-%d' % (sys.argv[2], os.getpid())), 'w').write('x')\n",
+            "n1_unhooked_middle.py": "import os, subprocess, sys\n"
+                                     "e = dict(os.environ)\ne['PYTHONPATH'] = e.pop('MOVED_PYTHONPATH')\n"
+                                     "open(%r, 'w').write('x')\n"
+                                     "subprocess.run([sys.executable, '-B', '-c', 'pass'], env=e, timeout=30)\n" % str(mark),
+            "n2_unhooked_middle.py": "import os, sys\n"
+                                     "e = dict(os.environ)\ne['PYTHONPATH'] = e.pop('MOVED_PYTHONPATH')\n"
+                                     "open(%r, 'w').write('x')\n"
+                                     "os.execve(sys.executable, [sys.executable, '-B', '-c', 'pass'], e)\n" % str(mark),
+            "two_children_unhooked_middle.py": "import os, subprocess, sys\n"
+                                               "e = dict(os.environ)\ne['PYTHONPATH'] = e.pop('MOVED_PYTHONPATH')\n"
+                                               "open(%r, 'w').write('x')\n"
+                                               "for k in (0, 1):\n"
+                                               "    subprocess.run([sys.executable, '-B', %r, %r, 'hooked%%d' %% k], env=e,"
+                                               " timeout=30)\n" % (str(mark), str(folder / "child.py"), str(folder)),
+            "three_children.py": "import os, subprocess, sys\n"
+                                 "moved = dict(os.environ)\nmoved['MOVED_PYTHONPATH'] = moved.pop('PYTHONPATH')\n"
+                                 "for k, env in enumerate((None, moved, None)):\n"
+                                 "    subprocess.run([sys.executable, '-B', %r, %r, 'child%%d' %% k], env=env, timeout=30)\n"
+                                 % (str(folder / "child.py"), str(folder)),
+            "subinterpreter.py": "import os, subprocess, sys\n"
+                                 "if sys.argv[1:] == ['with-child']:\n"
+                                 "    moved = dict(os.environ)\n    moved['MOVED_PYTHONPATH'] = moved.pop('PYTHONPATH')\n"
+                                 "    subprocess.run([sys.executable, '-B', %r, %r, 'unhooked_beside_a_subinterpreter'],"
+                                 " env=moved, timeout=30)\n"
+                                 "try:\n"
+                                 "    from concurrent import interpreters\n"
+                                 "    i = interpreters.create()\n    i.exec('x = 1')\n    i.close()\n"
+                                 "except ImportError:\n"
+                                 "    import _xxsubinterpreters as interpreters\n"
+                                 "    i = interpreters.create()\n    interpreters.run_string(i, 'x = 1')\n"
+                                 "    interpreters.destroy(i)\n" % (str(folder / "child.py"), str(folder)),
+        }
+        for file, text in files.items():
+            (folder / file).write_text(text, encoding="utf-8")
+        return mark
+
+    def _problems(self, out, *words):
+        """The lines of the run's output that hold every one of the words."""
+        return [line for line in out.splitlines() if all(w in line for w in words)]
+
+    def test_a_python_process_without_the_hook_is_named_whatever_its_children_do(self):
+        # A Python process without the hook that started a hooked Python process (N1), or that became one by an
+        # os.execve (N2), balanced the count of starts and loads: the run printed PROVEN with status 0, and no
+        # line named it. Each process is now matched to a load of the hook of its own.
+        py = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark = self._scripts(name)
+            outs = {}
+            for middle in ("n1_unhooked_middle.py", "n2_unhooked_middle.py"):
+                with self.subTest(middle=middle):
+                    if mark.exists():
+                        mark.unlink()
+                    status, out = self._main("--", py, "-B", str(Path(name) / "start.py"), str(Path(name) / middle))
+                    outs[middle] = out
+                    self.assertTrue(mark.exists(), out)  # the process without the hook really ran
+                    self.assertEqual(status, 1, out)
+                    self._no_proven(out)
+                    self.assertTrue(self._problems(out, middle, "did not load the audit hook"), out)
+            # N1: the process without the hook is named as the parent of the hooked one; N2: the load of the
+            # hook that no start accounts for is named too.
+            out = outs.get("n1_unhooked_middle.py", "")
+            self.assertTrue(self._problems(out, "n1_unhooked_middle.py", "no start the hook saw accounts for"), out)
+            out = outs.get("n2_unhooked_middle.py", "")
+            self.assertTrue(self._problems(out, "hook load in process", "no start of this run accounts for"), out)
+
+    def test_a_python_process_without_the_hook_with_two_hooked_children_is_named_once_with_both(self):
+        py = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark = self._scripts(name)
+            status, out = self._main("--", py, "-B", str(Path(name) / "start.py"),
+                                     str(Path(name) / "two_children_unhooked_middle.py"))
+            self.assertTrue(mark.exists(), out)
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            children = sorted(int(p.name.split("-")[1]) for p in Path(name).glob("hooked*-*"))
+            self.assertEqual(len(children), 2, out)
+            named = self._problems(out, "two_children_unhooked_middle.py", "no start the hook saw accounts for")
+            self.assertEqual(len(named), 1, out)
+            for pid in children:
+                self.assertIn(str(pid), named[0])
+
+    def test_a_hooked_parent_with_one_child_without_the_hook_among_three_names_that_child(self):
+        py = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            self._scripts(name)
+            status, out = self._main("--", py, "-B", str(Path(name) / "three_children.py"))
+            self.assertEqual(len(list(Path(name).glob("child*-*"))), 3, out)  # all three ran
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertEqual(len(self._problems(out, "'child1'", "did not load the audit hook")), 1, out)
+            for hooked in ("'child0'", "'child2'"):
+                self.assertFalse(self._problems(out, hooked, "audit hook"), out)
+                self.assertFalse(self._problems(out, hooked, "accounts for"), out)
+
+    def test_the_account_is_kept_by_the_identity_of_each_process_not_by_its_number(self):
+        # Made by hand in the events folder: a hooked process 4194400 records a Python start that never loaded the
+        # hook; later the number 4194400 is given to a process without the hook, which starts a hooked child with
+        # the same command line. By number alone the two wrongs cancel; each process is another by its start time.
+        # (4194400 and 4194401 lie above the largest process number Linux gives, so neither can be running.)
+        code = ("import json, os, sys\n"
+                "d = os.environ['RECURSION_AUDIT_DIR']\n"
+                "def ident(pid):\n"
+                "    with open('/proc/%d/stat' % pid, 'rb') as fh:\n"
+                "        return [pid, int(fh.read().rsplit(b')', 1)[1].split()[19])]\n"
+                "me = ident(os.getpid())\n"
+                "a = [sys.executable, '-B', '-c', 'pass  # start_a']\n"
+                "b = [sys.executable, '-B', '-c', 'pass  # start_b']\n"
+                "sys.audit('subprocess.Popen', sys.executable, a, None, None)\n"
+                "rec = {'PATH': None, 'audit': True, 'py_prog': True, 'py_args': []}\n"
+                "def write(pid, lines):\n"
+                "    with open(os.path.join(d, 'events-%d.jsonl' % pid), 'a') as fh:\n"
+                "        fh.write(''.join(json.dumps(x) + '\\n' for x in lines))\n"
+                "write(4194400, [['hook.start', [me[0], [4194400, 7], me, ['python3'], a, 'main']],\n"
+                "                ['subprocess.Popen', [sys.executable, b, None, rec]]])\n"
+                "write(4194401, [['hook.start', [4194400, [4194401, 11], [4194400, 9], ['reused'], b, 'main']]])\n")
+        status, out = self._run(code)
+        self.assertEqual(status, 1, out)
+        self._no_proven(out)
+        self.assertTrue(self._problems(out, "process 4194400: did not load the audit hook", "4194401"), out)
+        self.assertTrue(self._problems(out, "process 4194400: started the Python program", "start_b",
+                                       "did not load the audit hook"), out)
+
+    def test_a_subinterpreter_is_not_a_process(self):
+        # A sub-interpreter loads the hook again inside its process: it was counted as a hooked process, so it
+        # balanced a child without the hook (PROVEN), and alone it made a refusal that named a start that never was.
+        # A process that loads the hook anew with no os.exec before it is not a new process either.
+        py = os.path.realpath(sys.executable)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            self._scripts(name)
+            script = str(Path(name) / "subinterpreter.py")
+            status, out = self._main("--", py, "-B", script)
+            self.assertEqual(status, 0, out)
+            self.assertIn("1 sub-interpreter", out)  # it ran, and loaded the hook
+            self.assertEqual(len([l for l in out.splitlines() if l.startswith("PROVEN")]), 1, out)
+            status, out = self._main("--", py, "-B", script, "with-child")
+            self.assertTrue(list(Path(name).glob("unhooked_beside_a_subinterpreter-*")), out)
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertTrue(self._problems(out, "unhooked_beside_a_subinterpreter", "did not load the audit hook"), out)
+        status, out = self._run("import importlib, os, subprocess, sys, sitecustomize\n"
+                                "e = dict(os.environ)\ne['MOVED_PYTHONPATH'] = e.pop('PYTHONPATH')\n"
+                                "subprocess.run([sys.executable, '-B', '-c', 'pass  # unhooked_beside_a_reload'], env=e,"
+                                " timeout=30)\nimportlib.reload(sitecustomize)\n")
+        self.assertEqual(status, 1, out)
+        self._no_proven(out)
+        self.assertTrue(self._problems(out, "unhooked_beside_a_reload", "did not load the audit hook"), out)
+        self.assertTrue(self._problems(out, "hook load in process", "no start of this run accounts for"), out)
+
     def _starts(self, *argvs, allowed=(), audit=True):
         events = [(1, "subprocess.Popen", [a[0], list(a), None, {"PATH": None, "audit": audit}]) for a in argvs]
         return self.audit.judge(events, allowed_programs=allowed)

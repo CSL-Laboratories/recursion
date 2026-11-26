@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
+from .engine_exec import ENDED_CLEAN, MARK_SOCKET, MARK_TAKEN
+
 log = logging.getLogger(__name__)
 
 RUN_ID = re.compile(r'[a-zA-Z0-9_-]{1,64}')
@@ -63,6 +65,21 @@ WALK_ROUNDS = 64
 # answers that it could not confirm the run ended: the daemon's descriptors serve every other run and its socket
 # too. It becomes a row of the person's settings file (stop.held_max). A Daemon may be given another value.
 HELD_MAX = 512
+# How often the first process of a unit_only run sends its clean mark again while no daemon answers it (the daemon is
+# being started again, or not yet bound), and for how long, in seconds: rows of the person's settings
+# (stop.mark_resend_every_s, stop.mark_resend_for_s) with these defaults. A Daemon is given the values in force.
+MARK_RESEND_EVERY_S = 0.5
+MARK_RESEND_FOR_S = 30.0
+# The typed code a refused clean mark, or a mark channel that could not be bound, is logged under, and the reasons.
+MARK_REFUSED = 'stop_mark_refused'
+MARK_ANOTHER_SENDER = 'another_sender'          # the kernel names a process other than the recorded first process
+MARK_START_TIME = 'start_time'                  # that process id, but another start time (a number used again)
+MARK_NO_START = 'no_start_time_on_record'       # nothing to prove the sender against
+MARK_NO_CREDENTIALS = 'no_credentials'          # the kernel named no sender
+MARK_NOT_CLEAN = 'not_the_mark'                 # a datagram that is not ENDED_CLEAN
+MARK_FOLDER = 'folder_not_owner_only'           # the run's folder is a link, not this user's, or open to others
+MARK_PATH = 'path_not_a_socket'                 # a link or another file sits at the channel's path
+MARK_UNBOUND = 'not_bound'                      # the path could not be bound (too long for a socket, say)
 # A stop request that failed (systemctl hung, exited oddly or is missing) is sent again by
 # the sweep only after a wait that doubles from the base to the cap (ADV1-6). A Stop the
 # operator asks for is always sent.
@@ -326,6 +343,52 @@ def _duration_s(text):
 def _ended(fd):
     """Whether the process behind the pidfd ``fd`` has ended (a pidfd reads ready then)."""
     return bool(select.select([fd], [], [], 0)[0])
+
+
+def bind_mark(run_dir):
+    """The daemon's end of a unit_only run's mark channel, at ``MARK_SOCKET`` in ``run_dir`` (the run's folder of the
+    daemon's state folder): a datagram socket that passes credentials, so the kernel names each sender.
+
+    None, with the refusal logged under ``MARK_REFUSED``, where the fence cannot stand: ``run_dir`` is a link, not a
+    folder, not this user's, or open to group or others; or something other than a socket of this user's sits at the
+    path (a link is refused, never followed). A socket left there by a daemon before this one is unlinked and bound
+    again: that is how a daemon started again hears a first process that ends after it.
+    """
+    run_dir = Path(run_dir)
+    path = run_dir / MARK_SOCKET
+    try:
+        info = os.lstat(run_dir)
+    except OSError:
+        info = None
+    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_FOLDER, run_dir.name)
+        return None
+    try:
+        old = os.lstat(path)
+    except FileNotFoundError:
+        old = None
+    except OSError:
+        log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_UNBOUND, run_dir.name)
+        return None
+    if old is not None:
+        if not stat.S_ISSOCK(old.st_mode) or old.st_uid != os.geteuid():
+            log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_PATH, run_dir.name)
+            return None
+        try:
+            os.unlink(path)
+        except OSError:
+            log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_UNBOUND, run_dir.name)
+            return None
+    mark = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        mark.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        mark.bind(str(path))
+        mark.setblocking(False)
+    except OSError:
+        mark.close()
+        log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_UNBOUND, run_dir.name)
+        return None
+    return mark
 INIT_KINDS = ('pidns', 'subreaper')
 # Every member of a subreaper run's tree a Stop held (pid and start time, so a reused number never matches), and
 # one row with pid 0 for each run whose tree a daemon walked under its Stop. A daemon started again during the Stop
@@ -927,10 +990,13 @@ class Daemon:
     def __init__(self, registry: Registry, manager: ServiceManager,
                  boot_id: Callable[[], str | None] = read_boot_id,
                  clock: Callable[[], float] = time.monotonic, walk_rounds: int | None = None,
-                 held_max: int | None = None):
+                 held_max: int | None = None, mark_resend_every_s: float | None = None,
+                 mark_resend_for_s: float | None = None):
         require_posix()
         self.walk_rounds = WALK_ROUNDS if walk_rounds is None else walk_rounds
         self.held_max = HELD_MAX if held_max is None else held_max
+        self.mark_resend_every_s = MARK_RESEND_EVERY_S if mark_resend_every_s is None else mark_resend_every_s
+        self.mark_resend_for_s = MARK_RESEND_FOR_S if mark_resend_for_s is None else mark_resend_for_s
         self.registry, self.manager, self.boot_id = registry, manager, boot_id
         self.lock = threading.RLock()
         self.closed = False
@@ -951,8 +1017,18 @@ class Daemon:
         self._marked = set()  # runs this daemon put on record as walked under their Stop
         self._loaded = {}  # run_id -> whether an earlier daemon put the run on record as walked (read once)
         self._ended_count = {}
-        self._marks = {}  # run_id -> the daemon's end of the run's mark channel, held while its first process lives
-        self._clean = set()  # runs whose first process said, through that channel, that it ended on its own
+        # The mark channels: run_id -> the daemon's end, held while the run's first process lives, and the recorded
+        # (pid, start) of that process, the one sender whose mark is taken. A thread of their own reads them, never
+        # under the daemon's lock: a Stop holds it while the unit's stop waits for the first process, which waits
+        # for the answer to its mark.
+        self._mark_lock = threading.Lock()
+        self._marks = {}
+        self._mark_ids = {}
+        self._clean = set()  # runs whose recorded first process the kernel named as the sender of the clean mark
+        self._mark_looked = set()  # runs this daemon looked at to bind their channel again
+        self._mark_thread = None
+        self._mark_wake = None
+        self._mark_stop = False
 
     def _open(self):
         if self.closed:
@@ -986,6 +1062,7 @@ class Daemon:
         with self.lock:
             self._open()
             self.registry.request_stop(run_id)
+            self._rebind_mark(run_id)  # a daemon started again hears the first process that ends under this Stop
             # Before the unit is stopped: the stop ends the first process, and with it the knowledge of
             # what it adopted outside the unit. This first walk stops what it finds outside the unit and does not
             # count toward 'stopped': members inside the unit can still fork and move. The chase then freezes the
@@ -1003,6 +1080,7 @@ class Daemon:
         with self.lock:
             self._open()
             self._let_go_of_ended_inits()
+            self._rebind_mark(run_id)
             if self.registry.get(run_id).stop_requested:
                 self._hold_tree(run_id, cgroup, counted=True)  # while the first process lives, what it adopted since
             self._reconcile(self.registry.get(run_id), cgroup=cgroup)
@@ -1054,8 +1132,8 @@ class Daemon:
         process alive under that number has another start time, and, for a 'pidns' first process
         (which cannot leave the unit), when it is not inside ``cgroup``.
 
-        ``mark`` is the daemon's end of the run's mark channel (a datagram socket with credentials passed, whose
-        only sender end the first process holds); the daemon holds it from here on and closes it.
+        ``mark`` is the daemon's end of the run's mark channel (``bind_mark``); the daemon holds it from here on,
+        takes from it only a mark the kernel names ``pid`` with ``start`` as the sender of, and closes it.
         """
         with self.lock:
             self._open()
@@ -1079,12 +1157,8 @@ class Daemon:
                 if mark is not None:
                     mark.close()
                 raise
-            old = self._marks.pop(run_id, None)
-            if old is not None:
-                old.close()
-            self._clean.discard(run_id)
-            if mark is not None:
-                self._marks[run_id] = mark
+            self._mark_looked.add(run_id)
+            self._hold_mark(run_id, mark, pid, start)
             if now is None and fd is not None:
                 os.close(fd)
                 fd = None
@@ -1378,34 +1452,179 @@ class Daemon:
 
     def _ended_clean(self, run_id):
         """Whether the run's first process (now gone) said, through its mark channel, that it ended on its own.
-        Nothing the run can write is taken: the channel's path was taken away before the run existed, its only
-        sender end is the first process's (non-dumpable), and a mark counts only with that process's pid as its
-        sender, as the kernel gives it."""
+        Nothing the run can write or send is taken: a mark counts only when the kernel names the run's recorded first
+        process as its sender, by its process id and by that process's start time, read while it waited for the
+        answer (``_mark_refusal``). Possession of a channel is not the fence: a daemon started again binds the
+        channel again and holds the same fence."""
         self._take_mark(run_id)
-        return run_id in self._clean
+        with self._mark_lock:
+            return run_id in self._clean
+
+    def _hold_mark(self, run_id, mark, pid, start):
+        """Hold ``mark`` as the run's channel, with the identity of the one sender whose mark is taken."""
+        with self._mark_lock:
+            old = self._marks.pop(run_id, None)
+            self._mark_ids.pop(run_id, None)
+            self._clean.discard(run_id)
+            if old is not None:
+                old.close()
+            if mark is None:
+                return
+            self._marks[run_id] = mark
+            self._mark_ids[run_id] = (pid, start)
+            if self._mark_thread is None:
+                self._mark_wake = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                self._mark_thread = threading.Thread(target=self._mark_loop, name='recursion-stop-marks',
+                                                     daemon=True)
+                self._mark_thread.start()
+            self._wake_marks()
+
+    def _wake_marks(self):
+        """Make the mark thread look at the channels again. Under the mark lock."""
+        if self._mark_wake is not None:
+            try:
+                os.write(self._mark_wake[1], b'w')
+            except OSError:
+                pass  # already woken: the pipe holds a byte
 
     def _take_mark(self, run_id):
-        """Read what the run's mark channel holds, once its first process is gone, and let go of the channel."""
-        mark = self._marks.pop(run_id, None)
-        if mark is None:
-            return
-        recorded = self.registry.run_init(run_id)
-        try:
-            while True:
-                try:
-                    data, ancillary, _, _ = mark.recvmsg(64, socket.CMSG_SPACE(struct.calcsize('3i')))
-                except (BlockingIOError, InterruptedError):
-                    break
-                for level, kind, value in ancillary:
-                    if level != socket.SOL_SOCKET or kind != socket.SCM_CREDENTIALS or len(value) < 12:
-                        continue
-                    pid, uid, _ = struct.unpack('3i', value[:12])
-                    if data == b'clean\n' and recorded is not None and pid == recorded[0] and uid == os.getuid():
-                        self._clean.add(run_id)
-        except OSError:
-            log.exception('the mark channel of run %s could not be read', run_id)
-        finally:
+        """Let go of the run's mark channel once its first process is gone, and unlink its path. What the first
+        process sent was read as it came (it waited for the answer); nothing that comes now is from it."""
+        with self._mark_lock:
+            mark = self._marks.pop(run_id, None)
+            self._mark_ids.pop(run_id, None)
+            if mark is None:
+                return
+            try:
+                name = mark.getsockname()
+            except OSError:
+                name = None
             mark.close()
+            self._wake_marks()
+        if isinstance(name, str) and name:
+            try:
+                if stat.S_ISSOCK(os.lstat(name).st_mode):
+                    os.unlink(name)
+            except OSError:
+                pass
+
+    def _mark_loop(self):
+        """The mark thread: read each channel as a datagram comes, until the daemon closes."""
+        wake = self._mark_wake[0]
+        while True:
+            with self._mark_lock:
+                if self._mark_stop:
+                    return
+                held = {mark.fileno(): (run_id, mark) for run_id, mark in self._marks.items()}
+            try:
+                ready = select.select([wake, *held], [], [])[0]
+            except (OSError, ValueError):
+                continue  # a channel was let go meanwhile: look again
+            for fd in ready:
+                if fd == wake:
+                    try:
+                        os.read(wake, 4096)
+                    except OSError:
+                        pass
+                    continue
+                run_id, mark = held[fd]
+                with self._mark_lock:
+                    if self._marks.get(run_id) is mark:
+                        self._read_marks(run_id, mark)
+
+    def _read_marks(self, run_id, mark):
+        """Read every datagram waiting on a run's channel; take the clean mark only from the proven sender and
+        answer it MARK_TAKEN; log every other one under MARK_REFUSED. Under the mark lock."""
+        size = socket.CMSG_SPACE(struct.calcsize('3i'))
+        while True:
+            try:
+                data, ancillary, _, sender = mark.recvmsg(64, size)
+            except BlockingIOError:
+                return
+            except OSError:
+                log.exception('the mark channel of run %s could not be read', run_id)
+                return
+            creds = None
+            for level, kind, value in ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_CREDENTIALS and len(value) >= 12:
+                    creds = struct.unpack('3i', value[:12])
+            why = self._mark_refusal(run_id, data, creds)
+            if why is not None:
+                log.warning('%s: %s (run %s, sender %s)', MARK_REFUSED, why, run_id,
+                            creds[0] if creds is not None else '-')
+                continue
+            self._clean.add(run_id)
+            if sender:
+                try:
+                    mark.sendto(MARK_TAKEN, sender)
+                except OSError:
+                    pass  # it sends again, and is answered again
+
+    def _mark_refusal(self, run_id, data, creds):
+        """None when ``data`` is the clean mark and the kernel names the run's recorded first process as its sender:
+        that process id, this user, and that process's start time read now (the sender waits for the answer, so a
+        number used again by another process fails here). Else the reason it is refused. Under the mark lock."""
+        if data != ENDED_CLEAN:
+            return MARK_NOT_CLEAN
+        if creds is None:
+            return MARK_NO_CREDENTIALS
+        pid, uid, _ = creds
+        recorded = self._mark_ids.get(run_id)
+        if recorded is None or not recorded[1]:
+            return MARK_NO_START
+        if pid != recorded[0] or uid != os.getuid():
+            return MARK_ANOTHER_SENDER
+        try:
+            now = proc_start(pid)
+        except OSError:
+            now = None
+        if now is None or now != recorded[1]:
+            return MARK_START_TIME
+        return None
+
+    def _rebind_mark(self, run_id):
+        """Once per daemon, for a live unit_only run whose channel this daemon does not hold: bind the channel again
+        at its path in the state folder, so that a first process that ends clean after this daemon started is heard,
+        under the same fence (the recorded process id and start time). A run whose record holds no start time is not
+        bound: its answer stays not confirmed. Under the lock."""
+        if run_id in self._mark_looked:
+            return
+        self._mark_looked.add(run_id)
+        with self._mark_lock:
+            if run_id in self._marks:
+                return
+        try:
+            recorded = self.registry.run_init(run_id)
+        except Exception:  # noqa: BLE001
+            log.exception('the first process of run %s could not be read', run_id)
+            return
+        if recorded is None or recorded[2] != 'subreaper':
+            return
+        pid, start, _ = recorded
+        if not start:
+            log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_NO_START, run_id)
+            return
+        mark = bind_mark(self.registry.directory / 'runs' / run_id)
+        if mark is not None:
+            self._hold_mark(run_id, mark, pid, start)
+
+    def _close_marks(self):
+        """End the mark thread and close every channel; the paths stay for a daemon started next to bind again."""
+        with self._mark_lock:
+            self._mark_stop = True
+            for mark in self._marks.values():
+                mark.close()
+            self._marks.clear()
+            self._mark_ids.clear()
+            self._wake_marks()
+            thread, self._mark_thread = self._mark_thread, None
+        if thread is not None:
+            thread.join()
+        with self._mark_lock:
+            if self._mark_wake is not None:
+                for fd in self._mark_wake:
+                    os.close(fd)
+                self._mark_wake = None
 
     def _load_held(self, run_id):
         """Once per daemon: hold again every member an earlier daemon put on record under this Stop, alive with
@@ -1688,6 +1907,11 @@ class Daemon:
         with self.lock:
             self._open()
             for run in self.registry.all():
+                if run.state not in TERMINAL:
+                    try:
+                        self._rebind_mark(run.run_id)
+                    except Exception:
+                        log.exception('the mark channel of %s could not be bound again', run.run_id)
                 try:
                     self._reconcile(run)
                 except Exception:
@@ -1718,9 +1942,7 @@ class Daemon:
                 os.close(fd)
             self._inits.clear()
             self._trees.clear()
-            for mark in self._marks.values():
-                mark.close()
-            self._marks.clear()
+            self._close_marks()
             self._walked.clear()
             self._bound.clear()
             self.registry.close()

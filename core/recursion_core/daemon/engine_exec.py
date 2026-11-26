@@ -26,8 +26,11 @@ person's run isolation setting):
   What Stop can still miss here: a process the run moves out of the unit while the unit is
   being stopped, after the last walk, when the process that started it ends before the first
   process does. When the first process ends on its own, with no child left, it says so through
-  the mark channel (``MARK_SOCKET``), a socket only it holds: this process connects it and takes
-  its path away before the first process or the engine exists, and the first process makes
+  the mark channel (``MARK_SOCKET``, in the run's folder of the daemon's owner-only state
+  folder) and waits until the daemon says it took the mark, sending again while no daemon
+  answers (``MARK_RESEND``: how often and for how long, from the person's settings). The daemon
+  takes the mark only from the run's recorded first process, as the kernel names the sender:
+  its process id and that process's start time, read while it waits. The first process makes
   itself non-dumpable so that no process of the run can reach its descriptors through /proc;
 * a header that starts with ``ISOLATED_MARK`` (``namespaces``): this process moves into a
   user namespace that maps only its own uid and gid, a mount namespace, a cgroup namespace
@@ -50,21 +53,28 @@ import errno
 import fcntl
 import json
 import os
+import select
 import signal
 import socket
 import sys
+import time
 
 MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's write never blocks
 # The first byte of a frame whose run gets namespaces of its own. Part of the frame format, not a setting.
 ISOLATED_MARK = b'N'
 # Beside the environment FIFO; made by the daemon for every run. Part of the protocol, not a setting.
 REPORT_FIFO = 'report.fifo'
-# Beside the environment FIFO: a datagram socket the daemon binds for every unit_only run, with credentials passed.
-# The main connects to it and takes the path away before the first process exists; the first process sends
-# ENDED_CLEAN through it when it ends on its own, with no child left: nothing it adopted still lives. The daemon takes
-# the mark only with the first process's own pid as its sender. Part of the protocol, not a setting.
+# Beside the environment FIFO: a datagram socket the daemon binds for every unit_only run, with credentials passed,
+# and binds again at the same path when it is started again while the run lives. The first process sends
+# ENDED_CLEAN to it when it ends on its own, with no child left (nothing it adopted still lives), and waits for
+# MARK_TAKEN. The daemon takes the mark only when the kernel names the run's recorded first process as its sender:
+# that process id, and that process's start time read while it waits. Part of the protocol, not a setting.
 MARK_SOCKET = 'mark.sock'
 ENDED_CLEAN = b'clean\n'
+MARK_TAKEN = b'taken\n'
+# Beside it, written by the daemon before the launch: how often the first process sends the mark again while no
+# daemon answers, and for how long, in seconds ('<every> <for>'), from the person's settings. Part of the protocol.
+MARK_RESEND = 'mark.resend'
 # The namespaces of an isolated run, in the order a refusal is named (the user namespace lets an
 # unprivileged user make the other three).
 NAMESPACES = (('user', 'CLONE_NEWUSER'), ('mnt', 'CLONE_NEWNS'), ('cgroup', 'CLONE_NEWCGROUP'),
@@ -215,8 +225,62 @@ def _line(fd):
     return data.decode('ascii', 'replace').strip()
 
 
+def read_resend(path):
+    """``(every, for)`` in seconds from the daemon's MARK_RESEND file, or None where it is absent or not two
+    finite numbers, every one above zero and for one not below zero: the first process then sends no mark."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        words = os.read(fd, 64).split()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        every, total = (float(word) for word in words)
+    except ValueError:
+        return None
+    if not (0 < every < float('inf') and 0 <= total < float('inf')):
+        return None
+    return every, total
+
+
+def send_mark(path, every, total, clock=time.monotonic):
+    """Send ENDED_CLEAN to the daemon's mark channel at ``path`` and wait for MARK_TAKEN; send again every
+    ``every`` seconds while no daemon answers (none bound there: it was started again, or is not yet), for ``total``
+    seconds. True once the daemon took it. The socket passes credentials, so the kernel gives it an address of its
+    own that the daemon answers to."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        sock.bind('')
+        end = clock() + total
+        while True:
+            try:
+                sock.sendto(ENDED_CLEAN, path)
+            except OSError:
+                pass  # no daemon bound there now: sent again below
+            left = end - clock()
+            if select.select([sock], [], [], max(0.0, min(every, left)))[0]:
+                try:
+                    if sock.recv(16) == MARK_TAKEN:
+                        return True
+                except OSError:
+                    pass
+            if clock() >= end:
+                return False
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, mark=None):
-    """The run's first process: pid 1 of the run, or its child subreaper. Never returns."""
+    """The run's first process: pid 1 of the run, or its child subreaper. Never returns.
+
+    ``mark`` is ``(path, every, for)`` of the run's mark channel, or None."""
     for name in FORWARDED:
         # Never delivered here: the unit's stop reaches every process of the run itself, and this process
         # must stay to adopt until the stop ends it. The main forwards what only it was sent.
@@ -245,8 +309,6 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, m
                 signal.signal(getattr(signal, name), signal.SIG_DFL)
             os.close(status_w)
             handover.close()
-            if mark is not None:
-                mark.close()
             os.execve(executable, argv, env)
         except BaseException as exc:  # noqa: BLE001 - as in main(): the class only, then 127
             sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
@@ -263,10 +325,7 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, m
             child, status = os.wait()
         except ChildProcessError:
             if mark is not None:
-                try:
-                    mark.send(ENDED_CLEAN)  # the daemon takes it from this pid only: not ended from outside
-                except OSError:
-                    pass
+                send_mark(*mark)  # the daemon takes it from this process alone, as the kernel names it
             break  # no child left: nothing of the run lives but this process
         if child == pid and status_w is not None:
             os.write(status_w, b'%d\n' % status)
@@ -323,18 +382,10 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     report = os.open(report_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
     mark = None
     if not isolated:
-        path = os.path.join(os.path.dirname(report_path), MARK_SOCKET)
-        try:
-            mark = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-            mark.connect(path)
-        except OSError:
-            if mark is not None:
-                mark.close()
-            mark = None  # a daemon that bound no such socket: the first process then marks nothing
-        try:
-            os.unlink(path)  # connected: nothing else can reach the daemon's end by its path from now on
-        except OSError:
-            pass
+        folder = os.path.dirname(report_path)
+        resend = read_resend(os.path.join(folder, MARK_RESEND))
+        if resend is not None:  # else a daemon that bound no channel: the first process then marks nothing
+            mark = (os.path.join(folder, MARK_SOCKET),) + resend
     if isolated:
         refusal = enter_namespaces(unshare, probe)
         if refusal is not None:
@@ -358,8 +409,6 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
             os._exit(127)
     for fd in (go_r, ready_w, status_w):
         os.close(fd)
-    if mark is not None:
-        mark.close()  # the first process alone holds it from here on
     handover_child.close()
     with open('/proc/%d/stat' % first) as f:
         stat = f.read()

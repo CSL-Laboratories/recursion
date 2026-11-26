@@ -56,8 +56,8 @@ from recursion_core.control.registry import EMPTY, POPULATED, TIMEOUT, UNKNOWN
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 
-from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
-from .engine_exec import ISOLATED_MARK, MARK_SOCKET, MAX_ENV_BYTES, REPORT_FIFO
+from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, bind_mark, require_posix
+from .engine_exec import ISOLATED_MARK, MARK_RESEND, MARK_SOCKET, MAX_ENV_BYTES, REPORT_FIFO
 
 log = logging.getLogger(__name__)
 
@@ -538,7 +538,7 @@ class ProductionLauncher:
         unit = f'recursion-run-{ctx.run_id}.service'
         if not UNIT.fullmatch(unit):
             raise refused('run_id')
-        stdin_fd = env_fd = pidfd = report_fd = mark = None
+        stdin_fd = env_fd = pidfd = report_fd = mark = handed = None
         process = None
         isolated = self.run_isolation == 'namespaces'
         try:
@@ -553,6 +553,9 @@ class ProductionLauncher:
             report_fd = os.open(run_dir / REPORT_FIFO, flags)
             if not isolated:
                 mark = self._mark_channel(run_dir)
+            if mark is not None:
+                handed = False
+                self._mark_resend(run_dir)
             self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=home)
             ctx.launches += 1
             try:
@@ -574,7 +577,8 @@ class ProductionLauncher:
             init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
             self._daemon.record_init(ctx.run_id, init_pid, init_start, group,
                                      'pidns' if isolated else 'subreaper', mark=mark)
-            mark = None  # the daemon holds it now
+            mark = None  # the daemon holds it now, and unlinks its path when it lets go
+            handed = handed is not None
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:
@@ -596,7 +600,13 @@ class ProductionLauncher:
                 os.close(report_fd)
             if mark is not None:
                 mark.close()
-            for name in ('env.fifo', REPORT_FIFO, MARK_SOCKET):
+            if handed is False:
+                try:
+                    os.unlink(run_dir / MARK_SOCKET)  # never held by the daemon: no first process sends there
+                except OSError:
+                    pass
+            # The mark channel's path stays: the daemon holds it, and binds it again when it is started again.
+            for name in ('env.fifo', REPORT_FIFO, MARK_RESEND):
                 try:
                     os.unlink(run_dir / name)
                 except OSError:
@@ -611,20 +621,24 @@ class ProductionLauncher:
 
     @staticmethod
     def _mark_channel(run_dir):
-        """The daemon's end of the run's mark channel: a datagram socket with credentials passed, bound beside the
-        environment FIFO for engine_exec's main to connect before the first process exists. None where it cannot
-        be bound (a path too long for a socket): the first process then marks nothing, and a first process gone
-        before a walk that counts is answered as not confirmed."""
-        mark = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        """The daemon's end of the run's mark channel (``bind_mark``), bound beside the environment FIFO, in the run's
+        folder of the daemon's owner-only state folder. None where the fence cannot stand (a folder open to others, a
+        link at the path, a path too long for a socket): the first process then marks nothing, and a first process
+        gone before a walk that counts is answered as not confirmed."""
+        return bind_mark(run_dir)
+
+    def _mark_resend(self, run_dir):
+        """How often and for how long the first process sends the mark again while no daemon answers: the
+        daemon's values (the person's settings), for engine_exec to read before the first process exists."""
+        every = getattr(self._daemon, 'mark_resend_every_s', None)
+        total = getattr(self._daemon, 'mark_resend_for_s', None)
+        if every is None or total is None:
+            return
+        fd = os.open(run_dir / MARK_RESEND, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            mark.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            mark.bind(str(run_dir / MARK_SOCKET))
-            mark.setblocking(False)
-        except OSError:
-            mark.close()
-            log.warning('the mark channel of %s could not be bound', run_dir.name)
-            return None
-        return mark
+            os.write(fd, b'%r %r\n' % (float(every), float(total)))
+        finally:
+            os.close(fd)
 
     def _wait_env_read(self, fd):
         deadline = time.monotonic() + self._start_timeout_s

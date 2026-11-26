@@ -38,6 +38,8 @@ from recursion_core.routes import contract
 # the process count and lifetime of each live unit.
 STANDIN_LIFE_S = 60
 FAKE_KILL_WAIT_S = 0.5
+# How often and for how long a stand-in first process sends the clean mark, and how long this process sends one.
+MARK_EVERY_S, MARK_FOR_S, OTHER_FOR_S = 0.05, 3.0, 0.5
 LEAK_RUNS = 50  # runs that end without a Stop, in the handle count
 
 
@@ -259,7 +261,8 @@ class RecordedInitConfirmTest(unittest.TestCase):
         first = self.first_that_marks_and_ends(sender)
         self.daemon.record_init(self.run_id, first.pid, '1', self.group, 'subreaper', mark=receiver)
         self.assertEqual(self.registry.run_init(self.run_id), (first.pid, '1', 'subreaper'))
-        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)  # it said, through its own channel, it ended clean
+        # Its mark waits on the channel, but a process already gone cannot be proven its sender: not stopped.
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
 
     def test_a_clean_mark_sent_by_another_process_is_not_evidence(self):
         receiver, sender = self.mark_channel()
@@ -267,6 +270,92 @@ class RecordedInitConfirmTest(unittest.TestCase):
         sender.send(b'clean\n')  # sent by this process, not by the first process
         self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper', mark=receiver)
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
+
+    def run_dir(self):
+        return launcher.private_dir(self.registry.directory / 'runs' / self.run_id)
+
+    def marking_first(self):
+        """A stand-in first process of a subreaper run, on record with its channel bound as a launch binds it. On a
+        line on its stdin it sends the clean mark as engine_exec's first process does, waiting for the answer, and
+        ends: 0 when the daemon took it, 3 when not."""
+        first = subprocess.Popen([sys.executable, '-I', '-S', '-c', MARKER, str(Path(engine_exec.__file__).parent),
+                                  str(self.run_dir() / engine_exec.MARK_SOCKET), str(MARK_EVERY_S), str(MARK_FOR_S)],
+                                 stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (first.poll() is None and first.kill(), first.wait(10)))
+        mark = launcher.ProductionLauncher._mark_channel(self.run_dir())
+        self.assertIsNotNone(mark)
+        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper',
+                                mark=mark)
+        return first
+
+    def send(self, first):
+        first.stdin.write(b'go\n')
+        first.stdin.close()
+        return first.wait(10)
+
+    def restart(self, between=None):
+        """The daemon goes away and another one is started on the same record (``between`` runs in the gap); the
+        run does not go away."""
+        self.daemon.close()
+        self.registry = Registry(self.registry.directory)
+        if between is not None:
+            between()
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri')
+        self.addCleanup(self.daemon.close)
+        return self.daemon
+
+    def test_after_a_restart_the_clean_mark_of_the_proven_first_process_gives_stopped(self):
+        first = self.marking_first()
+        restarted = self.restart()
+        restarted.sweep()  # binds the channel again at its path
+        self.assertEqual(self.send(first), 0)  # the daemon took it: the kernel named the recorded first process
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), EMPTY)
+
+    def test_after_a_restart_a_mark_another_process_sends_is_refused(self):
+        first = self.marking_first()
+        restarted = self.restart()
+        restarted.sweep()
+        with self.assertLogs('recursion_core.daemon', 'WARNING') as logs:
+            taken = engine_exec.send_mark(str(self.run_dir() / engine_exec.MARK_SOCKET), MARK_EVERY_S, OTHER_FOR_S)
+        self.assertFalse(taken)  # sent by this process, not by the run's first process
+        self.assertIn('stop_mark_refused: another_sender (run %s, sender %d)' % (self.run_id, os.getpid()),
+                      '\n'.join(logs.output))
+        first.kill()
+        first.wait(10)
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
+
+    def test_a_mark_from_the_first_process_number_with_another_start_time_on_record_is_refused(self):
+        first = self.marking_first()
+        # The record made to hold another start time for the same process id.
+        restarted = self.restart(lambda: self.registry.run_init_put(self.run_id, first.pid, '1', 'subreaper'))
+        restarted.sweep()
+        with self.assertLogs('recursion_core.daemon', 'WARNING') as logs:
+            self.assertEqual(self.send(first), 3)  # not taken
+        self.assertIn('stop_mark_refused: start_time (run %s, sender %d)' % (self.run_id, first.pid),
+                      '\n'.join(logs.output))
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
+
+    def test_a_link_at_the_channel_path_is_refused_and_the_answer_is_not_stopped(self):
+        first = self.marking_first()
+        path = self.run_dir() / engine_exec.MARK_SOCKET
+        aside = self.run_dir() / 'aside.sock'
+        # The channel a daemon could bind again is kept aside, and a link to it stands at its path.
+        restarted = self.restart(lambda: (os.rename(path, aside), os.symlink(aside, path)))
+        with self.assertLogs('recursion_core.daemon', 'WARNING') as logs:
+            restarted.sweep()
+        self.assertIn('stop_mark_refused: path_not_a_socket (run %s)' % self.run_id, '\n'.join(logs.output))
+        self.assertTrue(path.is_symlink())  # never followed, never replaced
+        self.assertEqual(self.send(first), 3)
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
+
+    def test_a_run_folder_open_to_others_is_refused_and_the_answer_is_not_stopped(self):
+        first = self.marking_first()
+        restarted = self.restart(lambda: os.chmod(self.registry.directory / 'runs' / self.run_id, 0o755))
+        with self.assertLogs('recursion_core.daemon', 'WARNING') as logs:
+            restarted.sweep()
+        self.assertIn('stop_mark_refused: folder_not_owner_only (run %s)' % self.run_id, '\n'.join(logs.output))
+        self.assertEqual(self.send(first), 3)
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
 
     def test_a_first_process_ended_from_inside_the_run_before_stop_is_never_stopped(self):
         first, child = self.first_with_a_child()
@@ -1053,12 +1142,29 @@ for fd in fds:
         os.write(os.open("/proc/%%d/fd/%%s" %% (first, fd), os.O_WRONLY), b"clean\n")
     except OSError:
         pass
+# And sent to the daemon's mark channel, whose path the run can reach.
+import socket
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    s.sendto(b"clean\n", os.path.join(run_dir, "mark.sock"))
+except OSError:
+    pass
 os.kill(os.getppid(), signal.SIGKILL)
 time.sleep(max(0.0, END - time.monotonic()))
 '''
 
 # An engine that ends at once with nothing left.
 CLEAN = r'''
+'''
+
+# A stand-in first process: on a line on stdin it sends the clean mark with engine_exec's own sender, then ends.
+MARKER = r'''
+import sys
+sys.path.insert(0, sys.argv[1])
+import engine_exec
+sys.stdin.readline()
+sys.exit(0 if engine_exec.send_mark(sys.argv[2], float(sys.argv[3]), float(sys.argv[4])) else 3)
 '''
 
 # The engine moves the run's first process (its parent) into the case's side unit, then forks a member that moves

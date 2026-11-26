@@ -97,18 +97,47 @@ if _dir:
     _tl = threading.local()  # the start this thread reported last, until the process it made is recorded
     _count = [0]  # the number of each start that makes a process, in this events file
     def _ident(pid):
-        """A process's identity in this run: its number and its start time (clock ticks after boot, field 22 of
-        /proc/<pid>/stat). A number is given again only after its process ended, and then with a later start
-        time, so two processes of one run never share both. [pid, None] when the start time cannot be read."""
+        """A process's identity in this run: its number and its start time (field 22 of /proc/<pid>/stat, clock ticks
+        after boot: hundredths of a second). It is read only where /proc shows this process's own process-number space
+        (the link /proc/self names os.getpid()) and from a file of that /proc: in a space other than the one /proc
+        shows, the number names another process. A number is given again only after its process ended; two processes
+        share number and start time only when it is given again within the same tick, which takes a process that may
+        set the number given next (root of its process-number space). [pid, None] when the start time cannot be read
+        so."""
         try:
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return [pid, None]
             with open("/proc/%d/stat" % pid, "rb") as fh:
+                if os.fstat(fh.fileno()).st_dev != os.stat("/proc").st_dev:
+                    return [pid, None]
                 return [pid, int(fh.read().rsplit(b")", 1)[1].split()[19])]
         except Exception:
             return [pid, None]
-    def _cmdline(pid):
-        """The command line a process runs (its first RECURSION_AUDIT_MAX_ARGS words), or None."""
+    def _space():
+        """What /proc shows this process, which the audit compares with what it shows the audit: [the device of /proc,
+        the link /proc/self/ns/pid (the process-number space), the link /proc/self/ns/time (the clock; None where the
+        system has none)]. None when the link /proc/self does not name os.getpid(): /proc shows another space."""
         try:
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return None
+            links = []
+            for name in ("pid", "time"):
+                try:
+                    links.append(os.readlink("/proc/self/ns/" + name))
+                except FileNotFoundError:
+                    links.append(None)
+            return [os.stat("/proc").st_dev] + links
+        except Exception:
+            return None
+    def _cmdline(pid):
+        """The command line a process runs (its first RECURSION_AUDIT_MAX_ARGS words), or None (also where /proc does
+        not show this process's own process-number space, as for _ident)."""
+        try:
+            if os.readlink("/proc/self") != str(os.getpid()):
+                return None
             with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                if os.fstat(fh.fileno()).st_dev != os.stat("/proc").st_dev:
+                    return None
                 words = fh.read().split(b"\x00")[:-1]
             return [w.decode("utf-8", "replace") for w in words[:_MAX_ARGS]]
         except Exception:
@@ -129,11 +158,11 @@ if _dir:
     _kind = _interpreter()
     _parent = os.getppid()
     # The load: its parent's number (the run tells the command from a child), this process's identity, its parent's
-    # identity and command line, its own command line, and the interpreter it runs in. A sub-interpreter's load is an
-    # event of its own: a sub-interpreter is not a process.
+    # identity and command line, its own command line, the interpreter it runs in, and what /proc shows it. A
+    # sub-interpreter's load is an event of its own: a sub-interpreter is not a process.
     _out.write(json.dumps(["hook.subinterpreter" if _kind == "sub" else "hook.start",
                            [_parent, _ident(os.getpid()), _ident(_parent), _cmdline(_parent),
-                            list(getattr(sys, "orig_argv", sys.argv)), _kind]]) + "\n")
+                            list(getattr(sys, "orig_argv", sys.argv)), _kind, _space()]]) + "\n")
     _once = set()
     def _plain(v):
         if isinstance(v, (str, int, float, bool)) or v is None:
@@ -328,7 +357,8 @@ if _dir:
         _tl.start = None
         try:
             _out = open(os.path.join(_dir, "events-%d.jsonl" % os.getpid()), "a", buffering=1, encoding="utf-8")
-            _out.write(json.dumps(["os.fork.child", [os.getppid(), _ident(os.getpid()), _ident(os.getppid())]]) + "\n")
+            _out.write(json.dumps(["os.fork.child", [os.getppid(), _ident(os.getpid()), _ident(os.getppid()),
+                                                     _space()]]) + "\n")
         except Exception:
             pass
     os.register_at_fork(after_in_child=_forked)
@@ -476,14 +506,16 @@ def _assignment(word):
     return name.isascii() and name.isidentifier()
 
 
-def _inner(argv, row):
+def _inner(argv, row, refused=None):
     """The program a launcher (env, unshare) starts, read by an exact grammar: the launcher's options (each
     exactly one of the option words of its row, with the values of those that take one), an optional
     '--', then for env only its assignments, then the program. None when it cannot be told: an option the
     row does not hold (an abbreviation of a long option, env's split-string option in any form), a word
     holding '=' before the program that is not an assignment of a plain name (env reads assignments after
-    '--' too), a program word that holds '=', or no program at all."""
-    options, value_options = row["options"], row["value_options"]
+    '--' too), a program word that holds '=', or no program at all. An option the row refuses (its refused
+    rows) is read like an option word, and (option, reason) is added to refused."""
+    no = row.get("refused", {})
+    options, value_options = set(row["options"]) | set(no), row["value_options"]
     is_env = os.path.basename(argv[0]) == "env"
     i = 1
     while i < len(argv):
@@ -495,6 +527,8 @@ def _inner(argv, row):
             word = a.split("=", 1)[0]
             if word not in options:
                 return None  # not an option word of the row: what the launcher makes of it is not told
+            if word in no and refused is not None:
+                refused.append((word, no[word]))
             i += 2 if (word in value_options and "=" not in a) else 1
             continue
         if a == "-" and is_env:
@@ -506,6 +540,8 @@ def _inner(argv, row):
             for k, letter in enumerate(letters):
                 if "-" + letter not in options:
                     return None  # a letter the row does not hold (env's -S among them): not told
+                if "-" + letter in no and refused is not None:
+                    refused.append(("-" + letter, no["-" + letter]))
                 if "-" + letter in value_options:  # it takes the rest of the group, or the next argument
                     step = 2 if k == len(letters) - 1 else 1
                     break
@@ -548,7 +584,10 @@ def _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems, 
                             f"looks at (RECURSION_AUDIT_MAX_ARGS): its arguments were not all looked at, so "
                             f"which program it starts cannot be told for sure: refused")
             return False
-        inner = _inner([prog] + argv[1:], launchers[name])
+        refused = []
+        inner = _inner([prog] + argv[1:], launchers[name], refused)
+        for opt, reason in refused:
+            problems.append(f"process {pid}: started {name!r} with the option {opt!r}: {reason}: refused")
         if not inner or depth > 8:
             problems.append(f"process {pid}: started {name!r}, which starts another program, and which one "
                             f"cannot be told from {argv!r}: refused")
@@ -659,12 +698,16 @@ def _identity(value, pid):
     return (pid, None)
 
 
-def read_processes(folder: Path):
+def read_processes(folder: Path, space=None):
     """The processes of the run that loaded the hook, keyed by identity (number, start time), each with what its
     events file holds for it, in order: its loads of the hook (each with its parent's identity and command line and
     its own command line) and its events, the hooked process it was forked from, and how many sub-interpreters
     loaded the hook in it. A number given again in the run begins another process in the same file, at its own
-    line hook.start or os.fork.child."""
+    line hook.start or os.fork.child. space, when given, is what /proc shows this audit (own_space()): a load or a
+    fork whose hook wrote that /proc showed it another process-number space ('other': the link /proc/self did not
+    name its number), or a space, a clock or a /proc other than this audit's ('foreign'), carries its number with no
+    start time, and its process is marked so ('space'). A record that names no space (one made by hand, as no load of
+    the hook is) is read as it stands."""
     procs = {}
     for path in sorted(folder.glob("events-*.jsonl")):
         pid = int(path.stem.split("-", 1)[1])
@@ -676,9 +719,17 @@ def read_processes(folder: Path):
             args = args if isinstance(args, list) else []
             if event in ("hook.start", "os.fork.child", "hook.subinterpreter"):
                 current = _identity(args[1] if len(args) > 1 else None, pid)
+                at = 3 if event == "os.fork.child" else 6
+                apart = None
+                if space is not None and len(args) > at and args[at] != space:
+                    apart = "other" if args[at] is None else "foreign"
+                    current = (current[0], None)
                 p = procs.setdefault(current, {"seq": [], "fork": None, "subs": 0})
+                if apart:
+                    p["space"] = apart
                 ppid = args[0] if args and isinstance(args[0], int) else None
                 parent = _identity(args[2] if len(args) > 2 else None, ppid)
+                parent = (parent[0], None) if apart else parent
                 if event == "hook.start":
                     p["seq"].append(("load", {"parent": parent, "parent_cmd": args[3] if len(args) > 3 else None,
                                               "argv": args[4] if len(args) > 4 and isinstance(args[4], list) else None,
@@ -717,8 +768,21 @@ def account(procs, me, command, own_argvs, allowed_programs=(), launchers=None, 
     for who, p in sorted(procs.items(), key=lambda kv: (kv[0][0], kv[0][1] if kv[0][1] is not None else -1)):
         subs += p["subs"]
         if who[1] is None:
-            problems.append(f"hook load in process {who[0]}: its number and start time could not be read, so no start "
-                            f"of this run can be matched to it and what it did cannot be vouched for")
+            argvs = [_words(item["argv"]) for kind, item in p["seq"] if kind == "load"]
+            where = f" ({argvs[0]})" if argvs else ""
+            if p.get("space") == "other":
+                problems.append(f"hook load in process {who[0]}{where}: a load of the hook in a process-number space "
+                                f"other than the one /proc shows: its identity could not be read (the link /proc/self "
+                                f"did not name its number, so a number read there is another process), so no start of "
+                                f"this run can be matched to it and what it did cannot be vouched for")
+            elif p.get("space") == "foreign":
+                problems.append(f"hook load in process {who[0]}{where}: a load of the hook in a process-number space, a "
+                                f"clock or a /proc other than this audit's: its identity could not be read as this audit "
+                                f"reads one, so no start of this run can be matched to it and what it did cannot be "
+                                f"vouched for")
+            else:
+                problems.append(f"hook load in process {who[0]}: its number and start time could not be read, so no "
+                                f"start of this run can be matched to it and what it did cannot be vouched for")
             continue
         if who not in hooked:
             problems.append(f"process {who[0]}: events were written for it with no load of the hook before them, by "
@@ -854,19 +918,31 @@ def account(procs, me, command, own_argvs, allowed_programs=(), launchers=None, 
     return problems, starts, loads, own, subs
 
 
-def identity_of(pid):
-    """A process's identity (its number and start time), read as the hook reads one (the hook's own function, taken
-    from its text); (pid, None) when the start time cannot be read."""
+def _hook_reads():
+    """The hook's own functions that read /proc (_ident and _space), taken from its text."""
     look = {"os": os}
     begin = HOOK.index("    def _ident(pid):")
     end = HOOK.index("    def _cmdline(pid):")
     exec(textwrap.dedent(HOOK[begin:end]), look)
-    return tuple(look["_ident"](pid))
+    return look
+
+
+def identity_of(pid):
+    """A process's identity (its number and start time), read as the hook reads one (the hook's own function, taken
+    from its text); (pid, None) when the start time cannot be read, or where /proc does not show this process's own
+    process-number space."""
+    return tuple(_hook_reads()["_ident"](pid))
 
 
 def own_identity():
     """This process's identity, read as the hook reads one."""
     return identity_of(os.getpid())
+
+
+def own_space():
+    """What /proc shows this audit, read as the hook reads it for its own process (the device of /proc and the links
+    of its process-number space and its clock); None when the link /proc/self does not name this process's number."""
+    return _hook_reads()["_space"]()
 
 
 def load_programs(root: Path = ROOT):
@@ -884,7 +960,9 @@ def load_launchers(root: Path = ROOT):
             rows = tomllib.load(fh).get("launcher", [])
     except OSError:
         return {}
-    return {row["name"]: {"options": set(row.get("options", [])), "value_options": set(row.get("value_options", []))}
+    return {row["name"]: {"options": set(row.get("options", [])), "value_options": set(row.get("value_options", [])),
+                          "refused": {opt: str(group.get("reason", "")) for group in row.get("refused", [])
+                                      for opt in group.get("options", [])}}
             for row in rows}
 
 
@@ -956,22 +1034,27 @@ def not_judged(root: Path = ROOT):
         return [f"tools/network_reach.py could not be loaded ({type(exc).__name__}: {exc})"]
 
 
-def still_running(pids, events_dir):
+def still_running(pids, events_dir, space=None):
     """The hooked processes that are still running (not ended, not a zombie) and are of this run: what they
     reach after the run is judged is not watched. A live process of the events set is told by its start time (field
     22 of /proc/<pid>/stat, which an exec does not change and which reads during an exec): it is of this run when the
     events folder holds that start time for its number (a load of the hook or a fork), and another process, given
     the number since, when the folder holds only other start times for it. Only where the folder holds no start time
     for the number at all is a live process dropped when its environment can be read and carries no folder setting
-    of the hook. One whose start time or environment cannot be read is taken as still running."""
-    known = {}
+    of the hook. One whose start time or environment cannot be read is taken as still running. A number whose every
+    load or fork was written where /proc showed another space (space, as for read_processes) is a number of that
+    space, not of this /proc: it is not looked up here (each such load is named by the account)."""
+    known, apart = {}, {}
     try:
-        for number, started in read_processes(Path(events_dir)):
+        for (number, started), p in read_processes(Path(events_dir), space).items():
             known.setdefault(number, set()).add(started)
+            apart.setdefault(number, set()).add(bool(p.get("space")))
     except Exception:  # the events cannot be read: each number is told by its environment, as below
-        known = {}
+        known, apart = {}, {}
     running = []
     for pid in sorted(pids):
+        if apart.get(pid) == {True}:
+            continue  # a number of another process-number space
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -1037,6 +1120,14 @@ def main(argv=None):
                   "here. Run the audit from a checkout of the product, then run again.")
             return 1
         allowed.extend(load_programs(ROOT))
+    space = own_space()
+    if space is None:
+        print(f"NOT PROVEN: nothing was run. Here /proc does not show this audit's own process-number space: the link "
+              f"/proc/self does not name its number ({os.getpid()}), so a number read in /proc would be another "
+              f"process, and no process of the run could be told by its number and start time. Run the audit where "
+              f"/proc is the one of its own process-number space (outside the space, or with a /proc mounted for it), "
+              f"then run again.")
+        return 1
     with tempfile.TemporaryDirectory(prefix="rc-audit-") as name:
         folder = Path(name)
         hook_dir = folder / "hook"
@@ -1067,7 +1158,10 @@ def main(argv=None):
             label = f"{os.path.basename(command[0])} (the command)"
             others[label] = others.get(label, 0) + 1
         problems = own + problems
-        running = still_running(pids, events_dir)
+        if own_space() != space:
+            problems.append(f"{os.getpid()} (this audit): what /proc shows this audit changed while the command ran, so "
+                            f"no process's number and start time read now can be told for sure")
+        running = still_running(pids, events_dir, space)
         if running:
             problems.append(f"{len(running)} hooked process(es) still running when the command ended (pid "
                             f"{', '.join(str(p) for p in running[:10])}): what they reach later is not watched")
@@ -1076,7 +1170,7 @@ def main(argv=None):
         # whose process's identity was not read, a process without a load of its own, and a load that no start
         # accounts for are each named: a sum that balances is no proof, nor are a parent and a command line.
         matched, starts, loads, own_count, subs = account(
-            read_processes(events_dir), me, started, own_argvs, allowed, launchers,
+            read_processes(events_dir, space), me, started, own_argvs, allowed, launchers,
             own_refused=any("does not load the audit hook" in line for line in own))
         problems.extend(matched)
         expected = starts + own_count

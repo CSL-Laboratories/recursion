@@ -43,11 +43,31 @@ reason = "Runs a stand-in under a cleared environment in the child_env tests. It
 
 [[launcher]]
 name = "unshare"
-options = ["-m", "--mount", "-u", "--uts", "-i", "--ipc", "-n", "--net", "-p", "--pid", "-U", "--user",
-           "-C", "--cgroup", "-T", "--time", "-f", "--fork", "-r", "--map-root-user", "-c", "--map-current-user",
+options = ["-m", "--mount", "-u", "--uts", "-i", "--ipc", "-n", "--net", "-U", "--user",
+           "-C", "--cgroup", "-f", "--fork", "-r", "--map-root-user", "-c", "--map-current-user",
            "--map-user", "--map-group", "--map-auto", "--map-users", "--map-groups", "--kill-child",
-           "--mount-proc", "--propagation", "--setgroups", "--keep-caps", "-R", "--root", "-w", "--wd",
-           "-S", "--setuid", "-G", "--setgid", "--monotonic", "--boottime"]
+           "--propagation", "--setgroups", "--keep-caps", "-w", "--wd",
+           "-S", "--setuid", "-G", "--setgid"]
 value_options = ["-S", "--setuid", "-G", "--setgid", "-R", "--root", "-w", "--wd", "--map-user", "--map-group",
                  "--map-users", "--map-groups", "--propagation", "--setgroups", "--monotonic", "--boottime"]
 reason = "Runs a Python child of the test in namespaces of its own (test_adv1_socket_cli_gui). Its options are those of util-linux 2.39; an option with an optional value takes it only after '='."
+
+# Options of unshare that a watched run may not use: each is read as an option word (with its value, where it takes
+# one) and the start is refused by it, named with its reason. The process number and start time by which the audit
+# tells one process from another are read from /proc: a process-number space, a /proc or a clock of the run's own
+# makes them name another process, or another start time.
+[[launcher.refused]]
+options = ["-p", "--pid"]
+reason = "it makes a process-number space of its own, in which the audit cannot tell one process from another"
+
+[[launcher.refused]]
+options = ["--mount-proc"]
+reason = "it mounts a /proc of its own, in which the audit cannot tell one process from another"
+
+[[launcher.refused]]
+options = ["-T", "--time", "--monotonic", "--boottime"]
+reason = "it makes a clock of its own, by which a process reads start times that are not this audit's, so the audit cannot tell one process from another"
+
+[[launcher.refused]]
+options = ["-R", "--root"]
+reason = "it changes the root folder, so the /proc a process reads is a folder the run chose, in which the audit cannot tell one process from another"

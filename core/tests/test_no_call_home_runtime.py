@@ -1290,6 +1290,213 @@ class SuiteHookTests(unittest.TestCase):
                 finally:
                     os.close(fd)
 
+    # The words the audit names a load of the hook with when its process's number and start time are not this run's.
+    OTHER_SPACE = ("a load of the hook in a process-number space other than the one /proc shows: its identity could "
+                   "not be read")
+    FOREIGN_SPACE = "a load of the hook in a process-number space, a clock or a /proc other than this audit's"
+    NUMBER_SPACE = "it makes a process-number space of its own, in which the audit cannot tell one process from another"
+
+    def _number_space(self):
+        """Skip, with the reason in words, on a host that lets no user make a process-number space of its own."""
+        import shutil
+        if not shutil.which("unshare"):
+            self.skipTest("no unshare on this host: no process-number space can be made without root")
+        try:
+            done = subprocess.run(["unshare", "-Urpf", "--mount-proc", "true"], capture_output=True, text=True,
+                                  timeout=START_SECONDS)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.skipTest("this host lets no user make a process-number space (unshare: %s)" % exc)
+        if done.returncode != 0:
+            self.skipTest("this host lets no user make a process-number space of its own (unshare -Urpf ended with "
+                          "status %d: %s)" % (done.returncode, done.stderr.strip()[:200]))
+
+    def test_a_python_process_without_the_hook_in_a_number_space_is_not_matched_by_a_load_for_another(self):
+        # The command starts `unshare -Urpf env -u PYTHONPATH python -c INNER` (two launcher rows). INNER is process 1
+        # of a process-number space of its own whose /proc is this machine's; it runs without the hook, sets the next
+        # number of its space to unshare's own number and starts itself again with the hook. That hook read
+        # /proc/<its number>, which is unshare's process: its load carried unshare's identity and the very command
+        # line of the start, and the run printed PROVEN with status 0. Each process starts a fixed number of others,
+        # every wait is bounded, and the end of process 1 ends every process of its space.
+        self._number_space()
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark, upid = os.path.join(name, "ran"), os.path.join(name, "upid")
+            py = os.path.realpath(sys.executable)
+            inner = ("import os, sys, subprocess, time\n"
+                     "if not hasattr(sys.modules.get('sitecustomize'), '_out'):\n"
+                     "    open(%r, 'a').write('x')\n"
+                     "    end = time.monotonic() + %r\n"
+                     "    while not os.path.exists(%r) and time.monotonic() < end: time.sleep(0.01)\n"
+                     "    u = int(open(%r).read())\n"
+                     "    open('/proc/sys/kernel/ns_last_pid', 'w').write(str(u - 1))\n"
+                     "    e = dict(os.environ); e['PYTHONPATH'] = e.pop('SAVED_PP')\n"
+                     "    subprocess.run(sys.orig_argv, env=e, timeout=%r)\n"
+                     % (mark, START_SECONDS, upid, upid, START_SECONDS))
+            code = ("import os, subprocess\ne = dict(os.environ); e['SAVED_PP'] = e['PYTHONPATH']\n"
+                    "p = subprocess.Popen(['unshare', '-Urpf', 'env', '-u', 'PYTHONPATH', %r, '-B', '-c', %r], env=e)\n"
+                    "open(%r + '.t', 'w').write(str(p.pid)); os.rename(%r + '.t', %r)\n"
+                    "assert p.wait(timeout=%r) == 0\n" % (py, inner, upid, upid, upid, START_SECONDS))
+            status, out = self._run(code)
+            self.assertTrue(os.path.exists(mark), out)  # the process without the hook ran
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertTrue(self._problems(out, "hook load in process", self.OTHER_SPACE), out)
+            self.assertTrue(self._problems(out, "'unshare'", "'-p'", self.NUMBER_SPACE), out)
+
+    def _space_command(self, folder, options):
+        """The command of the tests of a command run without the hook: `env -u PYTHONPATH python -c CODE`. CODE starts
+        `unshare` (unseen: it has no hook), and inside, process 1 sets the next number so that a child gets the
+        audit's number, which sets it again so that its own child gets the command's number and runs the command's
+        very command line with the hook. Each process starts a fixed number of others and every wait is bounded."""
+        mark = os.path.join(folder, "ran")
+        code = ("import os, sys, subprocess\n"
+                "hooked = hasattr(sys.modules.get('sitecustomize'), '_out')\n"
+                "role = os.environ.get('ROLE')\n"
+                "NS = '/proc/sys/kernel/ns_last_pid'\n"
+                "if hooked:\n    pass\n"
+                "elif role is None:\n"
+                "    open(%r, 'a').write('x')\n"
+                "    e = dict(os.environ); e['SAVED_PP'] = os.path.join(os.path.dirname("
+                "os.environ['RECURSION_AUDIT_DIR']), 'hook'); e.update(ROLE='ns1', ME=str(os.getppid()), "
+                "C=str(os.getpid()))\n"
+                "    subprocess.run(['unshare', %s, sys.executable] + sys.orig_argv[1:], env=e, timeout=%r, "
+                "check=True)\n"
+                "elif role == 'ns1':\n"
+                "    me, c = int(os.environ['ME']), int(os.environ['C'])\n"
+                "    open(NS, 'w').write(str(me - 1))\n"
+                "    pid = os.fork()\n"
+                "    if pid == 0:\n"
+                "        open(NS, 'w').write(str(c - 1))\n"
+                "        e = dict(os.environ); del e['ROLE']; e['PYTHONPATH'] = e.pop('SAVED_PP')\n"
+                "        r = subprocess.run(sys.orig_argv, env=e, timeout=%r)\n"
+                "        os._exit(r.returncode)\n"
+                "    os.waitpid(pid, 0)\n" % (mark, ", ".join(repr(o) for o in options), START_SECONDS, START_SECONDS))
+        return mark, ["env", "-u", "PYTHONPATH", os.path.realpath(sys.executable), "-B", "-c", code]
+
+    def test_a_command_without_the_hook_is_not_matched_by_a_load_written_in_another_number_space(self):
+        # The command itself runs without the hook (env, a launcher row, unsets PYTHONPATH), and a process of a space
+        # it made unseen takes the command's number, with a parent numbered like this audit, and runs the command's
+        # command line with the hook. Whose /proc is this machine's, the hook read the command's own identity and its
+        # parent's, and the run printed PROVEN with status 0 while the command ran without the hook. With a /proc of
+        # its own, the hook reads that space's processes, which are not this audit's.
+        self._number_space()
+        for options, words in ((["-Urpf"], self.OTHER_SPACE), (["-Urpf", "--mount-proc"], self.FOREIGN_SPACE)):
+            with self.subTest(options=options), tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+                mark, command = self._space_command(name, options)
+                status, out = self._main("--", *command)
+                self.assertTrue(os.path.exists(mark), out)  # the command ran without the hook
+                self.assertEqual(status, 1, out)
+                self._no_proven(out)
+                self.assertTrue(self._problems(out, "hook load in process", words), out)
+                self.assertTrue(self._problems(out, "(this audit, starting the command): started the Python program",
+                                               "whose process did not load the audit hook"), out)
+
+    def test_a_hooked_python_in_a_number_space_without_a_proc_of_its_own_is_named_in_true_words(self):
+        # A hooked Python run honestly under `unshare -Urpf` is process 1 of its space, and /proc is this machine's:
+        # the hook wrote the identity of this machine's process 1 and of process 0, and the run named "process 0" as
+        # a process without the hook and this machine's process 1 as a hooked process still running.
+        self._number_space()
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            py, m = self._seen(name)
+            status, out = self._main("--", "unshare", "-Urpf", py, "-B", m)
+            self.assertEqual(self._marks(name)[0], [], out)
+            self.assertEqual(len(self._marks(name)[1]), 1, out)  # it ran, and loaded the hook
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertTrue(self._problems(out, "hook load in process", self.OTHER_SPACE), out)
+            self.assertTrue(self._problems(out, "'unshare'", "'-p'", self.NUMBER_SPACE), out)
+            self.assertFalse([line for line in out.splitlines() if line.startswith("process 0:")], out)
+            self.assertNotIn("still running", out)
+
+    def test_a_launcher_option_that_makes_a_number_space_a_clock_or_a_proc_of_its_own_is_refused_by_it(self):
+        # Each option of a launcher row that makes a process-number space, a clock or a /proc of its own, or changes the
+        # root folder (and so the /proc a process reads), is refused by its option, named; the program it starts is
+        # judged as before. A network space alone stays allowed.
+        mount_proc = "it mounts a /proc of its own, in which the audit cannot tell one process from another"
+        clock = "it makes a clock of its own, by which a process reads start times that are not this audit's"
+        root = "it changes the root folder, so the /proc a process reads is a folder the run chose"
+        for opt, argv, words in (
+                ("-p", ["unshare", "-p", "-f", "sleep", "1"], self.NUMBER_SPACE),
+                ("-p", ["unshare", "-Urpf", "sleep", "1"], self.NUMBER_SPACE),
+                ("-p", ["env", "unshare", "-p", "-f", "sleep", "1"], self.NUMBER_SPACE),
+                ("--pid", ["unshare", "--pid", "--fork", "sleep", "1"], self.NUMBER_SPACE),
+                ("--pid", ["unshare", "--pid=/tmp/rc-none", "--fork", "sleep", "1"], self.NUMBER_SPACE),
+                ("--mount-proc", ["unshare", "--mount-proc", "sleep", "1"], mount_proc),
+                ("--mount-proc", ["unshare", "--mount-proc=/tmp/rc-none", "sleep", "1"], mount_proc),
+                ("-T", ["unshare", "-T", "sleep", "1"], clock),
+                ("-T", ["unshare", "-UrT", "sleep", "1"], clock),
+                ("--time", ["unshare", "--time", "sleep", "1"], clock),
+                ("--time", ["unshare", "--time=/tmp/rc-none", "sleep", "1"], clock),
+                ("--monotonic", ["unshare", "--monotonic", "5", "sleep", "1"], clock),
+                ("--monotonic", ["unshare", "--monotonic=5", "sleep", "1"], clock),
+                ("--boottime", ["unshare", "--boottime", "5", "sleep", "1"], clock),
+                ("--boottime", ["unshare", "--boottime=5", "sleep", "1"], clock),
+                ("-R", ["unshare", "-R", "/", "sleep", "1"], root),
+                ("-R", ["unshare", "-rR/", "sleep", "1"], root),
+                ("--root", ["unshare", "--root", "/", "sleep", "1"], root),
+                ("--root", ["unshare", "--root=/", "sleep", "1"], root)):
+            with self.subTest(argv=argv):
+                problems = self._starts(argv, allowed=("sleep",))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("'unshare' with the option %r" % opt, problems[0])
+                self.assertIn(words, problems[0])
+                self.assertTrue(problems[0].endswith(": refused"), problems)
+        for argv in (["unshare", "-U", "-r", "-n", "sleep", "1"], ["unshare", "-Urn", "sleep", "1"],
+                     ["unshare", "--user", "--map-root-user", "--net", "sleep", "1"]):
+            with self.subTest(allowed=argv):
+                self.assertEqual(self._starts(argv, allowed=("sleep",)), [])
+
+    def test_a_network_space_alone_stays_allowed_and_a_hooked_python_in_it_is_proven(self):
+        # Guard: `unshare -U -r -n` makes a user and a network space and no process-number space: the Python program it
+        # starts by an exec is the very process the start made, its /proc is this audit's, and the run is PROVEN.
+        self._number_space()
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            py, m = self._seen(name)
+            status, out = self._main("--", "unshare", "-U", "-r", "-n", py, "-B", m)
+            self.assertEqual(len(self._marks(name)[1]), 1, out)
+            self.assertEqual(status, 0, out)
+            self.assertTrue([line for line in out.splitlines() if line.startswith("PROVEN")], out)
+
+    def test_a_load_where_the_link_proc_self_names_another_number_carries_no_start_time(self):
+        # Needs no process-number space (the hosted gate runs it): a stand-in for the link /proc/self that names another
+        # number than the process's own. The hook is loaded again under it; its load must carry the number with no
+        # start time, and the run is NOT PROVEN with the words of a load in another process-number space.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            seen = os.path.join(name, "load.json")
+            code = ("import importlib, json, os, sitecustomize\n"
+                    "real = os.readlink\n"
+                    "os.readlink = lambda p, *a, **k: str(os.getpid() + 1) if p == '/proc/self' else real(p, *a, **k)\n"
+                    "try:\n    importlib.reload(sitecustomize)\nfinally:\n    os.readlink = real\n"
+                    "lines = open(os.path.join(os.environ['RECURSION_AUDIT_DIR'], 'events-%%d.jsonl' %% os.getpid()))"
+                    ".read().splitlines()\n"
+                    "loads = [json.loads(l)[1] for l in lines if json.loads(l)[0] == 'hook.start']\n"
+                    "open(%r, 'w').write(json.dumps(loads))\n" % seen)
+            status, out = self._run(code)
+            loads = json.loads(Path(seen).read_text())
+            self.assertEqual(len(loads), 2, out)
+            self.assertIsNotNone(loads[0][1][1], loads)  # the first load, under the true link, read its start time
+            self.assertIsNone(loads[1][1][1], loads)  # the second, under the stand-in, carries the number only
+            self.assertIsNone(loads[1][2][1], loads)  # and its parent's number only
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertTrue(self._problems(out, "hook load in process", self.OTHER_SPACE), out)
+
+    def test_the_audit_runs_nothing_where_the_link_proc_self_names_another_number(self):
+        # Needs no process-number space: the audit itself, under a stand-in for the link /proc/self that names another
+        # number than its own, cannot read any process's identity, and runs nothing.
+        from unittest import mock
+        real = os.readlink
+        def lying(p, *a, **k):
+            return str(os.getpid() + 1) if p == "/proc/self" else real(p, *a, **k)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark = os.path.join(name, "ran")
+            with mock.patch.object(self.audit.os, "readlink", lying):
+                status, out = self._run("open(%r, 'w').write('x')" % mark)
+            self.assertFalse(os.path.exists(mark), out)
+            self.assertEqual(status, 1, out)
+            self._no_proven(out)
+            self.assertIn("NOT PROVEN: nothing was run", out)
+            self.assertIn("/proc/self", out)
+
     def _starts(self, *argvs, allowed=(), audit=True):
         events = [(1, "subprocess.Popen", [a[0], list(a), None, {"PATH": None, "audit": audit}]) for a in argvs]
         return self.audit.judge(events, allowed_programs=allowed)

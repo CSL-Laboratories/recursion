@@ -3887,8 +3887,9 @@ def property_failures(text: str) -> list[str]:
 
 
 def check_inputs():
-    """The 246 inputs of the last check of these scripts: early ends,
-    white space, allowed forms as cover, authorities, joins."""
+    """246 distinct inputs: early ends, white space, allowed forms as cover,
+    authorities, joins, and a sign-in in the repository part of a pull
+    request's URL."""
     user, password, token = GATE_SECRETS
     host = "https://h.example"
     signed = f"https://{user}:{password}@b.example/y"
@@ -3923,7 +3924,7 @@ def check_inputs():
         f"https://{user}:{password}\\u0040h.example/x", f"https://{user}:{password}&#64;h.example/x",
         f"https://{user}:{password}\uff20h.example/x", f"https://{token}@h.example/x",
         f"https://{user}:zz/pass42@h.example/x", f"https://{user}:zz?pass42@h.example/x",
-        f"https://{user}:zz#pass42@h.example/x", f"https://{user}:zz\npass42@h.example/x",
+        f"https://{user}:zz#pass42@h.example/x", f"https://github.com/o/r:{password}@h/pull/1",
         f"https://{user}:zz\rpass42@h.example/x", f"HTTPS://{user}:{password}@h.example/x",
         f"HtTp://{user}:{password}@h.example/x", f"ftp://{user}:{password}@h.example/x",
         f"ssh://{user}:{password}@h.example/x", f"git+ssh://{user}:{password}@h.example/x",
@@ -4041,6 +4042,34 @@ SHAPELESS_WORDS = [
 class LastGateTests(unittest.TestCase):
     """What leaves the script is decided by the shape of what is shown."""
 
+    def test_thread_ids_of_the_form_github_gives_stay_as_they_are(self) -> None:
+        # Ids taken from the fixtures of this file; the longest has 21
+        # characters, and one ends in a hyphen.
+        ids = ("PRRT_kwDOTuH3ps6sojN-", "PRRT_kwDOTuH3ps6tVW2j", "PRRT_stale", "PRRT_1")
+        threads = [thread(tid=tid, line=100 + n) for n, tid in enumerate(ids)]
+        p = pull(threads=threads)
+        text = mod.linear_description(p, [(t, "stuck-human") for t in threads], cfg())
+        rows = [line for line in text.splitlines() if line.startswith("- [")]
+        self.assertEqual(len(rows), len(ids))
+        for row, tid in zip(rows, ids):
+            self.assertTrue(row.startswith("- [ ] "), row)
+            self.assertTrue(row.endswith(f" — `stuck-human` <!-- thread:{tid} -->"), row)
+        ticked = text.replace("- [ ] ", "- [x] ")
+        self.assertEqual(mod.parse_checked_thread_ids(ticked), set(ids))
+        again = mod.linear_description(p, [(t, "stuck-human") for t in threads], cfg(), previous=ticked)
+        self.assertEqual(again, ticked)
+
+    def test_a_sign_in_in_the_repository_part_of_a_pull_url_is_hidden(self) -> None:
+        signed = replace(pull(number=1), url=f"https://github.com/o/r:{GATE_PASSWORD}@h/pull/1")
+        title = mod.linear_title(signed)
+        marker = mod.rollup_marker(signed)
+        text = mod.linear_description(signed, [], cfg())
+        for shown in (title, marker, text):
+            self.assertNotIn(GATE_PASSWORD, shown)
+        self.assertRegex(title, "^Stuck PR threads: " + GATE_MARK_RE + "#1$")
+        self.assertRegex(marker, "^<!-- stuck-pr-threads:" + GATE_MARK_RE + "#1 -->$")
+        self.assertTrue(text.startswith(marker + "\n"), text[:80])
+
     def test_the_property_knows_its_shapes(self) -> None:
         for word in SHAPED_WORDS:
             with self.subTest(word=word):
@@ -4096,6 +4125,7 @@ class LastGateTests(unittest.TestCase):
     def test_the_check_inputs_through_every_road(self) -> None:
         given = list(check_inputs())
         self.assertEqual(len(given), CHECK_INPUT_COUNT)
+        self.assertEqual(len(set(given)), CHECK_INPUT_COUNT)
         failures = {text: property_failures(text) for text in given}
         broken = {text: found[:3] for text, found in failures.items() if found}
         self.assertEqual(broken, {})

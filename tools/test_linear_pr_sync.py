@@ -1660,8 +1660,9 @@ def property_failures(text: str) -> list[str]:
 
 
 def check_inputs():
-    """The 246 inputs of the last check of these scripts: early ends,
-    white space, allowed forms as cover, authorities, joins."""
+    """246 distinct inputs: early ends, white space, allowed forms as cover,
+    authorities, joins, and a sign-in in the repository part of a pull
+    request's URL."""
     user, password, token = GATE_SECRETS
     host = "https://h.example"
     signed = f"https://{user}:{password}@b.example/y"
@@ -1696,7 +1697,7 @@ def check_inputs():
         f"https://{user}:{password}\\u0040h.example/x", f"https://{user}:{password}&#64;h.example/x",
         f"https://{user}:{password}\uff20h.example/x", f"https://{token}@h.example/x",
         f"https://{user}:zz/pass42@h.example/x", f"https://{user}:zz?pass42@h.example/x",
-        f"https://{user}:zz#pass42@h.example/x", f"https://{user}:zz\npass42@h.example/x",
+        f"https://{user}:zz#pass42@h.example/x", f"https://github.com/o/r:{password}@h/pull/1",
         f"https://{user}:zz\rpass42@h.example/x", f"HTTPS://{user}:{password}@h.example/x",
         f"HtTp://{user}:{password}@h.example/x", f"ftp://{user}:{password}@h.example/x",
         f"ssh://{user}:{password}@h.example/x", f"git+ssh://{user}:{password}@h.example/x",
@@ -1869,6 +1870,7 @@ class LastGateTests(unittest.TestCase):
     def test_the_check_inputs_through_every_road(self) -> None:
         given = list(check_inputs())
         self.assertEqual(len(given), CHECK_INPUT_COUNT)
+        self.assertEqual(len(set(given)), CHECK_INPUT_COUNT)
         failures = {text: property_failures(text) for text in given}
         broken = {text: found[:3] for text, found in failures.items() if found}
         self.assertEqual(broken, {})

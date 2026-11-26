@@ -893,6 +893,7 @@ class Daemon:
         """
         with self.lock:
             self._open()
+            self._let_go_of_ended_inits()
             if self.registry.get(run_id).stop_requested:
                 self._hold_tree(run_id)  # while the first process lives, what it adopted since
             self._reconcile(self.registry.get(run_id), cgroup=cgroup)
@@ -924,6 +925,16 @@ class Daemon:
                 clear = self.init_cleared(run_id, cgroup)
             return clear
 
+    def _let_go_of_ended_inits(self):
+        """Close the pidfd of every first process that has ended. Under the lock.
+
+        A run that ends without a Stop never reaches the confirm step, so its handle is let go here, on
+        the next launch or look. A later Stop reads the record again by pid and start time.
+        """
+        for run_id, fd in list(self._inits.items()):
+            if select.select([fd], [], [], 0)[0]:
+                os.close(self._inits.pop(run_id))
+
     def record_init(self, run_id, pid, start, cgroup, kind='pidns'):
         """Put the first process of a run on record and hold a pidfd of it.
 
@@ -934,6 +945,7 @@ class Daemon:
         """
         with self.lock:
             self._open()
+            self._let_go_of_ended_inits()
             try:
                 fd = os.pidfd_open(pid)
             except ProcessLookupError:
@@ -1248,6 +1260,10 @@ class Daemon:
         """Close the registry after in-flight calls finish. Never stops run units."""
         with self.lock:
             self.closed = True
+            for fd in list(self._inits.values()) + [fd for held in self._trees.values() for fd in held.values()]:
+                os.close(fd)
+            self._inits.clear()
+            self._trees.clear()
             self.registry.close()
 
 

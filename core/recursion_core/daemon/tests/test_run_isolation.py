@@ -28,6 +28,18 @@ from recursion_core.routes import contract
 # the process count and lifetime of each live unit.
 STANDIN_LIFE_S = 60
 FAKE_KILL_WAIT_S = 0.5
+LEAK_RUNS = 50  # runs that end without a Stop, in the handle count
+
+
+def open_pidfds():
+    """How many pidfds this process holds."""
+    count = 0
+    for fd in os.listdir('/proc/self/fd'):
+        try:
+            count += os.readlink(f'/proc/self/fd/{fd}') == 'anon_inode:[pidfd]'
+        except OSError:
+            pass  # the listing's own descriptor, already let go
+    return count
 TASKS_MAX = 16
 UNIT_LIFE_S = 90
 LIVE = os.environ.get('RECURSION_RUN_ISOLATION_CELLS') == '1'
@@ -158,6 +170,24 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper')
         self.assertEqual(self.registry.run_init(self.run_id), (self.init.pid, '1', 'subreaper'))
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+
+    def test_runs_that_end_without_a_stop_hold_no_handle(self):
+        before = open_pidfds()
+        for n in range(LEAK_RUNS):
+            first = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+            self.daemon.record_init('run-leak%d' % n, first.pid, daemon_module.proc_start(first.pid), self.group,
+                                    'subreaper')
+            first.kill()  # the run ends on its own; no Stop comes
+            first.wait(10)
+        self.daemon.reconcile(self.run_id)
+        self.assertEqual(open_pidfds(), before)
+
+    def test_close_lets_go_of_every_handle(self):
+        before = open_pidfds()
+        self.record()
+        self.assertEqual(open_pidfds(), before + 1)
+        self.daemon.close()
+        self.assertEqual(open_pidfds(), before)
 
     def test_an_init_is_put_on_record_only_alive_with_its_start_time_and_inside_the_unit(self):
         with self.assertRaises(OSError):

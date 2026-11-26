@@ -111,7 +111,8 @@ are unaffected:
   sweep and fence, until a Stop brings the path or the record gains it. A launch
   that never started a unit waits there too: nothing durable tells the two apart yet.
   `run.stop` answers `stopped` only after the path it names read absent or empty in
-  the same call, whatever the row says. A scripted observation that the unit ended, or a listener that is
+  the same call, and the run's first process and what it holds are gone (see Limits for
+  what Stop does not see), whatever the row says. A scripted observation that the unit ended, or a listener that is
   still alive, is not `terminated`. A read of `cgroup.procs` or `/proc/<pid>/stat`
   that fails with anything other than ENOENT or ESRCH is unknown, not an empty
   cgroup and not a dead process, and is not `terminated`. A run with a recorded
@@ -133,8 +134,15 @@ Workload checkpoint and restart after reboot is not implemented.
 
 ## Limits
 
-- Same uid: a run can call `systemd-run --user`, or write another `cgroup.procs`
-  it owns, and leave its unit's cgroup subtree. The escaped process is unseen.
+- Same uid: a run can ask the user's service manager to start a unit (`systemd-run
+  --user`, or a raw call on the user's message bus). That process is not part of the run
+  under either value of run isolation: Stop does not end it and answers `stopped` while it
+  lives. This is a known open gap, kept in view by live tests marked as such in
+  `tests/test_run_isolation.py`. A run can also write another `cgroup.procs` it owns:
+  under `namespaces` the kernel refuses the move out of the unit; under `unit_only` (the
+  shipped default) the move is allowed, and Stop ends the moved process while it is in
+  the tree of the run's first process (a child subreaper), but misses one moved out after
+  Stop last looked while that process lived, or after the run ended its own first process.
   A process that is still in a descendant cgroup, including one the run created
   because the unit has `Delegate=yes`, is inside the subtree: it is not that gap,
   and it blocks `terminated`. An unfinished walk of the subtree is `unknown`,
@@ -188,13 +196,16 @@ survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and s
   (`engine_user.SPAWN_PATH`). Its environment is what `child_env.build_child_env` accepts
   from the adapter's environment (route-owned HOME under
   `$XDG_STATE_HOME/recursion/homes/<engine>`); it reaches the engine through a FIFO and
-  `engine_exec.py`, never through argv or a unit property. stdout and stderr are files in
+  `engine_exec.py`, never through argv or a unit property. engine_exec stays the unit's main
+  process and starts the run's first process, which starts the engine (run isolation, in
+  `launcher.py`). stdout and stderr are files in
   `$XDG_STATE_HOME/recursion/runs/<run id>/`, so a dead daemon never gives the engine a
   broken pipe; stdin is a FIFO.
 - **Stop.** Units carry `KillSignal=SIGINT`, `TimeoutStopSec=2s`, `KillMode=control-group`,
   so `systemctl --user stop` is the #916 procedure. `run.stop` records the Stop intent,
   stops the unit and answers `stopped` only after the cgroup path it names read absent or
-  empty in the same call (see "Behaviour"); anything else is `pending` with a reason. A
+  empty in the same call and the run's first process and what it holds are gone (see
+  "Behaviour" and "Limits"); anything else is `pending` with a reason. A
   deadline or protocol error fences the run the same way.
 - **Restart.** After the startup sweep, `DaemonControl.reconcile` finishes any Stop the
   registry recorded but the control record did not, records the cgroup of a launch the

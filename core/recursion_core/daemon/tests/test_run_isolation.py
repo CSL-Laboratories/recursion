@@ -1,10 +1,16 @@
-"""Stop never answers 'stopped' while a process the run started lives (run isolation).
+"""Stop answers 'stopped' only once what the run started and Stop can follow is gone (run isolation).
+
+What it cannot follow is named: under 'unit_only' a process moved out of the unit after Stop last looked
+while the first process lived; under both values a process the run asked the person's service manager or
+message bus to start (live cases marked as a known open gap).
 
 The fake cases run on every Linux host. The live cases start real transient units in the
 running ``systemd --user`` manager and run only where ``RECURSION_RUN_ISOLATION_CELLS=1``.
 Every process a case starts is its own, bounded and ended by the case.
 """
+import ast
 import errno
+import inspect
 import json
 import os
 from pathlib import Path
@@ -14,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest import mock
@@ -253,12 +260,82 @@ class RunIsolationSettingTest(unittest.TestCase):
         built = launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state')
         self.assertEqual(built.run_isolation, launcher.RUN_ISOLATION)
         self.assertEqual(launcher.run_isolation_status('unit_only'),
-                         {'run_isolation': 'unit_only', 'words': 'Stop cannot see a process that leaves the run'})
-        self.assertEqual(launcher.run_isolation_status('namespaces')['words'], None)
+                         {'run_isolation': 'unit_only', 'words': launcher.UNIT_ONLY_WORDS + ' ' + launcher.BUS_GAP_WORDS})
+        self.assertEqual(launcher.run_isolation_status('namespaces'),
+                         {'run_isolation': 'namespaces', 'words': launcher.NAMESPACES_WORDS + ' ' + launcher.BUS_GAP_WORDS})
         words = launcher.run_isolation_words('user', 'EPERM')
         for part in ('refused to create the user namespace (EPERM)', 'run isolation setting "namespaces"',
-                     'allow unprivileged user namespaces', '"unit_only"', 'Stop cannot see a process that leaves the run'):
+                     'allow unprivileged user namespaces', '"unit_only"', 'Stop can miss a process the run moves out of its unit'):
             self.assertIn(part, words)
+
+
+def calls(function):
+    """The names ``function`` calls in its own source, each with the line of its first call (read by ast)."""
+    found = {}
+    for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(function)))):
+        if isinstance(node, ast.Call):
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', None)
+            if name is not None and (name not in found or node.lineno < found[name]):
+                found[name] = node.lineno
+    return found
+
+
+# Each sentence of Stop's status words that carries a promise, the value of the row it is shown under, and the
+# code that keeps it: (function, the names it must call, in that order).
+PROMISES = (
+    ('namespaces', 'no process the run starts can leave its unit',
+     ((engine_exec.run_first, ('enter_namespaces',)), (engine_exec.enter_namespaces, ('unshare',)))),
+    ('namespaces', 'Stop answers stopped only after every one of them has ended',
+     ((launcher.UnitKillTree.confirm, ('cgroup_clear',)), (Daemon.cgroup_clear, ('_walk_cgroups', 'init_cleared')))),
+    ('unit_only', 'Stop ends what the run started that it can follow, also outside its unit',
+     ((engine_exec._first, ('become_subreaper',)), (Daemon.stop, ('_hold_tree', '_reconcile')),
+      (Daemon.init_cleared, ('_hold_tree', '_tree_cleared')))),
+)
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'the first process is Linux')
+class StopWordsTest(unittest.TestCase):
+    """What a person reads about Stop: each promise is pinned to the code path that keeps it."""
+
+    def test_each_promise_of_the_status_words_is_kept_by_its_code_path(self):
+        for value, promise, paths in PROMISES:
+            with self.subTest(promise=promise):
+                self.assertIn(promise, launcher.run_isolation_status(value)['words'])
+                for function, names in paths:
+                    found = calls(function)
+                    for name in names:
+                        self.assertIn(name, found, '%s no longer calls %s' % (function.__qualname__, name))
+                    lines = [found[name] for name in names]
+                    self.assertEqual(lines, sorted(lines), '%s calls %s out of order' % (function.__qualname__, names))
+        # The cgroup namespace keeps the run in its unit; the pid namespace ends every process of the run with it.
+        self.assertLessEqual({'user', 'cgroup', 'pid'}, {name for name, _ in engine_exec.NAMESPACES})
+
+    def test_every_value_says_what_stop_does_not_end_and_what_to_do(self):
+        for value in launcher.RUN_ISOLATION_VALUES:
+            with self.subTest(value=value):
+                self.assertIn(launcher.BUS_GAP_WORDS, launcher.run_isolation_status(value)['words'])
+        for part in ('systemd-run --user', 'message bus', 'keeps running after Stop answers stopped',
+                     'systemctl --user stop'):
+            self.assertIn(part, launcher.BUS_GAP_WORDS)
+        unit_only = launcher.run_isolation_status('unit_only')['words']
+        for part in ('It can miss a process the run moved out of its unit', 'set run isolation to "namespaces"'):
+            self.assertIn(part, unit_only)
+        self.assertNotIn('can miss', launcher.run_isolation_status('namespaces')['words'])
+
+    def test_a_refusal_names_what_the_host_refused_and_the_way_on(self):
+        named = {
+            'subreaper': "first process the adopter of the run's orphans (prctl PR_SET_CHILD_SUBREAPER, EPERM)",
+            'first': 'first process ended before it was ready',
+            'namespaces': 'the four namespaces together',
+            'mnt': "mount the run's own /proc",
+            'pid': 'refused to create the pid namespace (EPERM)',
+        }
+        for what, part in named.items():
+            with self.subTest(what=what):
+                words = launcher.run_isolation_words(what, 'EPERM')
+                self.assertIn(part, words)
+                self.assertNotIn('%s namespace' % what if what != 'pid' else 'no such words', words)
+                self.assertIn('To go on', words)
 
 
 STANDIN = r'''

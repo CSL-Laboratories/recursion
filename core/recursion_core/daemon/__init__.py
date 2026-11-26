@@ -920,8 +920,9 @@ class Daemon:
                 return None  # the walk kills what it finds: never without a recorded Stop
             clear = self._walk_cgroups(run, [cgroup])
             if clear is True:
-                # A process the run started may have been moved out of the unit by something outside
-                # the run. It still belongs to the run's pid namespace, which ends with its init.
+                # A process the run started may be outside the unit: under 'namespaces' moved there by
+                # something outside the run, and still in the run's pid namespace, which ends with its
+                # first process; under 'unit_only' moved by the run itself, and held from that process's tree.
                 clear = self.init_cleared(run_id, cgroup)
             return clear
 
@@ -1055,14 +1056,17 @@ class Daemon:
         return True, fd
 
     def init_cleared(self, run_id, cgroup):
-        """Is the run's recorded init gone? Raises KeyError for an unknown id.
+        """Is the run's recorded first process gone, with what it holds? KeyError for an unknown id.
 
-        True: it has none on record (a run started without namespaces of its own), or it is gone, and
-        with it every process of its pid namespace. False: it is alive inside ``cgroup`` (the init
-        cannot leave the run's cgroup namespace). None: that cannot be told.
+        True: it has none on record (a run launched without a first process of the product's own),
+        or it is gone, and for a 'pidns' first process every process of its pid namespace with it;
+        for a 'subreaper' one, only under a recorded Stop and once every member of its tree held
+        under that Stop is gone too. False: it is alive inside ``cgroup`` (a 'pidns' first process
+        cannot leave the run's cgroup namespace). None: that cannot be told (a 'subreaper' first
+        process alive outside ``cgroup``, a member that could not be ended, an unreadable entry).
 
-        Under a recorded Stop a live init is the run's own: it is ended through its pidfd, and read
-        again until it is gone or the recorded kill wait (``recorded_kill_wait_s``) runs out.
+        Under a recorded Stop a live first process is the run's own: it is ended through its pidfd,
+        and read again until it is gone or the recorded kill wait (``recorded_kill_wait_s``) runs out.
         """
         with self.lock:
             self._open()

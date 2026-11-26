@@ -8,6 +8,7 @@ manager's environment: only the names the child-environment policy
 
 In both shapes this process stays the unit's main process and starts one child, the run's
 first process, which starts the engine as its own child and adopts every orphan of the run.
+Run by hand, with no ``REPORT_FIFO`` beside the environment FIFO, it execs the engine itself.
 This process exits with the engine's own status the moment the engine ends; the first
 process stays while the run has members, as the engine's leftovers did before, and the
 daemon holds what that first process holds. It tells the daemon the first process's pid and
@@ -18,8 +19,10 @@ person's run isolation setting):
 * a plain header (``unit_only``, the shipped default): the first process is the kernel's
   child subreaper of the run, so every orphan of the run becomes its child wherever its
   cgroup is. At Stop the daemon walks that tree before the unit is stopped and ends every
-  member of it, also one that moved out of the unit. The run can still move a process out
-  of the unit and end the first process itself: then what was moved is out of sight;
+  member of it, also one that moved out of the unit. What Stop can miss here: a process the
+  run moves out of the unit after the daemon last walked the tree while the first process
+  lived, and anything the run moves out after it ended its own first process (the same user
+  can);
 * a header that starts with ``ISOLATED_MARK`` (``namespaces``): this process moves into a
   user namespace that maps only its own uid and gid, a mount namespace, a cgroup namespace
   rooted at the unit's own cgroup and a pid namespace, and the first process is pid 1 of the
@@ -29,7 +32,8 @@ person's run isolation setting):
 
 In neither shape does Stop reach a process that the run asked another service of the
 person (the user's service manager, over the user's message bus) to start: that process is
-not the run's descendant.
+not the run's descendant, and it lives on while Stop answers stopped (a known open gap, said
+in the status of the setting).
 
 The environment is never an argument or a unit property, so a credential in it is not
 visible in ``/proc/<pid>/cmdline`` or ``systemctl show``. This file imports only the
@@ -295,8 +299,9 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
         refusal = enter_namespaces(unshare, probe)
         if refusal is not None:
             os.write(report, b'refused %s %s\n' % (refusal[0].encode(), refusal[1].encode()))
-            sys.stderr.write('recursion engine_exec: launch refused: run isolation: this host refused the %s '
-                             'namespace (%s)\n' % refusal)
+            which = 'the four namespaces together' if refusal[0] == 'namespaces' else 'the %s namespace' % refusal[0]
+            sys.stderr.write('recursion engine_exec: launch refused: run isolation: this host refused %s (%s)\n'
+                             % (which, refusal[1]))
             os._exit(127)
     go_r, go_w = os.pipe()
     ready_r, ready_w = os.pipe()

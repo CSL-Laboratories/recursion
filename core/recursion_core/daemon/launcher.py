@@ -72,30 +72,69 @@ _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123
 # The person's run isolation setting. It becomes a row of the person's one settings file; until that file
 # is at the base this one value is the row's shipped default. It guards what Stop can see, so it is the
 # person's alone: never a plugin's, a project file's or a run's, and it is shown in status.
-#   'namespaces': engine_exec starts the run in namespaces of its own (user, mount, cgroup, pid) under an
-#                 init of its own, so no process of the run can leave the unit and none outlives Stop;
-#   'unit_only':  the launch as before; Stop cannot see a process that leaves the run.
+#   'namespaces': engine_exec starts the run in namespaces of its own (user, mount, cgroup, pid) under a
+#                 first process of its own (pid 1 of the run): the kernel refuses a move of the run's
+#                 processes out of the unit, and Stop ends every descendant of the run wherever its cgroup is;
+#   'unit_only':  no namespace; the first process is the run's child subreaper, and Stop ends every member of
+#                 its tree it saw, also outside the unit (UNIT_ONLY_WORDS says what it can miss).
+# In neither value does Stop end a process that the run asked the person's service manager or message bus to
+# start: it is not a descendant of the run (BUS_GAP_WORDS, a known open gap).
 # The row ships 'unit_only' at this commit: the test harnesses that stand in for a unit with a bare child
 # process (and end only that child) launch through this default. Moving it to 'namespaces' is a point to
 # settle.
 RUN_ISOLATION = 'unit_only'
 RUN_ISOLATION_VALUES = ('namespaces', 'unit_only')
 RUN_ISOLATION_UNAVAILABLE = 'run_isolation_unavailable'
-UNIT_ONLY_WORDS = 'Stop cannot see a process that leaves the run'
+# What status shows for each value of the row: what Stop does, what it does not, and what the person can do.
+NAMESPACES_WORDS = ('Run isolation "namespaces": no process the run starts can leave its unit, and Stop answers '
+                    'stopped only after every one of them has ended.')
+UNIT_ONLY_GAP = ('Stop can miss a process the run moves out of its unit after Stop last looked while the run\'s '
+                 'first process lived, and anything the run moves out after it ended its own first process')
+UNIT_ONLY_WORDS = ('Run isolation "unit_only": Stop ends what the run started that it can follow, also outside its '
+                   'unit, before it answers stopped. It can miss a process the run moved out of its unit after Stop '
+                   'last looked while the run\'s first process lived, and anything the run moved out after it ended '
+                   'its own first process. To take that gap away, set run isolation to "namespaces".')
+BUS_GAP_WORDS = ('In either value, Stop does not end a process the run asked your service manager to start '
+                 '(systemd-run --user, or a call on your user message bus): it is not part of the run and keeps '
+                 'running after Stop answers stopped. End it yourself with systemctl --user stop and its unit name.')
+# What a refusal names, by the word engine_exec reports (the frame's word is part of the protocol).
+_REFUSED = {
+    'user': 'to create the user namespace',
+    'cgroup': 'to create the cgroup namespace',
+    'pid': 'to create the pid namespace',
+    'mnt': "to create the mount namespace, or to mount the run's own /proc in it",
+    'namespaces': 'to create the four namespaces together (each one alone was allowed)',
+}
 _TOKEN = re.compile(r'[A-Za-z0-9_]{1,32}')
 
 
 def run_isolation_status(value=None):
-    """The row as status shows it: its value, and under 'unit_only' what that costs."""
+    """The row as status shows it: its value, what Stop does under it, and what Stop does not end."""
     value = RUN_ISOLATION if value is None else value
-    return {'run_isolation': value, 'words': UNIT_ONLY_WORDS if value == 'unit_only' else None}
+    words = NAMESPACES_WORDS if value == 'namespaces' else UNIT_ONLY_WORDS
+    return {'run_isolation': value, 'words': words + ' ' + BUS_GAP_WORDS}
 
 
-def run_isolation_words(namespace, error):
-    """What a person reads when the host refused a namespace the 'namespaces' value needs."""
-    return (f'The engine was not started: this host refused to create the {namespace} namespace ({error}) '
-            f'that the run isolation setting "namespaces" needs. To go on, either allow unprivileged user '
-            f'namespaces on this host, or set run isolation to "unit_only", which means {UNIT_ONLY_WORDS}.')
+def run_isolation_words(what, error):
+    """What a person reads when the host refused what the run isolation setting needs.
+
+    ``what`` is the word engine_exec reported: a namespace of the 'namespaces' value, 'subreaper' (the
+    'unit_only' value's first process), or 'first' (the first process ended before it was ready).
+    """
+    if what == 'subreaper':
+        return (f"The engine was not started: this host refused to make the run's first process the adopter of "
+                f"the run's orphans (prctl PR_SET_CHILD_SUBREAPER, {error}), which the run isolation setting "
+                f'"unit_only" needs so that Stop can end what the run started outside its unit. To go on, set run '
+                f'isolation to "namespaces" where this host allows unprivileged user namespaces, or find what '
+                f'forbids that call for your user (a seccomp filter or a security module).')
+    if what == 'first':
+        return ("The engine was not started: the run's first process ended before it was ready, so Stop could not "
+                'have followed what the run started. To go on, start the run again; if it is refused again, try '
+                'the other value of the run isolation setting ("namespaces" or "unit_only").')
+    refused = _REFUSED.get(what, f'part of what run isolation needs ({what})')
+    return (f'The engine was not started: this host refused {refused} ({error}), which the run isolation '
+            f'setting "namespaces" needs. To go on, either allow unprivileged user namespaces on this host, or set '
+            f'run isolation to "unit_only", under which {UNIT_ONLY_GAP}.')
 
 _current = threading.local()
 
@@ -636,12 +675,17 @@ class UnitKillTree:
 
     def confirm(self, cgroup, timeout_s):
         """``EMPTY`` only when the run's row is ``terminated``, ``cgroup`` itself, walked in this
-        call, is absent or empty, and the run's init (when it has one on record) is gone.
+        call, is absent or empty, and the run's first process (when it has one on record) is gone,
+        with every member of its tree the daemon holds.
 
-        The kernel ends every process of a run's pid namespace before its init is gone, wherever
-        their cgroups are, so a gone init attests that nothing the run started still lives. An init
-        that is still alive is ended through its pidfd and read again (``Daemon.cgroup_clear``, which
-        asks ``Daemon.init_cleared``).
+        Under run isolation 'namespaces' the kernel ends every process of the run's pid namespace
+        before its first process is gone, wherever their cgroups are, so a gone first process
+        attests that no descendant of the run still lives. Under 'unit_only' the daemon holds what
+        it saw of the first process's tree and ends each member still alive. A first process that is
+        still alive is ended through its pidfd and read again (``Daemon.cgroup_clear``, which asks
+        ``Daemon.init_cleared``). In neither value is a process that the run asked the person's
+        service manager or message bus to start a descendant of the run: it is not seen here and may
+        live on after ``EMPTY`` (a known open gap, ``BUS_GAP_WORDS``).
 
         The row alone is not enough. It ends on what was seen of the unit and of the cgroup on the
         control record, and a sweep or a fence can end it for a run whose record carries no cgroup
@@ -655,7 +699,7 @@ class UnitKillTree:
             if run.state == 'terminated':
                 clear = self._daemon.cgroup_clear(run_id, cgroup)
                 if clear is True:
-                    return EMPTY  # attested: the unit ended, and this cgroup read absent or empty just now
+                    return EMPTY  # attested: the unit ended, this cgroup read absent or empty and the first process is gone
             if run.state == 'lost_reboot':
                 return UNKNOWN  # nothing saw the tree end; the registry does not call that terminated
             if self._clock() >= deadline:

@@ -769,14 +769,14 @@ SHOWN_TABLE = (
     ("https://h.example/u/bob@mail.example", "https://h.example/u/bob@mail.example"),
     (
         "https://h.example/p?state=open&access_token=fake123&page=2&per_page=10",
-        "https://h.example/p?state=open&access_token=<hidden>&page=2&per_page=10",
+        "https://h.example/p?state=open&<hidden>&page=2&per_page=10",
     ),
     ("https://h.example/p?fake-bare-value", "https://h.example/p?<hidden>"),
     ("https://h.example/p#fake-fragment", "https://h.example/p#<hidden>"),
     ("https://made-up-user:fake@[::1]:8080/x", "https://<sign-in hidden>@[::1]:8080/x"),
     (
         "see https://made-up-user:fake@a.example/x and https://b.example/y?k=fake9",
-        "see https://<sign-in hidden>@a.example/x and https://b.example/y?k=<hidden>",
+        "see https://<sign-in hidden>@a.example/x and https://b.example/y?<hidden>",
     ),
     ("no address here: bob@example.com is 100% done", "no address here: bob@example.com is 100% done"),
     ("https://made-up-user:fake://more@h.example/x", "https://<sign-in hidden>@h.example/x"),
@@ -903,6 +903,336 @@ class ShownFormTests(unittest.TestCase):
         built = query_keys_built(SCRIPT, OTHER_SCRIPT)
         self.assertTrue(built)
         self.assertEqual(built, set(mod.SHOWN_QUERY_KEYS))
+
+
+# Made-up values for the joined-URL, query and generated tests; none is real.
+MADE_UP_USER = "madeupuser"
+MADE_UP_PASSWORD = "fakepw9"
+MADE_UP_TOKEN = "faketok7"
+MADE_UP_SECRETS = (MADE_UP_USER, MADE_UP_PASSWORD, MADE_UP_TOKEN)
+SIGNED_PATH = "https://madeupuser:fakepw9@b.example/"
+SIGNED_PATH_SHOWN = "https://<sign-in hidden>@b.example/"
+SIGNED_BARE = "https://madeupuser:fakepw9@b.example"
+SIGNED_BARE_SHOWN = "https://<sign-in hidden>@b.example"
+# Each way one URL can follow another with no space between them.
+URL_JOINERS = (
+    "", ",", ";", '"', "'", "(", ")", "[", "]", "{", "}", "<", ">", "|", "\n", "\\n",
+)
+JOINED_INPUTS = (
+    '{"a":"https://h.example/x","b":"https://madeupuser:fakepw9@h2.example/y"}',
+    "https://a.example/x,https://madeupuser:fakepw9@b.example/",
+    "(https://a.example/x)(https://madeupuser:fakepw9@b.example/)",
+    '{"a":"https://h.example/x?page=1","b":"https://madeupuser:fakepw9@h2.example/y"}',
+)
+JOINED_TABLE = (
+    (
+        '{"a":"https://h.example/x","b":"https://madeupuser:fakepw9@h2.example/y"}',
+        '{"a":"https://h.example/x","b":"https://<sign-in hidden>@h2.example/y"}',
+    ),
+    (
+        "https://a.example/x,https://madeupuser:fakepw9@b.example/",
+        "https://a.example/x,https://<sign-in hidden>@b.example/",
+    ),
+    (
+        "(https://a.example/x)(https://madeupuser:fakepw9@b.example/)",
+        "(https://a.example/x)(https://<sign-in hidden>@b.example/)",
+    ),
+    (
+        '{"a":"https://h.example/x?page=1","b":"https://madeupuser:fakepw9@h2.example/y"}',
+        '{"a":"https://h.example/x?page=1","b":"https://<sign-in hidden>@h2.example/y"}',
+    ),
+    (
+        '{"a":"https://h.example","b":"https://madeupuser:fakepw9@h2.example/y"}',
+        '{"a":"https://h.example","b":"https://<sign-in hidden>@h2.example/y"}',
+    ),
+    (
+        "[https://a.example/x][https://madeupuser:fakepw9@b.example/]",
+        "[https://a.example/x][https://<sign-in hidden>@b.example/]",
+    ),
+    (
+        "{https://a.example/x}{https://madeupuser:fakepw9@b.example/}",
+        "{https://a.example/x}{https://<sign-in hidden>@b.example/}",
+    ),
+    (
+        "<https://a.example/x><https://madeupuser:fakepw9@b.example/>",
+        "<https://a.example/x><https://<sign-in hidden>@b.example/>",
+    ),
+    (
+        "'https://a.example/x','https://madeupuser:fakepw9@b.example/'",
+        "'https://a.example/x','https://<sign-in hidden>@b.example/'",
+    ),
+    (
+        "(https://a.example/x?page=1)(https://madeupuser:fakepw9@b.example/)",
+        "(https://a.example/x?page=1)(https://<sign-in hidden>@b.example/)",
+    ),
+    (
+        "'https://a.example/x?page=1','https://madeupuser:fakepw9@b.example/'",
+        "'https://a.example/x?page=1','https://<sign-in hidden>@b.example/'",
+    ),
+    ("see https://h.example/wiki/A_(b)?k=faketok7 now", "see https://h.example/wiki/A_(b)?<hidden> now"),
+    (
+        "https://a.example/x?page=1;https://madeupuser:fakepw9@b.example/",
+        "https://a.example/x?page=1;<hidden>",
+    ),
+    (
+        "https://b.example/y?state=open;faketok7https://a.example",
+        "https://b.example/y?state=open;<hidden>",
+    ),
+    (
+        "https://a.example/x?q=faketok7https://madeupuser:fakepw9@b.example/",
+        "https://a.example/x?<hidden>",
+    ),
+)
+QUERY_TABLE = (
+    (
+        "https://h.example/p?page=2;access_token=fakepw9",
+        "https://h.example/p?page=2;<hidden>",
+    ),
+    (
+        "https://h.example/p?page=2&amp;access_token=fakepw9",
+        "https://h.example/p?page=2&<hidden>;<hidden>",
+    ),
+    ("https://h.example/p?page=2;fakepw9", "https://h.example/p?page=2;<hidden>"),
+    ("https://h.example/p?page=2=fakepw9", "https://h.example/p?page=<hidden>"),
+    ("https://h.example/p?page=2%3Bfakepw9", "https://h.example/p?page=<hidden>"),
+    ("https://h.example/p?page=2%26access_token%3Dfakepw9", "https://h.example/p?page=<hidden>"),
+    ("https://h.example/p?per_page=access_token", "https://h.example/p?per_page=<hidden>"),
+    ("https://h.example/p?page=fakepw9", "https://h.example/p?page=<hidden>"),
+    ("https://h.example/p?state=closed", "https://h.example/p?state=<hidden>"),
+    ("https://h.example/p?state=fakepw9", "https://h.example/p?state=<hidden>"),
+    ("https://h.example/p?Page=2", "https://h.example/p?<hidden>"),
+    (
+        "https://h.example/p?state=open;per_page=100&page=3",
+        "https://h.example/p?state=open;per_page=100&page=3",
+    ),
+    ("https://h.example/p?page=", "https://h.example/p?page="),
+    ("https://h.example/p?pa%67e=2", "https://h.example/p?<hidden>"),
+    ("https://h.example/p?faketok7=", "https://h.example/p?<hidden>"),
+    ("https://h.example/p?state=open;faketok7=https://a.example", "https://h.example/p?state=open;<hidden>"),
+    (
+        "https://b.example/y?state=open;faketok7https://a.example/x?page=1",
+        "https://b.example/y?state=open;<hidden>",
+    ),
+)
+FRAGMENT_TABLE = (
+    (
+        "https://github.com/o/r/pull/1#discussion_r4298169520",
+        "https://github.com/o/r/pull/1#discussion_r4298169520",
+    ),
+    ("https://github.com/o/r/pull/1#discussion_r", "https://github.com/o/r/pull/1#<hidden>"),
+    ("https://github.com/o/r/pull/1#discussion_r12x", "https://github.com/o/r/pull/1#<hidden>"),
+    (
+        "https://github.com/o/r/pull/1#discussion_r1;access_token=fakepw9",
+        "https://github.com/o/r/pull/1#<hidden>",
+    ),
+    ("https://github.com/o/r/pull/1#access_token=fakepw9", "https://github.com/o/r/pull/1#<hidden>"),
+    ("https://github.com/o/r/pull/1#Discussion_r1", "https://github.com/o/r/pull/1#<hidden>"),
+)
+
+
+def query_values_built(*paths: Path) -> list[tuple[str, str | None]]:
+    """(key, value) of every query member the scripts build from GITHUB_API or LINEAR_API.
+
+    The value is the literal text the script writes, or None when the script
+    writes a formatted value there.
+    """
+    import ast
+    import re as _re
+
+    found: list[tuple[str, str | None]] = []
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            names = {
+                part.value.id
+                for part in node.values
+                if isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name)
+            }
+            if not names & {"GITHUB_API", "LINEAR_API"}:
+                continue
+            for index, part in enumerate(node.values):
+                if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+                    continue
+                for member in _re.finditer(r"[?&]([A-Za-z_][A-Za-z0-9_]*)=([^&]*)", part.value):
+                    key, value = member.group(1), member.group(2)
+                    formatted = (
+                        member.end() == len(part.value)
+                        and not value
+                        and index + 1 < len(node.values)
+                        and isinstance(node.values[index + 1], ast.FormattedValue)
+                    )
+                    found.append((key, None if formatted else value))
+    return found
+
+
+def leak_inputs():
+    """Texts with a made-up sign-in or token at every position among other URLs.
+
+    Each URL that carries one stands first, in the middle and last among one,
+    two, three or ten URLs, joined by each joining text, each URL inside each
+    kind of bracket or quote. The passwords hold none of '/', '?', '#' or a
+    line break, which end an authority by the rule.
+    """
+    user, password, token = MADE_UP_SECRETS
+    neighbours = (
+        "https://a.example/x",
+        "https://a.example",
+        "https://a.example/x?page=1",
+        "https://github.com/o/r/pull/1#discussion_r12",
+        "HTTP://A.EXAMPLE/X",
+    )
+    carriers = (
+        f"https://{user}:{password}@b.example/y",
+        f"https://{user}@b.example",
+        f"https://{user}:{password}@b.example",
+        f"https://b.example/y?page=2&access_token={token}",
+        f"https://b.example/y?page=2;access_token={token}",
+        f"https://b.example/y?state=open;{token}",
+        f"https://b.example/y#access_token={token}",
+        f"HTTPS://{user}:{password}@B.EXAMPLE/y?per_page={token}#f",
+        f"https://{user}:{password}!$&'()*+,;=@b.example/y",
+        f"https://b.example/y?page=2&{token}=1",
+    )
+    joiners = URL_JOINERS + (" ", '","', "','", "),(", '\\"', "&", "=", "%20")
+    wraps = (("", ""), ("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"), ('"', '"'), ("'", "'"), ("`", "`"))
+    for joiner in joiners:
+        for left, right in wraps:
+            for carrier in carriers:
+                for count in (1, 2, 3, 10):
+                    for at in sorted({0, count // 2, count - 1}):
+                        urls = [neighbours[(at + i) % len(neighbours)] for i in range(count)]
+                        urls[at] = carrier
+                        yield joiner.join(left + url + right for url in urls)
+
+
+def query_leak_inputs():
+    """Query strings built from every pair of separator and key, the made-up token in each place."""
+    token = MADE_UP_TOKEN
+    keys = ("page", "per_page", "state", "access_token", "token", "Page", "pa%67e", "")
+    good = {"page": "2", "per_page": "100", "state": "open"}
+    separators = ("&", ";", "&amp;", "&#38;", "%26", "&&", ";;", "&;")
+    for separator in separators:
+        for first in keys:
+            one = good.get(first, "1")
+            yield f"https://h.example/p?{first}={token}"
+            yield f"https://h.example/p?{first}={one}{separator}{token}"
+            yield f"https://h.example/p?{first}={one}{separator}{token}="
+            yield f"https://h.example/p?{token}={one}{separator}{first}={one}"
+            for second in keys:
+                two = good.get(second, "1")
+                yield f"https://h.example/p?{first}={one}{separator}{second}={token}"
+                yield f"https://h.example/p?{first}={token}{separator}{second}={two}"
+                yield f"https://h.example/p?{first}={one}{separator}{token}{separator}{second}={two}"
+                yield f"https://h.example/p?{first}={one}{separator}{second}={two}#{token}"
+
+
+def road_outputs(text: str) -> dict[str, str]:
+    """What each road by which text leaves linear_pr_sync.py makes of the text."""
+    outputs: dict[str, str] = {}
+
+    def raised(call) -> str:
+        try:
+            call()
+        except Exception as exc:  # every road raises; its text is what leaves
+            return str(exc)
+        return ""
+
+    def http_error(req: Request, timeout: float = 0):
+        raise HTTPError(req.full_url, 401, "nope", hdrs=None, fp=BytesIO(text.encode("utf-8")))  # type: ignore[arg-type]
+
+    answer = json.dumps({"errors": [{"message": text}]}).encode("utf-8")
+    outputs["refusal"] = raised(lambda: mod.GitHubClient(cfg())._request(text))
+    outputs["github body"] = raised(
+        lambda: mod.GitHubClient(cfg(), opener=http_error)._request("https://api.github.com/repos/a/b/pulls/1")
+    )
+    outputs["linear body"] = raised(
+        lambda: mod.LinearClient(cfg(), opener=http_error).graphql("query { viewer { id } }")
+    )
+    outputs["linear errors"] = raised(
+        lambda: mod.LinearClient(cfg(), opener=lambda req, timeout=0: _Answer(answer)).graphql("query { viewer { id } }")
+    )
+    for name, printer in (("notice", mod.notice), ("log", mod.log), ("stopped", lambda t: mod.stopped(RuntimeError(t)))):
+        out = StringIO()
+        with redirect_stdout(out):
+            printer(text)
+        outputs[name] = out.getvalue()
+    outputs["comment"] = mod.comment_body(pull(url=text), cfg())
+    return outputs
+
+
+class JoinedUrlAndQueryTests(unittest.TestCase):
+    """Every URL in a text loses its sign-in however URLs are joined, and an
+    allowed query key shows only a value of the form the scripts write."""
+
+    def test_joined_url_table(self) -> None:
+        for given, shown in JOINED_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), shown)
+                self.assertEqual(mod.shown_text(shown), shown)
+
+    def test_each_joiner_between_two_urls(self) -> None:
+        for joiner in URL_JOINERS:
+            with self.subTest(joiner=joiner):
+                given = "https://a.example/x" + joiner + SIGNED_PATH
+                self.assertEqual(mod.shown_text(given), "https://a.example/x" + joiner + SIGNED_PATH_SHOWN)
+                given = SIGNED_BARE + joiner + "https://a.example/x"
+                self.assertEqual(mod.shown_text(given), SIGNED_BARE_SHOWN + joiner + "https://a.example/x")
+
+    def test_three_and_ten_urls_with_the_sign_in_last(self) -> None:
+        for count in (3, 10):
+            for joiner in ("", ",", "|", "\\n"):
+                with self.subTest(count=count, joiner=joiner):
+                    urls = [f"https://a{i}.example/x" for i in range(count - 1)]
+                    given = joiner.join(urls + [SIGNED_PATH])
+                    self.assertEqual(mod.shown_text(given), joiner.join(urls + [SIGNED_PATH_SHOWN]))
+
+    def test_query_table(self) -> None:
+        for given, shown in QUERY_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), shown)
+                self.assertEqual(mod.shown_text(shown), shown)
+
+    def test_fragment_table(self) -> None:
+        for given, shown in FRAGMENT_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), shown)
+                self.assertEqual(mod.shown_text(shown), shown)
+
+    def test_shown_query_values_are_the_forms_the_scripts_write(self) -> None:
+        self.assertEqual(
+            {key: shape.pattern for key, shape in mod.SHOWN_QUERY_VALUES.items()},
+            {"page": "[0-9]+", "per_page": "[0-9]+", "state": "open"},
+        )
+        built = query_values_built(SCRIPT, OTHER_SCRIPT)
+        self.assertIn(("state", "open"), built)
+        for key, value in built:
+            with self.subTest(key=key, value=value):
+                if value is None:
+                    self.assertIn(key, {"page", "per_page"})
+                else:
+                    self.assertTrue(mod.SHOWN_QUERY_VALUES[key].fullmatch(value))
+
+    def test_joined_urls_through_every_road(self) -> None:
+        for given in JOINED_INPUTS:
+            for road, text in road_outputs(given).items():
+                with self.subTest(road=road, given=given):
+                    for secret in MADE_UP_SECRETS:
+                        self.assertNotIn(secret, text)
+                    self.assertIn("<sign-in hidden>", text)
+
+    def test_generated_inputs_never_show_a_made_up_secret(self) -> None:
+        leaks: list[tuple[str, str]] = []
+        count = 0
+        for given in list(leak_inputs()) + list(query_leak_inputs()):
+            count += 1
+            outputs = road_outputs(given)
+            outputs["shown_text"] = mod.shown_text(given)
+            for road, text in outputs.items():
+                if any(secret in text for secret in MADE_UP_SECRETS):
+                    leaks.append((road, given))
+        self.assertGreater(count, 5000)
+        self.assertEqual(leaks[:5], [], f"{len(leaks)} leaks")
 
 
 if __name__ == "__main__":

@@ -63,9 +63,19 @@ FORBIDDEN_GITHUB_PATH = re.compile(
 # posted to GitHub or Linear) passes the URLs it carries through shown_text.
 SIGN_IN_HIDDEN = "<sign-in hidden>"
 VALUE_HIDDEN = "<hidden>"
-# The query keys these two scripts put into their own URLs. The value of every
-# other query member is hidden; a new key stays hidden until it is added here.
-SHOWN_QUERY_KEYS = frozenset({"page", "per_page", "state"})
+# The query keys these two scripts put into their own URLs, each with the exact
+# shape of the values the scripts write for it. Any other value of these keys
+# is hidden, and every other query member is hidden whole, key and all; a new
+# key stays hidden until it is added here.
+SHOWN_QUERY_VALUES = {
+    "page": re.compile(r"[0-9]+"),
+    "per_page": re.compile(r"[0-9]+"),
+    "state": re.compile(r"open"),
+}
+SHOWN_QUERY_KEYS = frozenset(SHOWN_QUERY_VALUES)
+# The one fragment shown as it is: the anchor of a review comment, which the
+# thread links these scripts post carry. Every other fragment is hidden.
+SHOWN_FRAGMENT_RE = re.compile(r"discussion_r[0-9]+")
 REFUSED_URL_WORDS = "refusing a URL whose host is not api.github.com:"
 # A URL starts after a scheme and '://', or after REFUSED_URL_WORDS (what
 # follows those words is an authority, with or without a scheme before it).
@@ -73,17 +83,34 @@ SHOWN_URL_START_RE = re.compile(
     re.escape(REFUSED_URL_WORDS) + r" (?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?"
     r"|[A-Za-z][A-Za-z0-9+.-]*://"
 )
+# Characters that never stand in a URL: a URL's path, query and fragment end
+# at the first of them.
+_NEVER_IN_URL = frozenset('"<>\\^`{|}')
+# Characters that join one URL to the next in a text: a scheme right after one
+# of them starts a new URL, even inside the authority of the URL before.
+_URL_JOINERS = frozenset("\"'(),;<>[]\\^`{|}")
+_SCHEME_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_SCHEME_CHARS = _SCHEME_LETTERS | frozenset("0123456789+.-")
 
 
 def shown_text(text: str) -> str:
     """Return the text as it may leave the run.
 
-    Every URL in it loses its sign-in: its authority runs from its start to the
-    first '/', '?' or '#' or the end of the line (a '://' inside it does not end
-    it, since a password may hold one), and everything up to the LAST '@' of
-    the authority becomes SIGN_IN_HIDDEN. The value of every query member whose
-    key is not in SHOWN_QUERY_KEYS becomes VALUE_HIDDEN, and so does a
-    fragment. A text with no URL comes back unchanged.
+    Every URL in it loses its sign-in, however URLs are joined. Its authority
+    runs from its start to the first '/', '?' or '#', a line break, or a new
+    URL that starts after a joining character (a '://' inside it does not end
+    it otherwise, since a password may hold one), and everything up to the
+    LAST '@' of the authority becomes SIGN_IN_HIDDEN. Its path, query and
+    fragment end at white space, a character that never stands in a URL, a
+    closing bracket it did not open, its own opening quote, or the start of
+    the next URL in its path (a URL that starts inside a query or a fragment
+    is part of the value there, since its scheme may hold the end of that
+    value). A query member is shown only when its key is in
+    SHOWN_QUERY_VALUES and its value has that key's exact shape ('&' and ';'
+    both part members); any other value of such a key becomes VALUE_HIDDEN,
+    every other member becomes VALUE_HIDDEN whole, key and all (a token can
+    stand where a key stands), and so does a fragment other than
+    SHOWN_FRAGMENT_RE. A text with no URL comes back unchanged.
     """
     text = str(text)
     out: list[str] = []
@@ -94,17 +121,7 @@ def shown_text(text: str) -> str:
             break
         start = match.end()
         out.append(text[pos:start])
-        end = start
-        while end < len(text):
-            char = text[end]
-            if char in "?#\r\n":
-                break
-            if char == "/":
-                if end > start and text[end - 1] == ":" and text.startswith("/", end + 1):
-                    end += 2
-                    continue
-                break
-            end += 1
+        end = _authority_end(text, start)
         host = start
         at = text.rfind("@", start, end)
         if at >= 0:
@@ -117,13 +134,62 @@ def shown_text(text: str) -> str:
         if stop < end:
             pos = stop
             continue
-        tail = end
-        while tail < len(text) and not text[tail].isspace():
-            tail += 1
+        tail = _rest_end(text, end, match.start())
         out.append(_shown_rest(text[end:tail]))
         pos = tail
     out.append(text[pos:])
     return "".join(out)
+
+
+def _authority_end(text: str, start: int) -> int:
+    """Where the authority that begins at start ends."""
+    end = start
+    while end < len(text):
+        char = text[end]
+        if char in "?#\r\n":
+            break
+        if char == "/":
+            if end > start and text[end - 1] == ":" and text.startswith("/", end + 1):
+                scheme = end - 1
+                while scheme > start and text[scheme - 1] in _SCHEME_CHARS:
+                    scheme -= 1
+                if (
+                    start < scheme < end - 1
+                    and text[scheme] in _SCHEME_LETTERS
+                    and (text[scheme - 1] in _URL_JOINERS or text[scheme - 1].isspace())
+                ):
+                    return scheme
+                end += 2
+                continue
+            break
+        end += 1
+    return end
+
+
+def _rest_end(text: str, end: int, url_start: int) -> int:
+    """Where the path, query and fragment that begin at end stop."""
+    quote = text[url_start - 1] if url_start > 0 and text[url_start - 1] == "'" else ""
+    opened = {"(": 0, "[": 0}
+    limit = end
+    while limit < len(text):
+        char = text[limit]
+        if char.isspace() or char in _NEVER_IN_URL or char == quote:
+            break
+        if char in "([":
+            opened[char] += 1
+        elif char in ")]":
+            partner = "(" if char == ")" else "["
+            if not opened[partner]:
+                break
+            opened[partner] -= 1
+        limit += 1
+    nxt = SHOWN_URL_START_RE.search(text, end, limit)
+    if nxt is None:
+        return limit
+    before = text[end:nxt.start()]
+    if "?" in before or "#" in before:
+        return limit
+    return nxt.start()
 
 
 def _shown_rest(rest: str) -> str:
@@ -131,18 +197,19 @@ def _shown_rest(rest: str) -> str:
     path, hash_mark, fragment = rest.partition("#")
     path, question, query = path.partition("?")
     if question:
-        members = []
-        for member in query.split("&"):
-            key, equals, _value = member.partition("=")
-            if not member or key in SHOWN_QUERY_KEYS:
-                members.append(member)
-            elif equals:
-                members.append(key + "=" + VALUE_HIDDEN)
-            else:
-                members.append(VALUE_HIDDEN)
-        path += "?" + "&".join(members)
+        parts = re.split(r"([&;])", query)
+        for index in range(0, len(parts), 2):
+            member = parts[index]
+            key, equals, value = member.partition("=")
+            shape = SHOWN_QUERY_VALUES.get(key) if equals else None
+            if not member or (shape is not None and (not value or shape.fullmatch(value))):
+                continue
+            parts[index] = key + "=" + VALUE_HIDDEN if shape is not None else VALUE_HIDDEN
+        path += "?" + "".join(parts)
     if hash_mark:
-        path += "#" + (VALUE_HIDDEN if fragment else "")
+        if fragment and not SHOWN_FRAGMENT_RE.fullmatch(fragment):
+            fragment = VALUE_HIDDEN
+        path += "#" + fragment
     return path
 
 

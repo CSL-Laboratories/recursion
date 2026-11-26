@@ -609,6 +609,62 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual((result['paused'], result['ended']), (False, False), result)
         self.assertEqual(result['answer'], EMPTY, result)
 
+    def test_a_run_that_ends_its_own_first_process_with_no_stop_is_never_terminated(self):
+        first, child = self.first_with_a_child()
+        self.manager.observe = lambda unit: 'empty'  # nothing of the run is left in its unit
+        first.kill()  # the run ends its own first process; its child lives on
+        first.wait(10)
+        self.daemon.sweep()
+        row = self.registry.get(self.run_id)
+        self.assertTrue(alive(child))
+        self.assertEqual((row.state, row.detail),
+                         ('unknown', daemon_module.unconfirmed_words(daemon_module.WHY_FIRST_GONE, 0)))
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
+        self.assertEqual(self.registry.get(self.run_id).state, 'unknown')
+        self.assertEqual(self.registry.get(self.run_id).detail, row.detail)  # the not-confirmed words stay
+
+    def test_a_run_whose_first_process_ended_clean_with_no_stop_is_terminated(self):
+        first = self.marking_first()
+        self.assertEqual(self.send(first), 0)  # taken: it ended on its own with nothing left
+        self.manager.observe = lambda unit: 'empty'
+        self.daemon.sweep()
+        row = self.registry.get(self.run_id)
+        self.assertEqual((row.state, row.detail), ('terminated', ''))
+        tree = ast.parse(textwrap.dedent(inspect.getsource(Daemon._ended_alone)))
+        returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)
+                   and isinstance(node.value, ast.Constant) and node.value.value is True]
+        guards = [ast.unparse(node.test) for node in ast.walk(tree) if isinstance(node, ast.If)
+                  and returns and returns[0] in node.body]
+        # The second half is the one road kept as the restart has reported it (a point to settle).
+        self.assertEqual((len(returns), guards), (1, ['self._ended_clean(run_id) or run_id in self._unheard']))
+
+    def test_a_first_process_that_ended_while_no_daemon_listened_is_given_that_reason(self):
+        first = self.marking_first()
+        restarted = self.restart(lambda: self.assertEqual(self.send(first), 3))  # no daemon: its mark is not heard
+        restarted.sweep()
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), UNKNOWN)
+        stored = restarted.stop_unconfirmed(self.run_id)
+        self.assertIn('before this daemon listened for its mark', stored)
+        self.assertIn('stop.mark_resend_for_s', stored)
+        self.assertNotIn('ended by a process of the run', stored)
+
+    def test_a_first_process_the_units_stop_ended_before_stop_could_chase_is_given_that_reason(self):
+        first, child = self.first_with_a_child()
+        self.manager.interrupt = mock.Mock(side_effect=OSError(errno.EIO, 'the manager did not answer'))
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))  # the unit's own stop ends the first process
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
+        words = self.daemon.stop_unconfirmed(self.run_id)
+        self.assertIn('before Stop could freeze the unit', words)
+        self.assertNotIn('ended by a process of the run', words)
+        self.assertEqual(self.registry.get(self.run_id).detail, words)
+        self.assertFalse(alive(child))  # what the walk before the stop held is still ended
+
+    def test_the_new_reasons_stand_whole_on_the_row(self):
+        for why in (daemon_module.WHY_UNHEARD, daemon_module.WHY_UNCHASED):
+            words = daemon_module.unconfirmed_words(why, 65536)
+            self.assertIn(why, words)
+            self.assertTrue(words.endswith(self.LAST_SENTENCE))
+
 @unittest.skipUnless(sys.platform.startswith('linux'), 'namespaces are Linux')
 class RunIsolationSettingTest(unittest.TestCase):
     def setUp(self):
@@ -1242,6 +1298,66 @@ class LiveRunIsolationTest(unittest.TestCase):
         self.assertFalse(alive(first))  # the engine ended with nothing left: the first process ended on its own
         self.assertEqual(self.stop(group)[0], EMPTY)
 
+    def settled_row(self):
+        """The run's row once a sweep finds its unit ended (or ROW_WAIT_S passes), and every state a sweep wrote
+        meanwhile, each with whether the member the run moved out lived then."""
+        seen = []
+        deadline = time.monotonic() + ROW_WAIT_S
+        while True:
+            self.daemon.sweep()
+            row = self.daemon.registry.get(self.run_id)
+            seen.append((row.state, bool(self.leftover) and alive(self.leftover)))
+            if row.state not in ('running', 'stopping') or time.monotonic() >= deadline:
+                return row, seen
+            time.sleep(SWEEP_EVERY_S)
+
+    def test_unit_only_a_run_that_ended_its_own_first_process_is_never_terminated_without_a_stop(self):
+        group, out = self.run_script(SELF_END)
+        self.assertTrue(self.wait_for(out))
+        member, moved = out.read_text().split()
+        self.leftover = int(member)
+        self.assertEqual(moved, 'moved')
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))
+        row, seen = self.settled_row()
+        self.assertNotIn(('terminated', True), seen, 'the row said the run ended while a process it started lived')
+        self.assertTrue(alive(self.leftover))
+        self.assertEqual(row.state, 'unknown', seen)
+        self.assertTrue(row.detail.startswith(daemon_module.UNCONFIRMED_HEAD), row.detail)
+        answer, lives = self.stop(group)
+        self.assertEqual((answer, lives), (UNKNOWN, True))
+        after = self.daemon.registry.get(self.run_id)
+        self.assertEqual((after.state, after.detail), ('unknown', self.daemon.stop_unconfirmed(self.run_id)))
+
+    def test_unit_only_the_row_of_a_run_that_ended_clean_is_terminated_without_a_stop(self):
+        group, out = self.run_script(CLEAN)
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))
+        row, seen = self.settled_row()
+        self.assertEqual((row.state, row.detail), ('terminated', ''), seen)
+
+    def test_unit_only_a_clean_end_while_no_daemon_listened_gets_that_reason_from_stop(self):
+        self.daemon.mark_resend_every_s, self.daemon.mark_resend_for_s = RESEND_EVERY_S, RESEND_FOR_S
+        group, out = self.run_script(GATED)
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        self.daemon.close()
+        Path(str(out) + '.go').write_text('go')  # the engine ends; its first process sends the mark to no daemon
+        time.sleep(RESTART_GAP_S)
+        self.daemon = Daemon(Registry(self.tmp / 'state'), self.manager)
+        self.addCleanup(self.daemon.close)
+        self.assertFalse(alive(first))
+        self.daemon.sweep()
+        self.assertEqual(self.stop(group)[0], UNKNOWN)
+        words = self.daemon.stop_unconfirmed(self.run_id)
+        self.assertIn('before this daemon listened for its mark', words)
+        self.assertNotIn('ended by a process of the run', words)
+
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's
         own, then Stop the run. ``(Stop's answer, the asked unit's main pid, whether it lives after Stop)``."""
@@ -1558,6 +1674,49 @@ for p in [first] + stranger:
         p.kill()
     p.wait(10)
 daemon.close()
+'''
+
+
+# Test values (named under 'Figures'): how long a sweep loop looks for the row of a run that ended, how often it
+# sweeps, and the resend timing and the gap of the case whose first process ends while no daemon runs.
+ROW_WAIT_S = 15
+SWEEP_EVERY_S = 0.2
+RESEND_EVERY_S, RESEND_FOR_S, RESTART_GAP_S = 0.2, 1.0, 3.0
+
+
+# The engine starts a member that moves itself into the case's side unit, then ends the run's first process (its
+# parent) and itself: nothing of the run is left in its unit, and the member lives outside it.
+SELF_END = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+END = time.monotonic() + %(life)d
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+            f.write(str(os.getpid()))
+        moved = "moved"
+    except OSError as exc:
+        moved = "refused:%%d" %% exc.errno
+    with open(out + ".tmp", "w") as f:
+        f.write("%%d %%s\n" %% (os.getpid(), moved))
+    os.rename(out + ".tmp", out)
+    time.sleep(max(0.0, END - time.monotonic()))
+    os._exit(0)
+while not os.path.exists(out) and time.monotonic() < END:
+    time.sleep(0.05)
+os.kill(os.getppid(), signal.SIGKILL)
+'''
+
+# An engine that ends with nothing left once a file appears beside the one it is given.
+GATED = r'''
+import os, sys, time
+out = sys.argv[1]
+END = time.monotonic() + %(life)d
+while not os.path.exists(out + ".go") and time.monotonic() < END:
+    time.sleep(0.05)
 '''
 
 

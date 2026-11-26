@@ -333,6 +333,10 @@ WHY_UNFROZEN = ("the run's unit could not be frozen while Stop walked the run, s
                 'left the unit unseen')
 WHY_RESTART = ("the daemon was started again during this Stop and the run's first process ended while no daemon "
                'walked it; what the earlier daemon had found was ended')
+WHY_UNHEARD = ("the run's first process ended before this daemon listened for its mark, which it sends for the setting "
+               'stop.mark_resend_for_s')
+WHY_UNCHASED = ("the unit's stop ended the run's first process before Stop could freeze the unit and walk what that "
+                'process adopted')
 
 
 def unconfirmed_words(why, seen):
@@ -1060,6 +1064,10 @@ class Daemon:
         self._marked = set()  # runs this daemon put on record as walked under their Stop
         self._loaded = {}  # run_id -> whether an earlier daemon put the run on record as walked (read once)
         self._ended_count = {}
+        # Runs whose first process this daemon found gone when it first bound their mark channel (it ended before
+        # this daemon listened), and runs whose chase could not run while their first process lived.
+        self._unheard = set()
+        self._unchased = set()
         # The mark channels: run_id -> the daemon's end, held while the run's first process lives, and the recorded
         # (pid, start) of that process, the one sender whose mark is taken. A thread of their own reads them, never
         # under the daemon's lock: a Stop holds it while the unit's stop waits for the first process, which waits
@@ -1382,13 +1390,16 @@ class Daemon:
         group = self._group_of(run_id, cgroup)
         interrupt, freeze, thaw = (getattr(self.manager, name, None) for name in ('interrupt', 'freeze', 'thaw'))
         if not (group and callable(interrupt) and callable(freeze) and callable(thaw)):
+            self._unchased.add(run_id)
             return  # no unit to chase: no walk counts until the unit's stop was sent (Daemon.init_cleared)
         try:
             sent = interrupt(self.registry.get(run_id).unit, group, pid)
         except Exception:  # noqa: BLE001 - the unit's own stop still interrupts; no walk of this one counts
             log.exception('the interrupt of run %s could not be sent', run_id)
+            self._unchased.add(run_id)
             return
         if sent is not True:
+            self._unchased.add(run_id)
             return  # the unit has no cgroup on this host: nothing in it to interrupt or to freeze
         try:
             frozen = freeze(group)
@@ -1668,6 +1679,11 @@ class Daemon:
         if not start:
             log.warning('%s: %s (run %s)', MARK_REFUSED, MARK_NO_START, run_id)
             return
+        try:
+            if proc_start(pid) != start:
+                self._unheard.add(run_id)  # its first process ended before this daemon listened for its mark
+        except OSError:
+            pass  # not known: the reason stays the one of a first process this daemon listened for
         mark = bind_mark(self.registry.directory / 'runs' / run_id)
         if mark is not None:
             self._hold_mark(run_id, mark, pid, start)
@@ -1742,7 +1758,31 @@ class Daemon:
             return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds), unknowable=True)
         if earlier:
             return self._unconfirm(run_id, WHY_RESTART, unknowable=True)
-        return self._unconfirm(run_id, WHY_FIRST_GONE, unknowable=True)
+        return self._unconfirm(run_id, self._why_gone(run_id), unknowable=True)
+
+    def _why_gone(self, run_id):
+        """Why a subreaper run's first process, gone with no proof that it ended on its own, leaves the run not
+        known: it ended before this daemon listened for its mark; or the unit's stop ended it before Stop could
+        freeze and walk the unit; else it was ended by a process of the run or another one with the person's rights."""
+        if run_id in self._unheard:
+            return WHY_UNHEARD
+        if run_id in self._unchased:
+            return WHY_UNCHASED
+        return WHY_FIRST_GONE
+
+    def _ended_alone(self, run_id):
+        """A subreaper run's first process is gone and no Stop was asked: True only where it ended on its own (its
+        proven clean mark, sent when it had no child left), else the third answer, whose words say why. So the row of
+        such a run says 'terminated' on that proof alone, never while a process the run moved out may live, with ONE
+        road left as it was: a first process that ended before this daemon listened for its mark (no daemon ran) is
+        still taken as ended here, as the daemon's restart has always reported it. Nothing proves that what it moved
+        out ended; a Stop of it answers that it could not confirm (``_first_gone``). Under the lock."""
+        self._carry_unconfirmed(run_id)
+        if run_id in self._unknowable:
+            return None
+        if self._ended_clean(run_id) or run_id in self._unheard:
+            return True
+        return self._unconfirm(run_id, self._why_gone(run_id))
 
     def _init_alive(self, run_id, pid, start):
         """(alive, pidfd): True, False, or None when that cannot be told. The pidfd may be None."""
@@ -1771,9 +1811,10 @@ class Daemon:
 
         True: it has none on record (a run launched without a first process of the product's own),
         or it is gone, and for a 'pidns' first process every process of its pid namespace with it;
-        for a 'subreaper' one, only under a recorded Stop and once every member of its tree held
-        under that Stop is gone too. False: it is alive inside ``cgroup`` (a 'pidns' first process
-        cannot leave the run's cgroup namespace). None: that cannot be told (a 'subreaper' first
+        for a 'subreaper' one, under a recorded Stop once every member of its tree held under that
+        Stop is gone too, and with no Stop only where it ended on its own (``_ended_alone``). False:
+        it is alive inside ``cgroup`` (a 'pidns' first process cannot leave the run's cgroup
+        namespace), or a 'subreaper' one with no Stop is alive anywhere. None: that cannot be told (a 'subreaper' first
         process alive outside ``cgroup``, a member that could not be ended, an unreadable entry).
 
         Under a recorded Stop a live first process is the run's own: it is ended through its pidfd,
@@ -1804,10 +1845,14 @@ class Daemon:
                     os.close(fd)
                 if kind == 'subreaper':
                     # No pid namespace: the members of its tree outlive it and are ended one by one.
-                    return self._first_gone(run_id) if run.stop_requested else None
+                    if run.stop_requested:
+                        return self._first_gone(run_id)
+                    return self._ended_alone(run_id)
                 return True
             if alive is None:
                 return None
+            if kind == 'subreaper' and not run.stop_requested:
+                return False  # the run's first process lives, wherever it is: the run has not ended
             try:
                 group = proc_cgroup(pid)
             except OSError:
@@ -1817,9 +1862,9 @@ class Daemon:
             return None
 
     def _subreaper_row(self, run, cgroup):
-        """For the row of a subreaper run whose unit ended under its Stop: True when nothing the run started
-        lives (``init_cleared``), False when its first process lives inside the unit, None when that cannot be
-        known. Any other run: True."""
+        """For the row of a subreaper run whose unit ended, with or without a Stop: True when nothing the run
+        started lives (``init_cleared``), False when its first process lives (under a Stop: inside the unit), None
+        when that cannot be known. Any other run: True."""
         recorded = self.registry.run_init(run.run_id)
         if recorded is None or recorded[2] != 'subreaper':
             return True
@@ -1894,11 +1939,13 @@ class Daemon:
         except (OSError, subprocess.SubprocessError) as exc:
             state, detail = 'unknown', detail or f'{type(exc).__name__}: {exc}'
         # The row says terminated only after a last look found nothing the run started alive, where the daemon
-        # can know the whole run (a subreaper run: Daemon._first_gone); where it cannot, it says unknown, with why.
-        if state == 'terminated' and run.stop_requested:
+        # can know the whole run (a subreaper run: Daemon._first_gone under its Stop, Daemon._ended_alone without
+        # one); where it cannot, it says unknown, with why.
+        if state == 'terminated':
             verdict = self._subreaper_row(run, cgroup)
             if verdict is False:
-                state, detail = 'stopping', detail or 'a process the run started is still alive'
+                state = 'stopping' if run.stop_requested else 'running'
+                detail = detail or 'a process the run started is still alive'
             elif verdict is None:
                 state = 'unknown'
                 detail = self._unconfirmed.get(run.run_id) or detail or WHY_UNREAD

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import shutil
 import subprocess
@@ -760,6 +761,166 @@ class StrictAreaTests(unittest.TestCase):
             for platform, reason in area.expected_skip:
                 self.assertIn(platform, platforms, area.name)
                 self.assertTrue(reason.strip(), area.name)
+
+    FAILING = (
+        "import unittest\n"
+        "class Signed(unittest.TestCase):\n"
+        "    def test_fails(self):\n"
+        "        self.fail('the signature did not verify')\n"
+    )
+    COUNTS_LINE = {
+        "collected": 2, "run": 2, "skipped": 1, "skipped_run": 1,
+        "expected_failures": 0, "first_skip_reason": "no backend",
+    }
+
+    def counts_file(self, data) -> Path:
+        path = self.repo / "counts.json"
+        if isinstance(data, bytes):
+            path.write_bytes(data)
+        else:
+            path.write_text(data if isinstance(data, str) else json.dumps(data) + "\n", encoding="utf-8")
+        return path
+
+    def core_package(self) -> None:
+        write(self.repo / "core" / "pkg_892" / "__init__.py", "")
+        write(self.repo / "core" / "pkg_892" / "tests" / "__init__.py", "")
+
+    def test_k1_the_runner_refuses_a_module_name_that_loads_another_file(self) -> None:
+        self.core_package()
+        named = "core/pkg_892/tests/test_named.py"
+        write(self.repo / named, self.ONE_RUN_ONE_SKIPPED)
+        write(self.repo / "core" / "pkg_892" / "tests" / "test_other.py", self.PASSING_GATE_TEST)
+        counts_path = self.repo / "counts.json"
+        env = dict(os.environ, PYTHONPATH=str(self.repo / "core"))
+        result = subprocess.run(
+            [
+                sys.executable, "-X", "utf8", "-B", "-c", ci_gate.UNITTEST_FILE_RUNNER,
+                named, str(counts_path), "pkg_892.tests.test_other",
+            ],
+            cwd=self.repo, env=env, capture_output=True, text=True,
+            timeout=ci_gate.RUN_TIMEOUT, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pkg_892.tests.test_other loads", result.stderr)
+        self.assertFalse(counts_path.exists())
+        # Through the gate: a package of the same name at the repository root comes first.
+        write(self.repo / "pkg_892" / "__init__.py", "")
+        write(self.repo / "pkg_892" / "tests" / "__init__.py", "")
+        write(self.repo / "pkg_892" / "tests" / "test_named.py", self.PASSING_GATE_TEST)
+        with self.assertRaises(SystemExit) as raised:
+            ci_gate.run_test_file(named, root=self.repo, count=True)
+        self.assertIn(f"gate failed: unittest {named}", str(raised.exception))
+
+    def test_k1_a_counts_file_longer_than_its_limit_is_refused(self) -> None:
+        line = json.dumps(self.COUNTS_LINE)
+        self.assertEqual(ci_gate.read_counts(self.counts_file(line + "\n")).error, "")
+        padded = line + " " * ci_gate.COUNTS_FILE_MAX_BYTES + "\n"
+        counts = ci_gate.read_counts(self.counts_file(padded))
+        self.assertIn("longer than COUNTS_FILE_MAX_BYTES", counts.error)
+        self.assertEqual((counts.collected, counts.executed), (0, 0))
+
+    def test_k1_a_count_that_is_not_a_non_negative_whole_number_is_refused(self) -> None:
+        self.assertEqual(ci_gate.read_counts(self.counts_file(self.COUNTS_LINE)).error, "")
+        for key in ci_gate.COUNT_FIELDS:
+            for bad in (True, False, -1, 1.0, "1", None):
+                with self.subTest(key=key, value=bad):
+                    counts = ci_gate.read_counts(self.counts_file({**self.COUNTS_LINE, key: bad}))
+                    self.assertIn("lacks one of the counts", counts.error)
+            with self.subTest(key=key, value="missing"):
+                data = {name: value for name, value in self.COUNTS_LINE.items() if name != key}
+                self.assertIn("lacks one of the counts", ci_gate.read_counts(self.counts_file(data)).error)
+
+    def test_k1_a_whole_class_skipped_beside_a_class_that_ran_says_one_ran(self) -> None:
+        text = (
+            "import unittest\n"
+            "class Whole(unittest.TestCase):\n"
+            "    @classmethod\n"
+            "    def setUpClass(cls):\n"
+            "        raise unittest.SkipTest('no service manager')\n"
+            "    def test_a(self):\n"
+            "        pass\n"
+            "    def test_b(self):\n"
+            "        pass\n"
+            "class Ran(unittest.TestCase):\n"
+            "    def test_runs(self):\n"
+            "        pass\n"
+        )
+        areas = (self.area("core/area_892/tests/"),)
+        printed = self.run_gate({self.AREA_FILE: text}, areas)
+        self.assertIn("STRICT area 'area 892': 1 of 3 tests ran (1 skipped) in 1 file(s)", printed)
+        counts = ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+        self.assertEqual(
+            (counts.collected, counts.run, counts.skipped, counts.skipped_run, counts.executed),
+            (3, 1, 1, 0, 1),
+        )
+
+    def test_k1_a_counts_file_that_cannot_be_read_or_holds_no_counts_is_refused(self) -> None:
+        folder = self.repo / "counts.json"
+        folder.mkdir()
+        self.assertIn("could not be read", ci_gate.read_counts(folder).error)
+        folder.rmdir()
+        for raw, words in (
+            (b"not json\n", "is not one JSON line"),
+            (b"\xff\xfe{}\n", "is not one JSON line"),
+            (b"[1, 2]\n", "lacks one of the counts"),
+            (b'"counts"\n', "lacks one of the counts"),
+        ):
+            with self.subTest(raw=raw):
+                self.assertIn(words, ci_gate.read_counts(self.counts_file(raw)).error)
+
+    def test_k1_a_long_skip_reason_is_cut_to_its_named_length(self) -> None:
+        reason = "r" * (ci_gate.SKIP_REASON_MAX_CHARS * 3)
+        counts = ci_gate.read_counts(self.counts_file({**self.COUNTS_LINE, "first_skip_reason": reason}))
+        self.assertEqual(counts.first_skip_reason, "r" * ci_gate.SKIP_REASON_MAX_CHARS)
+
+    def test_k1_a_failing_test_of_a_strict_area_fails_the_gate(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: self.FAILING}, areas)
+        words = str(raised.exception)
+        self.assertIn(f"gate failed: unittest {self.AREA_FILE} (exit 1)", words)
+        self.assertNotIn("CI_GATE_PASS", words)
+
+    def test_k1_only_a_file_inside_core_packages_gets_a_module_name(self) -> None:
+        self.core_package()
+        write(self.repo / "core" / "pkg_892" / "deep" / "test_deep.py", "")
+        cases = {
+            "core/pkg_892/tests/test_spawn.py": "pkg_892.tests.test_spawn",
+            "other/pkg_892/tests/test_spawn.py": "",
+            "core/test_top.py": "",
+            "core/pkg_892/tests/test-dash.py": "",
+            "core/pkg_892/tests/test_spawn_py": "",
+            "core/pkg_892/deep/test_deep.py": "",
+        }
+        for rel, name in cases.items():
+            with self.subTest(rel=rel):
+                self.assertEqual(ci_gate.counted_module_name(rel, self.repo), name)
+
+    def test_k1_a_strict_file_the_counter_never_saw_fails_with_one_reason(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        failures, report = ci_gate.check_strict_areas([self.AREA_FILE], {}, platform="linux", areas=areas)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("did not run it through the counting runner", failures[0])
+        self.assertEqual(report, [])
+        uncounted = {self.AREA_FILE: ci_gate.FileCounts(error="it wrote no counts")}
+        failures, report = ci_gate.check_strict_areas([self.AREA_FILE], uncounted, platform="linux", areas=areas)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn(f"could not count the tests of {self.AREA_FILE}: it wrote no counts", failures[0])
+        self.assertNotIn("ran no test", failures[0])
+
+    def test_k1_an_area_with_no_test_file_fails_with_one_reason(self) -> None:
+        areas = (self.area("core/area_gone/tests/"),)
+        failures, report = ci_gate.check_strict_areas(["tools/test_other.py"], {}, platform="linux", areas=areas)
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("has no test file under core/area_gone/tests/", failures[0])
+        self.assertEqual(report, [])
+
+    def test_k1_each_counted_file_gets_a_counts_file_of_its_own(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        silent = "core/area_892/tests/test_zz_exits.py"
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED, silent: "import os\nos._exit(0)\n"}, areas)
+        self.assertIn(f"could not count the tests of {silent}: it wrote no counts", str(raised.exception))
 
 
 def ci_gate_area(name, prefixes, expected_skip):

@@ -136,8 +136,9 @@ class StrictArea(NamedTuple):
 
 # STRICT areas: after the suite, an area whose every test skipped, or that has no
 # test file, fails the gate on every platform the gate runs on. The table lives in
-# this frozen file beside the floors, so only a founder can shrink it, move a
-# prefix, or mark an area as expected to skip on a platform (with its reason).
+# this frozen file beside the floors, so it shrinks, moves a prefix, or marks an
+# area as expected to skip on a platform (with its reason) only by an edit of
+# this file.
 # A file may belong to more than one area; each area is judged on its own.
 STRICT_AREAS: tuple[StrictArea, ...] = (
     StrictArea(
@@ -182,6 +183,36 @@ STRICT_AREAS: tuple[StrictArea, ...] = (
     StrictArea(
         "the person's settings and the secrets they guard",
         ("core/recursion_core/daemon/tests/test_settings.py",),
+    ),
+    StrictArea(
+        "the breaker",
+        (
+            "core/recursion_core/daemon/tests/test_breaker.py",
+            "core/recursion_core/daemon/tests/test_adv2_breaker.py",
+            "core/recursion_core/routes/tests/test_breaker.py",
+        ),
+    ),
+    StrictArea(
+        "the engine user",
+        ("core/recursion_core/daemon/tests/test_engine_user.py",),
+    ),
+    StrictArea(
+        "Stop on the daemon's side",
+        (
+            "core/recursion_core/daemon/tests/test_stop_crash.py",
+            "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
+        ),
+    ),
+    StrictArea(
+        "the start path and the launch guards",
+        (
+            "core/recursion_core/daemon/tests/test_start_path.py",
+            "core/recursion_core/routes/tests/test_launch_guards.py",
+        ),
+    ),
+    StrictArea(
+        "the developer key install",
+        ("core/recursion_core/daemon/tests/test_install_developer_key.py",),
     ),
 )
 

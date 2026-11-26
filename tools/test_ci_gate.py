@@ -922,6 +922,31 @@ class StrictAreaTests(unittest.TestCase):
             self.run_gate({self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED, silent: "import os\nos._exit(0)\n"}, areas)
         self.assertIn(f"could not count the tests of {silent}: it wrote no counts", str(raised.exception))
 
+    STRICT_KINDS = {
+        "the breaker": (
+            "core/recursion_core/daemon/tests/test_adv2_breaker.py",
+            "core/recursion_core/daemon/tests/test_breaker.py",
+            "core/recursion_core/routes/tests/test_breaker.py",
+        ),
+        "the engine user": ("core/recursion_core/daemon/tests/test_engine_user.py",),
+        "Stop on the daemon's side": (
+            "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
+            "core/recursion_core/daemon/tests/test_stop_crash.py",
+        ),
+        "the start path and the launch guards": (
+            "core/recursion_core/daemon/tests/test_start_path.py",
+            "core/recursion_core/routes/tests/test_launch_guards.py",
+        ),
+        "the developer key install": ("core/recursion_core/daemon/tests/test_install_developer_key.py",),
+    }
+
+    def test_k3_each_strict_kind_of_the_daemon_and_routes_is_an_area(self) -> None:
+        by_area = ci_gate.strict_area_files(ci_gate.assert_tests_accounted())
+        for name, paths in self.STRICT_KINDS.items():
+            with self.subTest(area=name):
+                self.assertIn(name, by_area)
+                self.assertEqual(sorted(by_area[name]), list(paths))
+
 
 def ci_gate_area(name, prefixes, expected_skip):
     area_type = getattr(ci_gate, "StrictArea", None)

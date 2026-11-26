@@ -10,10 +10,16 @@ A temporary folder holds a sitecustomize module that each Python process of the 
 start (through PYTHONPATH); it records every socket connection, bind, name lookup, program start and
 foreign-function load into the folder. After the command ends, each reached address must be a door on
 this machine: a Unix socket path, or a loopback address. A Python process started with -I, -S, -E or a
-cleared environment does not load the hook, and is refused; so is a run with fewer hooked processes than
-Python starts. A real interpreter is taken for Python: by its name (python3, python3.N, python3.Nt), or by
-its file whatever its name (this interpreter's own file, or a program file that holds the interpreter's
-entry point; the hook looks at the file when the start happens). A hooked process still running when the
+cleared environment does not load the hook, and is refused; so is a run whose count of hooked processes
+differs from the count of Python starts the hook saw (fewer: some did not load it; more: some were started by
+a way the hook did not see, so one started that way without the hook would not be counted either). A real
+interpreter is taken for Python: by its name (python3, python3.N, python3.Nt), or by its file whatever its
+name (this interpreter's own file, or a program file that holds the interpreter's entry point; the hook
+looks at the file when the start happens, found under every PATH and folder the start and a launcher it
+names may use, a relative or empty PATH entry taken from that folder). The audit refuses to start at all
+when its own PATH holds a relative or empty entry. A start through the low-level function
+_posixsubprocess.fork_exec (what multiprocessing uses) reports no event of its own before CPython 3.14:
+the hook wraps it at start so that it is seen and counted like any other start. A hooked process still running when the
 command ends makes the run NOT PROVEN, a child forked without a new start included (the hook gives it an
 events file of its own at the fork). A program that is not Python is not watched at all: the report names each one, and
 each must be allowed by name (--allow-program, or the list file for the suite); a program that starts
@@ -50,6 +56,7 @@ if _dir:
     _lock = threading.Lock()
     _path = os.path.join(_dir, "events-%d.jsonl" % os.getpid())
     _out = open(_path, "a", buffering=1, encoding="utf-8")  # the file says the process loaded the hook
+    _out.write(json.dumps(["hook.start", [os.getppid()]]) + "\n")  # its parent: the run tells the command from a child
     _once = set()
     def _plain(v):
         if isinstance(v, (str, int, float, bool)) or v is None:
@@ -64,7 +71,7 @@ if _dir:
     _watched = ("socket.connect", "socket.sendto", "socket.sendmsg", "socket.bind", "socket.getaddrinfo",
                 "socket.gethostbyname", "socket.gethostbyname_ex", "socket.gethostbyaddr", "socket.getnameinfo",
                 "subprocess.Popen", "urllib.Request", "http.client.connect", "os.system", "os.posix_spawn",
-                "os.exec")
+                "os.exec", "_posixsubprocess.fork_exec", "recursion.fork_exec")
     _MAX_ARGS = int(os.environ.get("RECURSION_AUDIT_MAX_ARGS", "64"))
     _launchers = set(filter(None, os.environ.get("RECURSION_AUDIT_LAUNCHERS", "").split(",")))
     def _launcher(exe):
@@ -74,24 +81,45 @@ if _dir:
             return True
     _seen_files = {}
     _this = os.path.realpath(sys.executable)
-    def _py(name, path, cwd):
+    _sub = os.path.join(os.path.dirname(os.__file__), "subprocess.py")
+    def _from_subprocess(code):
+        return code.co_name == "_execute_child" and code.co_filename == _sub
+    def _one(exes, argv):
+        """The program of a low-level start: its one file, or the name it looks for along PATH."""
+        return os.fsdecode(exes[0]) if len(exes) == 1 else (argv[0] if argv else None)
+    def _env(env):
+        """A low-level start's environment (a list of NAME=value) as a mapping, or None."""
+        if env is None:
+            return None
+        pairs = [os.fsdecode(x) for x in env]
+        return dict(p.split("=", 1) for p in pairs if "=" in p)
+    def _folder(cwd):
+        """The absolute folder a start runs in: its own (cwd), taken from this process's folder when relative."""
+        try:
+            return os.path.abspath(os.fsdecode(cwd)) if isinstance(cwd, (str, bytes, os.PathLike)) else os.getcwd()
+        except Exception:
+            return None
+    def _py(name, path, base):
         """Whether the file a start runs is a Python interpreter, whatever its name: this interpreter's own
-        file, or a program file that holds the interpreter's entry point. None: it is there and cannot be read."""
+        file, or a program file that holds the interpreter's entry point. base is the absolute folder the start
+        looks from: a name with a folder part, and a relative or empty PATH entry, are taken from it. None: it
+        is there and cannot be read, or the folder cannot be told."""
         try:
             name = os.fsdecode(name)
         except Exception:
             return False
         if not name or "\x00" in name:
             return False
+        if base is None:
+            return None
         if os.sep in name:
-            base = os.fsdecode(cwd) if isinstance(cwd, (str, bytes, os.PathLike)) else os.getcwd()
             found = os.path.join(base, name)
             if not os.path.isfile(found):
                 return False
         else:
             found = None
             for d in (path if path is not None else os.defpath).split(os.pathsep):
-                c = os.path.join(d or ".", name)
+                c = os.path.join(base, d, name)
                 if os.path.isfile(c) and os.access(c, os.X_OK):
                     found = c
                     break
@@ -115,10 +143,10 @@ if _dir:
         except Exception:
             return None
     def _places(argv, path, cwd):
-        """Every (PATH, folder) under which a launcher may look for the program it starts: the start's own, a
-        PATH= the launcher sets, the system's default search path (env -i, env -u PATH), and a folder the
-        launcher changes to (-C, --chdir, -w, --wd). A name alone does not hide a Python interpreter."""
-        paths, dirs = [path, None], [cwd]
+        """Every (PATH, absolute folder) under which a launcher may look for the program it starts: the start's
+        own, a PATH= the launcher sets, the system's default search path (env -i, env -u PATH), and a folder the
+        launcher changes to (-C, --chdir, -w, --wd), taken from each folder before it when it is relative."""
+        paths, dirs = [path, None], [_folder(cwd)]
         words = []
         for word in argv:
             try:
@@ -128,13 +156,28 @@ if _dir:
         for k, word in enumerate(words):
             if word.startswith("PATH="):
                 paths.append(word[5:])
+            new = None
             for opt in ("--chdir=", "--wd=", "-C", "-w"):
                 if word.startswith(opt) and len(word) > len(opt):
-                    dirs.append(word[len(opt):])
+                    new = word[len(opt):]
             if word in ("-C", "--chdir", "-w", "--wd") and k + 1 < len(words):
-                dirs.append(words[k + 1])
-        return [(p, d) for p in paths for d in dirs]
+                new = words[k + 1]
+            if new is not None:
+                dirs.extend([os.path.join(d, new) if d is not None else None for d in list(dirs)])
+        return [(p, d) for p in paths for d in dict.fromkeys(dirs)]
     def _hook(event, args):
+        if event == "_posixsubprocess.fork_exec":
+            # The event of CPython 3.14 and later: (files, argv, env). One raised under the wrapper or by subprocess
+            # is reported already; any other (a copy of the module made anew) is a start, its folder this one's.
+            try:
+                code = sys._getframe(1).f_code
+                if _from_subprocess(code) or (_fork_exec is not None and code is _fork_exec.__code__):
+                    return
+                argv = [os.fsdecode(x) for x in (args[1] or [])]
+                event, args = "recursion.fork_exec", (_one(list(args[0] or []), argv), argv, None,
+                                                      _env(args[2] if len(args) > 2 else None))
+            except Exception:
+                event, args = "recursion.fork_exec", (None, ["unreadable"], None, None)
         if event.startswith("ctypes."):
             if event in _once:
                 return
@@ -143,8 +186,8 @@ if _dir:
             return
         try:
             plain = [_plain(a) for a in args[:3]]
-            if event in ("subprocess.Popen", "os.posix_spawn", "os.exec"):
-                popen = event == "subprocess.Popen"
+            if event in ("subprocess.Popen", "os.posix_spawn", "os.exec", "recursion.fork_exec"):
+                popen = event in ("subprocess.Popen", "recursion.fork_exec")
                 env = (args[3] if len(args) > 3 else None) if popen else (args[2] if len(args) > 2 else None)
                 path = env.get("PATH") if hasattr(env, "get") else os.environ.get("PATH")
                 path = path if isinstance(path, str) else None
@@ -155,7 +198,7 @@ if _dir:
                     plain.append(None)
                 plain.append({"PATH": path,
                               "audit": (env.get("RECURSION_AUDIT_DIR") is not None) if hasattr(env, "get") else True,
-                              "py_prog": _py(exe, path, cwd),
+                              "py_prog": _py(exe, path, _folder(cwd)),
                               "py_args": [k for k in range(1, min(len(argv), _MAX_ARGS))
                                           if any(_py(argv[k], p, d) for p, d in _places(argv, path, cwd))]
                                           if _launcher(exe) else [],
@@ -176,6 +219,25 @@ if _dir:
         except Exception:
             pass
     os.register_at_fork(after_in_child=_forked)
+    try:
+        import _posixsubprocess
+        _real_fork_exec = _posixsubprocess.fork_exec
+        def _fork_exec(*a, **k):
+            # A start through _posixsubprocess.fork_exec (multiprocessing calls it) reports no event of its own
+            # before CPython 3.14, and the event of 3.14 does not carry the folder: this one reports it, shaped
+            # like a Popen start; subprocess's own call is already reported as one.
+            if not _from_subprocess(sys._getframe(1).f_code):
+                try:
+                    argv = [os.fsdecode(x) for x in a[0]] if a and a[0] is not None else []
+                    exes = list(a[1]) if len(a) > 1 and a[1] is not None else []
+                    sys.audit("recursion.fork_exec", _one(exes, argv), argv, a[4] if len(a) > 4 else None,
+                              _env(a[5] if len(a) > 5 else None))
+                except Exception:
+                    sys.audit("recursion.fork_exec", None, ["unreadable"], None, None)
+            return _real_fork_exec(*a, **k)
+        _posixsubprocess.fork_exec = _fork_exec
+    except ImportError:
+        _fork_exec = None
     sys.addaudithook(_hook)
 '''
 
@@ -198,7 +260,7 @@ def _is_local_host(host) -> bool:
 
 def program_of(event, args):
     """The program a start names: its last path part (the hook records the call, not the file run)."""
-    if event == "subprocess.Popen":
+    if event in ("subprocess.Popen", "recursion.fork_exec"):
         prog = args[0] if args and args[0] else (args[1][0] if len(args) > 1 and isinstance(args[1], list)
                                                  and args[1] else args[1] if len(args) > 1 else None)
     elif event == "os.system":
@@ -224,7 +286,7 @@ def is_python(prog: str) -> bool:
 
 def _argv(event, args):
     """The program and its arguments of a start, as far as the hook recorded them."""
-    if event == "subprocess.Popen":
+    if event in ("subprocess.Popen", "recursion.fork_exec"):
         argv = args[1] if len(args) > 1 and isinstance(args[1], list) else []
         prog = args[0] if args and args[0] else (argv[0] if argv else None)
         return (str(prog) if prog is not None else None), [str(x) for x in argv]
@@ -382,12 +444,13 @@ def judge(events, allowed_programs=(), launchers=None, pystarts=None):
         elif event == "os.system":
             if "a shell (os.system)" not in allowed_programs:
                 problems.append(f"process {pid}: started a shell (os.system): what it reaches is not watched")
-        elif event.startswith(("subprocess.Popen", "os.posix_spawn", "os.exec")):
+        elif event.startswith(("subprocess.Popen", "os.posix_spawn", "os.exec", "recursion.fork_exec")):
             prog, argv = _argv(event, args)
             start = args[3] if len(args) > 3 and isinstance(args[3], dict) else None
             # os.exec keeps its process (and its events file): it is not a new Python start to count.
             _judge_start(pid, prog, argv, start, allowed_programs, launchers, problems,
-                         pystarts=pystarts if event in ("subprocess.Popen", "os.posix_spawn") else None)
+                         pystarts=pystarts if event in ("subprocess.Popen", "os.posix_spawn",
+                                                        "recursion.fork_exec") else None)
         elif event.startswith("ctypes."):
             problems.append(f"process {pid}: {event}: a foreign-function call; what it reaches is not watched")
     return problems
@@ -422,6 +485,13 @@ def load_launchers(root: Path = ROOT):
         return {}
     return {row["name"]: {"options": set(row.get("options", [])), "value_options": set(row.get("value_options", []))}
             for row in rows}
+
+
+def relative_path_entries(path):
+    """The entries of a PATH value that are not absolute folders (an empty entry is the current folder)."""
+    if path is None:
+        return []
+    return [entry for entry in path.split(os.pathsep) if not os.path.isabs(entry)]
 
 
 def whole_suite_note(problems):
@@ -523,6 +593,14 @@ def main(argv=None):
         argv = argv[1:]
     command = argv
     suite = not command
+    loose = relative_path_entries(os.environ.get("PATH"))
+    if loose:
+        print(f"NOT PROVEN: nothing was run. Your PATH holds a relative or empty entry "
+              f"({', '.join(repr(e) for e in loose)}): a program that a process of this run starts by name would "
+              f"then be looked for in whatever folder that process runs in, and the audit could not tell for sure "
+              f"which file runs. Take that entry out of PATH (or write its folder as an absolute path), then run "
+              f"again.")
+        return 1
     refused = not_judged(ROOT)
     if refused:
         print("NOT PROVEN: nothing was run. Under core/, which is on the import path of every process of "
@@ -569,9 +647,18 @@ def main(argv=None):
         expected = starts + (1 if command and is_python(command[0]) else 0)
         forked = {pid for pid, event, _args in events if event == "os.fork.child"}
         seen = len(pids - forked)  # a forked child has a file of its own but is not a start
+        # The command itself (a launcher such as env may become the Python program) is the process whose parent
+        # is this one; every other hooked process must be a start the hook saw.
+        me = os.getpid()
+        top = {pid for pid, event, args in events if event == "hook.start" and args[:1] == [me]} - forked
         if seen < expected:
             problems.append(f"{expected - seen} Python process(es) did not load the audit hook "
                             f"({expected} started, {seen} seen): what they reached is not watched")
+        elif seen - len(top) > starts:
+            problems.append(f"{seen - len(top) - starts} hooked Python process(es) that no start the hook saw "
+                            f"accounts for ({starts} Python start(s) seen, {seen - len(top)} hooked child "
+                            f"process(es)): they were started by a way the hook does not see, so a process "
+                            f"started the same way without the hook would not have been counted either")
     kinds, hosts, programs = {}, set(), {}
     for _pid, event, args in events:
         kinds[event] = kinds.get(event, 0) + 1
@@ -582,7 +669,8 @@ def main(argv=None):
             hosts.add(str(args[0]))
         elif event == "http.client.connect" and len(args) > 1:
             hosts.add(str(args[1]))
-        if event.startswith(("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec")):
+        if event.startswith(("subprocess.Popen", "os.system", "os.posix_spawn", "os.exec",
+                             "recursion.fork_exec")):
             p = program_of(event, args)
             programs[p] = programs.get(p, 0) + 1
     print(f"command exit status {done.returncode}; Python processes seen by the hook: {len(pids)}; "

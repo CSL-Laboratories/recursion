@@ -124,12 +124,19 @@ What is proven, and what is not:
   words of its row in `tools/network_audit.toml`, an abbreviation such as `--split` included; a
   launcher's start with more arguments than the hook looks at, the setting
   `RECURSION_AUDIT_MAX_ARGS`, is refused), a program is taken for Python by its name (`python3`,
-  `python3.N`), or by its file whatever its name, looked at when it starts, a Python process that
+  `python3.N`), or by its file whatever its name, looked at when it starts (looked for from the folder
+  the start runs in and every folder a launcher it names changes to, a relative or empty `PATH` entry
+  taken from that folder), a Python process that
   does not load the hook (started with `-I`, `-S` or `-E`, or with a cleared environment) is
   refused, and a hooked process still running when the command ends makes the run NOT PROVEN (a
   child forked without a new start is such a process, and so is one given the hook's events folder
   under another spelling), except in the run-time ways of the list
-  below. Not watched: code that hides from the hook. That run is not part of the hosted gate.
+  below. The run counts the Python starts the hook saw (a start through `_posixsubprocess.fork_exec`,
+  the way `multiprocessing` starts a child, included) against the processes that loaded the hook: a
+  difference either way makes the run NOT PROVEN with status 1 (fewer: a start did not load the hook;
+  more: a process was started by a way the hook does not see, so one started that way without the hook
+  would not be counted either). The audit runs nothing when its own `PATH` holds a relative or empty
+  entry: take that entry out, or write its folder as an absolute path. Not watched: code that hides from the hook. That run is not part of the hosted gate.
 - Known ways past the proofs, not built (the rows of `tools/network_gaps.toml`, with their reasons):
   - past the scan: builtins, a frame or a function's globals reached through an object's attributes
     (`len.__self__`); the process environment handed on as a value (an argument such as `f(os.environ)`, or a name bound to it through a conditional expression) and stored into there; a module of the package used as a path to what that module imports (`from
@@ -145,7 +152,10 @@ What is proven, and what is not:
     writes its own events file; what a unit started by systemd-run runs; the program row claude
     allows the name of a real engine program; an interpreter started by a program that is neither
     Python nor a launcher (the system's program loader copied under an allowed name); a process that
-    was running before the run began, or outside the run's processes, that the run asks to act.
+    was running before the run began, or outside the run's processes, that the run asks to act; a
+    Python process started without the hook by a way of starting that the hook does not see (a copy of
+    the module `_posixsubprocess` made anew, or a program you allow by name that starts one), which the
+    run neither sees nor counts.
 - Not proven: the engines' own traffic to the addresses you configured, and anything else an
   engine program reaches by itself; what a plugin does under a grant you gave (the plugin checks'
   proof); what the operating system does by itself (its own name lookups and services); what any

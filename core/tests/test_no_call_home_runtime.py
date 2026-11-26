@@ -419,6 +419,107 @@ class SuiteHookTests(unittest.TestCase):
                     self.assertIn("does not load the audit hook", out)
                     self.assertFalse([l for l in out.splitlines() if l.startswith("PROVEN")], out)
 
+    def _copy_named_sleep(self, folder):
+        import shutil
+        copy = Path(folder) / "sleep"
+        shutil.copyfile(os.path.realpath(sys.executable), copy)
+        os.chmod(copy, 0o700)
+        # A copy of an interpreter that finds its library beside its own file cannot run elsewhere: a link to
+        # the file stands in for it then (the hook looks at the file the link names).
+        if subprocess.run([str(copy), "-I", "-c", "pass"], capture_output=True, timeout=30).returncode != 0:
+            copy.unlink()
+            os.symlink(os.path.realpath(sys.executable), copy)
+        return copy
+
+    def _no_proven(self, out):
+        self.assertFalse([l for l in out.splitlines() if l.startswith("PROVEN")], out)
+
+    def test_a_copy_of_the_interpreter_found_through_a_relative_path_entry_is_taken_for_python(self):
+        # A copy named sleep, found through a relative or empty PATH entry ('.', ':') from the folder the start
+        # runs in or a launcher changes to, once ran without the hook while the audit printed PROVEN: a relative
+        # entry was looked up from the hooked process's own folder.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            self._copy_named_sleep(name)
+            mark = Path(name) / "ran"
+            code = "open(%r, 'w').write('x')" % str(mark)
+            starts = ((["env", "PATH=.", "sleep", "-I", "-c", code], name),
+                      (["env", "-C", name, "PATH=.", "sleep", "-I", "-c", code], None),
+                      (["env", "-C", os.path.basename(name), "PATH=.", "sleep", "-I", "-c", code],
+                       os.path.dirname(name)),
+                      (["env", "PATH=:", "sleep", "-I", "-c", code], name),
+                      (["unshare", "--wd", name, "env", "PATH=.", "sleep", "-I", "-c", code], None))
+            for argv, cwd in starts:
+                with self.subTest(argv=argv[:3]):
+                    if mark.exists():
+                        mark.unlink()
+                    status, out = self._run("import subprocess; subprocess.run(%r, cwd=%r, timeout=30)"
+                                            % (argv, cwd), "--allow-program", "sleep")
+                    self.assertTrue(mark.exists(), out)  # the copy really ran, without the hook
+                    self.assertEqual(status, 1, out)
+                    self.assertIn("does not load the audit hook", out)
+                    self._no_proven(out)
+
+    def test_the_audit_refuses_to_start_with_a_relative_or_empty_path_entry(self):
+        from unittest import mock
+        own = os.environ.get("PATH", os.defpath)
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark = Path(name) / "ran"
+            for path in ("." + os.pathsep + own, own + os.pathsep, "bin" + os.pathsep + own,
+                         own + os.pathsep + os.pathsep + "/usr/bin"):
+                with self.subTest(path=path[:8]), mock.patch.dict(os.environ, {"PATH": path}):
+                    status, out = self._run("open(%r, 'w').write('x')" % str(mark))
+                    self.assertEqual(status, 1, out)
+                    self.assertIn("nothing was run", out)
+                    self.assertIn("relative or empty", out)
+                    self.assertFalse(mark.exists(), out)
+                    self._no_proven(out)
+
+    def test_a_child_started_through_the_low_level_start_function_is_counted(self):
+        # multiprocessing starts a child through _posixsubprocess.fork_exec, which reports no event of its own:
+        # a child started so with -I once ran without the hook, uncounted, while the audit printed PROVEN.
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            mark = Path(name) / "ran"
+            for flag, want in (("-I", 1), ("-B", 0)):
+                with self.subTest(flag=flag):
+                    if mark.exists():
+                        mark.unlink()
+                    code = ("import os, sys\nfrom multiprocessing import util\n"
+                            "pid = util.spawnv_passfds(os.fsencode(sys.executable), [sys.executable, %r, '-c', %r], ())\n"
+                            "os.waitpid(pid, 0)\n") % (flag, "open(%r, 'w').write('x')" % str(mark))
+                    status, out = self._run(code)
+                    self.assertTrue(mark.exists(), out)
+                    self.assertEqual(status, want, out)
+                    if want:
+                        self.assertIn("does not load the audit hook", out)
+                        self._no_proven(out)
+                    else:
+                        self.assertIn("PROVEN", out)
+
+    def test_a_hooked_process_that_no_seen_start_accounts_for_is_not_proven(self):
+        # A shell allowed by name starts a Python child that loads the hook: the hook did not see that start, so a
+        # child started the same way without the hook would not have been counted either.
+        status, out = self._run("import subprocess, sys; subprocess.run(['sh', '-c', '\"$0\" -B -c pass', "
+                                "sys.executable], timeout=30)", "--allow-program", "sh")
+        self.assertEqual(status, 1, out)
+        self.assertIn("no start the hook saw accounts for", out)
+        self._no_proven(out)
+        # A launcher that becomes the Python program itself (env execs it) as the whole command is accounted for.
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            status = self.audit.main(["--", "env", sys.executable, "-B", "-c", "pass"])
+        self.assertEqual(status, 0, buf.getvalue())
+
+    def test_the_readme_says_what_the_audit_counts_and_refuses_to_start_with(self):
+        page = " ".join((ROOT / "README.md").read_text(encoding="utf-8").split())
+        for words in ("a relative or empty `PATH` entry taken from that folder",
+                      "a difference either way makes the run NOT PROVEN with status 1",
+                      "The audit runs nothing when its own `PATH` holds a relative or empty entry",
+                      "the way `multiprocessing` starts a child, included"):
+            with self.subTest(words=words):
+                self.assertIn(words, page)
+
     def test_a_copy_of_the_interpreter_under_an_allowed_name_is_taken_for_python(self):
         import shutil
         with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:

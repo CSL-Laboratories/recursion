@@ -112,6 +112,13 @@ words = "a file beside the scan's own script in `tools/` named like a module it 
 example = "tools/json.py or tools/ast.pyc: python3 tools/network_reach.py puts tools/ first on its import path"
 reason = "The scan judges what is under core/; its own folder is not scanned, and a file there named like a module the scan imports runs in the scan itself. It can be built: the scan's script takes its own folder off its import path before it imports anything, as the run-time proof's file does."
 
+[[gap]]
+id = "G22"
+proof = "run-time"
+words = "a Python process started without the hook by a way of starting that the hook does not see (a copy of the module `_posixsubprocess` made anew, or a program you allow by name that starts one), which the run neither sees nor counts"
+example = "a fresh copy of _posixsubprocess made with the import machinery's builtin loader, whose fork_exec starts python3 -I; sh -c 'python3 -I ...' with sh allowed"
+reason = "The run counts the starts the hook sees against the processes that loaded the hook, so a hooked process started by an unseen way is refused; a process that neither loads the hook nor is seen starting leaves no trace in the run. Only a net outside the processes, such as a count of the processes the system itself started, can see it."
+
 [[claim]]
 text = "a later change that adds a call home, a module or a refused construct goes red"
 reason = "Once said; only the kinds the tests plant go red."

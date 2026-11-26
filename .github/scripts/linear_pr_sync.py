@@ -83,113 +83,194 @@ SHOWN_URL_START_RE = re.compile(
     re.escape(REFUSED_URL_WORDS) + r" (?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?"
     r"|[A-Za-z][A-Za-z0-9+.-]*://"
 )
-# Characters that never stand in a URL: a URL's path, query and fragment end
-# at the first of them.
-_NEVER_IN_URL = frozenset('"<>\\^`{|}')
-# Characters that join one URL to the next in a text: a scheme right after one
-# of them starts a new URL, even inside the authority of the URL before.
-_URL_JOINERS = frozenset("\"'(),;<>[]\\^`{|}")
+# SHOWN_TEXT_LIMIT (int, or None for no cut; default 100_000): the most
+# characters of one text that shown_text reads. A longer text is cut to this
+# length BEFORE it is read for URLs, and SHOWN_TEXT_CUT is put after what is
+# shown, so that a long or hostile answer body cannot hold up the run. Reading
+# takes time in step with the length of the text. These scripts run in a
+# hosted job with no settings file of a person, so the value stands here; a
+# caller may pass its own limit to shown_text.
+SHOWN_TEXT_LIMIT: int | None = 100_000
+SHOWN_TEXT_CUT = (
+    " <cut: only the first {limit} of {length} characters were read and shown; "
+    "the rest is withheld so that a long text cannot hold up the run; "
+    "SHOWN_TEXT_LIMIT at the top of this script sets the length>"
+)
 _SCHEME_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
 _SCHEME_CHARS = _SCHEME_LETTERS | frozenset("0123456789+.-")
+_SPACE_RE = re.compile(r"\s")
 
 
-def shown_text(text: str) -> str:
+def shown_text(text: str, limit: int | None = None) -> str:
     """Return the text as it may leave the run.
 
-    Every URL in it loses its sign-in, however URLs are joined. Its authority
-    runs from its start to the first '/', '?' or '#', a line break, or a new
-    URL that starts after a joining character (a '://' inside it does not end
-    it otherwise, since a password may hold one), and everything up to the
-    LAST '@' of the authority becomes SIGN_IN_HIDDEN. Its path, query and
-    fragment end at white space, a character that never stands in a URL, a
-    closing bracket it did not open, its own opening quote, or the start of
-    the next URL in its path (a URL that starts inside a query or a fragment
-    is part of the value there, since its scheme may hold the end of that
-    value). A query member is shown only when its key is in
-    SHOWN_QUERY_VALUES and its value has that key's exact shape ('&' and ';'
-    both part members); any other value of such a key becomes VALUE_HIDDEN,
+    Where a URL ends is never a reason to show anything: whatever this
+    reading is unsure of is hidden. A URL starts after a scheme and '://' (or
+    after REFUSED_URL_WORDS). Its authority runs to the first '/' (other than
+    the slashes of a '://'), '?', '#' or line break, and everything up to its
+    LAST '@' becomes SIGN_IN_HIDDEN, however many URLs it spans. The URL then
+    runs to the next white space or the end of the text. Its path is shown up
+    to its first '?' or '#', or up to a new URL that starts in it, which is
+    read the same way. From that '?' or '#' to the white space nothing is
+    shown but what matches, whole and exactly, a form these scripts build: a
+    query member whose key is in SHOWN_QUERY_VALUES with a value of that key's
+    shape ('&' and ';' part members), or a fragment that matches
+    SHOWN_FRAGMENT_RE. Any other value of such a key becomes VALUE_HIDDEN,
     every other member becomes VALUE_HIDDEN whole, key and all (a token can
-    stand where a key stands), and so does a fragment other than
-    SHOWN_FRAGMENT_RE. A text with no URL comes back unchanged.
+    stand where a key stands), and so does any other fragment; no character
+    inside that span ends the hiding. A text longer than limit (by default
+    SHOWN_TEXT_LIMIT) is cut to it first, the part the cut may have split is
+    hidden, and SHOWN_TEXT_CUT says so. A text with no URL that is not cut
+    comes back unchanged. Every search moves forward only, so the time grows
+    with the length of the text.
     """
     text = str(text)
-    out: list[str] = []
-    pos = 0
-    while True:
-        match = SHOWN_URL_START_RE.search(text, pos)
-        if match is None:
+    bound = SHOWN_TEXT_LIMIT if limit is None else limit
+    if bound is not None and bound < 0:
+        raise ValueError(f"the limit of shown_text is a length and cannot be negative: {bound}")
+    note = ""
+    if bound is not None and len(text) > bound:
+        note = SHOWN_TEXT_CUT.format(limit=bound, length=len(text))
+        text = text[:bound]
+    return _ShownReading(text, cut=bool(note)).shown() + note
+
+
+class _ShownReading:
+    """One reading of a text by shown_text's rule.
+
+    Every place it looks for (the next '://', the refusal's words, '?', '#',
+    line break, '/' that ends an authority, '@' or white space) is kept with
+    the place it was looked for from, and is looked for again only once the
+    reading has passed it; so no part of the text is searched more than a few
+    times.
+    """
+
+    def __init__(self, text: str, cut: bool) -> None:
+        self.text = text
+        self.cut = cut
+        self.places: dict[str, tuple[int, int]] = {}
+        self.slash = (-1, -1)
+        self.sign = (-1, -1, -1)
+
+    def next(self, needle: str, at: int) -> int:
+        """The first place at or after at where needle stands, else the length.
+
+        The needle ' ' stands for any white space.
+        """
+        begin, place = self.places.get(needle, (-1, -1))
+        if not 0 <= begin <= at <= place:
+            if needle == " ":
+                match = _SPACE_RE.search(self.text, at)
+                place = match.start() if match else len(self.text)
+            else:
+                place = self.text.find(needle, at)
+                place = len(self.text) if place < 0 else place
+            self.places[needle] = (at, place)
+        return place
+
+    def url_start(self, at: int) -> tuple[int, int] | None:
+        """(where the next URL at or after at begins, where its authority begins).
+
+        A '://' is walked back from only until the reading passes it, which it
+        does after at most two calls, so this needs nothing kept of its own.
+        """
+        text = self.text
+        refusal = self.next(REFUSED_URL_WORDS + " ", at)
+        found = None
+        search = at
+        while True:
+            colon = self.next("://", search)
+            if colon >= refusal:
+                break
+            begin = colon
+            while begin > at and text[begin - 1] in _SCHEME_CHARS:
+                begin -= 1
+            while begin < colon and text[begin] not in _SCHEME_LETTERS:
+                begin += 1
+            if begin < colon:
+                found = (begin, colon + 3)
+                break
+            search = colon + 1
+        if found is None and refusal < len(text):
+            found = (refusal, SHOWN_URL_START_RE.match(text, refusal).end())
+        return found
+
+    def slash_end(self, start: int) -> int:
+        """The first '/' at or after start that is not one of the slashes of a '://'."""
+        text = self.text
+        if text.startswith("/", start):
+            return start
+        begin, place = self.slash
+        if 0 <= begin <= start <= place:
+            return place
+        place = start
+        while True:
+            place = text.find("/", place)
+            if place < 0:
+                place = len(text)
+            elif place > start and text[place - 1] == ":" and text.startswith("/", place + 1):
+                place += 2
+                continue
             break
-        start = match.end()
-        out.append(text[pos:start])
-        end = _authority_end(text, start)
+        self.slash = (start, place)
+        return place
+
+    def last_sign(self, start: int, end: int) -> int:
+        """The last '@' in text[start:end], else -1."""
+        begin, stop, place = self.sign
+        if not (0 <= begin <= start and stop == end):
+            place = self.text.rfind("@", start, end)
+            self.sign = (start, end, place)
+        return place if place >= start else -1
+
+    def shown(self) -> str:
+        text = self.text
+        out: list[str] = []
+        pos = 0
+        while True:
+            found = self.url_start(pos)
+            if found is None:
+                break
+            out.append(text[pos:found[1]])
+            pos = self.url(found[1], out)
+        out.append(text[pos:])
+        return "".join(out)
+
+    def url(self, start: int, out: list[str]) -> int:
+        """Show the URL whose authority begins at start; return where reading goes on."""
+        text = self.text
+        end = min(
+            self.slash_end(start),
+            self.next("?", start),
+            self.next("#", start),
+            self.next("\r", start),
+            self.next("\n", start),
+        )
+        if self.cut and end == len(text):
+            # The cut may have taken the authority's last '@' with it.
+            if start < end:
+                out.append(SIGN_IN_HIDDEN)
+            return end
         host = start
-        at = text.rfind("@", start, end)
+        at = self.last_sign(start, end)
         if at >= 0:
             out.append(SIGN_IN_HIDDEN + "@")
             host = at + 1
-        stop = host
-        while stop < end and not text[stop].isspace():
-            stop += 1
-        out.append(text[host:stop])
-        if stop < end:
-            pos = stop
-            continue
-        tail = _rest_end(text, end, match.start())
-        out.append(_shown_rest(text[end:tail]))
-        pos = tail
-    out.append(text[pos:])
-    return "".join(out)
-
-
-def _authority_end(text: str, start: int) -> int:
-    """Where the authority that begins at start ends."""
-    end = start
-    while end < len(text):
-        char = text[end]
-        if char in "?#\r\n":
-            break
-        if char == "/":
-            if end > start and text[end - 1] == ":" and text.startswith("/", end + 1):
-                scheme = end - 1
-                while scheme > start and text[scheme - 1] in _SCHEME_CHARS:
-                    scheme -= 1
-                if (
-                    start < scheme < end - 1
-                    and text[scheme] in _SCHEME_LETTERS
-                    and (text[scheme - 1] in _URL_JOINERS or text[scheme - 1].isspace())
-                ):
-                    return scheme
-                end += 2
-                continue
-            break
-        end += 1
-    return end
-
-
-def _rest_end(text: str, end: int, url_start: int) -> int:
-    """Where the path, query and fragment that begin at end stop."""
-    quote = text[url_start - 1] if url_start > 0 and text[url_start - 1] == "'" else ""
-    opened = {"(": 0, "[": 0}
-    limit = end
-    while limit < len(text):
-        char = text[limit]
-        if char.isspace() or char in _NEVER_IN_URL or char == quote:
-            break
-        if char in "([":
-            opened[char] += 1
-        elif char in ")]":
-            partner = "(" if char == ")" else "["
-            if not opened[partner]:
-                break
-            opened[partner] -= 1
-        limit += 1
-    nxt = SHOWN_URL_START_RE.search(text, end, limit)
-    if nxt is None:
-        return limit
-    before = text[end:nxt.start()]
-    if "?" in before or "#" in before:
-        return limit
-    return nxt.start()
+        space = self.next(" ", host)
+        if space < end:
+            out.append(text[host:space])
+            return space
+        out.append(text[host:end])
+        space = self.next(" ", end)
+        stop = min(self.next("?", end), self.next("#", end), space)
+        found = self.url_start(end)
+        if found is not None and found[0] < stop:
+            out.append(text[end:found[0]])
+            return found[0]
+        out.append(text[end:stop])
+        if stop < space:
+            out.append(_shown_rest(text[stop:space]))
+        return space
 
 
 def _shown_rest(rest: str) -> str:

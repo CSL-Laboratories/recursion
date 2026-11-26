@@ -3146,11 +3146,11 @@ JOINED_TABLE = (
     ),
     (
         '{"a":"https://h.example/x?page=1","b":"https://madeupuser:fakepw9@h2.example/y"}',
-        '{"a":"https://h.example/x?page=1","b":"https://<sign-in hidden>@h2.example/y"}',
+        '{"a":"https://h.example/x?page=<hidden>',
     ),
     (
         '{"a":"https://h.example","b":"https://madeupuser:fakepw9@h2.example/y"}',
-        '{"a":"https://h.example","b":"https://<sign-in hidden>@h2.example/y"}',
+        '{"a":"https://<sign-in hidden>@h2.example/y"}',
     ),
     (
         "[https://a.example/x][https://madeupuser:fakepw9@b.example/]",
@@ -3170,11 +3170,11 @@ JOINED_TABLE = (
     ),
     (
         "(https://a.example/x?page=1)(https://madeupuser:fakepw9@b.example/)",
-        "(https://a.example/x?page=1)(https://<sign-in hidden>@b.example/)",
+        "(https://a.example/x?page=<hidden>",
     ),
     (
         "'https://a.example/x?page=1','https://madeupuser:fakepw9@b.example/'",
-        "'https://a.example/x?page=1','https://<sign-in hidden>@b.example/'",
+        "'https://a.example/x?page=<hidden>",
     ),
     ("see https://h.example/wiki/A_(b)?k=faketok7 now", "see https://h.example/wiki/A_(b)?<hidden> now"),
     (
@@ -3446,7 +3446,7 @@ class JoinedUrlAndQueryTests(unittest.TestCase):
                 with self.subTest(road=road, given=given):
                     for secret in MADE_UP_SECRETS:
                         self.assertNotIn(secret, text)
-                    self.assertIn("<sign-in hidden>", text)
+                    self.assertTrue("<sign-in hidden>" in text or "<hidden>" in text)
 
     def test_generated_inputs_never_show_a_made_up_secret(self) -> None:
         leaks: list[tuple[str, str]] = []
@@ -3458,8 +3458,227 @@ class JoinedUrlAndQueryTests(unittest.TestCase):
             for road, text in outputs.items():
                 if any(secret in text for secret in MADE_UP_SECRETS):
                     leaks.append((road, given))
-        self.assertGreater(count, 5000)
+        self.assertEqual(count, GENERATED_COUNT)
         self.assertEqual(leaks[:5], [], f"{len(leaks)} leaks")
+
+
+
+# The exact number of texts the generators build; a generator that quietly
+# builds fewer goes red.
+GENERATED_COUNT = 19_584
+EARLY_END_GENERATED_COUNT = 6_840
+# Characters at which a reading could take a URL to end before the next white
+# space: an unopened closing bracket, characters that never stand in a URL, the
+# URL's own opening quote, joining characters, and characters that repr writes
+# as a backslash escape (DEL, NUL, a zero-width space).
+EARLY_ENDS = (
+    ")", "]", "(", "[", "{", "}", "|", "^", "\\", '"', "'", "`", "<", ">", ",", ";",
+    "\x7f", "\x00", "\u200b",
+)
+# A URL that a reading could take to end early, with a made-up token after that
+# point; each is shown with the token hidden by every road.
+EARLY_END_INPUTS = (
+    "https://h.example/x?q=a|b&access_token=faketok7",
+    "https://h.example/x?q={a}&access_token=faketok7",
+    "https://h.example/x?q=a^b&access_token=faketok7",
+    "https://h.example/x?q=a\\b&access_token=faketok7",
+    'https://h.example/x?q=a"b&access_token=faketok7',
+    "https://h.example/a)b?access_token=faketok7",
+    "https://h.example/a]b?access_token=faketok7",
+    "https://h.example/a|b?access_token=faketok7",
+    "'https://h.example/x?q=a'b&access_token=faketok7'",
+    "https://h.example/x#a`b&access_token=faketok7",
+    "https://h.example/x?q=a\x7f&access_token=faketok7",
+    "https://h.example/x?q=a\x00&access_token=faketok7",
+    "https://h.example/x?q=a\u200b&access_token=faketok7",
+)
+EARLY_END_TABLE = (
+    ("https://h.example/x?q=a|b&access_token=faketok7", "https://h.example/x?<hidden>&<hidden>"),
+    ("https://h.example/x?q={a}&access_token=faketok7", "https://h.example/x?<hidden>&<hidden>"),
+    ("https://h.example/a)b?access_token=faketok7", "https://h.example/a)b?<hidden>"),
+    ("https://h.example/a]b?access_token=faketok7", "https://h.example/a]b?<hidden>"),
+    ("https://h.example/a|b?access_token=faketok7", "https://h.example/a|b?<hidden>"),
+    ("'https://h.example/x?q=a'b&access_token=faketok7'", "'https://h.example/x?<hidden>&<hidden>"),
+    ("https://h.example/x#a`b&access_token=faketok7", "https://h.example/x#<hidden>"),
+    ("https://h.example/x?page=1\x7f&access_token=faketok7", "https://h.example/x?page=<hidden>&<hidden>"),
+    ("https://h.example/x?page=1)&faketok7", "https://h.example/x?page=<hidden>&<hidden>"),
+    ("https://h.example/x#discussion_r1)faketok7", "https://h.example/x#<hidden>"),
+    (
+        '{"url":"https://h.example/p?page=1\\u0026access_token=faketok7"}',
+        '{"url":"https://h.example/p?page=<hidden>',
+    ),
+    (
+        "https://madeupuser:fakepw9,https://faketok7@h.example/x",
+        "https://<sign-in hidden>@h.example/x",
+    ),
+    ("https://h.example/x?page=2 and https://h.example/y", "https://h.example/x?page=2 and https://h.example/y"),
+    ("(https://h.example/x)", "(https://h.example/x)"),
+)
+# A megabyte of text is read in less than this many seconds: a generous bound,
+# more than ten times the slowest form measured on CPython 3.12 and the
+# free-threaded 3.14t. The time grows with the length, so a smaller text gets
+# its share of it, and a reading whose time grows faster goes red at the
+# smaller size first.
+SECONDS_PER_MEGABYTE = 2.0
+MEGABYTE = 1 << 20
+
+
+def early_end_inputs():
+    """Each early-end character in the path, the query and the fragment, before
+    and after a made-up token or sign-in, inside each kind of bracket or quote,
+    alone, after another URL and before another URL."""
+    user, password, token = MADE_UP_SECRETS
+    templates = (
+        "https://h.example/a{e}b?access_token={t}",
+        "https://h.example/a{e}?{t}=1",
+        "https://h.example/a{e}#access_token={t}",
+        "https://h.example/a{e}https://{u}:{p}@b.example/",
+        "https://h.example/x?q=a{e}b&access_token={t}",
+        "https://h.example/x?access_token={t}{e}b",
+        "https://h.example/x?page=1{e}&{t}",
+        "https://h.example/x?state=open{e};{t}=1",
+        "https://h.example/x?q={e}{t}",
+        "https://h.example/x?page=2{e}https://{u}:{p}@b.example/",
+        "https://h.example/x#a{e}b&access_token={t}",
+        "https://h.example/x#{t}{e}b",
+        "https://h.example/x#discussion_r1{e}{t}",
+        "https://{u}:{p}{e}x@b.example/y",
+        "https://h.example{e}?access_token={t}",
+    )
+    wraps = (("", ""), ("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"), ('"', '"'), ("'", "'"), ("`", "`"))
+    for early in EARLY_ENDS:
+        for template in templates:
+            url = template.format(e=early, t=token, u=user, p=password)
+            for left, right in wraps:
+                wrapped = left + url + right
+                yield wrapped
+                yield "https://a.example/x," + wrapped
+                yield wrapped + "https://a.example/x?page=1"
+
+
+def every_road(text: str) -> dict[str, str]:
+    """The text through every road of this script, through shown_text itself,
+    after the refusal's own words, and inside the repr of a GraphQL errors list."""
+    outputs = road_outputs(text)
+    outputs["shown_text"] = mod.shown_text(text)
+    outputs["refusal words"] = mod.shown_text(f"{mod.REFUSED_URL_WORDS} {text}")
+    outputs["repr"] = mod.shown_text(repr([{"message": text}]))
+    return outputs
+
+
+def timed_texts(size: int):
+    """(name, text of about size characters): URLs joined in each joining form,
+    and the shapes that made an earlier reading slow."""
+    user, password, token = MADE_UP_SECRETS
+    signed = f"https://{user}:{password}@b.example/y"
+    units = [signed + joiner for joiner in URL_JOINERS] + [
+        "https://a.example/x",
+        "https://a.example,",
+        "=https://a ",
+        "https:// ",
+        "abcdefghij",
+        f'"{signed}?page=1",',
+        f"https://a.example/x?page=1&access_token={token}",
+        "1://",
+        "a://",
+        f"https://{user}@h ",
+    ]
+    for unit in units:
+        yield repr(unit), unit * (size // len(unit) + 1)
+    yield "many URLs, then a long scheme", "https://a.example/x?q " * (size // 44) + "b" * (size // 2) + "://h"
+
+
+class EarlyEndAndTimeTests(unittest.TestCase):
+    """Where a URL ends is never a reason to show anything, and a text is read
+    in time that grows with its length."""
+
+    def test_early_end_table(self) -> None:
+        for given, shown in EARLY_END_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), shown)
+                self.assertEqual(mod.shown_text(shown), shown)
+
+    def test_early_ends_through_every_road(self) -> None:
+        for given in EARLY_END_INPUTS:
+            outputs = every_road(given)
+            self.assertEqual(len(outputs), ROAD_COUNT)
+            for road, text in outputs.items():
+                with self.subTest(road=road, given=given):
+                    self.assertNotIn(MADE_UP_TOKEN, text)
+
+    def test_generated_early_ends_never_show_a_made_up_secret(self) -> None:
+        leaks: list[tuple[str, str]] = []
+        count = 0
+        for given in early_end_inputs():
+            count += 1
+            for road, text in every_road(given).items():
+                if any(secret in text for secret in MADE_UP_SECRETS):
+                    leaks.append((road, given))
+        self.assertEqual(count, EARLY_END_GENERATED_COUNT)
+        self.assertEqual(leaks[:5], [], f"{len(leaks)} leaks")
+
+    def test_a_megabyte_is_read_in_time(self) -> None:
+        import time
+
+        slow: list[tuple[str, int, float]] = []
+        for small, large in zip(timed_texts(MEGABYTE // 16), timed_texts(MEGABYTE)):
+            for unit, text in (small, large):
+                with mock.patch.object(mod, "SHOWN_TEXT_LIMIT", None, create=True):
+                    began = time.perf_counter()
+                    shown = mod.shown_text(text)
+                    took = time.perf_counter() - began
+                for secret in MADE_UP_SECRETS:
+                    self.assertNotIn(secret, shown, unit)
+                if took > SECONDS_PER_MEGABYTE * len(text) / MEGABYTE:
+                    slow.append((unit, len(text), round(took, 2)))
+                    break
+        # Many URLs inside one long authority: a search done again for each of
+        # them would still be quick at a megabyte, so these two are also read
+        # at four.
+        for unit in ("https:// ", "=https://a "):
+            if slow:
+                break
+            text = unit * (4 * MEGABYTE // len(unit) + 1)
+            with mock.patch.object(mod, "SHOWN_TEXT_LIMIT", None, create=True):
+                began = time.perf_counter()
+                mod.shown_text(text)
+                took = time.perf_counter() - began
+            if took > SECONDS_PER_MEGABYTE * len(text) / MEGABYTE:
+                slow.append((unit, len(text), round(took, 2)))
+        self.assertEqual(slow, [])
+
+    def test_a_long_text_is_cut_before_it_is_read(self) -> None:
+        signed = "https://madeupuser:fakepw9@b.example/y?page=2&access_token=faketok7#discussion_r12 "
+        text = "x" * 20 + signed * 3
+        for limit in range(len(text)):
+            with self.subTest(limit=limit):
+                shown = mod.shown_text(text, limit=limit)
+                words = mod.SHOWN_TEXT_CUT.format(limit=limit, length=len(text))
+                self.assertTrue(shown.endswith(words))
+                self.assertNotIn("mad", shown)
+                self.assertNotIn("fak", shown)
+        self.assertEqual(mod.shown_text(text, limit=len(text)), mod.shown_text(text))
+        self.assertNotIn("<cut:", mod.shown_text(text))
+
+    def test_the_limit_is_a_named_value(self) -> None:
+        self.assertIsInstance(mod.SHOWN_TEXT_LIMIT, int)
+        self.assertEqual(mod.SHOWN_TEXT_LIMIT, 100_000)
+        long_text = "a" * (mod.SHOWN_TEXT_LIMIT + 5)
+        shown = mod.shown_text(long_text)
+        self.assertEqual(
+            shown,
+            "a" * mod.SHOWN_TEXT_LIMIT
+            + mod.SHOWN_TEXT_CUT.format(limit=mod.SHOWN_TEXT_LIMIT, length=len(long_text)),
+        )
+        self.assertIn("SHOWN_TEXT_LIMIT", mod.SHOWN_TEXT_CUT)
+        with mock.patch.object(mod, "SHOWN_TEXT_LIMIT", None):
+            self.assertEqual(mod.shown_text(long_text), long_text)
+        with mock.patch.object(mod, "SHOWN_TEXT_LIMIT", 3):
+            self.assertTrue(mod.shown_text("abcdef").startswith("abc <cut: only the first 3 of 6 "))
+        with self.assertRaises(ValueError):
+            mod.shown_text("abc", limit=-1)
+# The roads every_road sends a text through in this file.
+ROAD_COUNT = 14
 
 
 if __name__ == "__main__":

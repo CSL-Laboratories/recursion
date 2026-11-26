@@ -496,7 +496,7 @@ class ProductionLauncher:
         process = None
         isolated = self.run_isolation == 'namespaces'
         try:
-            for name in ('stdin.fifo', 'env.fifo') + ((REPORT_FIFO,) if isolated else ()):
+            for name in ('stdin.fifo', 'env.fifo', REPORT_FIFO):
                 os.mkfifo(run_dir / name, 0o600)
             for name in ('stdout.jsonl', 'stderr.log'):
                 os.close(os.open(run_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
@@ -504,8 +504,7 @@ class ProductionLauncher:
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
             stdin_fd = os.open(run_dir / 'stdin.fifo', flags)
             env_fd = os.open(run_dir / 'env.fifo', flags)
-            if isolated:
-                report_fd = os.open(run_dir / REPORT_FIFO, flags)
+            report_fd = os.open(run_dir / REPORT_FIFO, flags)
             self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=home)
             ctx.launches += 1
             try:
@@ -522,11 +521,11 @@ class ProductionLauncher:
             stdin_fd = None
             os.write(env_fd, (ISOLATED_MARK if isolated else b'') + b'%d\n' % len(payload) + payload)
             self._wait_env_read(env_fd)
-            if isolated:
-                # The run's init, as the daemon sees it, is on record before the launch is published:
-                # Stop answers 'stopped' only once it is gone (UnitKillTree.confirm).
-                init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
-                self._daemon.record_init(ctx.run_id, init_pid, init_start, group)
+            # The run's first process, as the daemon sees it, is on record before the launch is published:
+            # Stop answers 'stopped' only once it, and what it holds, is gone (UnitKillTree.confirm).
+            init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
+            self._daemon.record_init(ctx.run_id, init_pid, init_start, group,
+                                     'pidns' if isolated else 'subreaper')
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:

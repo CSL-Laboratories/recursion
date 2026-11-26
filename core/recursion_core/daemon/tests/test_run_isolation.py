@@ -121,6 +121,44 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
         self.assertIsNone(self.init.poll())
 
+    def first_with_a_child(self):
+        """A stand-in first process of a subreaper run with one child of its own; both this case's."""
+        first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
+                                  'import os, time\nif os.fork() == 0:\n    time.sleep(%d)\n    os._exit(0)\n'
+                                  'time.sleep(%d)' % (STANDIN_LIFE_S, STANDIN_LIFE_S)])
+        self.addCleanup(lambda: (first.poll() is None and first.kill(), first.wait(10)))
+        deadline = time.monotonic() + 10
+        while not daemon_module.proc_children(first.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        child = daemon_module.proc_children(first.pid)[0]
+        self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))  # this case's own
+        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
+        return first, child
+
+    def test_a_subreaper_run_member_left_after_its_first_process_is_ended_before_stopped(self):
+        first, child = self.first_with_a_child()
+        self.daemon.stop(self.run_id, cgroup=self.group)  # the tree is walked before the unit's stop
+        first.kill()  # as the unit's stop ends what is in the unit; the child is elsewhere
+        first.wait(10)
+        self.assertTrue(alive(child))
+        self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0), EMPTY)
+        self.assertFalse(alive(child))
+
+    def test_a_member_that_cannot_be_ended_keeps_the_answer_off_stopped(self):
+        first, child = self.first_with_a_child()
+        self.daemon.stop(self.run_id, cgroup=self.group)
+        first.kill()
+        first.wait(10)
+        with mock.patch.object(daemon_module.signal, 'pidfd_send_signal'):  # a kill that does not take
+            self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 0.3), UNKNOWN)
+        self.assertTrue(alive(child))
+
+    def test_a_first_process_that_ended_before_it_was_put_on_record_is_on_record_as_gone(self):
+        self.end_init()
+        self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper')
+        self.assertEqual(self.registry.run_init(self.run_id), (self.init.pid, '1', 'subreaper'))
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+
     def test_an_init_is_put_on_record_only_alive_with_its_start_time_and_inside_the_unit(self):
         with self.assertRaises(OSError):
             self.daemon.record_init(self.run_id, self.init.pid, '1', self.group)
@@ -284,7 +322,8 @@ class LiveRunIsolationTest(unittest.TestCase):
         while not out.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         inside, moved = out.read_text().split()
-        self.leftover = self.host_pid(ctx.cgroup, int(inside))
+        # With no pid namespace of its own the run's pids are the host's.
+        self.leftover = self.host_pid(ctx.cgroup, int(inside)) if run_isolation == 'namespaces' else int(inside)
         return ctx.cgroup, moved
 
     def host_pid(self, group, inside):
@@ -305,6 +344,13 @@ class LiveRunIsolationTest(unittest.TestCase):
     def test_a_process_of_the_run_cannot_leave_the_unit_and_stopped_follows_its_end(self):
         group, moved = self.launch('namespaces')
         self.assertTrue(moved.startswith('refused:'), moved)
+        self.assertEqual(self.stop(group), (EMPTY, False))
+        self.assertEqual(self.daemon.registry.get(self.run_id).state, 'terminated')
+
+    def test_under_unit_only_a_process_that_left_the_unit_ends_before_stopped(self):
+        group, moved = self.launch('unit_only')
+        self.assertEqual(moved, 'moved')  # no namespace: the kernel allows the move
+        self.assertNotIn(group, Path(f'/proc/{self.leftover}/cgroup').read_text())
         self.assertEqual(self.stop(group), (EMPTY, False))
         self.assertEqual(self.daemon.registry.get(self.run_id).state, 'terminated')
 

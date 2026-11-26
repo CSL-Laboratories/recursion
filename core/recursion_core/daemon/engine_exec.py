@@ -6,21 +6,30 @@ length-prefixed JSON object of strings from the FIFO. The engine never sees the 
 manager's environment: only the names the child-environment policy
 (``recursion_core.child_env``, B1) accepted.
 
-Two shapes, chosen by the daemon in the frame's header (the person's run isolation setting):
+In both shapes this process stays the unit's main process and starts one child, the run's
+first process, which starts the engine as its own child and adopts every orphan of the run.
+This process exits with the engine's own status the moment the engine ends; the first
+process stays while the run has members, as the engine's leftovers did before, and the
+daemon holds what that first process holds. It tells the daemon the first process's pid and
+start time, or what the host refused, through ``REPORT_FIFO`` beside the environment FIFO,
+before the engine is started. Two shapes, chosen by the daemon in the frame's header (the
+person's run isolation setting):
 
-* a plain header (``unit_only``): this process replaces itself with the engine through
-  ``execve``, so the engine keeps the unit's main pid and cgroup;
-* a header that starts with ``ISOLATED_MARK`` (``namespaces``, the shipped default): this
-  process moves into a user namespace that maps only its own uid and gid, a mount namespace,
-  a cgroup namespace rooted at the unit's own cgroup and a pid namespace. Its one child is
-  the run's init (pid 1 of the run, with a fresh ``/proc``); the init starts the engine as its child, forwards SIGINT, SIGTERM and
-  SIGHUP to it and reaps every orphan of the run. The kernel then refuses a move of any of
-  the run's processes to a cgroup outside the unit, and when the init ends it ends every
-  process of the run, wherever its cgroup is. This process stays the unit's main process and
-  exits with the engine's own status the moment the engine ends; the init stays while the
-  run's pid namespace has members, as the engine's leftovers did before.
-  It tells the daemon the init's pid and start time, or which namespace the host refused,
-  through ``REPORT_FIFO`` beside the environment FIFO.
+* a plain header (``unit_only``, the shipped default): the first process is the kernel's
+  child subreaper of the run, so every orphan of the run becomes its child wherever its
+  cgroup is. At Stop the daemon walks that tree before the unit is stopped and ends every
+  member of it, also one that moved out of the unit. The run can still move a process out
+  of the unit and end the first process itself: then what was moved is out of sight;
+* a header that starts with ``ISOLATED_MARK`` (``namespaces``): this process moves into a
+  user namespace that maps only its own uid and gid, a mount namespace, a cgroup namespace
+  rooted at the unit's own cgroup and a pid namespace, and the first process is pid 1 of the
+  run, with a fresh ``/proc``. The kernel then refuses a move of any of the run's processes
+  to a cgroup outside the unit, and when the first process ends it ends every process of
+  the run, wherever its cgroup is.
+
+In neither shape does Stop reach a process that the run asked another service of the
+person (the user's service manager, over the user's message bus) to start: that process is
+not the run's descendant.
 
 The environment is never an argument or a unit property, so a credential in it is not
 visible in ``/proc/<pid>/cmdline`` or ``systemctl show``. This file imports only the
@@ -36,7 +45,7 @@ import sys
 MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's write never blocks
 # The first byte of a frame whose run gets namespaces of its own. Part of the frame format, not a setting.
 ISOLATED_MARK = b'N'
-# Beside the environment FIFO; made by the daemon for an isolated run. Part of the protocol, not a setting.
+# Beside the environment FIFO; made by the daemon for every run. Part of the protocol, not a setting.
 REPORT_FIFO = 'report.fifo'
 # The namespaces of an isolated run, in the order a refusal is named (the user namespace lets an
 # unprivileged user make the other three).
@@ -45,6 +54,8 @@ NAMESPACES = (('user', 'CLONE_NEWUSER'), ('mnt', 'CLONE_NEWNS'), ('cgroup', 'CLO
 FORWARDED = ('SIGINT', 'SIGTERM', 'SIGHUP')
 # mount(2) flags from the kernel's ABI.
 MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 16384, 1 << 18
+# prctl(2) option from the kernel's ABI.
+PR_SET_CHILD_SUBREAPER = 36
 
 
 def _read_frame(path):
@@ -142,12 +153,25 @@ def enter_namespaces(unshare=None, probe=None):
     return None
 
 
-def _mount(source, target, fstype, flags):
+def _libc():
     import ctypes
-    libc = ctypes.CDLL(None, use_errno=True)
+    return ctypes, ctypes.CDLL(None, use_errno=True)
+
+
+def _mount(source, target, fstype, flags):
+    ctypes, libc = _libc()
     libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
     enc = (lambda s: s.encode() if s is not None else None)
     if libc.mount(enc(source), enc(target), enc(fstype), flags, None) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def become_subreaper():
+    """Make this process the adopter of every orphan among its descendants (prctl(2))."""
+    ctypes, libc = _libc()
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         number = ctypes.get_errno()
         raise OSError(number, os.strerror(number))
 
@@ -165,16 +189,24 @@ def _line(fd):
     return data.decode('ascii', 'replace').strip()
 
 
-def _init(executable, argv, env, go_r, ready_w, status_w):
-    """pid 1 of the run. Never returns."""
+def _first(executable, argv, env, isolated, go_r, ready_w, status_w):
+    """The run's first process: pid 1 of the run, or its child subreaper. Never returns."""
     try:
-        _line(go_r)  # the main read this process's start time before /proc is replaced
-        os.close(go_r)
-        _mount(None, '/', None, MS_REC | MS_PRIVATE)
-        _mount('proc', '/proc', 'proc', MS_NOSUID | MS_NODEV | MS_NOEXEC)
+        if _line(go_r) != 'go':  # the main read this process's start time (before /proc is replaced)
+            os._exit(127)
+        if isolated:
+            _mount(None, '/', None, MS_REC | MS_PRIVATE)
+            _mount('proc', '/proc', 'proc', MS_NOSUID | MS_NODEV | MS_NOEXEC)
+        else:
+            become_subreaper()
     except OSError as exc:
-        os.write(ready_w, b'refused mnt %s\n' % errname(exc.errno).encode())
+        os.write(ready_w, b'refused %s %s\n' % (b'mnt' if isolated else b'subreaper', errname(exc.errno).encode()))
         os._exit(127)
+    os.write(ready_w, b'ready\n')
+    os.close(ready_w)
+    if _line(go_r) != 'run':  # the main put this process on the report first
+        os._exit(127)
+    os.close(go_r)
     engine = [0]
 
     def forward(signum, _frame):
@@ -184,26 +216,25 @@ def _init(executable, argv, env, go_r, ready_w, status_w):
             except OSError:
                 pass
     for name in FORWARDED:
-        signal.signal(getattr(signal, name), forward)
+        # pid 1 of the run forwards; the subreaper ignores them, as the unit's stop already reaches
+        # every process the run left in the unit, and it must stay to adopt until the stop ends it.
+        signal.signal(getattr(signal, name), forward if isolated else signal.SIG_IGN)
     pid = os.fork()
     if pid == 0:
         try:
             for name in FORWARDED:
                 signal.signal(getattr(signal, name), signal.SIG_DFL)
-            os.close(ready_w)
             os.close(status_w)
             os.execve(executable, argv, env)
         except BaseException as exc:  # noqa: BLE001 - as in main(): the class only, then 127
             sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
         os._exit(127)
     engine[0] = pid
-    os.write(ready_w, b'ok\n')
-    os.close(ready_w)
     while True:
         try:
             child, status = os.wait()
         except ChildProcessError:
-            break  # pid 1 of the run with no child left: nothing of the run lives but this process
+            break  # no child left: nothing of the run lives but this process
         if child == pid and status_w is not None:
             engine[0] = 0
             os.write(status_w, b'%d\n' % status)
@@ -212,46 +243,49 @@ def _init(executable, argv, env, go_r, ready_w, status_w):
     os._exit(0)
 
 
-def run_isolated(env, argv, report_path, *, unshare=None, probe=None):
-    """The ``namespaces`` shape. Exits with the engine's status; never returns."""
+def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
+    """Start the run under its first process. Exits with the engine's status; never returns."""
     report = os.open(report_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
-    refusal = enter_namespaces(unshare, probe)
-    if refusal is not None:
-        os.write(report, b'refused %s %s\n' % (refusal[0].encode(), refusal[1].encode()))
-        sys.stderr.write('recursion engine_exec: launch refused: run isolation: this host refused the %s '
-                         'namespace (%s)\n' % refusal)
-        os._exit(127)
+    if isolated:
+        refusal = enter_namespaces(unshare, probe)
+        if refusal is not None:
+            os.write(report, b'refused %s %s\n' % (refusal[0].encode(), refusal[1].encode()))
+            sys.stderr.write('recursion engine_exec: launch refused: run isolation: this host refused the %s '
+                             'namespace (%s)\n' % refusal)
+            os._exit(127)
     go_r, go_w = os.pipe()
     ready_r, ready_w = os.pipe()
     status_r, status_w = os.pipe()
-    init = os.fork()
-    if init == 0:
+    first = os.fork()
+    if first == 0:
         for fd in (report, go_w, ready_r, status_r):
             os.close(fd)
         try:
-            _init(argv[0], argv, env, go_r, ready_w, status_w)
+            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w)
         finally:
             os._exit(127)
     for fd in (go_r, ready_w, status_w):
         os.close(fd)
     for name in FORWARDED:
-        # The init forwards these to the engine; this process waits for the engine's status.
+        # The unit's stop reaches every process of the run; this process waits for the engine's status.
         signal.signal(getattr(signal, name), signal.SIG_IGN)
-    with open('/proc/%d/stat' % init) as f:
+    with open('/proc/%d/stat' % first) as f:
         stat = f.read()
     start = stat[stat.rindex(')') + 2:].split()[19]
     os.write(go_w, b'go\n')
-    os.close(go_w)
     ready = _line(ready_r)
     os.close(ready_r)
-    if ready != 'ok':
-        os.write(report, (ready if ready.startswith('refused ') else 'refused init -').encode() + b'\n')
+    if ready != 'ready':
+        os.write(report, (ready if ready.startswith('refused ') else 'refused first -').encode() + b'\n')
         os._exit(127)
-    os.write(report, b'ok %d %s\n' % (init, start.encode()))
+    # On the report before the engine exists, so nothing the engine does can write it first.
+    os.write(report, b'ok %d %s\n' % (first, start.encode()))
     os.close(report)
+    os.write(go_w, b'run\n')
+    os.close(go_w)
     line = _line(status_r)
     if not line.isdigit():
-        os._exit(127)  # the init ended before the engine did
+        os._exit(127)  # the first process ended before the engine did
     status = int(line)
     if os.WIFSIGNALED(status):
         signum = os.WTERMSIG(status)
@@ -260,14 +294,21 @@ def run_isolated(env, argv, report_path, *, unshare=None, probe=None):
     os._exit(os.waitstatus_to_exitcode(status) if os.WIFEXITED(status) else 127)
 
 
+def run_isolated(env, argv, report_path, *, unshare=None, probe=None):
+    """The ``namespaces`` shape of ``run_first``."""
+    run_first(env, argv, report_path, True, unshare=unshare, probe=probe)
+
+
 def main(argv):
     try:
         if len(argv) < 4 or argv[2] != '--' or not os.path.isabs(argv[3]):
             raise ValueError('usage')
         env, isolated = read_launch(argv[1])
-        if isolated:
-            run_isolated(env, argv[3:], os.path.join(os.path.dirname(argv[1]), REPORT_FIFO))
-        os.execve(argv[3], argv[3:], env)
+        report = os.path.join(os.path.dirname(argv[1]), REPORT_FIFO)
+        if not isolated and not os.path.lexists(report):
+            # Run by hand, with no report beside the environment: no daemon would hold a first process.
+            os.execve(argv[3], argv[3:], env)
+        run_first(env, argv[3:], report, isolated)
     except BaseException as exc:  # noqa: BLE001 - nothing may fall through to a half-built launch
         # The class only: an exception message could quote a value.
         sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)

@@ -274,10 +274,13 @@ _RUNS_TABLE = (
     'created REAL NOT NULL, updated REAL NOT NULL)')
 _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
                   '(run_id TEXT PRIMARY KEY, record TEXT NOT NULL)')
-# The init of a run started in namespaces of its own: its pid as the daemon sees it and its start time
-# (field 22 of /proc/<pid>/stat), so a reused number never matches. Additive, as control_runs.
+# The first process of a run: its pid as the daemon sees it, its start time (field 22 of /proc/<pid>/stat),
+# so a reused number never matches, and its kind: 'pidns' (pid 1 of the run's own pid namespace) or
+# 'subreaper' (the kernel's child subreaper of the run, no namespace). Additive, as control_runs.
 _INIT_TABLE = ('CREATE TABLE IF NOT EXISTS run_inits '
-               '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL)')
+               '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL, '
+               "kind TEXT NOT NULL DEFAULT 'pidns')")
+INIT_KINDS = ('pidns', 'subreaper')
 
 
 def proc_start(pid):
@@ -294,6 +297,27 @@ def proc_start(pid):
         raise
     fields = text[text.rindex(')') + 2:].split()
     return None if fields[0] in ('Z', 'X') else fields[19]
+
+
+def proc_children(pid):
+    """The pids /proc gives as children of any thread of ``pid``; empty when it is gone. Other read
+    errors raise OSError."""
+    children = []
+    try:
+        tasks = os.listdir(f'/proc/{pid}/task')
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return children
+        raise
+    for task in tasks:
+        try:
+            text = Path(f'/proc/{pid}/task/{task}/children').read_text()
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                continue
+            raise
+        children.extend(int(word) for word in text.split())
+    return children
 
 
 def proc_cgroup(pid):
@@ -749,25 +773,27 @@ class Registry:
             raise ValueError('control record carries no readable cgroup')
         return True, group
 
-    def run_init_put(self, run_id, pid, start):
+    def run_init_put(self, run_id, pid, start, kind='pidns'):
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
         if not isinstance(pid, int) or pid <= 0 or not isinstance(start, str) or not start.isdigit():
             raise ValueError('run init')
+        if kind not in INIT_KINDS:
+            raise ValueError('run init kind')
         with self._write() as db:
             db.execute(_INIT_TABLE)
-            db.execute('INSERT OR REPLACE INTO run_inits VALUES (?, ?, ?)', (run_id, pid, start))
+            db.execute('INSERT OR REPLACE INTO run_inits VALUES (?, ?, ?, ?)', (run_id, pid, start, kind))
 
     def run_init(self, run_id):
-        """``(pid, start)`` of ``run_id``'s recorded init, or None when it has none on record."""
+        """``(pid, start, kind)`` of ``run_id``'s recorded first process, or None when it has none."""
         with self.lock:
             self._ensure_open()
             table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
                                     "AND name='run_inits'").fetchone()
             if table is None:
                 return None
-            row = self.db.execute('SELECT pid, start FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
-        return None if row is None else (int(row[0]), str(row[1]))
+            row = self.db.execute('SELECT pid, start, kind FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
+        return None if row is None else (int(row[0]), str(row[1]), str(row[2]))
 
     def control_cgroup(self, run_id):
         """The cgroup path ``run_id``'s control record carries, or None when it records none.
@@ -817,6 +843,10 @@ class Daemon:
         self.clock = clock
         self._stop_resend = {}  # run_id -> (not before, wait) after a stop request that failed
         self._inits = {}  # run_id -> pidfd of the run's recorded init, held while it lives
+        # run_id -> {pid: pidfd} of every member of a subreaper run's tree seen under its Stop, and the
+        # runs whose walk could not be finished. Held until the confirm step sees each one gone.
+        self._trees = {}
+        self._tree_unread = set()
 
     def _open(self):
         if self.closed:
@@ -850,6 +880,9 @@ class Daemon:
         with self.lock:
             self._open()
             self.registry.request_stop(run_id)
+            # Before the unit is stopped: the stop ends the first process, and with it the knowledge of
+            # what it adopted outside the unit.
+            self._hold_tree(run_id)
             self._reconcile(self.registry.get(run_id), send_stop=True, cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -860,6 +893,8 @@ class Daemon:
         """
         with self.lock:
             self._open()
+            if self.registry.get(run_id).stop_requested:
+                self._hold_tree(run_id)  # while the first process lives, what it adopted since
             self._reconcile(self.registry.get(run_id), cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -889,28 +924,101 @@ class Daemon:
                 clear = self.init_cleared(run_id, cgroup)
             return clear
 
-    def record_init(self, run_id, pid, start, cgroup):
-        """Put the init of an isolated run on record and hold a pidfd of it.
+    def record_init(self, run_id, pid, start, cgroup, kind='pidns'):
+        """Put the first process of a run on record and hold a pidfd of it.
 
-        Refused (OSError) unless ``pid`` is alive now with this start time and inside ``cgroup``.
+        engine_exec reports it before the engine exists. It may already have ended (an engine that
+        exits at once, with nothing left): it is put on record as gone. Refused (OSError) when a
+        process alive under that number has another start time, and, for a 'pidns' first process
+        (which cannot leave the unit), when it is not inside ``cgroup``.
         """
         with self.lock:
             self._open()
-            fd = os.pidfd_open(pid)
             try:
-                if proc_start(pid) != start:
+                fd = os.pidfd_open(pid)
+            except ProcessLookupError:
+                fd = None
+            try:
+                now = None if fd is None else proc_start(pid)
+                if now is not None and now != start:
                     raise OSError(errno.ESRCH, 'the reported init is not alive with that start time')
-                group = proc_cgroup(pid)
-                if not group or not (group == cgroup or group.startswith(cgroup + '/')):
-                    raise OSError(errno.ESRCH, 'the reported init is not inside the run unit')
-                self.registry.run_init_put(run_id, pid, start)
+                if now is not None and kind == 'pidns':
+                    group = proc_cgroup(pid)
+                    if not group or not (group == cgroup or group.startswith(cgroup + '/')):
+                        raise OSError(errno.ESRCH, 'the reported init is not inside the run unit')
+                self.registry.run_init_put(run_id, pid, start, kind)
             except BaseException:
-                os.close(fd)
+                if fd is not None:
+                    os.close(fd)
                 raise
+            if now is None and fd is not None:
+                os.close(fd)
+                fd = None
             old = self._inits.pop(run_id, None)
             if old is not None:
                 os.close(old)
-            self._inits[run_id] = fd
+            if fd is not None:
+                self._inits[run_id] = fd
+
+    def _hold_tree(self, run_id):
+        """Walk a subreaper run's tree now and hold a pidfd of each member not held yet. Under the lock."""
+        recorded = self.registry.run_init(run_id)
+        if recorded is None or recorded[2] != 'subreaper':
+            return
+        pid, start, _ = recorded
+        try:
+            alive, _ = self._init_alive(run_id, pid, start)
+        except OSError:
+            alive = None
+        if alive is not True:
+            return
+        held = self._trees.setdefault(run_id, {})
+        todo, seen = [pid], {pid}
+        try:
+            while todo:
+                for child in proc_children(todo.pop()):
+                    if child in seen:
+                        continue
+                    seen.add(child)
+                    todo.append(child)
+                    if child in held:
+                        continue
+                    try:
+                        held[child] = os.pidfd_open(child)
+                    except ProcessLookupError:
+                        continue
+        except OSError:
+            log.exception('the walk of the tree of run %s could not be finished', run_id)
+            self._tree_unread.add(run_id)
+
+    def _tree_cleared(self, run_id):
+        """End every held member of a subreaper run's tree that still lives. True once each is gone."""
+        held = self._trees.get(run_id, {})
+        live = [pid for pid, fd in held.items() if not select.select([fd], [], [], 0)[0]]
+        for pid in live:
+            try:
+                signal.pidfd_send_signal(held[pid], signal.SIGKILL)
+            except OSError:
+                pass
+        if live:
+            wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+            deadline = time.monotonic() + wait
+            while True:
+                live = [pid for pid in live if not select.select([held[pid]], [], [], 0)[0]]
+                left = deadline - time.monotonic()
+                if not live or left <= 0:
+                    break
+                select.select([held[pid] for pid in live], [], [], left)
+        if live:
+            log.warning('run %s: Stop could not end %s that the run started (now outside its unit). They '
+                        'still run. End them yourself (they are your own processes) and press Stop again.',
+                        run_id, ', '.join('process %d' % pid for pid in live))
+            return None
+        if run_id in self._tree_unread:
+            return None
+        for fd in self._trees.pop(run_id, {}).values():
+            os.close(fd)
+        return True
 
     def _init_alive(self, run_id, pid, start):
         """(alive, pidfd): True, False, or None when that cannot be told. The pidfd may be None."""
@@ -950,7 +1058,9 @@ class Daemon:
             recorded = self.registry.run_init(run_id)
             if recorded is None:
                 return True
-            pid, start = recorded
+            pid, start, kind = recorded
+            if kind == 'subreaper' and run.stop_requested:
+                self._hold_tree(run_id)
             alive, fd = self._init_alive(run_id, pid, start)
             if alive is True and run.stop_requested:
                 try:
@@ -964,6 +1074,9 @@ class Daemon:
                 fd = self._inits.pop(run_id, None)
                 if fd is not None:
                     os.close(fd)
+                if kind == 'subreaper':
+                    # No pid namespace: the members of its tree outlive it and are ended one by one.
+                    return self._tree_cleared(run_id) if run.stop_requested else None
                 return True
             if alive is None:
                 return None

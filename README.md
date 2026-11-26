@@ -22,8 +22,9 @@ Start here:
 Only what you configure. Recursion sends nothing to its makers: no usage counts, no crash
 reports, no update check, and it makes no install or machine identifier. The daemon opens two
 doors, both on your own machine: the control door, a Unix socket in your runtime folder, and the
-browser view on the loopback address `127.0.0.1`. It starts the engine programs you configured,
-with only the addresses you configured; what an engine program reaches on its own is that
+browser view on the loopback address `127.0.0.1`. It starts the engine programs you configured. The
+only address it puts into an engine's environment is a route's base address that you configured, and
+the daemon's own launcher puts none; what an engine program reaches on its own is that
 program's setting (Codex is started with its update check turned off). A plugin reaches a network
 only under a grant you gave; that proof belongs to the plugin checks in
 `core/recursion_core/plugin_security/`, not to this list. The shipped code may import only the
@@ -52,8 +53,14 @@ Run the proof on your own machine:
 - `python3 core/tests/test_no_call_home_runtime.py` (Linux, CPython 3.12 or later) starts a daemon
   of its own in a temporary folder, leaves it idle, asks its status and stops it, while the
   interpreter's audit hook watches that it reaches no address and looks up no name; then it starts
-  a stand-in engine at an address it configured and checks that only that address is reached. It
-  prints PROVEN (run-time) or NOT PROVEN, and the list of what it does not cover. It runs nothing
+  a stand-in engine, through the product's `spawn` function and with the environment the product's
+  environment builder makes for a route whose base address it configured, and checks that only that
+  address is reached. The test does not start the engine as the daemon does: the daemon's own launch
+  of an engine (a `systemd-run --user` unit) is not run by it. It prints PROVEN (run-time) or NOT
+  PROVEN, and the list of what it does not cover. It prints PROVEN (run-time) only when both parts, the
+  idle daemon and the stand-in engine, ran and passed in that run: a run that names tests after the
+  command (a class or a test) runs only those, prints NOT PROVEN, names the part that did not run, and
+  exits with status 1. It runs nothing
   while the scan finds such a file or folder under `core/` (it prints NOT PROVEN and names it). The daemon itself
   runs only on free-threaded CPython 3.14t; on another interpreter the test stands in for that one
   check, and the rest of the daemon runs as shipped.
@@ -61,8 +68,14 @@ Run the proof on your own machine:
 What is proven, and what is not:
 
 - Proven today, by the second command: as shipped, the daemon reaches no address and looks up no
-  name while it is idle with no engine configured, and with an engine configured it reaches only
-  the address a person configured.
+  name while it is idle with no engine configured. Separately, an engine started by the product's
+  `spawn` function with the environment the product's environment builder makes for a route with a
+  configured base address is handed only that web address, the product opens no connection of its own
+  while starting it, and a stand-in engine reaches exactly that address. That is not the way the daemon
+  starts an engine: the daemon's own launch (a `systemd-run --user` unit,
+  `core/recursion_core/daemon/launcher.py`) is not run by the test, and it hands an engine no base
+  address (it refuses an environment that names one), so what an engine started by the daemon
+  reaches is the engine's own traffic, named under Not proven.
 - Proven before every merge: the tests of both proofs (`core/tests/test_network_reach.py`, which
   checks what the first command checks and plants each refused kind, and the file of the second
   command) run in the hosted gate (CPython 3.12 on Linux). So a later change of a kind those tests
@@ -71,11 +84,14 @@ What is proven, and what is not:
   the rows of `tools/network_gaps.toml`, each with its reason, and each is named in the list below.
   There may be more. Five independent hostile reads of this proof each found a few new ways past it;
   each was shut or named; more may exist; the list of known ways is in tools/network_gaps.toml.
-- The whole-suite run: the whole test suite can also be run once with the hook in every Python
-  process it starts: `python3 tools/network_audit.py`. On a clean checkout today it prints NOT
+- The whole-suite run: every test file the hosted gate runs (the list `TEST_GLOBS` of
+  `tools/ci_gate.py` less its `TEST_EXCLUDE`, read from that file when the command runs, and each file
+  run by the gate's own `run_test_file`) can also be run once with the hook in every Python
+  process it starts: `python3 tools/network_audit.py`. A command that ends with a status other than 0
+  (a test of the list failed, or the command you gave could not run) makes the run NOT PROVEN, and the
+  run names the status. On a clean checkout today it prints NOT
   PROVEN, and says why: the product's own tests start Python children with `-I` or with a cleared
-  environment, which the hook cannot reach (in one run of 2653 passing tests, 176 of 404 Python
-  starts did not load the hook on CPython 3.12, and 143 of 377 on the free-threaded 3.14t). So the
+  environment, which the hook cannot reach (in one run of this command, 338 of 805 Python starts did not load the hook on CPython 3.12 and 301 of 750 on the free-threaded 3.14t; of its 180 test files, 1 ended with a failure on 3.12 and 19 on 3.14t, and the run lists them by name). So the
   whole-suite run is not a proof today; it
   names what it could not watch. Like the second command, it runs nothing while the scan finds such a
   file or folder under `core/`. It names a program that is not Python and refuses one that is not
@@ -112,7 +128,8 @@ What is proven, and what is not:
 - Not proven: the engines' own traffic to the addresses you configured, and anything else an
   engine program reaches by itself; what a plugin does under a grant you gave (the plugin checks'
   proof); what the operating system does by itself (its own name lookups and services); what any
-  program the daemon starts reaches by itself (the test runs only its own stand-ins); the traffic
+  program the daemon starts reaches by itself (the test runs only its own stand-ins); the daemon's own
+  launch of an engine as a `systemd-run --user` unit (no test here runs it); the traffic
   of a socket made from a descriptor handed in from outside with its family named; a call into the
   operating system through a foreign-function module at run time (the shipped code may not import
   one, and the run-time test refuses any such call it sees); what the audit hook is not told: it

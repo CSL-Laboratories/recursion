@@ -2,8 +2,9 @@
 every network address those processes reached.
 
 Usage: python3 tools/network_audit.py [--allow-program NAME ...] [--] [command ...]
-       (no command: the product's whole test suite, python -m unittest discover over core/recursion_core,
-       with the programs of tools/network_audit.toml allowed)
+       (no command: every test file the hosted gate runs, the list TEST_GLOBS of tools/ci_gate.py less its
+       TEST_EXCLUDE, read from that file when the command runs and run one file at a time by the gate's own
+       run_test_file, with the programs of tools/network_audit.toml allowed)
 
 A temporary folder holds a sitecustomize module that each Python process of the command loads at
 start (through PYTHONPATH); it records every socket connection, bind, name lookup, program start and
@@ -21,7 +22,7 @@ not exactly one of its row's option words, or a start with more arguments than t
 (RECURSION_AUDIT_MAX_ARGS), is refused. Exit status 1
 when an address that is not local was reached or looked up, a program not allowed was started, a
 foreign-function module was loaded, or no process was seen at all (a hook that saw nothing is a broken
-hook).
+hook), or the command itself ended with a status other than 0 (what it did not run was not watched).
 """
 from __future__ import annotations
 
@@ -412,6 +413,43 @@ def whole_suite_note(problems):
             f"problems above). The README says so; this run names what it could not watch.")
 
 
+# Runs in the one process the whole-suite run starts: the gate's own function runs each file of the gate's list,
+# and a file that fails is named at the end (the process then ends with status 1).
+SUITE_DRIVER = r'''
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("ci_gate", sys.argv[1])
+gate = importlib.util.module_from_spec(spec)
+sys.modules["ci_gate"] = gate
+spec.loader.exec_module(gate)
+failed = []
+for rel in sys.argv[2:]:
+    try:
+        gate.run_test_file(rel)
+    except (SystemExit, Exception) as exc:
+        failed.append(str(exc) or type(exc).__name__)
+print("the gate's own run of %d test file(s) ended with %d failure(s)" % (len(sys.argv) - 2, len(failed)))
+for line in failed:
+    print("  - " + line)
+raise SystemExit(1 if failed else 0)
+'''
+
+
+def suite_files(root: Path = ROOT):
+    """The test files the hosted gate runs, read from the gate's own file now: its globs less its exclusions."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ci_gate", root / "tools" / "ci_gate.py")
+    gate = importlib.util.module_from_spec(spec)
+    sys.modules["ci_gate"] = gate
+    spec.loader.exec_module(gate)
+    return [rel for rel in gate.glob_suite_tests(root) if rel not in gate.TEST_EXCLUDE]
+
+
+def suite_command(root: Path = ROOT):
+    """(command, files): the one command that runs every file of the gate's list, built when it is called."""
+    files = suite_files(root)
+    return [sys.executable, "-B", "-c", SUITE_DRIVER, str(root / "tools" / "ci_gate.py"), *files], files
+
+
 def not_judged(root: Path = ROOT):
     """What the static scan refuses under core/ as a place the interpreter may import in place of a module
     (or cannot see into): the audit runs nothing while one is there."""
@@ -473,8 +511,16 @@ def main(argv=None):
         print("Take each of these out (or run python3 tools/network_reach.py to read why), then run again.")
         return 1
     if not command:
-        command = [sys.executable, "-B", "-m", "unittest", "discover", "-s", "core/recursion_core",
-                   "-t", "core", "-p", "test_*.py"]
+        try:
+            command, files = suite_command(ROOT)
+        except Exception as exc:  # the gate's list cannot be read: nothing is judged
+            print(f"NOT PROVEN: nothing was run. The list of test files the hosted gate runs could not be read from "
+                  f"tools/ci_gate.py ({type(exc).__name__}: {exc}). Read that file, then run again.")
+            return 1
+        if not files:
+            print("NOT PROVEN: nothing was run. The hosted gate's list of test files (tools/ci_gate.py) holds no file "
+                  "here. Run the audit from a checkout of the product, then run again.")
+            return 1
         allowed.extend(load_programs(ROOT))
     with tempfile.TemporaryDirectory(prefix="rc-audit-") as name:
         folder = Path(name)
@@ -526,6 +572,11 @@ def main(argv=None):
           f"{', '.join(f'{p} {n}' for p, n in sorted(other.items())) or 'none'}")
     for p in problems:
         print(p)
+    failed = done.returncode != 0
+    if failed:
+        print(f"NOT PROVEN: the command ended with status {done.returncode}, so the run did not finish what it was "
+              f"asked to run, and what it did not run was not watched. Run the command by itself, read why it "
+              f"failed, then run this audit again.")
     if not pids:
         print("NOT PROVEN: the hook saw no process at all, so it saw nothing (a broken hook).")
         return 1
@@ -535,6 +586,8 @@ def main(argv=None):
         note = whole_suite_note(problems) if suite else None
         if note:
             print(note)
+        return 1
+    if failed:
         return 1
     print("PROVEN: every address reached or looked up by a watched process was a door on this machine; "
           "the programs that are not Python are named above and are not watched.")

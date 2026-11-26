@@ -10,9 +10,14 @@
    only that folder; the stand-ins are unchanged after the run. The daemon refuses every interpreter
    but free-threaded CPython 3.14t; on any other CPython (the hosted gate runs 3.12) the test stands
    in for that one interpreter check, so that the same daemon code runs before every merge.
-2. A stand-in engine is started through the product's own launch path with a base address the
-   person configured: a listener of the test on the loopback address. The product itself opens no
-   connection; the only address it hands the engine is that one, and the engine reaches exactly it.
+2. A stand-in engine is started by the product's own spawn function (recursion_core.child_env.launch),
+   with the environment the product's environment builder (build_child_env) makes for a route whose base
+   address the person configured: a listener of the test on the loopback address. The product itself
+   opens no connection; the only web address in the environment it hands the engine is that one, and the
+   stand-in engine reaches exactly it. The engine is NOT started as the daemon starts one: the daemon's
+   launcher (a transient systemd-run --user unit, core/recursion_core/daemon/launcher.py) is not run by
+   this test, and it hands an engine no base address at all (it refuses an environment that names one),
+   so what an engine started by the daemon reaches is the engine's own traffic (see NOT_COVERED).
 
 What the hook cannot see, and what this proof therefore does not cover (NOT_COVERED below): what a
 program started by the daemon reaches by itself (here only the test's own stand-ins run, and they
@@ -24,6 +29,9 @@ is refused here, and the static proof refuses the modules); what the operating s
 Nothing leaves this machine: every address in this file is a loopback address or a path inside a
 temporary folder the test made. The idle time is a setting: RECURSION_PROOF_IDLE_SECONDS (shipped
 first value below). Run by itself: python3 core/tests/test_no_call_home_runtime.py
+PROVEN (run-time) is printed only when both scenarios (1 and 2 above) ran and passed in that very run,
+read by name from the result. A run that names tests after the command (a class or a test) runs only
+those: it prints NOT PROVEN, names the scenario that did not run, and exits with status 1.
 Run so, it runs nothing when the static scan finds a file or folder under core/ that the interpreter may
 import in place of a module (it prints NOT PROVEN and names it): the tests folder is not scanned, and the
 interpreter puts it first on the import path of a script, so it is taken off that path before anything
@@ -62,6 +70,10 @@ DAEMON_RUNS_HERE = sys.platform.startswith("linux") and sys.implementation.name 
 
 # What this proof does not cover, in the words a person reads (printed after a run of this file).
 NOT_COVERED = (
+    "the daemon's own launch of an engine: a transient systemd-run --user unit started by the daemon's "
+    "launcher (core/recursion_core/daemon/launcher.py). The test starts its stand-in engine through the "
+    "product's spawn function instead, and that launcher hands an engine no base address, so what an engine "
+    "started by the daemon reaches is the engine's own traffic",
     "what a program the daemon starts reaches by itself (only the test's own stand-ins run here, and "
     "they reach nothing; an engine's own traffic is the engine's setting)",
     "the traffic of a socket made from a descriptor with its family named (seen only as a new socket; "
@@ -442,6 +454,113 @@ class SuiteHookTests(unittest.TestCase):
                         pass
                     time.sleep(0.1)
 
+    def test_a_command_that_ends_with_a_failure_is_not_proven(self):
+        # The command's status was printed and then left out of the verdict: a run that died on an import or
+        # on an argument still printed PROVEN and returned 0. What it did not run was not watched.
+        for code, status in (("raise SystemExit(3)", 3), ("import module_that_does_not_exist_here", 1),
+                             ("import sys; sys.exit(7)", 7)):
+            with self.subTest(code=code):
+                run_status, out = self._run(code)
+                self.assertEqual(run_status, 1, out)
+                self.assertIn("NOT PROVEN", out)
+                self.assertIn("ended with status %d" % status, out)
+                self.assertFalse([line for line in out.splitlines() if line.startswith("PROVEN")], out)
+        # An argument the interpreter does not take: it ends with status 2 before any hook loads.
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = self.audit.main(["--", sys.executable, "-B", "--no-such-option-of-python"])
+        self.assertEqual(status, 1, out.getvalue())
+        self.assertIn("ended with status 2", out.getvalue())
+        self.assertFalse([line for line in out.getvalue().splitlines() if line.startswith("PROVEN")], out.getvalue())
+        # The control: a command that ends with status 0 is still judged on what it reached.
+        status, out = self._run("pass")
+        self.assertEqual(status, 0, out)
+        self.assertIn("PROVEN", out)
+
+    def _load(self, name, path):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        self.addCleanup(sys.modules.pop, name, None)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_the_default_command_holds_exactly_the_gates_own_list(self):
+        suite_command = getattr(self.audit, "suite_command", None)
+        self.assertIsNotNone(suite_command, "the audit builds no command from the gate's own list of test files")
+        gate = self._load("ci_gate_of_the_test", ROOT / "tools" / "ci_gate.py")
+        expected = sorted(rel for rel in gate.glob_suite_tests(ROOT) if rel not in gate.TEST_EXCLUDE)
+        command, files = suite_command(ROOT)
+        self.assertEqual(sorted(files), expected)
+        for rel in expected:
+            with self.subTest(rel=rel):
+                self.assertIn(rel, command)
+        self.assertIn("core/tests/test_no_call_home_runtime.py", files)  # the two proofs of this file's folder
+        self.assertIn("core/tests/test_network_reach.py", files)
+        self.assertIn("tools/test_ci_gate.py", files)  # a folder the old command never reached
+        self.assertTrue(any(rel.startswith("core/recursion_core/") for rel in files))
+        self.assertTrue({rel.split("/")[0] for rel in expected} > {"core"}, expected[:5])
+
+    def test_the_list_is_read_from_the_gate_when_the_command_is_built_and_is_not_copied(self):
+        suite_command = getattr(self.audit, "suite_command", None)
+        self.assertIsNotNone(suite_command, "the audit builds no command from the gate's own list of test files")
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            root = Path(name)
+            (root / "tools").mkdir()
+            text = (ROOT / "tools" / "ci_gate.py").read_text(encoding="utf-8")
+            marker = "TEST_GLOBS = (\n"
+            self.assertIn(marker, text)
+            (root / "tools" / "ci_gate.py").write_text(
+                text.replace(marker, marker + '    "extra_area/**/test_*.py",\n', 1), encoding="utf-8")
+            (root / "extra_area" / "sub").mkdir(parents=True)
+            (root / "extra_area" / "sub" / "test_only_here.py").write_text("pass\n", encoding="utf-8")
+            (root / "tools" / "test_claude_pr_fixer.py").write_text("pass\n", encoding="utf-8")  # the gate's exclusion
+            (root / "tools" / "test_kept.py").write_text("pass\n", encoding="utf-8")
+            _command, files = suite_command(root)
+            self.assertEqual(sorted(files), ["extra_area/sub/test_only_here.py", "tools/test_kept.py"])
+
+    def _scratch_root(self, root, *, failing=False):
+        import shutil
+        (root / "tools").mkdir()
+        for rel in ("tools/network_audit.py", "tools/network_audit.toml", "tools/network_reach.py",
+                    "tools/network_reach.toml", "tools/ci_gate.py"):
+            shutil.copy2(ROOT / rel, root / rel)
+        (root / "core" / "area").mkdir(parents=True)
+        (root / "core" / "area" / "test_plain.py").write_text(
+            "import pathlib, unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n"
+            "        pathlib.Path(%r).write_text('ran')\n" % str(root / "plain.ran"), encoding="utf-8")
+        (root / "tools" / "test_script.py").write_text(
+            "import pathlib, unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n"
+            "        pathlib.Path(%r).write_text('ran')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+            % str(root / "script.ran"), encoding="utf-8")
+        if failing:
+            (root / "core" / "area" / "test_bad.py").write_text(
+                "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.fail('planted')\n",
+                encoding="utf-8")
+
+    def test_the_default_command_runs_every_file_of_the_gates_list_and_a_failing_file_is_not_proven(self):
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            root = Path(name)
+            self._scratch_root(root)
+            run = subprocess.run([sys.executable, "-B", str(root / "tools" / "network_audit.py")], capture_output=True,
+                                 text=True, timeout=START_SECONDS * 4, cwd=str(root))
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("PROVEN", run.stdout)
+            self.assertTrue((root / "plain.ran").exists(), "a file under core/ of the gate's list did not run")
+            self.assertTrue((root / "script.ran").exists(), "a file under tools/ of the gate's list did not run")
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            root = Path(name)
+            self._scratch_root(root, failing=True)
+            run = subprocess.run([sys.executable, "-B", str(root / "tools" / "network_audit.py")], capture_output=True,
+                                 text=True, timeout=START_SECONDS * 4, cwd=str(root))
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn("NOT PROVEN", run.stdout)
+            self.assertIn("ended with status 1", run.stdout)
+            self.assertFalse([line for line in run.stdout.splitlines() if line.startswith("PROVEN")], run.stdout)
+
     def _listener(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.addCleanup(listener.close)
@@ -751,9 +870,19 @@ class ReadmeWordsTests(unittest.TestCase):
         # run names every program that is not Python. Neither may come back.
         section = " ".join(self._section().split())
         for claim in ("a later change that adds a call home, a module or a refused construct goes red",
-                      "names every program that is not Python"):
+                      "names every program that is not Python",
+                      "with an engine configured it reaches only the address a person configured",
+                      "the whole test suite can also be run once"):
             with self.subTest(claim=claim):
                 self.assertNotIn(claim, section)
+        # What replaced them: the engine scenario goes through the product's spawn, not the daemon's launch.
+        for words in ("does not start the engine as the daemon does", "hands an engine no base address",
+                      "That is not the way the daemon starts an engine",
+                      "prints PROVEN (run-time) only when both", "ends with a status other than 0",
+                      "every test file the hosted gate runs", "read from that file when the command runs"):
+            with self.subTest(words=words):
+                self.assertIn(words, section)
+        self.assertTrue(any("systemd-run" in line for line in NOT_COVERED), NOT_COVERED)
 
     def _gaps(self):
         import tomllib
@@ -866,7 +995,8 @@ class ReadmeWordsTests(unittest.TestCase):
     def test_a_green_run_prints_no_refusal_meant_for_a_planted_case(self):
         # The second command's own planted cases keep their words to themselves: on a green run the
         # person reads no NOT PROVEN line of a hook that saw nothing.
-        run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "SuiteHookTests", "JudgeTests"],
+        run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "SuiteHookTests", "JudgeTests",
+                              "IdleDaemonTests", "ConfiguredEngineTests"],
                              capture_output=True, text=True, timeout=START_SECONDS * 4, cwd=str(ROOT))
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertNotIn("the hook saw no process at all", run.stdout)
@@ -874,6 +1004,9 @@ class ReadmeWordsTests(unittest.TestCase):
 
 
 class ConfiguredEngineTests(unittest.TestCase):
+    """The engine is started by the product's spawn function with build_child_env's environment: not by the
+    daemon's launcher (a systemd-run unit), which this test does not run (see NOT_COVERED)."""
+
     def test_the_only_address_reached_is_the_one_the_person_configured(self):
         from recursion_core.child_env.launch import spawn
         from recursion_core.child_env.policy import ChildRoute, build_child_env
@@ -927,17 +1060,164 @@ class ConfiguredEngineTests(unittest.TestCase):
             self.assertTrue(any(e == "subprocess.Popen" for e, _ in events), events)
 
 
+class ProofWordsTests(unittest.TestCase):
+    """PROVEN (run-time) is printed only for what ran and passed in that very run."""
+
+    def _run_file(self, *selectors):
+        return subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *selectors],
+                              capture_output=True, text=True, timeout=START_SECONDS * 4, cwd=str(ROOT))
+
+    def _proven_lines(self, text):
+        return [line for line in text.splitlines() if line.startswith("PROVEN")]
+
+    def test_a_run_that_names_some_tests_prints_no_proven_line_and_exits_1(self):
+        # unittest.main takes test names: a run of JudgeTests ran neither scenario and printed PROVEN.
+        run = self._run_file("JudgeTests")
+        words = " ".join(run.stdout.split())
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
+        self.assertIn("NOT PROVEN (run-time)", run.stdout)
+        self.assertIn("the idle daemon scenario did not run", words)
+        self.assertIn("the configured engine scenario did not run", words)
+        self.assertIn("python3 core/tests/test_no_call_home_runtime.py", words)
+        self.assertIn("Not covered by this proof:", run.stdout)
+
+    def test_a_run_of_one_scenario_names_the_other_and_is_not_proven(self):
+        run = self._run_file("ConfiguredEngineTests")
+        words = " ".join(run.stdout.split())
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
+        self.assertIn("the idle daemon scenario did not run", words)
+        self.assertNotIn("the configured engine scenario did not", words)
+
+    def _fake(self, *, passed=(), ran=(), skipped=(), ok=True):
+        import types
+        return types.SimpleNamespace(passed=set(passed), ran=set(ran) | set(passed), skipped_names=set(skipped),
+                                     wasSuccessful=lambda: ok)
+
+    def test_the_words_follow_what_ran_and_passed_by_name(self):
+        both = [name for _label, name in SCENARIOS]
+        proven, words = _proof(self._fake(passed=both))
+        self.assertTrue(proven)
+        self.assertTrue(words.startswith("PROVEN (run-time):"), words)
+        for passed, why in ((both[1:], "the idle daemon scenario did not run"),
+                            (both[:1], "the configured engine scenario did not run")):
+            proven, words = _proof(self._fake(passed=passed))
+            self.assertFalse(proven)
+            self.assertIn(why, words)
+            self.assertTrue(words.startswith("NOT PROVEN (run-time):"), words)
+        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1], skipped=both[:1]))
+        self.assertFalse(proven)
+        self.assertIn("the idle daemon scenario was skipped", words)
+        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1]))
+        self.assertFalse(proven)
+        self.assertIn("the idle daemon scenario ran and did not pass", words)
+        # Both passed, and some other test failed: not proven either.
+        proven, words = _proof(self._fake(passed=both, ok=False))
+        self.assertFalse(proven)
+        self.assertIn("a test failed", words)
+
+    def test_the_two_scenarios_are_tests_of_this_file(self):
+        for _label, name in SCENARIOS:
+            with self.subTest(name=name):
+                cls, method = name.split(".")
+                self.assertTrue(callable(getattr(globals()[cls], method, None)), name)
+
+
+@unittest.skipUnless(DAEMON_RUNS_HERE, "the daemon's launcher runs only on Linux CPython")
+class LauncherHandsNoAddressTests(unittest.TestCase):
+    """What the README says about the daemon's own launch of an engine rests on this: it carries no address."""
+
+    def test_the_daemons_launcher_carries_no_base_address_to_an_engine(self):
+        from unittest import mock
+
+        from recursion_core.daemon import launcher
+        from recursion_core.routes import contract as c
+
+        with tempfile.TemporaryDirectory(prefix="rc-proof-") as name:
+            tmp = Path(name)
+            os.chmod(tmp, 0o700)
+            made = launcher.ProductionLauncher("claude_code", mock.Mock(), mock.Mock(), tmp)
+            with self.assertRaises(c.RouteError) as caught:
+                made.child_environment({"PATH": "/usr/bin:/bin", "ANTHROPIC_BASE_URL": "http://127.0.0.1:9"})
+            self.assertEqual(caught.exception.detail, "child_env:ANTHROPIC_BASE_URL:not_carried_by_policy")
+            env = made.child_environment({"PATH": "/usr/bin:/bin"})
+            self.assertEqual([k for k in env.to_dict() if "URL" in k.upper()], [])
+
+
+SCENARIOS = (
+    ("the idle daemon scenario", "IdleDaemonTests.test_the_idle_daemon_reaches_no_address_and_looks_up_no_name"),
+    ("the configured engine scenario", "ConfiguredEngineTests.test_the_only_address_reached_is_the_one_the_person_configured"),
+)
+RUN_BOTH = "python3 core/tests/test_no_call_home_runtime.py"
+
+
+def _name(test):
+    """A test as Class.method, the form SCENARIOS holds."""
+    return ".".join(test.id().split(".")[-2:])
+
+
+class _Result(unittest.TextTestResult):
+    """The text result, remembering which tests ran, passed and were skipped, by name."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ran, self.passed, self.skipped_names = set(), set(), set()
+
+    def startTest(self, test):
+        super().startTest(test)
+        self.ran.add(_name(test))
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.passed.add(_name(test))
+
+    def addSkip(self, test, reason):
+        super().addSkip(test, reason)
+        self.skipped_names.add(_name(test))
+
+
+class _Runner(unittest.TextTestRunner):
+    resultclass = _Result
+
+
+def _proof(result):
+    """(proven, words): PROVEN only when both scenario tests ran and passed in this very run, read by name from
+    the result and not from what the run was asked to select."""
+    passed = getattr(result, "passed", set())
+    ran = getattr(result, "ran", set())
+    skipped = getattr(result, "skipped_names", set())
+    missing = []
+    for label, name in SCENARIOS:
+        if name in passed:
+            continue
+        if name in skipped:
+            missing.append(f"{label} was skipped")
+        elif name in ran:
+            missing.append(f"{label} ran and did not pass")
+        else:
+            missing.append(f"{label} did not run")
+    if missing:
+        return False, ("NOT PROVEN (run-time): " + "; ".join(missing) + ". PROVEN is printed only when both "
+                       "scenarios ran and passed in the same run. To run both: " + RUN_BOTH +
+                       " (no test name after it); read above for the tests that did run.")
+    if not result.wasSuccessful():
+        return False, "NOT PROVEN (run-time): a test failed; read above."
+    return True, ("PROVEN (run-time): the idle daemon reached no address and looked up no name; an engine started by "
+                  "the product's spawn function with a configured base address was handed only that address, the "
+                  "product opened no connection of its own while starting it, and the stand-in engine reached "
+                  "only that address. The daemon's own launch of an engine was not run.")
+
+
 def _report(result):
-    """The words a person reads after a run of this file: what was proven, and what was not."""
+    """The words a person reads after a run of this file: what was proven, and what was not. True when proven."""
     print()
-    if result.wasSuccessful() and not any("IdleDaemon" in str(t) for t, _ in result.skipped):
-        print("PROVEN (run-time): the idle daemon reached no address and looked up no name; the configured "
-              "engine reached only the address the person configured.")
-    else:
-        print("NOT PROVEN (run-time): a test failed or the idle daemon test did not run here; read above.")
+    proven, words = _proof(result)
+    print(words)
     print("Not covered by this proof:")
     for line in NOT_COVERED:
         print(f"  - {line}")
+    return proven
 
 
 def _not_judged(root=ROOT):
@@ -963,6 +1243,6 @@ if __name__ == "__main__":
             print(f"  - {line}")
         print("Take each of these out (or run python3 tools/network_reach.py to read why), then run again.")
         raise SystemExit(1)
-    program = unittest.main(exit=False)
-    _report(program.result)
-    raise SystemExit(0 if program.result.wasSuccessful() else 1)
+    program = unittest.main(exit=False, testRunner=_Runner)
+    proven = _report(program.result)
+    raise SystemExit(0 if proven and program.result.wasSuccessful() else 1)

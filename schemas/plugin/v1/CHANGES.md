@@ -4,6 +4,17 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `host.v1.json` is `1.0-draft.4` (2026-11-26)
+
+Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at
+the end that took it; after it the end answers each later message with one refusal and sends nothing of
+its own. A reader of the daemon's frames up to the load's size hands every body to the decoding that
+holds 1 MiB for every type but `load`. The host's side refuses a load whose decoded manifest or file is
+over its size with `load_too_large` and the daemon's words. `call_failed` also answers a value whose own
+code raised while it was written, a result that would not fit one frame and, at the daemon, a core
+answer that would not fit one frame. What it breaks: nothing of a message's form; a host that took an
+oversized load now refuses it.
+
 ## `host.v1.json` is `1.0-draft.3` (2026-11-24)
 
 The root of the file now applies its seven message forms (`oneOf` over `$defs`): before, an outside

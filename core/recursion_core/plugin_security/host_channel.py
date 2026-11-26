@@ -33,10 +33,14 @@ later work):
 * ``HostEnd``: the host's side of one channel: it answers the daemon's calls and takes a ``result``
   only for an id it called.
 * The order of a channel, held by both ends alike: a ``bye`` ends the channel at any time, also
-  before the ``hello``; after a ``bye`` every later message is refused ``message_invalid`` and the end
-  that took it sends nothing more (``HostEnd.call`` and ``DaemonEnd.load`` raise ``ValueError``); a
-  second ``hello`` is refused ``message_invalid``. These two ends make no other message wait for the
-  ``hello``; whether a program above an end takes a message that comes before it is that program's own rule.
+  before the ``hello``; after a ``bye`` every later message is refused ``message_invalid``, and the end
+  sends no message of its own any more (``HostEnd.call``, ``DaemonEnd.load`` and ``bye`` raise
+  ``ValueError``); what it still answers is that one refusal for each later message, a refusal
+  included, never more than one; a ``bye`` this end sends (``bye``, which returns its frame) ends the
+  channel at this end as a ``bye`` it takes does, so a program that sent one and reads on hands nothing
+  more to the core or to a plugin's function; a second ``hello`` is refused ``message_invalid``. These
+  two ends make no other message wait for the ``hello``; whether a program above an end takes a message
+  that comes before it is that program's own rule.
 * Threads: one end may be used from several threads at once. What an end keeps (the next call id,
   the table of open calls, whether a ``hello`` or a ``bye`` came) is under ONE lock of that end, in
   ``call``, ``load`` and ``receive``, held only around those values. A message's type and id are read
@@ -44,17 +48,32 @@ later work):
   the message itself is only kept under it: no plugin function, no core request, no refusal's words
   and nothing a caller handed in runs while it is held (nothing of it is compared, hashed, formatted
   or iterated there), so a handler that calls on its own end never waits on it. What the interpreter itself may run between two lines (a
-  trace or profile function, a signal handler, a finalizer) can still run while the lock is held; a
+  trace or profile function, a signal handler, a finalizer) can still run inside an end; a
   request such code makes on the same end from that same thread is refused at once with
   ``ChannelReentered`` (code ``end_reentered``) and never waits: nothing is taken or sent, and the
-  request the end was busy with goes on and gets its answer.
+  request the end was busy with goes on and gets its answer. Inside means: from the first line of each
+  section, before its message is checked, to after its lock is let go. Each end keeps a mark of its own
+  for each thread (a ``threading.local``), read as the first thing a section does and set before its
+  lock is taken; a request that finds the mark set is refused there, in every line of that span, checked
+  or not: it is never checked (no base64 is decoded for it) and never served. A handler, a core request
+  and a refusal's words run after the mark is cleared, so a handler that calls on its own end is served.
 * ``receive`` keeps the message it is handed, without a copy: the caller hands the message over and
   does not change it afterwards. ``decode`` makes a new object for every frame it reads.
 * Frame size: a ``load`` frame (daemon to host only) may be as large as the daemon's largest package
   needs (``MAX_LOAD_FRAME_BYTES``, computed from the package sizes in ``limits.py``, which the
   daemon reads); every other
   frame, and every frame a host sends, is at most ``MAX_FRAME_BYTES`` (1 MiB). A package that does
-  not fit is refused ``load_too_large`` on the daemon's side, never a frame error.
+  not fit is refused ``load_too_large`` on the daemon's side, never a frame error. A reader handed
+  ``frame_limit("daemon")`` must pass every body it reads to ``decode``: only ``decode`` holds the 1 MiB
+  rule for every type but ``load``, after the body is read; no reader of this release reads frames from
+  a socket. The host's end holds a load to the package sizes too: a decoded manifest over
+  ``MAX_MANIFEST_BYTES`` or a decoded file over ``MAX_ARTIFACT_BYTES`` is refused ``load_too_large`` by
+  ``check_message`` at the host, with the very words the daemon's end uses.
+* An answer no frame can carry is never made: ``answer_call`` answers a value whose result would pass
+  ``MAX_FRAME_BYTES`` with ``call_failed``, and ``DaemonEnd.receive`` answers a core answer that would
+  pass it with a refusal (``call_failed``), each saying it is too large to send.
+* ``refusal`` reads the id of a message only when every field name of it is plain text; a message
+  refused for its field names is not read at all, so no caller's code runs in a refusal at either end.
 """
 
 from __future__ import annotations
@@ -141,8 +160,8 @@ _KEYS = ("a message's field names are plain text, as the keys of a JSON object a
 _IDS_USED = (f"every call id up to {MAX_ID} is used on this channel, so no call is made; "
              "open a new channel to call again")
 _REENTERED = ("this end of the channel was entered again by the thread that is inside it already: a trace or "
-              "profile function, a signal handler or a finalizer ran while the end held its lock and made a request "
-              "on it. The request is refused at once and nothing was taken or sent; the request the end was busy "
+              "profile function, a signal handler or a finalizer ran while this thread was inside the end and made a "
+              "request on it. The request is refused at once and nothing was taken or sent; the request the end was busy "
               "with goes on. Make this request after that code has returned; another thread may make it instead, but do "
               "not wait for its answer from inside that code, because the end stays held until that code returns.")
 _SYSTEM_EXIT = ("SystemExit: the plugin's function tried to end the host process; the call is refused and the "
@@ -195,7 +214,11 @@ class ChannelReentered(RuntimeError):
 
 def frame_limit(sender: str) -> int:
     """The largest frame body a receiver reads from ``sender``: ``MAX_LOAD_FRAME_BYTES`` from the daemon
-    (only a load may use it), ``MAX_FRAME_BYTES`` (1 MiB) from a host."""
+    (only a load may use it), ``MAX_FRAME_BYTES`` (1 MiB) from a host.
+
+    A reader handed this limit must pass every body it reads to ``decode``: ``decode`` holds 1 MiB for every
+    type but ``load`` once the body is read, and this limit alone would let any message of the daemon reach
+    the load's size. No reader of this release reads frames from a socket; a later one keeps this rule."""
     if sender not in SIDES:
         raise ValueError("sender must be 'daemon' or 'host'")
     return MAX_LOAD_FRAME_BYTES if sender == "daemon" else MAX_FRAME_BYTES
@@ -251,6 +274,23 @@ def _is_bytes(value: object) -> bool:
     return len(value) % 4 == 0
 
 
+def _manifest_too_large(size: int) -> ChannelRefusal:
+    return ChannelRefusal("load_too_large", f"the manifest holds {size} bytes; a manifest holds at most "
+                          f"{MAX_MANIFEST_BYTES} (MAX_MANIFEST_BYTES), so no load is sent and none that holds more "
+                          "is taken")
+
+
+def _file_too_large(path: object, size: int) -> ChannelRefusal:
+    return ChannelRefusal("load_too_large", f"the file {str(path)[:512]!r} holds {size} bytes; a package file holds "
+                          f"at most {MAX_ARTIFACT_BYTES} (MAX_ARTIFACT_BYTES), so no load is sent and none that holds "
+                          "more is taken")
+
+
+def _decoded_size(text: str) -> int:
+    """The number of bytes a checked base64 text stands for, read from its length and padding alone."""
+    return len(text) // 4 * 3 - (2 if text.endswith("==") else 1 if text.endswith("=") else 0)
+
+
 def _check_fields(kind: str, message: dict) -> None:
     """The forms of each field of a message of a known type (host.v1.json $defs)."""
     def bad(field: str) -> ChannelRefusal:
@@ -270,6 +310,14 @@ def _check_fields(kind: str, message: dict) -> None:
                 or not all(type(p) is str and len(p) <= 512 and _PATH.fullmatch(p) and _is_bytes(b)
                            for p, b in files.items())):
             raise bad("files")
+        # The package sizes, held here at the host as DaemonEnd.load holds them before it sends.
+        size = _decoded_size(message["manifest_b64"])
+        if size > MAX_MANIFEST_BYTES:
+            raise _manifest_too_large(size)
+        for path, data in files.items():
+            size = _decoded_size(data)
+            if size > MAX_ARTIFACT_BYTES:
+                raise _file_too_large(path, size)
     elif kind == "call":
         if not _is_id(message["id"]):
             raise bad("id")
@@ -338,18 +386,27 @@ def check_message(message: object, *, receiver: str) -> dict:
 
 
 def _id_of(message: object) -> int | None:
-    value = message.get("id") if type(message) is dict else None
+    """The message's id as a plain value, or None. A message with a field name that is not plain text (``str``
+    itself) is not read at all: its keys' own code (a comparison, a hash) never runs here."""
+    if type(message) is not dict:
+        return None
+    for key in message:  # each type read only: nothing of a key runs
+        if type(key) is not str:
+            return None
+    value = message.get("id")  # only exact str keys are compared, by str itself
     return value if _is_id(value) else None
 
 
 def refusal(message: object, exc: ChannelRefusal) -> dict:
-    """The ``refusal`` message answering ``message``: its id when it had a readable one, else null."""
+    """The ``refusal`` message answering ``message``: its id when it had a readable one, else null. A message
+    refused for its field names has no readable id: nothing of it is read, and no caller's code runs here."""
     return {"type": "refusal", "id": _id_of(message), "code": exc.code, "detail": exc.detail[:1000]}
 
 
-def _not_json(value: object) -> str | None:
-    """None when ``value`` can be written as a frame's JSON (as ``framing.encode_frame`` writes it), else
-    the name of what cannot be."""
+def _as_json(value: object) -> tuple[str | None, bytes]:
+    """``value`` written as a frame's JSON (as ``framing.encode_frame`` writes it): ``(None, its bytes)``, or
+    ``(the name of what cannot be written, b"")``. Any other exception, raised by the value's own code while
+    it is written (a ``dict`` subclass's ``items``), passes to the caller, which runs this inside its guard."""
     found: list[str] = []
 
     def default(obj: object) -> object:
@@ -357,16 +414,27 @@ def _not_json(value: object) -> str | None:
         raise TypeError("not JSON")
 
     try:
-        json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=default).encode("utf-8")
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+                          default=default).encode("utf-8")
     except UnicodeEncodeError:
-        return "str (it holds a lone surrogate)"
+        return "str (it holds a lone surrogate)", b""
     except RecursionError:
-        return "a value nested too deep"
+        return "a value nested too deep", b""
     except TypeError:
-        return found[0] if found else "dict (a key that is not text, a number, true, false or null)"
+        return (found[0] if found else "dict (a key that is not text, a number, true, false or null)"), b""
     except ValueError as exc:
-        return "a value that holds itself" if "ircular" in str(exc) else "float (NaN or infinity)"
-    return None
+        return ("a value that holds itself" if "ircular" in str(exc) else "float (NaN or infinity)"), b""
+    return None, text
+
+
+def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
+    """The bytes of one answer's frame body around its one variable field (written as ``encode_frame`` writes)."""
+    return len(json.dumps({"type": kind, "id": id_, field: empty}, separators=(",", ":")).encode("utf-8"))
+
+
+def _too_large(what: str, size: int) -> str:
+    return (f"{what} is {size} bytes as a frame; a frame holds at most {MAX_FRAME_BYTES} bytes (MAX_FRAME_BYTES), "
+            "so it is too large to send and nothing of it was sent. Ask for less at a time")
 
 
 def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> dict:
@@ -376,9 +444,17 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
     not on the list are refused before ``handlers`` is looked at, so nothing runs; so is a name on the
     list whose arguments are not exactly its own. A handler that raises is ``call_failed``, naming
     only the exception's type. A handler that raises ``SystemExit`` (it tried to end the host process)
-    is ``call_failed`` too, with words that say so, and the host goes on; ``KeyboardInterrupt`` still
-    passes. A handler whose value cannot be written as JSON (a set, bytes, a date, NaN) is
-    ``call_failed`` naming the value's type, so the sending loop never meets it.
+    is ``call_failed`` too, with words that say so, and the host goes on. The value is written as JSON
+    inside the same guard as the handler: a value that cannot be written (a set, bytes, a date, NaN) is
+    ``call_failed`` naming the value's type, and a value whose own code raises while it is written (a
+    ``dict`` subclass's ``items``) is ``call_failed`` naming that exception's type (``SystemExit`` with
+    the same words as above). Every other exception of the handler or of its value's own code, a
+    ``BaseException`` too, is ``call_failed`` (``GeneratorExit``, a subclass of its own). Only
+    ``KeyboardInterrupt`` passes: it is the person's own interrupt of the host process, and an answer
+    must not swallow it. The result holds the checked copy of the value (the JSON text that was checked,
+    read again), never the live object, so nothing of the plugin's code runs when it is sent. A result
+    whose frame would pass ``MAX_FRAME_BYTES`` is ``call_failed`` saying it is too large to send. So the
+    sending loop never meets a value it cannot write.
     """
     name, args = message["name"], message["args"]
     try:
@@ -392,19 +468,23 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
         if not callable(handler):
             raise ChannelRefusal("call_not_offered", name)
         try:
-            value = handler(*(args[arg] for arg in CALL_NAMES[name]))
+            problem, text = _as_json(handler(*(args[arg] for arg in CALL_NAMES[name])))
+        except KeyboardInterrupt:
+            raise
         except SystemExit:
             raise ChannelRefusal("call_failed", _SYSTEM_EXIT) from None
-        except Exception as exc:  # noqa: BLE001 - the plugin's failure is answered typed, never guessed around
+        except BaseException as exc:  # noqa: BLE001 - the plugin's failure is answered typed, never guessed around
             raise ChannelRefusal("call_failed", type(exc).__name__) from None
-        problem = _not_json(value)
         if problem is not None:
             raise ChannelRefusal("call_failed", f"{problem}: the function returned a value that cannot be written as "
                                  "JSON; a call returns plain JSON (objects with text keys, lists, text, finite "
                                  "numbers, true, false, null)")
+        size = _envelope("result", "value", message["id"], None) - len("null") + len(text)
+        if size > MAX_FRAME_BYTES:
+            raise ChannelRefusal("call_failed", _too_large("the function's result", size))
     except ChannelRefusal as exc:
         return refusal(message, exc)
-    return {"type": "result", "id": message["id"], "value": value}
+    return {"type": "result", "id": message["id"], "value": json.loads(text)}
 
 
 # What stopped a request inside an end's lock: the words are made, and the exception raised, after it is let go.
@@ -414,16 +494,37 @@ _STOP_ENDED, _STOP_FORM, _STOP_SECOND_HELLO, _STOP_SETTLE = 1, 2, 3, 4
 class _Order:
     """What both ends hold alike: the channel's order and the one lock of an end (module header).
 
-    The lock is re-entrant only so that a request from the thread inside it never waits: every section under
-    it reads ``_depth`` first, and a section that finds it set changes nothing and is refused with
-    ``ChannelReentered`` once the lock is let go. Under the lock only the end's own plain values are read and
+    Every section (``_take``, ``call``, ``load``) reads this thread's mark of this end FIRST, before its
+    message is checked: a section that finds it set changes nothing, checks nothing and is refused with
+    ``ChannelReentered`` at once. A section sets the mark before its lock is taken and clears it after the
+    lock is let go, so no line run under the lock is outside it. The lock is still re-entrant, so that no
+    request from the thread inside an end could ever wait on it. Under the lock only the end's own plain values are read and
     written (ints, flags, the set of open ids, the dict of answers) and the message's type and id, read into
     plain values before it; the message itself is only kept there. Every refusal is made after the lock.
     """
 
     def __init__(self, receiver: str) -> None:
-        self._receiver, self._lock, self._depth = receiver, threading.RLock(), 0
+        self._receiver, self._lock = receiver, threading.RLock()
+        self._inside = threading.local()  # this end's mark for each thread: ``on`` while that thread is inside
         self._hello, self._ended = False, False
+
+    @property
+    def _depth(self) -> int:
+        """1 while this thread is inside this end (its mark is set), else 0."""
+        return 1 if getattr(self._inside, "on", False) else 0
+
+    def bye(self, reason: str = "") -> bytes:
+        """The frame of this end's own ``bye``; the channel ends at this end as when it takes a bye: every later
+        message is refused ``message_invalid`` and nothing more is sent. ``ValueError`` when the channel ended
+        already (nothing is sent) or ``reason`` is not text of at most 200 characters (the channel stays up);
+        ``ChannelReentered`` from the thread inside this end already. The caller sends the frame."""
+        message = {"type": "bye", "reason": reason}
+        try:
+            self._take(message)
+        except ChannelRefusal as exc:
+            raise ValueError(_ENDED_SEND if exc.detail == _ENDED else
+                             "bye: a reason is text of at most 200 characters; nothing was sent") from None
+        return encode(message)
 
     def _take(self, message: object, settle: Callable[[dict], bool] | None = None) -> dict | None:
         """``message`` checked and taken in the channel's order, or ``ChannelRefusal``.
@@ -431,39 +532,39 @@ class _Order:
         ``None`` for a ``hello`` or a ``bye`` (nothing to answer). After a ``bye`` every message is refused,
         whatever its form. ``settle(kind, id_, checked)`` runs under the end's lock for every other message,
         with its type and id as plain values, and returns True when the message is refused (it then changed
-        nothing). From the thread inside this end already: ``ChannelReentered``, and nothing is taken.
+        nothing). From the thread inside this end already: ``ChannelReentered`` before anything of ``message``
+        is checked, and nothing is taken.
         """
-        try:
-            checked, form = check_message(message, receiver=self._receiver), None
-        except ChannelRefusal as exc:
-            checked, form = None, exc
-        # Plain values, read before the lock: check_message holds the type an exact str and the id an exact int
-        # or None, under field names that are exact str, so these reads run nothing of the caller's.
-        kind = checked["type"] if checked is not None else None
-        id_ = checked.get("id") if checked is not None else None
-        stop, keep = 0, True
-        with self._lock:
-            busy = self._depth
-            if not busy:
-                try:
-                    self._depth = 1
-                    if self._ended:
-                        stop = _STOP_ENDED
-                    elif form is not None:
-                        stop = _STOP_FORM
-                    elif kind == "bye":
-                        self._ended, keep = True, False
-                    elif kind == "hello":
-                        if self._hello:
-                            stop = _STOP_SECOND_HELLO
-                        else:
-                            self._hello, keep = True, False
-                    elif settle is not None and settle(kind, id_, checked):
-                        stop = _STOP_SETTLE
-                finally:
-                    self._depth = 0
-        if busy:
+        inside = self._inside
+        if getattr(inside, "on", False):
             raise ChannelReentered()
+        inside.on = True
+        try:
+            try:
+                checked, form = check_message(message, receiver=self._receiver), None
+            except ChannelRefusal as exc:
+                checked, form = None, exc
+            # Plain values, read before the lock: check_message holds the type an exact str and the id an exact
+            # int or None, under field names that are exact str, so these reads run nothing of the caller's.
+            kind = checked["type"] if checked is not None else None
+            id_ = checked.get("id") if checked is not None else None
+            stop, keep = 0, True
+            with self._lock:
+                if self._ended:
+                    stop = _STOP_ENDED
+                elif form is not None:
+                    stop = _STOP_FORM
+                elif kind == "bye":
+                    self._ended, keep = True, False
+                elif kind == "hello":
+                    if self._hello:
+                        stop = _STOP_SECOND_HELLO
+                    else:
+                        self._hello, keep = True, False
+                elif settle is not None and settle(kind, id_, checked):
+                    stop = _STOP_SETTLE
+        finally:
+            inside.on = False
         if stop == _STOP_ENDED:
             raise ChannelRefusal("message_invalid", _ENDED)
         if stop == _STOP_FORM:
@@ -503,26 +604,22 @@ class DaemonEnd(_Order):
         package that does not fit one load frame. After a ``bye`` nothing is sent (``ValueError``)."""
         if plugin_id != self.plugin_id:
             raise ValueError("one channel per loaded plugin: a load names the plugin the channel was opened for")
-        ended = False
-        with self._lock:
-            busy = self._depth
-            if not busy:
-                try:
-                    self._depth = 1
-                    ended = self._ended
-                finally:
-                    self._depth = 0
-        if busy:
+        inside = self._inside
+        if getattr(inside, "on", False):
             raise ChannelReentered()
+        inside.on = True
+        try:
+            with self._lock:
+                ended = self._ended
+        finally:
+            inside.on = False
         if ended:
             raise ValueError(_ENDED_SEND)
         if len(manifest) > MAX_MANIFEST_BYTES:
-            raise ChannelRefusal("load_too_large", f"the manifest holds {len(manifest)} bytes; a manifest holds at most "
-                                 f"{MAX_MANIFEST_BYTES} (MAX_MANIFEST_BYTES), so no load is sent")
+            raise _manifest_too_large(len(manifest))
         for path, data in files.items():
             if len(data) > MAX_ARTIFACT_BYTES:
-                raise ChannelRefusal("load_too_large", f"the file {str(path)[:512]!r} holds {len(data)} bytes; a package "
-                                     f"file holds at most {MAX_ARTIFACT_BYTES} (MAX_ARTIFACT_BYTES), so no load is sent")
+                raise _file_too_large(path, len(data))
         message = {"type": "load", "plugin_id": plugin_id, "manifest_b64": base64.b64encode(manifest).decode("ascii"),
                    "files": {path: base64.b64encode(data).decode("ascii") for path, data in files.items()}}
         return encode(check_message(message, receiver="host"))
@@ -543,8 +640,11 @@ class DaemonEnd(_Order):
             return refusal(message, exc)
         if checked["type"] != "core":
             return None
-        answer = self._core(base64.b64decode(checked["bytes_b64"], validate=True))
-        return {"type": "core", "id": checked["id"], "bytes_b64": base64.b64encode(answer).decode("ascii")}
+        answer = base64.b64encode(self._core(base64.b64decode(checked["bytes_b64"], validate=True))).decode("ascii")
+        size = _envelope("core", "bytes_b64", checked["id"], "") + len(answer)
+        if size > MAX_FRAME_BYTES:
+            return refusal(message, ChannelRefusal("call_failed", _too_large("the core's answer", size)))
+        return {"type": "core", "id": checked["id"], "bytes_b64": answer}
 
 
 class HostEnd(_Order):
@@ -575,24 +675,23 @@ class HostEnd(_Order):
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict:
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past
         ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used)."""
-        stop, id_ = None, None
-        with self._lock:
-            busy = self._depth
-            if not busy:
-                try:
-                    self._depth = 1
-                    if self._ended:
-                        stop = _ENDED_SEND
-                    elif self._next_id > MAX_ID:
-                        stop = _IDS_USED
-                    else:
-                        id_ = self._next_id
-                        self._next_id = id_ + 1
-                        self._open.add(id_)
-                finally:
-                    self._depth = 0
-        if busy:
+        inside = self._inside
+        if getattr(inside, "on", False):
             raise ChannelReentered()
+        stop, id_ = None, None
+        inside.on = True
+        try:
+            with self._lock:
+                if self._ended:
+                    stop = _ENDED_SEND
+                elif self._next_id > MAX_ID:
+                    stop = _IDS_USED
+                else:
+                    id_ = self._next_id
+                    self._next_id = id_ + 1
+                    self._open.add(id_)
+        finally:
+            inside.on = False
         if stop is not None:
             raise ValueError(stop)
         return {"type": "call", "id": id_, "name": name, "args": dict(args or {})}

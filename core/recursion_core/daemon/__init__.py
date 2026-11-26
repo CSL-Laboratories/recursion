@@ -52,6 +52,11 @@ CGROUP_WALK_MAX_DEPTH = 64
 CGROUP_WALK_MAX_NODES = 4096
 # How long to re-read a recorded cgroup after its processes were sent SIGKILL.
 RECORDED_KILL_WAIT_S = 2.0
+# How many rounds Stop walks a unit_only run's processes (stopping each one it finds outside the unit) before it
+# gives up on knowing the whole run; past it Stop answers that it could not confirm, never that it stopped. It
+# becomes a row of the person's settings file (stop.walk_rounds); a row added there today would turn the settings
+# file's own tests red, which pin its table of one row. A Daemon may be given another value.
+WALK_ROUNDS = 64
 # A stop request that failed (systemctl hung, exited oddly or is missing) is sent again by
 # the sweep only after a wait that doubles from the base to the cap (ADV1-6). A Stop the
 # operator asks for is always sent.
@@ -277,9 +282,28 @@ _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
 # The first process of a run: its pid as the daemon sees it, its start time (field 22 of /proc/<pid>/stat),
 # so a reused number never matches, and its kind: 'pidns' (pid 1 of the run's own pid namespace) or
 # 'subreaper' (the kernel's child subreaper of the run, no namespace). Additive, as control_runs.
+# ``ended`` is the path of the file a subreaper first process writes when it ends on its own (FIRST_END of
+# engine_exec), or '' when none was given.
 _INIT_TABLE = ('CREATE TABLE IF NOT EXISTS run_inits '
                '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL, '
-               "kind TEXT NOT NULL DEFAULT 'pidns')")
+               "kind TEXT NOT NULL DEFAULT 'pidns', ended TEXT NOT NULL DEFAULT '')")
+# What a person reads when Stop cannot know that every process of a run has ended. It is not 'stopped'.
+UNCONFIRMED = ('Stop could not confirm that every process of run {run} has ended: {why}. It saw {seen} of them '
+               'alive and ended them; what it could not see may still run. Look for them with '
+               '`ps -u "$USER" -o pid,ppid,lstart,args`, end them yourself (they are your own processes) and press '
+               'Stop again, or set run isolation to "namespaces", under which Stop can follow every process of a run.')
+WHY_FIRST_GONE = ("the run's first process had ended before Stop could walk what it adopted, and it did not end on "
+                  'its own (a process of the run, or another one with your rights, ended it), so what it had adopted '
+                  'could no longer be followed')
+WHY_BOUND = ("the walk of the run's processes still found new ones after {rounds} rounds (the daemon's "
+             'walk bound, WALK_ROUNDS)')
+WHY_UNREAD = "a walk of the run's processes could not be finished"
+WHY_UNENDED = '{left} of them could not be ended ({pids})'
+
+
+def _ended(fd):
+    """Whether the process behind the pidfd ``fd`` has ended (a pidfd reads ready then)."""
+    return bool(select.select([fd], [], [], 0)[0])
 INIT_KINDS = ('pidns', 'subreaper')
 
 
@@ -773,16 +797,19 @@ class Registry:
             raise ValueError('control record carries no readable cgroup')
         return True, group
 
-    def run_init_put(self, run_id, pid, start, kind='pidns'):
+    def run_init_put(self, run_id, pid, start, kind='pidns', ended=''):
         if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
             raise ValueError('Invalid run id')
         if not isinstance(pid, int) or pid <= 0 or not isinstance(start, str) or not start.isdigit():
             raise ValueError('run init')
         if kind not in INIT_KINDS:
             raise ValueError('run init kind')
+        if not isinstance(ended, str):
+            raise ValueError('run init end')
         with self._write() as db:
             db.execute(_INIT_TABLE)
-            db.execute('INSERT OR REPLACE INTO run_inits VALUES (?, ?, ?, ?)', (run_id, pid, start, kind))
+            db.execute('INSERT OR REPLACE INTO run_inits (run_id, pid, start, kind, ended) VALUES (?, ?, ?, ?, ?)',
+                       (run_id, pid, start, kind, ended))
 
     def run_init(self, run_id):
         """``(pid, start, kind)`` of ``run_id``'s recorded first process, or None when it has none."""
@@ -794,6 +821,17 @@ class Registry:
                 return None
             row = self.db.execute('SELECT pid, start, kind FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
         return None if row is None else (int(row[0]), str(row[1]), str(row[2]))
+
+    def run_init_ended(self, run_id):
+        """The path of the file ``run_id``'s first process writes when it ends on its own, or ''."""
+        with self.lock:
+            self._ensure_open()
+            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='run_inits'").fetchone()
+            if table is None:
+                return ''
+            row = self.db.execute('SELECT ended FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
+        return '' if row is None else str(row[0])
 
     def control_cgroup(self, run_id):
         """The cgroup path ``run_id``'s control record carries, or None when it records none.
@@ -835,8 +873,9 @@ class ServiceManager(Protocol):
 class Daemon:
     def __init__(self, registry: Registry, manager: ServiceManager,
                  boot_id: Callable[[], str | None] = read_boot_id,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, walk_rounds: int | None = None):
         require_posix()
+        self.walk_rounds = WALK_ROUNDS if walk_rounds is None else walk_rounds
         self.registry, self.manager, self.boot_id = registry, manager, boot_id
         self.lock = threading.RLock()
         self.closed = False
@@ -847,6 +886,13 @@ class Daemon:
         # runs whose walk could not be finished. Held until the confirm step sees each one gone.
         self._trees = {}
         self._tree_unread = set()
+        # Runs whose tree was walked to its end while their first process lived, under the Stop; runs whose walk
+        # passed the bound instead; why a run's Stop cannot be confirmed; how many members Stop ended.
+        self._walked = set()
+        self._bound = set()
+        self._unconfirmed = {}
+        self._unknowable = set()  # runs whose whole tree no later look can know: the answer stays not confirmed
+        self._ended_count = {}
 
     def _open(self):
         if self.closed:
@@ -882,7 +928,7 @@ class Daemon:
             self.registry.request_stop(run_id)
             # Before the unit is stopped: the stop ends the first process, and with it the knowledge of
             # what it adopted outside the unit.
-            self._hold_tree(run_id)
+            self._hold_tree(run_id, cgroup)
             self._reconcile(self.registry.get(run_id), send_stop=True, cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -895,7 +941,7 @@ class Daemon:
             self._open()
             self._let_go_of_ended_inits()
             if self.registry.get(run_id).stop_requested:
-                self._hold_tree(run_id)  # while the first process lives, what it adopted since
+                self._hold_tree(run_id, cgroup)  # while the first process lives, what it adopted since
             self._reconcile(self.registry.get(run_id), cgroup=cgroup)
             return self.registry.get(run_id)
 
@@ -936,7 +982,7 @@ class Daemon:
             if select.select([fd], [], [], 0)[0]:
                 os.close(self._inits.pop(run_id))
 
-    def record_init(self, run_id, pid, start, cgroup, kind='pidns'):
+    def record_init(self, run_id, pid, start, cgroup, kind='pidns', ended=None):
         """Put the first process of a run on record and hold a pidfd of it.
 
         engine_exec reports it before the engine exists. It may already have ended (an engine that
@@ -959,7 +1005,7 @@ class Daemon:
                     group = proc_cgroup(pid)
                     if not group or not (group == cgroup or group.startswith(cgroup + '/')):
                         raise OSError(errno.ESRCH, 'the reported init is not inside the run unit')
-                self.registry.run_init_put(run_id, pid, start, kind)
+                self.registry.run_init_put(run_id, pid, start, kind, ended or '')
             except BaseException:
                 if fd is not None:
                     os.close(fd)
@@ -973,8 +1019,71 @@ class Daemon:
             if fd is not None:
                 self._inits[run_id] = fd
 
-    def _hold_tree(self, run_id):
-        """Walk a subreaper run's tree now and hold a pidfd of each member not held yet. Under the lock."""
+    def _group_of(self, run_id, cgroup):
+        """The run unit's cgroup: the path a Stop brought, else the one on the control record, else None."""
+        if cgroup:
+            return cgroup
+        try:
+            return self.registry.control_cgroup(run_id)
+        except (KeyError, ValueError):
+            return None
+
+    @staticmethod
+    def _outside(pid, groups):
+        """Whether ``pid`` is under none of ``groups`` (the run unit's cgroup and the first process's own). False
+        when none is known; True when the process's own cgroup cannot be read (it is held by its pidfd: it is the
+        run's own)."""
+        if not groups:
+            return False
+        try:
+            mine = proc_cgroup(pid)
+        except OSError:
+            return True
+        return not mine or not any(mine == group or mine.startswith(group + '/') for group in groups)
+
+    def _walk(self, run_id, roots, groups, stop_all):
+        """Walk a subreaper run's tree from ``roots`` and from every live member held, round after round, until a
+        round finds no member that is not held yet. Each member is held by a pidfd as it is found; at the end of each
+        round every live member outside the unit (with ``stop_all``, every live member) is stopped (SIGSTOP), so that
+        it can start nothing more while it waits to be ended. True: a round found nothing new. False: the person's
+        bound (``walk_rounds``) passed first. None: a walk could not be finished. Under the lock."""
+        held = self._trees.setdefault(run_id, {})
+        for _ in range(self.walk_rounds):
+            new = False
+            todo = list(roots) + [pid for pid, fd in held.items() if not _ended(fd)]
+            seen = set(todo)
+            try:
+                while todo:
+                    for child in proc_children(todo.pop()):
+                        if child in seen:
+                            continue
+                        seen.add(child)
+                        todo.append(child)
+                        if child in held:
+                            continue
+                        try:
+                            held[child] = os.pidfd_open(child)
+                        except ProcessLookupError:
+                            continue
+                        new = True
+            except OSError:
+                log.exception('the walk of the tree of run %s could not be finished', run_id)
+                self._tree_unread.add(run_id)
+                return None
+            for pid, fd in held.items():
+                if not _ended(fd) and (stop_all or self._outside(pid, groups)):
+                    try:
+                        signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                    except OSError:
+                        pass
+            if not new:
+                return True
+        return False
+
+    def _hold_tree(self, run_id, cgroup=None):
+        """While a subreaper run's first process lives, walk its tree to its end (``_walk``) and hold every member.
+        Members outside the unit are stopped; members inside it are left to the unit's own stop (its interrupt
+        first). Under the lock."""
         recorded = self.registry.run_init(run_id)
         if recorded is None or recorded[2] != 'subreaper':
             return
@@ -985,53 +1094,105 @@ class Daemon:
             alive = None
         if alive is not True:
             return
-        held = self._trees.setdefault(run_id, {})
-        todo, seen = [pid], {pid}
         try:
-            while todo:
-                for child in proc_children(todo.pop()):
-                    if child in seen:
-                        continue
-                    seen.add(child)
-                    todo.append(child)
-                    if child in held:
-                        continue
-                    try:
-                        held[child] = os.pidfd_open(child)
-                    except ProcessLookupError:
-                        continue
+            own = proc_cgroup(pid)
         except OSError:
-            log.exception('the walk of the tree of run %s could not be finished', run_id)
-            self._tree_unread.add(run_id)
+            own = None
+        groups = tuple(group for group in (self._group_of(run_id, cgroup), own) if group)
+        outcome = self._walk(run_id, [pid], groups, stop_all=False)
+        if outcome is True:
+            self._walked.add(run_id)
+            self._bound.discard(run_id)
+        elif outcome is False:
+            self._bound.add(run_id)
+
+    def _unconfirm(self, run_id, why, unknowable=False):
+        """Keep why ``run_id``'s Stop cannot be confirmed, log it, and answer None (not stopped). ``unknowable``:
+        no later look can make the whole run known (Daemon.stop_unconfirmed)."""
+        if unknowable:
+            self._unknowable.add(run_id)
+        words = UNCONFIRMED.format(run=run_id, why=why, seen=self._ended_count.get(run_id, 0))
+        if self._unconfirmed.get(run_id) != words:
+            log.warning('%s', words)
+        self._unconfirmed[run_id] = words
+        return None
+
+    def stop_unconfirmed(self, run_id):
+        """Why Stop cannot confirm that every process of ``run_id`` has ended, or None. Once set, no later look
+        makes the run known: the answer is not confirmed, never stopped, and these words say what the person can
+        do."""
+        with self.lock:
+            return self._unconfirmed.get(run_id) if run_id in self._unknowable else None
 
     def _tree_cleared(self, run_id):
-        """End every held member of a subreaper run's tree that still lives. True once each is gone."""
+        """End every held member of a subreaper run's tree, once its first process is gone. True once a look finds
+        nothing alive. Each round stops every live member and what it started since (``_walk``), ends them from the
+        leaves of what is seen (SIGKILL by pidfd), waits the recorded kill wait and looks again, until a look
+        finds nothing alive or the person's bound (``walk_rounds``) passes. Under the lock."""
         held = self._trees.get(run_id, {})
-        live = [pid for pid, fd in held.items() if not select.select([fd], [], [], 0)[0]]
-        for pid in live:
-            try:
-                signal.pidfd_send_signal(held[pid], signal.SIGKILL)
-            except OSError:
-                pass
-        if live:
-            wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+        wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+        for _ in range(self.walk_rounds):
+            outcome = self._walk(run_id, [], (), stop_all=True) if held else True
+            if outcome is None:
+                return self._unconfirm(run_id, WHY_UNREAD)
+            live = [pid for pid, fd in reversed(list(held.items())) if not _ended(fd)]
+            if not live:
+                if outcome is True:
+                    break
+                return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds))
+            for pid in live:
+                try:
+                    signal.pidfd_send_signal(held[pid], signal.SIGKILL)
+                except OSError:
+                    pass
             deadline = time.monotonic() + wait
             while True:
-                live = [pid for pid in live if not select.select([held[pid]], [], [], 0)[0]]
+                left_now = [pid for pid in live if not _ended(held[pid])]
                 left = deadline - time.monotonic()
-                if not live or left <= 0:
+                if not left_now or left <= 0:
                     break
-                select.select([held[pid] for pid in live], [], [], left)
-        if live:
-            log.warning('run %s: Stop could not end %s that the run started (now outside its unit). They '
-                        'still run. End them yourself (they are your own processes) and press Stop again.',
-                        run_id, ', '.join('process %d' % pid for pid in live))
-            return None
+                select.select([held[pid] for pid in left_now], [], [], left)
+            self._ended_count[run_id] = self._ended_count.get(run_id, 0) + len(live) - len(left_now)
+            if left_now:
+                return self._unconfirm(run_id, WHY_UNENDED.format(
+                    left=len(left_now), pids=', '.join('process %d' % pid for pid in left_now)))
+        else:
+            return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds))
         if run_id in self._tree_unread:
-            return None
+            return self._unconfirm(run_id, WHY_UNREAD)
         for fd in self._trees.pop(run_id, {}).values():
             os.close(fd)
         return True
+
+    def _ended_clean(self, run_id):
+        """Whether the run's first process wrote that it ended on its own (FIRST_END of engine_exec)."""
+        path = self.registry.run_init_ended(run_id)
+        if not path:
+            return False
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            return os.read(fd, 64) == b'clean\n'
+        finally:
+            os.close(fd)
+
+    def _first_gone(self, run_id):
+        """A subreaper run's first process is gone, under its Stop. True only when nothing the run started can
+        still live: every member held is ended, and either the tree was walked to its end while the first process
+        lived, or the first process ended on its own (with no child left). Else the third answer. Under the lock."""
+        cleared = self._tree_cleared(run_id)
+        if run_id in self._unknowable:
+            return None  # what is held is still ended above; what was not seen stays unknown
+        if cleared is not True:
+            return cleared
+        if run_id in self._walked or self._ended_clean(run_id):
+            self._unconfirmed.pop(run_id, None)  # a passing state of an earlier look: the run is known now
+            return True
+        if run_id in self._bound:
+            return self._unconfirm(run_id, WHY_BOUND.format(rounds=self.walk_rounds), unknowable=True)
+        return self._unconfirm(run_id, WHY_FIRST_GONE, unknowable=True)
 
     def _init_alive(self, run_id, pid, start):
         """(alive, pidfd): True, False, or None when that cannot be told. The pidfd may be None."""
@@ -1076,7 +1237,7 @@ class Daemon:
                 return True
             pid, start, kind = recorded
             if kind == 'subreaper' and run.stop_requested:
-                self._hold_tree(run_id)
+                self._hold_tree(run_id, cgroup)
             alive, fd = self._init_alive(run_id, pid, start)
             if alive is True and run.stop_requested:
                 try:
@@ -1092,7 +1253,7 @@ class Daemon:
                     os.close(fd)
                 if kind == 'subreaper':
                     # No pid namespace: the members of its tree outlive it and are ended one by one.
-                    return self._tree_cleared(run_id) if run.stop_requested else None
+                    return self._first_gone(run_id) if run.stop_requested else None
                 return True
             if alive is None:
                 return None
@@ -1100,8 +1261,21 @@ class Daemon:
                 group = proc_cgroup(pid)
             except OSError:
                 return None
-            if group and (group == cgroup or group.startswith(cgroup + '/')):
+            if cgroup and group and (group == cgroup or group.startswith(cgroup + '/')):
                 return False
+            return None
+
+    def _subreaper_row(self, run, cgroup):
+        """For the row of a subreaper run whose unit ended under its Stop: True when nothing the run started
+        lives (``init_cleared``), False when its first process lives inside the unit, None when that cannot be
+        known. Any other run: True."""
+        recorded = self.registry.run_init(run.run_id)
+        if recorded is None or recorded[2] != 'subreaper':
+            return True
+        try:
+            return self.init_cleared(run.run_id, self._group_of(run.run_id, cgroup))
+        except Exception:  # noqa: BLE001 - a look that fails is not an answer
+            log.exception('the processes of run %s could not be looked at', run.run_id)
             return None
 
     def _stop_send_due(self, run_id):
@@ -1168,6 +1342,15 @@ class Daemon:
                      'empty': 'terminated'}.get(observation, 'unknown')
         except (OSError, subprocess.SubprocessError) as exc:
             state, detail = 'unknown', detail or f'{type(exc).__name__}: {exc}'
+        # The row says terminated only after a last look found nothing the run started alive, where the daemon
+        # can know the whole run (a subreaper run: Daemon._first_gone); where it cannot, it says unknown, with why.
+        if state == 'terminated' and run.stop_requested:
+            verdict = self._subreaper_row(run, cgroup)
+            if verdict is False:
+                state, detail = 'stopping', detail or 'a process the run started is still alive'
+            elif verdict is None:
+                state = 'unknown'
+                detail = self._unconfirmed.get(run.run_id) or detail or WHY_UNREAD
         # 'empty' from a scripted observe(), or a unit name that is already gone,
         # is not termination while a listener is still attested alive.
         if state == 'terminated' and not self._termination_attested(run.unit):
@@ -1268,6 +1451,8 @@ class Daemon:
                 os.close(fd)
             self._inits.clear()
             self._trees.clear()
+            self._walked.clear()
+            self._bound.clear()
             self.registry.close()
 
 

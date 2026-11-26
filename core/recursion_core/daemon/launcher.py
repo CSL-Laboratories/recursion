@@ -56,7 +56,7 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
-from .engine_exec import ISOLATED_MARK, MAX_ENV_BYTES, REPORT_FIFO
+from .engine_exec import FIRST_END, ISOLATED_MARK, MAX_ENV_BYTES, REPORT_FIFO
 
 log = logging.getLogger(__name__)
 
@@ -537,7 +537,7 @@ class ProductionLauncher:
         try:
             for name in ('stdin.fifo', 'env.fifo', REPORT_FIFO):
                 os.mkfifo(run_dir / name, 0o600)
-            for name in ('stdout.jsonl', 'stderr.log'):
+            for name in ('stdout.jsonl', 'stderr.log', FIRST_END):
                 os.close(os.open(run_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
             # O_RDWR: the open never blocks, and bytes written before the child opens its end are kept.
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -564,7 +564,7 @@ class ProductionLauncher:
             # Stop answers 'stopped' only once it, and what it holds, is gone (UnitKillTree.confirm).
             init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
             self._daemon.record_init(ctx.run_id, init_pid, init_start, group,
-                                     'pidns' if isolated else 'subreaper')
+                                     'pidns' if isolated else 'subreaper', ended=str(run_dir / FIRST_END))
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:
@@ -702,6 +702,11 @@ class UnitKillTree:
                     return EMPTY  # attested: the unit ended, this cgroup read absent or empty and the first process is gone
             if run.state == 'lost_reboot':
                 return UNKNOWN  # nothing saw the tree end; the registry does not call that terminated
+            unconfirmed = getattr(self._daemon, 'stop_unconfirmed', None)
+            if unconfirmed is not None and unconfirmed(run_id):
+                # The daemon cannot know the whole run (Daemon.stop_unconfirmed says why): no later look can
+                # make it known, so the answer is not confirmed now, never stopped.
+                return UNKNOWN
             if self._clock() >= deadline:
                 if run.state in ('running', 'stopping') or clear is False:
                     return POPULATED

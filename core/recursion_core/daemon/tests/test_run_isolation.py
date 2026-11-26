@@ -141,7 +141,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
         self.assertIsNone(self.init.poll())
 
-    def first_with_a_child(self):
+    def first_with_a_child(self, ended=None):
         """A stand-in first process of a subreaper run with one child of its own; both this case's."""
         first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
                                   'import os, time\nif os.fork() == 0:\n    time.sleep(%d)\n    os._exit(0)\n'
@@ -152,32 +152,79 @@ class RecordedInitConfirmTest(unittest.TestCase):
             time.sleep(0.02)
         child = daemon_module.proc_children(first.pid)[0]
         self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))  # this case's own
-        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
+        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper',
+                                ended=ended)
         return first, child
 
     def test_a_subreaper_run_member_left_after_its_first_process_is_ended_before_stopped(self):
         first, child = self.first_with_a_child()
+        # As the unit's stop ends what is in the unit; the child is elsewhere and outlives it.
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))
         self.daemon.stop(self.run_id, cgroup=self.group)  # the tree is walked before the unit's stop
-        first.kill()  # as the unit's stop ends what is in the unit; the child is elsewhere
-        first.wait(10)
-        self.assertTrue(alive(child))
         self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0), EMPTY)
         self.assertFalse(alive(child))
 
     def test_a_member_that_cannot_be_ended_keeps_the_answer_off_stopped(self):
         first, child = self.first_with_a_child()
-        self.daemon.stop(self.run_id, cgroup=self.group)
-        first.kill()
-        first.wait(10)
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))  # as the unit's stop
         with mock.patch.object(daemon_module.signal, 'pidfd_send_signal'):  # a kill that does not take
+            self.daemon.stop(self.run_id, cgroup=self.group)
             self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 0.3), UNKNOWN)
         self.assertTrue(alive(child))
+        self.assertIn('could not be ended', self.registry.get(self.run_id).detail)
+
+    def ended_file(self, text):
+        path = Path(tempfile.mkdtemp(dir=self.registry.directory.parent)) / 'first.end'
+        path.write_text(text)
+        return str(path)
 
     def test_a_first_process_that_ended_before_it_was_put_on_record_is_on_record_as_gone(self):
         self.end_init()
-        self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper')
+        self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper',
+                                ended=self.ended_file('clean\n'))
         self.assertEqual(self.registry.run_init(self.run_id), (self.init.pid, '1', 'subreaper'))
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+
+    def test_a_first_process_ended_from_inside_the_run_before_stop_is_never_stopped(self):
+        first, child = self.first_with_a_child(ended=self.ended_file(''))
+        first.kill()  # the run ends its own first process: what it adopted can no longer be followed
+        first.wait(10)
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
+        self.assertEqual(self.registry.get(self.run_id).state, 'unknown')  # never terminated
+        words = self.daemon.stop_unconfirmed(self.run_id)
+        self.assertIn('could not confirm', words)
+        self.assertIn('first process had ended before', words)
+        self.assertIn('namespaces', words)  # what the person can do
+        self.assertIn(self.registry.get(self.run_id).detail, words)
+
+    def test_a_walk_past_its_bound_is_never_stopped(self):
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=1)
+        self.addCleanup(self.daemon.close)
+        pool = [subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+                for _ in range(GROW_POOL)]
+        for member in pool:
+            self.addCleanup(lambda m=member: (m.poll() is None and m.kill(), m.wait(10)))
+        shown = []
+
+        def children(pid):  # the first process seems to have started one more child before every walk
+            if pid != self.init.pid:
+                return []
+            if len(shown) < len(pool):
+                shown.append(pool[len(shown)].pid)
+            return list(shown)
+
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+            self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
+                                    'subreaper')
+            self.daemon.stop(self.run_id, cgroup=self.group)  # each walk of one round finds a new member
+            self.assertEqual(launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0), UNKNOWN)
+        self.assertIn('rounds', self.daemon.stop_unconfirmed(self.run_id))
+        self.assertNotEqual(self.registry.get(self.run_id).state, 'terminated')
+
+    def test_the_walk_bound_is_one_named_value_and_a_daemon_may_take_another(self):
+        self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri').walk_rounds,
+                         daemon_module.WALK_ROUNDS)
+        self.assertEqual(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri', walk_rounds=3).walk_rounds, 3)
 
     def test_runs_that_end_without_a_stop_hold_no_handle(self):
         before = open_pidfds()
@@ -325,7 +372,7 @@ PROMISES = (
      ((launcher.UnitKillTree.confirm, ('cgroup_clear',)), (Daemon.cgroup_clear, ('_walk_cgroups', 'init_cleared')))),
     ('unit_only', 'Stop ends what the run started that it can follow, also outside its unit',
      ((engine_exec._first, ('become_subreaper',)), (Daemon.stop, ('_hold_tree', '_reconcile')),
-      (Daemon.init_cleared, ('_hold_tree', '_tree_cleared')))),
+      (Daemon.init_cleared, ('_hold_tree', '_first_gone')), (Daemon._first_gone, ('_tree_cleared',)))),
 )
 
 
@@ -405,6 +452,67 @@ if pid == 0:
     os._exit(0)
 os.waitpid(pid, 0)
 time.sleep(%(life)d)
+'''
+
+
+# Test values (named under 'Figures'): a storm keeps at most STORM_KEPT children and forks at most
+# STORM_FORKS times; a hop makes at most HOP_GENERATIONS generations. Each ends by itself at UNIT_LIFE_S.
+STORM_KEPT = 10
+GROW_POOL = 6  # stand-ins a growing first process seems to start, one before each walk
+STORM_FORKS = 600
+HOP_GENERATIONS = 600
+ROADS = r'''
+import os, signal, sys, time
+out, target, road = sys.argv[1], sys.argv[2], sys.argv[3]
+END = time.monotonic() + %(life)d
+def report(what):
+    with open(out + ".tmp", "w") as f:
+        f.write("%%d %%s\n" %% (os.getpid(), what))
+    os.rename(out + ".tmp", out)
+pid = os.fork()
+if pid == 0:
+    if os.fork() == 0:
+        os.setsid()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+                f.write(str(os.getpid()))
+            moved = "moved"
+        except OSError as exc:
+            moved = "refused:%%d" %% exc.errno
+        report(moved)
+        if road == "storm":  # a child every 20 ms, the oldest ended past STORM_KEPT
+            kids, n = [], 0
+            while time.monotonic() < END and n < %(forks)d:
+                time.sleep(0.02)
+                n += 1
+                try:
+                    kid = os.fork()
+                except OSError:
+                    continue
+                if kid == 0:
+                    time.sleep(max(0.0, END - time.monotonic()))
+                    os._exit(0)
+                kids.append(kid)
+                if len(kids) > %(kept)d:
+                    old = kids.pop(0)
+                    os.kill(old, signal.SIGKILL)
+                    os.waitpid(old, 0)
+        elif road == "hop":  # every 50 ms: fork, the parent ends, the child goes on
+            n = 0
+            while time.monotonic() < END and n < %(generations)d:
+                time.sleep(0.05)
+                n += 1
+                if os.fork() != 0:
+                    os._exit(0)
+        time.sleep(max(0.0, END - time.monotonic()))
+    os._exit(0)
+os.waitpid(pid, 0)
+if road == "killfirst":
+    time.sleep(1.0)
+    os.kill(os.getppid(), signal.SIGKILL)  # the run ends its own first process (the same user may)
+time.sleep(max(0.0, END - time.monotonic()))
 '''
 
 
@@ -537,6 +645,80 @@ class LiveRunIsolationTest(unittest.TestCase):
             f.write(str(self.leftover))  # as an escape the prevention could not see would
         self.assertNotIn(group, Path(f'/proc/{self.leftover}/cgroup').read_text())
         self.assertEqual(self.stop(group), (EMPTY, False))
+
+    def side_processes(self):
+        """Every process in this case's side unit but its own main: what the run moved there."""
+        main = int(subprocess.run(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', '--', self.side],
+                                  capture_output=True, text=True, timeout=15, check=True).stdout.strip() or 0)
+        found = []
+        for directory, _, _ in os.walk('/sys/fs/cgroup' + self.side_group):
+            try:
+                found += [int(p) for p in Path(directory, 'cgroup.procs').read_text().split()]
+            except OSError:
+                pass
+        return [p for p in found if p != main]
+
+    def kill_unit(self, unit):
+        subprocess.run(['systemctl', '--user', 'kill', '-s', 'SIGKILL', '--', unit], capture_output=True, timeout=30,
+                       check=False)
+
+    def launch_road(self, road):
+        self.addCleanup(self.stop_unit, f'recursion-run-{self.run_id}.service')
+        self.addCleanup(self.kill_unit, self.side)  # every process the road left in the side unit, by its name
+        script = self.tmp / 'roads.py'
+        script.write_text(ROADS % {'life': UNIT_LIFE_S, 'kept': STORM_KEPT, 'forks': STORM_FORKS,
+                                   'generations': HOP_GENERATIONS})
+        out = self.tmp / 'grandchild'
+        ctx = launcher.RunContext(self.run_id)
+        with launcher.bound_run(ctx):
+            process = BoundedLauncher('claude_code', self.daemon, self.manager, self.tmp / 'state',
+                                      run_isolation='unit_only')(
+                [sys.executable, '-I', '-S', str(script), str(out), self.side_group, road],
+                env={'PATH': '/usr/bin:/bin'})
+        self.addCleanup(process.close)
+        deadline = time.monotonic() + 15
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(out.read_text().split()[1], 'moved')
+        return ctx.cgroup
+
+    def truth_of(self, answer):
+        """Stop's answer, the row, and what still lives in the side unit, read after the answer."""
+        time.sleep(0.3)
+        return answer, self.daemon.registry.get(self.run_id).state, self.side_processes()
+
+    def test_unit_only_a_storm_outside_the_unit_is_ended_before_stopped(self):
+        group = self.launch_road('storm')
+        time.sleep(1.0)
+        self.assertEqual(self.truth_of(self.stop(group)[0]), (EMPTY, 'terminated', []))
+
+    def test_unit_only_a_process_that_hops_generations_is_ended_before_stopped(self):
+        group = self.launch_road('hop')
+        time.sleep(1.0)
+        self.assertEqual(self.truth_of(self.stop(group)[0]), (EMPTY, 'terminated', []))
+
+    def test_unit_only_a_run_that_ended_its_own_first_process_is_never_stopped(self):
+        group = self.launch_road('killfirst')
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))
+        answer, row, left = self.truth_of(self.stop(group)[0])
+        self.assertEqual((answer, row), (UNKNOWN, 'unknown'), left)
+        self.assertIn('could not confirm', self.daemon.stop_unconfirmed(self.run_id))
+
+    def test_unit_only_a_daemon_started_again_during_stop_never_says_stopped_while_a_process_lives(self):
+        group, _ = self.launch('unit_only')
+        kill = launcher.UnitKillTree(self.daemon)
+        kill.request_stop(group)
+        self.daemon.close()
+        self.daemon = Daemon(Registry(self.tmp / 'state'), self.manager)  # started again during the Stop
+        self.addCleanup(self.daemon.close)
+        answer = launcher.UnitKillTree(self.daemon).confirm(group, 10.0)
+        lives = alive(self.leftover)
+        self.assertFalse(answer == EMPTY and lives, 'stopped while a process of the run lives')
+        self.assertFalse(self.daemon.registry.get(self.run_id).state == 'terminated' and lives)
 
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's

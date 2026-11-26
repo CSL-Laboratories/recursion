@@ -53,6 +53,10 @@ MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's 
 ISOLATED_MARK = b'N'
 # Beside the environment FIFO; made by the daemon for every run. Part of the protocol, not a setting.
 REPORT_FIFO = 'report.fifo'
+# Beside the environment FIFO; made empty by the daemon for every run. The first process writes ENDED_CLEAN to it
+# when it ends on its own, with no child left: nothing it adopted still lives. Part of the protocol, not a setting.
+FIRST_END = 'first.end'
+ENDED_CLEAN = b'clean\n'
 # The namespaces of an isolated run, in the order a refusal is named (the user namespace lets an
 # unprivileged user make the other three).
 NAMESPACES = (('user', 'CLONE_NEWUSER'), ('mnt', 'CLONE_NEWNS'), ('cgroup', 'CLONE_NEWCGROUP'),
@@ -196,7 +200,7 @@ def _line(fd):
     return data.decode('ascii', 'replace').strip()
 
 
-def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover):
+def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, end=None):
     """The run's first process: pid 1 of the run, or its child subreaper. Never returns."""
     for name in FORWARDED:
         # Never delivered here: the unit's stop reaches every process of the run itself, and this process
@@ -241,6 +245,11 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover):
         try:
             child, status = os.wait()
         except ChildProcessError:
+            if end is not None:
+                try:
+                    os.write(end, ENDED_CLEAN)  # the daemon reads it: this process was not ended from outside
+                except OSError:
+                    pass
             break  # no child left: nothing of the run lives but this process
         if child == pid and status_w is not None:
             os.write(status_w, b'%d\n' % status)
@@ -295,6 +304,11 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     # Held from here on (and inherited by the first process, which ignores them): one forwarder takes them.
     signal.pthread_sigmask(signal.SIG_BLOCK, _held())
     report = os.open(report_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        end = os.open(os.path.join(os.path.dirname(report_path), FIRST_END),
+                      os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        end = None  # a daemon that made no such file: it reads nothing there
     if isolated:
         refusal = enter_namespaces(unshare, probe)
         if refusal is not None:
@@ -313,11 +327,13 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
             os.close(fd)
         handover.close()
         try:
-            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w, handover_child)
+            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w, handover_child, end)
         finally:
             os._exit(127)
     for fd in (go_r, ready_w, status_w):
         os.close(fd)
+    if end is not None:
+        os.close(end)
     handover_child.close()
     with open('/proc/%d/stat' % first) as f:
         stat = f.read()

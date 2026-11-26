@@ -55,8 +55,9 @@ Python: what such a program starts is not seen (the command itself when it is no
 name, a shell, a static binary, the system's program loader, a program you allow by name), so a Python
 process it starts without the hook is neither seen nor counted; (2) a program judged by its name: a program
 you allow by name, and a launcher (`env`, `unshare`), is taken for what its name says and is not looked at
-by its file;  (3) a process that ran without the hook and then put itself in the place of a hooked one: the run
-matches each process to its own load of the hook by its number, its start time and its command line, and an
+by its file; (3) a process that ran without the hook and then put itself in the place of a hooked one: the run
+matches each process to its own load of the hook by its number and its start time, which the process that started
+it read when it started it, and by its command line, and an
 `os.exec` with the same command line keeps all three, so a Python process that runs code without the hook and
 then runs itself again with the hook by such an `os.exec` is matched as one hooked process;
 (4) code that runs before the hook loads, or code that hides from the hook: a `.pth` file of a site folder

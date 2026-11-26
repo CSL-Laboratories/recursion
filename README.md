@@ -149,19 +149,27 @@ What is proven, and what is not:
   environment) is refused when its start is seen, the command's own start included, and a hooked process still running when the command ends makes the run NOT PROVEN (a
   child forked without a new start is such a process, and so is one given the hook's events folder
   under another spelling), except in the run-time ways of the list
-  below.  The run matches each process to a load of the hook of its own, by the process's number and
-  start time (which two processes of one run cannot share) and its command line, never by a sum: the
-  Python starts the hook saw (a start through `_posixsubprocess.fork_exec`, the way `multiprocessing`
-  starts a child, included, and an `os.exec` into Python, whose new program loads the hook anew in the
-  same process), the command when it is a Python program or its process loaded the hook, and a child
-  forked from a hooked process, against the loads of the hook: a difference either way makes the run NOT
-  PROVEN with status 1, and the output names each process it concerns (a start that no load matches: its
-  process did not load the hook; a process without the hook that is the parent of a hooked one; a load
-  that no start accounts for: a process was started by a way the hook does not see, so one started that
-  way without the hook would not be counted either). A sub-interpreter loads the hook again inside its
+  below. The run matches each process to a load of the hook in that same process, never by a sum and
+  never by its parent and its command line alone: for each start it sees, the starting process reads the
+  number and start time of the process it made at once, before that process can be waited for (the
+  hook's wrapper of `_posixsubprocess.fork_exec`, which `subprocess` and `multiprocessing` call, and its
+  wrappers of `os.posix_spawn` and `os.posix_spawnp` record them; a forked child records its own), and a
+  load of the hook is matched to a start only when the load's own number and start time (which two
+  processes of one run cannot share, and which an `os.exec` keeps) are the recorded ones and, for a
+  Python start, its command line is the start's. So the run matches the Python starts the hook saw (a
+  start through `_posixsubprocess.fork_exec`, the way `multiprocessing` starts a child, included, and an
+  `os.exec` into Python, whose new program loads the hook anew in the same process), the command (whose
+  number and start time this audit reads when it starts it) when it is a Python program or its process
+  loaded the hook, and a child forked from a hooked process, against the loads of the hook: a difference
+  either way makes the run NOT PROVEN with status 1, and the output names each process it concerns (a
+  start that no load matches: its process did not load the hook; a start whose process's number and
+  start time could not be read when it started, such as a start by a copy of `_posixsubprocess` made
+  anew on CPython 3.14: it is matched to no load; a process without the hook that is the parent of a
+  hooked one; a load that no start accounts for: a process was started by a way the hook does not see,
+  so one started that way without the hook would not be counted either). A sub-interpreter loads the hook again inside its
   own process: it is not a process and is not counted as one. The audit runs nothing when its own `PATH` holds a relative or empty
   entry: take that entry out, or write its folder as an absolute path. Its word PROVEN means: every
-  address that a process which loaded the hook reached or looked up was a door on this machine, and each process that ran was matched to a load of the hook of its own; it does not mean that no Python process ran without the hook: what the whole-suite run
+  address that a process which loaded the hook reached or looked up was a door on this machine, and each Python process whose start it saw was matched to a load of the hook in that same process; it does not mean that no Python process ran without the hook: what the whole-suite run
   cannot see is the last item of the list below (row G22 of `tools/network_gaps.toml`). That run is not part
   of the hosted gate.
 - Known ways past the proofs, not built (the rows of `tools/network_gaps.toml`, with their reasons):
@@ -186,9 +194,9 @@ What is proven, and what is not:
     the system's program loader, a program you allow by name), so a Python process it starts without
     the hook is neither seen nor counted; (2) a program judged by its name: a program you allow by
     name, and a launcher (`env`, `unshare`), is taken for what its name says and is not looked at by
-    its file;  (3) a process that ran without the hook and then put itself in the place of a hooked one:
-    the run matches each process to its own load of the hook by its number, its start time and its
-    command line, and an `os.exec` with the same command line keeps all three, so a Python process that
+    its file; (3) a process that ran without the hook and then put itself in the place of a hooked one:
+    the run matches each process to its own load of the hook by its number and its start time, which the
+    process that started it read when it started it, and by its command line, and an `os.exec` with the same command line keeps all three, so a Python process that
     runs code without the hook and then runs itself again with the hook by such an `os.exec` is matched
     as one hooked process; (4) code that runs before the hook loads, or code that hides from
     the hook: a `.pth` file of a site folder runs in a Python process before the hook loads, and

@@ -433,7 +433,7 @@ def stopped(exc: BaseException) -> int:
     """Print an error nobody caught in its shown form and return the exit code 1."""
     print(
         f"::error::The run stopped on an error it did not expect: "
-        f"{type(exc).__name__}: {said("{}", exc)}. The full error and its "
+        f"{type(exc).__name__}: {said('{}', exc)}. The full error and its "
         "traceback are withheld because they may carry a sign-in; check the "
         "step's settings and the services' answers, then run it again.",
         flush=True,

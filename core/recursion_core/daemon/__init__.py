@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import sqlite3
 import stat
@@ -273,6 +274,34 @@ _RUNS_TABLE = (
     'created REAL NOT NULL, updated REAL NOT NULL)')
 _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
                   '(run_id TEXT PRIMARY KEY, record TEXT NOT NULL)')
+# The init of a run started in namespaces of its own: its pid as the daemon sees it and its start time
+# (field 22 of /proc/<pid>/stat), so a reused number never matches. Additive, as control_runs.
+_INIT_TABLE = ('CREATE TABLE IF NOT EXISTS run_inits '
+               '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL)')
+
+
+def proc_start(pid):
+    """The start time /proc gives ``pid`` (a string), or None when no such process is alive.
+
+    A zombie is not alive: the kernel makes a pid namespace's init a zombie only after every other
+    process of that namespace has ended. Any read error other than ENOENT or ESRCH raises OSError.
+    """
+    try:
+        text = Path(f'/proc/{pid}/stat').read_text()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise
+    fields = text[text.rindex(')') + 2:].split()
+    return None if fields[0] in ('Z', 'X') else fields[19]
+
+
+def proc_cgroup(pid):
+    """The cgroup v2 path /proc gives ``pid``, or None when it names none. Read errors raise OSError."""
+    for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():
+        if line.startswith('0::'):
+            return line[3:]
+    return None
 
 
 class Registry:
@@ -720,6 +749,26 @@ class Registry:
             raise ValueError('control record carries no readable cgroup')
         return True, group
 
+    def run_init_put(self, run_id, pid, start):
+        if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+            raise ValueError('Invalid run id')
+        if not isinstance(pid, int) or pid <= 0 or not isinstance(start, str) or not start.isdigit():
+            raise ValueError('run init')
+        with self._write() as db:
+            db.execute(_INIT_TABLE)
+            db.execute('INSERT OR REPLACE INTO run_inits VALUES (?, ?, ?)', (run_id, pid, start))
+
+    def run_init(self, run_id):
+        """``(pid, start)`` of ``run_id``'s recorded init, or None when it has none on record."""
+        with self.lock:
+            self._ensure_open()
+            table = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                    "AND name='run_inits'").fetchone()
+            if table is None:
+                return None
+            row = self.db.execute('SELECT pid, start FROM run_inits WHERE run_id=?', (run_id,)).fetchone()
+        return None if row is None else (int(row[0]), str(row[1]))
+
     def control_cgroup(self, run_id):
         """The cgroup path ``run_id``'s control record carries, or None when it records none.
 
@@ -767,6 +816,7 @@ class Daemon:
         self.closed = False
         self.clock = clock
         self._stop_resend = {}  # run_id -> (not before, wait) after a stop request that failed
+        self._inits = {}  # run_id -> pidfd of the run's recorded init, held while it lives
 
     def _open(self):
         if self.closed:
@@ -832,7 +882,98 @@ class Daemon:
             run = self.registry.get(run_id)
             if not run.stop_requested:
                 return None  # the walk kills what it finds: never without a recorded Stop
-            return self._walk_cgroups(run, [cgroup])
+            clear = self._walk_cgroups(run, [cgroup])
+            if clear is True:
+                # A process the run started may have been moved out of the unit by something outside
+                # the run. It still belongs to the run's pid namespace, which ends with its init.
+                clear = self.init_cleared(run_id, cgroup)
+            return clear
+
+    def record_init(self, run_id, pid, start, cgroup):
+        """Put the init of an isolated run on record and hold a pidfd of it.
+
+        Refused (OSError) unless ``pid`` is alive now with this start time and inside ``cgroup``.
+        """
+        with self.lock:
+            self._open()
+            fd = os.pidfd_open(pid)
+            try:
+                if proc_start(pid) != start:
+                    raise OSError(errno.ESRCH, 'the reported init is not alive with that start time')
+                group = proc_cgroup(pid)
+                if not group or not (group == cgroup or group.startswith(cgroup + '/')):
+                    raise OSError(errno.ESRCH, 'the reported init is not inside the run unit')
+                self.registry.run_init_put(run_id, pid, start)
+            except BaseException:
+                os.close(fd)
+                raise
+            old = self._inits.pop(run_id, None)
+            if old is not None:
+                os.close(old)
+            self._inits[run_id] = fd
+
+    def _init_alive(self, run_id, pid, start):
+        """(alive, pidfd): True, False, or None when that cannot be told. The pidfd may be None."""
+        fd = self._inits.get(run_id)
+        if fd is not None:
+            if select.select([fd], [], [], 0)[0]:
+                return False, fd  # the pidfd says exited
+            return True, fd
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError as exc:
+            return (False, None) if exc.errno == errno.ESRCH else (None, None)
+        try:
+            now = proc_start(pid)
+        except OSError:
+            os.close(fd)
+            return None, None
+        if now != start:
+            os.close(fd)
+            return False, None  # gone, or the number now names another process
+        self._inits[run_id] = fd  # opened while that very process lives: held from now on
+        return True, fd
+
+    def init_cleared(self, run_id, cgroup):
+        """Is the run's recorded init gone? Raises KeyError for an unknown id.
+
+        True: it has none on record (a run started without namespaces of its own), or it is gone, and
+        with it every process of its pid namespace. False: it is alive inside ``cgroup`` (the init
+        cannot leave the run's cgroup namespace). None: that cannot be told.
+
+        Under a recorded Stop a live init is the run's own: it is ended through its pidfd, and read
+        again until it is gone or the recorded kill wait (``recorded_kill_wait_s``) runs out.
+        """
+        with self.lock:
+            self._open()
+            run = self.registry.get(run_id)
+            recorded = self.registry.run_init(run_id)
+            if recorded is None:
+                return True
+            pid, start = recorded
+            alive, fd = self._init_alive(run_id, pid, start)
+            if alive is True and run.stop_requested:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except OSError:
+                    pass
+                wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
+                if select.select([fd], [], [], wait)[0]:
+                    alive = False
+            if alive is False:
+                fd = self._inits.pop(run_id, None)
+                if fd is not None:
+                    os.close(fd)
+                return True
+            if alive is None:
+                return None
+            try:
+                group = proc_cgroup(pid)
+            except OSError:
+                return None
+            if group and (group == cgroup or group.startswith(cgroup + '/')):
+                return False
+            return None
 
     def _stop_send_due(self, run_id):
         held = self._stop_resend.get(run_id)

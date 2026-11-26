@@ -1,0 +1,320 @@
+"""Stop never answers 'stopped' while a process the run started lives (run isolation).
+
+The fake cases run on every Linux host. The live cases start real transient units in the
+running ``systemd --user`` manager and run only where ``RECURSION_RUN_ISOLATION_CELLS=1``.
+Every process a case starts is its own, bounded and ended by the case.
+"""
+import errno
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from recursion_core import daemon as daemon_module
+from recursion_core.control import api as control_api
+from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
+from recursion_core.daemon import Daemon, Registry, engine_exec, launcher
+from recursion_core.routes import contract
+
+# Test values (named under 'Figures'): how long a stand-in lives, the kill wait of the fake manager,
+# the process count and lifetime of each live unit.
+STANDIN_LIFE_S = 60
+FAKE_KILL_WAIT_S = 0.5
+TASKS_MAX = 16
+UNIT_LIFE_S = 90
+LIVE = os.environ.get('RECURSION_RUN_ISOLATION_CELLS') == '1'
+
+
+class GoneManager:
+    """A manager whose unit is stopped and gone and whose cgroup walks clear."""
+    recorded_kill_wait_s = FAKE_KILL_WAIT_S
+
+    def start(self, unit, argv):
+        pass
+
+    def stop(self, unit):
+        pass
+
+    def observe(self, unit):
+        return 'gone'
+
+    def processes_gone(self, unit):
+        return True
+
+    def owned_units(self):
+        return set()
+
+    def recorded_cgroup_clear(self, unit, group):
+        return True
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'pidfd and /proc are Linux')
+class RecordedInitConfirmTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.registry = Registry(Path(tmp.name) / 'state')
+        self.manager = GoneManager()
+        self.daemon = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri')
+        self.run_id = 'run-ri%s' % secrets.token_hex(4)
+        self.group = '/user.slice/test/recursion-run-%s.service' % self.run_id
+        self.daemon.start(self.run_id, ['standin'])
+        self.init = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+        self.addCleanup(self.end_init)
+        inside = mock.patch.object(daemon_module, 'proc_cgroup', return_value=self.group + '/engine')
+        inside.start()
+        self.addCleanup(inside.stop)
+
+    def end_init(self):
+        if self.init.poll() is None:
+            self.init.send_signal(signal.SIGKILL)
+        self.init.wait(10)
+
+    def record(self):
+        self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group)
+
+    def stop_and_confirm(self, daemon, timeout_s):
+        daemon.stop(self.run_id, cgroup=self.group)
+        return launcher.UnitKillTree(daemon, poll_s=0.05).confirm(self.group, timeout_s)
+
+    def test_a_live_init_keeps_the_answer_off_stopped(self):
+        self.record()
+        with mock.patch.object(daemon_module.signal, 'pidfd_send_signal'):  # a kill that does not take
+            self.assertEqual(self.stop_and_confirm(self.daemon, 0.3), POPULATED)
+        self.assertIsNone(self.init.poll())
+        self.assertEqual(self.registry.get(self.run_id).state, 'terminated')  # the row alone would say stopped
+        self.assertEqual(control_api._PENDING_REASON[POPULATED], 'cgroup_populated')
+
+    def test_a_live_init_is_ended_and_stopped_follows_only_after_it_is_gone(self):
+        self.record()
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+        self.assertEqual(self.init.wait(5), -signal.SIGKILL)
+
+    def test_after_a_restart_a_gone_init_is_stopped(self):
+        self.record()
+        self.end_init()
+        self.assertEqual(self.stop_and_confirm(Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri'), 5.0),
+                         EMPTY)
+
+    def test_after_a_restart_a_number_with_another_start_time_is_not_the_init(self):
+        self.registry.run_init_put(self.run_id, self.init.pid, '1')
+        restarted = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri')
+        self.assertEqual(self.stop_and_confirm(restarted, 5.0), EMPTY)
+        self.assertIsNone(self.init.poll(), 'a process that only shares the number is never ended')
+
+    def test_an_unreadable_proc_entry_for_the_init_is_not_stopped(self):
+        self.record()
+        restarted = Daemon(self.registry, self.manager, boot_id=lambda: 'boot-ri')
+        with mock.patch.object(daemon_module, 'proc_start', side_effect=PermissionError(errno.EACCES, 'denied')):
+            self.assertEqual(self.stop_and_confirm(restarted, 0.3), UNKNOWN)
+        self.assertIsNone(self.init.poll())
+
+    def test_a_run_with_no_init_on_record_is_judged_on_its_cgroup(self):
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+        self.assertIsNone(self.init.poll())
+
+    def test_an_init_is_put_on_record_only_alive_with_its_start_time_and_inside_the_unit(self):
+        with self.assertRaises(OSError):
+            self.daemon.record_init(self.run_id, self.init.pid, '1', self.group)
+        with mock.patch.object(daemon_module, 'proc_cgroup', return_value='/elsewhere'):
+            with self.assertRaises(OSError):
+                self.record()
+        self.assertIsNone(self.registry.run_init(self.run_id))
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'namespaces are Linux')
+class RunIsolationSettingTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def test_a_refused_namespace_is_named(self):
+        refuse = mock.Mock(side_effect=OSError(errno.EPERM, 'refused'))
+        self.assertEqual(engine_exec.enter_namespaces(refuse, lambda bits: errno.EPERM), ('user', 'EPERM'))
+        no_pid = (lambda bits: errno.ENOSPC if bits & os.CLONE_NEWPID else 0)
+        self.assertEqual(engine_exec.enter_namespaces(refuse, no_pid), ('pid', 'ENOSPC'))
+
+    def test_the_frame_says_whether_the_run_gets_namespaces(self):
+        fifo = self.tmp / 'env.fifo'
+        os.mkfifo(fifo, 0o600)
+        fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        payload = json.dumps({'PATH': '/usr/bin'}).encode()
+        os.write(fd, engine_exec.ISOLATED_MARK + b'%d\n' % len(payload) + payload)
+        self.assertEqual(engine_exec.read_launch(str(fifo)), ({'PATH': '/usr/bin'}, True))
+        os.write(fd, b'%d\n' % len(payload) + payload)
+        self.assertEqual(engine_exec.read_launch(str(fifo)), ({'PATH': '/usr/bin'}, False))
+
+    def test_a_host_that_refuses_the_user_namespace_gets_a_typed_refusal_and_no_engine(self):
+        report = self.tmp / engine_exec.REPORT_FIFO
+        os.mkfifo(report, 0o600)
+        fd = os.open(report, os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, fd)
+        ran = self.tmp / 'ran'
+        code = ('import errno, sys; sys.path.insert(0, sys.argv[1]); import engine_exec as e\n'
+                'def no(*a): raise OSError(errno.EPERM, "refused")\n'
+                'e.run_isolated({}, ["/usr/bin/touch", sys.argv[3]], sys.argv[2], unshare=no, probe=lambda b: errno.EPERM)\n')
+        done = subprocess.run([sys.executable, '-I', '-S', '-c', code, str(Path(engine_exec.__file__).parent),
+                               str(report), str(ran)], capture_output=True, text=True, timeout=30, check=False)
+        self.assertEqual(done.returncode, 127)
+        self.assertEqual(os.read(fd, 128), b'refused user EPERM\n')
+        self.assertIn('refused the user namespace (EPERM)', done.stderr)
+        self.assertFalse(ran.exists())
+        process = launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state', start_timeout_s=1.0)
+        os.write(fd, b'refused user EPERM\n')
+        with self.assertRaises(contract.RouteError) as caught:
+            process._wait_report(fd, 'run-x')
+        self.assertEqual((caught.exception.code, caught.exception.detail),
+                         (contract.LAUNCH_REFUSED, 'run_isolation_unavailable:user:EPERM'))
+        os.write(fd, b'ok 4242 777\n')
+        self.assertEqual(process._wait_report(fd, 'run-x'), (4242, '777'))
+
+    def test_the_row_its_values_and_its_words(self):
+        self.assertEqual(launcher.RUN_ISOLATION_VALUES, ('namespaces', 'unit_only'))
+        with self.assertRaises(ValueError):
+            launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state', run_isolation='off')
+        built = launcher.ProductionLauncher('claude_code', None, None, self.tmp / 'state')
+        self.assertEqual(built.run_isolation, launcher.RUN_ISOLATION)
+        self.assertEqual(launcher.run_isolation_status('unit_only'),
+                         {'run_isolation': 'unit_only', 'words': 'Stop cannot see a process that leaves the run'})
+        self.assertEqual(launcher.run_isolation_status('namespaces')['words'], None)
+        words = launcher.run_isolation_words('user', 'EPERM')
+        for part in ('refused to create the user namespace (EPERM)', 'run isolation setting "namespaces"',
+                     'allow unprivileged user namespaces', '"unit_only"', 'Stop cannot see a process that leaves the run'):
+            self.assertIn(part, words)
+
+
+STANDIN = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+pid = os.fork()
+if pid == 0:
+    if os.fork() == 0:
+        os.setsid()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+                f.write(str(os.getpid()))
+            moved = "moved"
+        except OSError as exc:
+            moved = "refused:%%d" %% exc.errno
+        with open(out + ".tmp", "w") as f:
+            f.write("%%d %%s\n" %% (os.getpid(), moved))
+        os.rename(out + ".tmp", out)
+        time.sleep(%(life)d)
+    os._exit(0)
+os.waitpid(pid, 0)
+time.sleep(%(life)d)
+'''
+
+
+def alive(pid):
+    try:
+        text = Path(f'/proc/{pid}/stat').read_text()
+    except OSError:
+        return False
+    return text[text.rindex(')') + 2:].split()[0] not in ('Z', 'X')
+
+
+def manager_running():
+    try:
+        return subprocess.run(['systemctl', '--user', 'is-system-running'], capture_output=True, text=True,
+                              timeout=15, check=False).stdout.strip() in ('running', 'degraded')
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+class BoundedLauncher(launcher.ProductionLauncher):
+    def unit_properties(self, run_dir):
+        return super().unit_properties(run_dir) + ('TasksMax=%d' % TASKS_MAX, 'RuntimeMaxSec=%d' % UNIT_LIFE_S)
+
+
+@unittest.skipUnless(LIVE and sys.platform.startswith('linux') and manager_running(),
+                     'live cells: set RECURSION_RUN_ISOLATION_CELLS=1 where a systemd --user manager runs')
+class LiveRunIsolationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='rc-isolation-', dir=os.environ.get('XDG_RUNTIME_DIR')))
+        os.chmod(self.tmp, 0o700)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.manager = launcher.EngineUnitManager()
+        self.daemon = Daemon(Registry(self.tmp / 'state'), self.manager)
+        self.addCleanup(self.daemon.close)
+        self.leftover = None
+        self.addCleanup(self.end_leftover)
+        tag = secrets.token_hex(4)
+        self.side = 'rc-isolation-side-%s.service' % tag
+        self.addCleanup(self.stop_unit, self.side)
+        subprocess.run(['systemd-run', '--user', '--quiet', '--unit=' + self.side, '-p', 'Delegate=yes',
+                        '-p', 'TasksMax=%d' % TASKS_MAX, '-p', 'RuntimeMaxSec=%d' % UNIT_LIFE_S, '--',
+                        'sleep', str(UNIT_LIFE_S)], check=True, timeout=15)
+        self.side_group = subprocess.run(['systemctl', '--user', 'show', '-p', 'ControlGroup', '--value', '--', self.side],
+                                         capture_output=True, text=True, timeout=15, check=True).stdout.strip()
+        self.run_id = 'run-iso%s' % tag
+
+    def stop_unit(self, unit):
+        subprocess.run(['systemctl', '--user', 'stop', '--', unit], capture_output=True, timeout=30, check=False)
+        subprocess.run(['systemctl', '--user', 'reset-failed', '--', unit], capture_output=True, timeout=30, check=False)
+
+    def end_leftover(self):
+        if self.leftover and alive(self.leftover):
+            os.kill(self.leftover, signal.SIGKILL)  # this case's own grandchild
+
+    def launch(self, run_isolation):
+        self.addCleanup(self.stop_unit, f'recursion-run-{self.run_id}.service')
+        script = self.tmp / 'standin.py'
+        script.write_text(STANDIN % {'life': UNIT_LIFE_S})
+        out = self.tmp / 'grandchild'
+        ctx = launcher.RunContext(self.run_id)
+        with launcher.bound_run(ctx):
+            process = BoundedLauncher('claude_code', self.daemon, self.manager, self.tmp / 'state',
+                                      run_isolation=run_isolation)(
+                [sys.executable, '-I', '-S', str(script), str(out), self.side_group], env={'PATH': '/usr/bin:/bin'})
+        self.addCleanup(process.close)
+        deadline = time.monotonic() + 15
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        inside, moved = out.read_text().split()
+        self.leftover = self.host_pid(ctx.cgroup, int(inside))
+        return ctx.cgroup, moved
+
+    def host_pid(self, group, inside):
+        """The grandchild's pid as this case sees it (its pid inside the run is ``inside``)."""
+        for directory, _, _ in os.walk('/sys/fs/cgroup' + group):
+            for pid in Path(directory, 'cgroup.procs').read_text().split():
+                for line in Path(f'/proc/{pid}/status').read_text().splitlines():
+                    if line.startswith('NSpid:') and line.split()[-1] == str(inside):
+                        return int(pid)
+        raise AssertionError('the grandchild is not in the run unit')
+
+    def stop(self, group):
+        kill = launcher.UnitKillTree(self.daemon)
+        kill.request_stop(group)
+        answer = kill.confirm(group, 10.0)
+        return answer, alive(self.leftover)
+
+    def test_a_process_of_the_run_cannot_leave_the_unit_and_stopped_follows_its_end(self):
+        group, moved = self.launch('namespaces')
+        self.assertTrue(moved.startswith('refused:'), moved)
+        self.assertEqual(self.stop(group), (EMPTY, False))
+        self.assertEqual(self.daemon.registry.get(self.run_id).state, 'terminated')
+
+    def test_a_process_moved_out_from_outside_the_run_still_ends_before_stopped(self):
+        group, _ = self.launch('namespaces')
+        with open('/sys/fs/cgroup' + self.side_group + '/cgroup.procs', 'w') as f:
+            f.write(str(self.leftover))  # as an escape the prevention could not see would
+        self.assertNotIn(group, Path(f'/proc/{self.leftover}/cgroup').read_text())
+        self.assertEqual(self.stop(group), (EMPTY, False))
+
+
+if __name__ == '__main__':
+    unittest.main()

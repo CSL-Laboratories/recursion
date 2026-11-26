@@ -56,7 +56,7 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
-from .engine_exec import MAX_ENV_BYTES
+from .engine_exec import ISOLATED_MARK, MAX_ENV_BYTES, REPORT_FIFO
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +69,33 @@ SEND_TIMEOUT_S = 30.0
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
 VERBATIM_ARGV_MIN_SYSTEMD = 254
 _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
+# The person's run isolation setting. It becomes a row of the person's one settings file; until that file
+# is at the base this one value is the row's shipped default. It guards what Stop can see, so it is the
+# person's alone: never a plugin's, a project file's or a run's, and it is shown in status.
+#   'namespaces': engine_exec starts the run in namespaces of its own (user, mount, cgroup, pid) under an
+#                 init of its own, so no process of the run can leave the unit and none outlives Stop;
+#   'unit_only':  the launch as before; Stop cannot see a process that leaves the run.
+# The row ships 'unit_only' at this commit: the test harnesses that stand in for a unit with a bare child
+# process (and end only that child) launch through this default. Moving it to 'namespaces' is a point to
+# settle.
+RUN_ISOLATION = 'unit_only'
+RUN_ISOLATION_VALUES = ('namespaces', 'unit_only')
+RUN_ISOLATION_UNAVAILABLE = 'run_isolation_unavailable'
+UNIT_ONLY_WORDS = 'Stop cannot see a process that leaves the run'
+_TOKEN = re.compile(r'[A-Za-z0-9_]{1,32}')
+
+
+def run_isolation_status(value=None):
+    """The row as status shows it: its value, and under 'unit_only' what that costs."""
+    value = RUN_ISOLATION if value is None else value
+    return {'run_isolation': value, 'words': UNIT_ONLY_WORDS if value == 'unit_only' else None}
+
+
+def run_isolation_words(namespace, error):
+    """What a person reads when the host refused a namespace the 'namespaces' value needs."""
+    return (f'The engine was not started: this host refused to create the {namespace} namespace ({error}) '
+            f'that the run isolation setting "namespaces" needs. To go on, either allow unprivileged user '
+            f'namespaces on this host, or set run isolation to "unit_only", which means {UNIT_ONLY_WORDS}.')
 
 _current = threading.local()
 
@@ -367,10 +394,15 @@ class UnitEngineProcess:
 class ProductionLauncher:
     """``launcher(argv, *, env, shell=False) -> EngineProcess`` for one engine's route adapter."""
 
-    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0):
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 run_isolation=None):
         require_launcher_platform()
         if engine not in ENGINE_PROFILES:
             raise ValueError(engine)
+        run_isolation = RUN_ISOLATION if run_isolation is None else run_isolation
+        if run_isolation not in RUN_ISOLATION_VALUES:
+            raise ValueError('run_isolation')
+        self.run_isolation = run_isolation
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir)
         self._python = python or sys.executable
@@ -460,10 +492,11 @@ class ProductionLauncher:
         unit = f'recursion-run-{ctx.run_id}.service'
         if not UNIT.fullmatch(unit):
             raise refused('run_id')
-        stdin_fd = env_fd = pidfd = None
+        stdin_fd = env_fd = pidfd = report_fd = None
         process = None
+        isolated = self.run_isolation == 'namespaces'
         try:
-            for name in ('stdin.fifo', 'env.fifo'):
+            for name in ('stdin.fifo', 'env.fifo') + ((REPORT_FIFO,) if isolated else ()):
                 os.mkfifo(run_dir / name, 0o600)
             for name in ('stdout.jsonl', 'stderr.log'):
                 os.close(os.open(run_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
@@ -471,6 +504,8 @@ class ProductionLauncher:
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
             stdin_fd = os.open(run_dir / 'stdin.fifo', flags)
             env_fd = os.open(run_dir / 'env.fifo', flags)
+            if isolated:
+                report_fd = os.open(run_dir / REPORT_FIFO, flags)
             self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=home)
             ctx.launches += 1
             try:
@@ -485,8 +520,13 @@ class ProductionLauncher:
             pidfd = self._manager.open_main_pidfd(group, main_pid)
             process = UnitEngineProcess(self._daemon, ctx.run_id, stdin_fd, run_dir / 'stdout.jsonl', pidfd)
             stdin_fd = None
-            os.write(env_fd, b'%d\n' % len(payload) + payload)
+            os.write(env_fd, (ISOLATED_MARK if isolated else b'') + b'%d\n' % len(payload) + payload)
             self._wait_env_read(env_fd)
+            if isolated:
+                # The run's init, as the daemon sees it, is on record before the launch is published:
+                # Stop answers 'stopped' only once it is gone (UnitKillTree.confirm).
+                init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
+                self._daemon.record_init(ctx.run_id, init_pid, init_start, group)
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:
@@ -504,10 +544,13 @@ class ProductionLauncher:
         finally:
             if env_fd is not None:
                 os.close(env_fd)
-            try:
-                os.unlink(run_dir / 'env.fifo')
-            except OSError:
-                pass
+            if report_fd is not None:
+                os.close(report_fd)
+            for name in ('env.fifo', REPORT_FIFO):
+                try:
+                    os.unlink(run_dir / name)
+                except OSError:
+                    pass
         if not ctx.launched(group, process):
             # The start was abandoned after the check above and has been answered as timed out. The
             # launch is not published, and its tree is ended like any other launch that failed.
@@ -526,6 +569,36 @@ class ProductionLauncher:
             if time.monotonic() >= deadline:
                 raise TimeoutError(errno.ETIMEDOUT, 'engine_exec did not read the environment')
             time.sleep(0.01)
+
+    def _wait_report(self, fd, run_id):
+        """``(init pid, start time)`` from engine_exec, or the typed refusal of a namespace the host refused.
+
+        The wait is the launch's own start timeout, the same one the environment read has.
+        """
+        deadline = time.monotonic() + self._start_timeout_s
+        data = b''
+        while not data.endswith(b'\n'):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError(errno.ETIMEDOUT, 'engine_exec did not report the run isolation')
+            if not select.select([fd], [], [], min(left, 0.5))[0]:
+                continue
+            try:
+                chunk = os.read(fd, 128)
+            except BlockingIOError:
+                continue
+            data += chunk
+            if len(data) > 128:
+                raise ValueError('run isolation report')
+        words = data.decode('ascii', 'replace').split()
+        if len(words) == 3 and words[0] == 'ok' and words[1].isdigit() and words[2].isdigit():
+            return int(words[1]), words[2]
+        if len(words) == 3 and words[0] == 'refused':
+            namespace = words[1] if _TOKEN.fullmatch(words[1]) else 'unknown'
+            error = words[2] if _TOKEN.fullmatch(words[2]) else 'unknown'
+            log.warning('run %s: %s', run_id, run_isolation_words(namespace, error))
+            raise refused(f'{RUN_ISOLATION_UNAVAILABLE}:{namespace}:{error}')
+        raise ValueError('run isolation report')
 
     def _fence_quietly(self, run_id):
         try:
@@ -563,8 +636,13 @@ class UnitKillTree:
         self._daemon.stop(self.run_id_of(cgroup), cgroup=cgroup)
 
     def confirm(self, cgroup, timeout_s):
-        """``EMPTY`` only when the run's row is ``terminated`` and ``cgroup`` itself, walked in this
-        call, is absent or empty.
+        """``EMPTY`` only when the run's row is ``terminated``, ``cgroup`` itself, walked in this
+        call, is absent or empty, and the run's init (when it has one on record) is gone.
+
+        The kernel ends every process of a run's pid namespace before its init is gone, wherever
+        their cgroups are, so a gone init attests that nothing the run started still lives. An init
+        that is still alive is ended through its pidfd and read again (``Daemon.cgroup_clear``, which
+        asks ``Daemon.init_cleared``).
 
         The row alone is not enough. It ends on what was seen of the unit and of the cgroup on the
         control record, and a sweep or a fence can end it for a run whose record carries no cgroup

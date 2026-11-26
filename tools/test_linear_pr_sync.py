@@ -8,10 +8,13 @@ Acceptance:
 from __future__ import annotations
 
 import importlib.util
+import json
+import traceback
+from contextlib import redirect_stderr, redirect_stdout
 import os
 import sys
 import unittest
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -704,6 +707,202 @@ class WorkflowAndDocsTests(unittest.TestCase):
         ci = CI.read_text(encoding="utf-8")
         self.assertNotIn("linear-pr-sync", ci)
         self.assertIn("name: linux", ci)
+
+
+SHOWN_BEGIN = "# ---- shown form (begin) ----"
+SHOWN_END = "# ---- shown form (end) ----"
+OTHER_SCRIPT = ROOT / ".github" / "scripts" / "stuck_thread_watch.py"
+# Made-up sign-ins and values; none of them is real.
+FAKE_SIGN_IN_URL = "https://made-up-user:not-a-real-pass@github.com/CSL-Laboratories/recursion/pull/191"
+FAKE_SECRETS = ("made-up-user", "not-a-real-pass")
+
+
+def shown_block(source: str) -> str:
+    start = source.index(SHOWN_BEGIN)
+    end = source.index(SHOWN_END, start) + len(SHOWN_END)
+    assert source.count(SHOWN_BEGIN) == 1 and source.count(SHOWN_END) == 1
+    return source[start:end]
+
+
+def query_keys_built(*paths: Path) -> set[str]:
+    """The query keys of every URL the scripts build from GITHUB_API or LINEAR_API."""
+    import ast
+    import re as _re
+
+    keys: set[str] = set()
+    for path in paths:
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.JoinedStr):
+                continue
+            names = {
+                part.value.id
+                for part in node.values
+                if isinstance(part, ast.FormattedValue) and isinstance(part.value, ast.Name)
+            }
+            if not names & {"GITHUB_API", "LINEAR_API"}:
+                continue
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    keys.update(_re.findall(r"[?&]([A-Za-z_][A-Za-z0-9_]*)=", part.value))
+    return keys
+
+
+class _Answer:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def __enter__(self) -> "_Answer":
+        return self
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        return self._body
+
+
+SHOWN_TABLE = (
+    ("https://api.github.com/repos/o/r", "https://api.github.com/repos/o/r"),
+    ("https://made-up-user@h.example/p", "https://<sign-in hidden>@h.example/p"),
+    ("https://made-up-user:not-a-real-pass@h.example/p", "https://<sign-in hidden>@h.example/p"),
+    ("https://made-up-user:not-a@real@h.example/p", "https://<sign-in hidden>@h.example/p"),
+    ("https://h.example/u/bob@mail.example", "https://h.example/u/bob@mail.example"),
+    (
+        "https://h.example/p?state=open&access_token=fake123&page=2&per_page=10",
+        "https://h.example/p?state=open&access_token=<hidden>&page=2&per_page=10",
+    ),
+    ("https://h.example/p?fake-bare-value", "https://h.example/p?<hidden>"),
+    ("https://h.example/p#fake-fragment", "https://h.example/p#<hidden>"),
+    ("https://made-up-user:fake@[::1]:8080/x", "https://<sign-in hidden>@[::1]:8080/x"),
+    (
+        "see https://made-up-user:fake@a.example/x and https://b.example/y?k=fake9",
+        "see https://<sign-in hidden>@a.example/x and https://b.example/y?k=<hidden>",
+    ),
+    ("no address here: bob@example.com is 100% done", "no address here: bob@example.com is 100% done"),
+    ("https://made-up-user:fake://more@h.example/x", "https://<sign-in hidden>@h.example/x"),
+    ("https://made-up-user:fake pass@h.example/x", "https://<sign-in hidden>@h.example/x"),
+    ("one\nhttps://made-up-user:fake@h.example\ntwo", "one\nhttps://<sign-in hidden>@h.example\ntwo"),
+    (
+        "refusing a URL whose host is not api.github.com: made-up-user:fake@evil.example/x",
+        "refusing a URL whose host is not api.github.com: <sign-in hidden>@evil.example/x",
+    ),
+    (
+        "refusing a URL whose host is not api.github.com: https:made-up-user:fake@evil.example",
+        "refusing a URL whose host is not api.github.com: <sign-in hidden>@evil.example",
+    ),
+    (
+        "refusing a URL whose host is not api.github.com: //made-up-user:fake@evil.example/x",
+        "refusing a URL whose host is not api.github.com: //<sign-in hidden>@evil.example/x",
+    ),
+)
+
+
+class ShownFormTests(unittest.TestCase):
+    """No text that leaves the script carries a URL's sign-in or a key-like query value."""
+
+    def assert_none_of(self, text: str, *secrets: str) -> None:
+        for secret in secrets:
+            self.assertNotIn(secret, text)
+
+    def test_refused_url_shows_no_sign_in(self) -> None:
+        client = mod.GitHubClient(cfg())
+        for url, secrets in (
+            ("https://user:hunter2@api.github.com/repos/x/y", ("hunter2", "user:")),
+            ("https://tok_abc@evil.example/x", ("tok_abc",)),
+            ("user:hunter2@evil.example/x", ("hunter2", "user:")),
+            ("//user:hunter2@evil.example/x", ("hunter2", "user:")),
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(RuntimeError) as ctx:
+                    client._request(url)
+                text = str(ctx.exception)
+                self.assert_none_of(text, *secrets)
+                self.assertIn("refusing a URL whose host is not api.github.com:", text)
+
+    def test_http_error_bodies_show_no_sign_in(self) -> None:
+        body = b"see https://u:p@host.example/z?access_token=abc"
+        long_body = b"x" * 280 + b" https://made-up-user:not-a-real-pass@host.example/"
+
+        def opener_for(payload: bytes):
+            def opener(req: Request, timeout: int = 0):
+                raise HTTPError(req.full_url, 401, "nope", hdrs=None, fp=BytesIO(payload))  # type: ignore[arg-type]
+            return opener
+
+        for payload, secrets in ((body, ("u:p", "abc")), (long_body, ("made-up",))):
+            with self.subTest(payload=payload[-40:]):
+                github = mod.GitHubClient(cfg(), opener=opener_for(payload))
+                with self.assertRaises(RuntimeError) as ctx:
+                    github._request("https://api.github.com/repos/a/b/pulls/1")
+                self.assert_none_of(str(ctx.exception), *secrets)
+                linear = mod.LinearClient(cfg(), opener=opener_for(payload))
+                with self.assertRaises(RuntimeError) as ctx:
+                    linear.graphql("query { viewer { id } }")
+                self.assert_none_of(str(ctx.exception), *secrets)
+
+    def test_graphql_errors_show_no_sign_in(self) -> None:
+        answer = json.dumps(
+            {"errors": [{"message": "see https://u:p@host.example/z?access_token=abc"}]}
+        ).encode("utf-8")
+        linear = mod.LinearClient(cfg(), opener=lambda req, timeout=0: _Answer(answer))
+        with self.assertRaises(RuntimeError) as ctx:
+            linear.graphql("query { viewer { id } }")
+        self.assert_none_of(str(ctx.exception), "u:p", "abc")
+        self.assertIn("Linear GraphQL errors", str(ctx.exception))
+
+    def test_posted_comment_shows_no_sign_in(self) -> None:
+        linear = FakeLinear()
+        mod.sync_pull(pull(url=FAKE_SIGN_IN_URL), cfg(), linear)
+        body = linear.comments["issue-uuid-87"][0]["body"]
+        self.assert_none_of(body, *FAKE_SECRETS)
+        self.assertIn("https://<sign-in hidden>@github.com/CSL-Laboratories/recursion/pull/191", body)
+        self.assert_none_of(mod.comment_body(pull(url=FAKE_SIGN_IN_URL), cfg()), *FAKE_SECRETS)
+
+    def test_notice_and_log_print_the_shown_form(self) -> None:
+        for printer in (mod.notice, mod.log):
+            with self.subTest(printer=printer.__name__):
+                out = StringIO()
+                with redirect_stdout(out):
+                    printer(f"PR #1 load skipped: GitHub said {FAKE_SIGN_IN_URL}?access_token=abc")
+                self.assert_none_of(out.getvalue(), *FAKE_SECRETS, "abc")
+                self.assertIn("<sign-in hidden>", out.getvalue())
+
+    def test_main_withholds_an_uncaught_error(self) -> None:
+        boom = RuntimeError(f"boom at {FAKE_SIGN_IN_URL}?access_token=abc")
+        out = StringIO()
+        env = {"GITHUB_REPOSITORY": "CSL-Laboratories/recursion", "LINEAR_API_KEY": "lin_api_fake"}
+        with mock.patch.dict(os.environ, env), mock.patch.object(mod, "scan", side_effect=boom), \
+                redirect_stdout(out), redirect_stderr(out):
+            try:
+                code = mod.main([])
+            except Exception as exc:  # what the interpreter prints for raise SystemExit(main())
+                out.write("".join(traceback.format_exception(exc)))
+                code = 1
+        self.assertEqual(code, 1)
+        self.assert_none_of(out.getvalue(), *FAKE_SECRETS, "abc")
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertIn("withheld", out.getvalue())
+
+    def test_shown_form_table(self) -> None:
+        for given, shown in SHOWN_TABLE:
+            with self.subTest(given=given):
+                self.assertEqual(mod.shown_text(given), shown)
+                self.assertEqual(mod.shown_text(shown), shown)
+
+    def test_text_with_no_url_is_unchanged(self) -> None:
+        for text in ("", "plain words", "a@b c:d //e ?f=g #h", "GitHub HTTP 404 on /repos/a/b: {}"):
+            with self.subTest(text=text):
+                self.assertEqual(mod.shown_text(text), text)
+
+    def test_both_scripts_hold_the_same_shown_form(self) -> None:
+        mine = shown_block(SCRIPT.read_text(encoding="utf-8"))
+        other = shown_block(OTHER_SCRIPT.read_text(encoding="utf-8"))
+        self.assertEqual(mine, other)
+        self.assertIn("def shown_text(", mine)
+
+    def test_shown_query_keys_are_the_keys_the_scripts_build(self) -> None:
+        built = query_keys_built(SCRIPT, OTHER_SCRIPT)
+        self.assertTrue(built)
+        self.assertEqual(built, set(mod.SHOWN_QUERY_KEYS))
 
 
 if __name__ == "__main__":

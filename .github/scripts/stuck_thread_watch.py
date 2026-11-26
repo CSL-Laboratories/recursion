@@ -171,13 +171,116 @@ def utc_day_start(now: datetime) -> datetime:
     return now_utc.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+# ---- shown form (begin) ----
+# This block is the same text in both scripts under .github/scripts; a test in
+# each of their test files compares the two copies, so they cannot drift.
+# Every text that leaves the run (a printed line, an exception's text, a body
+# posted to GitHub or Linear) passes the URLs it carries through shown_text.
+SIGN_IN_HIDDEN = "<sign-in hidden>"
+VALUE_HIDDEN = "<hidden>"
+# The query keys these two scripts put into their own URLs. The value of every
+# other query member is hidden; a new key stays hidden until it is added here.
+SHOWN_QUERY_KEYS = frozenset({"page", "per_page", "state"})
+REFUSED_URL_WORDS = "refusing a URL whose host is not api.github.com:"
+# A URL starts after a scheme and '://', or after REFUSED_URL_WORDS (what
+# follows those words is an authority, with or without a scheme before it).
+SHOWN_URL_START_RE = re.compile(
+    re.escape(REFUSED_URL_WORDS) + r" (?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://"
+)
+
+
+def shown_text(text: str) -> str:
+    """Return the text as it may leave the run.
+
+    Every URL in it loses its sign-in: its authority runs from its start to the
+    first '/', '?' or '#' or the end of the line (a '://' inside it does not end
+    it, since a password may hold one), and everything up to the LAST '@' of
+    the authority becomes SIGN_IN_HIDDEN. The value of every query member whose
+    key is not in SHOWN_QUERY_KEYS becomes VALUE_HIDDEN, and so does a
+    fragment. A text with no URL comes back unchanged.
+    """
+    text = str(text)
+    out: list[str] = []
+    pos = 0
+    while True:
+        match = SHOWN_URL_START_RE.search(text, pos)
+        if match is None:
+            break
+        start = match.end()
+        out.append(text[pos:start])
+        end = start
+        while end < len(text):
+            char = text[end]
+            if char in "?#\r\n":
+                break
+            if char == "/":
+                if end > start and text[end - 1] == ":" and text.startswith("/", end + 1):
+                    end += 2
+                    continue
+                break
+            end += 1
+        host = start
+        at = text.rfind("@", start, end)
+        if at >= 0:
+            out.append(SIGN_IN_HIDDEN + "@")
+            host = at + 1
+        stop = host
+        while stop < end and not text[stop].isspace():
+            stop += 1
+        out.append(text[host:stop])
+        if stop < end:
+            pos = stop
+            continue
+        tail = end
+        while tail < len(text) and not text[tail].isspace():
+            tail += 1
+        out.append(_shown_rest(text[end:tail]))
+        pos = tail
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _shown_rest(rest: str) -> str:
+    """The path, query and fragment of a URL as they may be shown."""
+    path, hash_mark, fragment = rest.partition("#")
+    path, question, query = path.partition("?")
+    if question:
+        members = []
+        for member in query.split("&"):
+            key, equals, _value = member.partition("=")
+            if not member or key in SHOWN_QUERY_KEYS:
+                members.append(member)
+            elif equals:
+                members.append(key + "=" + VALUE_HIDDEN)
+            else:
+                members.append(VALUE_HIDDEN)
+        path += "?" + "&".join(members)
+    if hash_mark:
+        path += "#" + (VALUE_HIDDEN if fragment else "")
+    return path
+
+
+def stopped(exc: BaseException) -> int:
+    """Print an error nobody caught in its shown form and return the exit code 1."""
+    print(
+        f"::error::The run stopped on an error it did not expect: "
+        f"{type(exc).__name__}: {shown_text(exc)}. The full error and its "
+        "traceback are withheld because they may carry a sign-in; check the "
+        "step's settings and the services' answers, then run it again.",
+        flush=True,
+    )
+    return 1
+# ---- shown form (end) ----
+
+
 def notice(message: str) -> None:
     # GitHub Actions notice annotation; also readable in a local run.
-    print(f"::notice::{message}", flush=True)
+    print(f"::notice::{shown_text(message)}", flush=True)
 
 
 def log(message: str) -> None:
-    print(message, flush=True)
+    print(shown_text(message), flush=True)
 
 
 def env_int(name: str, default: int) -> int:
@@ -1444,7 +1547,7 @@ def mediation_body(
             "hours after Claude's last reply."
         ),
     }.get(reason, "This Devin thread is stuck after Claude's reply.")
-    linear_bit = f"\nLinear record: {linear_url}\n" if linear_url else "\n"
+    linear_bit = f"\nLinear record: {shown_text(linear_url)}\n" if linear_url else "\n"
     thread_url = ""
     if claude and claude.url:
         thread_url = claude.url
@@ -1457,9 +1560,9 @@ def mediation_body(
         "Mediate this stuck GitHub review thread. Do **not** push code, commit, "
         "merge, or resolve the thread. Say which side is right and propose the "
         "minimal fix as text only.\n\n"
-        f"PR: {pull.url}\n"
+        f"PR: {shown_text(pull.url)}\n"
         f"Thread id: `{thread.id}`\n"
-        f"Thread: {code_location(loc)}{(' — ' + thread_url) if thread_url else ''}\n"
+        f"Thread: {code_location(loc)}{(' — ' + shown_text(thread_url)) if thread_url else ''}\n"
         f"{reason_line}\n"
         f"{linear_bit}"
         "Finish your review with the verdict section: for each thread you were "
@@ -1696,13 +1799,13 @@ def linear_description(
         url = thread_url(thread, cfg)
         label = code_location(loc)
         if url:
-            label = f"[{code_location(loc)}]({url})"
+            label = f"[{code_location(loc)}]({shown_text(url)})"
         box = "x" if thread.id in checked else " "
         items.append(f"- [{box}] {label} — `{reason}` <!-- thread:{thread.id} -->")
     checklist = "\n".join(items) if items else "- (none)"
     return (
         f"{marker}\n"
-        f"**PR:** {pull.url}\n\n"
+        f"**PR:** {shown_text(pull.url)}\n\n"
         "One roll-up for stuck Devin/Claude threads on this PR. Codex mediates "
         "(MEDIATE updates this checklist). Do **not** file a Linear issue per "
         "thread. A human decides.\n\n"
@@ -1736,7 +1839,7 @@ class GitHubClient:
     ) -> Any:
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.netloc != "api.github.com":
-            raise RuntimeError(f"refusing non-GitHub URL: {parsed.netloc or url}")
+            raise RuntimeError(shown_text(f"{REFUSED_URL_WORDS} {url}"))
         if FORBIDDEN_GITHUB_PATH.search(parsed.path):
             raise RuntimeError("refusing GitHub merge/resolve endpoint")
         if payload and isinstance(payload.get("query"), str):
@@ -1761,7 +1864,8 @@ class GitHubClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            # Shown before the cut: a cut inside a sign-in could drop its '@'.
+            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
             raise RuntimeError(f"GitHub HTTP {exc.code} on {parsed.path}: {detail}") from exc
         return json.loads(body) if body else {}
 
@@ -1782,7 +1886,7 @@ class GitHubClient:
             allow_thread_write=allow_thread_write,
         )
         if data.get("errors"):
-            raise RuntimeError(f"GitHub GraphQL errors: {data['errors']!r}")
+            raise RuntimeError(f"GitHub GraphQL errors: {shown_text(repr(data['errors']))}")
         return data.get("data") or {}
 
     def list_open_pr_numbers(self) -> list[int]:
@@ -2218,11 +2322,12 @@ class LinearClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            # Shown before the cut: a cut inside a sign-in could drop its '@'.
+            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
             raise RuntimeError(f"Linear HTTP {exc.code}: {detail}") from exc
         data = json.loads(body) if body else {}
         if data.get("errors"):
-            raise RuntimeError(f"Linear GraphQL errors: {data['errors']!r}")
+            raise RuntimeError(f"Linear GraphQL errors: {shown_text(repr(data['errors']))}")
         return data.get("data") or {}
 
     def _meta_bundle(self) -> dict[str, Any]:
@@ -2606,14 +2711,14 @@ def failure_handoff_ids(issue: LinearIssue | None) -> set[str]:
     try:
         section = checklist_section(issue.description)
     except AmbiguousChecklist as exc:
-        raise AmbiguousChecklist(f"{issue.identifier or issue.url}: {exc}") from None
+        raise AmbiguousChecklist(f"{shown_text(issue.identifier or issue.url)}: {exc}") from None
     if section is None:
         # A fence spanning notes and decision can hide the entire generated
         # section. Missing boundaries do not prove its handoffs were resolved.
         if any(_generated_heading(line, CHECKLIST_HEADING)
                for line in (issue.description or "").replace("\r\n", "\n").split("\n")):
             raise AmbiguousChecklist(
-                f"{issue.identifier or issue.url}: {CHECKLIST_HEADING!r} has no "
+                f"{shown_text(issue.identifier or issue.url)}: {CHECKLIST_HEADING!r} has no "
                 "unambiguous section boundary; the roll-up is left unchanged "
                 "until the checklist is repaired"
             )
@@ -2634,7 +2739,7 @@ def failure_handoff_ids(issue: LinearIssue | None) -> set[str]:
                 # could be a pasted example or the genuine checklist. Do not
                 # retain the copy and do not drop the genuine row: fail closed.
                 raise AmbiguousChecklist(
-                    f"{issue.identifier or issue.url}: unclosed code fence inside "
+                    f"{shown_text(issue.identifier or issue.url)}: unclosed code fence inside "
                     f"{CHECKLIST_HEADING!r}; retained handoffs are ambiguous, so "
                     "the roll-up is left unchanged until the checklist is repaired"
                 )
@@ -3132,10 +3237,13 @@ def load_failure_collector():
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    cfg = Config.from_env(dry_run=args.dry_run)
-    github = GitHubClient(cfg)
-    linear = LinearClient(cfg) if cfg.linear_enabled and cfg.linear_api_key else None
-    return exit_code(scan(cfg, github, linear, failure_collector=load_failure_collector()))
+    try:
+        cfg = Config.from_env(dry_run=args.dry_run)
+        github = GitHubClient(cfg)
+        linear = LinearClient(cfg) if cfg.linear_enabled and cfg.linear_api_key else None
+        return exit_code(scan(cfg, github, linear, failure_collector=load_failure_collector()))
+    except Exception as exc:  # noqa: BLE001 - no raw traceback leaves the run
+        return stopped(exc)
 
 
 if __name__ == "__main__":

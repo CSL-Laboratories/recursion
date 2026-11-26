@@ -56,12 +56,115 @@ FORBIDDEN_GITHUB_PATH = re.compile(
 )
 
 
+# ---- shown form (begin) ----
+# This block is the same text in both scripts under .github/scripts; a test in
+# each of their test files compares the two copies, so they cannot drift.
+# Every text that leaves the run (a printed line, an exception's text, a body
+# posted to GitHub or Linear) passes the URLs it carries through shown_text.
+SIGN_IN_HIDDEN = "<sign-in hidden>"
+VALUE_HIDDEN = "<hidden>"
+# The query keys these two scripts put into their own URLs. The value of every
+# other query member is hidden; a new key stays hidden until it is added here.
+SHOWN_QUERY_KEYS = frozenset({"page", "per_page", "state"})
+REFUSED_URL_WORDS = "refusing a URL whose host is not api.github.com:"
+# A URL starts after a scheme and '://', or after REFUSED_URL_WORDS (what
+# follows those words is an authority, with or without a scheme before it).
+SHOWN_URL_START_RE = re.compile(
+    re.escape(REFUSED_URL_WORDS) + r" (?:(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)?"
+    r"|[A-Za-z][A-Za-z0-9+.-]*://"
+)
+
+
+def shown_text(text: str) -> str:
+    """Return the text as it may leave the run.
+
+    Every URL in it loses its sign-in: its authority runs from its start to the
+    first '/', '?' or '#' or the end of the line (a '://' inside it does not end
+    it, since a password may hold one), and everything up to the LAST '@' of
+    the authority becomes SIGN_IN_HIDDEN. The value of every query member whose
+    key is not in SHOWN_QUERY_KEYS becomes VALUE_HIDDEN, and so does a
+    fragment. A text with no URL comes back unchanged.
+    """
+    text = str(text)
+    out: list[str] = []
+    pos = 0
+    while True:
+        match = SHOWN_URL_START_RE.search(text, pos)
+        if match is None:
+            break
+        start = match.end()
+        out.append(text[pos:start])
+        end = start
+        while end < len(text):
+            char = text[end]
+            if char in "?#\r\n":
+                break
+            if char == "/":
+                if end > start and text[end - 1] == ":" and text.startswith("/", end + 1):
+                    end += 2
+                    continue
+                break
+            end += 1
+        host = start
+        at = text.rfind("@", start, end)
+        if at >= 0:
+            out.append(SIGN_IN_HIDDEN + "@")
+            host = at + 1
+        stop = host
+        while stop < end and not text[stop].isspace():
+            stop += 1
+        out.append(text[host:stop])
+        if stop < end:
+            pos = stop
+            continue
+        tail = end
+        while tail < len(text) and not text[tail].isspace():
+            tail += 1
+        out.append(_shown_rest(text[end:tail]))
+        pos = tail
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _shown_rest(rest: str) -> str:
+    """The path, query and fragment of a URL as they may be shown."""
+    path, hash_mark, fragment = rest.partition("#")
+    path, question, query = path.partition("?")
+    if question:
+        members = []
+        for member in query.split("&"):
+            key, equals, _value = member.partition("=")
+            if not member or key in SHOWN_QUERY_KEYS:
+                members.append(member)
+            elif equals:
+                members.append(key + "=" + VALUE_HIDDEN)
+            else:
+                members.append(VALUE_HIDDEN)
+        path += "?" + "&".join(members)
+    if hash_mark:
+        path += "#" + (VALUE_HIDDEN if fragment else "")
+    return path
+
+
+def stopped(exc: BaseException) -> int:
+    """Print an error nobody caught in its shown form and return the exit code 1."""
+    print(
+        f"::error::The run stopped on an error it did not expect: "
+        f"{type(exc).__name__}: {shown_text(exc)}. The full error and its "
+        "traceback are withheld because they may carry a sign-in; check the "
+        "step's settings and the services' answers, then run it again.",
+        flush=True,
+    )
+    return 1
+# ---- shown form (end) ----
+
+
 def notice(message: str) -> None:
-    print(f"::notice::{message}", flush=True)
+    print(f"::notice::{shown_text(message)}", flush=True)
 
 
 def log(message: str) -> None:
-    print(message, flush=True)
+    print(shown_text(message), flush=True)
 
 
 def env_int(name: str, default: int) -> int:
@@ -232,7 +335,7 @@ def comment_body(pull: PullSnapshot, cfg: Config) -> str:
         f"{marker}\n"
         f"{LINEAR_FIRST}\n\n"
         f"## GitHub PR {repo_short_name(cfg.repo)}#{pull.number}\n\n"
-        f"- **PR:** {pull.url}\n"
+        f"- **PR:** {shown_text(pull.url)}\n"
         f"- **Author:** {pull.author or '(unknown)'}\n"
         f"- **Status:** {status}\n"
         f"- **Mergeable:** `{mergeable}`\n"
@@ -259,7 +362,7 @@ class GitHubClient:
     def _request(self, url: str, *, method: str = "GET", timeout: float = 60) -> Any:
         parsed = urlparse(url)
         if parsed.scheme != "https" or parsed.netloc != "api.github.com":
-            raise RuntimeError(f"refusing non-GitHub URL: {parsed.netloc or url}")
+            raise RuntimeError(shown_text(f"{REFUSED_URL_WORDS} {url}"))
         if FORBIDDEN_GITHUB_PATH.search(parsed.path):
             raise RuntimeError("refusing GitHub merge/resolve endpoint")
         if method != "GET":
@@ -275,7 +378,8 @@ class GitHubClient:
             with self._opener(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            # Shown before the cut: a cut inside a sign-in could drop its '@'.
+            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
             raise RuntimeError(f"GitHub HTTP {exc.code} on {parsed.path}: {detail}") from exc
         return json.loads(body) if body else {}
 
@@ -432,11 +536,12 @@ class LinearClient:
             with self._opener(req, timeout=60) as resp:
                 body = resp.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            # Shown before the cut: a cut inside a sign-in could drop its '@'.
+            detail = shown_text(exc.read().decode("utf-8", errors="replace"))[:300]
             raise RuntimeError(f"Linear HTTP {exc.code}: {detail}") from exc
         data = json.loads(body) if body else {}
         if data.get("errors"):
-            raise RuntimeError(f"Linear GraphQL errors: {data['errors']!r}")
+            raise RuntimeError(f"Linear GraphQL errors: {shown_text(repr(data['errors']))}")
         return data.get("data") or {}
 
     def resolve_issue(self, key: str) -> str:
@@ -590,10 +695,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    cfg = Config.from_env(dry_run=args.dry_run)
-    github = GitHubClient(cfg)
-    linear = LinearClient(cfg) if cfg.linear_api_key else None
-    return scan(cfg, github, linear)
+    try:
+        cfg = Config.from_env(dry_run=args.dry_run)
+        github = GitHubClient(cfg)
+        linear = LinearClient(cfg) if cfg.linear_api_key else None
+        return scan(cfg, github, linear)
+    except Exception as exc:  # noqa: BLE001 - no raw traceback leaves the run
+        return stopped(exc)
 
 
 if __name__ == "__main__":

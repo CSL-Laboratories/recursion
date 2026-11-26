@@ -10,6 +10,7 @@ Every process a case starts is its own, bounded and ended by the case.
 """
 import ast
 import errno
+import functools
 import inspect
 import json
 import os
@@ -269,6 +270,41 @@ class RunIsolationSettingTest(unittest.TestCase):
             self.assertIn(part, words)
 
 
+class GapOpen(AssertionError):
+    """A promise of Stop that a known open gap breaks, seen in this run."""
+
+
+def known_open_gap(why):
+    """Mark a live case of a known open gap: Stop answers stopped while a process the run asked for lives.
+
+    The case raises GapOpen where it sees the gap. Under the mark that is a pass, and only that: any other
+    failure or error stays red, and a run that no longer sees the gap is red too (then the mark comes off).
+    Without the mark GapOpen is an ordinary failure, so taking the mark off turns the run red.
+    """
+    def mark(case):
+        @functools.wraps(case)
+        def run(self):
+            try:
+                case(self)
+            except GapOpen:
+                return
+            self.fail('the known open gap is no longer seen (%s): take the mark off' % why)
+        run.known_open_gap = why
+        return run
+    return mark
+
+
+OUTSIDE_GAP = ('a unit the run asks the service manager or the message bus to start is not part of the run '
+               '(launcher.BUS_GAP_WORDS)')
+# The live cases that keep that gap in view: (value of the row, road) -> case name.
+OPEN_GAP_CASES = {
+    ('namespaces', 'service-manager'): 'test_namespaces_a_unit_asked_of_the_service_manager_outlives_stop',
+    ('namespaces', 'message-bus'): 'test_namespaces_a_unit_asked_on_the_message_bus_outlives_stop',
+    ('unit_only', 'service-manager'): 'test_unit_only_a_unit_asked_of_the_service_manager_outlives_stop',
+    ('unit_only', 'message-bus'): 'test_unit_only_a_unit_asked_on_the_message_bus_outlives_stop',
+}
+
+
 def calls(function):
     """The names ``function`` calls in its own source, each with the line of its first call (read by ast)."""
     found = {}
@@ -321,6 +357,15 @@ class StopWordsTest(unittest.TestCase):
         for part in ('It can miss a process the run moved out of its unit', 'set run isolation to "namespaces"'):
             self.assertIn(part, unit_only)
         self.assertNotIn('can miss', launcher.run_isolation_status('namespaces')['words'])
+
+    def test_the_road_stop_does_not_end_is_kept_in_view_by_marked_live_cases(self):
+        marked = {name for name in dir(LiveRunIsolationTest)
+                  if getattr(getattr(LiveRunIsolationTest, name), 'known_open_gap', None) == OUTSIDE_GAP}
+        self.assertEqual(marked, set(OPEN_GAP_CASES.values()))
+        self.assertEqual({value for value, _ in OPEN_GAP_CASES}, set(launcher.RUN_ISOLATION_VALUES))
+        readme = Path(launcher.__file__).with_name('README.md').read_text()
+        for part in ('known open gap', 'tests/test_run_isolation.py', '`systemd-run'):
+            self.assertIn(part, readme)
 
     def test_a_refusal_names_what_the_host_refused_and_the_way_on(self):
         named = {
@@ -377,6 +422,31 @@ def manager_running():
                               timeout=15, check=False).stdout.strip() in ('running', 'degraded')
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+# Test value (named under 'Figures'): how long the run may take to ask for its unit, and the ask itself.
+ASK_WAIT_S = 15
+
+ASK = r"""
+import os, subprocess, sys, time
+out, road, unit, tasks, life, sleep, wait = sys.argv[1:8]
+if road == "service-manager":
+    argv = ["systemd-run", "--user", "--quiet", "--unit=" + unit, "-p", "TasksMax=" + tasks,
+            "-p", "RuntimeMaxSec=" + life, "--", sleep, life]
+else:  # a raw call on the user's message bus
+    argv = ["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "3",
+            "TasksMax", "t", tasks, "RuntimeMaxUSec", "t", str(int(life) * 1000000),
+            "ExecStart", "a(sasb)", "1", sleep, "2", "sleep", life, "false", "0"]
+try:
+    said = "rc:%d" % subprocess.run(argv, capture_output=True, timeout=int(wait), check=False).returncode
+except (OSError, subprocess.SubprocessError) as exc:
+    said = "error:" + type(exc).__name__
+with open(out + ".tmp", "w") as f:
+    f.write(said + "\n")
+os.rename(out + ".tmp", out)
+time.sleep(int(life))
+"""
 
 
 class BoundedLauncher(launcher.ProductionLauncher):
@@ -467,6 +537,56 @@ class LiveRunIsolationTest(unittest.TestCase):
             f.write(str(self.leftover))  # as an escape the prevention could not see would
         self.assertNotIn(group, Path(f'/proc/{self.leftover}/cgroup').read_text())
         self.assertEqual(self.stop(group), (EMPTY, False))
+
+    def ask_outside(self, run_isolation, road):
+        """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's
+        own, then Stop the run. ``(Stop's answer, the asked unit's main pid, whether it lives after Stop)``."""
+        outside = 'rc-isolation-out-%s.service' % secrets.token_hex(4)
+        self.addCleanup(self.stop_unit, outside)  # this case's own unit, by its exact name
+        self.addCleanup(self.stop_unit, f'recursion-run-{self.run_id}.service')
+        script, out = self.tmp / 'ask.py', self.tmp / 'asked'
+        script.write_text(ASK)
+        ctx = launcher.RunContext(self.run_id)
+        with launcher.bound_run(ctx):
+            process = BoundedLauncher('claude_code', self.daemon, self.manager, self.tmp / 'state',
+                                      run_isolation=run_isolation)(
+                [sys.executable, '-I', '-S', str(script), str(out), road, outside, str(TASKS_MAX), str(UNIT_LIFE_S),
+                 shutil.which('sleep'), str(ASK_WAIT_S)],
+                env={'PATH': '/usr/bin:/bin', 'XDG_RUNTIME_DIR': os.environ['XDG_RUNTIME_DIR']})
+        self.addCleanup(process.close)
+        deadline = time.monotonic() + 2 * ASK_WAIT_S
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(out.read_text().strip(), 'rc:0', 'the run could not ask for the unit: the road is shut here')
+        main = int(subprocess.run(['systemctl', '--user', 'show', '-p', 'MainPID', '--value', '--', outside],
+                                  capture_output=True, text=True, timeout=15, check=True).stdout.strip())
+        self.assertTrue(main > 0 and alive(main), 'the asked unit has no live main process')
+        kill = launcher.UnitKillTree(self.daemon)
+        kill.request_stop(ctx.cgroup)
+        answer = kill.confirm(ctx.cgroup, 10.0)
+        return answer, main, alive(main)
+
+    def see_the_gap(self, run_isolation, road):
+        """The promise: Stop never answers stopped while the process the run asked for lives."""
+        answer, main, lives = self.ask_outside(run_isolation, road)
+        if answer == EMPTY and lives:
+            raise GapOpen('%s, run isolation %r: process %d lives while Stop answers stopped' % (road, run_isolation, main))
+
+    @known_open_gap(OUTSIDE_GAP)
+    def test_namespaces_a_unit_asked_of_the_service_manager_outlives_stop(self):
+        self.see_the_gap('namespaces', 'service-manager')
+
+    @known_open_gap(OUTSIDE_GAP)
+    def test_namespaces_a_unit_asked_on_the_message_bus_outlives_stop(self):
+        self.see_the_gap('namespaces', 'message-bus')
+
+    @known_open_gap(OUTSIDE_GAP)
+    def test_unit_only_a_unit_asked_of_the_service_manager_outlives_stop(self):
+        self.see_the_gap('unit_only', 'service-manager')
+
+    @known_open_gap(OUTSIDE_GAP)
+    def test_unit_only_a_unit_asked_on_the_message_bus_outlives_stop(self):
+        self.see_the_gap('unit_only', 'message-bus')
 
 
 # Test values (named under 'Figures'): how long the tool stand-in sleeps, and how long its cleanup takes.

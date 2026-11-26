@@ -451,6 +451,28 @@ def proc_children(pid):
     return children
 
 
+def _proven_child(fd, pid, held, roots):
+    """The start time of the process behind the pidfd ``fd``, opened by the number ``pid`` that a member's list of
+    children gave, where it is proven a child of a live member of the run: /proc names as its parent a process held
+    (``held``) or a root of the walk (``roots``; both pid -> pidfd), and it and that parent both still live after the
+    read, so the number named each of them while it was read. None where it is not (it ended, or the number names
+    another process now, one the run did not start): nothing is then done to that process. Read errors other than
+    ENOENT or ESRCH raise OSError."""
+    try:
+        text = Path(f'/proc/{pid}/stat').read_text()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise
+    fields = text[text.rindex(')') + 2:].split()
+    if fields[0] in ('Z', 'X') or _ended(fd):
+        return None
+    parent = held.get(int(fields[1]), roots.get(int(fields[1])))
+    if parent is None or _ended(parent):
+        return None
+    return fields[19]
+
+
 def proc_cgroup(pid):
     """The cgroup v2 path /proc gives ``pid``, or None when it names none. Read errors raise OSError."""
     for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():
@@ -1214,8 +1236,11 @@ class Daemon:
         return not mine or not any(mine == group or mine.startswith(group + '/') for group in groups)
 
     def _walk(self, run_id, roots, groups, stop_all):
-        """Walk a subreaper run's tree from ``roots`` and from every live member held, round after round, until a
-        round finds no member that is not held yet. Each member is held by a pidfd as it is found; at the end of each
+        """Walk a subreaper run's tree from ``roots`` (pid -> a pidfd the caller holds) and from every live member
+        held, round after round, until a round finds no member that is not held yet. A number a member's list of
+        children gives is held only once the process opened by it is proven that member's child, or a child of
+        another live member or root (``_proven_child``): a number used again by a process the run did not start is
+        let go, and nothing is done to that process. Each member is held by a pidfd as it is found; at the end of each
         round every live member outside the unit (with ``stop_all``, every live member) is stopped (SIGSTOP), so that
         it can start nothing more while it waits to be ended. True: a round found nothing new. False: the person's
         bound (``walk_rounds``) passed first. None: a walk could not be finished. Under the lock."""
@@ -1227,17 +1252,10 @@ class Daemon:
             self._keep_held(run_id, found)
 
     def _keep_held(self, run_id, found):
-        """Put what a walk found on the durable record, so that a daemon started again can end it."""
-        members = []
-        for pid in found:
-            try:
-                start = proc_start(pid)
-            except OSError:
-                start = None
-            if start is not None:
-                members.append((pid, start))
+        """Put what a walk found on the durable record, so that a daemon started again can end it: each member with
+        the start time read while it was proven (a number read again later can name another process)."""
         try:
-            self.registry.run_held_put(run_id, members)
+            self.registry.run_held_put(run_id, list(found))
         except Exception:  # noqa: BLE001 - this daemon still holds them; only a restart would lose them
             log.exception('what Stop holds of run %s could not be put on record', run_id)
 
@@ -1254,9 +1272,9 @@ class Daemon:
                     for child in proc_children(todo.pop()):
                         if child in seen:
                             continue
-                        seen.add(child)
-                        todo.append(child)
                         if child in held:
+                            seen.add(child)
+                            todo.append(child)
                             continue
                         if len(held) >= self.held_max:
                             log.warning('the walk of run %s stopped at the held bound (%d)', run_id, self.held_max)
@@ -1267,11 +1285,18 @@ class Daemon:
                             fd = os.pidfd_open(child)
                         except ProcessLookupError:
                             continue
-                        if _ended(fd):  # already ended (a child its stopped parent has not reaped): nothing to hold
+                        try:
+                            start = _proven_child(fd, child, held, roots)
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        if start is None:  # ended, or the number names no child of the run now: nothing to hold
                             os.close(fd)
                             continue
+                        seen.add(child)
+                        todo.append(child)
                         held[child] = fd
-                        found.append(child)
+                        found.append((child, start))
                         new = True
             except OSError:
                 log.exception('the walk of the tree of run %s could not be finished', run_id)
@@ -1299,7 +1324,7 @@ class Daemon:
             return
         pid, start, _ = recorded
         try:
-            alive, _ = self._init_alive(run_id, pid, start)
+            alive, first = self._init_alive(run_id, pid, start)
         except OSError:
             alive = None
         if alive is not True:
@@ -1319,6 +1344,8 @@ class Daemon:
             own = proc_cgroup(pid)
         except OSError:
             own = None
+        if _ended(first):
+            own = None  # the number may name another process now: only what was read while it lived counts
         groups = tuple(g for g in (group, own) if g)
         if counted and group and self._outside(pid, (group,)):
             fd = self._inits.get(run_id)
@@ -1327,7 +1354,7 @@ class Daemon:
                     signal.pidfd_send_signal(fd, signal.SIGSTOP)
                 except OSError:
                     pass
-        outcome = self._walk(run_id, [pid], groups, stop_all=counted)
+        outcome = self._walk(run_id, {pid: first}, groups, stop_all=counted)
         if outcome is True and counted:
             self._walked.add(run_id)
             self._bound.discard(run_id)
@@ -1452,7 +1479,7 @@ class Daemon:
         held = self._trees.get(run_id, {})
         wait = getattr(self.manager, 'recorded_kill_wait_s', RECORDED_KILL_WAIT_S)
         for _ in range(self.walk_rounds):
-            outcome = self._walk(run_id, [], (), stop_all=True) if held else True
+            outcome = self._walk(run_id, {}, (), stop_all=True) if held else True
             held = self._trees.get(run_id, {})  # the walk let go of what it saw ended
             if outcome is None:
                 return self._unconfirm(run_id, self._why_unread(run_id))

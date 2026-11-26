@@ -168,6 +168,12 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
         return first, child
 
+    def taken_as_children(self):
+        """The stand-ins a seam shows as a first process's children are this case's own, not its children: the proof
+        that a listed number names a child of the run has cases of its own, so here each one is taken as proven."""
+        return mock.patch.object(daemon_module, '_proven_child',
+                                 side_effect=lambda fd, pid, held, roots: daemon_module.proc_start(pid))
+
     def first_with_children(self, n):
         """A stand-in first process of a subreaper run with ``n`` children of its own; all this case's."""
         first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
@@ -385,7 +391,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
                 shown.append(pool[len(shown)].pid)
             return list(shown)
 
-        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children), self.taken_as_children():
             self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
                                     'subreaper')
             self.daemon.stop(self.run_id, cgroup=self.group)  # each walk of one round finds a new member
@@ -410,7 +416,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
                 shown.append(pool[len(shown)].pid)
             return list(shown)
 
-        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children), self.taken_as_children():
             self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
                                     'subreaper')
             self.manager.stop = lambda unit: grow.append(True)  # from the unit's stop on, every walk finds more
@@ -492,7 +498,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
                 shown.append(pool[len(shown)].pid)
             return list(shown)
 
-        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children), self.taken_as_children():
             self.daemon.record_init(self.run_id, self.init.pid, daemon_module.proc_start(self.init.pid), self.group,
                                     'subreaper')
             self.daemon.stop(self.run_id, cgroup=self.group)
@@ -550,6 +556,58 @@ class RecordedInitConfirmTest(unittest.TestCase):
                 self.record()
         self.assertIsNone(self.registry.run_init(self.run_id))
 
+
+    def stranger(self):
+        """A process of this case that no process of the run started (this case's own child)."""
+        other = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(%d)' % STANDIN_LIFE_S])
+        self.addCleanup(lambda: (other.poll() is None and other.kill(), other.wait(10)))
+        return other
+
+    def test_a_number_a_member_lists_that_names_no_child_of_the_run_is_neither_paused_nor_ended(self):
+        first, child = self.first_with_a_child()
+        other = self.stranger()
+        self.manager.stop = lambda unit: (first.kill(), first.wait(10))  # as the unit's stop
+        real = daemon_module.proc_children
+
+        def children(pid):  # the number read names a process the run did not start, as a number used again does
+            return real(pid) + ([other.pid] if pid == first.pid else [])
+
+        with mock.patch.object(daemon_module, 'proc_children', side_effect=children):
+            self.daemon.stop(self.run_id, cgroup=self.group)
+            answer = launcher.UnitKillTree(self.daemon, poll_s=0.05).confirm(self.group, 5.0)
+        self.assertIsNone(other.poll(), 'a process the run did not start was ended')
+        self.assertNotEqual(proc_state(other.pid), 'T', 'a process the run did not start was paused')
+        self.assertEqual(answer, EMPTY)
+        self.assertFalse(alive(child))  # the run's own child is still ended
+
+    def test_what_a_stop_holds_is_on_record_with_the_start_time_it_was_proven_with(self):
+        first, child = self.first_with_a_child()
+        start = daemon_module.proc_start(child)
+        self.manager.observe = lambda unit: 'running'
+        real = daemon_module.proc_start
+        # A number read again after its process was proven would name another process by then.
+        with mock.patch.object(daemon_module, 'proc_start', side_effect=lambda pid: real(pid) if pid == first.pid else '1'):
+            self.daemon.stop(self.run_id, cgroup=self.group)
+        self.assertEqual(self.registry.run_held(self.run_id), [(0, '0'), (child, start)])
+
+    def test_a_number_used_again_between_the_read_and_the_open_is_neither_paused_nor_ended(self):
+        tool = shutil.which('unshare')
+        if tool is None:
+            self.skipTest('unshare is not on this host')
+        script = self.registry.directory.parent / 'reuse.py'
+        script.write_text(REUSE % {'life': REUSE_LIFE_S})
+        core = str(Path(daemon_module.__file__).parents[2])
+        # A user and pid namespace of this case's own: every process in it ends when its first process does, and
+        # --kill-child ends that one if unshare goes first.
+        done = subprocess.run([tool, '-Urpf', '--mount-proc', '--kill-child', '--', sys.executable, '-I', '-S',
+                               str(script), core], capture_output=True, text=True, timeout=REUSE_LIFE_S + 30,
+                              check=False)
+        if 'REUSE ' not in done.stdout:
+            self.skipTest('no user and pid namespace of its own here: %s' % done.stderr.strip()[-300:])
+        result = json.loads(done.stdout.split('REUSE ', 1)[1].splitlines()[0])
+        self.assertTrue(result['same_number'], result)  # the stranger stood on the very number the walk read
+        self.assertEqual((result['paused'], result['ended']), (False, False), result)
+        self.assertEqual(result['answer'], EMPTY, result)
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'namespaces are Linux')
 class RunIsolationSettingTest(unittest.TestCase):
@@ -1412,6 +1470,94 @@ if os.fork() == 0:
     time.sleep(max(0.0, END - time.monotonic()))
     os._exit(0)
 time.sleep(max(0.0, END - time.monotonic()))
+'''
+
+
+# Test value (named under 'Figures'): how long the processes of the case in a pid namespace of its own live.
+REUSE_LIFE_S = 30
+
+
+def proc_state(pid):
+    """The state letter /proc gives ``pid`` ('T' when stopped), or '' when it is gone."""
+    try:
+        text = Path(f'/proc/{pid}/stat').read_text()
+    except OSError:
+        return ''
+    return text[text.rindex(')') + 2:].split()[0]
+
+
+# Pid 1 of a user and pid namespace of the case's own: a stand-in first process of a subreaper run with one child;
+# between the walk's read of that child's number and its open, the child is ended and reaped and a process the run
+# did not start is placed on the same number (ns_last_pid). The walk is the daemon's own; only the timing is set.
+REUSE = r'''
+import json, os, signal, subprocess, sys, tempfile, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from recursion_core import daemon as d
+from recursion_core.daemon import launcher
+LIFE = %(life)d
+first = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import os, time\np = os.fork()\nif p == 0:\n'
+                          '    time.sleep(%(life)d)\n    os._exit(0)\nos.waitpid(p, 0)\ntime.sleep(%(life)d)'])
+end = time.monotonic() + 10
+while not d.proc_children(first.pid) and time.monotonic() < end:
+    time.sleep(0.02)
+child = d.proc_children(first.pid)[0]
+real = os.pidfd_open
+stranger = []
+
+
+def hooked(pid, *args):
+    if pid == child and not stranger:
+        os.kill(child, signal.SIGKILL)  # this script's own grandchild; its parent reaps it
+        end = time.monotonic() + 5
+        while os.path.exists(f'/proc/{child}') and time.monotonic() < end:
+            time.sleep(0.01)
+        with open('/proc/sys/kernel/ns_last_pid', 'w') as f:
+            f.write(str(child - 1))
+        stranger.append(subprocess.Popen(['sleep', str(LIFE)]))
+    return real(pid, *args)
+
+
+class Manager:
+    recorded_kill_wait_s = 0.5
+    def start(self, unit, argv): pass
+    def stop(self, unit):
+        if first.poll() is None:
+            first.kill()
+            first.wait(10)
+    def observe(self, unit): return 'gone'
+    def processes_gone(self, unit): return True
+    def owned_units(self): return set()
+    def recorded_cgroup_clear(self, unit, group): return True
+    def interrupt(self, unit, group, keep): return True
+    def freeze(self, group): return True
+    def thaw(self, group): pass
+
+
+daemon = d.Daemon(d.Registry(Path(tempfile.mkdtemp()) / 'state'), Manager(), boot_id=lambda: 'boot-reuse')
+run_id, group = 'run-reuse', '/user.slice/test/recursion-run-run-reuse.service'
+daemon.start(run_id, ['standin'])
+d.proc_cgroup = lambda pid: group + '/engine'
+daemon.record_init(run_id, first.pid, d.proc_start(first.pid), group, 'subreaper')
+os.pidfd_open = hooked
+try:
+    daemon.stop(run_id, cgroup=group)
+    answer = launcher.UnitKillTree(daemon, poll_s=0.05).confirm(group, 5.0)
+finally:
+    os.pidfd_open = real
+s = stranger[0] if stranger else None
+try:
+    text = open(f'/proc/{s.pid}/stat').read() if s else ''
+    state = text[text.rindex(')') + 2:].split()[0] if text else ''
+except OSError:
+    state = ''
+print('REUSE ' + json.dumps({'same_number': bool(s and s.pid == child), 'paused': state == 'T',
+                             'ended': bool(s and s.poll() is not None), 'answer': str(answer)}), flush=True)
+for p in [first] + stranger:
+    if p.poll() is None:
+        p.kill()
+    p.wait(10)
+daemon.close()
 '''
 
 

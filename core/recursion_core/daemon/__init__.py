@@ -1774,9 +1774,12 @@ class Daemon:
         """A subreaper run's first process is gone and no Stop was asked: True only where it ended on its own (its
         proven clean mark, sent when it had no child left), else the third answer, whose words say why. So the row of
         such a run says 'terminated' on that proof alone, never while a process the run moved out may live, with ONE
-        road left as it was: a first process that ended before this daemon listened for its mark (no daemon ran) is
-        still taken as ended here, as the daemon's restart has always reported it. Nothing proves that what it moved
-        out ended; a Stop of it answers that it could not confirm (``_first_gone``). Under the lock."""
+        road left as it was: a first process that ended without this daemon having heard its mark (``_unheard``:
+        it was gone when this daemon first bound the run's channel) is still taken as ended here, as the daemon's
+        restart has always reported it. That road is as wide as this: no daemon ran when it ended, or the daemon
+        that listened then went away before its next look; a daemon cannot leave a record of a look it never had,
+        and one that dies leaves none. Nothing proves that what the run moved out ended; a Stop of it answers that
+        it could not confirm (``_first_gone``). Under the lock."""
         self._carry_unconfirmed(run_id)
         if run_id in self._unknowable:
             return None

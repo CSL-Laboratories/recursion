@@ -81,8 +81,9 @@ _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123
 #                 processes out of the unit, and Stop ends every descendant of the run wherever its cgroup is;
 #   'unit_only':  no namespace; the first process is the run's child subreaper, and Stop ends every member of
 #                 its tree it saw, also outside the unit (UNIT_ONLY_WORDS says what it can miss).
-# In neither value does Stop end a process that the run asked the person's service manager or message bus to
-# start: it is not a descendant of the run (BUS_GAP_WORDS, a known open gap).
+# In neither value does Stop end a process that the run asked a server of the person's that already runs outside
+# the run to start (the service manager or message bus, a terminal multiplexer's server, an agent): it is not a
+# descendant of the run (BUS_GAP_WORDS, a known open gap).
 # The default is 'unit_only' at this commit: the test harnesses that stand in for a unit with a bare child
 # process (and end only that child) launch through it. Moving it to 'namespaces' where an install is known to be
 # an enterprise or high-security one is that function's to answer, once such an install can be known.
@@ -111,9 +112,11 @@ UNIT_ONLY_WORDS = ('Run isolation "unit_only": Stop ends what the run started th
                    'answers that it could not confirm the run ended, says why and what you can do, and that answer '
                    'stays. A process the run starts can leave its unit; to keep every one inside it, '
                    + set_isolation_words('namespaces') + '.')
-BUS_GAP_WORDS = ('In either value, Stop does not end a process the run asked your service manager to start '
-                 '(systemd-run --user, or a call on your user message bus): it is not part of the run and keeps '
-                 'running after Stop answers stopped. End it yourself with systemctl --user stop and its unit name.')
+BUS_GAP_WORDS = ('In either value, Stop does not end a process the run asked a server of yours that already runs '
+                 'outside the run to start: your service manager (systemd-run --user, or a call on your user '
+                 "message bus), a terminal multiplexer's server, an agent. It is not part of the run and keeps "
+                 'running after Stop answers stopped. End it yourself: with systemctl --user stop and its unit '
+                 'name, or through the server that started it.')
 # What a refusal names, by the word engine_exec reports (the frame's word is part of the protocol).
 _REFUSED = {
     'user': 'to create the user namespace',
@@ -739,8 +742,9 @@ class UnitKillTree:
         where it knows the whole run; where it cannot (``Daemon.stop_unconfirmed`` says why) the answer is
         ``UNKNOWN`` at once. A first process that is
         still alive is ended through its pidfd and read again (``Daemon.cgroup_clear``, which asks
-        ``Daemon.init_cleared``). In neither value is a process that the run asked the person's
-        service manager or message bus to start a descendant of the run: it is not seen here and may
+        ``Daemon.init_cleared``). In neither value is a process that the run asked a server of the
+        person's that already runs outside the run to start (the service manager or message bus, a
+        terminal multiplexer's server, an agent) a descendant of the run: it is not seen here and may
         live on after ``EMPTY`` (a known open gap, ``BUS_GAP_WORDS``).
 
         The row alone is not enough. It ends on what was seen of the unit and of the cgroup on the

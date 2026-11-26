@@ -1,8 +1,10 @@
 """Stop answers 'stopped' only once what the run started and Stop can follow is gone (run isolation).
 
 What it cannot follow is named: under 'unit_only', where Stop cannot know the whole run, it answers that it could
-not confirm, never stopped, and that answer stays; under both values a process the run asked the person's service
-manager or message bus to start (live cases marked as a known open gap).
+not confirm, never stopped, and that answer stays; under both values a process the run asked a server of the
+person's that already runs outside the run to start (the service manager and the message bus: live cases marked as
+a known open gap). The road a run's row keeps as the daemon's restart has always reported it (a first process that
+ended without the daemon that looks having heard its mark) is pinned as it reads by two live cases.
 
 The fake cases run on every Linux host. The live cases start real transient units in the
 running ``systemd --user`` manager and run only where ``RECURSION_RUN_ISOLATION_CELLS=1``.
@@ -609,6 +611,24 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual((result['paused'], result['ended']), (False, False), result)
         self.assertEqual(result['answer'], EMPTY, result)
 
+    def test_a_held_members_number_used_again_by_a_stranger_leaves_the_strangers_child_alone(self):
+        tool = shutil.which('unshare')
+        if tool is None:
+            self.skipTest('unshare is not on this host')
+        script = self.registry.directory.parent / 'reuse_member.py'
+        script.write_text(REUSE_MEMBER % {'life': REUSE_LIFE_S})
+        core = str(Path(daemon_module.__file__).parents[2])
+        # As the case above: a user and pid namespace of this case's own, every process in it ends with it.
+        done = subprocess.run([tool, '-Urpf', '--mount-proc', '--kill-child', '--', sys.executable, '-I', '-S',
+                               str(script), core], capture_output=True, text=True, timeout=REUSE_LIFE_S + 30,
+                              check=False)
+        if 'REUSE ' not in done.stdout:
+            self.skipTest('no user and pid namespace of its own here: %s' % done.stderr.strip()[-300:])
+        result = json.loads(done.stdout.split('REUSE ', 1)[1].splitlines()[0])
+        # The stranger stood on the held member's very number, and its child named that number as its parent.
+        self.assertTrue(result['same_number'] and result['names_the_member'], result)
+        self.assertEqual((result['held'], result['paused'], result['ended']), (False, False, False), result)
+
     def test_a_run_that_ends_its_own_first_process_with_no_stop_is_never_terminated(self):
         first, child = self.first_with_a_child()
         self.manager.observe = lambda unit: 'empty'  # nothing of the run is left in its unit
@@ -848,6 +868,10 @@ class StopWordsTest(unittest.TestCase):
                 self.assertIn(launcher.BUS_GAP_WORDS, launcher.run_isolation_status(value)['words'])
         for part in ('systemd-run --user', 'message bus', 'keeps running after Stop answers stopped',
                      'systemctl --user stop'):
+            self.assertIn(part, launcher.BUS_GAP_WORDS)
+        # The kind, not one server: any server of the person's that already runs outside the run.
+        for part in ('a server of yours that already runs outside the run', 'your service manager',
+                     "a terminal multiplexer's server", 'an agent', 'through the server that started it'):
             self.assertIn(part, launcher.BUS_GAP_WORDS)
         unit_only = launcher.run_isolation_status('unit_only')['words']
         for part in ('A process the run starts can leave its unit', launcher.set_isolation_words('namespaces')):
@@ -1391,6 +1415,53 @@ class LiveRunIsolationTest(unittest.TestCase):
         self.assertIn('before this daemon listened for its mark', words)
         self.assertNotIn('ended by a process of the run', words)
 
+    def unheard_end(self, while_no_daemon_ran):
+        """A unit_only run moves a member out of its unit and ends its own first process (no mark) without the
+        daemon that later looks having heard it: ``while_no_daemon_ran``, the member ends it after the daemon was
+        closed; else the engine ends it while the daemon listens, and that daemon is closed before its next look.
+        A daemon started again on the same state then sweeps. ``(the run's cgroup, the row it settles on, every
+        (state, member alive) a sweep wrote, the new daemon)``."""
+        group, out = self.run_script(UNHEARD_END)
+        self.assertTrue(self.wait_for(out))
+        member, moved = out.read_text().split()
+        self.leftover = int(member)
+        self.assertEqual(moved, 'moved')
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        if while_no_daemon_ran:
+            self.daemon.close()
+            Path(str(out) + '.go').write_text('go')  # the member ends the first process while no daemon runs
+        else:
+            Path(str(out) + '.end').write_text('end')  # the engine ends its first process while the daemon listens
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))
+        if not while_no_daemon_ran:
+            self.daemon.close()  # before its next look
+        self.daemon = Daemon(Registry(self.tmp / 'state'), self.manager)
+        self.addCleanup(self.daemon.close)
+        row, seen = self.settled_row()
+        self.assertTrue(alive(self.leftover))
+        return group, row, seen
+
+    def see_the_kept_road(self, while_no_daemon_ran):
+        """THE KEPT ROAD, pinned as it reads today: the row says terminated, with no words, while the member the run
+        moved out lives; a Stop then answers that it could not confirm, and the row stays terminated."""
+        group, row, seen = self.unheard_end(while_no_daemon_ran)
+        self.assertEqual((row.state, row.detail), ('terminated', ''), seen)
+        self.assertIn(('terminated', True), seen)
+        answer, lives = self.stop(group)
+        self.assertEqual((answer, lives), (UNKNOWN, True))
+        self.assertIn(daemon_module.WHY_UNHEARD, self.daemon.stop_unconfirmed(self.run_id))
+        after = self.daemon.registry.get(self.run_id)
+        self.assertEqual((after.state, after.detail), ('terminated', ''))
+
+    def test_unit_only_a_first_process_the_run_ended_while_no_daemon_ran(self):
+        self.see_the_kept_road(while_no_daemon_ran=True)
+
+    def test_unit_only_a_first_process_the_run_ended_while_a_daemon_listened_that_went_away_before_its_look(self):
+        self.see_the_kept_road(while_no_daemon_ran=False)
+
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's
         own, then Stop the run. ``(Stop's answer, the asked unit's main pid, whether it lives after Stop)``."""
@@ -1710,6 +1781,115 @@ daemon.close()
 '''
 
 
+# Pid 1 of a user and pid namespace of the case's own: a stand-in first process of a subreaper run with one child,
+# a member the walk holds. When the walk reads that member's children for the second time (a later round), the
+# member is ended and reaped by its parent, and a process the run did not start, with a child of its own, is placed
+# on the member's number (ns_last_pid): the list read by that number then names the stranger's child, whose parent
+# is the member's number. The walk is the daemon's own; only the timing is set. What the daemon signals is read from
+# the pidfd it signals through.
+REUSE_MEMBER = r'''
+import json, os, signal, subprocess, sys, tempfile, time
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+from recursion_core import daemon as d
+from recursion_core.daemon import launcher
+LIFE = %(life)d
+first = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import os, time\np = os.fork()\nif p == 0:\n'
+                          '    time.sleep(%(life)d)\n    os._exit(0)\nos.waitpid(p, 0)\ntime.sleep(%(life)d)'])
+end = time.monotonic() + 10
+while not d.proc_children(first.pid) and time.monotonic() < end:
+    time.sleep(0.02)
+member = d.proc_children(first.pid)[0]
+real_children, real_send = d.proc_children, signal.pidfd_send_signal
+reads, stranger, kin, sent = [], [], [], []
+
+
+def gone(pid):
+    end = time.monotonic() + 5
+    while os.path.exists(f'/proc/{pid}') and time.monotonic() < end:
+        time.sleep(0.01)
+
+
+def children(pid):
+    if pid == member:
+        reads.append(pid)
+        if len(reads) == 2 and not stranger:  # a later round: the member was held and alive when it began
+            os.kill(member, signal.SIGCONT)
+            os.kill(member, signal.SIGKILL)  # this script's own grandchild; its parent reaps it
+            gone(member)
+            with open('/proc/sys/kernel/ns_last_pid', 'w') as f:
+                f.write(str(member - 1))
+            stranger.append(subprocess.Popen(['sh', '-c', 'sleep %%d & wait' %% LIFE]))
+            end = time.monotonic() + 5
+            while not real_children(stranger[0].pid) and time.monotonic() < end:
+                time.sleep(0.01)
+            for pid_ in real_children(stranger[0].pid):
+                text = open(f'/proc/{pid_}/stat').read()
+                kin.append((pid_, int(text[text.rindex(')') + 2:].split()[1]) == member))
+    return real_children(pid)
+
+
+def send(fd, sig, *args):
+    for line in open(f'/proc/self/fdinfo/{fd}').read().splitlines():
+        if line.startswith('Pid:'):
+            sent.append((int(line.split()[1]), sig))
+    return real_send(fd, sig, *args)
+
+
+class Manager:
+    recorded_kill_wait_s = 0.5
+    def start(self, unit, argv): pass
+    def stop(self, unit):
+        if first.poll() is None:
+            first.kill()
+            first.wait(10)
+    def observe(self, unit): return 'gone'
+    def processes_gone(self, unit): return True
+    def owned_units(self): return set()
+    def recorded_cgroup_clear(self, unit, group): return True
+    def interrupt(self, unit, group, keep): return True
+    def freeze(self, group): return True
+    def thaw(self, group): pass
+
+
+daemon = d.Daemon(d.Registry(Path(tempfile.mkdtemp()) / 'state'), Manager(), boot_id=lambda: 'boot-reuse')
+run_id, group = 'run-reuse', '/user.slice/test/recursion-run-run-reuse.service'
+daemon.start(run_id, ['standin'])
+d.proc_cgroup = lambda pid: group + '/engine'
+daemon.record_init(run_id, first.pid, d.proc_start(first.pid), group, 'subreaper')
+d.proc_children, signal.pidfd_send_signal = children, send
+try:
+    daemon.stop(run_id, cgroup=group)
+    answer = launcher.UnitKillTree(daemon, poll_s=0.05).confirm(group, 5.0)
+finally:
+    d.proc_children, signal.pidfd_send_signal = real_children, real_send
+s = stranger[0] if stranger else None
+child, names = kin[0] if kin else (None, False)
+
+
+def lives(pid):
+    try:
+        text = open(f'/proc/{pid}/stat').read()
+    except OSError:
+        return False
+    return text[text.rindex(')') + 2:].split()[0] not in ('Z', 'X')
+
+
+held = [pid for pid, _ in daemon.registry.run_held(run_id)]
+print('REUSE ' + json.dumps({'same_number': bool(s and s.pid == member), 'names_the_member': names,
+                             'held': child in held, 'paused': (child, signal.SIGSTOP) in sent,
+                             'ended': (child, signal.SIGKILL) in sent or not (child and lives(child)),
+                             'answer': str(answer), 'reads': len(reads)}), flush=True)
+for p in [first] + stranger:
+    if p.poll() is None:
+        p.kill()
+    p.wait(10)
+if child and os.path.exists(f'/proc/{child}'):
+    os.kill(child, signal.SIGKILL)  # this script's own grandchild
+daemon.close()
+'''
+
+
 # Test values (named under 'Figures'): how long a sweep loop looks for the row of a run that ended, how often it
 # sweeps, and the resend timing and the gap of the case whose first process ends while no daemon runs.
 ROW_WAIT_S = 15
@@ -1741,6 +1921,39 @@ if os.fork() == 0:
 while not os.path.exists(out) and time.monotonic() < END:
     time.sleep(0.05)
 os.kill(os.getppid(), signal.SIGKILL)
+'''
+
+# The engine starts a member that moves itself into the case's side unit. When a file '.go' appears beside the
+# one it reports to, the member ends the run's first process; when a file '.end' appears, the engine ends it.
+UNHEARD_END = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+END = time.monotonic() + %(life)d
+first = os.getppid()
+if os.fork() == 0:
+    os.setsid()
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+            f.write(str(os.getpid()))
+        moved = "moved"
+    except OSError as exc:
+        moved = "refused:%%d" %% exc.errno
+    with open(out + ".tmp", "w") as f:
+        f.write("%%d %%s\n" %% (os.getpid(), moved))
+    os.rename(out + ".tmp", out)
+    while not os.path.exists(out + ".go") and time.monotonic() < END:
+        time.sleep(0.05)
+    if os.path.exists(out + ".go"):
+        os.kill(first, signal.SIGKILL)
+    time.sleep(max(0.0, END - time.monotonic()))
+    os._exit(0)
+while not os.path.exists(out + ".end") and time.monotonic() < END:
+    time.sleep(0.05)
+if os.path.exists(out + ".end"):
+    os.kill(first, signal.SIGKILL)
+time.sleep(max(0.0, END - time.monotonic()))
 '''
 
 # An engine that ends with nothing left once a file appears beside the one it is given.

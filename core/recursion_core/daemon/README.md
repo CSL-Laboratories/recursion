@@ -134,8 +134,9 @@ Workload checkpoint and restart after reboot is not implemented.
 
 ## Limits
 
-- Same uid: a run can ask the user's service manager to start a unit (`systemd-run
-  --user`, or a raw call on the user's message bus). That process is not part of the run
+- Same uid: a run can ask a server of the user's that already runs outside it to start a
+  process: the user's service manager (`systemd-run --user`, or a raw call on the user's
+  message bus), a terminal multiplexer's server, an agent. That process is not part of the run
   under either value of run isolation: Stop does not end it and answers `stopped` while it
   lives. This is a known open gap, kept in view by live tests marked as such in
   `tests/test_run_isolation.py`. A run can also write another `cgroup.procs` it owns:

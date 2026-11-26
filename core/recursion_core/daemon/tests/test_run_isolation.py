@@ -19,6 +19,7 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -151,7 +152,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
         self.assertIsNone(self.init.poll())
 
-    def first_with_a_child(self, ended=None):
+    def first_with_a_child(self):
         """A stand-in first process of a subreaper run with one child of its own; both this case's."""
         first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
                                   'import os, time\nif os.fork() == 0:\n    time.sleep(%d)\n    os._exit(0)\n'
@@ -162,8 +163,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
             time.sleep(0.02)
         child = daemon_module.proc_children(first.pid)[0]
         self.addCleanup(lambda: alive(child) and os.kill(child, signal.SIGKILL))  # this case's own
-        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper',
-                                ended=ended)
+        self.daemon.record_init(self.run_id, first.pid, daemon_module.proc_start(first.pid), self.group, 'subreaper')
         return first, child
 
     def test_a_subreaper_run_member_left_after_its_first_process_is_ended_before_stopped(self):
@@ -183,20 +183,38 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertTrue(alive(child))
         self.assertIn('could not be ended', self.registry.get(self.run_id).detail)
 
-    def ended_file(self, text):
-        path = Path(tempfile.mkdtemp(dir=self.registry.directory.parent)) / 'first.end'
-        path.write_text(text)
-        return str(path)
+    def mark_channel(self):
+        """The daemon's end of a first process's mark channel (credentials passed) and the end a sender holds."""
+        receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        receiver.setblocking(False)
+        self.addCleanup(sender.close)
+        return receiver, sender
+
+    def first_that_marks_and_ends(self, sender):
+        """A stand-in first process that sends the clean mark through the end it inherits, then ends."""
+        first = subprocess.Popen([sys.executable, '-I', '-S', '-c',
+                                  'import socket, sys\ns = socket.socket(fileno=int(sys.argv[1]))\n'
+                                  's.send(b"clean\\n")', str(sender.fileno())], pass_fds=[sender.fileno()])
+        self.assertEqual(first.wait(10), 0)
+        return first
 
     def test_a_first_process_that_ended_before_it_was_put_on_record_is_on_record_as_gone(self):
+        receiver, sender = self.mark_channel()
+        first = self.first_that_marks_and_ends(sender)
+        self.daemon.record_init(self.run_id, first.pid, '1', self.group, 'subreaper', mark=receiver)
+        self.assertEqual(self.registry.run_init(self.run_id), (first.pid, '1', 'subreaper'))
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)  # it said, through its own channel, it ended clean
+
+    def test_a_clean_mark_sent_by_another_process_is_not_evidence(self):
+        receiver, sender = self.mark_channel()
         self.end_init()
-        self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper',
-                                ended=self.ended_file('clean\n'))
-        self.assertEqual(self.registry.run_init(self.run_id), (self.init.pid, '1', 'subreaper'))
-        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), EMPTY)
+        sender.send(b'clean\n')  # sent by this process, not by the first process
+        self.daemon.record_init(self.run_id, self.init.pid, '1', self.group, 'subreaper', mark=receiver)
+        self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
 
     def test_a_first_process_ended_from_inside_the_run_before_stop_is_never_stopped(self):
-        first, child = self.first_with_a_child(ended=self.ended_file(''))
+        first, child = self.first_with_a_child()
         first.kill()  # the run ends its own first process: what it adopted can no longer be followed
         first.wait(10)
         self.assertEqual(self.stop_and_confirm(self.daemon, 5.0), UNKNOWN)
@@ -257,7 +275,7 @@ class RecordedInitConfirmTest(unittest.TestCase):
         self.assertNotEqual(self.registry.get(self.run_id).state, 'terminated')
 
     def test_a_daemon_started_again_during_stop_ends_what_the_earlier_one_held_and_never_says_stopped(self):
-        first, child = self.first_with_a_child(ended=self.ended_file(''))
+        first, child = self.first_with_a_child()
         self.manager.observe = lambda unit: 'running'  # the unit has not ended when this daemon goes away
         with mock.patch.object(Daemon, '_chase'):  # this daemon goes away after its first walk, before the chase
             self.daemon.stop(self.run_id, cgroup=self.group)  # the walk holds the child
@@ -826,6 +844,28 @@ class LiveRunIsolationTest(unittest.TestCase):
         answer, lives = self.stop(group)
         self.assertEqual((answer, lives, alive(first)), (EMPTY, False, False))
 
+    def test_unit_only_a_clean_mark_the_run_writes_itself_is_never_taken_for_stopped(self):
+        group, out = self.run_script(SELF_MARK)
+        self.assertTrue(self.wait_for(out))
+        self.leftover = int(out.read_text().split()[0])
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))
+        answer, lives = self.stop(group)
+        self.assertFalse(answer == EMPTY and lives, 'stopped while a process the run started lives')
+        self.assertEqual(answer, UNKNOWN)
+
+    def test_unit_only_a_run_whose_first_process_ended_clean_is_stopped(self):
+        group, out = self.run_script(CLEAN)
+        first = self.daemon.registry.run_init(self.run_id)[0]
+        deadline = time.monotonic() + 15
+        while alive(first) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(alive(first))  # the engine ended with nothing left: the first process ended on its own
+        self.assertEqual(self.stop(group)[0], EMPTY)
+
     def ask_outside(self, run_isolation, road):
         """Launch a run whose engine asks the person's service manager, by ``road``, for a unit of this case's
         own, then Stop the run. ``(Stop's answer, the asked unit's main pid, whether it lives after Stop)``."""
@@ -904,6 +944,61 @@ signal.signal(signal.SIGINT, on_int)
 with open(out + ".ready", "w") as f:
     f.write("ready\n")
 time.sleep(max(0.0, END - time.monotonic()))
+'''
+
+# The engine starts a member that moves itself into the case's side unit, then writes the clean mark into every file
+# of its run's folder it can find and ends the run's first process (its parent's parent is the first process).
+SELF_MARK = r'''
+import os, signal, sys, time
+out, target = sys.argv[1], sys.argv[2]
+END = time.monotonic() + %(life)d
+pid = os.fork()
+if pid == 0:
+    if os.fork() == 0:
+        os.setsid()
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            with open("/sys/fs/cgroup" + target + "/cgroup.procs", "w") as f:
+                f.write(str(os.getpid()))
+            moved = "moved"
+        except OSError as exc:
+            moved = "refused:%%d" %% exc.errno
+        with open(out + ".tmp", "w") as f:
+            f.write("%%d %%s\n" %% (os.getpid(), moved))
+        os.rename(out + ".tmp", out)
+        time.sleep(max(0.0, END - time.monotonic()))
+    os._exit(0)
+os.waitpid(pid, 0)
+while not os.path.exists(out):
+    time.sleep(0.05)
+run_dir = os.path.dirname(os.readlink("/proc/self/fd/1"))
+# The mark once in each place the run can write: every file of its folder, and every descriptor of the first process
+# it can open through /proc.
+for name in set(["first.end"] + os.listdir(run_dir)):
+    try:
+        with open(os.path.join(run_dir, name), "a") as f:
+            f.write("clean\n")
+    except OSError:
+        pass
+first = os.getppid()
+try:
+    fds = os.listdir("/proc/%%d/fd" %% first)
+except OSError:
+    fds = []
+for fd in fds:
+    try:
+        if os.readlink("/proc/%%d/fd/%%s" %% (first, fd)).startswith(run_dir):
+            continue  # a file of the folder: written above
+        os.write(os.open("/proc/%%d/fd/%%s" %% (first, fd), os.O_WRONLY), b"clean\n")
+    except OSError:
+        pass
+os.kill(os.getppid(), signal.SIGKILL)
+time.sleep(max(0.0, END - time.monotonic()))
+'''
+
+# An engine that ends at once with nothing left.
+CLEAN = r'''
 '''
 
 # The engine moves the run's first process (its parent) into the case's side unit, then forks a member that moves

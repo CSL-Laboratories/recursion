@@ -25,8 +25,10 @@ person's run isolation setting):
   again during the Stop, or the walk passed its bound, it answers that it could not confirm.
   What Stop can still miss here: a process the run moves out of the unit while the unit is
   being stopped, after the last walk, when the process that started it ends before the first
-  process does. When the first process ends on its own, with no child left, it writes that to
-  ``FIRST_END``; a process of the run can write it too;
+  process does. When the first process ends on its own, with no child left, it says so through
+  the mark channel (``MARK_SOCKET``), a socket only it holds: this process connects it and takes
+  its path away before the first process or the engine exists, and the first process makes
+  itself non-dumpable so that no process of the run can reach its descriptors through /proc;
 * a header that starts with ``ISOLATED_MARK`` (``namespaces``): this process moves into a
   user namespace that maps only its own uid and gid, a mount namespace, a cgroup namespace
   rooted at the unit's own cgroup and a pid namespace, and the first process is pid 1 of the
@@ -57,9 +59,11 @@ MAX_ENV_BYTES = 60000  # under the 64 KiB a Linux FIFO buffers, so the daemon's 
 ISOLATED_MARK = b'N'
 # Beside the environment FIFO; made by the daemon for every run. Part of the protocol, not a setting.
 REPORT_FIFO = 'report.fifo'
-# Beside the environment FIFO; made empty by the daemon for every run. The first process writes ENDED_CLEAN to it
-# when it ends on its own, with no child left: nothing it adopted still lives. Part of the protocol, not a setting.
-FIRST_END = 'first.end'
+# Beside the environment FIFO: a datagram socket the daemon binds for every unit_only run, with credentials passed.
+# The main connects to it and takes the path away before the first process exists; the first process sends
+# ENDED_CLEAN through it when it ends on its own, with no child left: nothing it adopted still lives. The daemon takes
+# the mark only with the first process's own pid as its sender. Part of the protocol, not a setting.
+MARK_SOCKET = 'mark.sock'
 ENDED_CLEAN = b'clean\n'
 # The namespaces of an isolated run, in the order a refusal is named (the user namespace lets an
 # unprivileged user make the other three).
@@ -70,6 +74,7 @@ FORWARDED = ('SIGINT', 'SIGTERM', 'SIGHUP')
 MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 16384, 1 << 18
 # prctl(2) option and fcntl(2) command from the kernel's ABI.
 PR_SET_CHILD_SUBREAPER = 36
+PR_SET_DUMPABLE = 4
 F_SETOWN = getattr(fcntl, 'F_SETOWN', 8)
 
 
@@ -182,13 +187,19 @@ def _mount(source, target, fstype, flags):
         raise OSError(number, os.strerror(number))
 
 
-def become_subreaper():
-    """Make this process the adopter of every orphan among its descendants (prctl(2))."""
+def _prctl(option, value):
     ctypes, libc = _libc()
     libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
-    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    if libc.prctl(option, value, 0, 0, 0) != 0:
         number = ctypes.get_errno()
         raise OSError(number, os.strerror(number))
+
+
+def become_subreaper():
+    """Make this process the adopter of every orphan among its descendants (prctl(2)), and non-dumpable, so that
+    no process of the run (the same user) can open its descriptors through /proc or trace it."""
+    _prctl(PR_SET_CHILD_SUBREAPER, 1)
+    _prctl(PR_SET_DUMPABLE, 0)
 
 
 def _line(fd):
@@ -204,7 +215,7 @@ def _line(fd):
     return data.decode('ascii', 'replace').strip()
 
 
-def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, end=None):
+def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, mark=None):
     """The run's first process: pid 1 of the run, or its child subreaper. Never returns."""
     for name in FORWARDED:
         # Never delivered here: the unit's stop reaches every process of the run itself, and this process
@@ -234,6 +245,8 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, e
                 signal.signal(getattr(signal, name), signal.SIG_DFL)
             os.close(status_w)
             handover.close()
+            if mark is not None:
+                mark.close()
             os.execve(executable, argv, env)
         except BaseException as exc:  # noqa: BLE001 - as in main(): the class only, then 127
             sys.stderr.write('recursion engine_exec: launch refused: %s\n' % type(exc).__name__)
@@ -249,9 +262,9 @@ def _first(executable, argv, env, isolated, go_r, ready_w, status_w, handover, e
         try:
             child, status = os.wait()
         except ChildProcessError:
-            if end is not None:
+            if mark is not None:
                 try:
-                    os.write(end, ENDED_CLEAN)  # the daemon reads it: this process was not ended from outside
+                    mark.send(ENDED_CLEAN)  # the daemon takes it from this pid only: not ended from outside
                 except OSError:
                     pass
             break  # no child left: nothing of the run lives but this process
@@ -308,11 +321,20 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
     # Held from here on (and inherited by the first process, which ignores them): one forwarder takes them.
     signal.pthread_sigmask(signal.SIG_BLOCK, _held())
     report = os.open(report_path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
-    try:
-        end = os.open(os.path.join(os.path.dirname(report_path), FIRST_END),
-                      os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except OSError:
-        end = None  # a daemon that made no such file: it reads nothing there
+    mark = None
+    if not isolated:
+        path = os.path.join(os.path.dirname(report_path), MARK_SOCKET)
+        try:
+            mark = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            mark.connect(path)
+        except OSError:
+            if mark is not None:
+                mark.close()
+            mark = None  # a daemon that bound no such socket: the first process then marks nothing
+        try:
+            os.unlink(path)  # connected: nothing else can reach the daemon's end by its path from now on
+        except OSError:
+            pass
     if isolated:
         refusal = enter_namespaces(unshare, probe)
         if refusal is not None:
@@ -331,13 +353,13 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
             os.close(fd)
         handover.close()
         try:
-            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w, handover_child, end)
+            _first(argv[0], argv, env, isolated, go_r, ready_w, status_w, handover_child, mark)
         finally:
             os._exit(127)
     for fd in (go_r, ready_w, status_w):
         os.close(fd)
-    if end is not None:
-        os.close(end)
+    if mark is not None:
+        mark.close()  # the first process alone holds it from here on
     handover_child.close()
     with open('/proc/%d/stat' % first) as f:
         stat = f.read()

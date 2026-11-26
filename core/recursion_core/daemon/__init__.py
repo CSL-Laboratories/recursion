@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
+import struct
 import signal
 import sqlite3
 import stat
@@ -282,8 +284,8 @@ _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
 # The first process of a run: its pid as the daemon sees it, its start time (field 22 of /proc/<pid>/stat),
 # so a reused number never matches, and its kind: 'pidns' (pid 1 of the run's own pid namespace) or
 # 'subreaper' (the kernel's child subreaper of the run, no namespace). Additive, as control_runs.
-# ``ended`` is the path of the file a subreaper first process writes when it ends on its own (FIRST_END of
-# engine_exec), or '' when none was given.
+# ``ended`` was the path of a file a subreaper first process wrote when it ended on its own; a run could write it
+# too, so nothing reads it any more and it is written ''. Additive, as it was.
 _INIT_TABLE = ('CREATE TABLE IF NOT EXISTS run_inits '
                '(run_id TEXT PRIMARY KEY, pid INTEGER NOT NULL, start TEXT NOT NULL, '
                "kind TEXT NOT NULL DEFAULT 'pidns', ended TEXT NOT NULL DEFAULT '')")
@@ -940,6 +942,8 @@ class Daemon:
         self._marked = set()  # runs this daemon put on record as walked under their Stop
         self._loaded = {}  # run_id -> whether an earlier daemon put the run on record as walked (read once)
         self._ended_count = {}
+        self._marks = {}  # run_id -> the daemon's end of the run's mark channel, held while its first process lives
+        self._clean = set()  # runs whose first process said, through that channel, that it ended on its own
 
     def _open(self):
         if self.closed:
@@ -1030,15 +1034,19 @@ class Daemon:
         """
         for run_id, fd in list(self._inits.items()):
             if select.select([fd], [], [], 0)[0]:
+                self._take_mark(run_id)  # before the handle goes: the mark of the process it named
                 os.close(self._inits.pop(run_id))
 
-    def record_init(self, run_id, pid, start, cgroup, kind='pidns', ended=None):
+    def record_init(self, run_id, pid, start, cgroup, kind='pidns', mark=None):
         """Put the first process of a run on record and hold a pidfd of it.
 
         engine_exec reports it before the engine exists. It may already have ended (an engine that
         exits at once, with nothing left): it is put on record as gone. Refused (OSError) when a
         process alive under that number has another start time, and, for a 'pidns' first process
         (which cannot leave the unit), when it is not inside ``cgroup``.
+
+        ``mark`` is the daemon's end of the run's mark channel (a datagram socket with credentials passed, whose
+        only sender end the first process holds); the daemon holds it from here on and closes it.
         """
         with self.lock:
             self._open()
@@ -1055,14 +1063,24 @@ class Daemon:
                     group = proc_cgroup(pid)
                     if not group or not (group == cgroup or group.startswith(cgroup + '/')):
                         raise OSError(errno.ESRCH, 'the reported init is not inside the run unit')
-                self.registry.run_init_put(run_id, pid, start, kind, ended or '')
+                self.registry.run_init_put(run_id, pid, start, kind)
             except BaseException:
                 if fd is not None:
                     os.close(fd)
+                if mark is not None:
+                    mark.close()
                 raise
+            old = self._marks.pop(run_id, None)
+            if old is not None:
+                old.close()
+            self._clean.discard(run_id)
+            if mark is not None:
+                self._marks[run_id] = mark
             if now is None and fd is not None:
                 os.close(fd)
                 fd = None
+            if now is None:
+                self._take_mark(run_id)
             old = self._inits.pop(run_id, None)
             if old is not None:
                 os.close(old)
@@ -1319,18 +1337,35 @@ class Daemon:
         return True
 
     def _ended_clean(self, run_id):
-        """Whether the run's first process wrote that it ended on its own (FIRST_END of engine_exec)."""
-        path = self.registry.run_init_ended(run_id)
-        if not path:
-            return False
+        """Whether the run's first process (now gone) said, through its mark channel, that it ended on its own.
+        Nothing the run can write is taken: the channel's path was taken away before the run existed, its only
+        sender end is the first process's (non-dumpable), and a mark counts only with that process's pid as its
+        sender, as the kernel gives it."""
+        self._take_mark(run_id)
+        return run_id in self._clean
+
+    def _take_mark(self, run_id):
+        """Read what the run's mark channel holds, once its first process is gone, and let go of the channel."""
+        mark = self._marks.pop(run_id, None)
+        if mark is None:
+            return
+        recorded = self.registry.run_init(run_id)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            while True:
+                try:
+                    data, ancillary, _, _ = mark.recvmsg(64, socket.CMSG_SPACE(struct.calcsize('3i')))
+                except (BlockingIOError, InterruptedError):
+                    break
+                for level, kind, value in ancillary:
+                    if level != socket.SOL_SOCKET or kind != socket.SCM_CREDENTIALS or len(value) < 12:
+                        continue
+                    pid, uid, _ = struct.unpack('3i', value[:12])
+                    if data == b'clean\n' and recorded is not None and pid == recorded[0] and uid == os.getuid():
+                        self._clean.add(run_id)
         except OSError:
-            return False
-        try:
-            return os.read(fd, 64) == b'clean\n'
+            log.exception('the mark channel of run %s could not be read', run_id)
         finally:
-            os.close(fd)
+            mark.close()
 
     def _load_held(self, run_id):
         """Once per daemon: hold again every member an earlier daemon put on record under this Stop, alive with
@@ -1439,6 +1474,7 @@ class Daemon:
                 if select.select([fd], [], [], wait)[0]:
                     alive = False
             if alive is False:
+                self._take_mark(run_id)
                 fd = self._inits.pop(run_id, None)
                 if fd is not None:
                     os.close(fd)
@@ -1642,6 +1678,9 @@ class Daemon:
                 os.close(fd)
             self._inits.clear()
             self._trees.clear()
+            for mark in self._marks.values():
+                mark.close()
+            self._marks.clear()
             self._walked.clear()
             self._bound.clear()
             self.registry.close()

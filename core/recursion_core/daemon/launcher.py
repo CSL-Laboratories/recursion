@@ -38,6 +38,7 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import stat
 import subprocess
 import sys
@@ -56,7 +57,7 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
-from .engine_exec import FIRST_END, ISOLATED_MARK, MAX_ENV_BYTES, REPORT_FIFO
+from .engine_exec import ISOLATED_MARK, MARK_SOCKET, MAX_ENV_BYTES, REPORT_FIFO
 
 log = logging.getLogger(__name__)
 
@@ -537,19 +538,21 @@ class ProductionLauncher:
         unit = f'recursion-run-{ctx.run_id}.service'
         if not UNIT.fullmatch(unit):
             raise refused('run_id')
-        stdin_fd = env_fd = pidfd = report_fd = None
+        stdin_fd = env_fd = pidfd = report_fd = mark = None
         process = None
         isolated = self.run_isolation == 'namespaces'
         try:
             for name in ('stdin.fifo', 'env.fifo', REPORT_FIFO):
                 os.mkfifo(run_dir / name, 0o600)
-            for name in ('stdout.jsonl', 'stderr.log', FIRST_END):
+            for name in ('stdout.jsonl', 'stderr.log'):
                 os.close(os.open(run_dir / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
             # O_RDWR: the open never blocks, and bytes written before the child opens its end are kept.
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
             stdin_fd = os.open(run_dir / 'stdin.fifo', flags)
             env_fd = os.open(run_dir / 'env.fifo', flags)
             report_fd = os.open(run_dir / REPORT_FIFO, flags)
+            if not isolated:
+                mark = self._mark_channel(run_dir)
             self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=home)
             ctx.launches += 1
             try:
@@ -570,7 +573,8 @@ class ProductionLauncher:
             # Stop answers 'stopped' only once it, and what it holds, is gone (UnitKillTree.confirm).
             init_pid, init_start = self._wait_report(report_fd, ctx.run_id)
             self._daemon.record_init(ctx.run_id, init_pid, init_start, group,
-                                     'pidns' if isolated else 'subreaper', ended=str(run_dir / FIRST_END))
+                                     'pidns' if isolated else 'subreaper', mark=mark)
+            mark = None  # the daemon holds it now
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:
@@ -590,7 +594,9 @@ class ProductionLauncher:
                 os.close(env_fd)
             if report_fd is not None:
                 os.close(report_fd)
-            for name in ('env.fifo', REPORT_FIFO):
+            if mark is not None:
+                mark.close()
+            for name in ('env.fifo', REPORT_FIFO, MARK_SOCKET):
                 try:
                     os.unlink(run_dir / name)
                 except OSError:
@@ -602,6 +608,23 @@ class ProductionLauncher:
             process.close()
             raise OSError(errno.ECANCELED, 'start was abandoned as the unit launched')
         return process
+
+    @staticmethod
+    def _mark_channel(run_dir):
+        """The daemon's end of the run's mark channel: a datagram socket with credentials passed, bound beside the
+        environment FIFO for engine_exec's main to connect before the first process exists. None where it cannot
+        be bound (a path too long for a socket): the first process then marks nothing, and a first process gone
+        before a walk that counts is answered as not confirmed."""
+        mark = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            mark.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            mark.bind(str(run_dir / MARK_SOCKET))
+            mark.setblocking(False)
+        except OSError:
+            mark.close()
+            log.warning('the mark channel of %s could not be bound', run_dir.name)
+            return None
+        return mark
 
     def _wait_env_read(self, fd):
         deadline = time.monotonic() + self._start_timeout_s

@@ -13,6 +13,12 @@
   in ``DaemonControl.call``, so there is one Stop path (PRODUCT.md d84cdd26, CSLR-D-012,
   section 3.4 S6 line 888: Stop is the same on every surface).
 
+The socket keeps connections for ``run.stop`` when every ordinary one is taken, as three rows of the person's
+settings file (``STOP_RESERVE_ROWS``): how many in all, how many of those only a Stop from this machine may
+use, and how many one paired key may hold at once. A request a relay forwards for a paired key names that key
+in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
+every such connection, and a Stop made on this machine always finds one.
+
 What a surface reads is the stored record plus what the daemon last observed of the unit
 (``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and
 the route result once there is one (``result``). The control record's vocabulary has no word for a run that ended on its own
@@ -47,6 +53,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -57,7 +64,9 @@ import uuid
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
+from recursion_core import settings as settings_file
 from recursion_core.control_transport import UnixControlServer, with_ping_health
+from recursion_core.control_transport.unix import UNNAMED_PEER
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.gui.client import ControlClient
 from recursion_core.plugin_security import Refused
@@ -84,8 +93,18 @@ NO_BAR_EVIDENCE = 'no bar evidence is recorded by the daemon'
 # reconcile() asks again for a Stop whose request never got through only after a wait that doubles
 # from the base to the cap (ADV1-6).
 STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
-# Socket connections kept for run.stop when every ordinary one is taken (ADV1-4).
-STOP_RESERVED_CONNECTIONS = 4
+# The settings rows of the socket connections kept for run.stop when every ordinary one is taken (ADV1-4): how
+# many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
+STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
+                     'daemon.stop_reserved_per_peer')
+# The member of a control request by which a relay names the paired key it forwards the request for. A request
+# without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
+# a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
+# form, not a setting).
+RELAYED_FOR = 'relayed_for'
+_RELAYED_FOR_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+# What a request is counted under when it carries relayed_for but not a key id: a paired key, never this machine.
+RELAYED_FOR_UNREADABLE = UNNAMED_PEER
 # The most bytes a run.list answer may take: the socket's frame, less room for the reply envelope
 # ({"ok":true,"result":...} and next_after). The request's own "id" is counted per call (ADV1-5).
 LIST_ENVELOPE_BYTES = 4096
@@ -1085,12 +1104,20 @@ class DaemonControl:
 
     # -- socket --------------------------------------------------------------------------------
     def handle(self, message, conn):
-        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``."""
+        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``.
+
+        A request a relay forwards also carries ``relayed_for``, the id of the paired key it was sent for; one whose
+        ``relayed_for`` is not a key id is refused ``request_invalid`` and not carried out."""
         if message.get('op') != 'control':
             return {'ok': False, 'error': {'code': 'unknown_op', 'op': message.get('op')}}
         method, params = message.get('method'), message.get('params')
         if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
             return {'ok': False, 'error': {'code': 'request_invalid'}}
+        if relayed_for(message) == RELAYED_FOR_UNREADABLE:
+            return {'ok': False, 'error': {'code': 'request_invalid', 'detail': (
+                'relayed_for must be the id of a paired key: a letter or digit, then letters, digits, dots, '
+                'underscores or hyphens, 128 in all at most; the request was not carried out; the relay that sent '
+                'it names the key, so update the relay')}}
         if peer_is_engine(conn.peer.pid):
             # The uid check passes for every engine child too (control_transport.handlers). Until
             # scopes exist (D3), a peer inside a run unit, or one whose cgroup cannot be read, gets
@@ -1135,6 +1162,27 @@ def admit_peer(cred):
 
 def is_stop_request(message):
     return message.get('op') == 'control' and message.get('method') == 'run.stop'
+
+
+def relayed_for(message):
+    """The paired key a request was forwarded for (its ``relayed_for``), or None for a request of this machine (no
+    such member). A member that is there but is not a key id gives ``RELAYED_FOR_UNREADABLE``: never this machine."""
+    if RELAYED_FOR not in message:
+        return None
+    value = message[RELAYED_FOR]
+    if type(value) is str and _RELAYED_FOR_SHAPE.fullmatch(value):
+        return value
+    return RELAYED_FOR_UNREADABLE
+
+
+def control_server(directory, handler, loaded):
+    """The owner-only control socket as the daemon serves it, its Stop connections set by the settings in force
+    (``loaded``, from ``settings.load``): ``STOP_RESERVE_ROWS`` in all, of those some only for this machine's Stop,
+    and at most so many at once for one paired key, named by ``relayed_for``."""
+    total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
+    return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
+                             reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
+                             reserved_names=STOP_RESERVE_ROWS)
 
 
 def peer_is_engine(pid):
@@ -1246,7 +1294,7 @@ class Composition:
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -1260,6 +1308,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
+    ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
+    ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1310,8 +1360,11 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
                             else f'unavailable: {breaker_unavailable}')
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
-    server = UnixControlServer(directory, with_ping_health(control.handle), admit=admit_peer,
-                               priority=is_stop_request, reserved_connections=STOP_RESERVED_CONNECTIONS)
+    if loaded_settings is None:
+        loaded_settings = settings_file.load(environ)
+    server = control_server(directory, with_ping_health(control.handle), loaded_settings)
+    log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
+                                                         for name in STOP_RESERVE_ROWS))
     def release():
         door.close()  # removes only a token file this door wrote
         for item in (plugins, breaker):

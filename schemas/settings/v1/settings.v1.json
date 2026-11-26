@@ -3,7 +3,7 @@
   "$id": "settings.v1.json",
   "title": "settings.v1: a person's own settings, the file $XDG_CONFIG_HOME/recursion/settings.toml",
   "x-version": "1.0-draft.1",
-  "description": "The shape of the TOML file once it is parsed. One owner-only file of the person's own; the core reads it (recursion_core/settings.py) and nothing of the product writes it. Every setting has a default, so the file and every key in it may be absent. The list of settings is append-only: a later version adds properties and never renames or removes one. A key this version does not declare is reported by the reader (settings_unknown_key) and skipped, so additional properties are allowed here. A value of the wrong type or outside minimum and maximum keeps the default (settings_value_out_of_range). Each leaf's 'default' and 'description' are those of the reader's table. The settings file reader accepts version only as a TOML integer (a whole number such as 1) and rejects a float such as 1.0.",
+  "description": "The shape of the TOML file once it is parsed. One owner-only file of the person's own; the core reads it (recursion_core/settings.py) and nothing of the product writes it. Every setting has a default, so the file and every key in it may be absent. The list of settings is append-only: a later version adds properties and never renames or removes one. A key this version does not declare is reported by the reader (settings_unknown_key) and skipped, so additional properties are allowed here. A value of the wrong type or outside minimum and maximum keeps the default (settings_value_out_of_range). Each leaf's 'default' and 'description' are those of the reader's table. The settings file reader accepts version only as a TOML integer (a whole number such as 1) and rejects a float such as 1.0. Rows that must hold together and do not (daemon.stop_reserved_local plus daemon.stop_reserved_per_peer above daemon.stop_reserved_connections) keep their defaults (settings_values_do_not_fit).",
   "type": "object",
   "required": [
     "version"
@@ -19,6 +19,30 @@
           "type": "boolean",
           "default": true,
           "description": "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."
+        }
+      },
+      "additionalProperties": true
+    },
+    "daemon": {
+      "type": "object",
+      "properties": {
+        "stop_reserved_connections": {
+          "type": "integer",
+          "default": 4,
+          "description": "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none.",
+          "minimum": 0
+        },
+        "stop_reserved_local": {
+          "type": "integer",
+          "default": 2,
+          "description": "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections.",
+          "minimum": 0
+        },
+        "stop_reserved_per_peer": {
+          "type": "integer",
+          "default": 1,
+          "description": "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them.",
+          "minimum": 0
         }
       },
       "additionalProperties": true

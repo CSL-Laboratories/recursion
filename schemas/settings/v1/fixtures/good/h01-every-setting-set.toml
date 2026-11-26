@@ -4,3 +4,9 @@ version = 1
 [plugin_host]
 # The person turned the check off; the reason can stay beside it.
 gil_check = false
+
+[daemon]
+# Six connections kept for Stop: three only for this machine, two at most for one paired key.
+stop_reserved_connections = 6
+stop_reserved_local = 3
+stop_reserved_per_peer = 2

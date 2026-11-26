@@ -27,6 +27,8 @@ The rules this module keeps:
   (``"plugin_host.gil_check" = ...``): it is never a second spelling of a setting. A value of the wrong type
   or outside its floor and ceiling keeps that setting's default, never a clamped value
   (``settings_value_out_of_range``). Each note names the key, the value found and what is allowed.
+  Rows that must hold together (``TOGETHER``) and do not keep their defaults, all of them
+  (``settings_values_do_not_fit``, a warning that names each row, its value and the rule).
 * SHOWN. ``python -m recursion_core.settings`` prints the file path and the values a daemon started
   from this environment would take, with their defaults, sources and any notes. It takes no argument
   and writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
@@ -58,6 +60,7 @@ UNREADABLE = "settings_unreadable"
 UNKNOWN_KEY = "settings_unknown_key"
 OUT_OF_RANGE = "settings_value_out_of_range"
 NOT_READ_HERE = "settings_not_read_on_this_system"
+DO_NOT_FIT = "settings_values_do_not_fit"
 WARNED = "warning: "  # what begins the line of a note that warns, in the start log and in the command
 EXIT_WARNED = 1      # the command's end when a note warns: a key, a table or the whole file skipped (2: usage)
 
@@ -79,8 +82,24 @@ class Setting:
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+    Setting("daemon.stop_reserved_connections", int, 4,
+            "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none.", floor=0),
+    Setting("daemon.stop_reserved_local", int, 2,
+            "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it "
+            "may be at most daemon.stop_reserved_connections.", floor=0),
+    Setting("daemon.stop_reserved_per_peer", int, 1,
+            "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
+            "them.", floor=0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
+# Rows whose values must hold together: the names, the test of their values, and the rule a note says. Values that
+# fail it are not used: each of those rows keeps its default.
+TOGETHER = (
+    (("daemon.stop_reserved_connections", "daemon.stop_reserved_local", "daemon.stop_reserved_per_peer"),
+     lambda total, local, per_peer: local + per_peer <= total,
+     "{1} plus {2} may be at most {0}, so that the share kept for this machine and one paired key's share both "
+     "fit"),
+)
 
 
 @dataclass(frozen=True)
@@ -267,6 +286,19 @@ def load(environ) -> Loaded:
                                             f"the default {_shown(row.default)} stays in force"))
         else:
             values[name] = Value(name, found, row.default, SOURCE_FILE)
+    for names, holds, rule in TOGETHER:
+        if not all(name in values for name in names) or all(values[n].source == SOURCE_DEFAULT for n in names):
+            continue
+        found = [values[n].value for n in names]
+        if holds(*found):
+            continue
+        shown = ", ".join(f"{n} = {_shown(v)}" for n, v in zip(names, found))
+        defaults = [_shown(DECLARED[n].default) for n in names]
+        notes.append(Note(DO_NOT_FIT, f"{shown} do not fit together: {rule.format(*names)}; the defaults "
+                                      f"{', '.join(defaults[:-1])} and {defaults[-1]} stay in force; change the "
+                                      "file so that they fit", warns=True))
+        for n in names:
+            values[n] = Value(n, DECLARED[n].default, DECLARED[n].default, SOURCE_DEFAULT)
     return Loaded(str(path), MappingProxyType(values), tuple(notes))
 
 

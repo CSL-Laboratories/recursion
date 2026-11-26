@@ -8,6 +8,9 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
+| `daemon.stop_reserved_connections` | integer, 0 or more | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none. |
+| `daemon.stop_reserved_local` | integer, 0 or more | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. |
+| `daemon.stop_reserved_per_peer` | integer, 0 or more | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. |
 
 ## What holds for the file
 
@@ -20,6 +23,9 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 - A key the reader does not know is skipped and reported (`settings_unknown_key`); the others are read.
 - A value of the wrong type or outside its range keeps the default (`settings_value_out_of_range`); a
   value is never clamped.
+- Rows that must hold together and do not keep their defaults, all of them, with a warning that names each
+  row, its value and the rule (`settings_values_do_not_fit`): `daemon.stop_reserved_local` plus
+  `daemon.stop_reserved_per_peer` may be at most `daemon.stop_reserved_connections`.
 - On a system without an owner check (Windows) no file is read (`settings_not_read_on_this_system`).
 - `python -m recursion_core.settings` shows each setting, its value in force, its default and its source,
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.

@@ -110,7 +110,10 @@ class TheFileAndItsDefaults(_Folder):
         self.assertIs(loaded["plugin_host.gil_check"], False)
         self.assertEqual(settings.SOURCE_FILE, loaded.values["plugin_host.gil_check"].source)
         self.assertEqual([], self.codes(loaded))
-        self.assertEqual(["plugin_host.gil_check = false (default true; source: settings file)"],
+        self.assertEqual(["plugin_host.gil_check = false (default true; source: settings file)",
+                          "daemon.stop_reserved_connections = 4 (default 4; source: default)",
+                          "daemon.stop_reserved_local = 2 (default 2; source: default)",
+                          "daemon.stop_reserved_per_peer = 1 (default 1; source: default)"],
                          settings.lines(loaded))
 
     def test_a_dotted_key_is_the_same_setting(self) -> None:
@@ -347,7 +350,10 @@ class OwnerOnlyAndWrongFiles(_Folder):
                 self.put(text)
                 loaded = settings.load(self.environ)
                 self.assert_default(loaded, settings.UNKNOWN_KEY)  # one note, for a whole table too
-                self.assertEqual([f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
+                self.assertEqual(["daemon.stop_reserved_connections = 4 (default 4; source: default)",
+                                  "daemon.stop_reserved_local = 2 (default 2; source: default)",
+                                  "daemon.stop_reserved_per_peer = 1 (default 1; source: default)",
+                                  f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
 
     def test_the_command_ends_non_zero_when_a_key_or_table_was_skipped(self) -> None:
         for case, (text, _) in UNKNOWN.items():
@@ -370,7 +376,10 @@ class OwnerOnlyAndWrongFiles(_Folder):
             with self.subTest(case=self.put_broken(case)):
                 loaded = settings.load(self.environ)
                 self.assert_default(loaded, settings.UNREADABLE)
-                self.assertEqual([f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
+                self.assertEqual(["daemon.stop_reserved_connections = 4 (default 4; source: default)",
+                                  "daemon.stop_reserved_local = 2 (default 2; source: default)",
+                                  "daemon.stop_reserved_per_peer = 1 (default 1; source: default)",
+                                  f"warning: note {loaded.notes[0]}"], settings.lines(loaded)[1:])
 
     def test_the_command_ends_non_zero_for_a_file_that_cannot_be_read_as_a_whole(self) -> None:
         for case in BROKEN:

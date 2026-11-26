@@ -13,8 +13,9 @@
 2. A stand-in engine is started by the product's own spawn function (recursion_core.child_env.launch),
    with the environment the product's environment builder (build_child_env) makes for a route whose base
    address the person configured: a listener of the test on the loopback address. The product itself
-   opens no connection; the only web address in the environment it hands the engine is that one, and the
-   stand-in engine reaches exactly it. The engine is NOT started as the daemon starts one: the daemon's
+   opens no connection; the test starts from an environment that holds only PATH, so the only web address
+   in the environment the product hands the engine is that one (a proxy set in the environment it starts
+   from is handed on as it is: EngineEnvironmentAddressTests), and the stand-in engine reaches exactly it. The engine is NOT started as the daemon starts one: the daemon's
    launcher (a transient systemd-run --user unit, core/recursion_core/daemon/launcher.py) is not run by
    this test, and it hands an engine no base address at all (it refuses an environment that names one),
    so what an engine started by the daemon reaches is the engine's own traffic (see NOT_COVERED).
@@ -29,9 +30,12 @@ is refused here, and the static proof refuses the modules); what the operating s
 Nothing leaves this machine: every address in this file is a loopback address or a path inside a
 temporary folder the test made. The idle time is a setting: RECURSION_PROOF_IDLE_SECONDS (shipped
 first value below). Run by itself: python3 core/tests/test_no_call_home_runtime.py
-PROVEN (run-time) is printed only when both scenarios (1 and 2 above) ran and passed in that very run,
-read by name from the result. A run that names tests after the command (a class or a test) runs only
-those: it prints NOT PROVEN, names the scenario that did not run, and exits with status 1.
+PROVEN (run-time) is printed only by a run of the whole file in which every test of the file ran and
+passed, read by name from the result against the file's own list of tests: the two scenarios (1 and 2
+above) and the tests that check that the judge and the hook refuse what they should. A run narrowed in
+any way (test names or a -k pattern after the command) prints NOT PROVEN, says how many of the file's
+tests did not run and names a scenario that did not run; it exits with status 0 when every test it ran
+passed, and with status 1 when a test failed or no test ran.
 Run so, it runs nothing when the static scan finds a file or folder under core/ that the interpreter may
 import in place of a module (it prints NOT PROVEN and names it): the tests folder is not scanned, and the
 interpreter puts it first on the import path of a script, so it is taken off that path before anything
@@ -872,13 +876,20 @@ class ReadmeWordsTests(unittest.TestCase):
         for claim in ("a later change that adds a call home, a module or a refused construct goes red",
                       "names every program that is not Python",
                       "with an engine configured it reaches only the address a person configured",
-                      "the whole test suite can also be run once"):
+                      "the whole test suite can also be run once",
+                      "names the part that did not run, and exits with status 1",
+                      "1 ended with a failure on 3.12 and 19 on 3.14t",
+                      "the daemon's own launcher puts none",
+                      "is handed only that web address"):
             with self.subTest(claim=claim):
                 self.assertNotIn(claim, section)
         # What replaced them: the engine scenario goes through the product's spawn, not the daemon's launch.
         for words in ("does not start the engine as the daemon does", "hands an engine no base address",
                       "That is not the way the daemon starts an engine",
-                      "prints PROVEN (run-time) only when both", "ends with a status other than 0",
+                      "prints PROVEN (run-time) only after a run of the whole file",
+                      "A run narrowed in any way", "ends with a status other than 0",
+                      "because a test library was not installed on the machine of that run",
+                      "until it has run with those libraries installed it is not proven",
                       "every test file the hosted gate runs", "read from that file when the command runs"):
             with self.subTest(words=words):
                 self.assertIn(words, section)
@@ -1070,11 +1081,11 @@ class ProofWordsTests(unittest.TestCase):
     def _proven_lines(self, text):
         return [line for line in text.splitlines() if line.startswith("PROVEN")]
 
-    def test_a_run_that_names_some_tests_prints_no_proven_line_and_exits_1(self):
+    def test_a_run_that_names_some_tests_prints_no_proven_line(self):
         # unittest.main takes test names: a run of JudgeTests ran neither scenario and printed PROVEN.
         run = self._run_file("JudgeTests")
         words = " ".join(run.stdout.split())
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
         self.assertIn("NOT PROVEN (run-time)", run.stdout)
         self.assertIn("the idle daemon scenario did not run", words)
@@ -1085,7 +1096,7 @@ class ProofWordsTests(unittest.TestCase):
     def test_a_run_of_one_scenario_names_the_other_and_is_not_proven(self):
         run = self._run_file("ConfiguredEngineTests")
         words = " ".join(run.stdout.split())
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
         self.assertIn("the idle daemon scenario did not run", words)
         self.assertNotIn("the configured engine scenario did not", words)
@@ -1097,25 +1108,68 @@ class ProofWordsTests(unittest.TestCase):
 
     def test_the_words_follow_what_ran_and_passed_by_name(self):
         both = [name for _label, name in SCENARIOS]
-        proven, words = _proof(self._fake(passed=both))
+        proven, words = _proof(self._fake(passed=both), whole=both)
         self.assertTrue(proven)
         self.assertTrue(words.startswith("PROVEN (run-time):"), words)
         for passed, why in ((both[1:], "the idle daemon scenario did not run"),
                             (both[:1], "the configured engine scenario did not run")):
-            proven, words = _proof(self._fake(passed=passed))
+            proven, words = _proof(self._fake(passed=passed), whole=both)
             self.assertFalse(proven)
             self.assertIn(why, words)
             self.assertTrue(words.startswith("NOT PROVEN (run-time):"), words)
-        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1], skipped=both[:1]))
+        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1], skipped=both[:1]), whole=both)
         self.assertFalse(proven)
         self.assertIn("the idle daemon scenario was skipped", words)
-        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1]))
+        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1]), whole=both)
         self.assertFalse(proven)
         self.assertIn("the idle daemon scenario ran and did not pass", words)
         # Both passed, and some other test failed: not proven either.
-        proven, words = _proof(self._fake(passed=both, ok=False))
+        proven, words = _proof(self._fake(passed=both, ok=False), whole=both)
         self.assertFalse(proven)
         self.assertIn("a test failed", words)
+
+    def test_both_scenarios_passed_without_the_judge_tests_is_not_proven(self):
+        both = [name for _label, name in SCENARIOS]
+        whole = _every_test()
+        self.assertTrue(set(both) < whole)
+        proven, words = _proof(self._fake(passed=both))
+        self.assertFalse(proven)
+        self.assertTrue(words.startswith("NOT PROVEN (run-time):"), words)
+        self.assertIn(f"{len(whole) - 2} of the {len(whole)} tests of this file did not run", words)
+        self.assertIn("the tests that check that the judge and the hook refuse what they should", words)
+        proven, words = _proof(self._fake(passed=whole))
+        self.assertTrue(proven, words)
+        proven, words = _proof(self._fake(passed=whole - {both[0]}, ran=whole, skipped={both[0]}))
+        self.assertFalse(proven)
+        other = sorted(whole - set(both))[0]
+        proven, words = _proof(self._fake(passed=whole - {other}, ran=whole, skipped={other}))
+        self.assertFalse(proven)
+        self.assertIn("were skipped in this run", words)
+
+    def test_every_way_of_narrowing_the_run_prints_no_proven_line(self):
+        # Naming both scenario classes, both scenario tests, or selecting both by a pattern once printed PROVEN
+        # and exited 0 without the tests of the judge. The idle time is shortened for these runs only.
+        idle, engine = (name for _label, name in SCENARIOS)
+        env = {**os.environ, "RECURSION_PROOF_IDLE_SECONDS": os.environ.get("RECURSION_PROOF_NARROWED_IDLE_SECONDS",
+                                                                             "0.5")}
+        for selectors in ((idle.split(".")[0], engine.split(".")[0]), (idle, engine),
+                          ("-k", idle.split(".")[1], "-k", engine.split(".")[1])):
+            with self.subTest(selectors=selectors):
+                run = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), *selectors],
+                                     capture_output=True, text=True, timeout=START_SECONDS * 4, cwd=str(ROOT),
+                                     env=env)
+                words = " ".join(run.stdout.split())
+                self.assertEqual(self._proven_lines(run.stdout), [], run.stdout + run.stderr)
+                self.assertIn("NOT PROVEN (run-time):", words)
+                self.assertIn("tests of this file did not run in this run", words)
+                self.assertIn("the tests that check that the judge and the hook refuse what they should", words)
+                self.assertNotIn("scenario did not run", words)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_a_run_in_which_no_test_ran_ends_with_status_1(self):
+        run = self._run_file("-k", "no_test_has_this_name")
+        self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
 
     def test_the_two_scenarios_are_tests_of_this_file(self):
         for _label, name in SCENARIOS:
@@ -1143,6 +1197,99 @@ class LauncherHandsNoAddressTests(unittest.TestCase):
             self.assertEqual(caught.exception.detail, "child_env:ANTHROPIC_BASE_URL:not_carried_by_policy")
             env = made.child_environment({"PATH": "/usr/bin:/bin"})
             self.assertEqual([k for k in env.to_dict() if "URL" in k.upper()], [])
+
+
+@unittest.skipUnless(DAEMON_RUNS_HERE, "the daemon's launcher runs only on Linux CPython")
+class EngineEnvironmentAddressTests(unittest.TestCase):
+    """What the README says about the addresses in an engine's environment rests on this. Every name the
+    environment builder or the daemon's launcher can put into an engine's environment is tried with an address
+    as its value: by what the code does with it, not by a word in its name."""
+
+    ADDRESS = "http://127.0.0.1:9"
+    NOT_ADDRESS = "no address here"
+    # The names the product reads as an address and hands on from the person's own environment as they are.
+    PROXY_NAMES = {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"}
+    # Names handed on as the person set them, whatever their text; the product reads none as an address.
+    TEXT_NAMES = {"APPDATA", "COMSPEC", "LANG", "LC_ALL", "LC_CTYPE", "LOCALAPPDATA", "LOGNAME", "NO_PROXY",
+                  "PATHEXT", "SYSTEMROOT", "TERM", "TZ", "USER", "USERPROFILE", "no_proxy"}
+    TEXT_ALSO = {("claude_code", "builder"): {"CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN"},
+                 ("claude_code", "launcher"): {"CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_OAUTH_TOKEN",
+                                               "ANTHROPIC_API_KEY"},
+                 ("codex", "builder"): set(), ("codex", "launcher"): {"CODEX_API_KEY"}}
+
+    def setUp(self):
+        from unittest import mock
+
+        from recursion_core.child_env import policy
+        from recursion_core.daemon import launcher
+        from recursion_core.routes import contract as c
+        self.policy = policy
+        made = tempfile.TemporaryDirectory(prefix="rc-proof-")
+        self.addCleanup(made.cleanup)
+        self.tmp = Path(made.name)
+        os.chmod(self.tmp, 0o700)
+        self.home = self.tmp / "home"
+        self.home.mkdir(mode=0o700)
+
+        def builder(engine, parent, route=None, mode="subscription"):
+            try:
+                return policy.build_child_env(engine, home=str(self.home), auth_mode=mode, route=route,
+                                              parent=parent).to_dict()
+            except policy.EnvRefused:
+                return None
+
+        def launch(engine, parent, route=None, mode=None):
+            try:
+                return launcher.ProductionLauncher(engine, mock.Mock(), mock.Mock(), self.tmp).child_environment(
+                    parent).to_dict()
+            except c.RouteError:
+                return None
+
+        self.paths = {"builder": builder, "launcher": launch}
+
+    def _names(self, profile):
+        return sorted(set(profile.allowed) | set(profile.passthrough) | set(profile.scrub))
+
+    def test_every_name_that_can_carry_an_address_is_named(self):
+        for engine, profile in self.policy.ENGINE_PROFILES.items():
+            for path, build in self.paths.items():
+                checked, text = set(), set()
+                for name in self._names(profile):
+                    env = build(engine, {name: self.ADDRESS})
+                    if env is None or env.get(name) != self.ADDRESS:
+                        continue
+                    other = build(engine, {name: self.NOT_ADDRESS})
+                    (text if other is not None and other.get(name) == self.NOT_ADDRESS else checked).add(name)
+                with self.subTest(engine=engine, path=path):
+                    self.assertEqual(checked, self.PROXY_NAMES)
+                    self.assertEqual(text, self.TEXT_NAMES | self.TEXT_ALSO[(engine, path)])
+
+    def test_the_product_adds_no_address_of_its_own_but_the_configured_base_address(self):
+        for engine in self.policy.ENGINE_PROFILES:
+            for path, build in self.paths.items():
+                env = build(engine, {"PATH": "/usr/bin:/bin"})
+                with self.subTest(engine=engine, path=path):
+                    self.assertIsNotNone(env)
+                    self.assertEqual([k for k, v in env.items() if "://" in v], [])
+        route = self.policy.ChildRoute(api_key="sk-test-FAKE", base_url=self.ADDRESS)
+        env = self.paths["builder"]("claude_code", {"PATH": "/usr/bin:/bin"}, route, "api_key")
+        self.assertEqual([k for k, v in env.items() if "://" in v], ["ANTHROPIC_BASE_URL"])
+
+    def test_a_proxy_the_person_set_is_handed_on_as_it_is(self):
+        for path, build in self.paths.items():
+            for name in sorted(self.PROXY_NAMES):
+                with self.subTest(path=path, name=name):
+                    env = build("claude_code", {"PATH": "/usr/bin:/bin", name: self.ADDRESS})
+                    self.assertEqual([k for k, v in env.items() if "://" in v], [name])
+
+    def test_the_readme_names_the_proxy_variables(self):
+        section = " ".join(ReadmeWordsTests._section(self).split())
+        for words in ("`HTTP_PROXY`", "`HTTPS_PROXY`", "`ALL_PROXY`", "`NO_PROXY`",
+                      "puts no address of its own into an engine's environment",
+                      "is handed on to the engine as you set it"):
+            with self.subTest(words=words):
+                self.assertIn(words, section)
+        self.assertEqual({n.upper() for n in self.PROXY_NAMES}, {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"})
 
 
 SCENARIOS = (
@@ -1181,12 +1328,41 @@ class _Runner(unittest.TextTestRunner):
     resultclass = _Result
 
 
-def _proof(result):
-    """(proven, words): PROVEN only when both scenario tests ran and passed in this very run, read by name from
-    the result and not from what the run was asked to select."""
+def _every_test():
+    """Every test of this file by name, read from the file itself with a loader of its own: not from what the
+    run was asked to select."""
+    names = set()
+
+    def walk(suite):
+        for test in suite:
+            if isinstance(test, unittest.TestSuite):
+                walk(test)
+            else:
+                names.add(_name(test))
+
+    walk(unittest.TestLoader().loadTestsFromModule(sys.modules[__name__]))
+    return names
+
+
+JUDGE_CLASSES = ("JudgeTests", "SuiteHookTests")
+
+
+def _proof(result, whole=None):
+    """(proven, words): PROVEN only when every test of this file (``whole``, read from the file when not given)
+    ran and passed in this very run, the two scenarios among them, read by name from the result and not from
+    what the run was asked to select."""
+    whole = _every_test() if whole is None else set(whole)
     passed = getattr(result, "passed", set())
     ran = getattr(result, "ran", set())
     skipped = getattr(result, "skipped_names", set())
+    not_run = sorted(whole - ran)
+    narrowed = ""
+    if not_run:
+        judge = [n for n in not_run if n.split(".")[0] in JUDGE_CLASSES]
+        narrowed = (f" {len(not_run)} of the {len(whole)} tests of this file did not run in this run (it was "
+                    "narrowed by test names or a pattern after the command)"
+                    + (", among them the tests that check that the judge and the hook refuse what they should"
+                       if judge else "") + ".")
     missing = []
     for label, name in SCENARIOS:
         if name in passed:
@@ -1197,10 +1373,17 @@ def _proof(result):
             missing.append(f"{label} ran and did not pass")
         else:
             missing.append(f"{label} did not run")
+    tail = (" PROVEN is printed only by a run of the whole file in which every test of it, both scenarios "
+            "included, ran and passed. To run it: " + RUN_BOTH + " (no test name or pattern after it); read above "
+            "for the tests that did run.")
     if missing:
-        return False, ("NOT PROVEN (run-time): " + "; ".join(missing) + ". PROVEN is printed only when both "
-                       "scenarios ran and passed in the same run. To run both: " + RUN_BOTH +
-                       " (no test name after it); read above for the tests that did run.")
+        return False, "NOT PROVEN (run-time): " + "; ".join(missing) + "." + narrowed + tail
+    if not_run:
+        return False, "NOT PROVEN (run-time):" + narrowed + tail
+    other = sorted(whole & skipped)
+    if other:
+        return False, (f"NOT PROVEN (run-time): {len(other)} test(s) of this file were skipped in this run "
+                       f"({', '.join(other)})." + tail)
     if not result.wasSuccessful():
         return False, "NOT PROVEN (run-time): a test failed; read above."
     return True, ("PROVEN (run-time): the idle daemon reached no address and looked up no name; an engine started by "
@@ -1245,4 +1428,7 @@ if __name__ == "__main__":
         raise SystemExit(1)
     program = unittest.main(exit=False, testRunner=_Runner)
     proven = _report(program.result)
-    raise SystemExit(0 if proven and program.result.wasSuccessful() else 1)
+    narrowed = bool(_every_test() - program.result.ran)
+    ok = program.result.wasSuccessful() and program.result.testsRun > 0
+    # The whole file: status 0 only when PROVEN. A narrowed run: the status of the tests it ran (never PROVEN).
+    raise SystemExit(0 if ok and (proven or narrowed) else 1)

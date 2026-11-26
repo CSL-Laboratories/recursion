@@ -115,6 +115,10 @@ INSTALL_NOT_READ = ('install.json was not read: the install directory %s %s; so 
 # Said once by the run itself, at the daemon's start and in its status, while install.json is not read for its directory.
 INSTALL_UNREAD_RUN = ('install.json was not read, so no plugin was loaded: the install directory %s %s; %s, then '
                       'restart the daemon')
+# The row of the install directory when what stands at its path is not a folder (a file, a FIFO, a link to no
+# folder): it was looked at with lstat only, so it is named and never opened.
+NOT_A_FOLDER = ('it is not a folder, so it was not opened, no install.json and no plugin was read from it, and no '
+                'plugin is loaded while it is so; move it away (or remove it) and ')
 # The modes a repair command can change. Any other finding (a link, another owner, not a directory) gets words only.
 _MODE_ONLY = frozenset({'group-writable', 'other-writable'})
 _UNREAD = object()
@@ -453,16 +457,19 @@ class PluginHost:
         refusal = self._directory_refusal(self._config) if os.path.lexists(self._config) else None
         if refusal is not None:
             self._say_install_unread(refusal)
-        if self._config.is_dir():
-            if refusal is not None:
-                self.records.append({'source': str(self._config), 'plugin_id': None, 'state': 'refused',
-                                     'code': 'plugin_directory_untrusted',
-                                     'detail': 'install directory %s %s; neither its install.json nor any plugin '
-                                     'in it was read, and no plugin is loaded while it is so; %s, then restart the '
-                                     'daemon' % (self._config, refusal.detail, _repair(self._config, refusal.detail)),
-                                     'findings': []})
+        if refusal is not None:
+            # Whatever stands there gets its one row, a folder or not: lstat looked at it, nothing opened it.
+            if self._config.is_dir():
+                words = 'neither its install.json nor any plugin in it was read, and no plugin is loaded while it is so; '
             else:
-                found += sorted(p for p in self._config.iterdir() if p.is_dir() or p.is_symlink())
+                words = NOT_A_FOLDER
+            self.records.append({'source': str(self._config), 'plugin_id': None, 'state': 'refused',
+                                 'code': 'plugin_directory_untrusted',
+                                 'detail': 'install directory %s %s; %s%s, then restart the daemon'
+                                 % (self._config, refusal.detail, words, _repair(self._config, refusal.detail)),
+                                 'findings': []})
+        elif self._config.is_dir():
+            found += sorted(p for p in self._config.iterdir() if p.is_dir() or p.is_symlink())
         return found + [Path(p) for p in plugin_dirs]
 
     def _say_install_unread(self, refusal):

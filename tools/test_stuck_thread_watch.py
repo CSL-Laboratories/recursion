@@ -3995,21 +3995,37 @@ OWN_FORMS = [
 ]
 
 
+SHAPED_WORDS = ["word", "(no", "failure).", "'ABC'", "a.b-c_d", "x" * 30, "<hidden>", "<12-characters-hidden>",
+                *OWN_FORMS]
+SHAPELESS_WORDS = [
+    "x" * 31, "a:b", "a@b", "a/b", "a\\b", "a%b", "a&b", "a#b", "a=b", "a?b", "-a", "a\x1fb", "\u0444", "a\u200bb",
+    "<hidden", "<-characters-hidden>", "zzuser:zzpass42", "zzuser@zzpass42", "https://zzuser@github.com/x",
+    "https://zzuser:zzpass42@github.com/x", "https://zzuser:zzpass42@api.github.com/x",
+    "https://github.com/x?page=1", "https://api.github.com/x?page=1&zztok42", "https://api.github.com/x?zztok42",
+    "https://linear.app/x#discussion_r1", "https://h.example/x", "http://github.com/x", "https://github.com:443/x",
+    "https://api.linear.app/other", "https://github.com//x", "https://github.com/" + "x" * 31,
+    "https://api.github.com/x?page=" + "1" * 31,
+]
+
+
 class LastGateTests(unittest.TestCase):
     """What leaves the script is decided by the shape of what is shown."""
 
     def test_the_property_knows_its_shapes(self) -> None:
-        for word in ["word", "(no", "failure).", "'ABC'", "a.b-c_d", "x" * 30, "<hidden>", "<12-characters-hidden>",
-                     *OWN_FORMS]:
+        for word in SHAPED_WORDS:
             with self.subTest(word=word):
                 self.assertEqual(property_breakers(word), [])
-        for word in ["x" * 31, "a:b", "a@b", "a/b", "a\\b", "a%b", "a&b", "a#b", "a=b", "a?b", "-a", "a\x1fb",
-                     "\u0444", "a\u200bb", "<hidden", "<-characters-hidden>", "https://zzuser@github.com/x",
-                     "https://github.com/x?page=1", "https://api.github.com/x?page=1&zztok42",
-                     "https://linear.app/x#discussion_r1", "https://h.example/x", "http://github.com/x",
-                     "https://api.linear.app/other", "https://github.com//x", "https://github.com/" + "x" * 31]:
+        for word in SHAPELESS_WORDS:
             with self.subTest(word=word):
                 self.assertEqual(property_breakers(word), [word])
+
+    def test_the_gate_alone_agrees_with_the_property_word_by_word(self) -> None:
+        for word in SHAPED_WORDS:
+            with self.subTest(word=word):
+                self.assertEqual(mod.last_gate(word), word)
+        for word in SHAPELESS_WORDS:
+            with self.subTest(word=word):
+                self.assertEqual(mod.last_gate(word), f"<{len(word)}-characters-hidden>")
 
     def test_the_bound_and_the_forms(self) -> None:
         self.assertEqual(mod.SHOWN_WORD_LIMIT, SHOWN_WORD_BOUND)

@@ -73,9 +73,9 @@ reason = "The audit does not look at which file of an allowed name ran; the test
 [[gap]]
 id = "G16"
 proof = "run-time"
-words = "a process of the run (the command itself or a child) that switches the hook off or writes its own events file"
+words = "a process of the run (the command itself or a child) that switches the hook off or writes its own events file, a load of the hook written by hand for a process that did not load it among them"
 example = "sitecustomize._watched set to nothing in a child; the command's own process pointing sitecustomize._out at nothing before it connects; an empty events file written for the child's own number"
-reason = "The hook is Python code inside each process of the run, the command's own process included, so code that runs there can undo it. This is code that hides from the hook by its nature: only the static proof, where it reads that code, or a net outside the process can see it."
+reason = "The hook is Python code inside each process of the run, the command's own process included, so code that runs there can undo it. This is code that hides from the hook by its nature: only the static proof, where it reads that code, or a net outside the process can see it. A process-number space, a /proc or a clock of its own, made by code that runs without the hook (by a direct call to the operating system, or by a program it starts unseen), does not pass by itself: the hook reads an identity only where /proc shows its own space and writes what /proc shows it, so a load in such a space carries no start time and is named; a load written by hand needs no such space."
 
 [[gap]]
 id = "G17"

@@ -154,9 +154,21 @@ What is proven, and what is not:
   number and start time of the process it made at once, before that process can be waited for (the
   hook's wrapper of `_posixsubprocess.fork_exec`, which `subprocess` and `multiprocessing` call, and its
   wrappers of `os.posix_spawn` and `os.posix_spawnp` record them; a forked child records its own), and a
-  load of the hook is matched to a start only when the load's own number and start time (which two
-  processes of one run cannot share, and which an `os.exec` keeps) are the recorded ones and, for a
-  Python start, its command line is the start's. So the run matches the Python starts the hook saw (a
+  load of the hook is matched to a start only when the load's own number and start time (which an
+  `os.exec` keeps; the start time is counted in hundredths of a second, so two processes share both
+  only when a number is given again within one such tick, which takes a process that may set the
+  number given next: root of its process-number space, in a space made for it or as root of this
+  machine) are the recorded ones and, for a Python start, its command line is the start's. A number
+  and a start time are read only where `/proc` shows the reading process's own process-number space
+  (the link `/proc/self` names its own number) and from a file of that `/proc`, and each load writes
+  what `/proc` shows it (the device of `/proc` and the links of its process-number space and its
+  clock), which the audit compares with what `/proc` shows the audit: a load in a process-number space
+  other than the one `/proc` shows, or in a space, a clock or a `/proc` other than the audit's,
+  carries no start time and is named, and the run is NOT PROVEN; the audit runs nothing where `/proc`
+  does not show its own process-number space. An option of `unshare` that makes a process-number
+  space, a `/proc` or a clock of its own, or changes the root folder (`-p`, `--pid`,
+  `--mount-proc`, `-T`, `--time`, `--monotonic`, `--boottime`, `-R`, `--root`), is refused by its
+  option, named with its reason; a network space alone (`unshare -U -r -n`) is allowed. So the run matches the Python starts the hook saw (a
   start through `_posixsubprocess.fork_exec`, the way `multiprocessing` starts a child, included, and an
   `os.exec` into Python, whose new program loads the hook anew in the same process), the command (whose
   number and start time this audit reads when it starts it) when it is a Python program or its process
@@ -184,7 +196,8 @@ What is proven, and what is not:
     network by itself (an automount such as `/net` on macOS, or a Windows network path).
   - past the whole-suite run: a program row allows a name, not a file (a test's script named
     `sleep`); a process of the run (the command itself or a child) that switches the hook off or
-    writes its own events file; what a unit started by systemd-run runs; the program row claude
+    writes its own events file, a load of the hook written by hand for a process that did not load it
+    among them; what a unit started by systemd-run runs; the program row claude
     allows the name of a real engine program; an interpreter started by a program that is neither
     Python nor a launcher (the system's program loader copied under an allowed name); a process that
     was running before the run began, or outside the run's processes, that the run asks to act; and

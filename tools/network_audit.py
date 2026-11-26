@@ -14,8 +14,14 @@ judged as a start of this audit, by the rules of a start the hook sees. A Python
 (the command's included) and that is started with -I, -S, -E or a cleared environment does not load the
 hook, and is refused. The run matches each process to a load of the hook in that same process, never by a sum and
 never by its parent and its command line alone: each load carries its process's identity (its number and its start
-time, which two processes of one run cannot share and which an os.exec keeps), its parent's identity and its own
-command line. For each start the hook sees, the starting process reads the identity of the process it made at once,
+time, counted in hundredths of a second, which an os.exec keeps; two processes share both only when a number is given
+again within one such tick, which takes a process that may set the number given next, root of its process-number
+space), its parent's identity and its own command line, read only where /proc shows the process's own
+process-number space (the link /proc/self names os.getpid()) and from a file of that /proc, and what /proc shows it
+(the device of /proc and the links of its process-number space and its clock), which the audit compares with what
+/proc shows the audit: a load in a process-number space other than the one /proc shows, or in a space, a clock or a
+/proc other than the audit's, carries no start time and is named. The audit runs nothing where /proc does not show
+its own process-number space. For each start the hook sees, the starting process reads the identity of the process it made at once,
 before that process can be waited for (the hook's wrappers of _posixsubprocess.fork_exec, which subprocess and
 multiprocessing call, and of os.posix_spawn and os.posix_spawnp record it; a forked child records its own); a load
 is matched to a start only when the load's identity is the one recorded and, for a Python start, its command line
@@ -41,8 +47,10 @@ not Python is not watched at all: the report names each one whose start it sees,
 each must be allowed by name (--allow-program, or the list file for the suite); a program that starts
 another (a [[launcher]] row: env, unshare) is judged by the program it starts; an option of it that is not
 exactly one of its row's option words, or a start with more arguments than the hook looks at
-(RECURSION_AUDIT_MAX_ARGS), is refused. Exit status 1 when an address that is not local was reached or
-looked up, a program not allowed was started, a foreign-function module was loaded, the counts differ, or no
+(RECURSION_AUDIT_MAX_ARGS), is refused, and so is an option its row refuses by name (an option of unshare that
+makes a process-number space, a /proc or a clock of its own, or changes the root folder), named with its reason.
+Exit status 1 when an address that is not local was reached or looked up, a program not allowed was started, a
+foreign-function module was loaded, a Python start or a load of the hook was not matched to the other, or no
 process was seen at all (a hook that saw nothing is a broken hook), or the command itself ended with a
 status other than 0 (what it did not run was not watched).
 
@@ -758,12 +766,13 @@ def account(procs, me, command, own_argvs, allowed_programs=(), launchers=None, 
     identity), the command by the load whose identity is command (read by this audit when it started it), and a
     forked child by its fork from a hooked process. A start whose process's identity was not recorded is matched to
     no load. A sub-interpreter loads the hook inside a process that is accounted for already: it is not a process.
-    Returns (problems, Python starts seen, loads of the hook, 1 when the command is accounted for, sub-interpreters).
+    Returns (problems, Python starts seen, loads of the hook, 1 when the command is accounted for, sub-interpreters,
+    loads in a process that a start of a program that is not Python made and that became Python by an exec).
     """
     launchers = load_launchers(ROOT) if launchers is None else launchers
     problems, births, unhooked, waiting, made = [], [], {}, [], {}
     other = object()  # in made: a process made by a start of a program that is not Python (it may exec into Python)
-    starts = loads = subs = 0
+    starts = loads = subs = via = 0
     hooked = {who for who, p in procs.items() if p["fork"] is not None or any(k == "load" for k, _ in p["seq"])}
     for who, p in sorted(procs.items(), key=lambda kv: (kv[0][0], kv[0][1] if kv[0][1] is not None else -1)):
         subs += p["subs"]
@@ -870,6 +879,7 @@ def account(procs, me, command, own_argvs, allowed_programs=(), launchers=None, 
             continue
         hit = made.pop(who, None)
         if hit is other:
+            via += 1  # no Python start is counted for it: the two numbers the PROVEN line prints can differ by these
             continue  # a program that is not Python, started as this very process, became this Python program by an exec
         if hit is not None:
             if hit[0] == key:
@@ -915,7 +925,7 @@ def account(procs, me, command, own_argvs, allowed_programs=(), launchers=None, 
         problems.append(f"{os.getpid()} (this audit, starting the command): started the Python program {name!r} "
                         f"({_words(own_argvs[0])}), whose process did not load the audit hook: what it ran is not "
                         f"watched")
-    return problems, starts, loads, own, subs
+    return problems, starts, loads, own, subs, via
 
 
 def _hook_reads():
@@ -1169,7 +1179,7 @@ def main(argv=None):
         # (number and start time) that its starting process read when it made it, and by its command line. A start
         # whose process's identity was not read, a process without a load of its own, and a load that no start
         # accounts for are each named: a sum that balances is no proof, nor are a parent and a command line.
-        matched, starts, loads, own_count, subs = account(
+        matched, starts, loads, own_count, subs, via = account(
             read_processes(events_dir, space), me, started, own_argvs, allowed, launchers,
             own_refused=any("does not load the audit hook" in line for line in own))
         problems.extend(matched)
@@ -1206,8 +1216,8 @@ def main(argv=None):
         return 1
     if problems:
         print(f"NOT PROVEN: {len(problems)} problem(s): a reach of an address that is not on this machine, "
-              f"a program that is not watched and not allowed, a foreign-function call, or Python starts and "
-              f"loads of the hook that differ; each is named above.")
+              f"a program that is not watched and not allowed, a foreign-function call, or a Python start or a load "
+              f"of the hook that the run could not match to the other; each is named above.")
         note = whole_suite_note(problems) if suite else None
         if note:
             print(note)
@@ -1216,11 +1226,12 @@ def main(argv=None):
         return 1
     print(f"PROVEN: every address reached or looked up by a process that loaded the hook was a door on this "
           f"machine, and each Python process whose start the run saw was matched to a load of the hook in that same "
-          f"process, by the number and start time its starting process read when it made it (an os.exec and a fork "
-          f"keep them) and by its command line: the Python starts counted ({expected}: {counted}) equal the loads "
-          f"of the hook ({loads}), one to one; "
-          f"the programs that are not Python are named above and are not watched. It does not mean that no "
-          f"Python process ran without the hook.")
+          f"process, by the number and start time its starting process read when it made it (an os.exec keeps them; "
+          f"a forked child records its own) and by its command line. The run saw {expected} Python start(s) "
+          f"({counted}) and {loads} load(s) of the hook, {via} of them in a process that a start of a program that is "
+          f"not Python made (a program allowed by name, a shell) and that became Python by an exec, for which no "
+          f"Python start is counted: the reason the two numbers can differ. The programs that are not Python are "
+          f"named above and are not watched. It does not mean that no Python process ran without the hook.")
     print("Not watched by this run: code that hides from the hook (it sees only what Python code reports; "
           "the tests themselves are not scanned), what a unit started by systemd-run runs, and the other "
           "run-time ways past it that are known and not built: the rows of tools/network_gaps.toml, named "

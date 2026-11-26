@@ -597,9 +597,10 @@ class SuiteHookTests(unittest.TestCase):
         self.assertEqual(status, 0, out)
         proven = [line for line in out.splitlines() if line.startswith("PROVEN")]
         self.assertEqual(len(proven), 1, out)
-        for words in ("equal the loads of the hook", "seen by the hook and the command",
+        for words in ("load(s) of the hook, 0 of them in a process", "seen by the hook and the command",
                       "It does not mean that no Python process ran without the hook"):
             self.assertIn(words, proven[0])
+        self.assertNotIn("equal the loads", proven[0])
         doc = " ".join(self.audit.__doc__.split())
         section = " ".join(ReadmeWordsTests._section(self).split())
         rows = {row["id"]: " ".join(row["words"].split()) for row in ReadmeWordsTests._gaps(self)["gap"]}
@@ -1341,6 +1342,22 @@ class SuiteHookTests(unittest.TestCase):
             self._no_proven(out)
             self.assertTrue(self._problems(out, "hook load in process", self.OTHER_SPACE), out)
             self.assertTrue(self._problems(out, "'unshare'", "'-p'", self.NUMBER_SPACE), out)
+
+    def test_the_proven_line_prints_the_starts_and_the_loads_and_claims_no_equality(self):
+        # An allowed sh that execs a hooked Python, twice: three loads of the hook (the command's and two), one Python
+        # start counted (the command). The PROVEN line called the two numbers equal, one to one; no code compares
+        # them. It prints both, and how many loads came from a Python that a program that is not Python became.
+        code = ("import subprocess, sys\n"
+                "for _ in range(2):\n"
+                "    subprocess.run(['sh', '-c', 'exec \"%%s\" -B -c pass' %% sys.executable], timeout=%r)\n" % START_SECONDS)
+        status, out = self._run(code, "--allow-program", "sh")
+        self.assertEqual(status, 0, out)
+        proven = [line for line in out.splitlines() if line.startswith("PROVEN")]
+        self.assertEqual(len(proven), 1, out)
+        self.assertIn("The run saw 1 Python start(s) (0 seen by the hook and the command) and 3 load(s) of the hook, "
+                      "2 of them in a process that a start of a program that is not Python made", proven[0])
+        self.assertIn("an os.exec keeps them; a forked child records its own", proven[0])
+        self.assertNotIn("one to one", proven[0])
 
     def _space_command(self, folder, options):
         """The command of the tests of a command run without the hook: `env -u PYTHONPATH python -c CODE`. CODE starts

@@ -26,9 +26,15 @@ browser view on the loopback address `127.0.0.1`. It starts the engine programs 
 product puts no address of its own into an engine's environment: the one address it adds is a route's
 base address that you configured (the daemon's own launcher adds none). A proxy you set in your own
 environment, `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY` (in capital or small letters, with `NO_PROXY`
-for the hosts that skip it), is handed on to the engine as you set it, so the engine's traffic goes
-where you already send yours; what an engine program reaches on its own is that program's setting
-(Codex is started with its update check turned off). A plugin reaches a network
+for the hosts that skip it), is handed on to the engine as you set it when it names no user name or
+password: a proxy written as `[scheme://]host[:port]`. One that holds a user name and password (such as
+`http://user:pw@proxy:3128`) or a path, or a scheme other than `http` or `https` in `HTTP_PROXY` or
+`HTTPS_PROXY` (a `socks` address is taken only in `ALL_PROXY`), makes the product refuse to start the
+engine, and the refusal names the variable; so does a `NO_PROXY` entry it cannot read for sure or that
+would send the engine around the proxy (to every host, to one of the engine's own hosts, or to a
+route's base address that is not on this machine). Whether an engine sends its traffic through the proxy is that engine's own setting,
+and no test here checks an engine; what an engine program reaches on its own is that program's
+setting (Codex is started with its update check turned off). A plugin reaches a network
 only under a grant you gave; that proof belongs to the plugin checks in
 `core/recursion_core/plugin_security/`, not to this list. The shipped code may import only the
 modules listed with their reasons in `tools/network_reach.toml`, and every place in it that the scan
@@ -89,8 +95,9 @@ What is proven, and what is not:
   name while it is idle with no engine configured. Separately, an engine started by the product's
   `spawn` function with the environment the product's environment builder makes for a route with a
   configured base address is handed that web address and no other address of the product's own (the
-  test starts it from an environment that holds only `PATH`; a proxy set there would be handed on as
-  well, as said above), the product opens no connection of its own while starting it, and a stand-in engine reaches exactly that address. That is not the way the daemon
+  test starts it from an environment that holds only `PATH`; another test starts a stand-in engine
+  the same way from an environment that also holds each proxy name, and it receives each of them
+  unchanged), the product opens no connection of its own while starting it, and a stand-in engine reaches exactly that address. That is not the way the daemon
   starts an engine: the daemon's own launch (a `systemd-run --user` unit,
   `core/recursion_core/daemon/launcher.py`) is not run by the test, and it hands an engine no base
   address (it refuses an environment that names one), so what an engine started by the daemon

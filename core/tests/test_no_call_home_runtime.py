@@ -1399,6 +1399,79 @@ class EngineEnvironmentAddressTests(unittest.TestCase):
                     env = build("claude_code", {"PATH": "/usr/bin:/bin", name: self.ADDRESS})
                     self.assertEqual([k for k, v in env.items() if "://" in v], [name])
 
+    # Forms of a proxy the product hands on unchanged, and forms that make it refuse to start the engine.
+    PLAIN_PROXIES = ("http://proxy.example:3128", "proxy.example:3128", "http://[::1]:3128", "https://proxy.example")
+    WITH_PASSWORD = "http://user:pw@proxy.example:3128"
+    SOCKS = "socks5h://127.0.0.1:1080"
+
+    def _refusal(self, path, engine, parent):
+        """The refusal's words when the engine would not be started, or None when it would be."""
+        from unittest import mock
+
+        from recursion_core.daemon import launcher
+        from recursion_core.routes import contract as c
+        try:
+            if path == "builder":
+                self.policy.build_child_env(engine, home=str(self.home), auth_mode="subscription", parent=parent)
+            else:
+                launcher.ProductionLauncher(engine, mock.Mock(), mock.Mock(), self.tmp).child_environment(parent)
+        except (self.policy.EnvRefused, c.RouteError) as exc:
+            return " ".join(str(a) for a in (exc, getattr(exc, "name", ""), getattr(exc, "cause", "")))
+        return None
+
+    def test_a_plain_proxy_is_handed_on_unchanged_and_one_with_a_password_or_socks_in_a_web_name_is_refused(self):
+        for path, build in self.paths.items():
+            for name in sorted(self.PROXY_NAMES):
+                for value in self.PLAIN_PROXIES:
+                    with self.subTest(path=path, name=name, value=value):
+                        env = build("claude_code", {"PATH": "/usr/bin:/bin", name: value})
+                        self.assertIsNotNone(env)
+                        self.assertEqual(env.get(name), value)
+                with self.subTest(path=path, name=name, value="user and password"):
+                    why = self._refusal(path, "claude_code", {"PATH": "/usr/bin:/bin", name: self.WITH_PASSWORD})
+                    self.assertIsNotNone(why)
+                    self.assertIn(name, why)
+                    self.assertNotIn("pw@", why)  # the refusal names the variable, not its password
+                with self.subTest(path=path, name=name, value="socks"):
+                    why = self._refusal(path, "claude_code", {"PATH": "/usr/bin:/bin", name: self.SOCKS})
+                    if name.upper() == "ALL_PROXY":
+                        self.assertIsNone(why)
+                        self.assertEqual(build("claude_code", {"PATH": "/usr/bin:/bin", name: self.SOCKS}).get(name),
+                                         self.SOCKS)
+                    else:
+                        self.assertIsNotNone(why)
+                        self.assertIn(name, why)
+
+    def test_a_child_started_as_an_engine_receives_the_proxy_variables(self):
+        # The engine is started as the run-time scenario starts it: the product's spawn function with the
+        # environment builder's environment. The stand-in writes what it received; it opens no connection.
+        from recursion_core.child_env.launch import spawn
+        from recursion_core.child_env.policy import ChildRoute, build_child_env
+        given = {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9", "ALL_PROXY": "socks5://127.0.0.1:9",
+                 "http_proxy": "127.0.0.1:9", "https_proxy": "https://127.0.0.1:9", "all_proxy": "socks5h://127.0.0.1:9",
+                 "NO_PROXY": "localhost", "no_proxy": "localhost"}
+        out = self.tmp / "received.json"
+        engine = self.tmp / "standin_engine.py"
+        engine.write_text("import json, os, sys\njson.dump({k: os.environ.get(k) for k in %r}, open(sys.argv[1], 'w'))\n"
+                          % sorted(given), encoding="utf-8")
+        env = build_child_env("claude_code", home=str(self.home), auth_mode="api_key",
+                              route=ChildRoute(api_key="stand-in-not-a-key", base_url="http://127.0.0.1:9"),
+                              parent=dict(given, PATH="/usr/bin:/bin"))
+        child = spawn([sys.executable, "-I", "-B", str(engine), str(out)], env, cwd=str(self.tmp))
+        self.assertEqual(child.wait(timeout=START_SECONDS), 0)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), given)
+
+    def test_the_readme_says_when_a_proxy_refuses_the_engine(self):
+        section = " ".join(ReadmeWordsTests._section(self).split())
+        for words in ("when it names no user name or password",
+                      "makes the product refuse to start the engine, and the refusal names the variable",
+                      "a `socks` address is taken only in `ALL_PROXY`",
+                      "Whether an engine sends its traffic through the proxy is that engine's own setting",
+                      "it receives each of them unchanged"):
+            with self.subTest(words=words):
+                self.assertIn(words, section)
+        self.assertNotIn("so the engine's traffic goes where you already send yours", section)
+
     def test_the_readme_names_the_proxy_variables(self):
         section = " ".join(ReadmeWordsTests._section(self).split())
         for words in ("`HTTP_PROXY`", "`HTTPS_PROXY`", "`ALL_PROXY`", "`NO_PROXY`",

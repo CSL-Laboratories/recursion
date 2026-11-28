@@ -146,23 +146,43 @@ def check_reader_waits(reader_join_s: float, reader_wait_s: float) -> None:
 
     The reader waits for the pipe at most reader_wait_s at a time and looks at the stop
     mark between waits; the main path waits at most reader_join_s for it to end. A pair in
-    which reader_join_s is not greater than reader_wait_s, either figure is not a finite
-    number, or reader_wait_s is below 0 (poll would then wait without a bound) is refused
-    with ValueError, before anything is started.
+    which either figure is not a finite number, reader_wait_s is below 0 (poll would then
+    wait without a bound), reader_join_s is above threading.TIMEOUT_MAX (the join would
+    raise OverflowError and leave the reader and the read end behind) or reader_join_s is
+    not greater than reader_wait_s is refused with ValueError, before anything is started.
+    The words name the cause first. The limit of the join is the interpreter's own, read
+    each time the check runs; the tool writes no figure of its own for it.
     """
-    if (
-        math.isfinite(reader_join_s) and math.isfinite(reader_wait_s)
-        and reader_wait_s >= 0 and reader_join_s > reader_wait_s
-    ):
+    join_limit_s = threading.TIMEOUT_MAX
+    if not math.isfinite(reader_join_s):
+        cause = "reader_join_s is not a finite number."
+    elif not math.isfinite(reader_wait_s):
+        cause = "reader_wait_s is not a finite number."
+    elif reader_wait_s < 0:
+        cause = "reader_wait_s is below 0, so the reader's wait for the pipe would have no bound."
+    elif reader_join_s > join_limit_s:
+        cause = (
+            f"reader_join_s is above {join_limit_s:.15g} seconds, the longest wait for a thread "
+            "this interpreter allows (threading.TIMEOUT_MAX), so the wait for the reader would "
+            "raise OverflowError."
+        )
+    elif reader_join_s <= reader_wait_s:
+        cause = (
+            "reader_join_s is not greater than reader_wait_s, so the run could stop waiting for "
+            "the reader before the reader's last wait ends."
+        )
+    else:
         return
     raise ValueError(
         f"the reader's two waits do not fit: reader_join_s is {reader_join_s:g} seconds and "
-        f"reader_wait_s is {reader_wait_s:g} seconds. The reader waits up to reader_wait_s at "
-        "a time for the host's output and the run waits up to reader_join_s for the reader to "
-        "end, so both must be finite, reader_wait_s not below 0 and reader_join_s greater "
-        "than reader_wait_s; with this pair the reader and the read end could be left behind. "
-        "Nothing was started. Pass measure_once or measure_runs a reader_join_s above "
-        f"reader_wait_s (the defaults are {READER_JOIN_S:g} and {READER_WAIT_S:g} seconds)."
+        f"reader_wait_s is {reader_wait_s:g} seconds. {cause} The reader waits up to "
+        "reader_wait_s at a time for the host's output and the run waits up to reader_join_s "
+        "for the reader to end, so both must be finite, reader_wait_s not below 0 and "
+        "reader_join_s greater than reader_wait_s and not above "
+        f"{join_limit_s:.15g} seconds; with this pair the reader and the read end could be left "
+        "behind. Nothing was started. Pass measure_once or measure_runs a reader_join_s above "
+        f"reader_wait_s and not above {join_limit_s:.15g} seconds (the defaults are "
+        f"{READER_JOIN_S:g} and {READER_WAIT_S:g} seconds)."
     )
 
 
@@ -189,11 +209,12 @@ def measure_once(
     # reader is started inside the guarded part: a reader that cannot be started ends the
     # run with the host stopped and the read end shut. After a run the tool holds the
     # threads and the descriptors it held before it. check_reader_waits refuses at entry a
-    # reader_join_s that is not greater than reader_wait_s, so the join outlasts the
-    # reader's last wait; should the reader still not have ended (a thread the system does
-    # not schedule for the difference between the two figures), the main path does not shut
-    # the read end under it; the reader holds the file object, which is released when the
-    # reader ends.
+    # reader_join_s that is not greater than reader_wait_s or is above threading.TIMEOUT_MAX,
+    # so the join outlasts the reader's last wait and never overflows; should the reader
+    # still not have ended (the system did not schedule it, or other threads of the
+    # measuring process held the interpreter lock, for the difference between the two
+    # figures), the main path does not shut the read end under it; the reader holds the file
+    # object, which is released when the reader ends.
     stop = threading.Event()
     try:
         output = PipeOutput(process.stdout, reader_wait_s, stop)

@@ -666,6 +666,7 @@ class NothingIsLeftTests(unittest.TestCase):
         pairs = (
             (0.0, wait_s), (0.1, 1.0), (wait_s, wait_s), (0.5, -1.0),
             (float("nan"), wait_s), (float("inf"), wait_s), (0.5, float("nan")),
+            (threading.TIMEOUT_MAX * 2, wait_s),
         )
         threads_before = set(threading.enumerate())
         fds_before = sorted(os.listdir("/proc/self/fd"))
@@ -691,6 +692,35 @@ class NothingIsLeftTests(unittest.TestCase):
         # The pairs the tool and its tests use are accepted.
         host_measure.check_reader_waits(host_measure.READER_JOIN_S, host_measure.READER_WAIT_S)
         host_measure.check_reader_waits(0.2, host_measure.READER_WAIT_S)
+        # Each refusal names its own cause; a value that is not finite keeps its own.
+        with self.assertRaises(ValueError) as refusal:
+            host_measure.check_reader_waits(float("inf"), wait_s)
+        self.assertIn("reader_join_s is not a finite number.", str(refusal.exception))
+        self.assertNotIn("reader_join_s is above", str(refusal.exception))
+        # The join's limit is the interpreter's own, read when the check runs: the longest
+        # join it allows is accepted, a longer one is refused with the limit in the words.
+        limit_s = threading.TIMEOUT_MAX
+        host_measure.check_reader_waits(limit_s, wait_s)
+        with self.assertRaises(ValueError) as refusal:
+            host_measure.check_reader_waits(limit_s * 2, wait_s)
+        self.assertIn(
+            f"reader_join_s is above {limit_s:.15g} seconds, the longest wait for a thread "
+            "this interpreter allows (threading.TIMEOUT_MAX)", str(refusal.exception),
+        )
+        with mock.patch.object(host_measure.threading, "TIMEOUT_MAX", 10.0):
+            host_measure.check_reader_waits(10.0, wait_s)
+            with self.assertRaises(ValueError) as refusal:
+                host_measure.check_reader_waits(10.5, wait_s)
+        self.assertIn("reader_join_s is above 10 seconds", str(refusal.exception))
+
+    def test_nothing_is_left_after_a_good_run_at_the_longest_join_the_tool_accepts(self) -> None:
+        # reader_join_s at the interpreter's own limit: the join does not overflow.
+        command = self.with_descendant(self.SILENT, "os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        result, alive = self.measure_and_count(
+            command, idle_s=0.2, ready_timeout_s=10, reader_join_s=threading.TIMEOUT_MAX,
+        )
+        self.assertIsNone(result[3])
+        self.assertTrue(alive, "the descendant should still hold the pipe")
 
 
 if __name__ == "__main__":

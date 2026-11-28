@@ -16,7 +16,6 @@ import threading
 import unittest
 from pathlib import Path
 
-from recursion_core.control_transport.errors import FrameError
 from recursion_core.plugin_security import host_channel as hc
 
 REPO = Path(__file__).resolve().parents[4]
@@ -218,8 +217,8 @@ class ReentryEveryWindowTests(unittest.TestCase):
     def test_the_header_says_every_window(self):
         header = words(hc.__doc__)
         self.assertIn("is refused at once with ``ChannelReentered`` (code ``end_reentered``) and never waits", header)
-        self.assertIn("from the first line of each section, before its message is checked, to after its lock is let "
-                      "go", header)
+        self.assertIn("from the line where a section sets its mark", header)
+        self.assertIn("before its message is checked, to after its lock is let go", header)
         self.assertIn("checked or not", header)
 
 
@@ -458,6 +457,7 @@ class OwnByeTests(unittest.TestCase):
         header = words(hc.__doc__)
         self.assertIn("a ``bye`` this end sends (``bye``, which returns its frame) ends the channel at this end as a "
                       "``bye`` it takes does", header)
+        self.assertIn("that holds for a section that begins after the ``bye`` is taken", header)
         s = schema()
         self.assertIn("at the end that sent it as at the end that took it", s["$defs"]["bye"]["description"])
         self.assertIn("this holds at the end that sent the bye as at the end that took it", s["description"])
@@ -492,14 +492,19 @@ class AnswerSizeTests(unittest.TestCase):
         self.assertEqual(len(core.requests), 1)
 
     def test_a_core_answer_that_fills_the_frame_exactly_is_still_sent(self):
-        envelope = len(hc.encode({"type": "core", "id": 7, "bytes_b64": ""})) - 4
+        # base64 grows by four characters at a time: an id of the right length makes the frame exactly full.
+        for id_ in (7, 17, 107, 1007):
+            envelope = len(hc.encode({"type": "core", "id": id_, "bytes_b64": ""})) - 4
+            if (hc.MAX_FRAME_BYTES - envelope) % 4 == 0:
+                break
         size = (hc.MAX_FRAME_BYTES - envelope) // 4 * 3
-        answer = hc.DaemonEnd("demo.plugin", Core(answer=b"y" * size)).receive(
-            {"type": "core", "id": 7, "bytes_b64": "e30="})
-        self.assertEqual(answer["type"], "core")
-        self.assertLessEqual(len(hc.encode(answer)) - 4, hc.MAX_FRAME_BYTES)
-        with self.assertRaises(FrameError):
-            hc.encode(dict(answer, bytes_b64=answer["bytes_b64"] + "AAAA"))
+        request = {"type": "core", "id": id_, "bytes_b64": "e30="}
+        answer = hc.DaemonEnd("demo.plugin", Core(answer=b"y" * size)).receive(dict(request))
+        self.assertEqual((answer["type"], answer["id"]), ("core", id_))
+        self.assertEqual(len(hc.encode(answer)) - 4, hc.MAX_FRAME_BYTES)
+        over = hc.DaemonEnd("demo.plugin", Core(answer=b"y" * (size + 1))).receive(dict(request))
+        self.assertEqual((over["type"], over["id"], over["code"]), ("refusal", id_, "call_failed"))
+        self.assertIn("too large to send", over["detail"])
 
 
 # ------------------------------------------------------------------------------------------------ a stale mark

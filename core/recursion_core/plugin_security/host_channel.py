@@ -37,7 +37,10 @@ later work):
 * The order of a channel, held by both ends alike: a ``bye`` ends the channel at any time, also
   before the ``hello``; after a ``bye`` every later message is refused ``message_invalid``, and the end
   sends no message of its own any more (``HostEnd.call``, ``DaemonEnd.load`` and ``bye`` raise
-  ``ValueError``); what it still answers is that one refusal for each later message, a refusal
+  ``ValueError``); that holds for a section that begins after the ``bye`` is taken: a ``call`` or a ``load``
+  that found the end open before it (on another thread, or with code that ran between its lines) still
+  returns its frame, and the program above the end, which sends the frames, orders its own sends; what it
+  still answers is that one refusal for each later message, a refusal
   included, never more than one; a ``bye`` this end sends (``bye``, which returns its frame) ends the
   channel at this end as a ``bye`` it takes does, so a program that sent one and reads on hands nothing
   more to the core or to a plugin's function; a second ``hello`` is refused ``message_invalid``. These
@@ -53,8 +56,10 @@ later work):
   trace or profile function, a signal handler, a finalizer) can still run inside an end; a
   request such code makes on the same end from that same thread is refused at once with
   ``ChannelReentered`` (code ``end_reentered``) and never waits: nothing is taken or sent, and the
-  request the end was busy with goes on and gets its answer. Inside means: from the first line of each
-  section, before its message is checked, to after its lock is let go. Each end keeps a mark of its own
+  request the end was busy with goes on and gets its answer. Inside means: from the line where a section sets its
+  mark (its first lines only read the mark and find none set; before that line nothing of the request is
+  read, checked or changed, so a request made there is served as one that came first), before its message is
+  checked, to after its lock is let go. Each end keeps a mark of its own
   for each thread (a ``threading.local``), read as the first thing a section does and set before its
   lock is taken; a request that finds the mark set is refused there, in every line of that span, checked
   or not: it is never checked (no base64 is decoded for it) and never served. A handler, a core request

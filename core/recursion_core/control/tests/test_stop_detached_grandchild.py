@@ -21,14 +21,16 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
-from recursion_core.cgroup_leaf import Cgroup2, DelegatedRoot
+from recursion_core.cgroup_leaf import Cgroup2, DelegatedRoot, Outcome
 from recursion_core.cgroup_leaf.tests.test_cgroup_leaf import (InheritedCgroup, LINUX_ONLY, NOT_LINUX, alive,
                                                                assert_detached, close_run, detached_tree_argv,
-                                                               end_marked, reap, wait_exit, wait_file)
+                                                               end_marked, end_own, marked, reap, wait_exit,
+                                                               wait_file)
 from recursion_core.control import api as a
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN, InMemoryRunRegistry
 
@@ -44,8 +46,9 @@ class LeafKillTree:
     ends what is left through ``cgroup_clear``), with ``timeout_s`` as that close's deadline in place
     of ``kill_timeout``; it answers EMPTY only for the outcome ``leaf_empty`` and POPULATED for
     ``running``. ``empty_with_grandchild_alive`` records, for every EMPTY it answers, whether the
-    run's grandchild was alive at that moment (after the bounded wait_exit: a grandchild still
-    alive once the wait runs out is recorded alive). ``cleanup`` registers each run's own cleanups
+    run's grandchild had not yet begun to exit at that moment: alive and still carrying the leaf's
+    mark, read with no wait (a process that has begun to exit reads its command line empty, and the
+    kernel reads a cgroup unpopulated only after that). ``cleanup`` registers each run's own cleanups
     the moment the run exists (unittest's addCleanup)."""
 
     def __init__(self, root: DelegatedRoot, work: Path, kill_timeout: float, cleanup) -> None:
@@ -81,8 +84,9 @@ class LeafKillTree:
         answer = {"leaf_empty": EMPTY, "running": POPULATED}.get(outcome.state, UNKNOWN)
         if answer == EMPTY:
             gc = self.grandchildren[cgroup]
-            wait_exit(gc)
-            self.empty_with_grandchild_alive.append(alive(gc))
+            # Read at the answer, with no wait: alive and still marked is a grandchild that had not
+            # begun to exit when the leaf was answered empty.
+            self.empty_with_grandchild_alive.append(alive(gc) and marked(gc, run.leaf))
         return answer
 
 
@@ -187,6 +191,8 @@ class LeafKillTreeFixtureTests(unittest.TestCase):
 
     # test value: confirm(cgroup, 0.01) answers within half the cases' kill_timeout, which it waited before
     CONFIRM_BOUND_S = DetachedGrandchildStopCases.kill_timeout / 2
+    # test value: how long after a booked empty answer the grandchild is ended, inside EXIT_WAIT_S
+    LATE_S = 0.3
 
     def inner(self):
         """A fresh FakeCgroupStopTests case, set up; this test runs its ending itself."""
@@ -214,6 +220,31 @@ class LeafKillTreeFixtureTests(unittest.TestCase):
             took = time.monotonic() - began
         self.assertEqual(answer, POPULATED)
         self.assertLess(took, self.CONFIRM_BOUND_S)
+
+    def test_empty_booked_while_the_grandchild_runs_is_recorded_alive(self) -> None:
+        # A close that books leaf_empty while the grandchild still runs, the shape of a kill sent and
+        # not waited for: the main ends at once, the grandchild LATE_S later. The record of that
+        # answer reads the grandchild alive, and wait_exit does not wait for a grandchild that had
+        # not begun to exit, so the cases' alive(gc) assertion sees it alive.
+        case = self.inner()
+        self.addCleanup(self.finish, case)
+        _, cgroup, gc, _ = case.start()
+        run = case.tree.runs[cgroup]
+        late = threading.Timer(self.LATE_S, end_own, (gc, run.leaf))
+        self.addCleanup(late.join, 5)
+        self.addCleanup(late.cancel)
+
+        def booked_empty():
+            late.start()
+            reap(run)
+            return Outcome("leaf_empty", run.proc.returncode, False, True)
+
+        with patch.object(run, "close", booked_empty):
+            answer = case.tree.confirm(cgroup, case.confirm_timeout)
+        self.assertEqual(answer, EMPTY)
+        self.assertEqual(case.tree.empty_with_grandchild_alive, [True])
+        wait_exit(gc)
+        self.assertTrue(alive(gc))
 
     def test_failing_run_cleanup_leaves_no_folder(self) -> None:
         case = self.inner()

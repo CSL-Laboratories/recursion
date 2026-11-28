@@ -582,17 +582,21 @@ def started(pid):
         return None
 
 
-# A process that was killed can read its command line empty while /proc still shows it running,
-# and the kernel can read a cgroup unpopulated a moment before the process turns into a zombie.
-# So after an empty answer a test waits up to EXIT_WAIT_S for the grandchild to read Z or gone
-# before it asserts that it is gone. A test value: it decides no result of the product.
+# A process that has begun to exit reads its command line empty (the kernel drops it with the
+# process's memory) while /proc can still show it running, and the kernel reads a cgroup
+# unpopulated only after that, yet a moment before the process turns into a zombie. So after an
+# empty answer a test waits for the grandchild to read Z or gone only while it has begun to exit:
+# a grandchild that has not begun to exit is not waited for, and the assertion that follows fails
+# at once. EXIT_WAIT_S bounds that exit window (wait_exit's timeout sets it per call). A test
+# value: it decides no result of the product.
 EXIT_WAIT_S = 2.0
 
 
 def wait_exit(pid, timeout=EXIT_WAIT_S):
-    """Wait, bounded, until pid reads Z or gone in /proc; the assertion that follows says which."""
+    """Wait, bounded by timeout, only while pid has begun to exit (no_command_line) and still reads
+    alive; the assertion that follows says whether it is gone."""
     deadline = time.monotonic() + timeout
-    while alive(pid) and time.monotonic() < deadline:
+    while alive(pid) and no_command_line(pid) and time.monotonic() < deadline:
         time.sleep(0.005)
 
 

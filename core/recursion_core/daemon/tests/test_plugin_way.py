@@ -190,6 +190,33 @@ class _Unanswered:
         return fd
 
 
+class _Owned:
+    """An lstat result with another owner: the walk sees ``st_uid``, everything else is the real result."""
+
+    def __init__(self, info, uid):
+        self._info, self.st_uid = info, uid
+
+    def __getattr__(self, name):
+        return getattr(self._info, name)
+
+
+class _Owner:
+    """A stand-in for os.lstat that reports the owners in ``owners`` (whole path -> uid) for those folders: no test can
+    make a folder another user's or root's, so the look is told so."""
+
+    def __init__(self, owners):
+        self.owners = {str(path): uid for path, uid in owners.items()}
+        self.real = os.lstat
+
+    def __call__(self, path, *args, **kwargs):
+        info = self.real(path, *args, **kwargs)
+        if kwargs.get('dir_fd') is None and isinstance(path, (str, bytes, os.PathLike)):
+            uid = self.owners.get(os.fsdecode(path))
+            if uid is not None:
+                return _Owned(info, uid)
+        return info
+
+
 def outcome(host):
     return {Path(r['source']).name: (r['state'], r['code'], r.get('permissions')) for r in host.records
             if Path(r['source']).name in SOUND}
@@ -614,6 +641,72 @@ class PluginWayTests(unittest.TestCase):
                     unanswered.release.set()
                 self.assertEqual(unanswered.waited, [])
                 self.assertEqual(again, rows)
+
+    # (k2) a folder that is not the person's own is never the one they are told to change --------------------------
+    def test_a_folder_that_is_not_yours_is_never_named_as_the_one_to_change(self):
+        other = os.geteuid() + 1
+        for case in ('another user', 'root', 'sticky'):
+            with self.subTest(case=case):
+                layout = self.layout()
+                if case == 'another user':
+                    failed, owners = layout.xdg, {layout.xdg: other}  # its mode is sound: only its owner fails
+                elif case == 'root':
+                    os.chmod(layout.xdg, 0o777)
+                    failed, owners = layout.xdg, {layout.xdg: 0}
+                else:
+                    os.chmod(layout.xdg, 0o1777)
+                    failed, owners = layout.config, {layout.config: other}
+                with mock.patch.object(os, 'lstat', _Owner(owners)):
+                    host, lines, opened = self.start(layout)
+                    said = self.assert_refused_for(layout, host, lines, opened, layout.xdg)
+                    rows = self.rows(host)
+                whose = 'root' if case == 'root' else 'another user'
+                self.assertIn('leave %s as it is, since it is not yours (it belongs to %s): move %s to a folder of '
+                              'your own' % (failed, whose, layout.installed), said)
+                self.assertIn('start it with XDG_CONFIG_HOME set to a folder of your own', said)
+                self.assertNotIn('make %s' % failed, said)
+                for words in ('chmod', 'chown'):
+                    self.assertNotIn(words, said)
+                    self.assertTrue(all(words not in row for row in rows.values()), rows)
+
+        # a --plugin directory under another user's folder: its row says to move it, install.json is read
+        layout = self.layout()
+        own = layout.base / 'own'
+        with mock.patch.object(os, 'lstat', _Owner({own: other})):
+            host, lines, opened = self.start(layout)
+            rows = self.rows(host)
+        self.assertEqual(layout.ran(), [])
+        self.assertNotIn('install_file', host.inventory())
+        for directory in layout.dirs:
+            record = next(r for r in host.records if r['source'] == str(directory))
+            self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'))
+            row = next(v for k, v in rows.items() if k.endswith(directory.name))
+            self.assertIn('leave %s as it is, since it is not yours (it belongs to another user): move %s to a folder '
+                          'of your own and name its new place with --plugin, then restart the daemon'
+                          % (own, directory), row)
+            self.assertNotIn('chmod', row)
+
+    # (k3) a folder that cannot be searched ----------------------------------------------------------------------
+    def test_a_folder_you_cannot_search_is_named_and_no_exception_leaves_the_start(self):
+        for mode in (0o600, 0o000):
+            with self.subTest(mode=oct(mode)):
+                layout = self.layout()
+                os.chmod(layout.config, mode)
+                try:
+                    host, lines, opened = self.start(layout)
+                finally:
+                    os.chmod(layout.config, 0o700)
+                self.assertEqual(layout.ran(), [])
+                self.assertIsNone(host.loader)
+                said = [line for line in lines if line.startswith(SENTENCE)]
+                self.assertEqual(len(said), 1, lines)
+                self.assertIn('lies under a folder you cannot search: the folder %s must let you look inside it; found: '
+                              'not searchable by you' % layout.config, said[0])
+                self.assertIn('chmod u+x -- %s' % shlex.quote(str(layout.config)), said[0])
+                self.assertNotIn('make %s a directory' % layout.installed, said[0])
+                for directory in layout.dirs:
+                    record = next(r for r in host.records if r['source'] == str(directory))
+                    self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'))
 
     # the sound way, as the read guard's tests have it: sound, no install.json, no install directory ---------------
     def test_with_a_sound_way_the_four_plugins_load_as_before(self):

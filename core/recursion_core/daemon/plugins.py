@@ -184,9 +184,18 @@ def _kind(mode):
 WAY_REFUSED = ('lies under a folder another user can change: the folder %s must be a directory owned by you or by '
                'root that group and other cannot write (or, with the sticky bit set, one whose next folder down is '
                'your own)')
+# The repair where the folder that failed is not the person's own (another user's or root's): it is never theirs to
+# change, so the words say to leave it and to move the directory that lies under it.
+MOVE_REPAIR = 'leave %s as it is, since it is not yours (it belongs to %s): move %s to a folder of your own'
+INSTALL_MOVED = ('; the daemon looks for the install directory in $XDG_CONFIG_HOME/recursion/plugins, so start it with '
+                 'XDG_CONFIG_HOME set to a folder of your own that holds recursion/plugins')
+PLUGIN_MOVED = ' and name its new place with --plugin'
 CHANGED_WHILE_READ = 'it changed between the look and the open, so nothing in it was read'
 CHANGED_REPAIR = 'make sure nothing moves or replaces it while the daemon starts'
 REMOVED_WHILE_READ = 'it was removed while the daemon started, so what it held could not be read'
+# A folder on the way whose next entry this user cannot look at (no search permission): the folder is named.
+WAY_UNSEARCHABLE = 'lies under a folder you cannot search: the folder %s must let you look inside it'
+NOT_SEARCHABLE = 'not searchable by you'
 REMOVED_REPAIR = 'find out what removed it and put it back'
 # The value of ``limit`` with which the one opener opens a plugin directory itself rather than a file in it.
 OPEN_DIRECTORY = object()
@@ -253,13 +262,50 @@ def _folder_findings(info, entry):
     return found
 
 
-def _way_refusal(folder, below, found):
-    """The refusal of a plugin directory for the folder ``folder`` above it; ``below`` is the next folder down."""
+def _whose(uid):
+    return 'root' if uid == 0 else 'another user'
+
+
+def _moving(repair):
+    """True for the words of ``MOVE_REPAIR``: the folder that failed is not the person's own."""
+    return repair.startswith('leave ') and 'since it is not yours' in repair
+
+
+def _way_refusal(path, folder, below, found, owner, next_owner):
+    """The refusal of the plugin directory ``path`` for the folder ``folder`` above it, owned by ``owner``; ``below``
+    is the next folder down, owned by ``next_owner`` (None: missing).
+
+    The repair never tells the person to change a folder that is not their own. Where that folder is another user's
+    or root's, the words name it, say to leave it as it is, and say to move ``path`` to a folder of the person's own.
+    The ``chmod`` command is given only for a folder of the person's own whose mode alone is wrong, and making the
+    missing next folder of a sticky folder is making a folder of one's own."""
     detail = '%s; found: %s' % (WAY_REFUSED % folder, ', '.join(found))
-    if any('sticky' in words for words in found):
+    if 'owned by another user' in found:
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)
+    elif any('next folder down is missing' in words for words in found):
         repair = 'make %s, the next folder down, a directory of your own' % below
+    elif any('next folder down is not your own' in words for words in found):
+        repair = MOVE_REPAIR % (below, _whose(next_owner), path)
+    elif owner != os.geteuid():
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)  # root's folder with a loose mode
     else:
         repair = _repair(folder, detail, whose='owned by you or by root')
+    return PluginRefused('plugin_directory_untrusted', detail, repair=repair)
+
+
+def _unsearchable(path, folder, owner):
+    """The refusal of the plugin directory ``path`` for the folder ``folder`` above it that this user cannot search."""
+    detail = '%s; found: %s' % (WAY_UNSEARCHABLE % folder, NOT_SEARCHABLE)
+    if owner != os.geteuid():
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)
+    else:
+        text = os.fsdecode(folder)
+        repair = 'give yourself search permission on %s' % folder
+        if any(ord(char) < 32 or ord(char) == 127 for char in text):
+            repair += (' (its path holds a line break or another control character, so no command is printed: add '
+                       'the search permission of its owner)')
+        else:
+            repair += ' (only its mode is wrong: chmod u+x -- %s)' % shlex.quote(text)
     return PluginRefused('plugin_directory_untrusted', detail, repair=repair)
 
 
@@ -279,7 +325,8 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
     by this user: in such a folder only the entry's owner, the folder's owner or root may rename or remove it. A link
     on the way is followed only after the folder that holds it has passed, and the folders of its target are judged
     by the same rule from there (from the root for an absolute target); the directory itself is never a link, and a
-    loop of links is refused. This is the walk of OpenSSH's ``safe_path()`` (``misc.c``, behind ``StrictModes``),
+    loop of links is refused. A folder whose next entry this user cannot look at is refused by its own name. This is
+    the walk of OpenSSH's ``safe_path()`` (``misc.c``, behind ``StrictModes``),
     carried on to the root and with the sticky exception. Left out: access control lists (only the mode bits are
     read), what root or a user with root's rights can do, and a file system mounted with other owners.
 
@@ -326,14 +373,16 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
                 entry = os.lstat(below)
             except (FileNotFoundError, NotADirectoryError):
                 entry = None
+            except PermissionError:
+                return _unsearchable(text, folder, info.st_uid)  # nothing below this folder can be looked at
             found = _folder_findings(info, entry)
             if entry is None or (todo and not stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode)):
                 # Nothing is at the path from here down. That is trusted only where this folder passes the rule.
                 if found:
-                    return _way_refusal(folder, below, found)
+                    return _way_refusal(text, folder, below, found, info.st_uid, None)
                 return accepted(None) if absent_ok else refused('nothing at that path')
             if found:
-                return _way_refusal(folder, below, found)
+                return _way_refusal(text, folder, below, found, info.st_uid, entry.st_uid)
             if not todo:
                 found = _own_findings(entry)  # the directory itself
                 return refused(', '.join(found)) if found else accepted(entry)
@@ -510,8 +559,10 @@ def _repair(path, detail, whose='of your own (not a link)'):
 
 
 def _repair_for(path, refusal):
-    """What to do about a directory refusal: what its verdict worked out (a folder on the way), else ``_repair``'s."""
-    return refusal.repair or _repair(path, refusal.detail)
+    """What to do about a refusal of the install directory ``path``: what its verdict worked out (a folder on the
+    way), else ``_repair``'s; where the folder that failed is not the person's own, where the daemon looks for it."""
+    repair = refusal.repair or _repair(path, refusal.detail)
+    return repair + INSTALL_MOVED if _moving(repair) else repair
 
 
 def read_install(directory, *, opened=_LOOK):
@@ -688,7 +739,7 @@ class PluginHost:
         if refusal is not None:
             if plugin_dirs or os.path.lexists(self._config):
                 self._say_install_unread(refusal)
-            if self._config.is_dir():
+            if os.path.isdir(self._config):  # never raises (pathlib's is_dir does on 3.12)
                 self.records.append({'source': str(self._config), 'plugin_id': None, 'state': 'refused',
                                      'code': 'plugin_directory_untrusted',
                                      'detail': 'install directory %s %s; neither its install.json nor any plugin '
@@ -970,7 +1021,8 @@ class PluginHost:
                     and '%s %s' % (record['source'], refusal.detail) not in detail):
                 words = '; the plugin directory %s %s' % (record['source'], refusal.detail)
             if refusal is not None and refusal.repair:
-                words += '; %s, then restart the daemon' % refusal.repair
+                words += '; %s%s, then restart the daemon' % (refusal.repair,
+                                                              PLUGIN_MOVED if _moving(refusal.repair) else '')
             words += '; ' + DIRECTORY_REREAD
         if record.get('source') == str(self._config):
             return words  # the install directory's own row already says what was not read and what to do

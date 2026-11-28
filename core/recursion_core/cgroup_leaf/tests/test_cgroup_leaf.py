@@ -596,6 +596,23 @@ def wait_exit(pid, timeout=EXIT_WAIT_S):
         time.sleep(0.005)
 
 
+def no_command_line(pid):
+    """pid reads no command line: it is in the middle of exec (the kernel has not yet set up its
+    new arguments), or it has begun to exit, or /proc has no such process."""
+    try:
+        return Path(f'/proc/{pid}/cmdline').read_bytes() == b''
+    except OSError:
+        return True
+
+
+def wait_exec(pid, timeout=EXIT_WAIT_S):
+    """Wait, bounded by timeout (EXIT_WAIT_S, the same test value), while pid reads alive with no
+    command line, as a process does for a moment in the middle of exec."""
+    deadline = time.monotonic() + timeout
+    while alive(pid) and no_command_line(pid) and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
 def end_own(pid, leaf):
     """SIGKILL pid only while it carries this leaf's mark: a stand-in of this test, never another process.
 
@@ -657,9 +674,13 @@ class InheritedCgroup(FakeCgroup):
     """Membership the way cgroup v2 keeps it: inherited at fork, kept through setsid() and through
     the exit of a parent. FakeCgroup models the leaf as the main's process group, so a setsid()
     grandchild is outside it there; here it stays inside. Membership is inherited from a recorded
-    attach: only once the leaf's cgroup.procs names the main (the trampoline's write) does a process
-    whose command line carries the leaf's mark (detached_tree_argv) join it, so a launch that never
-    attaches leaves the leaf without members. The mark is read once, when a scan first sees the
+    attach: the number the leaf's cgroup.procs holds (the trampoline's write) must name a live
+    process that carries the leaf's mark, the main launched into the leaf with detached_tree_argv.
+    The fake records that process the first time it reads it so: when the launcher asks member()
+    where its child is (right after exec, while the main runs), or else at the first scan. Only then
+    does a process whose command line carries the mark join the leaf, so a launch that never writes
+    cgroup.procs, or that writes the number of any other process or of none, leaves the leaf without
+    members, as the kernel's leaf would have none. The mark is read once, when a scan first sees the
     process alive (every stand-in is forked with it); from then on the process is a member until it
     reads Z or gone, by its pid and start time, never by a command line read while it exits.
     kill() ends every member, as cgroup.kill does.
@@ -670,13 +691,33 @@ class InheritedCgroup(FakeCgroup):
         self.watch = None
         self.empty_reads = []
         self.joined = {}  # leaf -> {pid: start time}, filled only after the attach was recorded
+        self.attached = {}  # leaf -> (pid, start time) of the live marked process cgroup.procs named
+
+    def attach(self, leaf):
+        """The process the leaf's cgroup.procs names, recorded once it was read alive and carrying
+        this leaf's mark; None while no such read was made (nothing written, or the number of a
+        process without the mark, or of no process)."""
+        if leaf not in self.attached:
+            try:
+                pid = self.main(leaf)
+            except OSError:
+                return None  # the leaf is gone
+            if pid is None or not alive(pid):
+                return None
+            wait_exec(pid)  # a main read in the middle of its exec reads no command line yet
+            if not marked(pid, leaf):
+                return None
+            self.attached[leaf] = (pid, started(pid))
+        return self.attached[leaf]
+
+    def member(self, pid):
+        where = super().member(pid)
+        if where is not None:
+            self.attach(where)  # the launcher asks right after exec, while its child runs
+        return where
 
     def members(self, leaf):
-        try:
-            attached = self.main(leaf) is not None
-        except OSError:
-            attached = False  # the leaf is gone
-        if not attached:
+        if self.attach(leaf) is None:
             return []  # no attach recorded: nothing inherited the leaf
         joined = self.joined.setdefault(leaf, {})
         for entry in Path('/proc').iterdir():
@@ -816,6 +857,36 @@ class DetachedGrandchildFixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, 'pidfd_open refused by the test'):
                 end_own(stand_in.pid, leaf)
         self.assertTrue(alive(stand_in.pid))
+
+    def test_leaf_whose_cgroup_procs_names_no_marked_process_has_no_members(self):
+        # The fake's attach gate, with no product cut: a marked process joins the leaf only once the
+        # leaf's cgroup.procs names a live process that carries the leaf's mark. Nothing written, the
+        # number of no process, or of a live process without the mark: no members, and populated()
+        # reads empty, as the kernel's leaf would hold nobody. The last step is the control.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        mount = Path(os.path.realpath(temp.name)) / 'cgroup'
+        leaf = mount / 'user.slice' / 'delegated' / 'run-a'
+        leaf.parent.mkdir(parents=True)
+        InheritedCgroup(mount).make_leaf(leaf)
+        stand_in = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)',
+                                     f'{LEAF_MARK}{leaf}'])
+        self.addCleanup(stand_in.wait, 5)
+        self.addCleanup(stand_in.kill)
+        wait_exec(stand_in.pid)  # Popen can return a moment before exec has set up the arguments
+        self.assertTrue(marked(stand_in.pid, leaf))
+        no_process = int(Path('/proc/sys/kernel/pid_max').read_text()) + 1  # above every pid
+        for written, what in (('', 'nothing written'), (str(no_process), 'the number of no process'),
+                              (str(os.getpid()), 'a live process without the mark')):
+            with self.subTest(what):
+                (leaf / 'cgroup.procs').write_text(written)
+                fs = InheritedCgroup(mount)
+                self.assertEqual(fs.members(leaf), [])
+                self.assertIs(fs.populated(leaf), False)
+        (leaf / 'cgroup.procs').write_text(str(stand_in.pid))
+        fs = InheritedCgroup(mount)
+        self.assertEqual(fs.members(leaf), [stand_in.pid])
+        self.assertIs(fs.populated(leaf), True)
 
     def test_launch_that_fails_waiting_leaves_no_open_pidfd_and_no_live_main(self):
         case = self.inner()

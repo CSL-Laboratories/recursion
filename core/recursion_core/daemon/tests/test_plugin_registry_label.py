@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import unittest
 
+from recursion_core import settings
 from recursion_core.daemon import plugins
 from recursion_core.daemon.tests import plugin_fixture as fx
 from recursion_core.plugin_security.tests.support import FakeGilProbe, needs_crypto
@@ -29,7 +30,7 @@ def _digest(manifest):
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)
 class LabelReaderTests(unittest.TestCase):
-    """``read_install`` keeps a label bound to a manifest digest and refuses any other value."""
+    """``read_install`` keeps a label bound to a manifest digest and drops any other part, with words."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='rc-label-'))
@@ -60,16 +61,21 @@ class LabelReaderTests(unittest.TestCase):
         again = plugins.read_install(self.plugins)
         self.assertEqual(again['registry_labels'], {digest: 'verified', other: 'non_verified'})
 
-    def test_an_unknown_label_value_is_refused(self):
+    def test_an_unknown_label_value_drops_that_entry_alone(self):
+        # A label decides nothing, so a bad entry is dropped for that entry alone, never a refusal of the file:
+        # the words name the key it stood under, the value found and the accepted spellings.
         digest = 'ab' * 32
+        kept = 'cd' * 32
+        accepted = "'verified' or 'non_verified'"
         bad = ('official', 'unlisted', 'VERIFIED', 'verified ', '', True, None, 1, ['verified'])
         for value in bad:
             with self.subTest(value=value):
-                fx.write_install(self.config, registry_labels={digest: value})
-                with self.assertRaises(plugins.PluginRefused) as ctx:
-                    plugins.read_install(self.plugins)
-                self.assertEqual(ctx.exception.code, 'plugin_install_config_invalid')
-                self.assertEqual(ctx.exception.detail, 'registry_label')
+                fx.write_install(self.config, registry_labels={digest: value, kept: 'non_verified'})
+                install = plugins.read_install(self.plugins)
+                self.assertEqual(install['registry_labels'], {kept: 'non_verified'})
+                [words] = install['registry_labels_dropped']
+                self.assertIn('key %r, value %s;' % (digest, settings._shown(value)), words)
+                self.assertIn(accepted, words)
         shapes = (
             ['verified'],
             'verified',
@@ -83,9 +89,14 @@ class LabelReaderTests(unittest.TestCase):
         for shape in shapes:
             with self.subTest(shape=shape):
                 fx.write_install(self.config, registry_labels=shape)
-                with self.assertRaises(plugins.PluginRefused) as ctx:
-                    plugins.read_install(self.plugins)
-                self.assertEqual(ctx.exception.detail, 'registry_label')
+                install = plugins.read_install(self.plugins)
+                self.assertEqual(install['registry_labels'], {})
+                [words] = install['registry_labels_dropped']
+                if isinstance(shape, dict):
+                    self.assertIn('key %r,' % next(iter(shape)), words)
+                else:
+                    self.assertIn('found %s,' % settings._shown(shape), words)
+                self.assertIn(accepted, words)
 
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)
@@ -165,16 +176,15 @@ class LabelLoadTests(unittest.TestCase):
         self.assertNotIn('order', mismatch['permissions'])
         self.assertIn('unlisted (a label, not a gate)', [f['detail'] for f in mismatch['findings']])
 
-    def test_an_unknown_label_value_refuses_the_install_and_loads_nothing(self):
+    def test_an_unknown_label_value_drops_its_entry_and_the_plugin_loads_unlisted(self):
         manifest = fx.write_plugin(self.plugins_dir / 'label.bad', self.source, plugin_id='label.bad',
                                    permissions=PERMS)
         fx.write_install(self.config, grants=[fx.grant_for(self.source, plugin_id='label.bad', permissions=PERMS)],
                          registry_labels={_digest(manifest): 'official'})
-        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR'):
-            host = self.host()
-        self.assertEqual([(row['state'], row['code'], row['detail']) for row in host.records],
-                         [('refused', 'plugin_install_config_invalid', 'registry_label')])
-        self.assertIsNone(host.loader)
+        host = self.host()
+        self.assertEqual([(row['state'], row['code'], row['registry_label'], row['trust'], row['permissions'])
+                          for row in host.records], [('loaded', None, 'unlisted', 'unsigned', ['read', 'panel'])])
+        self.assertIsNotNone(host.loader)
 
     def test_a_plugin_with_no_label_loads_exactly_as_one_with_an_empty_map(self):
         # The key omitted, and the key present but empty, are both unlisted, and the load matches.

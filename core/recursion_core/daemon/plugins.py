@@ -31,7 +31,10 @@ Install layout, all operator-owned and not group- or other-writable::
 ``registry_labels`` is the label the installer saw for that manifest. The key is the SHA-256 of
 the manifest file's bytes. A missing key, or a key that is not the manifest now installed, is
 unlisted. The label is not a permission and not a grant: it never changes trust, a permission,
-or whether the plugin loads.
+or whether the plugin loads. So a part of the map that is not a digest mapped to an accepted
+spelling is dropped for that part alone, with words that name the key, the value found and the
+accepted spellings (its manifest is shown unlisted), and a value that is not an object is dropped
+whole: neither refuses the install file, a grant or a plugin.
 
 What a loaded plugin may give the daemon (plain values; a plugin imports nothing from Recursion):
 
@@ -75,6 +78,7 @@ from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth,
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
 from recursion_core.plugin_security.signing import backend_available
+from recursion_core.settings import _shown as _shown_value
 
 from .breaker import STORE_DIR
 from .gui import _snapshot
@@ -93,7 +97,9 @@ CRYPTOGRAPHY_MISSING = 'cryptography missing; install recipe in plugin_security/
 EFFECT_PERMISSIONS = {'order': 'order'}
 AUTHORITY_REQUIRED = frozenset({'order'})
 _INSTALL_KEYS = frozenset({'trusted_keys', 'grants', 'reserved', 'authority_anchor', 'registry_labels'})
-_LABELS = frozenset({'verified', 'non_verified'})
+# The spellings a registry label may have, in the order the words name them.
+ACCEPTED_LABELS = ('verified', 'non_verified')
+_LABELS = frozenset(ACCEPTED_LABELS)
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _GRANT_KEYS = frozenset({'plugin_id', 'artifact_sha256', 'signer_key_id', 'permissions', 'unsigned_order_acknowledged',
                          'order_after_revoked_key', 'order_after_revocation_generation', 'developer_key_id'})
@@ -122,6 +128,18 @@ NOT_A_FOLDER = ('it is not a folder, so it was not opened, no install.json and n
 # The modes a repair command can change. Any other finding (a link, another owner, not a directory) gets words only.
 _MODE_ONLY = frozenset({'group-writable', 'other-writable'})
 _UNREAD = object()
+# A registry_labels part that is not a manifest digest mapped to an accepted spelling is dropped for that part
+# alone: a label decides nothing, so dropping it can widen nothing. Every key and value is shown as
+# settings._shown shows a value, so the words stay one bounded line whatever install.json holds.
+_ACCEPTED_WORDS = ' or '.join(_shown_value(label) for label in ACCEPTED_LABELS)
+LABEL_DROPPED = ('a registry_labels entry was dropped: key %s, value %s; %s; the manifest it names is shown unlisted '
+                 'and loads as any other; write ' + _ACCEPTED_WORDS + ' under the SHA-256 of that manifest.json, '
+                 'or remove the entry')
+LABEL_NOT_A_DIGEST = 'the key is not the SHA-256 of a manifest (64 lower-case hex)'
+LABEL_NOT_ACCEPTED = 'the value is not an accepted spelling (' + _ACCEPTED_WORDS + ')'
+LABELS_NOT_AN_OBJECT = ('registry_labels was dropped whole: found %s, where an object must map the SHA-256 of a '
+                        'manifest to ' + _ACCEPTED_WORDS + '; every manifest is shown unlisted and loads as any '
+                        'other; write such an object, or remove registry_labels')
 # O7 reads (ADV2-3). Uncalibrated defaults: a plugin call that has not answered by its deadline is
 # answered 504 and the plugin is marked degraded; a read that finds another one running waits this
 # long for its turn, then answers busy. A timed-out call cannot be stopped in-process, so while it
@@ -275,22 +293,32 @@ def _read_owned(path, limit, *, missing_ok=False):
 
 
 def _registry_labels(value):
-    """The installer's labels, or a typed refusal. Absent and ``{}`` are no labels."""
+    """``(labels, dropped)``: the installer's labels, and the words for each part of the map that was dropped.
+
+    Absent and ``{}`` are no labels. A label decides nothing, so it never refuses the install file, a grant or a
+    plugin: an entry whose key is not a manifest digest or whose value is not an accepted spelling is dropped for
+    that entry alone (the manifest it names is shown unlisted, as with no entry), and a value that is not an object
+    is dropped whole.
+    """
     if not isinstance(value, dict):
-        raise PluginRefused('plugin_install_config_invalid', 'registry_label')
-    labels = {}
+        return {}, [LABELS_NOT_AN_OBJECT % _shown_value(value)]
+    labels, dropped = {}, []
     for digest, label in value.items():
-        if (not isinstance(digest, str) or _SHA256.fullmatch(digest) is None
-                or not isinstance(label, str) or label not in _LABELS):
-            raise PluginRefused('plugin_install_config_invalid', 'registry_label')
-        labels[digest] = label
-    return labels
+        wrong = [words for bad, words in ((not isinstance(digest, str) or _SHA256.fullmatch(digest) is None,
+                                           LABEL_NOT_A_DIGEST),
+                                          (not isinstance(label, str) or label not in _LABELS, LABEL_NOT_ACCEPTED))
+                 if bad]
+        if wrong:
+            dropped.append(LABEL_DROPPED % (_shown_value(digest), _shown_value(label), ' and '.join(wrong)))
+        else:
+            labels[digest] = label
+    return labels, dropped
 
 
 def _no_install():
     """What an install with no install.json gives: no trusted key, no grant, no reserved effect, no anchor, no label."""
     return {'trusted_keys': {}, 'grants': {}, 'reserved': ReservedEffects(), 'authority_anchor': None,
-            'registry_labels': {}}
+            'registry_labels': {}, 'registry_labels_dropped': ()}
 
 
 def _repair(path, detail):
@@ -365,9 +393,10 @@ def read_install(directory):
     anchor = data.get('authority_anchor')
     if not (anchor is None or isinstance(anchor, str)):
         raise PluginRefused('plugin_install_config_invalid', 'authority_anchor')
+    labels, dropped = _registry_labels(data.get('registry_labels', {}))
     return {'trusted_keys': keys, 'grants': grants,
             'reserved': ReservedEffects(frozenset(hosts), tuple(prefixes)), 'authority_anchor': anchor,
-            'registry_labels': _registry_labels(data.get('registry_labels', {}))}
+            'registry_labels': labels, 'registry_labels_dropped': tuple(dropped)}
 
 
 class PluginHost:

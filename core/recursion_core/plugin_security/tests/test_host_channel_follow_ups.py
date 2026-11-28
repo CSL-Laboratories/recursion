@@ -593,5 +593,50 @@ class StaleMarkTests(unittest.TestCase):
         self.assertGreater(refused, 0)
 
 
+# ------------------------------------------------------------------------------------------------ the value's own type
+def _raising_dict(exc):
+    class Raising(dict):
+        def items(self):
+            raise exc
+    return Raising(a=1)
+
+
+class ValueOwnExceptionTests(unittest.TestCase):
+    """A value's own exception is call_failed naming its own type, never a guess at a fault of the value."""
+
+    def answer(self, value):
+        answer = hc.HostEnd({"registry": lambda: value}).receive(call())
+        self.assertEqual((answer["type"], answer["id"], answer["code"]), ("refusal", 7, "call_failed"))
+        self.assertEqual(hc.decode(hc.encode(answer)[4:]), answer)
+        return answer["detail"]
+
+    def test_a_values_own_type_error_is_named_type_error(self):
+        self.assertEqual(self.answer(_raising_dict(TypeError("mine"))), "TypeError")
+
+    def test_a_values_own_value_error_is_named_value_error(self):
+        self.assertEqual(self.answer(_raising_dict(ValueError("mine"))), "ValueError")
+
+    def test_a_values_own_recursion_error_is_named_recursion_error(self):
+        self.assertEqual(self.answer(_raising_dict(RecursionError("mine"))), "RecursionError")
+
+    def test_a_values_own_unicode_encode_error_is_named_unicode_encode_error(self):
+        self.assertEqual(self.answer(_raising_dict(UnicodeEncodeError("utf-8", "x", 0, 1, "mine"))),
+                         "UnicodeEncodeError")
+
+    def test_an_int_too_long_to_write_is_named_an_int_and_the_encoders_own_faults_keep_their_names(self):
+        detail = self.answer(10 ** (sys.get_int_max_str_digits() + 700))
+        self.assertTrue(detail.startswith(f"int (more than {sys.get_int_max_str_digits()} digits"), detail)
+        nested = []
+        for _ in range(100_000):
+            nested = [nested]
+        circular = []
+        circular.append(circular)
+        for value, named in (({1, 2}, "set"), ({(1, 2): 3}, "dict (a key that is not text"),
+                             (float("nan"), "float (NaN or infinity)"), (circular, "a value that holds itself"),
+                             (nested, "a value nested too deep"), ("\ud800", "str (it holds a lone surrogate)")):
+            with self.subTest(named=named):
+                self.assertTrue(self.answer(value).startswith(named))
+
+
 if __name__ == "__main__":
     unittest.main()

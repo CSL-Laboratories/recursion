@@ -410,28 +410,56 @@ def refusal(message: object, exc: ChannelRefusal) -> dict:
     return {"type": "refusal", "id": _id_of(message), "code": exc.code, "detail": exc.detail[:1000]}
 
 
+class _NotJSON(TypeError):
+    """Raised by ``_as_json``'s own ``default`` only: the encoder met a value JSON has no form for."""
+
+
+def _encoder_fault(exc: BaseException) -> str | None:
+    """The name of what the JSON encoder itself could not write, read from its own exception (its exact type
+    and its own words), or None: then the exception is not the encoder's but the value's own (raised by its own
+    code while it was written) and is named by its type, as every other exception of the value is."""
+    text = str(exc)
+    if type(exc) is TypeError and text.startswith("keys must be "):
+        return "dict (a key that is not text, a number, true, false or null)"
+    if type(exc) is ValueError:
+        if text.startswith("Circular reference detected"):
+            return "a value that holds itself"
+        if text.startswith("Out of range float values are not JSON compliant"):
+            return "float (NaN or infinity)"
+        if text.startswith("Exceeds the limit (") and "integer string conversion" in text:
+            return (f"int (more than {sys.get_int_max_str_digits()} digits, the most this interpreter writes as text; "
+                    "send it as text of your own making)")
+    if type(exc) is RecursionError and "while encoding a JSON" in text:
+        return "a value nested too deep"
+    return None
+
+
 def _as_json(value: object) -> tuple[str | None, bytes]:
     """``value`` written as a frame's JSON (as ``framing.encode_frame`` writes it): ``(None, its bytes)``, or
-    ``(the name of what cannot be written, b"")``. Any other exception, raised by the value's own code while
-    it is written (a ``dict`` subclass's ``items``), passes to the caller, which runs this inside its guard."""
+    ``(the name of what cannot be written, b"")``. Only the encoder's own faults are named here (a type JSON has
+    no form for, a key that is not text, NaN, a value that holds itself, a value nested too deep, an int longer
+    than the interpreter writes, a lone surrogate). Any other exception, raised by the value's own code while it
+    is written (a ``dict`` subclass's ``items``), a ``TypeError`` or a ``ValueError`` too, passes to the caller,
+    which runs this inside its guard and names it by its type."""
     found: list[str] = []
 
     def default(obj: object) -> object:
         found.append(type(obj).__name__)
-        raise TypeError("not JSON")
+        raise _NotJSON("not JSON")
 
     try:
-        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
-                          default=default).encode("utf-8")
+        written = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=default)
+    except _NotJSON:
+        return found[-1], b""
+    except (TypeError, ValueError, RecursionError) as exc:
+        problem = _encoder_fault(exc)
+        if problem is None:
+            raise
+        return problem, b""
+    try:
+        return None, written.encode("utf-8")
     except UnicodeEncodeError:
         return "str (it holds a lone surrogate)", b""
-    except RecursionError:
-        return "a value nested too deep", b""
-    except TypeError:
-        return (found[0] if found else "dict (a key that is not text, a number, true, false or null)"), b""
-    except ValueError as exc:
-        return ("a value that holds itself" if "ircular" in str(exc) else "float (NaN or infinity)"), b""
-    return None, text
 
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:

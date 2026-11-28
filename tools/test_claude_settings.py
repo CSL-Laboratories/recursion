@@ -51,6 +51,25 @@ TOOL_TEST_NAME = re.compile(r"test_[a-z0-9_]+\.py")
 TOOL_TEST_RULE = re.compile(r"Bash\((?:python|python3) -X utf8 -B (?P<path>.*)\)")
 CODE_RULE_PREFIXES = tuple(f"Bash({py} -X utf8 -B " for py in PYTHONS)
 GIT_TIMEOUT = 30  # seconds per git call, the same bound as the guard call below
+# The variables that point git at another repository, index, object store or settings
+# (git rev-parse --local-env-vars; the list of git 2.43), and the numbered config pairs.
+GIT_LOCAL_ENV = frozenset((
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX", "GIT_SHALLOW_FILE", "GIT_COMMON_DIR"))
+GIT_CONFIG_PAIR = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
+
+
+def git_env(**extra):
+    """The environment for a git call of this test: os.environ without GIT_LOCAL_ENV and the
+    GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> pairs, so git acts only on the folder named
+    by -C, with LC_ALL=C, and then extra on top. GIT_TEST_ASSUME_DIFFERENT_OWNER is kept."""
+    env = {name: value for name, value in os.environ.items()
+           if name not in GIT_LOCAL_ENV and not GIT_CONFIG_PAIR.fullmatch(name)}
+    env["LC_ALL"] = "C"
+    env.update(extra)
+    return env
 
 
 def git_reason(stderr):
@@ -69,9 +88,10 @@ def tracked_tool_files(root):
     if git is None:
         return None, ("git is not on PATH", "put git on PATH and run this test again")
     try:
-        # LC_ALL=C keeps git's error in the words this function tells apart.
+        # git_env: LC_ALL=C keeps git's error in the words this function tells apart, and
+        # no GIT_DIR, GIT_INDEX_FILE or config of the caller's environment is obeyed.
         result = subprocess.run([git, "-C", str(root), "ls-files", "-z", "--", "tools"],
-                                env=dict(os.environ, LC_ALL="C"),
+                                env=git_env(),
                                 capture_output=True, timeout=GIT_TIMEOUT, check=False)
     except subprocess.TimeoutExpired:
         return None, (f"git ls-files ran past the limit of {GIT_TIMEOUT} seconds",
@@ -273,9 +293,9 @@ class CopyPolicyTests(unittest.TestCase):
         return root
 
     def git(self, *args):
-        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-        subprocess.run([shutil.which("git"), "-C", str(self.root), *args], env=env,
-                       capture_output=True, timeout=GIT_TIMEOUT, check=True)
+        env = git_env(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run([shutil.which("git"), "-C", str(self.root), *args], env=env,
+                              capture_output=True, timeout=GIT_TIMEOUT, check=True)
 
     def write_tool(self, rel, track):
         path = self.root / rel
@@ -364,15 +384,18 @@ class CopyPolicyTests(unittest.TestCase):
         self.assertIn("; run this test in a git checkout of the repository", message)
 
     def test_a_checkout_git_refuses_shows_gits_reason_not_its_hint(self):
-        # git's own test switch makes this checkout look owned by another user,
-        # for the tracking call only; no settings of the person's git are read.
+        # git's own test switch makes this checkout look owned by another user, for the
+        # tracking call only. Shut out: the person's global and system git settings
+        # (GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM), and, through git_env, every GIT_LOCAL_ENV
+        # variable of the caller's environment (GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_COUNT and
+        # the rest) and every GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>.
         switch = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                   "GIT_CONFIG_NOSYSTEM": "1"}
         with mock.patch.dict(os.environ, switch):
             # Ask git itself first, with the same listing call: only a git that still lists
             # the files with the switch set has not refused, and only then may this test skip.
             listed = subprocess.run([shutil.which("git"), "-C", str(self.root), "ls-files", "-z",
-                                     "--", "tools"], env=dict(os.environ, LC_ALL="C"),
+                                     "--", "tools"], env=git_env(),
                                     capture_output=True, timeout=GIT_TIMEOUT, check=False)
             if listed.returncode == 0:
                 self.skipTest("this git still lists the files with GIT_TEST_ASSUME_DIFFERENT_OWNER "
@@ -386,6 +409,26 @@ class CopyPolicyTests(unittest.TestCase):
         self.assertNotIn("safe.directory", message)
         self.assertNotIn("git config --global", message)
         self.assert_no_checkout_advice(message)
+
+    def test_git_settings_of_the_environment_cannot_hide_the_ownership_case(self):
+        # A caller's environment may carry git settings (GIT_CONFIG_COUNT with its pairs); one
+        # that trusts every folder must not turn git's ownership refusal into a listing.
+        switch = {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                  "GIT_CONFIG_NOSYSTEM": "1"}
+        listed = subprocess.run([shutil.which("git"), "-C", str(self.root), "ls-files", "-z",
+                                 "--", "tools"], env=git_env(**switch),
+                                capture_output=True, timeout=GIT_TIMEOUT, check=False)
+        if listed.returncode == 0:
+            self.skipTest("this git still lists the files with GIT_TEST_ASSUME_DIFFERENT_OWNER "
+                          "set, so it does not honour the switch and the ownership case "
+                          "cannot be shown here")
+        trust = dict(switch, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory",
+                     GIT_CONFIG_VALUE_0="*")
+        with mock.patch.dict(os.environ, trust):
+            tracked, why_not = tracked_tool_files(self.root)
+        self.assertIsNone(tracked, "a setting of the caller's environment made git list a "
+                                   "checkout it refuses")
+        self.assertIn("git refuses this checkout: another user owns it", why_not[0])
 
     def test_no_git_on_path_says_so(self):
         empty = self.root / "no-git-here"
@@ -426,6 +469,66 @@ class CopyPolicyTests(unittest.TestCase):
         self.assertNotIn("hint:", message)
         self.assertNotIn("git config --global", message)
         self.assert_no_checkout_advice(message)
+
+
+class CallerGitSettingsTests(unittest.TestCase):
+    """The git calls of this file obey no repository setting of the caller's environment."""
+
+    def test_git_env_drops_what_points_git_elsewhere_and_keeps_the_rest(self):
+        given = {name: "x" for name in GIT_LOCAL_ENV}
+        given.update(GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*",
+                     GIT_CONFIG_KEY_12="a.b", GIT_CONFIG_VALUE_12="c",
+                     GIT_TEST_ASSUME_DIFFERENT_OWNER="1", LC_ALL="de_DE.UTF-8")
+        with mock.patch.dict(os.environ, given):
+            env = git_env(GIT_CONFIG_NOSYSTEM="1")
+        self.assertFalse(set(env) & GIT_LOCAL_ENV)
+        self.assertFalse([name for name in env if GIT_CONFIG_PAIR.fullmatch(name)])
+        self.assertEqual(env["GIT_TEST_ASSUME_DIFFERENT_OWNER"], "1")
+        self.assertEqual(env["LC_ALL"], "C")
+        self.assertEqual(env["GIT_CONFIG_NOSYSTEM"], "1")
+        self.assertEqual(git_env(LC_ALL="POSIX")["LC_ALL"], "POSIX")
+
+    def test_git_names_no_repository_variable_outside_the_list(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git not on PATH")
+        named = subprocess.run([git, "rev-parse", "--local-env-vars"], env=git_env(),
+                               capture_output=True, timeout=GIT_TIMEOUT, check=True)
+        missing = set(named.stdout.decode("utf-8", "replace").split()) - GIT_LOCAL_ENV
+        self.assertFalse(missing, f"add these to GIT_LOCAL_ENV: {sorted(missing)}")
+
+    def test_a_callers_git_dir_and_index_are_left_alone(self):
+        git = shutil.which("git")
+        if git is None:
+            self.skipTest("git not on PATH")
+        tmp = tempfile.TemporaryDirectory(prefix="claude-settings-other-", ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        other = Path(tmp.name)
+
+        def run(*args):
+            return subprocess.run([git, "-C", str(other), "-c", "user.name=t",
+                                   "-c", "user.email=t@t.invalid", *args],
+                                  env=git_env(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+                                  capture_output=True, timeout=GIT_TIMEOUT, check=True).stdout
+
+        run("init", "-q")
+        (other / "KEEP.txt").write_text("keep\n", encoding="utf-8")
+        run("add", "KEEP.txt")
+        run("commit", "-q", "-m", "one")
+        index = other / ".git" / "index"
+        before, listed = index.read_bytes(), run("ls-files", "-z")
+        case = CopyPolicyTests("test_this_repositorys_settings_pass_on_a_copy")
+        aimed = {"GIT_DIR": str(other / ".git"), "GIT_INDEX_FILE": str(index)}
+        with mock.patch.dict(os.environ, aimed):
+            try:
+                case.setUp()
+                check_policy(case, case.root)
+            finally:
+                case.doCleanups()
+        self.assertEqual(run("ls-files", "-z"), listed,
+                         "the policy test changed what the index GIT_INDEX_FILE names holds")
+        self.assertEqual(index.read_bytes(), before,
+                         "the policy test wrote into the index GIT_INDEX_FILE names")
 
 
 class GitReasonTests(unittest.TestCase):

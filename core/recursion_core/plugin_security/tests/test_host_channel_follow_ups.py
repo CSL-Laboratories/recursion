@@ -502,5 +502,96 @@ class AnswerSizeTests(unittest.TestCase):
             hc.encode(dict(answer, bytes_b64=answer["bytes_b64"] + "AAAA"))
 
 
+# ------------------------------------------------------------------------------------------------ a stale mark
+class _Raised(RuntimeError):
+    """What the hook of the stale-mark test raises, at one line event of the end's module."""
+
+
+def _stale_scenarios():
+    """Each: (name, the end, the outer request, the requests that must be served after it, the inner request)."""
+    host = hc.HostEnd({"registry": lambda: 1})
+    yield ("host-receive", host, lambda: host.receive(call()),
+           (lambda: host.receive(call(id_=8))["type"] == "result", lambda: host.call("registry")["type"] == "call"),
+           lambda: host.call("registry"))
+    host = hc.HostEnd({"registry": lambda: 1})
+    yield ("host-call", host, lambda: host.call("registry"),
+           (lambda: host.receive(call(id_=8))["type"] == "result", lambda: host.call("registry")["type"] == "call"),
+           lambda: host.call("registry"))
+    for name in ("daemon-receive", "daemon-load"):
+        daemon = hc.DaemonEnd("demo.plugin", Core())
+        core = {"type": "core", "id": 3, "bytes_b64": "e30="}
+        load = (lambda daemon=daemon: daemon.load("demo.plugin", b"{}", {hc.ARTIFACT: b"x"}))
+        outer = (lambda daemon=daemon, core=core: daemon.receive(dict(core))) if name == "daemon-receive" else load
+        yield (name, daemon, outer,
+               (lambda daemon=daemon, core=core: daemon.receive(dict(core, id=4))["type"] == "core",
+                lambda load=load: type(load()) is bytes),
+               lambda daemon=daemon, core=core: daemon.receive(dict(core, id=9)))
+
+
+def run_hooked(nth, raise_it):
+    """Run every scenario's outer request with a trace function that, at the ``nth`` line event of the end's
+    module, raises ``_Raised`` (``raise_it``) or makes the inner request while the end's mark is set. ``nth`` 0
+    does neither and counts the line events. Returns, per scenario, (line events, the line it fired at, what the
+    inner request did, the requests after it that were not served)."""
+    out = {}
+    for name, end, outer, after, inner in _stale_scenarios():
+        state = {"lines": 0, "at": None, "inner": None}
+
+        def tracer(frame, event, arg, state=state, end=end, inner=inner):
+            if event == "line" and frame.f_code.co_filename == FILE:
+                state["lines"] += 1
+                if state["lines"] == nth and state["at"] is None:
+                    state["at"] = frame.f_lineno
+                    if raise_it:
+                        raise _Raised(frame.f_lineno)
+                    if getattr(end, "_depth", 0):
+                        try:
+                            inner()
+                            state["inner"] = "served"
+                        except hc.ChannelReentered:
+                            state["inner"] = "refused"
+                    else:
+                        state["inner"] = "outside"
+            return tracer
+
+        sys.settrace(tracer)
+        try:
+            outer()
+        except _Raised:
+            pass
+        finally:
+            sys.settrace(None)
+        dead = []
+        for index, request in enumerate(after):
+            try:
+                if not request():
+                    dead.append((index, "answered wrongly"))
+            except hc.ChannelReentered:
+                dead.append((index, "ChannelReentered"))
+        out[name] = (state["lines"], state["at"], state["inner"], dead)
+    return out
+
+
+class StaleMarkTests(unittest.TestCase):
+    """An exception a hook raises at any line of a section leaves no end dead, and no true re-entry is served."""
+
+    def test_a_hook_that_raises_at_any_line_leaves_the_end_serving_and_a_true_reentry_is_still_refused(self):
+        counted = run_hooked(0, False)
+        dead, served, refused = [], [], 0
+        for nth in range(1, max(lines for lines, _, _, _ in counted.values()) + 1):
+            for name, (_, at, _, left) in run_hooked(nth, True).items():
+                if left:
+                    dead.append((name, at, left))
+            for name, (_, at, inner, _) in run_hooked(nth, False).items():
+                if inner == "served":
+                    served.append((name, at))
+                refused += inner == "refused"
+        for name, (lines, _, _, _) in counted.items():
+            self.assertGreater(lines, 0, name)
+        self.assertEqual(dead, [], "a hook's exception left an end refusing every later request on this thread")
+        self.assertEqual(served, [], "a request from inside a running section was served")
+        self.assertGreater(refused, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

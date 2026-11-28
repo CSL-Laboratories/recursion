@@ -57,6 +57,12 @@ later work):
   lock is taken; a request that finds the mark set is refused there, in every line of that span, checked
   or not: it is never checked (no base64 is decoded for it) and never served. A handler, a core request
   and a refusal's words run after the mark is cleared, so a handler that calls on its own end is served.
+  The mark names the section that set it (its own frame) and holds only while that section still runs on
+  this thread's stack: a mark left set by an exception that a trace or monitoring function raised where the
+  section could not clear it (the line of a ``try:``, the first line of a ``finally``) refuses nothing, and
+  the next request on that thread is served. The end's lock such an exception may leave held (one raised on
+  the line of ``with self._lock:``) is not let go by this: the thread that holds it still enters, any other
+  thread waits.
 * ``receive`` keeps the message it is handed, without a copy: the caller hands the message over and
   does not change it afterwards. ``decode`` makes a new object for every frame it reads.
 * Frame size: a ``load`` frame (daemon to host only) may be as large as the daemon's largest package
@@ -82,6 +88,7 @@ import base64
 import binascii
 import json
 import re
+import sys
 import threading
 from typing import Any, Callable, Mapping
 
@@ -487,6 +494,23 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
     return {"type": "result", "id": message["id"], "value": json.loads(text)}
 
 
+def _running(mark: object) -> bool:
+    """True while ``mark``, the frame of the section that set an end's mark on this thread, is still running on
+    this thread's stack: then a request is made from inside that section and is refused. A mark whose section
+    is no longer on the stack is stale (an exception raised by a trace or monitoring function at a line where the
+    section could not clear it, the line of a ``try:`` or the first line of a ``finally``, left it set): it
+    refuses nothing, and the next section sets its own. Only a set mark is looked at: a section that finds none
+    walks no stack."""
+    if mark is None:
+        return False
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame is mark:
+            return True
+        frame = frame.f_back
+    return False
+
+
 # What stopped a request inside an end's lock: the words are made, and the exception raised, after it is let go.
 _STOP_ENDED, _STOP_FORM, _STOP_SECOND_HELLO, _STOP_SETTLE = 1, 2, 3, 4
 
@@ -505,13 +529,13 @@ class _Order:
 
     def __init__(self, receiver: str) -> None:
         self._receiver, self._lock = receiver, threading.RLock()
-        self._inside = threading.local()  # this end's mark for each thread: ``on`` while that thread is inside
+        self._inside = threading.local()  # this end's mark for each thread: ``on`` names the section's own frame
         self._hello, self._ended = False, False
 
     @property
     def _depth(self) -> int:
-        """1 while this thread is inside this end (its mark is set), else 0."""
-        return 1 if getattr(self._inside, "on", False) else 0
+        """1 while this thread is inside this end (its mark names a section still running on its stack), else 0."""
+        return 1 if _running(getattr(self._inside, "on", None)) else 0
 
     def bye(self, reason: str = "") -> bytes:
         """The frame of this end's own ``bye``; the channel ends at this end as when it takes a bye: every later
@@ -536,9 +560,9 @@ class _Order:
         is checked, and nothing is taken.
         """
         inside = self._inside
-        if getattr(inside, "on", False):
+        if _running(getattr(inside, "on", None)):
             raise ChannelReentered()
-        inside.on = True
+        inside.on = sys._getframe()
         try:
             try:
                 checked, form = check_message(message, receiver=self._receiver), None
@@ -564,7 +588,7 @@ class _Order:
                 elif settle is not None and settle(kind, id_, checked):
                     stop = _STOP_SETTLE
         finally:
-            inside.on = False
+            inside.on = None
         if stop == _STOP_ENDED:
             raise ChannelRefusal("message_invalid", _ENDED)
         if stop == _STOP_FORM:
@@ -605,14 +629,14 @@ class DaemonEnd(_Order):
         if plugin_id != self.plugin_id:
             raise ValueError("one channel per loaded plugin: a load names the plugin the channel was opened for")
         inside = self._inside
-        if getattr(inside, "on", False):
+        if _running(getattr(inside, "on", None)):
             raise ChannelReentered()
-        inside.on = True
+        inside.on = sys._getframe()
         try:
             with self._lock:
                 ended = self._ended
         finally:
-            inside.on = False
+            inside.on = None
         if ended:
             raise ValueError(_ENDED_SEND)
         if len(manifest) > MAX_MANIFEST_BYTES:
@@ -676,10 +700,10 @@ class HostEnd(_Order):
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past
         ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used)."""
         inside = self._inside
-        if getattr(inside, "on", False):
+        if _running(getattr(inside, "on", None)):
             raise ChannelReentered()
         stop, id_ = None, None
-        inside.on = True
+        inside.on = sys._getframe()
         try:
             with self._lock:
                 if self._ended:
@@ -691,7 +715,7 @@ class HostEnd(_Order):
                     self._next_id = id_ + 1
                     self._open.add(id_)
         finally:
-            inside.on = False
+            inside.on = None
         if stop is not None:
             raise ValueError(stop)
         return {"type": "call", "id": id_, "name": name, "args": dict(args or {})}

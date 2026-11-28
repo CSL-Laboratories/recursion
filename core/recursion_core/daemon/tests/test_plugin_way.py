@@ -1,0 +1,516 @@
+"""No plugin is loaded from, and no install.json is trusted under, a folder another user can change on the way to
+it, and nothing is read by a path that can be swapped between the look and the read.
+
+Whoever can write a folder above the install directory (or above a --plugin directory) can rename that directory
+away, put another in its place, or remove it. If the daemon judges the directory by its path and then reads by the
+path again, the reserved hosts and credential prefixes of install.json can be dropped and a plugin that names them
+runs in the daemon. Each case here builds its own folders in a temporary folder of its own and sets their modes
+itself; every plugin.py writes a marker when its code runs, and the markers of the two plugins that name a reserved
+host or a reserved credential prefix must stay absent. An audit hook records every file the process opens, so a
+case can show that install.json was never opened.
+
+The swaps are made certain by a stand-in wrapped around the host's own steps (the look, the opening of the
+directory, the listing), never by a sleep. The races of the last class run real threads against the start, each a
+hard count of builds (PLUGIN_RACE_BUILDS). Each start is bounded by PLUGIN_READ_GUARD_SECONDS of the read guard's
+tests. ``python -m recursion_core.daemon.tests.test_plugin_way race [builds]`` prints the races' counts.
+"""
+import collections
+import hashlib
+import logging
+import os
+from pathlib import Path
+import shlex
+import shutil
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+from recursion_core.daemon import plugins
+from recursion_core.daemon.tests import plugin_fixture as fx
+from recursion_core.daemon.tests import test_plugin_read_guard as guard
+from recursion_core.plugin_security import canonical
+from recursion_core.plugin_security.tests.support import FakeGilProbe
+
+# The builds of each race below. It becomes a row of the person's settings file (shipped default 300, the count of
+# the earlier races of this host) once that file is at this branch's base.
+PLUGIN_RACE_BUILDS = 300
+
+LINUX = sys.platform.startswith('linux')
+LINUX_ONLY = 'Linux-only: folder modes, the sticky bit and uid ownership as the plugin host checks them'
+SENTENCE = 'install.json was not read, so no plugin was loaded'
+SOURCE = b'def registry():\n    return {"panels": []}\n'
+# (name, permissions, network destinations, credential refs, granted by the person's install.json)
+FOUR = (('res', ('network',), ('api.reserved.example:443',), (), True),
+        ('cred', ('credential',), (), ('vault/token',), True),
+        ('grant', ('panel',), (), (), True),
+        ('plain', ('panel',), (), (), False))
+RESERVED = {'hosts': ['reserved.example'], 'credential_prefixes': ['vault/']}
+SOUND = {'res': ('refused', 'reserved_destination', None), 'cred': ('refused', 'reserved_credential', None),
+         'grant': ('loaded', None, ['panel']), 'plain': ('loaded', None, [])}
+UNRESTRICTED = {name: ('loaded', None, []) for name, *_ in FOUR}
+
+_OPENED = []
+_RECORDING = threading.Event()
+
+
+def _audit(event, args):
+    if event == 'open' and _RECORDING.is_set() and args and isinstance(args[0], (str, bytes, os.PathLike)):
+        _OPENED.append(os.fsdecode(args[0]))
+
+
+sys.addaudithook(_audit)
+
+
+class _Lines(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.ERROR)
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _loosen_back(root):
+    """Give every folder under ``root`` back to its owner, so the cleanup can remove it."""
+    for top, folders, _ in os.walk(root):
+        for name in folders:
+            path = os.path.join(top, name)
+            if not os.path.islink(path):
+                try:
+                    os.chmod(path, 0o700)
+                except OSError:
+                    pass
+
+
+class Layout:
+    """``base``/``config``/``recursion``/``plugins`` with install.json, four plugins named by --plugin in ``base``/own
+    (or inside the install directory), and an alternative install directory ``recursion``/alt holding the other
+    user's install.json: no reservation, and a grant for ``plain``."""
+
+    def __init__(self, root, *, base=None, inner=False, install=True):
+        self.root = root
+        self.base = base or root / 'b'
+        self.xdg = self.base / 'config'
+        self.config = self.xdg / 'recursion'
+        self.installed = self.config / 'plugins'
+        self.marks = root / 'marks'
+        self.marks.mkdir(mode=0o700, exist_ok=True)
+        self.config.mkdir(parents=True, mode=0o700, exist_ok=True)
+        home = self.installed if inner else self.base / 'own'
+        self.dirs, grants, self.sources = [], [], {}
+        for name, permissions, destinations, credentials, granted in FOUR:
+            source = ('open(%r, "w").close()\n' % str(self.marks / name)).encode() + SOURCE
+            manifest = canonical({'schema': 'csl-plugin-manifest/vNext', 'plugin_id': 'way.' + name,
+                                  'version': '1.0.0', 'artifact_sha256': _digest(source),
+                                  'dependency_lock_sha256': '0' * 64, 'install_scripts': [],
+                                  'developer_key': fx.FAKE_DEVELOPER_KEY, 'permissions': list(permissions),
+                                  'network_destinations': list(destinations), 'credential_refs': list(credentials)})
+            fx.write_plugin(home / name, source, manifest=manifest)
+            self.dirs.append(home / name)
+            self.sources[name] = source
+            if granted:
+                grants.append(fx.grant_for(source, plugin_id='way.' + name, permissions=permissions))
+        if install:
+            fx.write_install(self.config, grants=grants, reserved=RESERVED)
+        else:
+            shutil.rmtree(self.installed, True)
+        self.alt = self.config / 'alt'
+        other = fx.write_install(self.root / 'other', grants=[
+            fx.grant_for(self.sources['plain'], plugin_id='way.plain', permissions=('panel',))],
+            reserved={'hosts': [], 'credential_prefixes': []})
+        os.rename(other, self.alt)
+
+    def ran(self):
+        return sorted(p.name for p in self.marks.iterdir())
+
+    def clear(self):
+        for p in self.marks.iterdir():
+            p.unlink()
+
+    def build(self, dirs=None):
+        """A start of the plugin host: (host, its error lines, the files it opened). An exception is returned."""
+        lines = _Lines()
+        logger = logging.getLogger('recursion_core.daemon.plugins')
+        logger.addHandler(lines)
+        del _OPENED[:]
+        _RECORDING.set()
+        try:
+            host = plugins.PluginHost(self.config, self.root / 'state', plugin_dirs=self.dirs if dirs is None else dirs,
+                                      gil_probe=FakeGilProbe(), verification_available=lambda: True)
+        except Exception as exc:  # noqa: BLE001 - the case reports it
+            host = exc
+        finally:
+            _RECORDING.clear()
+            logger.removeHandler(lines)
+        return host, lines.lines, list(_OPENED)
+
+
+def outcome(host):
+    return {Path(r['source']).name: (r['state'], r['code'], r.get('permissions')) for r in host.records
+            if Path(r['source']).name in SOUND}
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class PluginWayTests(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='rc-plugin-way-'))
+        os.chmod(self.tmp, 0o700)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(_loosen_back, self.tmp)
+        self.count = 0
+
+    def layout(self, **kwargs):
+        self.count += 1
+        root = self.tmp / ('case-%d' % self.count)
+        root.mkdir(mode=0o700)
+        return Layout(root, **kwargs)
+
+    def start(self, layout, dirs=None):
+        box = {}
+
+        def run():
+            box['value'] = layout.build(dirs)
+
+        thread = threading.Thread(target=run, name='plugin-way-start', daemon=True)
+        thread.start()
+        thread.join(guard.PLUGIN_READ_GUARD_SECONDS)
+        self.assertFalse(thread.is_alive(), 'the start did not answer within %g s' % guard.PLUGIN_READ_GUARD_SECONDS)
+        host, lines, opened = box['value']
+        if isinstance(host, BaseException):
+            self.fail('an exception left the plugin host constructor: %s: %s' % (type(host).__name__, host))
+        self.addCleanup(host.close)
+        return host, lines, opened
+
+    def assert_refused_for(self, layout, host, lines, opened, folder, dirs=None):
+        """Every plugin refused plugin_directory_untrusted, none ran, install.json never opened, and the run says
+        once, in its start and in plugin.list, which folder failed and what to do."""
+        self.assertEqual(layout.ran(), [], 'plugin code ran')
+        self.assertIsNone(host.loader)
+        self.assertEqual([p for p in opened if p.endswith('install.json')], [], 'install.json was opened')
+        for own in (layout.dirs if dirs is None else dirs):
+            record = next(r for r in host.records if r['source'] == str(own))
+            self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'), record)
+        said = [line for line in lines if line.startswith(SENTENCE)]
+        self.assertEqual(len(said), 1, lines)
+        self.assertIn('the folder %s must be a directory owned by you or by root' % folder, said[0])
+        self.assertTrue(said[0].endswith(', then restart the daemon'), said[0])
+        self.assertEqual(host.inventory().get('install_file'), said[0])
+        rows = {r['id']: r['blocker'] for r in host.route_records()}
+        for name in SOUND:
+            self.assertIn(str(folder), rows['plugin:' + name])
+        return said[0]
+
+    # (a1) ---------------------------------------------------------------------------------------------------------
+    def test_a_loose_folder_above_the_install_directory_refuses_every_plugin_and_says_which(self):
+        for where, mode, found in (('recursion', 0o777, 'group-writable, other-writable'),
+                                   ('recursion', 0o770, 'group-writable'),
+                                   ('config', 0o777, 'group-writable, other-writable'),
+                                   ('config', 0o702, 'other-writable')):
+            with self.subTest(folder=where, mode=oct(mode)):
+                layout = self.layout()
+                folder = layout.config if where == 'recursion' else layout.xdg
+                os.chmod(folder, mode)
+                host, lines, opened = self.start(layout)
+                said = self.assert_refused_for(layout, host, lines, opened, folder)
+                self.assertIn('; found: %s; make %s a directory owned by you or by root that group and other cannot '
+                              'write (only its mode is wrong: chmod go-w -- %s), then restart the daemon'
+                              % (found, folder, shlex.quote(str(folder))), said)
+                self.assertIn('install directory %s lies under a folder another user can change' % layout.installed,
+                              said)
+                # the printed repair, made: the next start loads as with a sound way
+                os.chmod(folder, mode & ~0o022)
+                layout.clear()
+                again, lines, _ = self.start(layout)
+                self.assertEqual(outcome(again), SOUND)
+                self.assertNotIn('install_file', again.inventory())
+
+    # (a2) ---------------------------------------------------------------------------------------------------------
+    def test_a_sticky_folder_whose_next_folder_down_is_your_own_does_not_refuse(self):
+        shared = self.tmp / 'shared'
+        shared.mkdir()
+        os.chmod(shared, 0o1777)
+        mine = shared / 'mine'
+        mine.mkdir(mode=0o700)
+        root = self.tmp / 'sticky-root'
+        root.mkdir(mode=0o700)
+        layout = Layout(root, base=mine)
+        host, lines, _ = self.start(layout)
+        self.assertEqual(outcome(host), SOUND)
+        self.assertEqual(sorted(layout.ran()), ['grant', 'plain'])
+        self.assertEqual([line for line in lines if line.startswith(SENTENCE)], [])
+
+    # (a3) ---------------------------------------------------------------------------------------------------------
+    def test_the_install_directory_swapped_after_its_look_is_never_read_by_its_path(self):
+        """The swap comes at the last moment before install.json's bytes are read: after the install directory was
+        opened where the host opens it once, else (a host that reads by path) after the look inside that read."""
+        for action in ('swap', 'away', 'removed'):
+            with self.subTest(action=action):
+                layout = self.layout()
+                done, armed = [], threading.Event()
+                install, alt = layout.installed, layout.alt
+
+                def change():
+                    if done:
+                        return
+                    done.append(action)
+                    if action == 'swap':  # the other user's directory renamed in, as with a writable parent
+                        os.rename(install, layout.config / 'held')
+                        os.rename(alt, install)
+                    elif action == 'away':
+                        os.rename(install, layout.config / 'held')
+                    else:
+                        shutil.rmtree(install)
+
+                real_read, real_verdict = plugins._read_owned, plugins.plugin_directory_verdict
+
+                def read(path, limit, **kwargs):
+                    if Path(path) == install / 'install.json':
+                        armed.set()
+                        try:
+                            return real_read(path, limit, **kwargs)
+                        finally:
+                            armed.clear()
+                    got = real_read(path, limit, **kwargs)
+                    if Path(path) == install and limit is getattr(plugins, 'OPEN_DIRECTORY', None):
+                        change()
+                    return got
+
+                def verdict(path, *args, **kwargs):
+                    got = real_verdict(path, *args, **kwargs)
+                    if armed.is_set() and Path(path) == install:
+                        change()
+                    return got
+
+                with mock.patch.object(plugins, '_read_owned', read), \
+                        mock.patch.object(plugins, 'plugin_directory_verdict', verdict):
+                    host, lines, _ = self.start(layout)
+                self.assertEqual(done, [action], 'the stand-in did not reach the read of install.json')
+                ran = layout.ran()
+                self.assertNotIn('res', ran)
+                self.assertNotIn('cred', ran)
+                got = outcome(host)
+                if got != SOUND:  # not the judged directory's own bytes: then every plugin is refused, with words
+                    self.assertEqual(ran, [])
+                    self.assertIsNone(host.loader)
+                    for state, code, _ in got.values():
+                        self.assertEqual(state, 'refused')
+                    self.assertTrue(all(r['detail'] for r in host.records), host.records)
+                    self.assertTrue(any(line.startswith('no plugin can load') or line.startswith(SENTENCE)
+                                        for line in lines), lines)
+
+    # (a4) ---------------------------------------------------------------------------------------------------------
+    def test_a_missing_install_directory_is_no_install_file_only_under_a_folder_that_passes(self):
+        layout = self.layout(install=False)
+        os.chmod(layout.config, 0o777)
+        host, lines, opened = self.start(layout)
+        self.assert_refused_for(layout, host, lines, opened, layout.config)
+
+        # under a sticky folder whose next folder down is missing: another user could make it
+        shared = self.tmp / 'shared-a4'
+        shared.mkdir()
+        os.chmod(shared, 0o1777)
+        root = self.tmp / 'a4-root'
+        root.mkdir(mode=0o700)
+        layout = Layout(root, base=shared / 'mine', install=False)
+        shutil.rmtree(shared / 'mine')
+        host, lines, opened = self.start(layout, dirs=[root / 'own2'])
+        said = [line for line in lines if line.startswith(SENTENCE)]
+        self.assertEqual(len(said), 1, lines)
+        self.assertIn('the next folder down is missing, so another user could make it', said[0])
+        self.assertIn('make %s, the next folder down, a directory of your own' % (shared / 'mine'), said[0])
+
+        # the guard against refusing too much: no install directory under folders that pass loads unrestricted
+        layout = self.layout(install=False)
+        host, lines, _ = self.start(layout)
+        self.assertEqual(outcome(host), UNRESTRICTED)
+        self.assertEqual([line for line in lines if line.startswith(SENTENCE)], [])
+
+    # (a5) ---------------------------------------------------------------------------------------------------------
+    def test_a_plugin_directory_under_a_loose_folder_is_refused_and_names_the_folder(self):
+        layout = self.layout()
+        own = layout.base / 'own'
+        os.chmod(own, 0o777)
+        host, lines, opened = self.start(layout)
+        self.assertEqual(layout.ran(), [])
+        rows = {r['id']: r['blocker'] for r in host.route_records()}
+        for directory in layout.dirs:
+            record = next(r for r in host.records if r['source'] == str(directory))
+            self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'))
+            self.assertIn('the folder %s must be a directory owned by you or by root' % own, record['detail'])
+            self.assertTrue(record['detail'].endswith('; found: group-writable, other-writable'), record['detail'])
+            row = next(v for k, v in rows.items() if k.endswith(directory.name))
+            self.assertIn('(only its mode is wrong: chmod go-w -- %s), then restart the daemon'
+                          % shlex.quote(str(own)), row)
+            self.assertEqual([p for p in opened if p.startswith(str(directory) + os.sep)], [])
+        self.assertNotIn('install_file', host.inventory())  # install.json itself was read: its way passes
+
+    # (a6) ---------------------------------------------------------------------------------------------------------
+    def test_a_folder_that_vanishes_during_discovery_is_a_refusal_never_an_exception(self):
+        layout = self.layout(inner=True)
+        install = layout.installed
+        identity = (os.lstat(install).st_dev, os.lstat(install).st_ino)
+        moved = layout.config / 'moved'
+        done = []
+
+        def is_install(arg):
+            if isinstance(arg, int):
+                info = os.fstat(arg)
+                return (info.st_dev, info.st_ino) == identity
+            return Path(os.fsdecode(arg)) == install
+
+        def wrap(real):
+            def listing(arg='.', *args, **kwargs):
+                if done or not is_install(arg):
+                    return real(arg, *args, **kwargs)
+                done.append(1)
+                os.rename(install, moved)  # the install directory goes while it is listed
+                got = real(arg, *args, **kwargs)
+                shutil.rmtree(moved / 'grant')  # and one plugin folder in it after the listing
+                return got
+            return listing
+
+        with mock.patch.object(os, 'listdir', wrap(os.listdir)), mock.patch.object(os, 'scandir', wrap(os.scandir)):
+            host, lines, _ = self.start(layout, dirs=[])
+        self.assertEqual(done, [1], 'the stand-in did not reach the listing')
+        ran = layout.ran()
+        self.assertNotIn('res', ran)
+        self.assertNotIn('cred', ran)
+        for record in host.records:
+            if record['state'] != 'loaded':
+                self.assertTrue(record['detail'], record)
+
+    # (a7) ---------------------------------------------------------------------------------------------------------
+    def test_one_look_at_the_install_directory_per_start(self):
+        """The install directory is repaired by its owner right after the first look; the start keeps that look."""
+        layout = self.layout()
+        os.chmod(layout.installed, 0o770)
+        real = plugins.plugin_directory_verdict
+        done = []
+
+        def verdict(path, *args, **kwargs):
+            got = real(path, *args, **kwargs)
+            if not done and Path(path) == layout.installed:
+                done.append(1)
+                os.chmod(layout.installed, 0o700)
+            return got
+
+        with mock.patch.object(plugins, 'plugin_directory_verdict', verdict):
+            host, lines, _ = self.start(layout)
+        self.assertEqual(done, [1])
+        loaded = sorted(n for n, (state, _, _) in outcome(host).items() if state == 'loaded')
+        said = host.install_file is not None
+        self.assertEqual((said, loaded, layout.ran()), (True, [], []),
+                         'the run said that no plugin was loaded: %s; loaded: %s' % (said, loaded))
+        rows = {r['id']: r['blocker'] for r in host.route_records()}
+        self.assertTrue(all('install.json was not read' in rows['plugin:' + n] for n in SOUND), rows)
+
+    # the sound way, as the read guard's tests have it: sound, no install.json, no install directory ---------------
+    def test_with_a_sound_way_the_four_plugins_load_as_before(self):
+        for form, expected in (('sound', SOUND), ('nofile', UNRESTRICTED), ('absent', UNRESTRICTED)):
+            with self.subTest(form=form):
+                layout = self.layout(install=form != 'absent')
+                if form == 'nofile':
+                    (layout.installed / 'install.json').unlink()
+                host, lines, _ = self.start(layout)
+                self.assertEqual(outcome(host), expected)
+                self.assertEqual(layout.ran(), sorted(n for n, (s, _, _) in expected.items() if s == 'loaded'))
+                self.assertEqual([line for line in lines if line.startswith(SENTENCE)], [])
+
+
+def race(kind, builds):
+    """One race against the start, ``builds`` starts while a thread changes the folders:
+
+    chmod (the owner's own): the install directory flips between 0700 and 0770.
+    swap: the folder above it is group-writable, and the other user's directory is renamed into place and back.
+    vanish: the folder above it is group-writable, and the (group-writable) install directory is renamed away and back.
+
+    Returns {'reserved runs', 'exceptions', 'untrue sentences', 'loaded', 'said'}: counts of builds."""
+    root = Path(tempfile.mkdtemp(prefix='rc-plugin-way-race-'))
+    os.chmod(root, 0o700)
+    tally = collections.Counter({'reserved runs': 0, 'exceptions': 0, 'untrue sentences': 0})
+    stop = threading.Event()
+    try:
+        (root / 'r').mkdir(mode=0o700)
+        layout = Layout(root / 'r')
+        config, install, alt = layout.config, layout.installed, layout.alt
+        if kind != 'chmod':
+            os.chmod(config, 0o770)
+        if kind == 'vanish':
+            os.chmod(install, 0o770)
+
+        def flip():
+            i = 0
+            while not stop.is_set():
+                i += 1
+                try:
+                    if kind == 'chmod':
+                        os.chmod(install, 0o770 if i % 2 else 0o700)
+                    elif kind == 'swap':
+                        os.rename(install, config / 'tmp')
+                        os.rename(alt, install)
+                        os.rename(install, alt)
+                        os.rename(config / 'tmp', install)
+                    else:
+                        os.rename(install, config / 'away')
+                        os.rename(config / 'away', install)
+                except OSError:
+                    pass
+
+        thread = threading.Thread(target=flip, name='plugin-way-race', daemon=True)
+        thread.start()
+        try:
+            for _ in range(builds):
+                layout.clear()
+                host, _, _ = layout.build()
+                if isinstance(host, BaseException):
+                    tally['exceptions'] += 1
+                    continue
+                ran = layout.ran()
+                loaded = [r for r in host.records if r['state'] == 'loaded']
+                said = host.install_file is not None
+                tally['reserved runs'] += bool({'res', 'cred'} & set(ran))
+                tally['untrue sentences'] += said and bool(loaded or ran)
+                tally['loaded'] += bool(loaded)
+                tally['said'] += said
+                host.close()
+        finally:
+            stop.set()
+            thread.join(guard.PLUGIN_READ_GUARD_SECONDS)
+    finally:
+        stop.set()
+        _loosen_back(root)
+        shutil.rmtree(root, True)
+    return dict(tally)
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class PluginWayRaceTests(unittest.TestCase):
+    """(a8) the races as the earlier reads ran them: no reserved run, no exception, no untrue sentence."""
+
+    def test_races_against_the_start(self):
+        for kind in ('chmod', 'swap', 'vanish'):
+            with self.subTest(race=kind):
+                started = time.monotonic()
+                got = race(kind, PLUGIN_RACE_BUILDS)
+                self.assertEqual((got['reserved runs'], got['exceptions'], got['untrue sentences']), (0, 0, 0),
+                                 '%s: %s in %d builds (%.1f s)' % (kind, got, PLUGIN_RACE_BUILDS,
+                                                                  time.monotonic() - started))
+
+
+if __name__ == '__main__':
+    if sys.argv[1:2] == ['race']:
+        builds = int(sys.argv[2]) if len(sys.argv) > 2 else PLUGIN_RACE_BUILDS
+        print('py', sys.version.split()[0], 'gil', getattr(sys, '_is_gil_enabled', lambda: True)())
+        for kind in ('chmod', 'swap', 'vanish'):
+            print('RACE %s builds=%d %s' % (kind, builds, race(kind, builds)))
+    else:
+        unittest.main()

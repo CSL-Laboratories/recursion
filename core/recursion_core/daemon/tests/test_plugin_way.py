@@ -15,6 +15,7 @@ hard count of builds (PLUGIN_RACE_BUILDS). Each start is bounded by PLUGIN_READ_
 tests. ``python -m recursion_core.daemon.tests.test_plugin_way race [builds]`` prints the races' counts.
 """
 import collections
+import errno
 import hashlib
 import logging
 import os
@@ -95,7 +96,7 @@ class Layout:
     (or inside the install directory), and an alternative install directory ``recursion``/alt holding the other
     user's install.json: no reservation, and a grant for ``plain``."""
 
-    def __init__(self, root, *, base=None, inner=False, install=True):
+    def __init__(self, root, *, base=None, inner=False, install=True, labels=False):
         self.root = root
         self.base = base or root / 'b'
         self.xdg = self.base / 'config'
@@ -105,7 +106,7 @@ class Layout:
         self.marks.mkdir(mode=0o700, exist_ok=True)
         self.config.mkdir(parents=True, mode=0o700, exist_ok=True)
         home = self.installed if inner else self.base / 'own'
-        self.dirs, grants, self.sources = [], [], {}
+        self.dirs, grants, self.sources, self.manifests = [], [], {}, {}
         for name, permissions, destinations, credentials, granted in FOUR:
             source = ('open(%r, "w").close()\n' % str(self.marks / name)).encode() + SOURCE
             manifest = canonical({'schema': 'csl-plugin-manifest/vNext', 'plugin_id': 'way.' + name,
@@ -116,10 +117,12 @@ class Layout:
             fx.write_plugin(home / name, source, manifest=manifest)
             self.dirs.append(home / name)
             self.sources[name] = source
+            self.manifests[name] = manifest
             if granted:
                 grants.append(fx.grant_for(source, plugin_id='way.' + name, permissions=permissions))
         if install:
-            fx.write_install(self.config, grants=grants, reserved=RESERVED)
+            extra = {'registry_labels': {_digest(m): 'verified' for m in self.manifests.values()}} if labels else {}
+            fx.write_install(self.config, grants=grants, reserved=RESERVED, **extra)
         else:
             shutil.rmtree(self.installed, True)
         self.alt = self.config / 'alt'
@@ -135,7 +138,7 @@ class Layout:
         for p in self.marks.iterdir():
             p.unlink()
 
-    def build(self, dirs=None):
+    def build(self, dirs=None, available=True):
         """A start of the plugin host: (host, its error lines, the files it opened). An exception is returned."""
         lines = _Lines()
         logger = logging.getLogger('recursion_core.daemon.plugins')
@@ -144,13 +147,47 @@ class Layout:
         _RECORDING.set()
         try:
             host = plugins.PluginHost(self.config, self.root / 'state', plugin_dirs=self.dirs if dirs is None else dirs,
-                                      gil_probe=FakeGilProbe(), verification_available=lambda: True)
+                                      gil_probe=FakeGilProbe(), verification_available=lambda: available)
         except Exception as exc:  # noqa: BLE001 - the case reports it
             host = exc
         finally:
             _RECORDING.clear()
             logger.removeHandler(lines)
         return host, lines.lines, list(_OPENED)
+
+
+class _Unanswered:
+    """A stand-in for os.open on a file system whose open is never answered (a FUSE or network file system that does
+    not reply): an open of anything under ``root`` waits until the case releases it, as such an open would wait for
+    ever. Every other open is the real one, and a FIFO it opens is recorded. A relative name opened with ``dir_fd``
+    is placed by that descriptor's folder."""
+
+    def __init__(self, root):
+        self.root = os.path.realpath(root)
+        self.release = threading.Event()
+        self.waited, self.fifos = [], []
+        self.real = os.open
+
+    def _where(self, path, dir_fd):
+        text = os.fsdecode(path)
+        if not text.startswith('/'):
+            text = os.path.join(os.readlink('/proc/self/fd/%d' % dir_fd) if dir_fd is not None else os.getcwd(), text)
+        return os.path.realpath(text)
+
+    def __call__(self, path, flags, mode=0o777, *, dir_fd=None):
+        if isinstance(path, (str, bytes, os.PathLike)):
+            target = self._where(path, dir_fd)
+            if target == self.root or target.startswith(self.root + os.sep):
+                self.waited.append(target)
+                self.release.wait(2 * guard.PLUGIN_READ_GUARD_SECONDS)
+                raise OSError(errno.EINTR, 'the stand-in open was never answered')
+        fd = self.real(path, flags, mode, dir_fd=dir_fd)
+        try:
+            if stat.S_ISFIFO(os.fstat(fd).st_mode):
+                self.fifos.append(os.fsdecode(path))
+        except OSError:
+            pass
+        return fd
 
 
 def outcome(host):
@@ -174,11 +211,11 @@ class PluginWayTests(unittest.TestCase):
         root.mkdir(mode=0o700)
         return Layout(root, **kwargs)
 
-    def start(self, layout, dirs=None):
+    def start(self, layout, dirs=None, available=True):
         box = {}
 
         def run():
-            box['value'] = layout.build(dirs)
+            box['value'] = layout.build(dirs, available)
 
         thread = threading.Thread(target=run, name='plugin-way-start', daemon=True)
         thread.start()
@@ -189,6 +226,19 @@ class PluginWayTests(unittest.TestCase):
             self.fail('an exception left the plugin host constructor: %s: %s' % (type(host).__name__, host))
         self.addCleanup(host.close)
         return host, lines, opened
+
+    def rows(self, host):
+        """plugin.list's rows, {id: blocker}, bounded as the start is."""
+        box = {}
+
+        def run():
+            box['value'] = {r['id']: r['blocker'] for r in host.route_records()}
+
+        thread = threading.Thread(target=run, name='plugin-way-rows', daemon=True)
+        thread.start()
+        thread.join(guard.PLUGIN_READ_GUARD_SECONDS)
+        self.assertFalse(thread.is_alive(), 'plugin.list did not answer within %g s' % guard.PLUGIN_READ_GUARD_SECONDS)
+        return box['value']
 
     def assert_refused_for(self, layout, host, lines, opened, folder, dirs=None):
         """Every plugin refused plugin_directory_untrusted, none ran, install.json never opened, and the run says
@@ -414,20 +464,35 @@ class PluginWayTests(unittest.TestCase):
         self.assertTrue(all('install.json was not read' in rows['plugin:' + n] for n in SOUND), rows)
 
     # files: looked at in the judged directory, compared on the OPENED descriptor ---------------------------------
-    def swapped_at_open(self, target, action):
-        """os.open of the whole path ``target`` runs ``action`` just before the real open, once."""
+    def swapped_at_open(self, target, action, opener=None):
+        """os.open of the file ``target`` runs ``action`` just before the open, once: an open by its whole path, or by
+        its name relative to a descriptor of the folder that held it when the case began. ``opener`` stands in for
+        the real open (every open of the start goes through it) when given."""
         real, done = os.open, []
+        opener = opener or real
+        held = os.stat(target.parent)
+
+        def aimed(path, kwargs):
+            if not isinstance(path, (str, bytes, os.PathLike)):
+                return False
+            text = os.fsdecode(path)
+            if text == str(target):
+                return True
+            if kwargs.get('dir_fd') is None or text != target.name:
+                return False
+            info = os.fstat(kwargs['dir_fd'])
+            return (info.st_dev, info.st_ino) == (held.st_dev, held.st_ino)
 
         def recorded(path, *args, **kwargs):
-            if not done and isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path) == str(target):
+            if not done and aimed(path, kwargs):
                 done.append(1)
                 undo = action()
                 try:
-                    return real(path, *args, **kwargs)
+                    return opener(path, *args, **kwargs)
                 finally:
                     if undo is not None:
                         undo()
-            return real(path, *args, **kwargs)
+            return opener(path, *args, **kwargs)
         return mock.patch.object(os, 'open', recorded), done
 
     def test_the_opened_file_is_compared_by_its_descriptor_not_by_a_second_look_at_its_path(self):
@@ -455,9 +520,10 @@ class PluginWayTests(unittest.TestCase):
         self.assertIn('changed between the look and the open; nothing was read', record['detail'])
         self.assertEqual(layout.ran(), [])
 
-    def test_a_swap_of_any_folder_above_a_file_between_the_look_and_the_open_is_refused(self):
+    def test_a_swap_of_any_folder_above_a_file_between_the_look_and_the_open_reads_the_judged_file(self):
         """Each folder of the case above install.json and above a plugin's manifest.json is renamed away just before
-        the file's open and a copy of it, the same bytes in new entries, put in its place: refused, never read."""
+        the file's open and a copy of it put in its place, the copy's install.json without the reservations: the file
+        is opened relative to its judged folder, so the judged file's own bytes are read and the copy is not."""
         probe = self.layout()
         cases = [('install.json', probe.installed.relative_to(probe.root) / 'install.json'),
                  ('manifest.json', probe.dirs[2].relative_to(probe.root) / 'manifest.json')]
@@ -468,25 +534,86 @@ class PluginWayTests(unittest.TestCase):
                     target = layout.root / relative
                     folder = layout.root / Path(*relative.parts[:depth])
 
-                    def action(folder=folder):
+                    def action(folder=folder, target=target, kind=kind, layout=layout):
                         os.rename(folder, folder.with_name(folder.name + '.held'))
                         shutil.copytree(folder.with_name(folder.name + '.held'), folder, symlinks=True)
+                        if kind == 'install.json':  # the copy's install.json is the other user's: no reservation
+                            target.write_bytes((layout.alt / 'install.json').read_bytes())
 
                     patcher, done = self.swapped_at_open(target, action)
                     with patcher:
                         host, lines, _ = self.start(layout)
                     self.assertEqual(done, [1], 'the stand-in did not reach the open of %s' % target)
-                    self.assertNotIn('res', layout.ran())
-                    self.assertNotIn('cred', layout.ran())
-                    if kind == 'install.json':
-                        self.assertIsNone(host.loader)
-                        self.assertEqual(layout.ran(), [])
-                        self.assertTrue(all(r['state'] == 'refused' and 'changed between the look and the open'
-                                            in r['detail'] for r in host.records), host.records)
+                    self.assertEqual(outcome(host), SOUND)
+                    self.assertEqual(layout.ran(), ['grant', 'plain'])
+
+    # (k1) the open relative to the judged folder: nothing the way leads to after the look is opened ---------------
+    def test_a_file_is_opened_inside_its_judged_folder_whatever_its_way_leads_to_after_the_look(self):
+        """Just before a file's open its folder is renamed away and a link put in its place to a folder where the
+        same name is a FIFO, or lies on a file system whose open is never answered (a stand-in). The start answers
+        within the bound, nothing there is opened and the judged files' own bytes are read."""
+        for kind in ('install.json', 'manifest.json'):
+            for plant in ('fifo', 'unanswered'):
+                with self.subTest(file=kind, plant=plant):
+                    layout = self.layout()
+                    target = layout.installed / kind if kind == 'install.json' else layout.dirs[2] / kind
+                    elsewhere = layout.root / 'elsewhere'
+                    elsewhere.mkdir(mode=0o700)
+                    if plant == 'fifo':
+                        os.mkfifo(elsewhere / kind, 0o600)
                     else:
-                        record = next(r for r in host.records if r['source'] == str(layout.dirs[2]))
-                        self.assertEqual((record['state'], record['code']), ('refused', 'plugin_file_untrusted'))
-                        self.assertNotIn('grant', layout.ran())
+                        (elsewhere / kind).write_bytes(target.read_bytes())
+                        os.chmod(elsewhere / kind, 0o600)
+                    unanswered = _Unanswered(elsewhere if plant == 'unanswered' else layout.root / 'nowhere')
+                    self.addCleanup(unanswered.release.set)
+
+                    def action(folder=target.parent, elsewhere=elsewhere):
+                        os.rename(folder, folder.with_name(folder.name + '.held'))
+                        os.symlink(elsewhere, folder)
+
+                    patcher, done = self.swapped_at_open(target, action, opener=unanswered)
+                    try:
+                        with patcher:
+                            host, lines, _ = self.start(layout)
+                    finally:
+                        unanswered.release.set()
+                    self.assertEqual(done, [1], 'the stand-in did not reach the open of %s' % target)
+                    self.assertEqual((unanswered.waited, unanswered.fifos), ([], []))
+                    self.assertEqual(outcome(host), SOUND)
+                    self.assertEqual(layout.ran(), ['grant', 'plain'])
+
+    def test_plugin_list_after_a_sound_start_opens_nothing_outside_the_judged_folders(self):
+        """A sound start with verification unavailable, so plugin.list reads each row's label. Then the folder above
+        the install directory, or above a plugin directory, is loosened, that directory is put away and a link left
+        in its place to a file system whose open is never answered (a stand-in), and install.json is written again in
+        the judged folder. plugin.list answers within the bound, from the judged folders' own bytes."""
+        verified = '; registry label: verified; a label, not a gate'
+        for which in ('install', 'plugin'):
+            with self.subTest(directory=which):
+                layout = self.layout(labels=True)
+                host, _, _ = self.start(layout, available=False)
+                rows = self.rows(host)
+                self.assertTrue(all(rows['plugin:' + name].endswith(verified) for name in SOUND), rows)
+                moved = layout.installed if which == 'install' else layout.dirs[0]
+                os.chmod(moved.parent, 0o777)
+                elsewhere = layout.root / 'elsewhere'
+                shutil.copytree(moved, elsewhere, symlinks=True)
+                held = moved.with_name(moved.name + '.held')
+                os.rename(moved, held)
+                os.symlink(elsewhere, moved)
+                if which == 'install':  # a new install.json in the judged folder: plugin.list reads it again
+                    fresh = held / 'fresh.json'
+                    fresh.write_bytes((held / 'install.json').read_bytes())
+                    os.chmod(fresh, 0o600)
+                    os.replace(fresh, held / 'install.json')
+                unanswered = _Unanswered(elsewhere)
+                try:
+                    with mock.patch.object(os, 'open', unanswered):
+                        again = self.rows(host)
+                finally:
+                    unanswered.release.set()
+                self.assertEqual(unanswered.waited, [])
+                self.assertEqual(again, rows)
 
     # the sound way, as the read guard's tests have it: sound, no install.json, no install directory ---------------
     def test_with_a_sound_way_the_four_plugins_load_as_before(self):

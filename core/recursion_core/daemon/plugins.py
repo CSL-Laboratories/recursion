@@ -376,10 +376,12 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK):
     directory judged and the directory opened for this one read. Then the entry is looked at relative to the
     directory's descriptor without following a link (``lstat`` with ``dir_fd``): a FIFO, a socket, a device, a
     directory or a link is refused and never opened, and so is a file another user owns or can write, or one
-    larger than ``limit``. The open adds ``O_NONBLOCK``, so not even an entry swapped in after the look can make it
-    wait, and the file that was opened must be the entry that was looked at in the judged directory (``st_dev`` and
-    ``st_ino``) before a byte is read: a path changed anywhere on the way between the look and the open is refused,
-    never read. A file that is missing is no file only while its directory is still in place.
+    larger than ``limit``. The open is made by the entry's name relative to that same descriptor (``dir_fd``),
+    never by its whole path: whatever a folder on the way leads to after the look, the file is opened in the judged
+    directory, so nothing outside it (a FIFO, a file on a file system whose open never answers) is ever opened. The
+    open adds ``O_NONBLOCK``, and the file that was opened must be the entry that was looked at (``st_dev`` and
+    ``st_ino``) before a byte is read: an entry replaced in the judged directory between the look and the open is
+    refused, never read. A file that is missing is no file only while its directory is still in place.
 
     With ``limit`` ``OPEN_DIRECTORY`` it opens the plugin directory ``path`` itself, once (``O_DIRECTORY``,
     ``O_NOFOLLOW``), and returns the ``PluginDirectory``: it must be the directory the verdict judged (``judged``,
@@ -449,9 +451,9 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK):
                                 f'{name}: {_kind(seen.st_mode)}, not a regular file; it was not opened')
         _check_owned(name, seen, limit)
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=within.fd)
         except OSError:
-            # It was there in the judged directory a moment ago: the path no longer leads to it.
+            # It was there in the judged directory a moment ago: that entry is no longer what the look found.
             raise PluginRefused('plugin_file_untrusted',
                                 f'{name}: changed between the look and the open; nothing was read') from None
         try:

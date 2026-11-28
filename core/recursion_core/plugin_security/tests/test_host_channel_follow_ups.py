@@ -638,5 +638,49 @@ class ValueOwnExceptionTests(unittest.TestCase):
                 self.assertTrue(self.answer(value).startswith(named))
 
 
+# ------------------------------------------------------------------------------------------------ type before compare
+def _text_classes(ran):
+    """A subclass of text whose comparison is recorded, and one whose comparison raises."""
+    class Recorded(str):
+        def __eq__(self, other):
+            ran.append(("eq", str(self)))
+            return str.__eq__(self, other)
+
+        def __ne__(self, other):
+            ran.append(("ne", str(self)))
+            return str.__ne__(self, other)
+        __hash__ = str.__hash__
+
+    class Raising(str):
+        def __eq__(self, other):
+            raise RuntimeError("a value's own comparison ran")
+        __ne__ = __eq__
+        __hash__ = str.__hash__
+
+    return Recorded, Raising
+
+
+class TypeBeforeCompareTests(unittest.TestCase):
+    """A received value is compared only once its type is held: no value's code runs, nothing escapes receive."""
+
+    def check(self, make, messages):
+        ran = []
+        for kind in _text_classes(ran):
+            for label, message in messages(kind):
+                with self.subTest(value=kind.__name__, message=label):
+                    ran.clear()
+                    answer = make().receive(message)
+                    self.assertEqual((answer["type"], answer["code"]), ("refusal", "message_invalid"))
+                    self.assertEqual(ran, [], "a value's own comparison ran in a check")
+
+    def test_at_the_host_a_hellos_channel_is_held_to_text_before_it_is_compared(self):
+        self.check(lambda: hc.HostEnd({}), lambda kind: [("hello", {"type": "hello", "channel": kind(hc.CHANNEL)})])
+
+    def test_at_the_daemon_a_hellos_channel_and_a_calls_name_are_held_to_text_before_they_are_compared(self):
+        self.check(lambda: hc.DaemonEnd("demo.plugin", Core()), lambda kind: [
+            ("hello", {"type": "hello", "channel": kind(hc.CHANNEL)}),
+            ("call", call(name=kind("net.request"))), ("call-unreserved", call(name=kind("registry")))])
+
+
 if __name__ == "__main__":
     unittest.main()

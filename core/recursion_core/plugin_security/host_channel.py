@@ -13,7 +13,9 @@ later work):
 * ``check_message(message, receiver=...)``: a message is one object of a known type with exactly
   its fields, sent by a side that may send it. Every field name is plain text (``str`` itself, as
   ``decode`` makes it): a field name of any other kind, a subclass of ``str`` too, is refused
-  ``message_invalid`` before anything of the message is read. A type the receiver does not know is refused
+  ``message_invalid`` before anything of the message is read. A field's value is compared with anything only
+  once its type is held (an exact ``str`` before a text is compared), so no value's own code runs in a check
+  and nothing it raises escapes ``receive``. A type the receiver does not know is refused
   ``message_unknown``; a reserved type ``message_reserved``; the channel stays up in both cases
   (the refusal is an answer, never a close).
 * ``answer_call(message, handlers)``: the receiving side of a ``call``. A reserved name is refused
@@ -304,7 +306,7 @@ def _check_fields(kind: str, message: dict) -> None:
         return ChannelRefusal("message_invalid", f"{kind}: {field}")
 
     if kind == "hello":
-        if message["channel"] != CHANNEL:
+        if type(message["channel"]) is not str or message["channel"] != CHANNEL:  # the type first: no value's code runs
             raise bad("channel")
     elif kind == "load":
         plugin_id = message["plugin_id"]
@@ -378,7 +380,8 @@ def check_message(message: object, *, receiver: str) -> dict:
         raise ChannelRefusal("message_reserved", f"{kind}: {RESERVED_TEXT}")
     if kind not in MESSAGE_TYPES:
         raise ChannelRefusal("message_unknown", kind)
-    if kind == "call" and receiver == "daemon" and message.get("name") in RESERVED_CALL_NAMES:
+    if (kind == "call" and receiver == "daemon" and type(message.get("name")) is str
+            and message["name"] in RESERVED_CALL_NAMES):  # the type first: no value's own comparison runs
         raise ChannelRefusal("call_reserved", f"{message['name']}: {RESERVED_TEXT}")
     senders, fields = MESSAGE_TYPES[kind]
     sender = "host" if receiver == "daemon" else "daemon"

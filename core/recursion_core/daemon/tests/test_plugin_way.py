@@ -413,6 +413,81 @@ class PluginWayTests(unittest.TestCase):
         rows = {r['id']: r['blocker'] for r in host.route_records()}
         self.assertTrue(all('install.json was not read' in rows['plugin:' + n] for n in SOUND), rows)
 
+    # files: looked at in the judged directory, compared on the OPENED descriptor ---------------------------------
+    def swapped_at_open(self, target, action):
+        """os.open of the whole path ``target`` runs ``action`` just before the real open, once."""
+        real, done = os.open, []
+
+        def recorded(path, *args, **kwargs):
+            if not done and isinstance(path, (str, bytes, os.PathLike)) and os.fsdecode(path) == str(target):
+                done.append(1)
+                undo = action()
+                try:
+                    return real(path, *args, **kwargs)
+                finally:
+                    if undo is not None:
+                        undo()
+            return real(path, *args, **kwargs)
+        return mock.patch.object(os, 'open', recorded), done
+
+    def test_the_opened_file_is_compared_by_its_descriptor_not_by_a_second_look_at_its_path(self):
+        """Another file is put in place just for the open and the first put back right after it, so a second look
+        at the path would find the file that was looked at; only the opened descriptor shows what was opened."""
+        layout = self.layout()
+        grant = layout.dirs[2]
+        target = grant / 'manifest.json'
+        other = layout.root / 'other.json'
+        other.write_bytes(target.read_bytes().replace(b'way.grant', b'way.other'))
+        os.chmod(other, 0o600)
+
+        def action():
+            held = grant / 'held.json'
+            os.rename(target, held)
+            os.rename(other, target)
+            return lambda: (os.rename(target, other), os.rename(held, target))
+
+        patcher, done = self.swapped_at_open(target, action)
+        with patcher:
+            host, _, _ = self.start(layout, dirs=[grant])
+        self.assertEqual(done, [1])
+        record, = [r for r in host.records if r['source'] == str(grant)]
+        self.assertEqual((record['state'], record['code'], record['plugin_id']), ('refused', 'plugin_file_untrusted', None))
+        self.assertIn('changed between the look and the open; nothing was read', record['detail'])
+        self.assertEqual(layout.ran(), [])
+
+    def test_a_swap_of_any_folder_above_a_file_between_the_look_and_the_open_is_refused(self):
+        """Each folder of the case above install.json and above a plugin's manifest.json is renamed away just before
+        the file's open and a copy of it, the same bytes in new entries, put in its place: refused, never read."""
+        probe = self.layout()
+        cases = [('install.json', probe.installed.relative_to(probe.root) / 'install.json'),
+                 ('manifest.json', probe.dirs[2].relative_to(probe.root) / 'manifest.json')]
+        for kind, relative in cases:
+            for depth in range(1, len(relative.parts)):
+                with self.subTest(file=kind, folder=str(Path(*relative.parts[:depth]))):
+                    layout = self.layout()
+                    target = layout.root / relative
+                    folder = layout.root / Path(*relative.parts[:depth])
+
+                    def action(folder=folder):
+                        os.rename(folder, folder.with_name(folder.name + '.held'))
+                        shutil.copytree(folder.with_name(folder.name + '.held'), folder, symlinks=True)
+
+                    patcher, done = self.swapped_at_open(target, action)
+                    with patcher:
+                        host, lines, _ = self.start(layout)
+                    self.assertEqual(done, [1], 'the stand-in did not reach the open of %s' % target)
+                    self.assertNotIn('res', layout.ran())
+                    self.assertNotIn('cred', layout.ran())
+                    if kind == 'install.json':
+                        self.assertIsNone(host.loader)
+                        self.assertEqual(layout.ran(), [])
+                        self.assertTrue(all(r['state'] == 'refused' and 'changed between the look and the open'
+                                            in r['detail'] for r in host.records), host.records)
+                    else:
+                        record = next(r for r in host.records if r['source'] == str(layout.dirs[2]))
+                        self.assertEqual((record['state'], record['code']), ('refused', 'plugin_file_untrusted'))
+                        self.assertNotIn('grant', layout.ran())
+
     # the sound way, as the read guard's tests have it: sound, no install.json, no install directory ---------------
     def test_with_a_sound_way_the_four_plugins_load_as_before(self):
         for form, expected in (('sound', SOUND), ('nofile', UNRESTRICTED), ('absent', UNRESTRICTED)):

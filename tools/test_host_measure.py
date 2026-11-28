@@ -633,5 +633,65 @@ class NothingIsLeftTests(unittest.TestCase):
         self.assertLess(figures["after"], self.PROCESS_PEAK_BOUND_KIB)
 
 
+    def children(self) -> list[int]:
+        """The processes whose parent is the process of these tests."""
+        found = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                stat = Path("/proc", entry, "stat").read_text()
+            except OSError:
+                continue
+            if int(stat.rpartition(")")[2].split()[1]) == os.getpid():
+                found.append(int(entry))
+        return sorted(found)
+
+    def test_nothing_is_left_when_the_reader_cannot_start(self) -> None:
+        # The stand-in raises what Python raises when no more threads can be started.
+        children_before = self.children()
+        command = host_program("os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        refused = RuntimeError("can't start new thread")
+        with mock.patch.object(host_measure.threading.Thread, "start", side_effect=refused):
+            result, _ = self.measure_and_count(command, idle_s=0, ready_timeout_s=10)
+        self.assertEqual(result, (
+            None, None, None, "cannot start the reader of the host's output: can't start new thread",
+        ))
+        self.assertEqual(self.children(), children_before, "the host is still running")
+
+    def test_a_pair_of_waits_that_could_leave_the_reader_is_refused_before_anything_starts(
+        self,
+    ) -> None:
+        wait_s = host_measure.READER_WAIT_S
+        pairs = (
+            (0.0, wait_s), (0.1, 1.0), (wait_s, wait_s), (0.5, -1.0),
+            (float("nan"), wait_s), (float("inf"), wait_s), (0.5, float("nan")),
+        )
+        threads_before = set(threading.enumerate())
+        fds_before = sorted(os.listdir("/proc/self/fd"))
+        children_before = self.children()
+        started = AssertionError("a host was started")
+        for join_s, pair_wait_s in pairs:
+            for run in (host_measure.measure_once, host_measure.measure_runs):
+                with self.subTest(run=run.__name__, reader_join_s=join_s, reader_wait_s=pair_wait_s):
+                    with mock.patch.object(host_measure, "start_host", side_effect=started) as start:
+                        with self.assertRaises(ValueError) as refusal:
+                            run(
+                                host_program("os.write(1, b'ready\\n')\n"), idle_s=0,
+                                ready_timeout_s=1, reader_join_s=join_s, reader_wait_s=pair_wait_s,
+                            )
+                    start.assert_not_called()
+                    words = str(refusal.exception)
+                    self.assertIn(f"reader_join_s is {join_s:g} seconds", words)
+                    self.assertIn(f"reader_wait_s is {pair_wait_s:g} seconds", words)
+                    self.assertIn("Nothing was started", words)
+        self.assertEqual(set(threading.enumerate()), threads_before)
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), fds_before)
+        self.assertEqual(self.children(), children_before)
+        # The pairs the tool and its tests use are accepted.
+        host_measure.check_reader_waits(host_measure.READER_JOIN_S, host_measure.READER_WAIT_S)
+        host_measure.check_reader_waits(0.2, host_measure.READER_WAIT_S)
+
+
 if __name__ == "__main__":
     unittest.main()

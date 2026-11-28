@@ -141,12 +141,38 @@ class PipeOutput:
         return b""
 
 
+def check_reader_waits(reader_join_s: float, reader_wait_s: float) -> None:
+    """Refuse a pair of the reader's two waits with which a run could leave the reader behind.
+
+    The reader waits for the pipe at most reader_wait_s at a time and looks at the stop
+    mark between waits; the main path waits at most reader_join_s for it to end. A pair in
+    which reader_join_s is not greater than reader_wait_s, either figure is not a finite
+    number, or reader_wait_s is below 0 (poll would then wait without a bound) is refused
+    with ValueError, before anything is started.
+    """
+    if (
+        math.isfinite(reader_join_s) and math.isfinite(reader_wait_s)
+        and reader_wait_s >= 0 and reader_join_s > reader_wait_s
+    ):
+        return
+    raise ValueError(
+        f"the reader's two waits do not fit: reader_join_s is {reader_join_s:g} seconds and "
+        f"reader_wait_s is {reader_wait_s:g} seconds. The reader waits up to reader_wait_s at "
+        "a time for the host's output and the run waits up to reader_join_s for the reader to "
+        "end, so both must be finite, reader_wait_s not below 0 and reader_join_s greater "
+        "than reader_wait_s; with this pair the reader and the read end could be left behind. "
+        "Nothing was started. Pass measure_once or measure_runs a reader_join_s above "
+        f"reader_wait_s (the defaults are {READER_JOIN_S:g} and {READER_WAIT_S:g} seconds)."
+    )
+
+
 def measure_once(
     command: list[str], *, idle_s: float = 2.0, proc_root: str | Path = "/proc",
     ready_timeout_s: float = READY_TIMEOUT_S, drain_chunk_bytes: int = DRAIN_CHUNK_BYTES,
     reader_join_s: float = READER_JOIN_S, reader_wait_s: float = READER_WAIT_S,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
+    check_reader_waits(reader_join_s, reader_wait_s)
     started = time.monotonic()
     try:
         process = start_host(command)
@@ -159,12 +185,15 @@ def measure_once(
     # waits and reads only what is there. Only the main path closes the read end: in every
     # outcome it stops the host, sets the stop mark, joins the reader within reader_join_s
     # and then closes the read end itself, once, after the reader has ended, so the close
-    # never races a read (on the free-threaded build such a race can raise or block). After
-    # a run the tool holds the threads and the descriptors it held before it. Should the
-    # reader not have ended within reader_join_s (it waits at most reader_wait_s at a time,
-    # so only a thread that is not scheduled for that long can be late), the main path does
-    # not shut the read end under it; the reader holds the file object, which is released
-    # when the reader ends.
+    # never races a read (on the free-threaded build such a race can raise or block). The
+    # reader is started inside the guarded part: a reader that cannot be started ends the
+    # run with the host stopped and the read end shut. After a run the tool holds the
+    # threads and the descriptors it held before it. check_reader_waits refuses at entry a
+    # reader_join_s that is not greater than reader_wait_s, so the join outlasts the
+    # reader's last wait; should the reader still not have ended (a thread the system does
+    # not schedule for the difference between the two figures), the main path does not shut
+    # the read end under it; the reader holds the file object, which is released when the
+    # reader ends.
     stop = threading.Event()
     try:
         output = PipeOutput(process.stdout, reader_wait_s, stop)
@@ -198,8 +227,11 @@ def measure_once(
             return
 
     reader = threading.Thread(target=read_ready, daemon=True)
-    reader.start()
     try:
+        try:
+            reader.start()
+        except Exception as exc:  # such as "can't start new thread" when threads run out
+            return None, None, None, f"cannot start the reader of the host's output: {exc}"
         try:
             remaining = max(0.0, started + ready_timeout_s - time.monotonic())
             line, printed_at = ready_lines.get(timeout=remaining)
@@ -223,7 +255,8 @@ def measure_once(
     finally:
         stop_host(process)
         stop.set()
-        reader.join(timeout=reader_join_s)
+        if reader.is_alive():
+            reader.join(timeout=reader_join_s)
         if not reader.is_alive():
             try:
                 process.stdout.close()
@@ -238,6 +271,7 @@ def measure_runs(
     reader_wait_s: float = READER_WAIT_S,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
     """Measure sequential child processes."""
+    check_reader_waits(reader_join_s, reader_wait_s)
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,

@@ -367,7 +367,7 @@ class HostProgramTests(unittest.TestCase):
         command = {"command": "positions", "terms": [1, False, None]}
         replies, _, reads, _ = self.exchange(HELLO, load(), call(7, command=command), BYE)
         self.assertEqual(replies, [result(7, plugin.module.operator(command))])
-        self.assertEqual(reads, 2)
+        self.assertEqual(reads, 3)
 
     def test_t2_plugin_has_no_file_and_reads_package_bytes(self):
         package = b"\x00\xff{}\r\n"
@@ -409,13 +409,13 @@ class HostProgramTests(unittest.TestCase):
         daemon_gil = daemon_probe() if daemon_probe is not None else None
         replies, status, reads, _ = self.exchange(
             HELLO, load(), call(7, command={}), call(8, command={}), load(), BYE,
-            states=(False, True),
+            states=(False, False, True),
         )
         self.assertEqual(len(replies), 3)
         for reply, id_ in zip(replies, (7, 8, None)):
             self.assert_refusal(reply, id_, "host_gil_enabled")
         self.assertEqual(status, {"gil_check": "on", "gil": "enabled", "accepting_work": False})
-        self.assertEqual(reads, 2)
+        self.assertEqual(reads, 3)
         self.assertIs(getattr(sys, "_is_gil_enabled", None), daemon_probe)
         if daemon_probe is not None:
             self.assertEqual(daemon_probe(), daemon_gil)
@@ -423,11 +423,11 @@ class HostProgramTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(sys, "_is_gil_enabled"), "this CPython build has no sys._is_gil_enabled")
     def test_t4_real_probe_uses_the_child_sys_function(self):
         replies, status, reads, _ = self.exchange(
-            dict(HELLO, gil_check="on"), load(), call(7, command={}), BYE, states=(False, True), real=True,
+            dict(HELLO, gil_check="on"), load(), call(7, command={}), BYE, states=(False, False, True), real=True,
         )
         self.assertEqual(len(replies), 1)
         self.assert_refusal(replies[0], 7, "host_gil_enabled")
-        self.assertEqual((status["gil"], reads), ("enabled", 2))
+        self.assertEqual((status["gil"], reads), ("enabled", 3))
 
     def test_t4_probe_follows_failed_loads_and_failed_calls(self):
         failure = b"def operator(command):\n    raise SystemExit('private detail')\n"
@@ -520,6 +520,38 @@ class HostProgramTests(unittest.TestCase):
         newer = {"type": "refusal", "id": 7, "code": "host_gil_enabled", "detail": "ran; and words of a newer peer"}
         self.assertEqual(hc.check_message(newer, receiver="daemon"), newer)
         self.assertEqual(schema["$defs"]["refusal"]["properties"]["detail"], {"type": "string", "maxLength": 1000})
+
+    def test_h3_a_lock_turned_on_between_calls_is_charged_to_no_call(self):
+        # The stand-in reads off after the load, at call 7's start and at its end, and on at call 8's start: the
+        # lock turned on between the two calls. Call 7 keeps its result; call 8 does not run.
+        replies, status, reads, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command={}), core(1, b""),
+            call(8, command={}), core(2, b""), BYE, states=(False, False, False, True),
+        )
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"],
+                         [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 5)
+        self.assertEqual(replies[2], result(7, {}))
+        self.assert_refusal(replies[3], 8, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 2, "message_invalid")
+        self.assertEqual(status, {"gil_check": "on", "gil": "enabled_between_calls", "accepting_work": False})
+        self.assertEqual(reads, 4)
+
+    def test_h3_no_start_read_before_the_first_load(self):
+        # Before the first load no plugin code has run: a lock found on is read at the load's end only, and the
+        # load, which ran, says so.
+        replies, status, reads, _ = self.exchange(HELLO, load(), BYE, states=(True,))
+        self.assertEqual(len(replies), 1)
+        self.assert_refusal(replies[0], None, "host_gil_enabled", "ran")
+        self.assertEqual((status["gil"], reads), ("enabled", 1))
+
+    def test_h3_no_start_read_with_the_check_off(self):
+        replies, status, reads, _ = self.exchange(
+            dict(HELLO, gil_check="off"), load(), call(7, command="first"), call(8, command="second"), BYE,
+            states=(False, True),
+        )
+        self.assertEqual([reply["type"] for reply in replies], ["result", "result"])
+        self.assertEqual((status["gil"], status["accepting_work"], reads), ("enabled", True, 3))
 
     def test_h3_work_refused_before_any_plugin_code_ran_is_answered_not_run(self):
         # The lock is found on after work that the channel's own checks refused before any plugin code ran:
@@ -702,7 +734,7 @@ class HostProgramTests(unittest.TestCase):
         self.assert_refusal(replies[1], 19, "message_invalid")
         self.assertEqual(replies[2:], [core(1, b"\xfe call\r\n"), result(7, [first.hex(), second.hex()]),
                                        result(8, {})])
-        self.assertEqual(reads, 3)
+        self.assertEqual(reads, 5)
 
     def test_eof_and_bye_while_waiting_for_core_end_without_a_result(self):
         source = b"def bind_core(client):\n    client(b'pending')\n"
@@ -838,7 +870,7 @@ class HostProgramTests(unittest.TestCase):
         self.assert_refusal(replies[1], 7, "message_invalid", "expected hello")
         self.assertEqual(replies[2:], [result(8, replies[2]["value"])])
         self.assertEqual(replies[2]["value"]["command"], "after")
-        self.assertEqual(reads, 2)  # only the load and call after hello were worked
+        self.assertEqual(reads, 3)  # only the load and call after hello were worked (the call: at its start and end)
 
     def test_a4_a_host_takes_one_plugin_id_and_one_load(self):
         failing = b"raise RuntimeError('private')\n"

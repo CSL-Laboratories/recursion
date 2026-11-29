@@ -257,11 +257,12 @@ class _Program:
         self._core_ids = count()
         self._thread = get_ident()
         self._plugin_id = self._module = None
-        self._greeted = self._closed = self._gil_latched = self._core_pending = False
+        self._greeted = self._closed = self._gil_latched = self._core_pending = self._worked = False
         self._gil_check, self._gil = DEFAULT_GIL_CHECK, "unknown"
 
     def status(self) -> dict:
-        """Snapshot of the GIL gate and the latest GIL reading."""
+        """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
+        or "enabled_between_calls" when it was found enabled at the start of a load or call, not after one."""
         return {"gil_check": self._gil_check, "gil": self._gil, "accepting_work": not self._gil_latched}
 
     def serve(self):
@@ -314,10 +315,29 @@ class _Program:
         if answer is not None:
             self._channel.send(answer)
 
+    def _read_gil_at_start(self):
+        """True when an enforcing host that is still taking work reads its GIL as enabled before a load or call.
+
+        Read only from the second load or call on: before the first one no plugin code has run in this host, and
+        the read at the end of that first work sees the host's own state as before."""
+        return not self._gil_latched and self._worked and self._gil_check != "off" and self._probe.gil_enabled()
+
+    def _latch(self):
+        self._gil_latched = True
+        self._handlers.clear()
+        self._module = None
+
     def _work(self, message):
+        # The lock found on at the START: it turned on between calls (a thread of the plugin, say), so this work
+        # is not charged with it: it does not run and is answered not_run, and the record says between calls.
+        between = self._read_gil_at_start()
+        if between:
+            self._gil = "enabled_between_calls"
+            self._latch()
         if self._gil_latched:
             self._channel.send(self._gil_refusal(message, hc.GIL_WORK_NOT_RUN))
             return
+        self._worked = True
         answer = failure = None
         try:
             answer = self._load(message) if message["type"] == "load" else self._end.receive(message)
@@ -326,9 +346,7 @@ class _Program:
             failure = exc
         self._gil = "enabled" if self._probe.gil_enabled() else "disabled"
         if self._gil == "enabled" and self._gil_check != "off":
-            self._gil_latched = True
-            self._handlers.clear()
-            self._module = None
+            self._latch()
             answer = self._gil_refusal(message, hc.GIL_WORK_RAN if _ran(answer, failure) else hc.GIL_WORK_NOT_RUN)
         elif failure is not None:
             answer = self._failed(message, failure)

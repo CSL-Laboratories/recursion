@@ -2,8 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "settings.v1.json",
   "title": "settings.v1: a person's own settings, the file $XDG_CONFIG_HOME/recursion/settings.toml",
-  "x-version": "1.0-draft.1",
-  "description": "The shape of the TOML file once it is parsed. One owner-only file of the person's own; the core reads it (recursion_core/settings.py) and nothing of the product writes it. Every setting has a default, so the file and every key in it may be absent. The list of settings is append-only: a later version adds properties and never renames or removes one. A key this version does not declare is reported by the reader (settings_unknown_key) and skipped, so additional properties are allowed here. A value of the wrong type or outside minimum and maximum keeps the default (settings_value_out_of_range). Each leaf's 'default' and 'description' are those of the reader's table. The settings file reader accepts version only as a TOML integer (a whole number such as 1) and rejects a float such as 1.0.",
+  "x-version": "1.0-draft.2",
+  "description": "The shape of the TOML file once it is parsed. One owner-only file of the person's own; the core reads it (recursion_core/settings.py) and nothing of the product writes it. Every setting has a default, so the file and every key in it may be absent. The list of settings is append-only: a later version adds properties and never renames or removes one. A key this version does not declare is reported by the reader (settings_unknown_key) and skipped, so additional properties are allowed here. A value of the wrong type or outside minimum and maximum keeps the default (settings_value_out_of_range). Each leaf's 'default' and 'description' are those of the reader's table. The settings file reader accepts version only as a TOML integer (a whole number such as 1) and rejects a float such as 1.0. Each leaf's 'x-tier' is an annotation, not a constraint: who may change that setting (model_sets: the model may set it; model_tunes: the model tunes it as it works; person_only: only the person), from the reader's table; a setting that does not say is person_only.",
   "type": "object",
   "required": [
     "version"
@@ -18,7 +18,8 @@
         "gil_check": {
           "type": "boolean",
           "default": true,
-          "description": "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."
+          "description": "Whether each plugin host makes its GIL check; on by default, and a person may turn it off.",
+          "x-tier": "person_only"
         }
       },
       "additionalProperties": true
@@ -31,7 +32,8 @@
           "type": "integer",
           "default": 0,
           "description": "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one.",
-          "minimum": 0
+          "minimum": 0,
+          "x-tier": "person_only"
         }
       },
       "additionalProperties": true

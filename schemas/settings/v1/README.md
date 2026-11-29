@@ -3,12 +3,13 @@
 One owner-only file, `$XDG_CONFIG_HOME/recursion/settings.toml` (`$HOME/.config/recursion/settings.toml`
 when the variable is unset), holds the settings a person chooses for their own Recursion. It is TOML, so a
 person writes it by hand and may keep the reason for a choice in a comment beside it. `settings.v1.json`
-is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
+is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.2`; `CHANGES.md` says what each
+version added.
 
-| Setting | Type | Default | What it does |
-|---|---|---|---|
-| `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
-| `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. |
+| Setting | Type | Default | What it does | Who may change it |
+|---|---|---|---|---|
+| `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. | Only you change this |
+| `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. | Only you change this |
 
 ## What holds for the file
 
@@ -26,6 +27,20 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.
 - The daemon reads the file at start in this build; a later reload may read it again.
 - The list of settings is append-only: a row is added, never renamed or given another meaning.
+
+## Who may change a setting
+
+- Every setting says who may change it, in one of three tiers: `model_sets` (the model may set this for you),
+  `model_tunes` (the model tunes this as it works) or `person_only` (only you change this). The schema carries
+  it on each leaf as the annotation `x-tier`; the table above says it in words. A setting that does not say is
+  `person_only`.
+- A setting that decides who may change what (its name begins `tiers.` or `accept_risk.`), a setting that lets
+  a risk happen, and a setting marked never for a model are `person_only` by structure: a table that says
+  otherwise is refused when the core starts, with words that name the setting.
+- A setting a model tunes is bounded (closed choices, or a floor and a ceiling), carries a band inside them,
+  harms nothing when its value is wrong, and reaches the work between calls.
+- Nothing in this version lets a model change any setting; the tier is the frame such a change is checked
+  against.
 
 ## The risks a person accepts: the table `[accept_risk]`
 

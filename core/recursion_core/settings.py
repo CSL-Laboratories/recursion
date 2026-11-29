@@ -38,6 +38,12 @@ The rules this module keeps:
   and this module still writes nothing. Such a row may be written as its value or as a table with ``value``
   and ``until`` (a time with its offset). A LIST row (type ``tuple``) holds ids in the form the plugin loader
   takes, each once; it is read as a tuple.
+* WHO MAY MOVE A ROW. Every row carries a ``tier``, one of ``TIERS``: ``model_sets`` (the model may set this for
+  you), ``model_tunes`` (the model tunes this as it works) or ``person_only`` (only you change this). A row that
+  does not say is ``person_only``. A row that decides who moves what (a ``META_PREFIXES`` name, a row with
+  ``risk``, a row marked ``never_model``) is ``person_only`` by structure, and a ``model_tunes`` row is bounded,
+  harmless and applied live; ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
+  this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row.
 
 Read at daemon start in this build; a later reload may call ``load`` again. ``load`` keeps no state between
 calls. ``SETTINGS`` is append-only: a row is added, never renamed or given another meaning.
@@ -76,6 +82,21 @@ RISK_OFF = (False, (), "off", "refuse")
 # The family's own rows: named under accept_risk, they only bound the rows that let a risk happen.
 FAMILY_ROWS = ("accept_risk.longest_hours",)
 REQUESTS = ("--risks", "--accept", "--refuse")   # the settings command's requests (control/accept_risk.py)
+# Who may move a row: a program reads the token, a person reads the words; a tier is never shown as a number.
+TIERS = ("model_sets", "model_tunes", "person_only")
+PERSON_ONLY = "person_only"
+TIER_WORDS = MappingProxyType({
+    "model_sets": "The model may set this for you",
+    "model_tunes": "The model tunes this as it works",
+    "person_only": "Only you change this",
+})
+# The tiers from the loosest to the strictest: tuning moves a row most often, a stated move less, a person's row never.
+TIER_ORDER = ("model_tunes", "model_sets", "person_only")
+HARMS = ("none", "some")            # what a wrong value can do: nothing, or something a person would mind
+DIRECTIONS = ("both", "tighten_only")
+APPLIES = ("live", "start")         # when a value reaches the work: between calls, or at the daemon's next start
+# Names of the rows that decide who moves what: the tiers' own rows and the risks a person accepts.
+META_PREFIXES = ("tiers.", "accept_risk.")
 
 
 @dataclass(frozen=True)
@@ -94,6 +115,111 @@ class Setting:
     choices: tuple | None = None
     risk: str | None = None
     policy_key: str | None = None
+    # Who may move it (``TIERS``; a row that does not say is the person's alone) and the loosest tier the person may
+    # raise it to (None: its own tier). The rest bound a row a model tunes: ``band`` (floor and ceiling inside the
+    # range, or the choices a model may pick), ``harm``, ``noticeable``, ``direction`` and ``applies``;
+    # ``never_model`` keeps a row out of every model's reach whatever else is set.
+    tier: str = PERSON_ONLY
+    tier_ceiling: str | None = None
+    band: tuple | None = None
+    harm: str = "some"
+    noticeable: bool = False
+    direction: str = "both"
+    never_model: bool = False
+    applies: str = "start"
+
+    def __post_init__(self) -> None:
+        if self.tier_ceiling is None:
+            object.__setattr__(self, "tier_ceiling", self.tier)
+
+
+class DeclarationRefused(ValueError):
+    """A table of rows that breaks the rule no tier breaks: a model's move never widens what a model may move."""
+
+
+def strictest(*tiers: str) -> str:
+    """The strictest of ``tiers`` (each one of ``TIERS``)."""
+    return max(tiers, key=TIER_ORDER.index)
+
+
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _band_faults(row: Setting, who: str) -> list[str]:
+    """What keeps ``row`` from being tuned by a model, in words that name what to give it."""
+    faults = []
+    closed = row.type is bool or row.choices is not None
+    if not closed and not (row.type in (int, float) and row.floor is not None and row.ceiling is not None):
+        faults.append(f"{who} is tuned by a model but has no closed choices and no floor and ceiling; bound it "
+                      "or make it person_only")
+    elif row.band is None:
+        faults.append(f"{who} is tuned by a model but has no band; give it band=(floor, ceiling) inside its range, "
+                      "or the choices a model may pick")
+    elif closed:
+        allowed = (True, False) if row.type is bool else row.choices
+        if not (isinstance(row.band, tuple) and row.band and all(v in allowed and type(v) is type(allowed[0])
+                                                                 for v in row.band)):
+            faults.append(f"{who} has a band that is not a list of its own choices; name only choices it has")
+    elif not (isinstance(row.band, tuple) and len(row.band) == 2 and all(_number(v) for v in row.band)
+              and row.floor <= row.band[0] <= row.band[1] <= row.ceiling):
+        faults.append(f"{who} has a band that is not (floor, ceiling) inside its range {row.floor} to "
+                      f"{row.ceiling}; give one inside it")
+    if row.harm != "none":
+        faults.append(f"{who} is tuned by a model but its harm is {row.harm!r}; only a row whose wrong value "
+                      "harms nothing (harm='none') may be tuned, else make it person_only")
+    if row.applies != "live":
+        faults.append(f"{who} is tuned by a model but applies at {row.applies!r}; a row with no live path yet "
+                      "cannot be tuned, so make it model_sets or person_only")
+    return faults
+
+
+def tier_faults(rows) -> list[str]:
+    """What each row of ``rows`` breaks of the rule no tier breaks, in words that name the row and the way out;
+    empty for a whole table. It reads only what the rows declare, so a row added later is judged with no new code."""
+    faults = []
+    for row in rows:
+        who = f"the row {row.name!r}"
+        tier, ceiling = getattr(row, "tier", PERSON_ONLY), getattr(row, "tier_ceiling", None)
+        ceiling = tier if ceiling is None else ceiling
+        if tier not in TIERS or ceiling not in TIERS:
+            faults.append(f"{who} has the tier {tier!r} and the ceiling {ceiling!r}; give each one of "
+                          + ", ".join(TIERS))
+            continue
+        if TIER_ORDER.index(ceiling) > TIER_ORDER.index(tier):
+            faults.append(f"{who} has the ceiling {ceiling!r} below its tier {tier!r}; a ceiling is the loosest tier "
+                          "the person may raise it to, never stricter than its tier")
+        for field, value, allowed in (("harm", row.harm, HARMS), ("direction", row.direction, DIRECTIONS),
+                                      ("applies", row.applies, APPLIES)):
+            if value not in allowed:
+                faults.append(f"{who} has {field}={value!r}; give one of " + ", ".join(allowed))
+        for field, value in (("noticeable", row.noticeable), ("never_model", row.never_model)):
+            if type(value) is not bool:
+                faults.append(f"{who} has {field}={value!r}; give true or false")
+        mine = []  # why a row is the person's alone, whatever its declaration says
+        if row.risk is not None:
+            mine.append("it lets a risk happen")
+            if row.never_model is not True:
+                faults.append(f"{who} lets a risk happen and is not marked never_model; give it never_model=True")
+        if str(row.name).startswith(META_PREFIXES):
+            mine.append("it decides who moves what (" + " or ".join(META_PREFIXES) + ")")
+        if row.never_model is True:
+            mine.append("it is marked never_model")
+        if mine and (tier, ceiling) != (PERSON_ONLY, PERSON_ONLY):
+            faults.append(f"{who} is the person's alone because {' and '.join(mine)}, but it is declared {tier!r} "
+                          f"with the ceiling {ceiling!r}; give it tier and tier_ceiling 'person_only'")
+        if "model_tunes" in (tier, ceiling):
+            faults += _band_faults(row, who)
+        elif row.band is not None:
+            faults.append(f"{who} has a band but no model tunes it; a band bounds only a model_tunes row")
+    return faults
+
+
+def _refuse_a_wrong_table(rows) -> None:
+    faults = tier_faults(rows)
+    if faults:
+        raise DeclarationRefused("the table of settings breaks the rule that a model never widens what a model may "
+                                 "move, so the core does not start: " + "; ".join(faults))
 
 
 # Append-only. The type is bool, int, float, str or tuple (a list of ids). A row that loosens safety has the safe
@@ -101,12 +227,14 @@ class Setting:
 # loosen anything.
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
-            "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+            "Whether each plugin host makes its GIL check; on by default, and a person may turn it off.",
+            tier=PERSON_ONLY),
     Setting("accept_risk.longest_hours", int, 0,
             "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a "
-            "policy may set a shorter one.", 0),
+            "policy may set a shorter one.", 0, tier=PERSON_ONLY),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
+_refuse_a_wrong_table(SETTINGS)  # a row that breaks the rule no tier breaks stops the import, with its words
 
 
 @dataclass(frozen=True)

@@ -316,10 +316,13 @@ class ApprovalQueue:
         # Every surface subscribed now (before the start or during it, unless it unsubscribed) is offered what no
         # surface took, once, here; from here a surface that subscribes is offered it when it subscribes. The queue
         # has started: an interruption while this offers leaves it started, and what was not offered stays unshown.
-        # After a stop on this thread since the publication, nothing is offered: the queue is stopped.
+        # After a stop on this thread since the publication, nothing is offered: the queue is stopped. A stop a
+        # subscriber makes while this offers ends the offering, and the start then says it is stopped.
         if self._stops_here() != stops:
             return "stopped"
         self._offer_backlog()
+        if self._stops_here() != stops:
+            return "stopped"
         if restarted:
             return "worker_restarted"
         return "already_running" if running else "started"
@@ -633,9 +636,12 @@ class ApprovalQueue:
     def _offer_unshown(self, *, only=None) -> list:
         """Offer again each pending request no surface has taken, to every subscriber or only to ``only``."""
         offered = []
+        stops = self._stops_here()  # a stop this thread makes while it offers (a subscriber's) ends the offering
         with self._store.transaction() as tx:
             never_shown = rows.unshown(tx)
         for approval_id in never_shown:
+            if self._stops_here() != stops:
+                break
             try:
                 with self._store.transaction() as tx:
                     held = rows.load(tx, approval_id)

@@ -291,8 +291,20 @@ class Release:
             if path.is_symlink() or not path.is_file():  # guard: the reviewed file is in the working tree
                 raise Refusal(f"{rel} is missing from this working tree, so the release cannot be "
                               f"checked: restore it with git checkout {self.source} -- {rel}")
-            committed, _ = self.source_blob(rel)
-            here = blob_id(path.read_bytes(), self.hasher)
+            committed, data = self.source_blob(rel)
+            raw = path.read_bytes()
+            here = blob_id(raw, self.hasher)
+            if committed != here and raw.replace(b"\r\n", b"\n") == data:  # guard: only the line ends differ
+                raise Refusal(f"{rel} in this working tree differs from the file of the source "
+                              f"commit {self.source} only by its line ends: CR LF here, where the "
+                              "source commit holds LF (a checkout made with core.autocrlf=true "
+                              "writes CR LF). The release is checked only with the reviewed files, "
+                              f"by their raw bytes, and git checkout {self.source} -- {rel} leaves "
+                              f"the same bytes. The rule '{rel} text eol=lf' in .gitattributes makes "
+                              "git write the file with LF: where .gitattributes holds that rule, "
+                              f"delete {rel} from the working tree and run git checkout "
+                              f"{self.source} -- {rel}; where it does not, make a clone without "
+                              "core.autocrlf=true. Then run the command again")
             if committed != here:  # guard: the scope gate and this program are the source's own
                 raise Refusal(f"{rel} in this working tree is not the file of the source commit "
                               f"{self.source} (its bytes differ): the release is checked only with "

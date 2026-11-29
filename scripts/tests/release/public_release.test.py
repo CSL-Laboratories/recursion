@@ -390,6 +390,60 @@ class LineEndRuleTests(unittest.TestCase):
                 self.assertEqual(said.get((rel, "eol")), "lf", why)
 
 
+class LineEndTests(ReleaseTestCase):
+
+    def crlf_checkout(self, rel: str) -> Path:
+        """REL deleted and checked out again by git with core.autocrlf=true, which writes CR LF."""
+        path = self.scratch.repo / rel
+        path.unlink()
+        self.scratch.git("-c", "core.autocrlf=true", "checkout", self.source, "--", rel)
+        return path
+
+    def test_a_file_checked_out_with_cr_lf_is_refused_with_the_rule_named(self):
+        for rel in program_value("RAW_BYTE_FILES"):
+            with self.subTest(file=rel):
+                path = self.crlf_checkout(rel)
+                self.assertIn(b"\r\n", path.read_bytes())
+                self.assertEqual(self.scratch.git("-c", "core.autocrlf=true", "status", "--porcelain"), "")
+                code, output = self.prepare()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"{rel} in this working tree differs from the file of the source commit "
+                              f"{self.source} only by its line ends: CR LF here, where the source "
+                              "commit holds LF", output)
+                self.assertIn(f"The rule '{rel} text eol=lf' in .gitattributes makes git write the "
+                              "file with LF", output)
+                self.assertIn(f"delete {rel} from the working tree and run git checkout "
+                              f"{self.source} -- {rel}", output)
+                self.assertNotIn("Commit the change or restore it", output)
+                self.assertIsNone(self.scratch.release())
+                # The restore the old words named writes the same CR LF bytes again.
+                self.scratch.git("-c", "core.autocrlf=true", "checkout", self.source, "--", rel)
+                self.assertIn(b"\r\n", path.read_bytes())
+                path.unlink()
+                self.scratch.git("checkout", self.source, "--", rel)
+        self.assertEqual(self.prepare()[0], 0)
+
+    def test_with_the_rule_the_way_the_words_name_writes_lf_and_step_one_passes(self):
+        files = program_value("RAW_BYTE_FILES")
+        for rel in files:
+            self.crlf_checkout(rel)
+        self.scratch.write(".gitattributes", "".join(f"{rel} text eol=lf\n" for rel in files))
+        self.scratch.git("add", ".gitattributes")
+        self.scratch.git("commit", "-q", "-m", "made-up commit with the rule")
+        self.source = self.scratch.git("rev-parse", "HEAD")
+        for rel in files:
+            path = self.scratch.repo / rel
+            self.assertIn(b"\r\n", path.read_bytes())
+            code, output = self.prepare()
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"{rel} in this working tree differs", output)
+            path.unlink()
+            self.scratch.git("-c", "core.autocrlf=true", "checkout", self.source, "--", rel)
+            self.assertNotIn(b"\r", path.read_bytes())
+        code, output = self.prepare()
+        self.assertEqual(code, 0, output)
+
+
 class SettingsTests(ReleaseTestCase):
 
     def test_the_named_values_have_options_that_both_steps_take(self):

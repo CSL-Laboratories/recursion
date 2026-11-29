@@ -90,6 +90,16 @@ compiled-file prefix after the loader has looked at it, so that Python hands the
 for a listed module's name. That code runs under the plugin's signed name and grants, and the
 plugin's record still says every listed file was checked.
 
+The row of a loaded plugin now says which files were checked (every listed file, or `plugin.py`
+only, and why) and names the modules the plugin imported that no check covered (`README.md`). A
+checked listed file that the plugin imports itself gets the finding `plugin_imported_listed_files`
+in place of `plugin_imported_unverified_modules`. A listed file that cannot be read while it is
+checked is refused `package_file_unreadable`, naming the path. What it breaks: nothing that loads.
+A reader that matched a loaded row word for word finds more words before its registry label; a load
+whose only imports were checked listed files no longer carries `plugin_imported_unverified_modules`;
+and a read error on one listed file, which stopped the daemon from listing any plugin, now refuses
+that plugin alone. No schema changed.
+
 ## `manifest.v1.json` is `1.0-draft.2` (2026-11-18)
 
 `runtime` takes `python-sandboxed/1` (the name for a plugin run by a host outside the daemon; in this

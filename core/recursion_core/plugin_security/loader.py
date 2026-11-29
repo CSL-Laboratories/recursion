@@ -60,6 +60,9 @@ PACKAGE_FILE_UNTRUSTED_TEXT = ("%s is not owned by the user the daemon runs as, 
 PACKAGE_FOLDER_UNREADABLE_TEXT = ("%s could not be read (%s), so the loader could not see that every file there is "
                                   "listed and checked; the plugin was not loaded and none of its code ran: make the "
                                   "folder readable by the user the daemon runs as, then load the plugin again.")
+PACKAGE_FILE_UNREADABLE_TEXT = ("%s is listed in the signed manifest but could not be read (%s), so the plugin was not "
+                                "loaded and none of its code ran: make it readable by the user the daemon runs as, or "
+                                "install the package again from its source, then load the plugin again.")
 PACKAGE_FILE_UNLISTED_TEXT = ("%s is in the plugin's folder but the signed manifest does not list it, and Python could "
                               "import it in place of a listed file, so the plugin was not loaded and none of its code "
                               "ran: remove it (a __pycache__ folder of compiled files too), or install the package "
@@ -331,6 +334,9 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
                 with open(fd, "rb", closefd=False) as handle:
                     actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError as exc:
+                raise Refused("package_file_unreadable",
+                              PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
             finally:
                 os.close(fd)
             if actual != digest:

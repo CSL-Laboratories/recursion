@@ -90,6 +90,21 @@ so one plugin can run its code under another plugin's signed name and grants unt
 contained. An unsigned package is not held to its listing: only `plugin.py` is compared with the
 manifest's digest.
 
+The row a person reads of a loaded plugin (the daemon's `route_records`) says which of its files were
+checked, from the record's `verified` field and with no second read: `files checked: every file its
+signed manifest lists, before any of its code ran (Python reads a file again when the plugin imports
+it, after that check)` for a signed version 1 package that passed the checks above; `files checked:
+plugin.py only, as its signed manifest lists no other file` for a signed manifest of the older form
+`csl-plugin-manifest/vNext`, which names no other file; and `files checked: plugin.py only, as its
+manifest is not signed by a trusted key` for an unsigned load. When the plugin imported modules that
+no check covered, the row names them: `modules it imported that no check covered: ...`, from the
+finding `plugin_imported_unverified_modules`. A listed file of a package whose every listed file was
+checked, imported by the plugin itself, is not such a module: it gets the finding
+`plugin_imported_listed_files` (info) and the row does not name it, since the row's words already say
+that Python read it again after the check. A listed file that cannot be read while it is checked (an
+input or output error) is refused `package_file_unreadable`, naming the path, before any plugin code
+runs; the daemon records that plugin refused and goes on with the others.
+
 ## What is not decided
 
 - **Recommended, not decided:** that the plugin contract is frozen as version 1 now (as a draft

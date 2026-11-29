@@ -514,8 +514,8 @@ class ApprovalGate:
         rows, model, _, _, _ = _durable()
         try:
             held = rows.load(tx, approval_id)
-        except model.ApprovalRefused:
-            raise Refused("record_invalid") from None
+        except model.ApprovalRefused as refused:
+            raise Refused("record_invalid", refused.code) from None  # the store's rule is its detail
         if held is None or held["source"] != "plugin_effect":
             return None
         return self._reloaded(tx, held, now)

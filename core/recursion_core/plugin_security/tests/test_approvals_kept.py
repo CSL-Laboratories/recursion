@@ -672,6 +672,24 @@ class DrawFailureTests(unittest.TestCase):
         self.assertEqual(len({approval_id for approval_id, _ in made}), 2)
 
 
+@needs_store
+class TornRecordDetailTests(unittest.TestCase):
+    def test_a_torn_record_is_record_invalid_with_the_stores_rule_as_its_detail(self) -> None:
+        """Red before this change: the detail was empty, against the words of ``_in_store``."""
+        store = FakeStore()
+        self.addCleanup(store.close)
+        gate = ApprovalGate(lambda *drawn: None, authenticate, Clock(), store=store)
+        approval_id, digest = gate.request(_note())
+        with store.transaction() as tx:
+            tx.execute("UPDATE approvals_records SET record = ? WHERE approval_id = ?", ("{broken", approval_id))
+        for call, args in ((gate.decide, (approval_id, digest, OPERATOR_TOKEN, True)), (gate.take, (approval_id, _note()))):
+            with self.subTest(call=call.__name__):
+                with self.assertRaises(Refused) as caught:
+                    call(*args)
+                self.assertEqual((caught.exception.code, caught.exception.detail), ("record_invalid", "record_invalid"))
+                self.assertIsNotNone(gate_module.words_for(caught.exception.code))
+
+
 class _ApproveExpiredOnReload(ApprovalGate):
     def _reloaded(self, tx, held, now):
         due = gate_module._durable()[1].expire_if_due(held, gate_module._durable()[2](now))

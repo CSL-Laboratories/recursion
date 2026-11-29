@@ -10,6 +10,10 @@ version added.
 |---|---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. | Only you change this |
 | `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. | Only you change this |
+| `tiers.first_tier.look` | string | `"model_sets"` | Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you write here also caps every such setting. | Only you change this |
+| `tiers.first_tier.work` | string | `"person_only"` | Who may change a plugin's setting of how it does its work when the plugin does not say: only you (person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, only for a bounded setting that harms nothing); what you write here also caps every such setting. | Only you change this |
+| `tiers.first_tier.reach` | string | `"person_only"` | Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
+| `tiers.first_tier.risk` | string | `"person_only"` | Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
 
 ## What holds for the file
 
@@ -41,6 +45,27 @@ version added.
   harms nothing when its value is wrong, and reaches the work between calls.
 - Nothing in this version lets a model change any setting; the tier is the frame such a change is checked
   against.
+
+## Where a plugin's own settings start: the table `[tiers.first_tier]`
+
+- A plugin's own setting belongs to a class: `look` (how it shows itself), `work` (how it does its work),
+  `reach` (what it may touch) or `risk` (it lets a risk happen). Where the plugin does not say who may change
+  it, the class's row here says: `look` starts at `model_sets`, `work` at `person_only`, `reach` and `risk`
+  are `person_only` always.
+- A plugin may declare a tier for its own setting up to its class's ceiling: `model_tunes` for `look`;
+  `model_tunes` for `work` only when the setting is bounded and declares `harm: none`, else `person_only`;
+  `person_only` for `reach` and `risk`. A declaration above it is refused when the plugin loads
+  (`plugin_settings_tier_above_class`).
+- What you write in this table caps every setting of the class: with `work = "person_only"` no work setting
+  of any plugin is moved by a model, whatever the plugin declares. A row left at its shipped value caps
+  nothing.
+- One plugin only: `[tiers.first_tier.plugins."<plugin id>"]` with `look` or `work` caps that plugin's
+  settings of the class and no other plugin's. An id that names no installed plugin changes nothing.
+- The organization's policy file may narrow the same classes (`[tiers.first_tier] work = "person_only"`); a
+  policy line that would let a model move more than the class's shipped value is skipped, and the start log
+  says so with the policy file's path. A policy file that cannot be read caps every class at `person_only`.
+- The tier a plugin's setting takes is the strictest of: its declaration (or the class's value), your cap,
+  and the policy's cap.
 
 ## The risks a person accepts: the table `[accept_risk]`
 

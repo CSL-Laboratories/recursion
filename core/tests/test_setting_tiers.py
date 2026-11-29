@@ -8,8 +8,12 @@ file changed, as the stand-in rows below show. Nothing here lets a model move an
 """
 from __future__ import annotations
 
+import io
 import json
+import os
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -255,6 +259,204 @@ class ThePublishedPlacesSayTheTier(unittest.TestCase):
             with self.subTest(row=r.name):
                 line = next(l for l in readme.splitlines() if l.startswith(f"| `{r.name}` |"))
                 self.assertTrue(line.endswith(f"| {settings.TIER_WORDS[r.tier]} |"), line)
+
+
+
+class _Person(unittest.TestCase):
+    """A person's settings file and an organization's policy file, each in this test's own temporary folder."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="tiers-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "config" / "recursion").mkdir(parents=True)
+        (self.tmp / "policy").mkdir(mode=0o755)
+        self.environ = {"XDG_CONFIG_HOME": str(self.tmp / "config"), "HOME": str(self.tmp)}
+
+    def person(self, text: str = "") -> settings.Loaded:
+        path = self.tmp / "config" / "recursion" / "settings.toml"
+        path.write_text("version = 1\n" + text, encoding="utf-8")
+        os.chmod(path, 0o600)
+        return settings.load(self.environ)
+
+    def policy(self, text: str):
+        from recursion_core.control import accept_risk
+        path = self.tmp / "policy" / "policy.toml"
+        path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o644)
+        return accept_risk.read_policy(str(path), system_uid=os.geteuid())
+
+    def resolve(self, loaded, cls: str, plugin: str = "csl.one", policy=None, **declared) -> str:
+        caps = None if policy is None else policy.first_tier
+        return settings.tier_in_force(plugin, cls, loaded, policy_caps=caps, **declared)
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), "the settings file is read only where there is an owner check")
+class TheClassFirstValuesAreRowsThePersonSets(_Person):
+    def test_the_four_rows_exist_the_persons_alone_with_their_first_values(self) -> None:
+        expect = {"look": ("model_sets", ("model_sets", "model_tunes", "person_only")),
+                  "work": ("person_only", ("person_only", "model_sets", "model_tunes")),
+                  "reach": ("person_only", ("person_only",)), "risk": ("person_only", ("person_only",))}
+        for cls, (first, choices) in expect.items():
+            with self.subTest(cls=cls):
+                r = settings.DECLARED["tiers.first_tier." + cls]
+                self.assertEqual((str, first, choices, "person_only", "person_only"),
+                                 (r.type, r.default, r.choices, r.tier, r.tier_ceiling))
+        loaded = self.person()
+        self.assertEqual({cls: first for cls, (first, _) in expect.items()},
+                         {cls: loaded["tiers.first_tier." + cls] for cls in expect})
+
+    def test_reach_and_risk_cannot_be_set_to_anything_but_person_only(self) -> None:
+        for cls in ("reach", "risk"):
+            for value in ("model_sets", "model_tunes"):
+                with self.subTest(cls=cls, value=value):
+                    loaded = self.person(f'[tiers.first_tier]\n{cls} = "{value}"\n')
+                    self.assertEqual(("person_only", settings.SOURCE_DEFAULT),
+                                     (loaded["tiers.first_tier." + cls], loaded.values["tiers.first_tier." + cls].source))
+                    self.assertEqual([settings.OUT_OF_RANGE], [n.code for n in loaded.notes])
+                    self.assertIn("allowed: one of 'person_only'; the default 'person_only' stays in force",
+                                  loaded.notes[0].detail)
+                    with self.assertRaises(settings.TierAboveClass):
+                        self.resolve(loaded, cls, tier=value)
+
+    def test_the_command_shows_the_four_rows_with_their_source(self) -> None:
+        self.person('[tiers.first_tier]\nwork = "model_sets"\n')
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.environ):
+            settings.main([], out=out, err=io.StringIO())
+        shown = out.getvalue().splitlines()
+        self.assertIn("tiers.first_tier.look = 'model_sets' (default 'model_sets'; source: default)", shown)
+        self.assertIn("tiers.first_tier.work = 'model_sets' (default 'person_only'; source: settings file)", shown)
+        self.assertIn("tiers.first_tier.reach = 'person_only' (default 'person_only'; source: default)", shown)
+        self.assertIn("tiers.first_tier.risk = 'person_only' (default 'person_only'; source: default)", shown)
+
+    def test_a_look_row_with_no_tier_starts_at_the_class_value_and_the_person_moves_it(self) -> None:
+        self.assertEqual("model_sets", self.resolve(self.person(), "look"))
+        self.assertEqual("person_only", self.resolve(self.person('[tiers.first_tier]\nlook = "person_only"\n'), "look"))
+
+    def test_the_table_per_plugin_narrows_one_plugin_only(self) -> None:
+        loaded = self.person('[tiers.first_tier.plugins."csl.one"]\nlook = "person_only"\n')
+        self.assertEqual([], [n.code for n in loaded.notes])
+        self.assertEqual("person_only", self.resolve(loaded, "look", "csl.one"))
+        self.assertEqual("model_sets", self.resolve(loaded, "look", "csl.two"))
+        self.assertEqual("person_only", self.resolve(loaded, "look", "csl.one", tier="model_tunes"))
+        self.assertEqual("model_tunes", self.resolve(loaded, "look", "csl.two", tier="model_tunes"))
+
+    def test_the_table_per_plugin_is_checked_by_the_class_row_and_says_what_it_skips(self) -> None:
+        loaded = self.person('[tiers.first_tier.plugins."csl.one"]\nlook = "everyone"\nreach = "model_sets"\n'
+                             '[tiers.first_tier.plugins."Not An Id"]\nlook = "person_only"\n')
+        codes = sorted(n.code for n in loaded.notes)
+        self.assertEqual(sorted([settings.OUT_OF_RANGE, settings.UNKNOWN_KEY, settings.UNKNOWN_KEY]), codes)
+        said = "\n".join(str(n) for n in loaded.notes)
+        self.assertIn("tiers.first_tier.plugins.\"csl.one\".look: found 'everyone'; allowed: one of 'model_sets', "
+                      "'model_tunes', 'person_only'; it is not in force", said)
+        self.assertIn("is not a class a person caps for one plugin (look or work)", said)
+        self.assertIn("is not a plugin id", said)
+        self.assertEqual({}, dict(loaded.plugin_tiers))
+        self.assertEqual("model_sets", self.resolve(loaded, "look", "csl.one"))
+
+    def test_an_id_that_names_no_installed_plugin_changes_nothing_and_is_shown_unused(self) -> None:
+        loaded = self.person('[tiers.first_tier.plugins."csl.gone"]\nwork = "person_only"\n')
+        self.assertEqual(['tiers.first_tier.plugins."csl.gone".work = \'person_only\' (source: settings file); '
+                          'unused: no plugin of this id is installed, so it changes nothing'],
+                         settings.plugin_tier_lines(loaded, installed={"csl.one"}))
+        self.assertEqual("model_tunes", self.resolve(loaded, "work", "csl.one", tier="model_tunes", bounded=True,
+                                                     harm="none"))
+        self.assertTrue(all(v.source == settings.SOURCE_DEFAULT for v in loaded.values.values()))
+
+    def test_a_declaration_stricter_than_the_class_value_keeps_its_own(self) -> None:
+        loaded = self.person()
+        self.assertEqual("person_only", self.resolve(loaded, "look", tier="person_only"))
+        loaded = self.person('[tiers.first_tier]\nlook = "model_tunes"\n')
+        self.assertEqual("person_only", self.resolve(loaded, "look", tier="person_only"))
+        self.assertEqual("model_sets", self.resolve(loaded, "look", tier="model_sets"))
+
+    def test_a_bounded_harmless_work_row_declared_model_tunes_stands_until_the_person_caps_it(self) -> None:
+        declared = dict(tier="model_tunes", bounded=True, harm="none")
+        self.assertEqual("model_tunes", self.resolve(self.person(), "work", **declared))
+        capped = self.person('[tiers.first_tier]\nwork = "person_only"\n')
+        self.assertEqual("person_only", self.resolve(capped, "work", **declared))
+        self.assertEqual("person_only", self.resolve(capped, "work", "csl.two", **declared))
+        self.assertEqual("model_sets", self.resolve(self.person('[tiers.first_tier]\nwork = "model_sets"\n'), "work",
+                                                    **declared))
+
+    def test_a_work_row_above_its_ceiling_is_refused_with_its_code(self) -> None:
+        loaded = self.person()
+        for declared in (dict(tier="model_tunes", bounded=True, harm="some"), dict(tier="model_tunes", harm="none"),
+                         dict(tier="model_sets", bounded=True), dict(tier="model_sets")):
+            with self.subTest(**declared):
+                with self.assertRaises(settings.TierAboveClass) as caught:
+                    self.resolve(loaded, "work", **declared)
+                self.assertEqual("plugin_settings_tier_above_class", caught.exception.code)
+                self.assertIn("plugin_settings_tier_above_class: the plugin csl.one declares a work setting",
+                              str(caught.exception))
+
+    def test_a_look_row_declared_model_tunes_stands_and_the_persons_look_value_caps_it(self) -> None:
+        self.assertEqual("model_tunes", self.resolve(self.person(), "look", tier="model_tunes"))
+        loaded = self.person('[tiers.first_tier]\nlook = "model_sets"\n')
+        self.assertEqual("model_sets", self.resolve(loaded, "look", tier="model_tunes"))
+
+    def test_a_row_of_reach_or_risk_is_never_in_a_model_tier(self) -> None:
+        loaded = self.person()
+        for cls in ("reach", "risk"):
+            with self.subTest(cls=cls):
+                self.assertEqual("person_only", self.resolve(loaded, cls))
+                self.assertEqual("person_only", self.resolve(loaded, cls, tier="person_only"))
+                for tier in ("model_sets", "model_tunes"):
+                    with self.assertRaises(settings.TierAboveClass):
+                        self.resolve(loaded, cls, tier=tier, bounded=True, harm="none")
+
+    def test_a_row_with_no_tier_of_its_own_never_goes_above_its_class_ceiling(self) -> None:
+        loaded = self.person('[tiers.first_tier]\nwork = "model_tunes"\n')
+        self.assertEqual("person_only", self.resolve(loaded, "work"))  # not bounded, harm not declared none
+        self.assertEqual("model_tunes", self.resolve(loaded, "work", bounded=True, harm="none"))
+
+    def test_a_policy_line_lowering_look_wins_over_the_persons_model_sets(self) -> None:
+        loaded = self.person('[tiers.first_tier]\nlook = "model_sets"\n')
+        policy = self.policy('[tiers.first_tier]\nlook = "person_only"\n')
+        self.assertEqual((), policy.notes)
+        self.assertEqual("person_only", self.resolve(loaded, "look", policy=policy))
+        self.assertEqual("person_only", self.resolve(loaded, "look", policy=policy, tier="model_tunes"))
+
+    def test_a_policy_cap_of_person_only_wins_over_every_declaration_and_every_persons_value(self) -> None:
+        policy = self.policy('[tiers.first_tier]\nlook = "person_only"\nwork = "person_only"\n')
+        for text in ("", '[tiers.first_tier]\nlook = "model_tunes"\nwork = "model_tunes"\n',
+                     '[tiers.first_tier.plugins."csl.one"]\nlook = "model_tunes"\n'):
+            loaded = self.person(text)
+            for cls, declared in (("look", {}), ("look", dict(tier="model_tunes")), ("work", dict(
+                    tier="model_tunes", bounded=True, harm="none")), ("work", dict(tier="model_sets", bounded=True,
+                                                                                    harm="none"))):
+                with self.subTest(file=text, cls=cls, **declared):
+                    self.assertEqual("person_only", self.resolve(loaded, cls, policy=policy, **declared))
+
+    def test_a_policy_line_that_raises_is_refused_at_start_with_words_naming_the_file(self) -> None:
+        policy = self.policy('[tiers.first_tier]\nwork = "model_tunes"\nlook = "model_tunes"\nreach = "model_sets"\n'
+                             'colour = "person_only"\n')
+        self.assertEqual({}, dict(policy.first_tier))
+        path = str(self.tmp / "policy" / "policy.toml")
+        said = "\n".join(policy.notes)
+        for line in (f'the policy file {path}: [tiers.first_tier] work = "model_tunes" would let a model move more '
+                     "than person_only, the shipped value; a policy only narrows",
+                     f'the policy file {path}: [tiers.first_tier] look = "model_tunes" would let a model move more '
+                     "than model_sets",
+                     f'the policy file {path}: [tiers.first_tier] reach = "model_sets" would let a model move more',
+                     f"the policy file {path}: [tiers.first_tier] colour names no class this version knows"):
+            self.assertIn(line, said)
+        from recursion_core.control import accept_risk
+        start = accept_risk.start_lines(self.person(), self.environ, policy=policy)
+        self.assertIn(settings.WARNED + policy.notes[0], start)
+        loaded = self.person()
+        self.assertEqual("model_tunes", self.resolve(loaded, "work", policy=policy, tier="model_tunes", bounded=True,
+                                                     harm="none"))
+
+    def test_a_policy_file_that_cannot_be_read_caps_every_class_at_person_only(self) -> None:
+        policy = self.policy("this is not [ toml\n")
+        self.assertEqual({cls: "person_only" for cls in settings.CLASSES}, dict(policy.first_tier))
+        self.assertEqual("person_only", self.resolve(self.person(), "look", policy=policy, tier="model_tunes"))
+
+    def test_the_shipped_first_value_left_alone_caps_nothing(self) -> None:
+        loaded = self.person('[tiers.first_tier]\nreach = "person_only"\n')  # another row written; work left alone
+        self.assertEqual(settings.SOURCE_DEFAULT, loaded.values["tiers.first_tier.work"].source)
+        self.assertEqual("model_tunes", self.resolve(loaded, "work", tier="model_tunes", bounded=True, harm="none"))
 
 
 if __name__ == "__main__":

@@ -37,6 +37,87 @@
         }
       },
       "additionalProperties": true
+    },
+    "tiers": {
+      "type": "object",
+      "description": "Who may change what. Every setting of this table is the person's alone (person_only) by structure: a row that decides who moves what is never moved by a model.",
+      "properties": {
+        "first_tier": {
+          "type": "object",
+          "description": "Where a plugin's own settings start, per class, when the plugin does not say; a value the person writes also caps every setting of that class. A policy may narrow them further, never widen them.",
+          "properties": {
+            "look": {
+              "type": "string",
+              "default": "model_sets",
+              "description": "Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you write here also caps every such setting.",
+              "enum": [
+                "model_sets",
+                "model_tunes",
+                "person_only"
+              ],
+              "x-tier": "person_only"
+            },
+            "work": {
+              "type": "string",
+              "default": "person_only",
+              "description": "Who may change a plugin's setting of how it does its work when the plugin does not say: only you (person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, only for a bounded setting that harms nothing); what you write here also caps every such setting.",
+              "enum": [
+                "person_only",
+                "model_sets",
+                "model_tunes"
+              ],
+              "x-tier": "person_only"
+            },
+            "reach": {
+              "type": "string",
+              "default": "person_only",
+              "description": "Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see the rule.",
+              "enum": [
+                "person_only"
+              ],
+              "x-tier": "person_only"
+            },
+            "risk": {
+              "type": "string",
+              "default": "person_only",
+              "description": "Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you see the rule.",
+              "enum": [
+                "person_only"
+              ],
+              "x-tier": "person_only"
+            },
+            "plugins": {
+              "type": "object",
+              "description": "The person's caps for one plugin: one table per plugin id, quoted (such as [tiers.first_tier.plugins.\"csl.schedule\"]), each with look or work and a value the class's own setting takes. A cap only narrows: it never lets a model move more than the plugin declares. An id that names no installed plugin changes nothing.",
+              "properties": {},
+              "additionalProperties": {
+                "type": "object",
+                "properties": {
+                  "look": {
+                    "type": "string",
+                    "enum": [
+                      "model_sets",
+                      "model_tunes",
+                      "person_only"
+                    ]
+                  },
+                  "work": {
+                    "type": "string",
+                    "enum": [
+                      "person_only",
+                      "model_sets",
+                      "model_tunes"
+                    ]
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

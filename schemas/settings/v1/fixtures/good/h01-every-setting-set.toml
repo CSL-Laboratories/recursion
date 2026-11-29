@@ -8,3 +8,14 @@ gil_check = false
 [accept_risk]
 # Accepted risks end after a day at most.
 longest_hours = 24
+
+[tiers.first_tier]
+# The person keeps how plugins show themselves to themselves; the other classes as shipped, written out.
+look = "person_only"
+work = "person_only"
+reach = "person_only"
+risk = "person_only"
+
+[tiers.first_tier.plugins."csl.example"]
+# One plugin only: its work settings stay the person's.
+work = "person_only"

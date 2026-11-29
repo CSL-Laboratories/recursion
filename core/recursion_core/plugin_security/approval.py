@@ -541,8 +541,15 @@ class ApprovalGate:
         if refusal is not None:
             raise Refused(refusal)
         # Committed before it is drawn, from the stored bytes; marked shown once the draw took it, so a
-        # request the draw never took is offered again by the queue's next start.
-        self._draw(approval_id, digest, raw)
+        # request the draw never took is offered again by the queue's next start. A draw that fails leaves the
+        # committed request as it is, and its id is returned: a failed draw never looks like a failed request,
+        # so a caller that would try again does not make a second one.
+        try:
+            self._draw(approval_id, digest, raw)
+        except Exception as exc:  # noqa: BLE001 - committed: the request stands, unshown, and is offered again
+            log.error("approval %s was kept but could not be drawn (%s); it is left unshown, and the approval "
+                      "queue offers it again at its next start", approval_id, type(exc).__name__)
+            return approval_id, digest
         try:
             self._in_store(lambda tx: rows.mark_shown(tx, approval_id))
         except Refused as refused:

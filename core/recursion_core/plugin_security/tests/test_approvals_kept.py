@@ -645,6 +645,33 @@ class ClockInsideTheTransactionTests(unittest.TestCase):
         self.assertEqual(self.gate.run_state("run-1"), None)  # its newest approval is approved and not ended
 
 
+@needs_store
+class DrawFailureTests(unittest.TestCase):
+    """A kept request whose draw fails after its commit is the committed request it is: the caller is given its
+    id, the row stays pending and unshown (the approval queue offers it again at its next start), and a retry by
+    the caller is a second request with its own id. Red before this change."""
+
+    def test_a_draw_that_fails_after_the_commit_returns_the_kept_request(self) -> None:
+        store = FakeStore()
+        self.addCleanup(store.close)
+
+        def draw(*shown) -> None:
+            raise OSError("synthetic draw failure")
+
+        gate = ApprovalGate(draw, authenticate, Clock(), store=store)
+        made: list = []
+        for number in (1, 2):
+            with self.assertLogs(gate_module.log, "ERROR") as logged:
+                made.append(gate.request(_note()))
+            approval_id = made[-1][0]
+            self.assertEqual(len(logged.output), 1)
+            self.assertIn(approval_id, logged.output[0])
+            self.assertIn("OSError", logged.output[0])
+            self.assertEqual(len(_rows(store)), number)
+            self.assertEqual(_rows(store)[approval_id], ("pending", 0))
+        self.assertEqual(len({approval_id for approval_id, _ in made}), 2)
+
+
 class _ApproveExpiredOnReload(ApprovalGate):
     def _reloaded(self, tx, held, now):
         due = gate_module._durable()[1].expire_if_due(held, gate_module._durable()[2](now))

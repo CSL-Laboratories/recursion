@@ -40,8 +40,10 @@ later work):
   ``ValueError``); that holds for a section that begins after the ``bye`` is taken: a ``call`` or a ``load``
   that found the end open before it (on another thread, or with code that ran between its lines) still
   returns its frame, and the program above the end, which sends the frames, orders its own sends; what it
-  still answers is that one refusal for each later message, a refusal
-  included, never more than one; a ``bye`` this end sends (``bye``, which returns its frame) ends the
+  still answers is that one refusal for each later message, never more than one, but for a refusal: a
+  refusal that arrives after a ``bye`` (one of its own form; one out of form is answered as any message out
+  of form) is dropped, ``receive`` returns ``None`` for it, so an end that took or sent a ``bye`` sends
+  nothing more in answer to a refusal and two ended ends fall silent; a ``bye`` this end sends (``bye``, which returns its frame) ends the
   channel at this end as a ``bye`` it takes does, so a program that sent one and reads on hands nothing
   more to the core or to a plugin's function; a second ``hello`` is refused ``message_invalid``. These
   two ends make no other message wait for the ``hello``; whether a program above an end takes a message
@@ -590,7 +592,7 @@ class _Order:
         """``message`` checked and taken in the channel's order, or ``ChannelRefusal``.
 
         ``None`` for a ``hello`` or a ``bye`` (nothing to answer). After a ``bye`` every message is refused,
-        whatever its form. ``settle(kind, id_, checked)`` runs under the end's lock for every other message,
+        whatever its form, but a refusal of its own form, which is dropped (``None``). ``settle(kind, id_, checked)`` runs under the end's lock for every other message,
         with its type and id as plain values, and returns True when the message is refused (it then changed
         nothing). From the thread inside this end already: ``ChannelReentered`` before anything of ``message``
         is checked, and nothing is taken.
@@ -626,6 +628,8 @@ class _Order:
         finally:
             inside.on = None
         if stop == _STOP_ENDED:
+            if kind == "refusal":  # a refusal after a bye is dropped: two ended ends fall silent (module header)
+                return None
             raise ChannelRefusal("message_invalid", _ENDED)
         if stop == _STOP_FORM:
             raise form

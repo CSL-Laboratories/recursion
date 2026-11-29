@@ -687,5 +687,59 @@ class TypeBeforeCompareTests(unittest.TestCase):
             ("call", call(name=kind("net.request"))), ("call-unreserved", call(name=kind("registry")))])
 
 
+# ------------------------------------------------------------------------------------------------ silent after a bye
+class SilentAfterByeTests(unittest.TestCase):
+    """A refusal that arrives after a bye is dropped: two ended ends fall silent; before a bye nothing changes."""
+
+    STEPS = 100  # the bound of the exchange below: before, every one of these steps carried a frame
+
+    def test_two_ended_ends_fall_silent_after_the_first_refusal(self):
+        core = Core()
+        daemon, host = hc.DaemonEnd("demo.plugin", core), hc.HostEnd({"registry": lambda: 1})
+        self.assertIsNone(daemon.receive(hc.decode(host.bye("done")[4:])))  # the host sent it, the daemon took it
+        frames, message, to = [], call(), daemon
+        for _ in range(self.STEPS):
+            answer = to.receive(message)
+            if answer is None:
+                break
+            frames.append(hc.encode(answer))
+            message, to = hc.decode(frames[-1][4:], sender="daemon" if to is daemon else "host"), \
+                (host if to is daemon else daemon)
+        self.assertEqual(len(frames), 1, "two ended ends went on answering each other's refusals")
+        first = hc.decode(frames[0][4:])
+        self.assertEqual((first["type"], first["code"]), ("refusal", "message_invalid"))
+        self.assertIn("ended with a bye", first["detail"])
+        self.assertEqual((core.requests, host.answers), ([], {}))
+
+    def test_a_refusal_before_a_bye_and_one_out_of_form_after_it_are_answered_as_before(self):
+        host = hc.HostEnd({})
+        open_id = host.call("registry")["id"]
+        refused = {"type": "refusal", "id": open_id, "code": "call_unknown", "detail": ""}
+        self.assertIsNone(host.receive(refused))
+        self.assertIs(host.answers[open_id], refused)
+        for end in (hc.HostEnd({}), hc.DaemonEnd("demo.plugin", Core())):
+            with self.subTest(end=type(end).__name__):
+                out_of_form = {"type": "refusal", "id": None, "code": "call_unknown", "detail": "d" * 1001}
+                before = end.receive(dict(out_of_form))
+                self.assertEqual((before["type"], before["code"]), ("refusal", "message_invalid"))
+                self.assertIsNone(end.receive({"type": "refusal", "id": None, "code": "call_unknown", "detail": ""}))
+                self.assertIsNone(end.receive({"type": "bye", "reason": "done"}))
+                after = end.receive(dict(out_of_form))
+                self.assertEqual((after["type"], after["code"]), ("refusal", "message_invalid"))
+                self.assertIn("ended with a bye", after["detail"])
+
+    def test_the_header_and_the_schema_say_an_ended_end_sends_nothing_more(self):
+        header = words(hc.__doc__)
+        self.assertIn("so an end that took or sent a ``bye`` sends nothing more in answer to a refusal and two ended "
+                      "ends fall silent", header)
+        s = schema()
+        self.assertIn("a refusal that arrives after the bye is dropped unanswered, so two ended ends fall silent",
+                      s["description"])
+        self.assertIn("except a refusal, which is dropped unanswered: that end sends nothing more",
+                      s["$defs"]["bye"]["description"])
+        changes = words((SCHEMA.parent / "CHANGES.md").read_text(encoding="utf-8"))
+        self.assertIn("drops a refusal unanswered and sends nothing of its own, so two ended ends fall silent", changes)
+
+
 if __name__ == "__main__":
     unittest.main()

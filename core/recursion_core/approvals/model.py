@@ -237,7 +237,8 @@ def consume(record: dict, kept: object, revision: object, digest: object, bindin
     if effects.record_problems(record):
         raise ApprovalRefused("record_invalid")
     held = copy.deepcopy(record)
-    if (revision, digest) != (record["revision"], record["digest"]):
+    # A revision is a whole number and nothing that only compares equal to one (``True``, ``1.0``).
+    if type(revision) is not int or (revision, digest) != (record["revision"], record["digest"]):
         raise ApprovalRefused("approval_mismatch")
     if record["source"] == "engine_tool":
         effect = record["effect"]

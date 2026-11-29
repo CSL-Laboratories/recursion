@@ -10,6 +10,7 @@ import types
 import unittest
 from unittest import mock
 
+from recursion_core.approvals import model
 from recursion_core.approvals import queue as queue_module
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.tests.test_queue import needs_fakes
@@ -84,6 +85,31 @@ class SetAsideWakesItsWaitersTests(_Base):
             thread.join(BOUND)
         self.assertFalse(thread.is_alive(), "the waiter of a row set aside was never woken")
         self.assertEqual(outcome, [None])
+
+
+@needs_fakes
+class ConsumeRevisionTypeTests(_Base):
+    def approved_record(self) -> dict:
+        approval_id = self.plugin_request()
+        self.approve(approval_id)
+        with self.store.transaction() as tx:
+            record = rows.load(tx, approval_id)
+        self.assertEqual(record["state"], "approved")
+        return record
+
+    def test_a_revision_that_is_not_an_int_is_refused_even_when_it_compares_equal(self) -> None:
+        record = self.approved_record()
+        for revision in (record["revision"] == 1, float(record["revision"])):
+            with self.subTest(revision=revision):
+                self.assertEqual(revision, record["revision"])  # equal by value, not the same type
+                with self.assertRaises(model.ApprovalRefused) as refused:
+                    model.consume(record, None, revision, record["digest"], None)
+                self.assertEqual(refused.exception.code, "approval_mismatch")
+
+    def test_the_int_revision_is_consumed(self) -> None:
+        """What must stay."""
+        record = self.approved_record()
+        self.assertEqual(model.consume(record, None, record["revision"], record["digest"], None)["state"], "consumed")
 
 
 if __name__ == "__main__":

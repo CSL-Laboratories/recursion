@@ -33,8 +33,9 @@ Nothing is frozen yet.
 `routine.record` draft 4; every other schema keeps its draft. A start from a record no longer takes the
 caller's tenant, engine or prompt: one that still carries any of them is refused before the store is asked
 for the start and before anything is charged, and `last_refusal` may now carry the code
-`routine_values_not_taken`, so the person reads which plugin still sends the old form. What it breaks: a
-reader that knew only the codes of draft 3.
+`routine_values_not_taken`, so the person reads which plugin still sends the old form. The description no
+longer says that a differing value is refused `routine_differs`; that code remains one a record written
+before draft 4 may hold. What it breaks: a reader that knew only the codes of draft 3.
 
 ## A start from a routine record runs what the record says (Nov 24, 2026)
 

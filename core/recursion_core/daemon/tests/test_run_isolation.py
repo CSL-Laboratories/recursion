@@ -56,6 +56,11 @@ def open_pidfds():
     return count
 TASKS_MAX = 16
 UNIT_LIFE_S = 90
+# How long the live cases of a first process ended unheard wait for that process to end, and then for the
+# person's service manager to settle the run's unit, before the daemon is started again (a test value, named
+# under 'Figures'; RECURSION_TEST_SETTLE_WAIT_S sets it), and how often the manager is asked meanwhile.
+SETTLE_WAIT_S = float(os.environ.get('RECURSION_TEST_SETTLE_WAIT_S', '15'))
+SETTLE_POLL_S = 0.05
 LIVE = os.environ.get('RECURSION_RUN_ISOLATION_CELLS') == '1'
 
 
@@ -1432,17 +1437,32 @@ class LiveRunIsolationTest(unittest.TestCase):
             Path(str(out) + '.go').write_text('go')  # the member ends the first process while no daemon runs
         else:
             Path(str(out) + '.end').write_text('end')  # the engine ends its first process while the daemon listens
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + SETTLE_WAIT_S
         while alive(first) and time.monotonic() < deadline:
-            time.sleep(0.05)
+            time.sleep(SETTLE_POLL_S)
         self.assertFalse(alive(first))
         if not while_no_daemon_ran:
             self.daemon.close()  # before its next look
+        self.wait_settled()
         self.daemon = Daemon(Registry(self.tmp / 'state'), self.manager)
         self.addCleanup(self.daemon.close)
         row, seen = self.settled_row()
         self.assertTrue(alive(self.leftover))
         return group, row, seen
+
+    def wait_settled(self):
+        """Wait until the person's service manager has settled the run's unit after its first process ended: its
+        observe answers something other than unknown. Until then a sweep would write that passing unknown, with no
+        words, as the row's state, and the case would read it in place of the unit's end. A unit that has not
+        settled within SETTLE_WAIT_S fails the case with what was waited for and for how long."""
+        unit = 'recursion-run-%s.service' % self.run_id
+        deadline = time.monotonic() + SETTLE_WAIT_S
+        while self.manager.observe(unit) == 'unknown':
+            if time.monotonic() >= deadline:
+                self.fail('the service manager did not settle the unit %s within %s s after the run\'s first '
+                          'process ended: it still answered unknown (RECURSION_TEST_SETTLE_WAIT_S sets how long '
+                          'the case waits)' % (unit, SETTLE_WAIT_S))
+            time.sleep(SETTLE_POLL_S)
 
     def see_the_kept_road(self, while_no_daemon_ran):
         """THE KEPT ROAD, pinned as it reads today: the row says terminated, with no words, while the member the run

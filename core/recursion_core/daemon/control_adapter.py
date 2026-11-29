@@ -109,6 +109,8 @@ CONTROL_IDLE_ROW = 'daemon.control_idle_ms'
 READING_FRAME_ROW = 'daemon.control_reading_frame_bytes'
 # The settings row of how many connections whose first request is not read yet the socket reads at once.
 READING_MAX_ROW = 'daemon.control_reading_max'
+# The settings row of how many connections may wait in the socket's listen queue.
+LISTEN_BACKLOG_ROW = 'daemon.control_listen_backlog'
 # Open descriptors kept for the daemon's own files above the socket's reading stage: the row above may be at most
 # the soft descriptor limit less this (a named figure, to become a row of its own).
 DESCRIPTOR_MARGIN = 64
@@ -1212,7 +1214,8 @@ def control_server(directory, handler, loaded):
                              first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
                              idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
                              reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW),
-                             reading_max=reading_max, reading_max_name=READING_MAX_ROW)
+                             reading_max=reading_max, reading_max_name=READING_MAX_ROW,
+                             listen_backlog=_in_force(loaded, LISTEN_BACKLOG_ROW))
 
 
 def _soft_descriptor_limit():

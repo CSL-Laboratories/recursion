@@ -63,6 +63,9 @@ IDLE_TIMEOUT_S = 30.0
 READING_FRAME_BYTES = 65536
 # How many connections the reading stage holds at once; the daemon passes its row daemon.control_reading_max.
 READING_MAX = 512
+# How many connections may wait in the socket's listen queue to be taken in; the system caps it at its own limit
+# (net.core.somaxconn on Linux). The daemon passes its row daemon.control_listen_backlog.
+LISTEN_BACKLOG = 4096
 # The reason of the busy frame the reading stage sends a connection it lets go to make room; the client reads it.
 READING_REASONS = ("reading_full",)
 # Sent, without reading anything, to an authenticated peer over the connection cap, so a
@@ -352,6 +355,7 @@ class UnixControlServer:
         reading_frame_bytes: int = READING_FRAME_BYTES,
         reading_max: int = READING_MAX,
         reading_max_name: str = "reading_max",
+        listen_backlog: int = LISTEN_BACKLOG,
     ) -> None:
         directory = refuse_remote_bind(directory)
         if not name or "/" in name or name in (".", ".."):
@@ -368,6 +372,9 @@ class UnixControlServer:
             raise ValueError(f"reading_frame_bytes must be a whole number, 0 or more; found {reading_frame_bytes!r}")
         if isinstance(reading_max, bool) or not isinstance(reading_max, int) or reading_max < 1:
             raise ValueError(f"reading_max must be a whole number, 1 or more; found {reading_max!r}")
+        if isinstance(listen_backlog, bool) or not isinstance(listen_backlog, int) or listen_backlog < 1:
+            raise ValueError(f"listen_backlog must be a whole number, 1 or more; found {listen_backlog!r}")
+        self._listen_backlog = listen_backlog
         # Checked only when it is used: a server with no reserved slots ignores it, as before.
         if reserved_connections:
             reserved_timeout_s = _seconds("reserved_timeout_s", reserved_timeout_s)
@@ -447,7 +454,7 @@ class UnixControlServer:
                 st = os.lstat(self._path)
                 if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid:
                     raise InsecureSocketPath(f"{self._path} changed under us after bind")
-                sock.listen(socket.SOMAXCONN)
+                sock.listen(self._listen_backlog)
                 sock.setblocking(False)  # the reading stage waits on it with the connections it reads
             except BaseException:
                 sock.close()

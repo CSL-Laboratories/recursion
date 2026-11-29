@@ -71,6 +71,13 @@
           "description": "How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start.",
           "minimum": 16,
           "maximum": 65536
+        },
+        "control_listen_backlog": {
+          "type": "integer",
+          "default": 4096,
+          "description": "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the system's own limit (net.core.somaxconn on Linux) still applies.",
+          "minimum": 16,
+          "maximum": 65535
         }
       },
       "additionalProperties": true

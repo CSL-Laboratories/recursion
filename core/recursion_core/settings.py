@@ -128,6 +128,9 @@ SETTINGS: tuple[Setting, ...] = (
             "when one more comes, the oldest such connection of the process that holds the most of them is "
             "closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open "
             "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536),
+    Setting("daemon.control_listen_backlog", int, 4096,
+            "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the "
+            "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

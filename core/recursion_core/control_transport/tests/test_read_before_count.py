@@ -313,5 +313,30 @@ class AFullStageLetsGoTheOldestOfTheProcessHoldingTheMost(_Case):
         self.assertEqual(512, self.rows("control_reading_max = 15\n")["daemon.control_reading_max"])
 
 
+class TheListenQueueIsTheRow(_Case):
+    def test_t6_512_connections_at_once_from_one_thread_are_none_refused_at_connect(self):
+        server = self.serve()
+        burst = self.peer(server, "burst", n=512, seconds=20, wait=15.0)
+        burst.wait(20 + PROCESS_WAIT_S)
+        result = self.report(burst)
+        self.assertEqual((0, 512), (result["refused_at_connect"], result["connected"]), result)
+        self.assertEqual(512, sum(result["answers"].values()), result)
+        self.assertLessEqual(set(result["answers"]), {"ok", "busy:-"}, result)   # each read and answered
+        self.assertEqual(4096, self.rows()["daemon.control_listen_backlog"])
+
+    def test_the_listen_call_reads_the_row(self):
+        recorded = []
+        real = socket.socket.listen
+
+        def listen(sock, *args):
+            recorded.append(args)
+            return real(sock, *args)
+
+        with mock.patch.object(socket.socket, "listen", listen):
+            self.serve("control_listen_backlog = 1000\n")
+        self.assertEqual([(1000,)], recorded)
+        self.assertEqual(4096, self.rows("control_listen_backlog = 15\n")["daemon.control_listen_backlog"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -67,21 +67,26 @@ _SHORT_FLAGS = frozenset('hrdtPqGS')
 _LONG_NAMES = _LONG_WITH_ARG + _LONG_FLAGS
 _SHORT_NAMES = {'H': 'host', 'M': 'machine', 'u': 'unit', 'p': 'property', 'E': 'setenv'}
 
-# The unit properties whose value may hold a line break or end in a backslash,
-# given by --property/-p. systemd v255 writes an Environment= value C-escaped and
-# quoted into the transient unit file (unit_concat_strv with UNIT_ESCAPE_C,
+# The unit properties whose value may hold a line break or a backslash, given by
+# --property/-p. systemd v255 writes an Environment= value C-escaped and quoted
+# into the transient unit file (unit_concat_strv with UNIT_ESCAPE_C,
 # src/core/dbus-execute.c), so a line break never becomes a line of the unit file:
 # systemd-run splits an unquoted value into assignments at it, and a quoted value
 # keeps it, C-escaped; every backslash is doubled and each word ends in a quote,
-# so the written line never ends in a backslash. Every other value systemd-run
-# sends, Description= first (src/core/dbus-unit.c writes it with no C escaping),
-# goes into that file raw: a later line is read back as a directive of its own,
-# and an odd run of backslashes at its end joins the next line of the file into
-# it (config_parse, src/shared/conf-parser.c lines 382 to 402).
+# so the written line never ends in a backslash. Every other value goes into that
+# file raw (Description=, src/core/dbus-unit.c, with no C escaping), or raw after
+# systemd-run has unquoted it: for SupplementaryGroups=, ExecSearchPath=,
+# RequiresMountsFor=, Documentation= and the other keys it splits with
+# EXTRACT_UNQUOTE (src/shared/bus-unit-util.c), two backslashes reach the file as
+# one. A later line is read back as a directive of its own, and a backslash left
+# at the end of a line joins the next line of the file into it (config_parse,
+# src/shared/conf-parser.c lines 382 to 402). So a backslash is refused in every
+# other value, wherever it stands: no count of them is safe for every key.
 # Not a setting: it follows systemd's own escaping, and a wider set opens that road.
 _LINE_BREAK_PROPERTIES = frozenset({'Environment'})
 _LINE_BREAKS = frozenset('\n\r')
 _NUL = '\0'
+_BACKSLASH = '\\'
 _PROPERTY_NAME = re.compile(r'[A-Za-z][A-Za-z0-9]*')
 
 
@@ -190,35 +195,24 @@ def _option_values(args):
         yield element, option, value
 
 
-def _ends_in_escape(text: str) -> bool:
-    """True when ``text`` ends in an odd number of backslashes.
-
-    systemd's unit-file reader carries an escape state along each line, and a
-    line whose last backslash is not itself escaped joins the next line into
-    it (config_parse, src/shared/conf-parser.c lines 382 to 402, v255).
-    """
-    return (len(text) - len(text.rstrip('\\'))) % 2 == 1
-
-
 def _line_break_refusal(element, option, value) -> str | None:
     """The refusal's words for this element's value, or None.
 
     One data rule with two members: a line break (LF or CR) in the element,
-    and an element that ends in an odd number of backslashes (a value is the
-    end of its element). Both are kept only inside the value of a property of
-    ``_LINE_BREAK_PROPERTIES`` given by ``--property``/``-p``. The words name
-    the option, and the property when its name is a plain word; they never
-    copy the value.
+    and a backslash anywhere in it. Both are kept only inside the value of a
+    property of ``_LINE_BREAK_PROPERTIES`` given by ``--property``/``-p``. The
+    words name the option, and the property when its name is a plain word;
+    they never copy the value.
     """
     line_break = bool(_LINE_BREAKS.intersection(element))
-    if not line_break and not _ends_in_escape(element):
+    if not line_break and _BACKSLASH not in element:
         return None
     if line_break:
         advice = ('put the value on one line (a line break is kept only inside an '
                   'Environment= value given by --property)')
     else:
-        advice = ('end the value with another character (a value may end in a '
-                  'backslash only inside an Environment= value given by --property)')
+        advice = ('remove the backslash (a backslash is kept only inside an '
+                  'Environment= value given by --property)')
     if option == 'property' and value is not None:
         key, sep, _ = value.partition('=')
         if sep and key in _LINE_BREAK_PROPERTIES:
@@ -230,13 +224,13 @@ def _line_break_refusal(element, option, value) -> str | None:
         return ('systemd-run argument before "--" holds a line break and is no '
                 f"option's value; refused: {advice}")
     else:
-        return ('systemd-run argument before "--" ends in a backslash and is no '
+        return ('systemd-run argument before "--" holds a backslash and is no '
                 f"option's value; refused: {advice}")
     if line_break:
         return (f'systemd-run {where} value holds a line break, which systemd writes into '
                 f'the unit file as a line of its own; refused: {advice}')
-    return (f'systemd-run {where} value ends in a backslash, which joins the next line '
-            f'of the unit file into it when systemd reads that file; refused: {advice}')
+    return (f'systemd-run {where} value holds a backslash, which systemd may leave at the '
+            f'end of its line in the unit file, joining the next line into it; refused: {advice}')
 
 
 class EngineManagerPresent(RuntimeError):
@@ -282,9 +276,9 @@ def refuse_session_launch(argv):
             "systemd's unit-file reader takes as a line end; refused: remove the NUL")
     if name == 'systemd-run':
         # Inside systemd-run, only options before the command matter; a property
-        # PAMName= opens a PAM session for the unit, and a line break in an option
-        # value, or an odd run of backslashes at its end (outside an Environment=
-        # value), changes the lines of the unit file. The walk reads argv as
+        # PAMName= opens a PAM session for the unit, and a line break or a
+        # backslash in an option value (outside an Environment= value) changes
+        # the lines of the unit file. The walk reads argv as
         # systemd-run's getopt_long does: ``--description --`` gives ``--`` to
         # --description, and the options go on after it.
         for element, option, value in _option_values(argv[1:]):

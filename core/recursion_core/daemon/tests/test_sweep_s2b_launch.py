@@ -266,7 +266,7 @@ class S2bRegressions(unittest.TestCase):
             engine_user.refuse_session_launch(argv)
         text = str(raised.exception)
         self.assertIn(named, text)
-        self.assertIn('ends in a backslash', text)
+        self.assertIn('holds a backslash', text)
         for leaked in ('\\', 'S2B_VALUE'):
             self.assertNotIn(leaked, text)
 
@@ -305,13 +305,16 @@ class S2bRegressions(unittest.TestCase):
         with self.subTest(element='X=S2B_VALUE\\'):
             self.assert_backslash_refused(['systemd-run', 'X=S2B_VALUE\\', '--', '/bin/true'],
                                           'before "--"')
-        # An even run ends the escape, and a backslash inside the value is no line end.
-        for argv in (['systemd-run', '--description=x\\\\'],
-                     ['systemd-run', '-pSyslogIdentifier=x\\\\'],
-                     ['systemd-run', '-pDescription=x\\\\\\\\'],
-                     ['systemd-run', '--description', 'a\\b']):
+        # An even run and a backslash inside the value are refused too: for the keys
+        # systemd-run unquotes, two backslashes reach the unit file as one.
+        for argv, named in ((['systemd-run', '--description=x\\\\'], '--description'),
+                            (['systemd-run', '-pSyslogIdentifier=x\\\\'],
+                             '--property SyslogIdentifier='),
+                            (['systemd-run', '-pDescription=x\\\\\\\\'],
+                             '--property Description='),
+                            (['systemd-run', '--description', 'a\\b'], '--description')):
             with self.subTest(argv=argv):
-                engine_user.refuse_session_launch(argv + ['--', '/bin/true'])
+                self.assert_backslash_refused(argv + ['--', '/bin/true'], named)
         # After the options' ``--`` the command's own arguments are not options.
         engine_user.refuse_session_launch(['systemd-run', '--', '/bin/echo', 'y\\'])
 
@@ -339,11 +342,12 @@ class S2bRegressions(unittest.TestCase):
         self.assertTrue(self.joins_next_line('SyslogIdentifier=a\\b\\\\\\'))
         self.assertFalse(self.joins_next_line('Description=x\\\\'))
         self.assertFalse(self.joins_next_line('Description=a\\b'))
-        # The check's rule is the reader's rule, on raw lines of each parity.
+        # On raw lines of each parity the check is stricter than the reader: every line
+        # the reader joins is refused, and so is every other line that holds a backslash.
         for value in ('x', 'x\\', 'x\\\\', 'x\\\\\\', 'a\\b', '\\', ''):
             with self.subTest(value=value):
                 argv = ['systemd-run', f'--description={value}', '--', '/bin/true']
-                if self.joins_next_line(f'Description={value}'):
+                if self.joins_next_line(f'Description={value}') or '\\' in value:
                     with self.assertRaises(engine_user.SessionLaunchRefused):
                         engine_user.refuse_session_launch(argv)
                 else:
@@ -407,6 +411,154 @@ class S2bRegressions(unittest.TestCase):
             with self.subTest(key=key, backslash=True):
                 self.assert_backslash_refused(
                     ['systemd-run', f'-p{key}=S2B_VALUE\\', '--', '/bin/true'], f'--property {key}=')
+
+    @staticmethod
+    def words_sent(value, cunescape=False):
+        # systemd-run v255 splits these values with extract_first_word (src/basic/
+        # extract-word.c, line 116; src/shared/bus-unit-util.c): EXTRACT_UNQUOTE keeps the
+        # character after a backslash, and with EXTRACT_CUNESCAPE two backslashes are one.
+        # A backslash at the very end is refused by systemd-run itself (None).
+        words, word, index, quote, started = [], '', 0, None, False
+        while index < len(value):
+            character = value[index]
+            if character == '\\':
+                if index + 1 == len(value):
+                    return None
+                word, started, index = word + value[index + 1], True, index + 2
+                continue
+            if quote:
+                if character == quote:
+                    quote = None
+                else:
+                    word += character
+            elif character in '"\'':
+                quote, started = character, True
+            elif character in ' \t\n\r':
+                if started:
+                    words.append(word)
+                word, started = '', False
+            else:
+                word, started = word + character, True
+            index += 1
+        if quote:
+            return None
+        return words + [word] if started else words
+
+    @staticmethod
+    def environment_line(words):
+        # How systemd v255 writes Environment words: quoted and C-escaped (unit_concat_strv
+        # with UNIT_ESCAPE_C, src/core/dbus-execute.c).
+        def escaped(word):
+            for raw, esc in (('\\', '\\\\'), ('"', '\\"'), ('\n', '\\n'), ('\r', '\\r')):
+                word = word.replace(raw, esc)
+            return word
+        return 'Environment=' + ' '.join(f'"{escaped(word)}"' for word in words)
+
+    def test_f08_a_run_of_backslashes_that_systemd_run_unquotes_is_refused(self):
+        # These keys are split with EXTRACT_UNQUOTE and written raw: a run of 2 (or 6) in
+        # argv is written as 1 (or 3), and the next line of the unit file (``User=`` in an
+        # argv that sets the account) is taken into the value.
+        keys = (('SupplementaryGroups', 'x'), ('ExecSearchPath', '/x'),
+                ('RequiresMountsFor', '/x'), ('Documentation', 'https://e.invalid/x'))
+        for key, start in keys:
+            for run in (2, 6):
+                given = start + '\\' * run
+                with self.subTest(key=key, run=run):
+                    self.assertFalse(self.joins_next_line(f'{key}={given}'))
+                    sent = self.words_sent(given)
+                    self.assertEqual(sent, [start + '\\' * (run // 2)])
+                    self.assertTrue(self.joins_next_line(f'{key}={sent[0]}'))
+                for argv in (['systemd-run', f'-p{key}={given}'],
+                             ['systemd-run', '-p', f'{key}={given}'],
+                             ['systemd-run', f'--property={key}={given}'],
+                             ['systemd-run', '--property', f'{key}={given}']):
+                    with self.subTest(argv=argv):
+                        self.assert_backslash_refused(argv + ['--', '/bin/true'],
+                                                      f'--property {key}=')
+
+    def test_f08_a_backslash_in_the_middle_of_a_value_is_refused(self):
+        cases = (
+            (['systemd-run', '--description=a\\b'], '--description'),
+            (['systemd-run', '--description', 'S2B_VALUE\\\\x'], '--description'),
+            (['systemd-run', '-pDescription=a\\b'], '--property Description='),
+            (['systemd-run', '-pSupplementaryGroups=a\\\\ b'], '--property SupplementaryGroups='),
+            (['systemd-run', '-pExecSearchPath=/a\\\\\\\\b'], '--property ExecSearchPath='),
+            (['systemd-run', '-qpUser=\\S2B_VALUE'], '--property User='),
+            (['systemd-run', '--working-directory=/a\\b'], '--working-directory'),
+        )
+        for argv, named in cases:
+            with self.subTest(argv=argv):
+                self.assert_backslash_refused(argv + ['--', '/bin/true'], named)
+        with self.subTest(element='X=a\\b'):
+            self.assert_backslash_refused(['systemd-run', 'X=a\\b', '--', '/bin/true'],
+                                          'before "--"')
+
+    def test_f08_every_option_value_with_one_backslash_is_refused(self):
+        options = (
+            'host', 'machine', 'unit', 'description', 'slice', 'expand-environment',
+            'service-type', 'uid', 'gid', 'nice', 'working-directory', 'setenv',
+            'path-property', 'socket-property', 'on-active', 'on-boot', 'on-startup',
+            'on-unit-active', 'on-unit-inactive', 'on-calendar', 'timer-property',
+        )
+        # The table is the check's own: an option added to it is added here.
+        self.assertEqual(set(options) | {'property'}, set(engine_user._LONG_WITH_ARG))
+        for option in options:
+            for value in ('S2B_VALUE\\x', '\\S2B_VALUE', 'S2B_VALUE\\'):
+                for argv in (['systemd-run', f'--{option}={value}'],
+                             ['systemd-run', f'--{option}', value]):
+                    with self.subTest(argv=argv):
+                        self.assert_backslash_refused(argv + ['--', '/bin/true'], f'--{option}')
+        for letter, option in (('H', 'host'), ('M', 'machine'), ('u', 'unit'), ('E', 'setenv')):
+            for argv in (['systemd-run', f'-{letter}S2B_VALUE\\x'],
+                         ['systemd-run', f'-q{letter}', 'S2B_VALUE\\x']):
+                with self.subTest(argv=argv):
+                    self.assert_backslash_refused(argv + ['--', '/bin/true'], f'--{option}')
+        for key in ('Description', 'Documentation', 'SyslogIdentifier', 'User', 'Group',
+                    'WorkingDirectory', 'SupplementaryGroups', 'ExecSearchPath',
+                    'RequiresMountsFor', 'UnsetEnvironment', 'PassEnvironment',
+                    'EnvironmentFile', 'SetCredential', 'Environments', 'environment'):
+            for argv in (['systemd-run', f'-p{key}=S2B_VALUE\\x'],
+                         ['systemd-run', '--property', f'{key}=S2B_VALUE\\x']):
+                with self.subTest(argv=argv):
+                    self.assert_backslash_refused(argv + ['--', '/bin/true'],
+                                                  f'--property {key}=')
+
+    def test_f08_a_backslash_is_kept_only_in_an_environment_value_of_property(self):
+        # The Environment value is written quoted and C-escaped: whatever run of backslashes
+        # its word ends in, the written line ends in a quote and never joins the next line.
+        for run in (1, 2, 3, 4):
+            word = 'A=x' + '\\' * run
+            with self.subTest(word=word):
+                line = self.environment_line([word])
+                self.assertEqual(line, 'Environment="A=x' + '\\' * (2 * run) + '"')
+                self.assertFalse(self.joins_next_line(line))
+            given = 'A=x' + '\\' * run
+            with self.subTest(given=given):
+                sent = self.words_sent(given, cunescape=True)
+                if run % 2:
+                    self.assertIsNone(sent)
+                else:
+                    self.assertEqual(sent, ['A=x' + '\\' * (run // 2)])
+                    self.assertFalse(self.joins_next_line(self.environment_line(sent)))
+                for argv in (['systemd-run', f'-pEnvironment={given}'],
+                             ['systemd-run', '-p', f'Environment={given}'],
+                             ['systemd-run', f'--property=Environment={given}'],
+                             ['systemd-run', '--property', f'Environment="{given}"'],
+                             ['systemd-run', f'-qpEnvironment=B=1 a\\b {given}']):
+                    with self.subTest(argv=argv):
+                        engine_user.refuse_session_launch(argv + ['--', '/bin/true'])
+        # The same text under any other option or key is refused.
+        for argv, named in ((['systemd-run', '--setenv=A=a\\b'], '--setenv'),
+                            (['systemd-run', '-E', 'A=x\\\\'], '--setenv'),
+                            (['systemd-run', '--description=Environment=A=a\\b'], '--description'),
+                            (['systemd-run', '-pUnsetEnvironment=A\\\\'],
+                             '--property UnsetEnvironment='),
+                            (['systemd-run', '-pPassEnvironment=A\\b'], '--property PassEnvironment='),
+                            (['systemd-run', '-pEnvironmentFile=/a\\b'],
+                             '--property EnvironmentFile='),
+                            (['systemd-run', '-penvironment=A=a\\b'], '--property environment=')):
+            with self.subTest(argv=argv):
+                self.assert_backslash_refused(argv + ['--', '/bin/true'], named)
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux launcher witnesses')

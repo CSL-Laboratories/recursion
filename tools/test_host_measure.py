@@ -553,91 +553,320 @@ class Fresh:
         self.make = make
 
 
+class FlipFloat(float):
+    """Its conversion answers 0.2 the first time and 1e10 every time after."""
+    def __float__(self):
+        n = getattr(self, "n", 0)
+        self.n = n + 1
+        return 0.2 if n == 0 else 1e10
+
+
+class PlainSubFloat(float):
+    """A float subclass that changes nothing."""
+
+
+class SubOutFloat(float):
+    """A float of 5.0 whose conversion hands back a float subclass of 0.2."""
+    def __float__(self):
+        return PlainSubFloat(0.2)
+
+
+class IndexFloatDisagree:
+    """Not a number type: __index__ says 10**10, __float__ says 0.2."""
+    def __index__(self):
+        return 10**10
+
+    def __float__(self):
+        return 0.2
+
+
+class ZeroDimStandIn:
+    """A stand-in for a zero-dimension float array of 0.2 (no NumPy)."""
+    def __float__(self):
+        return 0.2
+
+    def __index__(self):
+        raise TypeError("only integer scalar arrays can be converted to a scalar index")
+
+    def __bool__(self):
+        raise ValueError("the truth value of an array is ambiguous")
+
+    def __len__(self):
+        raise TypeError("len() of unsized object")
+
+    def _compare(self, other):
+        return self
+
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _compare
+    __hash__ = None
+
+    def __repr__(self):
+        return "array(0.2)"
+
+
+class _ClaimsFloatType(type):
+    def __getattr__(cls, name):
+        if name == "__float__":
+            return lambda self: 0.0
+        raise AttributeError(name)
+
+
+class TextClaimsFloat(str, metaclass=_ClaimsFloatType):
+    """Text whose type's metaclass claims a __float__ that the type does not have."""
+
+
+class PlainSubStr(str):
+    """A str subclass that changes nothing."""
+
+
+class PlainSubInt(int):
+    """An int subclass that changes nothing."""
+
+
+# COUNTING VALUES: every method of such a value and every look at an attribute of its type
+# counts one call and then acts (starts a thread, opens a descriptor or raises). The tables
+# hold for each of them that the tool called none: the count is 0 after every cell.
+_COUNTED_STOP = threading.Event()  # ends the threads a counting value starts
+_COUNTED_FDS: list[int] = []  # the descriptors a counting value opens
+_CALLS: dict[int, list[int]] = {}  # id of a counting value -> [calls of its methods]
+_NOT_COUNTED = frozenset({
+    # Used to make the value, or not methods of it: never called on a made value by the tool.
+    "__new__", "__init__", "__init_subclass__", "__subclasshook__", "__class__", "__del__",
+    "__doc__", "__module__", "__dict__", "__weakref__",
+})
+
+
+class CountedStop(BaseException):
+    """What a counting value raises to stop its caller: a BaseException, not an Exception."""
+
+
+class _UnreadableError(Exception):
+    def __str__(self):
+        raise RuntimeError("these words cannot be read")
+
+
+def _start_a_thread() -> None:
+    threading.Thread(target=_COUNTED_STOP.wait, args=(30,), daemon=True).start()
+
+
+def _open_a_descriptor() -> None:
+    _COUNTED_FDS.append(os.open(os.devnull, os.O_RDONLY))
+
+
+def _raise_a_base_exception() -> None:
+    raise CountedStop("a counting value stopped its caller")
+
+
+def _raise_unreadable_words() -> None:
+    raise _UnreadableError()
+
+
+def counting(base: type, act, *args, extra: dict | None = None):
+    """A value of a new subclass of base whose every method counts a call and then acts.
+
+    Every special method base has (but those that make the value) and those of extra (name:
+    what it returns, for a base that lacks them) are replaced, and so is the look-up of an
+    attribute of the value and of its type (__getattribute__ of the value and of its metaclass).
+    The value counts nothing while it is made; _CALLS[id(value)][0] is its count from then on.
+    """
+    calls, armed = [0], [False]
+
+    def counted(name: str):
+        original = getattr(base, name, None)
+        given = (extra or {}).get(name)
+
+        def method(self, *margs, **mkwargs):
+            if armed[0]:
+                calls[0] += 1
+                act()
+            if original is None:
+                return given
+            return original(self, *margs, **mkwargs)
+        return method
+
+    class CountingType(type):
+        def __getattribute__(cls, name):
+            if armed[0]:
+                calls[0] += 1
+                act()
+            return type.__getattribute__(cls, name)
+
+    names = {
+        name for name in dir(base)
+        if name.startswith("__") and name.endswith("__") and name not in _NOT_COUNTED
+        and callable(getattr(base, name))
+    } | set(extra or {})
+    kind = CountingType(f"Counting{base.__name__.capitalize()}", (base,), {
+        name: counted(name) for name in names
+    })
+    made = kind(*args)
+    _CALLS[id(made)] = calls
+    armed[0] = True
+    return made
+
+
+def end_counting_values() -> None:
+    """End what a counting value started: its threads and its descriptors."""
+    _COUNTED_STOP.set()
+    while _COUNTED_FDS:
+        os.close(_COUNTED_FDS.pop())
+
+
+COUNTING_ROWS = (
+    ("a float of 0.2 every method of which starts a thread",
+     counting(float, _start_a_thread, 0.2)),
+    ("a float of 0.2 every method of which opens a descriptor",
+     counting(float, _open_a_descriptor, 0.2)),
+    ("a float of 0.2 every method of which raises a BaseException",
+     counting(float, _raise_a_base_exception, 0.2)),
+    ("a float of 1e10 every method of which starts a thread (refused in every place)",
+     counting(float, _start_a_thread, 1e10)),
+    ("a float of 0.2 every method of which raises an error whose words cannot be read",
+     counting(float, _raise_unreadable_words, 0.2)),
+    ("an int of 1 every method of which starts a thread",
+     counting(int, _start_a_thread, 1)),
+    ("an int of 2 every method of which opens a descriptor",
+     counting(int, _open_a_descriptor, 2)),
+    ("not a number type, it converts to 0.2 and 1, every method of which raises a BaseException",
+     counting(object, _raise_a_base_exception,
+              extra={"__float__": 0.2, "__index__": 1, "__int__": 1})),
+)
+
+
 LEFT_OUT = object()  # the cell leaves the argument out, so the default applies
-A, R = "accepted", "refused"  # what a cell must be; "either" lets a row take either
+A, R = "accepted", "refused"  # what a cell must be
 
 _W, _J, _LIMIT = host_measure.READER_WAIT_S, host_measure.READER_JOIN_S, threading.TIMEOUT_MAX
+_FLOOR = host_measure.READER_WAIT_FLOOR_S
 
-# THE TABLE of values for the reader's two waits: (label, value, as reader_join_s, as
-# reader_wait_s). Each row is run in both positions, against the default of the other, through
-# measure_once and through measure_runs. A cell must be REFUSED with nothing started or
-# ACCEPTED and leave nothing after a run with a silent descendant holding the pipe, and it must
-# be the one the row says. The next odd value is one more row.
-WAIT_TABLE = (
+# THE TABLES of values for every numeric figure of measure_once and measure_runs. Each row is
+# run in every place its table has, against the defaults of the other figures, through
+# measure_once and through measure_runs (runs through measure_runs only). A cell must be
+# REFUSED with nothing started or ACCEPTED (a good run, or for ready_timeout_s the run's own
+# "no ready line within" words) and leave nothing, and it must be the one the row says. Only an
+# exact float or int is taken for a figure of seconds and only an exact int for a count, judged
+# by the type alone, so every other type is refused in every place and no method of it is
+# called. The next odd value is one more row.
+SECONDS_FIGURES = ("reader_join_s", "reader_wait_s", "ready_timeout_s", "idle_s")
+SECONDS_TABLE = (
+    # (label, value, as reader_join_s, as reader_wait_s, as ready_timeout_s, as idle_s)
+    ("left out (the default)", LEFT_OUT, A, A, A, A),
+    ("0.0", 0.0, R, R, R, A),
+    ("-0.0", -0.0, R, R, R, A),
+    ("the least float above 0", 5e-324, R, R, A, A),
+    ("the least float below 0", -5e-324, R, R, R, R),
+    ("-1.0", -1.0, R, R, R, R),
+    ("the wait floor", _FLOOR, R, A, A, A),
+    ("just below the wait floor", math.nextafter(_FLOOR, 0.0), R, R, A, A),
+    ("just above the wait floor", math.nextafter(_FLOOR, math.inf), R, A, A, A),
+    ("the default wait", _W, R, A, A, A),
+    ("just below the default wait", math.nextafter(_W, 0.0), R, A, A, A),
+    ("just above the default wait", math.nextafter(_W, math.inf), A, A, A, A),
+    ("the default join", _J, A, R, A, A),
+    ("just below the default join", math.nextafter(_J, 0.0), A, A, A, A),
+    ("just above the default join", math.nextafter(_J, math.inf), A, R, A, A),
+    ("1e9", 1e9, A, R, A, A),
+    ("the join limit", _LIMIT, A, R, A, A),
+    ("just below the join limit", math.nextafter(_LIMIT, 0.0), A, R, A, A),
+    ("just above the join limit", math.nextafter(_LIMIT, math.inf), R, R, R, A),
+    ("twice the join limit", _LIMIT * 2, R, R, R, A),
+    ("the largest float", sys.float_info.max, R, R, R, A),
+    ("minus the largest float", -sys.float_info.max, R, R, R, R),
+    ("nan", math.nan, R, R, R, R),
+    ("inf", math.inf, R, R, R, R),
+    ("-inf", -math.inf, R, R, R, R),
+    ("int 0", 0, R, R, R, A),
+    ("int 1", 1, A, R, A, A),
+    ("int -1", -1, R, R, R, R),
+    ("int at the join limit", int(_LIMIT), A, R, A, A),
+    ("int just above the join limit", int(_LIMIT) + 1, R, R, R, A),
+    ("int 10**10", 10**10, R, R, R, A),
+    ("a huge int (10**400)", 10**400, R, R, R, A),
+    ("a huge negative int", -(10**400), R, R, R, R),
+    ("an int too long to show (10**5000)", 10**5000, R, R, R, A),
+    ("Decimal 0.5", decimal.Decimal("0.5"), R, R, R, R),
+    ("Decimal 0.05", decimal.Decimal("0.05"), R, R, R, R),
+    ("Decimal -0.5", decimal.Decimal("-0.5"), R, R, R, R),
+    ("Decimal 1e10", decimal.Decimal("1e10"), R, R, R, R),
+    ("Decimal NaN", decimal.Decimal("NaN"), R, R, R, R),
+    ("Decimal sNaN", decimal.Decimal("sNaN"), R, R, R, R),
+    ("Decimal Infinity", decimal.Decimal("Infinity"), R, R, R, R),
+    ("Fraction 1/2", fractions.Fraction(1, 2), R, R, R, R),
+    ("Fraction 1/20", fractions.Fraction(1, 20), R, R, R, R),
+    ("Fraction 1/10**400 (a float of 0)", fractions.Fraction(1, 10**400), R, R, R, R),
+    ("Fraction 10**400 (too large for a float)", fractions.Fraction(10**400, 1), R, R, R, R),
+    ("bool True", True, R, R, R, R),
+    ("bool False", False, R, R, R, R),
+    ("None", None, R, R, R, R),
+    ("text 0.5", "0.5", R, R, R, R),
+    ("text abc", "abc", R, R, R, R),
+    ("bytes 0.5", b"0.5", R, R, R, R),
+    ("a memoryview of 0.5", memoryview(b"0.5"), R, R, R, R),
+    ("complex 1j", 1j, R, R, R, R),
+    ("a plain object", object(), R, R, R, R),
+    ("a float of 1e10 whose comparisons answer False", SaysNoFloat(1e10), R, R, R, R),
+    ("a float of 0.01 whose comparisons answer False", SaysNoFloat(0.01), R, R, R, R),
+    ("a float of 0.2 whose comparisons answer False", SaysNoFloat(0.2), R, R, R, R),
+    ("a float of 1e10 whose comparisons answer the opposite", ContraryFloat(1e10), R, R, R, R),
+    ("a float of 0.01 whose comparisons answer the opposite", ContraryFloat(0.01), R, R, R, R),
+    ("a float of 0.2 whose comparisons answer the opposite", ContraryFloat(0.2), R, R, R, R),
+    ("a float of 0.2 whose comparisons, hash and repr raise", RaisingFloat(0.2), R, R, R, R),
+    ("a float of 1e10 whose comparisons, hash and repr raise", RaisingFloat(1e10), R, R, R, R),
+    ("a float of 0.2 whose type's name cannot be read", NamelessFloat(0.2), R, R, R, R),
+    ("a float of 1e10 whose type's name cannot be read", NamelessFloat(1e10), R, R, R, R),
+    ("a float of 0.2 whose conversion raises", FloatRaisesFloat(0.2), R, R, R, R),
+    ("a float of 0.01 that converts to 0.2", FloatLiesFloat(0.01), R, R, R, R),
+    ("a float whose conversion gives text", FloatGivesTextFloat(0.2), R, R, R, R),
+    ("a float whose conversion gives a float subclass of 1e10", FloatGivesSubclassFloat(0.2),
+     R, R, R, R),
+    ("a float of 0.2 that can be turned into a float only once",
+     Fresh(lambda: OnceOnlyFloat(0.2)), R, R, R, R),
+    ("an int of 10**10 whose comparisons answer False", SaysNoInt(10**10), R, R, R, R),
+    ("an int of 0 whose comparisons answer False", SaysNoInt(0), R, R, R, R),
+    ("an int of 1 whose comparisons, hash and repr raise", RaisingInt(1), R, R, R, R),
+    ("an int of 1 whose conversion to float raises", IntFloatRaisesInt(1), R, R, R, R),
+    ("an int of 1 whose __index__ raises", IntIndexRaisesInt(1), R, R, R, R),
+    ("not a number type, converts to 0.2", DuckSeconds(), R, R, R, R),
+    ("a float whose conversion answers 0.2 first and then 1e10", Fresh(lambda: FlipFloat(0.2)),
+     R, R, R, R),
+    ("a float whose conversion hands back a float subclass of 0.2", SubOutFloat(5.0),
+     R, R, R, R),
+    ("not a number type whose __index__ says 10**10 and __float__ 0.2", IndexFloatDisagree(),
+     R, R, R, R),
+    ("a stand-in for a zero-dimension array of 0.2", ZeroDimStandIn(), R, R, R, R),
+    ("Fraction 0.05 + 10**-19 (0.05 after rounding)",
+     fractions.Fraction(5 * 10**17 + 1, 10**19), R, R, R, R),
+    ("Decimal 1e-9 above the join limit (the limit after rounding)",
+     decimal.Decimal(int(_LIMIT)) + decimal.Decimal("1e-9"), R, R, R, R),
+    ("Fraction -10**-400 (a float of -0.0)", fractions.Fraction(-1, 10**400), R, R, R, R),
+    ("Decimal 1e-320 (a subnormal float)", decimal.Decimal("1e-320"), R, R, R, R),
+    ("text whose type's metaclass claims __float__", TextClaimsFloat("0.5"), R, R, R, R),
+    ("a str subclass", PlainSubStr("0.2"), R, R, R, R),
+    ("complex 0.5+0j", complex(0.5, 0.0), R, R, R, R),
+) + tuple((label, value, R, R, R, R) for label, value in COUNTING_ROWS)
+
+COUNT_FIGURES = ("drain_chunk_bytes", "runs")
+COUNT_TABLE = (
+    # (label, value, as drain_chunk_bytes, as runs); runs is run through measure_runs only
     ("left out (the default)", LEFT_OUT, A, A),
-    ("0.0", 0.0, R, A),
-    ("-0.0", -0.0, R, A),
-    ("the least float above 0", 5e-324, R, A),
-    ("the least float below 0", -5e-324, R, R),
-    ("-1.0", -1.0, R, R),
-    ("the default wait", _W, R, A),
-    ("just below the default wait", math.nextafter(_W, 0.0), R, A),
-    ("just above the default wait", math.nextafter(_W, math.inf), A, A),
-    ("the default join", _J, A, R),
-    ("just below the default join", math.nextafter(_J, 0.0), A, A),
-    ("just above the default join", math.nextafter(_J, math.inf), A, R),
-    ("1e9", 1e9, A, R),
-    ("the join limit", _LIMIT, A, R),
-    ("just below the join limit", math.nextafter(_LIMIT, 0.0), A, R),
-    ("just above the join limit", math.nextafter(_LIMIT, math.inf), R, R),
-    ("twice the join limit", _LIMIT * 2, R, R),
-    ("the largest float", sys.float_info.max, R, R),
-    ("minus the largest float", -sys.float_info.max, R, R),
-    ("nan", math.nan, R, R),
-    ("inf", math.inf, R, R),
-    ("-inf", -math.inf, R, R),
-    ("int 0", 0, R, A),
-    ("int 1", 1, A, R),
+    ("int 1", 1, A, A),
+    ("int 0", 0, R, R),
     ("int -1", -1, R, R),
-    ("int at the join limit", int(_LIMIT), A, R),
-    ("int just above the join limit", int(_LIMIT) + 1, R, R),
-    ("int 10**10", 10**10, R, R),
-    ("a huge int (10**400)", 10**400, R, R),
     ("a huge negative int", -(10**400), R, R),
-    ("an int too long to show (10**5000)", 10**5000, R, R),
-    ("Decimal 0.5", decimal.Decimal("0.5"), A, R),
-    ("Decimal 0.05", decimal.Decimal("0.05"), R, A),
-    ("Decimal -0.5", decimal.Decimal("-0.5"), R, R),
-    ("Decimal 1e10", decimal.Decimal("1e10"), R, R),
-    ("Decimal NaN", decimal.Decimal("NaN"), R, R),
-    ("Decimal sNaN", decimal.Decimal("sNaN"), R, R),
-    ("Decimal Infinity", decimal.Decimal("Infinity"), R, R),
-    ("Fraction 1/2", fractions.Fraction(1, 2), A, R),
-    ("Fraction 1/20", fractions.Fraction(1, 20), R, A),
-    ("Fraction 1/10**400 (a float of 0)", fractions.Fraction(1, 10**400), R, A),
-    ("Fraction 10**400 (too large for a float)", fractions.Fraction(10**400, 1), R, R),
     ("bool True", True, R, R),
     ("bool False", False, R, R),
+    ("float 1.0", 1.0, R, R),
+    ("float 65536.0", 65536.0, R, R),
+    ("nan", math.nan, R, R),
+    ("an int subclass of 1 that changes nothing", PlainSubInt(1), R, R),
+    ("an int of 1 whose comparisons, hash and repr raise", RaisingInt(1), R, R),
+    ("an int of 1 whose __index__ raises", IntIndexRaisesInt(1), R, R),
+    ("Decimal 1", decimal.Decimal(1), R, R),
+    ("Fraction 1", fractions.Fraction(1), R, R),
+    ("text 1", "1", R, R),
     ("None", None, R, R),
-    ("text 0.5", "0.5", R, R),
-    ("text abc", "abc", R, R),
-    ("bytes 0.5", b"0.5", R, R),
-    ("a memoryview of 0.5", memoryview(b"0.5"), R, R),
-    ("complex 1j", 1j, R, R),
-    ("a plain object", object(), R, R),
-    ("a float of 1e10 whose comparisons answer False", SaysNoFloat(1e10), R, R),
-    ("a float of 0.01 whose comparisons answer False", SaysNoFloat(0.01), R, A),
-    ("a float of 0.2 whose comparisons answer False", SaysNoFloat(0.2), A, A),
-    ("a float of 1e10 whose comparisons answer the opposite", ContraryFloat(1e10), R, R),
-    ("a float of 0.01 whose comparisons answer the opposite", ContraryFloat(0.01), R, A),
-    ("a float of 0.2 whose comparisons answer the opposite", ContraryFloat(0.2), A, A),
-    ("a float of 0.2 whose comparisons, hash and repr raise", RaisingFloat(0.2), A, A),
-    ("a float of 1e10 whose comparisons, hash and repr raise", RaisingFloat(1e10), R, R),
-    ("a float of 0.2 whose type's name cannot be read", NamelessFloat(0.2), A, A),
-    ("a float of 1e10 whose type's name cannot be read", NamelessFloat(1e10), R, R),
-    ("a float of 0.2 whose conversion raises", FloatRaisesFloat(0.2), R, R),
-    ("a float of 0.01 that converts to 0.2", FloatLiesFloat(0.01), A, A),
-    ("a float whose conversion gives text", FloatGivesTextFloat(0.2), R, R),
-    ("a float whose conversion gives a float subclass of 1e10", FloatGivesSubclassFloat(0.2), R, R),
-    ("a float of 0.2 that can be turned into a float only once",
-     Fresh(lambda: OnceOnlyFloat(0.2)), A, A),
-    ("an int of 10**10 whose comparisons answer False", SaysNoInt(10**10), R, R),
-    ("an int of 0 whose comparisons answer False", SaysNoInt(0), R, A),
-    ("an int of 1 whose comparisons, hash and repr raise", RaisingInt(1), A, R),
-    ("an int of 1 whose conversion to float raises", IntFloatRaisesInt(1), R, R),
-    ("an int of 1 whose __index__ raises", IntIndexRaisesInt(1), A, R),
-    ("not a number type, converts to 0.2", DuckSeconds(), A, A),
-)
+    ("not a number type, converts to 0.2", DuckSeconds(), R, R),
+) + tuple((label, value, R, R) for label, value in COUNTING_ROWS)
 
 
 @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires /proc/self/fd")
@@ -915,9 +1144,23 @@ class NothingIsLeftTests(unittest.TestCase):
         self.assertIsNone(result[3])
         self.assertTrue(alive, "the descendant should still hold the pipe")
 
-    def run_cell(self, entry: str, command: list[str], options: dict) -> tuple:
-        """One run of a cell of WAIT_TABLE: (refusal or None, hosts started), nothing left."""
+    def test_an_idle_the_system_cannot_sleep_is_a_failed_reading(self) -> None:
+        # time.sleep refuses an idle this long with OverflowError: the start time stands, the
+        # memory rows carry the reason, and nothing is left.
+        command = host_program("os.write(1, b'ready\\n')\ntime.sleep(120)\n")
+        result, _ = self.measure_and_count(command, idle_s=1e300, ready_timeout_s=10)
+        self.assertIsNotNone(result[0])
+        self.assertEqual(result[1:3], (None, None))
+        self.assertTrue(result[3].startswith("cannot idle for 1e+300 seconds: "), result[3])
+
+    def run_cell(self, entry: str, command: list[str], options: dict, value) -> tuple:
+        """One run of a cell of a table: (refusal or None, results, idles, descendant alive).
+
+        It holds that nothing is left, that a refused cell started no host and that a counting
+        value counted no call of its methods.
+        """
         handles = []
+        idles = []  # what the tool passed to time.sleep: the list keeps it and calls nothing
         original_start = host_measure.start_host
 
         def keep_handle(cmd: list[str]):
@@ -926,18 +1169,27 @@ class NothingIsLeftTests(unittest.TestCase):
             return child
 
         run = getattr(host_measure, entry)
-        extra = {"runs": 1} if entry == "measure_runs" else {}
+        given = {"idle_s": 0, "ready_timeout_s": 10}
+        if entry == "measure_runs":
+            given["runs"] = 1
+        given.update(options)
+        clock = types.SimpleNamespace(monotonic=time.monotonic, sleep=idles.append)
+        calls = _CALLS.get(id(value))
+        if calls is not None:
+            calls[0] = 0
         threads_before = set(threading.enumerate())
         fds_before = sorted(os.listdir("/proc/self/fd"))
         children_before = self.children()
-        refusal = escaped = None
+        refusal = escaped = results = None
         try:
-            with mock.patch.object(host_measure, "start_host", side_effect=keep_handle):
-                run(command, idle_s=0, ready_timeout_s=10, **extra, **options)
+            with mock.patch.object(host_measure, "start_host", side_effect=keep_handle), \
+                    mock.patch.object(host_measure, "time", clock):
+                results = run(command, **given)
         except ValueError as exc:
             refusal = exc
-        except Exception as exc:
-            escaped = exc
+        except (Exception, CountedStop) as exc:
+            escaped = type(exc).__name__
+        counted = None if calls is None else calls[0]
         threads_after = set(threading.enumerate())
         fds_after = sorted(os.listdir("/proc/self/fd"))
         children_after = self.children()
@@ -949,7 +1201,9 @@ class NothingIsLeftTests(unittest.TestCase):
                 host_measure.stop_host(child)
             if not child.stdout.closed:
                 child.stdout.close()
-        self.assertIsNone(escaped, f"neither refused nor run: {type(escaped).__name__}: {escaped}")
+        self.assertIsNone(escaped, f"neither refused nor run: {escaped}")
+        if counted is not None:
+            self.assertEqual(counted, 0, "a method of the value or of its type was called")
         self.assertEqual(threads_after - threads_before, set(), "a thread is left")
         self.assertEqual(fds_after, fds_before, "a descriptor is left")
         self.assertEqual(children_after, children_before, "a child process is left")
@@ -959,48 +1213,94 @@ class NothingIsLeftTests(unittest.TestCase):
         else:
             self.assertEqual(len(handles), 1, "accepted, but no host was run")
             self.assertEqual(closed, [True], "the read end of the pipe is still open")
-            self.assertTrue(descendant_alive, "the descendant should hold the pipe")
-        return refusal
+        if entry == "measure_once" and results is not None:
+            results = [results]
+        return refusal, results, idles, descendant_alive
 
-    def test_every_value_of_either_wait_is_refused_with_nothing_started_or_leaves_nothing(
-        self,
-    ) -> None:
-        # Generated from WAIT_TABLE: each row in both positions, against the default of the
-        # other, through measure_once and measure_runs. A cell is REFUSED (ValueError, no host
-        # started, the threads, descriptors and child processes as before) or ACCEPTED (one
-        # host, a good run with a silent descendant holding the pipe, and when the run returns
-        # the read end shut and the threads, descriptors and child processes as before), and it
-        # is what its row says. Anything else fails with the cell named.
+    def run_table(self, table: tuple, figures: tuple, count: bool) -> int:
+        """Run every row of a table in every place it has; return the number of cells."""
         host_after = "os.write(1, b'ready\\n')\ntime.sleep(120)\n"
-        defaults = {
-            "reader_join_s": host_measure.READER_JOIN_S,
-            "reader_wait_s": host_measure.READER_WAIT_S,
-        }
+        waits = {"reader_join_s": host_measure.READER_JOIN_S,
+                 "reader_wait_s": host_measure.READER_WAIT_S}
+        kinds = "an int exactly" if count else "a float or an int exactly"
         cells = 0
-        for label, value, *expected in WAIT_TABLE:
-            for position, want in zip(defaults, expected):
-                def options() -> dict:
-                    if value is LEFT_OUT:
-                        return {}
-                    return {position: value.make() if isinstance(value, Fresh) else value}
-
+        for label, value, *expected in table:
+            self.assertEqual(len(expected), len(figures), label)
+            for figure, want in zip(figures, expected):
+                self.assertIn(want, (A, R))
                 for entry in ("measure_once", "measure_runs"):
-                    with self.subTest(cell=f"{entry}, {position} = {label}"):
+                    if figure == "runs" and entry == "measure_once":
+                        continue
+                    with self.subTest(cell=f"{entry}, {figure} = {label}"):
                         cells += 1
                         self.pidfile = self.tmp / f"descendant-{cells}"
-                        command = self.with_descendant(self.SILENT, host_after)
-                        refusal = self.run_cell(entry, command, options())
+                        # type() and identity only: nothing of the value runs in the test either
+                        given = value.make() if type(value) is Fresh else value
+                        options = {} if value is LEFT_OUT else {figure: given}
+                        if figure == "ready_timeout_s":
+                            # A short bound may end the start before a descendant exists.
+                            command = host_program(host_after)
+                        else:
+                            command = self.with_descendant(self.SILENT, host_after)
+                        refusal, results, idles, alive = self.run_cell(
+                            entry, command, options, given,
+                        )
                         got = A if refusal is None else R
-                        self.assertIn(want, (A, R, "either"))
-                        if want != "either":
-                            self.assertEqual(got, want, f"{got}, where the row says {want}")
+                        self.assertEqual(got, want, f"{got}, where the row says {want}")
                         if refusal is not None:
-                            self.assertIn(f"{position} is", str(refusal))
+                            words = str(refusal)
+                            self.assertIn(f"{figure} is", words)
+                            exact = type(given) is int or (type(given) is float and not count)
+                            if not exact:
+                                self.assertIn(f"{figure} must be {kinds}", words)
+                                self.assertIn("not shown", words)
                             continue
-                        # The check hands back two plain floats: those are what a run uses.
-                        pair = host_measure.check_reader_waits(**{**defaults, **options()})
-                        self.assertEqual([type(figure) for figure in pair], [float, float])
-        self.assertEqual(cells, 4 * len(WAIT_TABLE))
+                        self.assertEqual(len(results), 1)
+                        result = results[0]
+                        if figure == "ready_timeout_s" and result[3] is not None:
+                            self.assertEqual(result, (
+                                None, None, None, f"no ready line within {given:g} seconds",
+                            ))
+                        else:
+                            self.assertIsNone(result[3], "accepted, but not a good run")
+                            self.assertIsNotNone(result[0])
+                            if figure != "ready_timeout_s":
+                                self.assertTrue(alive, "the descendant should hold the pipe")
+                        if figure == "idle_s" and value is not LEFT_OUT:
+                            self.assertEqual(len(idles), 1)
+                            self.assertIs(idles[0], given, "the idle is not the value given")
+                        if figure in waits and value is not LEFT_OUT:
+                            # The check hands back two plain floats: those are what a run uses.
+                            pair = host_measure.check_reader_waits(**{**waits, figure: given})
+                            self.assertEqual([type(each) for each in pair], [float, float])
+        return cells
+
+    def test_every_value_of_every_seconds_figure_is_refused_with_nothing_started_or_leaves_nothing(
+        self,
+    ) -> None:
+        # Generated from SECONDS_TABLE: each row as reader_join_s, reader_wait_s,
+        # ready_timeout_s and idle_s, against the defaults of the others, through measure_once
+        # and measure_runs. A cell is REFUSED (ValueError, no host started, the threads,
+        # descriptors and child processes as before, and a value that is not a float or an int
+        # exactly not shown) or ACCEPTED (one host, a good run with a silent descendant holding
+        # the pipe, or for ready_timeout_s the run's own words when the bound ended the start,
+        # and when the run returns the read end shut and the threads, descriptors and child
+        # processes as before), and it is what its row says. A counting value counts no call.
+        # The idle is replaced by a list that keeps what the tool passes to time.sleep.
+        # Anything else fails with the cell named.
+        self.addCleanup(end_counting_values)
+        cells = self.run_table(SECONDS_TABLE, SECONDS_FIGURES, count=False)
+        self.assertEqual(cells, 2 * len(SECONDS_FIGURES) * len(SECONDS_TABLE))
+
+    def test_every_value_of_every_count_figure_is_refused_with_nothing_started_or_leaves_nothing(
+        self,
+    ) -> None:
+        # Generated from COUNT_TABLE in the same way: each row as drain_chunk_bytes through
+        # measure_once and measure_runs, and as runs through measure_runs (the cell passes runs
+        # 1 where the row leaves it out).
+        self.addCleanup(end_counting_values)
+        cells = self.run_table(COUNT_TABLE, COUNT_FIGURES, count=True)
+        self.assertEqual(cells, 3 * len(COUNT_TABLE))
 
 
 if __name__ == "__main__":

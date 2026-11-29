@@ -9,6 +9,10 @@ version added.
 | Setting | Type | Default | What it does | Who may change it |
 |---|---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. | Only you change this |
+| `daemon.stop_reserved_connections` | integer | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. Allowed: a whole number, 1 or more. |
 | `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. | Only you change this |
 | `tiers.first_tier.look` | string | `"model_sets"` | Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you write here also caps every such setting. | Only you change this |
 | `tiers.first_tier.work` | string | `"person_only"` | Who may change a plugin's setting of how it does its work when the plugin does not say: only you (person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, only for a bounded setting that harms nothing); what you write here also caps every such setting. | Only you change this |
@@ -26,6 +30,11 @@ version added.
 - A key the reader does not know is skipped and reported (`settings_unknown_key`); the others are read.
 - A value of the wrong type or outside its range keeps the default (`settings_value_out_of_range`); a
   value is never clamped.
+- Rows that must hold together and do not keep their defaults, all of them, with a warning that names each
+  row, its value and the rule (`settings_values_do_not_fit`). The rule, in the words of that warning:
+  daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most
+  daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share both
+  fit.
 - On a system without an owner check (Windows) no file is read (`settings_not_read_on_this_system`).
 - `python -m recursion_core.settings` shows each setting, its value in force, its default and its source,
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.

@@ -74,6 +74,14 @@ placed_by = [
 ]
 
 [[package]]
+name = "plugin_host"
+section = "core"
+what = "The plugin host's own wall on Linux: Landlock read paths, one deny-by-default call filter, and the record wall.v1."
+placed_by = [
+  { kind = "lane", ref = "G5", contract = "pinned" },
+]
+
+[[package]]
 name = "plugin_security"
 section = "core"
 what = "The plugin loader, the approval gate, the connection breaker, authority profiles and signing."

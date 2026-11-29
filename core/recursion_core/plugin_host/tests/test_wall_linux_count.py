@@ -7,6 +7,7 @@ is stood in for by a stat of /proc/self/fd that fails, in the child alone.
 from __future__ import annotations
 
 import os
+import sys
 import unittest
 from unittest import mock
 
@@ -45,6 +46,7 @@ print(json.dumps({"high": high, "writes": high is not None and os.write(high, b"
 '''
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the descriptor scan is Linux-only")
 class CannotCountIsCannotTellTests(unittest.TestCase):
 
     def test_no_count_from_the_kernel_is_no_list(self):

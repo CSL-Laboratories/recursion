@@ -1,21 +1,31 @@
 """The risks a person may accept (recursion_core/control/accept_risk.py and the rows of recursion_core/settings.py
-that carry ``risk``): one family, every row off as shipped, a value in force only once the person confirmed it at
-a terminal, bounded in time, lockable by the organization's policy file, and shown in one line while on.
+that carry ``risk``): one family, every row off as shipped, lockable by the organization's policy file, and in this
+build NO row in force by any road: ``--accept`` is a refusal that says what is true and what comes, no confirmation
+is read from any file, the reading that stays fails closed, and a refusal always holds under one lock.
 
 Every path is made inside the test's own temporary folder; the policy file is always given by its path, so the
 machine's own is never read for a value. The rows that let a risk happen are rows this test declares; none ships.
+One test starts the settings command at a pseudo-terminal it owns, as a run that left its unit could; it is
+bounded by a timeout and ends with the test.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
+import subprocess
+import sys
+import sysconfig
 import tempfile
+import threading
+import time
 import unittest
 from types import MappingProxyType
 from unittest import mock
@@ -27,6 +37,7 @@ POSIX_ONLY = "the owner check needs a uid"
 UTC = dt.timezone.utc
 T0 = dt.datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
 COMMAND = "python -m recursion_core.settings"
+ROUNDS = 50   # racing rounds of each race test
 
 FLAG = settings.Setting(
     "accept_risk.stand_in_flag", bool, False, "Whether the stand-in risk is accepted; a row of this test only.",
@@ -37,6 +48,22 @@ PLUGINS = settings.Setting(
     risk="This lets the named plugins do a thing for you without asking you first; a row of this test only.",
     policy_key="accept_risk.stand_in_plugins")
 STAND_INS = (FLAG, PLUGINS)
+
+
+def refused_words(row: str) -> str:
+    return (f"Not turned on: {row} stays off. Accepting a risk is not available in this build: every row of "
+            "[accept_risk] stays off, whatever your settings file or any other file says.\n"
+            f"What you can do today: see each row and what it would allow with {COMMAND} --risks, and set nothing.\n"
+            "Accepting becomes available with a confirming step that proves you are present, which a program "
+            "running as you cannot take in your place. Nothing changed.\n")
+
+
+def forged_digest(name: str, value, until=None) -> str:
+    """What a forger computes from public data alone: the digest an earlier frame kept a confirmation under."""
+    shown = until.astimezone(UTC).isoformat() if until is not None else None
+    plain = list(value) if isinstance(value, tuple) else value
+    text = json.dumps({"row": name, "value": plain, "until": shown}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def registry(case: unittest.TestCase, rows) -> None:
@@ -78,21 +105,39 @@ class _Folder(unittest.TestCase):
         """A policy file the test makes, read as the system account's (the test's own uid stands in for it)."""
         return accept_risk.read_policy(self.policy_file(text), system_uid=os.geteuid())
 
-    def state(self, name: str, policy=None, now=T0):
-        loaded = settings.load(self.environ)
-        kept, _ = accept_risk.read_confirmations(self.environ)
-        return accept_risk.state(loaded, settings.DECLARED[name], confirmations=kept,
-                                 policy=self.none if policy is None else policy, now=now)
+    def in_force(self, name: str, policy=None, now=T0) -> bool:
+        return accept_risk.in_force(settings.load(self.environ), name, self.environ,
+                                    policy=self.none if policy is None else policy, now=now)
 
-    def confirm(self, name: str, typed: str, *, terminal=True, in_run_unit=False, policy=None, now=T0):
-        out, err = io.StringIO(), io.StringIO()
-        code = accept_risk.accept(name, self.environ, stdin=io.StringIO(typed + "\n"), out=out, err=err,
-                                  terminal=terminal, in_run_unit=lambda pid: in_run_unit,
-                                  policy=self.none if policy is None else policy, now=now)
-        return code, out.getvalue(), err.getvalue()
+    def words(self, name: str, policy=None, now=T0) -> str:
+        found = accept_risk.states(settings.load(self.environ), self.environ,
+                                   policy=self.none if policy is None else policy, now=now)
+        return {s.name: s.words for s in found}[name]
 
     def store(self) -> Path:
         return self.tmp / "state" / "recursion" / "accept_risk" / "confirmations.json"
+
+    def refusals_file(self) -> Path:
+        return self.tmp / "state" / "recursion" / "accept_risk" / "refusals.json"
+
+    def forge(self, records: dict, mode: int = 0o600) -> Path:
+        """A confirmations file written straight into the state folder, as any program of the person could."""
+        self.store().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.store().parent, 0o700)
+        return self.put(json.dumps({"version": 1, "rows": records}), self.store(), mode)
+
+    def matching(self, row, value, until=None, at=T0 - dt.timedelta(hours=2)) -> dict:
+        return {"sha256": forged_digest(row.name, value, until), "confirmed_at": at.isoformat()}
+
+    def start_lines(self, policy=None, now=T0) -> list[str]:
+        return accept_risk.start_lines(settings.load(self.environ), self.environ,
+                                       policy=self.none if policy is None else policy, now=now)
+
+    def command(self, *argv) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(accept_risk, "read_policy", return_value=self.none):
+            code = settings.main(list(argv), self.environ, out, err)
+        return code, out.getvalue(), err.getvalue()
 
 
 class TheFamilyIsOneTable(unittest.TestCase):
@@ -170,82 +215,175 @@ class TheListType(_Folder):
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
-class InForceOnlyOnceConfirmed(_Folder):
-    def test_with_no_file_no_row_is_in_force_and_status_says_nothing(self) -> None:
+class NothingCanBeAcceptedYet(_Folder):
+    """--accept is a refusal for every caller; no file puts a row in force."""
+
+    def test_accept_is_a_refusal_whose_words_say_what_is_true_and_what_comes(self) -> None:
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = ["demo.plugin"]\n')
+        for asked, row in (("stand_in_flag", "stand_in_flag"), ("accept_risk.stand_in_plugins", "stand_in_plugins")):
+            with self.subTest(row=asked):
+                code, out, err = self.command("--accept", asked)
+                self.assertEqual((1, "", refused_words(row)), (code, out, err))
+        self.assertFalse((self.tmp / "state").exists())  # nothing written, not even a folder
         for row in STAND_INS:
-            self.assertFalse(self.state(row.name).in_force)
-        self.assertIsNone(accept_risk.risk_line(accept_risk.states(settings.load(self.environ), self.environ,
-                                                                   policy=self.none, now=T0)))
+            self.assertFalse(self.in_force(row.name))
 
-    def test_a_value_in_the_file_not_confirmed_is_not_in_force_and_shown_so(self) -> None:
-        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-        found = self.state(FLAG.name)
-        self.assertEqual((True, False, False), (found.value, found.confirmed, found.in_force))
-        self.assertEqual(f"set, not in force: confirm with {COMMAND} --accept stand_in_flag", found.words)
-        self.assertFalse(accept_risk.in_force(settings.load(self.environ), FLAG.name, self.environ, policy=self.none))
+    def test_accept_of_a_name_that_is_no_row_says_so_and_the_same(self) -> None:
+        code, out, err = self.command("--accept", "no_such_row")
+        self.assertEqual(2, code)
+        self.assertEqual(f"no_such_row is not a row that lets a risk happen; {COMMAND} --risks lists them\n"
+                         + refused_words("no_such_row"), err)
 
-    def test_the_person_confirms_at_a_terminal_by_typing_the_name_back(self) -> None:
-        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-        before = self.file.read_bytes()
-        code, out, err = self.confirm(FLAG.name, "stand_in_flag")
-        self.assertEqual((0, ""), (code, err))
-        self.assertEqual([
-            FLAG.risk,
-            accept_risk.NEVER,
-            f"What it allows stays on the record, and this list shows it at any time: {COMMAND} --risks",
-            f"To turn this off in one step: {COMMAND} --refuse stand_in_flag",
-            "Type its name (stand_in_flag) to turn it on: On: stand_in_flag.",
-        ], out.splitlines())
-        self.assertTrue(self.state(FLAG.name).in_force)
-        self.assertEqual(before, self.file.read_bytes())  # the settings file is never written
-        self.assertNotIn("sha256", self.file.read_text(encoding="utf-8"))
-        self.assertEqual(0o600, stat.S_IMODE(os.stat(self.store()).st_mode))
-        self.assertEqual(0o700, stat.S_IMODE(os.stat(self.store().parent).st_mode))
-
-    def test_a_list_row_is_confirmed_by_typing_its_ids(self) -> None:
+    def test_at_a_terminal_of_its_own_outside_any_run_unit_it_is_still_refused(self) -> None:
+        """What a run that left its unit does: a pseudo-terminal of its own, the id typed back. Still refused."""
+        import pty
         self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin"]\n')
-        code, out, _ = self.confirm(PLUGINS.name, "nothing")
-        self.assertEqual(1, code)
-        self.assertFalse(self.state(PLUGINS.name).in_force)
+        wrapper = self.put(
+            "import sys\nfrom types import MappingProxyType\nfrom recursion_core import settings\n"
+            "row = settings.Setting('accept_risk.stand_in_plugins', tuple, (), 'a stand-in of this test only',\n"
+            f"    risk={PLUGINS.risk!r}, policy_key='accept_risk.stand_in_plugins')\n"
+            "settings.SETTINGS = settings.SETTINGS + (row,)\n"
+            "settings.DECLARED = MappingProxyType({r.name: r for r in settings.SETTINGS})\n"
+            "sys.exit(settings.main(sys.argv[1:]))\n", self.tmp / "wrapper.py")
+        core = str(Path(settings.__file__).resolve().parents[1])
+        environ = {**self.environ, "PYTHONPATH": core, "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        flags = ["-X", "gil=0"] if sysconfig.get_config_var("Py_GIL_DISABLED") else []
+        master, slave = pty.openpty()
+        try:
+            child = subprocess.Popen([sys.executable, "-X", "utf8", "-B", *flags, str(wrapper), "--accept",
+                                      "stand_in_plugins"], stdin=slave, stdout=slave, stderr=slave, env=environ,
+                                     close_fds=True, cwd=self.tmp)
+        finally:
+            os.close(slave)
+        said, typed, deadline = b"", False, time.monotonic() + 30
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    said += chunk
+                    if not typed and b"to turn it on:" in said:
+                        os.write(master, b"demo.plugin\n")
+                        typed = True
+                elif child.poll() is not None:
+                    break
+        finally:
+            os.close(master)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=10)
+        text = said.decode("utf-8", "replace").replace("\r", "")
+        self.assertEqual(1, child.returncode, text)
+        self.assertEqual(refused_words("stand_in_plugins"), text)
+        self.assertFalse(typed)  # it never asked for anything to be typed
+        self.assertFalse(self.in_force(PLUGINS.name))
         self.assertFalse(self.store().exists())
-        code, out, _ = self.confirm("stand_in_plugins", "demo.plugin")
-        self.assertEqual(0, code)
-        self.assertIn("Type the plugin's id (demo.plugin) to turn it on: On: stand_in_plugins for demo.plugin.", out)
-        self.assertTrue(self.state(PLUGINS.name).in_force)
 
-    def test_a_changed_value_loses_its_confirmation(self) -> None:
-        self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin"]\n')
-        self.assertEqual(0, self.confirm(PLUGINS.name, "demo.plugin")[0])
-        self.assertTrue(self.state(PLUGINS.name).in_force)
-        self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin", "more.plugin"]\n')
-        self.assertFalse(self.state(PLUGINS.name).in_force)
-        self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin"]\n')
-        self.assertTrue(self.state(PLUGINS.name).in_force)  # the value confirmed is in force again, unchanged
-        self.put('version = 1\n[accept_risk]\nstand_in_plugins = { value = ["demo.plugin"], until = '
-                 '2026-12-01T00:00:00Z }\n')
-        self.assertFalse(self.state(PLUGINS.name).in_force)  # a new bound is a new value
+    def test_a_forged_confirmations_file_is_ignored_with_one_line_never_trusted_never_deleted(self) -> None:
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = ["demo.plugin"]\n')
+        self.forge({FLAG.name: self.matching(FLAG, True), PLUGINS.name: self.matching(PLUGINS, ("demo.plugin",))})
+        before = self.store().read_bytes()
+        for row in STAND_INS:
+            self.assertFalse(self.in_force(row.name))
+            self.assertEqual("set in your settings file, not in force: accepting a risk is not available in this "
+                             "build", self.words(row.name))
+        self.assertEqual([f"warning: {self.store()} is ignored: accepting a risk is not available in this build, and "
+                          "no file can confirm one; the record of stand_in_flag would match your settings file, but "
+                          "no record is trusted; the record of stand_in_plugins would match your settings file, but "
+                          "no record is trusted. Every row of [accept_risk] stays off; the file is not used and not "
+                          "deleted."], self.start_lines())
+        code, out, _ = self.command()
+        self.assertNotIn("Risks you accepted", out)
+        self.assertIn(f"warning: {self.store()} is ignored", out.splitlines()[-1])
+        code, out, _ = self.command("--risks")
+        self.assertIn("accept_risk.stand_in_flag: set in your settings file, not in force", out)
+        self.assertNotIn(": on", out)
+        self.command("--accept", "stand_in_flag")
+        self.command("--refuse", "stand_in_flag")
+        self.assertEqual(before, self.store().read_bytes())  # never written, never deleted
 
-    def test_refuse_withdraws_at_once_and_prints_the_line_to_remove(self) -> None:
-        self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin"]\n')
-        self.assertEqual(0, self.confirm(PLUGINS.name, "demo.plugin")[0])
-        out = io.StringIO()
-        self.assertEqual(0, accept_risk.refuse("stand_in_plugins", self.environ, out=out, err=io.StringIO()))
-        self.assertEqual([
-            "Off now: stand_in_plugins is no longer in force.",
-            f"To keep it off, remove this line from {self.file} (under [accept_risk]): stand_in_plugins = "
-            '["demo.plugin"]',
-        ], out.getvalue().splitlines())
-        found = self.state(PLUGINS.name)
-        self.assertEqual((False, False), (found.confirmed, found.in_force))
+    def test_no_source_but_the_person_and_no_file_puts_a_row_in_force(self) -> None:
+        """Every leftover record form at once, beside every value form of the file: no row in force."""
+        for written in ("true", "{ value = true }", "{ value = true, until = 2027-01-01T00:00:00Z }"):
+            with self.subTest(written=written):
+                self.put(f"version = 1\n[accept_risk]\nstand_in_flag = {written}\nlongest_hours = 0\n")
+                found = settings.load(self.environ).values[FLAG.name]
+                self.forge({FLAG.name: self.matching(FLAG, True, found.until)})
+                self.assertFalse(self.in_force(FLAG.name))
+                self.assertFalse(self.in_force(FLAG.name, now=T0 + dt.timedelta(days=3650)))
 
-    def test_a_confirmations_file_another_can_write_is_not_used(self) -> None:
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class TheReadingThatStaysFailsClosed(_Folder):
+    """Each leftover record or file that could look like a confirmation is NO confirmation, with its own words."""
+
+    def setUp(self) -> None:
+        super().setUp()
         self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
-        os.chmod(self.store(), 0o620)
-        self.assertFalse(self.state(FLAG.name).in_force)
-        lines = accept_risk.start_lines(settings.load(self.environ), self.environ, policy=self.none, now=T0)
-        self.assertEqual([f"warning: {self.store()} is not used: it and its folder must be yours and writable by no "
-                          "group or other; every accepted risk is off until you confirm it again"], lines)
+
+    def line(self, reasons: str) -> str:
+        return (f"warning: {self.store()} is ignored: accepting a risk is not available in this build, and no file "
+                f"can confirm one; {reasons}. Every row of [accept_risk] stays off; the file is not used and not "
+                "deleted.")
+
+    def assert_ignored(self, reasons: str) -> None:
+        self.assertEqual([self.line(reasons)], self.start_lines())
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertNotIn("Risks you accepted", self.command()[1])
+
+    def test_a_record_with_no_readable_time(self) -> None:
+        for at in (None, "yesterday", "2026-11-28T10:00:00"):
+            with self.subTest(confirmed_at=at):
+                record = {"sha256": forged_digest(FLAG.name, True)}
+                if at is not None:
+                    record["confirmed_at"] = at
+                self.forge({FLAG.name: record})
+                self.assert_ignored("the record of stand_in_flag has no readable time")
+
+    def test_a_record_dated_later_than_now(self) -> None:
+        self.forge({FLAG.name: self.matching(FLAG, True, at=T0 + dt.timedelta(hours=1))})
+        self.assert_ignored("the record of stand_in_flag is dated later than now")
+
+    def test_a_record_that_does_not_match_the_value(self) -> None:
+        self.forge({FLAG.name: self.matching(FLAG, True, until=T0 + dt.timedelta(days=1))})
+        self.assert_ignored("the record of stand_in_flag does not match the value in your settings file")
+
+    def test_a_file_another_account_can_write(self) -> None:
+        for mode, folder_mode in ((0o620, 0o700), (0o602, 0o700), (0o600, 0o770)):
+            with self.subTest(mode=oct(mode), folder=oct(folder_mode)):
+                self.forge({FLAG.name: self.matching(FLAG, True)}, mode)
+                os.chmod(self.store().parent, folder_mode)
+                self.assert_ignored("another account owns it or its folder, or can write either")
+
+    def test_a_link(self) -> None:
+        real = self.put(json.dumps({"version": 1, "rows": {FLAG.name: self.matching(FLAG, True)}}),
+                        self.tmp / "elsewhere.json")
+        self.store().parent.mkdir(parents=True, mode=0o700)
+        os.symlink(real, self.store())
+        self.assert_ignored("it is a link")
+
+    def test_a_file_that_cannot_be_read_and_a_record_of_no_row(self) -> None:
+        self.forge({})
+        self.put("{not json", self.store())
+        self.assert_ignored("it cannot be read (JSONDecodeError)")
+        self.forge({"accept_risk.gone": self.matching(FLAG, True)})
+        self.assert_ignored("accept_risk.gone names no row that lets a risk happen")
+
+    def test_a_policy_file_that_is_a_link_is_ignored_with_its_own_words(self) -> None:
+        real = self.policy_file('[accept_risk]\nstand_in_flag = "locked_off"\n')
+        link = self.tmp / "etc-recursion" / "linked.toml"
+        os.symlink(real, link)
+        policy = accept_risk.read_policy(str(link), system_uid=os.geteuid())
+        self.assertEqual((False, frozenset()), (policy.honoured, policy.locked))
+        self.assertEqual((f"the policy file {link} is ignored: it is a link; no lock or limit of it is in force",),
+                         policy.notes)
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
@@ -296,43 +434,6 @@ class SevenSourcesThatAreNotThePerson(_Folder):
                     self.assertEqual(settings.SOURCE_DEFAULT, loaded.values[row.name].source)
                     self.assertFalse(self.store().exists())
 
-
-@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
-class AConfirmationOnlyFromThePersonAtATerminal(_Folder):
-    def setUp(self) -> None:
-        super().setUp()
-        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-
-    def test_without_a_terminal_it_is_refused_with_words(self) -> None:
-        code, out, err = self.confirm(FLAG.name, "stand_in_flag", terminal=False)
-        self.assertEqual((1, ""), (code, out))
-        self.assertEqual("Not turned on: stand_in_flag can be confirmed only by you, typing at a terminal; this "
-                         "command was not given one, so nothing changed.\n", err)
-        self.assertFalse(self.store().exists())
-        stdin = io.StringIO("stand_in_flag\n")  # a plain stream is not a terminal: the command asks isatty itself
-        self.assertEqual(1, accept_risk.accept(FLAG.name, self.environ, stdin=stdin, out=io.StringIO(),
-                                               err=io.StringIO(), in_run_unit=lambda pid: False, policy=self.none))
-        self.assertFalse(self.state(FLAG.name).in_force)
-
-    def test_from_inside_a_run_unit_it_is_refused_with_words(self) -> None:
-        code, out, err = self.confirm(FLAG.name, "stand_in_flag", in_run_unit=True)
-        self.assertEqual((1, ""), (code, out))
-        self.assertEqual("Not turned on: stand_in_flag can be confirmed only by you, not from inside a run; open a "
-                         "terminal of your own and run the command there. Nothing changed.\n", err)
-        self.assertFalse(self.store().exists())
-
-    def test_the_predicate_is_the_control_doors_own_and_an_unreadable_one_refuses(self) -> None:
-        from recursion_core.daemon import control_adapter
-        for answer in (True, None, 1):
-            with self.subTest(answer=answer), mock.patch.object(control_adapter, "peer_is_engine",
-                                                                return_value=answer) as asked:
-                out, err = io.StringIO(), io.StringIO()
-                code = accept_risk.accept(FLAG.name, self.environ, stdin=io.StringIO("stand_in_flag\n"), out=out,
-                                          err=err, terminal=True, policy=self.none)
-                self.assertEqual(1, code)
-                asked.assert_called_once_with(os.getpid())
-        self.assertFalse(self.store().exists())
-
     def test_no_method_of_a_plugins_connection_or_a_paired_device_confirms(self) -> None:
         repo = Path(settings.__file__).resolve().parents[2]
         ops = json.loads((repo / "core" / "recursion_core" / "plugin_security" / "protocol.json")
@@ -343,34 +444,110 @@ class AConfirmationOnlyFromThePersonAtATerminal(_Folder):
             for word in ("accept_risk", "setting"):
                 self.assertNotIn(word, names)
 
-    def test_a_locked_row_cannot_be_confirmed(self) -> None:
-        policy = self.honoured('[accept_risk]\nstand_in_flag = "locked_off"\n')
-        code, out, err = self.confirm(FLAG.name, "stand_in_flag", policy=policy)
-        self.assertEqual(1, code)
-        self.assertEqual(f"Not turned on: stand_in_flag is locked off by the policy file {policy.path}; only its "
-                         "administrator can change that.\n", err)
 
-    def test_a_row_that_is_off_in_the_file_cannot_be_confirmed(self) -> None:
-        self.put("version = 1\n")
-        code, _, err = self.confirm(FLAG.name, "stand_in_flag")
-        self.assertEqual(1, code)
-        self.assertIn("is off in your settings file", err)
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class ARefusalAlwaysHolds(_Folder):
+    def kept(self) -> dict:
+        return accept_risk.refusals(self.environ)[0]
+
+    def test_refuse_holds_at_once_and_prints_the_line_to_remove(self) -> None:
+        self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin"]\n')
+        out = io.StringIO()
+        self.assertEqual(0, accept_risk.refuse("stand_in_plugins", self.environ, out=out, err=io.StringIO(), now=T0))
+        self.assertEqual([
+            "Off now: stand_in_plugins is not in force, and your refusal is kept.",
+            f"To keep it off, remove this line from {self.file} (under [accept_risk]): stand_in_plugins = "
+            '["demo.plugin"]',
+        ], out.getvalue().splitlines())
+        self.assertEqual({PLUGINS.name: {"refused_at": T0.isoformat()}}, self.kept())
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(self.refusals_file()).st_mode))
+        self.assertEqual(0o700, stat.S_IMODE(os.stat(self.refusals_file().parent).st_mode))
         self.assertFalse(self.store().exists())
+        self.assertIn("confirmation: none, accepting a risk is not available in this build; refused "
+                      "2026-11-28T12:00:00+00:00;", self.command("--risks")[1])
+
+    def test_refuse_of_a_bounded_value_prints_the_table_as_written(self) -> None:
+        self.put("version = 1\n[accept_risk]\nstand_in_flag = { value = true, until = 2026-12-01T09:00:00Z }\n")
+        out = io.StringIO()
+        self.assertEqual(0, accept_risk.refuse("stand_in_flag", self.environ, out=out, err=io.StringIO()))
+        self.assertIn("stand_in_flag = { value = true, until = 2026-12-01T09:00:00Z }", out.getvalue())
+
+    def race(self, first, second) -> None:
+        """Both callables at once, each write slowed between its read and its replace, so that without one lock
+        the later replace would drop the earlier one's change."""
+        real = os.replace
+
+        def slow(*args, **kwargs):
+            time.sleep(0.01)
+            return real(*args, **kwargs)
+
+        gate = threading.Barrier(2)
+        errors = []
+
+        def run(call):
+            try:
+                gate.wait(timeout=10)
+                call()
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        with mock.patch.object(accept_risk.os, "replace", slow):
+            threads = [threading.Thread(target=run, args=(call,)) for call in (first, second)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        self.assertEqual([], errors)
+        self.assertFalse(any(t.is_alive() for t in threads))
+
+    def test_two_racing_refusals_both_hold(self) -> None:
+        quiet = dict(out=io.StringIO(), err=io.StringIO())
+        for round_ in range(ROUNDS):
+            with self.subTest(round=round_):
+                if self.refusals_file().exists():
+                    self.refusals_file().unlink()
+                self.race(lambda: accept_risk.refuse("stand_in_flag", self.environ, **quiet),
+                          lambda: accept_risk.refuse("stand_in_plugins", self.environ, **quiet))
+                self.assertEqual({FLAG.name, PLUGINS.name}, set(self.kept()))
+
+    def test_a_refusal_wins_any_tie_with_another_write_of_the_familys_state(self) -> None:
+        quiet = dict(out=io.StringIO(), err=io.StringIO())
+        writers = (lambda kept: {}, lambda kept: {**kept, FLAG.name: {"confirmed": "yes"}},
+                   lambda kept: {FLAG.name: "on"}, lambda kept: None)
+        for round_ in range(ROUNDS):
+            writer = writers[round_ % len(writers)]
+            with self.subTest(round=round_):
+                if self.refusals_file().exists():
+                    self.refusals_file().unlink()
+                self.race(lambda: accept_risk.refuse("stand_in_flag", self.environ, **quiet),
+                          lambda: accept_risk.change_state(self.environ, writer))
+                self.assertIn("refused_at", self.kept().get(FLAG.name, {}))
+                accept_risk.change_state(self.environ, writer)  # and after it, in order
+                self.assertIn("refused_at", self.kept().get(FLAG.name, {}))
+
+    def test_a_refusals_file_that_is_not_the_persons_is_not_used(self) -> None:
+        accept_risk.refuse("stand_in_flag", self.environ, out=io.StringIO(), err=io.StringIO())
+        os.chmod(self.refusals_file(), 0o622)
+        self.assertEqual({}, self.kept())
+        self.assertEqual([f"warning: {self.refusals_file()} is not used: another account owns it or its folder, or "
+                          "can write either; every row stays off"], self.start_lines())
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
-class TheBound(_Folder):
-    def test_a_bound_passed_during_a_run_turns_the_row_off_at_the_next_use(self) -> None:
+class TheStateOfARow(_Folder):
+    def test_a_value_in_the_file_is_set_and_not_in_force_and_shown_so(self) -> None:
+        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
+        self.assertEqual("set in your settings file, not in force: accepting a risk is not available in this build",
+                         self.words(FLAG.name))
+        self.assertFalse(self.in_force(FLAG.name))
+
+    def test_a_bound_is_shown_as_written_and_a_passed_one_said_so(self) -> None:
         self.put("version = 1\n[accept_risk]\nstand_in_flag = { value = true, until = 2026-11-28T13:00:00Z }\n")
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
-        loaded = settings.load(self.environ)  # one read, as a run holds it; the clock moves
-        policy = self.none
-        self.assertTrue(accept_risk.in_force(loaded, FLAG.name, self.environ, policy=policy,
-                                             now=T0 + dt.timedelta(minutes=59)))
-        self.assertFalse(accept_risk.in_force(loaded, FLAG.name, self.environ, policy=policy,
-                                              now=T0 + dt.timedelta(hours=1)))
-        self.assertEqual("ended at 2026-11-28 13:00 UTC; it is off now",
-                         self.state(FLAG.name, now=T0 + dt.timedelta(hours=2)).words)
+        self.assertEqual("set in your settings file, not in force: accepting a risk is not available in this build",
+                         self.words(FLAG.name, now=T0))
+        self.assertEqual("set in your settings file, its bound passed at 2026-11-28 13:00 UTC; not in force",
+                         self.words(FLAG.name, now=T0 + dt.timedelta(hours=2)))
+        self.assertIn("bound: 2026-11-28 13:00 UTC", self.command("--risks")[1])
 
     def test_a_time_without_its_offset_or_another_key_keeps_the_row_off(self) -> None:
         for table in ("{ value = true, until = 2026-11-28T13:00:00 }", "{ value = true, until = 2026-11-28 }",
@@ -382,32 +559,16 @@ class TheBound(_Folder):
                 self.assertIn("or a table with that value as value and until as a time with its offset",
                               loaded.notes[0].detail)
 
-    def test_the_longest_hours_rows_cap_the_bound_from_the_confirmation(self) -> None:
-        self.put("version = 1\n[accept_risk]\nlongest_hours = 2\nstand_in_flag = true\n")
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
-        self.assertTrue(self.state(FLAG.name, now=T0 + dt.timedelta(hours=1, minutes=59)).in_force)
-        self.assertFalse(self.state(FLAG.name, now=T0 + dt.timedelta(hours=2)).in_force)
-        policy = self.honoured("[accept_risk]\nlongest_hours = 1\n")
-        self.assertEqual(1, policy.longest_hours)
-        self.assertFalse(self.state(FLAG.name, policy=policy, now=T0 + dt.timedelta(hours=1)).in_force)
-        self.assertTrue(self.state(FLAG.name, policy=policy, now=T0 + dt.timedelta(minutes=59)).in_force)
-
-    def test_zero_sets_no_limit_of_ours(self) -> None:
-        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
-        self.assertTrue(self.state(FLAG.name, now=T0 + dt.timedelta(days=3650)).in_force)
-
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
 class ThePolicyFile(_Folder):
     def test_a_locked_row_is_refused_at_start_with_words_that_name_the_file(self) -> None:
         self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
         policy = self.honoured('[accept_risk]\nstand_in_flag = "locked_off"\n')
-        self.assertFalse(self.state(FLAG.name, policy=policy).in_force)
-        lines = accept_risk.start_lines(settings.load(self.environ), self.environ, policy=policy, now=T0)
+        self.assertFalse(self.in_force(FLAG.name, policy=policy))
         self.assertEqual([f"warning: accept_risk.stand_in_flag is refused: it is locked off by the policy file "
-                          f"{policy.path}, and only its administrator can change that; it stays off"], lines)
+                          f"{policy.path}, and only its administrator can change that; it stays off"],
+                         self.start_lines(policy))
 
     def test_a_policy_file_another_account_can_write_is_ignored_with_one_status_line(self) -> None:
         for mode, folder_mode in ((0o664, 0o755), (0o644, 0o775), (0o646, 0o755)):
@@ -418,8 +579,7 @@ class ThePolicyFile(_Folder):
                 self.assertEqual([f"the policy file {path} is ignored: it and its folder must belong to the system "
                                   "account and be writable by no other account; no lock or limit of it is in force"],
                                  list(policy.notes))
-                lines = accept_risk.start_lines(settings.load(self.environ), self.environ, policy=policy, now=T0)
-                self.assertEqual(["warning: " + policy.notes[0]], lines)
+                self.assertEqual(["warning: " + policy.notes[0]], self.start_lines(policy))
 
     def test_a_policy_file_of_the_persons_own_account_is_not_the_system_accounts(self) -> None:
         path = self.policy_file('[accept_risk]\nlongest_hours = 1\n')
@@ -447,47 +607,52 @@ class ThePolicyFile(_Folder):
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
-class TheWordsWhileOn(_Folder):
-    def on(self):
-        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = ["demo.plugin", "b.c"]\n')
-        self.assertEqual(0, self.confirm(FLAG.name, "stand_in_flag")[0])
-        self.assertEqual(0, self.confirm(PLUGINS.name, "demo.plugin b.c")[0])
-        return accept_risk.states(settings.load(self.environ), self.environ, policy=self.none, now=T0)
+class TheWords(_Folder):
+    def on_states(self):
+        """States as a later confirming step would give them; no road of this build makes one."""
+        make = accept_risk.RowState
+        return (make(FLAG.name, True, settings.SOURCE_FILE, None, False, False, False, True, "on"),
+                make(PLUGINS.name, ("demo.plugin", "b.c"), settings.SOURCE_FILE, None, False, False, False, True,
+                     "on"))
 
     def test_the_status_line_word_for_word(self) -> None:
         self.assertEqual(f"Risks you accepted: 2 on (stand_in_flag; stand_in_plugins for demo.plugin, b.c). See: "
-                         f"{COMMAND} --risks", accept_risk.risk_line(self.on()))
+                         f"{COMMAND} --risks", accept_risk.risk_line(self.on_states()))
 
     def test_the_start_line_of_a_run_names_the_runs_own_rows_only(self) -> None:
-        found = self.on()
+        found = self.on_states()
         self.assertEqual(f"Risks you accepted: 1 on (stand_in_plugins for demo.plugin, b.c). See: {COMMAND} --risks",
                          accept_risk.risk_line(found, names={PLUGINS.name}))
         self.assertIsNone(accept_risk.risk_line(found, names=set()))
 
-    def test_the_settings_command_shows_the_line_and_risks_lists_every_row(self) -> None:
-        self.on()
-        with mock.patch.object(accept_risk, "read_policy", return_value=self.none):
-            out = io.StringIO()
-            self.assertEqual(0, settings.main([], self.environ, out, io.StringIO()))
-            self.assertEqual(f"Risks you accepted: 2 on (stand_in_flag; stand_in_plugins for demo.plugin, b.c). "
-                             f"See: {COMMAND} --risks", out.getvalue().splitlines()[-1])
-            out = io.StringIO()
-            self.assertEqual(0, settings.main(["--risks"], self.environ, out, io.StringIO()))
-        shown = out.getvalue().splitlines()
-        self.assertEqual("accept_risk.stand_in_flag: on", shown[0])
-        self.assertEqual("  " + FLAG.risk, shown[1])
-        self.assertTrue(re.fullmatch(r"  source: settings file; scope: this daemon; confirmation: confirmed "
-                                     r"2026-11-28T12:00:00\+00:00; bound: none; lock: none", shown[5]), shown[5])
-        self.assertEqual("accept_risk.stand_in_plugins: on", shown[6])
+    def test_risks_lists_every_row_off_with_its_four_lines(self) -> None:
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = ["demo.plugin", "b.c"]\n')
+        code, out, _ = self.command("--risks")
+        shown = out.splitlines()
+        self.assertEqual(0, code)
+        self.assertEqual([
+            "accept_risk.stand_in_flag: set in your settings file, not in force: accepting a risk is not available "
+            "in this build",
+            "  " + FLAG.risk,
+            "  " + accept_risk.NEVER,
+            f"  This list shows it at any time, on or off: {COMMAND} --risks",
+            f"  To turn this off in one step: {COMMAND} --refuse stand_in_flag",
+            "  source: settings file; scope: this daemon; confirmation: none, accepting a risk is not available in "
+            "this build; bound: none; lock: none",
+        ], shown[:6])
         self.assertIn("scope: for demo.plugin, b.c", shown[11])
         self.assertEqual("accept_risk.longest_hours = 0 (no limit of ours)", shown[12])
+        self.assertEqual("Accepting a risk is not available in this build: every row above is off, whatever any "
+                         "file says.", shown[13])
+        self.assertEqual(14, len(shown))
 
-    def test_off_says_nothing_on_the_status_command(self) -> None:
-        self.put("version = 1\n")
-        with mock.patch.object(accept_risk, "read_policy", return_value=self.none):
-            out = io.StringIO()
-            self.assertEqual(0, settings.main([], self.environ, out, io.StringIO()))
-        self.assertNotIn("Risks", out.getvalue())
+    def test_the_settings_command_never_shows_the_line_while_nothing_is_in_force(self) -> None:
+        for text in ("version = 1\n", 'version = 1\n[accept_risk]\nstand_in_flag = true\n'):
+            with self.subTest(file=text):
+                self.put(text)
+                code, out, _ = self.command()
+                self.assertEqual(0, code)
+                self.assertNotIn("Risks", out)
 
 
 if __name__ == "__main__":

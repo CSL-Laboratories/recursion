@@ -32,9 +32,9 @@ The rules this module keeps:
   writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
   log at start, with the process id and a time on each line.
 * THE RISKS A PERSON ACCEPTS. A row that carries ``risk`` (one sentence of what it lets happen) is named
-  ``accept_risk.<words>``, ships off and has a policy key. Its value in the file is IN FORCE when the person
-  has confirmed it at a terminal, and never before (``control/accept_risk.py``: ``--risks``, ``--accept <row>`` and
-  ``--refuse <row>`` of this command); the confirmation is kept in the core's own state folder, never here,
+  ``accept_risk.<words>``, ships off and has a policy key. In this build its value in the file is NEVER in
+  force: accepting a risk is not available yet (``control/accept_risk.py``: ``--risks``, ``--accept <row>``, which
+  says so, and ``--refuse <row>`` of this command); no confirmation is read from any file,
   and this module still writes nothing. Such a row may be written as its value or as a table with ``value``
   and ``until`` (a time with its offset). A LIST row (type ``tuple``) holds ids in the form the plugin loader
   takes, each once; it is read as a tuple.

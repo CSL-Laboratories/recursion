@@ -31,12 +31,12 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 
 - A row that lets a risk happen lives in this one table, says in one sentence what it lets happen, and ships off
   (`false`, `[]`, `"off"` or `"refuse"`). This version declares none; `accept_risk.longest_hours` bounds them.
-- Its value in this file is in force only once the person confirmed exactly that value with
-  `python -m recursion_core.settings --accept <row>`, run at a terminal and not inside a run. The command prints
-  what the row lets happen and what it never lets happen, and asks for the named thing to be typed back. The
-  confirmation is kept in the core's own state folder (`$XDG_STATE_HOME/recursion/accept_risk/`), never in this
-  file. A changed value is off until it is confirmed again; `--refuse <row>` withdraws it at once; `--risks` lists
-  every row with its source, scope, confirmation, bound and lock.
+- In this build its value in this file is never in force: accepting a risk is not available yet, and
+  `python -m recursion_core.settings --accept <row>` answers with a refusal that says so. No confirmation is read
+  from any file; a confirmations file left in the core's state folder (`$XDG_STATE_HOME/recursion/accept_risk/`)
+  is ignored, with one status line, and not deleted. Accepting becomes available with a confirming step that
+  proves the person is present. `--refuse <row>` records a refusal that no later write undoes; `--risks` lists
+  every row with its source, scope, bound and lock.
 - A row may be written as its value or as a table with `value` and `until` (a time with its offset, such as
   `2026-12-01T09:00:00Z`); a time without its offset keeps the row off.
 - A list row holds ids in the form the plugin loader takes, each once; an empty list is off.

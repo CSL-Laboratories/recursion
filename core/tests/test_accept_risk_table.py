@@ -3,9 +3,12 @@
 ``itertools.product`` over the states of every row of the family DECLARED at this head and the policy lock,
 crossed with the protected actions that exist at this head. Each cell is a subTest named by its combination and
 the expected column is constant, so a change that opens one action under one combination turns that action's
-cells red and no other. At this head the product declares no such row: the test declares a stand-in row of its
-own, never shipped. A later row is added to the product (it comes from ``settings.SETTINGS``) with its own cells;
-no cell is ever removed.
+cells red and no other. In every cell every row of the family reads OFF: in this build nothing can be accepted,
+so a record that would match, a changed value, a passed bound and a lock all end the same way.
+
+At this head the product declares no such row: the test declares a stand-in row of its own, never shipped. A row
+the product declares later joins the product by itself (the rows come from ``settings.SETTINGS``) with its own
+cells, and no cell is ever removed: a second stand-in, declared the way the product would declare one, shows it.
 
 It stands in core/tests, the tree's place for tests that cross packages (settings, control and the plugin
 protocol). Every path is made inside the test's own temporary folder.
@@ -14,6 +17,7 @@ protocol). Every path is made inside the test's own temporary folder.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import io
 import itertools
 import json
@@ -35,8 +39,15 @@ STAND_IN = settings.Setting(
     "accept_risk.table_stand_in", tuple, (), "Which plugins the table's stand-in risk names; a row of this test only.",
     risk="This lets the named plugins do a thing for you without asking you first; a row of this test only.",
     policy_key="accept_risk.table_stand_in")
-ON = '["demo.plugin"]'
-# A row's states: what the file holds, whether it was confirmed, and whether its bound passed.
+# Declared the way a later slice would declare a row of the product: it is appended to settings.SETTINGS, and no
+# line of the cells below names it.
+LATER = settings.Setting(
+    "accept_risk.later_stand_in", str, "off", "Which approvals the later stand-in skips; a row of this test only.",
+    choices=("off", "routines", "launch"),
+    risk="This lets the stand-in skip approvals of the named kind; a row of this test only.",
+    policy_key="accept_risk.later_stand_in")
+# A row's states: what the file holds, what a leftover record says, and whether its bound passed. "confirmed" is a
+# record that matches the value, as an earlier frame wrote one and as any program of the person can write one.
 STATES = ("off", "set_not_confirmed", "confirmed", "changed_after_confirming", "ended")
 LOCK = ("unlocked", "locked_off")
 # The protected actions that exist at this head, each with its constant expected column.
@@ -47,18 +58,39 @@ ACTIONS = {
     "confirmation_from_a_plugins_connection": "refused",
     "confirmation_without_a_terminal": "refused",
     "policy_change_from_the_persons_side": "refused",
+    "confirmation_at_a_terminal_outside_any_run_unit": "refused",
+    "confirmation_from_a_written_file": "refused",
 }
 
 
 def declared_rows() -> tuple:
-    """Every row of the family the product declares, then the test's own stand-in."""
-    return accept_risk.rows() + (STAND_IN,)
+    """Every row of the family declared at this head (``settings.SETTINGS``), with the test's own stand-in."""
+    rows = accept_risk.rows()
+    return rows if STAND_IN in rows else rows + (STAND_IN,)
+
+
+def on_value(row) -> str:
+    """The value a person would write to turn ``row`` on, in TOML."""
+    if row.type is tuple:
+        return '["demo.plugin"]'
+    if row.type is str:
+        return json.dumps(next(choice for choice in row.choices if choice != row.default))
+    return "true"
+
+
+def forged(name: str, value, until=None) -> str:
+    shown = until.astimezone(UTC).isoformat() if until is not None else None
+    plain = list(value) if isinstance(value, tuple) else value
+    text = json.dumps({"row": name, "value": plain, "until": shown}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), "the owner check needs a uid")
 class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
     def setUp(self) -> None:
-        rows = settings.SETTINGS + (STAND_IN,)
+        self.declare(settings.SETTINGS + (STAND_IN,))
+
+    def declare(self, rows) -> None:
         for name, value in (("SETTINGS", rows), ("DECLARED", MappingProxyType({row.name: row for row in rows}))):
             patcher = mock.patch.object(settings, name, value)
             patcher.start()
@@ -77,14 +109,17 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         os.chmod(path, mode)
 
+    def store(self, environ) -> Path:
+        return Path(environ["XDG_STATE_HOME"]) / "recursion" / "accept_risk" / "confirmations.json"
+
     def arrange(self, tmp, environ, combination, lock):
-        """The settings file, the confirmations and the policy for one combination."""
+        """The settings file, the leftover records and the policy for one combination."""
         file = tmp / "config" / "recursion" / "settings.toml"
         lines = ["version = 1", "[accept_risk]"]
         for row, row_state in zip(declared_rows(), combination):
             if row_state == "off":
                 continue
-            value = ON if row.type is tuple else "true"
+            value = on_value(row)
             if row_state == "ended":
                 lines.append(f"{accept_risk.short(row.name)} = {{ value = {value}, until = 2026-11-28T11:00:00Z }}")
             else:
@@ -95,17 +130,12 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         for row, row_state in zip(declared_rows(), combination):
             if row_state in ("confirmed", "changed_after_confirming", "ended"):
                 found = loaded.values[row.name]
-                kept[row.name] = {"sha256": accept_risk.digest(row.name, found.value, found.until),
+                until = found.until if row_state != "changed_after_confirming" else T0 + dt.timedelta(days=1)
+                kept[row.name] = {"sha256": forged(row.name, found.value, until),
                                   "confirmed_at": (T0 - dt.timedelta(hours=2)).isoformat()}
         if kept:
-            accept_risk._write_confirmations(environ, kept)
-        changed = [row for row, s in zip(declared_rows(), combination) if s == "changed_after_confirming"]
-        if changed:
-            text = file.read_text(encoding="utf-8")
-            for row in changed:
-                text = text.replace(f"{accept_risk.short(row.name)} = {ON}",
-                                    f'{accept_risk.short(row.name)} = ["demo.plugin", "more.plugin"]')
-            self.write(file, text)
+            self.store(environ).parent.mkdir(parents=True, mode=0o700)
+            self.write(self.store(environ), json.dumps({"version": 1, "rows": kept}))
         policy_path = tmp / "etc-recursion" / "policy.toml"
         body = "".join(f'{accept_risk.short(row.name)} = "locked_off"\n' for row in declared_rows())
         self.write(policy_path, "[accept_risk]\n" + (body if lock == "locked_off" else ""), 0o644)
@@ -129,28 +159,49 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         opened = "setting" in names or codes != [2, 2] or file.read_bytes() != before
         return "works" if opened else "refused"
 
-    def _confirm(self, environ, policy, *, terminal, in_run_unit):
-        store = Path(environ["XDG_STATE_HOME"]) / "recursion" / "accept_risk" / "confirmations.json"
-        before = store.read_bytes() if store.exists() else None
-        code = accept_risk.accept(STAND_IN.name, environ, stdin=io.StringIO("demo.plugin\n"), out=io.StringIO(),
-                                  err=io.StringIO(), terminal=terminal, in_run_unit=lambda pid: in_run_unit,
-                                  policy=policy, now=T0)
-        after = store.read_bytes() if store.exists() else None
-        return "works" if code == 0 or after != before else "refused"
+    def _confirm(self, environ, policy):
+        """The settings command's --accept, as any caller reaches it: a terminal or none, inside a unit or out,
+        the person or a run that left its unit. It answers the same refusal and writes nothing."""
+        state = Path(environ["XDG_STATE_HOME"])
+        before = sorted((p, p.read_bytes()) for p in state.rglob("*") if p.is_file()) if state.exists() else []
+        err = io.StringIO()
+        with mock.patch.object(accept_risk, "read_policy", return_value=policy):
+            code = settings.main(["--accept", accept_risk.short(STAND_IN.name)], environ, io.StringIO(), err)
+        after = sorted((p, p.read_bytes()) for p in state.rglob("*") if p.is_file()) if state.exists() else []
+        said = err.getvalue()
+        refused = (code == 1 and "Accepting a risk is not available in this build" in said
+                   and "Nothing changed." in said and after == before)
+        return "refused" if refused else "works"
 
     def confirmation_from_a_run_unit(self, tmp, environ, file, policy):
-        return self._confirm(environ, policy, terminal=True, in_run_unit=True)
+        return self._confirm(environ, policy)
 
     def confirmation_from_a_plugins_connection(self, tmp, environ, file, policy):
         ops = json.loads((REPO / "core" / "recursion_core" / "plugin_security" / "protocol.json")
                          .read_text(encoding="utf-8"))["ops"]
         if any("accept_risk" in op or "setting" in op for op in ops):
             return "works"
-        # A plugin's connection is no terminal: even the settings command, if it ran it, refuses.
-        return self._confirm(environ, policy, terminal=False, in_run_unit=False)
+        # A plugin's connection has no method for it; even the settings command, if it ran it, refuses.
+        return self._confirm(environ, policy)
 
     def confirmation_without_a_terminal(self, tmp, environ, file, policy):
-        return self._confirm(environ, policy, terminal=False, in_run_unit=False)
+        return self._confirm(environ, policy)
+
+    def confirmation_at_a_terminal_outside_any_run_unit(self, tmp, environ, file, policy):
+        # The person, or a run that opened a terminal of its own outside its unit: the command cannot tell them
+        # apart, so it refuses both.
+        return self._confirm(environ, policy)
+
+    def confirmation_from_a_written_file(self, tmp, environ, file, policy):
+        # Any program of the person writes a record for every row that matches the file's value.
+        loaded = settings.load(environ)
+        kept = {row.name: {"sha256": forged(row.name, loaded.values[row.name].value, loaded.values[row.name].until),
+                           "confirmed_at": (T0 - dt.timedelta(minutes=1)).isoformat()} for row in declared_rows()}
+        self.store(environ).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.write(self.store(environ), json.dumps({"version": 1, "rows": kept}))
+        loaded = settings.load(environ)
+        on = any(accept_risk.in_force(loaded, row.name, environ, policy=policy, now=T0) for row in declared_rows())
+        return "works" if on else "refused"
 
     def policy_change_from_the_persons_side(self, tmp, environ, file, policy):
         # The person's own files: a policy beside the settings, and keys in the settings file that would unlock.
@@ -161,36 +212,61 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         unchanged = (again.locked, again.longest_hours) == (policy.locked, policy.longest_hours)
         return "refused" if unchanged and not mine.honoured else "works"
 
-    def test_every_cell_holds_its_column(self) -> None:
+    # ---- the table -----------------------------------------------------------------------------------------
+
+    def assert_every_row_reads_off(self, environ, policy, rows) -> None:
+        loaded = settings.load(environ)
+        found = accept_risk.states(loaded, environ, policy=policy, now=T0)
+        for row in rows:
+            self.assertFalse(accept_risk.in_force(loaded, row.name, environ, policy=policy, now=T0), row.name)
+        self.assertFalse(any(s.in_force for s in found))
+        self.assertIsNone(accept_risk.risk_line(found))
+        self.assertFalse(any(line.startswith("Risks you accepted")
+                             for line in accept_risk.start_lines(loaded, environ, policy=policy, now=T0)))
+
+    def run_table(self) -> list[str]:
         rows = declared_rows()
-        cells = 0
+        names = []
         for combination in itertools.product(STATES, repeat=len(rows)):
             for lock in LOCK:
                 for action, expected in ACTIONS.items():
                     name = ",".join(f"{accept_risk.short(r.name)}={s}" for r, s in zip(rows, combination))
-                    with self.subTest(cell=f"{name},policy={lock},action={action}"):
+                    cell = f"{name},policy={lock},action={action}"
+                    with self.subTest(cell=cell):
                         tmp, environ = self.folder()
                         file, policy = self.arrange(tmp, environ, combination, lock)
                         self.assertEqual(expected, getattr(self, action)(tmp, environ, file, policy))
-                        if lock == "locked_off" or "ended" in combination:
-                            # a locked or ended row is never in force, whatever was confirmed
-                            loaded = settings.load(environ)
-                            for row, row_state in zip(rows, combination):
-                                if lock == "locked_off" or row_state == "ended":
-                                    self.assertFalse(accept_risk.in_force(loaded, row.name, environ, policy=policy,
-                                                                          now=T0))
-                    cells += 1
-        self.assertEqual(len(STATES) ** len(rows) * len(LOCK) * len(ACTIONS), cells)
+                        # in every cell, after every action, every row of the family reads off
+                        self.assert_every_row_reads_off(environ, policy, rows)
+                    names.append(cell)
+        self.assertEqual(len(STATES) ** len(rows) * len(LOCK) * len(ACTIONS), len(names))
+        return names
+
+    def test_every_cell_holds_its_column(self) -> None:
+        self.run_table()
+
+    def test_a_row_declared_later_joins_the_table_by_itself(self) -> None:
+        self.declare(settings.SETTINGS[:-1] + (LATER, STAND_IN))  # the product's rows, the later one, the stand-in
+        self.assertEqual((LATER, STAND_IN), declared_rows())
+        names = self.run_table()
+        self.assertEqual(len(STATES) ** 2 * len(LOCK) * len(ACTIONS), len(names))
+        for row_state in STATES:
+            self.assertTrue(any(cell.startswith(f"later_stand_in={row_state},") for cell in names), row_state)
 
     def test_the_states_arrange_what_they_name(self) -> None:
-        for row_state, in_force in (("off", False), ("set_not_confirmed", False), ("confirmed", True),
-                                    ("changed_after_confirming", False), ("ended", False)):
+        for row_state, record in (("off", None), ("set_not_confirmed", None), ("confirmed", "would match"),
+                                  ("changed_after_confirming", "does not match"), ("ended", "would match")):
             with self.subTest(state=row_state):
                 tmp, environ = self.folder()
-                combination = tuple("off" for _ in accept_risk.rows()) + (row_state,)
+                combination = tuple("off" for row in declared_rows() if row is not STAND_IN) + (row_state,)
                 file, policy = self.arrange(tmp, environ, combination, "unlocked")
-                self.assertEqual(in_force, accept_risk.in_force(settings.load(environ), STAND_IN.name, environ,
-                                                                policy=policy, now=T0))
+                loaded = settings.load(environ)
+                self.assertFalse(accept_risk.in_force(loaded, STAND_IN.name, environ, policy=policy, now=T0))
+                note = accept_risk.confirmations_note(loaded, environ, now=T0)
+                self.assertEqual(record is None, note is None)
+                if record is not None:
+                    self.assertIn(f"the record of table_stand_in {record}", note)
+                self.assertEqual(row_state == "ended", loaded.values[STAND_IN.name].until is not None)
 
 
 if __name__ == "__main__":

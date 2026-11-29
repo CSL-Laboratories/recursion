@@ -25,7 +25,7 @@
     },
     "accept_risk": {
       "type": "object",
-      "description": "The risks a person accepts. A row of this table that lets a risk happen ships off and is in force only once the person confirmed its value with python -m recursion_core.settings --accept <row>, at a terminal and not inside a run; it may be written as its value or as a table with value and until (a time with its offset). This version declares no such row; its one row bounds them.",
+      "description": "The risks a person accepts. A row of this table that lets a risk happen ships off and is never in force in this build: accepting a risk is not available yet, and python -m recursion_core.settings --accept <row> says so; it may be written as its value or as a table with value and until (a time with its offset). This version declares no such row; its one row bounds them.",
       "properties": {
         "longest_hours": {
           "type": "integer",

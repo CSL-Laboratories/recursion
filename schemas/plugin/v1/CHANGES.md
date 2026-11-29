@@ -4,7 +4,7 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
-## `host.v1.json`: what a `host_gil_enabled` refusal says (2026-11-28; the draft number stays)
+## `host.v1.json` is `1.0-draft.7`: what a `host_gil_enabled` refusal says (2026-11-28)
 
 A `host_gil_enabled` refusal now says in its `detail` whether the load or call it answers ran in this host:
 `ran` (it ran and the host read its GIL as enabled after it: its effects are not known to the host and its
@@ -13,8 +13,8 @@ such refusal, and work the channel's own checks refused before any plugin code r
 work answered `ran` again by itself. No field is added and the `detail`'s form is not narrowed: a refusal of
 this code with another detail still validates and is still read, since a newer peer may say more. The
 fixtures `h10-host-gil-enabled.json` (`ran`) and `h12-host-gil-enabled-work-not-run.json` (`not_run`) show
-both words. Nothing a validator answers changed (the text of `x-refusal-codes` is the only change to the
-file), so the file keeps its draft number `1.0-draft.4`. What it breaks: a reader that took every
+both words. The texts of `x-refusal-codes` are the only change to the file; by the rule above any change
+bumps `N`, so the file is now `1.0-draft.7` (`1.0-draft.5` and `1.0-draft.6` stand on other branches). What it breaks: a reader that took every
 `host_gil_enabled` refusal for work that never ran reads one whose detail is `ran` wrongly.
 
 `call_failed` now means that the work it answers ran: plugin code ran and failed. A load whose artifact

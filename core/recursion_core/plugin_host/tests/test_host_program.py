@@ -705,6 +705,15 @@ class HostProgramTests(unittest.TestCase):
         self.assertEqual(counters["handler"], 0)
         self.assertGreater(counters["profile"], 0)
 
+    def test_h3_the_newest_changes_entry_of_host_v1_names_the_draft_number_the_file_carries(self):
+        # CHANGES.md: while a schema is 1.0-draft.N, any change bumps N and is listed there with what it breaks.
+        root = CORE.parent / "schemas/plugin/v1"
+        version = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))["x-version"]
+        headings = [line for line in (root / "CHANGES.md").read_text(encoding="utf-8").splitlines()
+                    if line.startswith("## `host.v1.json`")]
+        self.assertIn("`%s`" % version, headings[0])
+        self.assertNotIn("the draft number stays", headings[0])
+
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(
             dict(HELLO, gil_check="off"), load(), call(7, command="first"),

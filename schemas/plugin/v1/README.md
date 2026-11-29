@@ -101,12 +101,17 @@ no check covered, the row names them: `modules it imported that no check covered
 finding `plugin_imported_unverified_modules`. A listed file of a package whose every listed file was
 checked, imported by the plugin itself, is not such a module: it gets the finding
 `plugin_imported_listed_files` (info) and the row does not name it, since the row's words already say
-that Python read it again after the check. A listed file that cannot be read while it is checked (an
-input or output error) is refused `package_file_unreadable`, naming the path, before any plugin code
-runs; the daemon records that plugin refused and goes on with the others.
+that Python read it again after the check. A listed file that the loader cannot open as a regular file
+while it checks it (its mode, or the mode of a folder on its path, does not let the daemon's user read
+it; it is gone since the presence check; or a folder stands in its place) is refused
+`package_file_missing`, naming the path; an input or output error while the opened file is read for its
+SHA-256 is refused `package_file_unreadable`, naming the path. Either refusal comes before any plugin
+code runs; the daemon records that plugin refused and goes on with the others.
 
 The walk that reads a signed package holds open only the folder in use and the folders above it, so it
-needs at most one open file per segment of a listed path, however many folders the package has. A
+holds at most the tree's depth plus two descriptors (the package folder, each folder on the path in
+use, and the file it reads), where the depth is the number of folders on the longest listed path,
+however many folders the package has. A
 folder opened again is compared with the folder first opened at that path (its device and inode);
 one replaced in between is refused `package_folder_changed`, naming it, so every step still reads the
 folders the first visit saw. If the daemon runs out of open files during the walk for another reason,

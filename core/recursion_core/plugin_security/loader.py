@@ -233,8 +233,9 @@ def _named(rel: str) -> str:
 class _FolderTree:
     """The package folder read one held folder at a time, following no link (see ``_package_file_present``).
 
-    Only the folder in use and the folders above it are held open, so the walk holds at most one descriptor per
-    segment of a listed path, however many folders the package has. A folder opened again is compared with the
+    Only the folder in use and the folders above it are held open, so the walk holds at most the tree's depth
+    plus two descriptors (the package folder, each folder on the path in use, and the file it reads), however
+    many folders the package has. A folder opened again is compared with the
     one first opened at that path (device and inode): one replaced in between is refused ``package_folder_changed``,
     so every step still reads the folders the first visit saw.
     """

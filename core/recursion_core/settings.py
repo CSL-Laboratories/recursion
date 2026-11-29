@@ -28,9 +28,16 @@ The rules this module keeps:
   or outside its floor and ceiling keeps that setting's default, never a clamped value
   (``settings_value_out_of_range``). Each note names the key, the value found and what is allowed.
 * SHOWN. ``python -m recursion_core.settings`` prints the file path and the values a daemon started
-  from this environment would take, with their defaults, sources and any notes. It takes no argument
-  and writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
+  from this environment would take, with their defaults, sources and any notes. With no argument it
+  writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
   log at start, with the process id and a time on each line.
+* THE RISKS A PERSON ACCEPTS. A row that carries ``risk`` (one sentence of what it lets happen) is named
+  ``accept_risk.<words>``, ships off and has a policy key. Its value in the file is IN FORCE when the person
+  has confirmed it at a terminal, and never before (``control/accept_risk.py``: ``--risks``, ``--accept <row>`` and
+  ``--refuse <row>`` of this command); the confirmation is kept in the core's own state folder, never here,
+  and this module still writes nothing. Such a row may be written as its value or as a table with ``value``
+  and ``until`` (a time with its offset). A LIST row (type ``tuple``) holds ids in the form the plugin loader
+  takes, each once; it is read as a tuple.
 
 Read at daemon start in this build; a later reload may call ``load`` again. ``load`` keeps no state between
 calls. ``SETTINGS`` is append-only: a row is added, never renamed or given another meaning.
@@ -38,9 +45,11 @@ calls. ``SETTINGS`` is append-only: a row is added, never renamed or given anoth
 
 from __future__ import annotations
 
+import datetime
 import difflib
 import math
 import os
+import re
 import stat
 import sys
 import tomllib
@@ -60,12 +69,21 @@ OUT_OF_RANGE = "settings_value_out_of_range"
 NOT_READ_HERE = "settings_not_read_on_this_system"
 WARNED = "warning: "  # what begins the line of a note that warns, in the start log and in the command
 EXIT_WARNED = 1      # the command's end when a note warns: a key, a table or the whole file skipped (2: usage)
+# A LIST row's ids: the form the plugin loader takes (plugin_security/manifest.py _ID), each id at most once.
+LIST_ID = re.compile(r"[a-z][a-z0-9_.-]{1,63}")
+# What a row that lets a risk happen ships as (its default): off, nothing named, or refused.
+RISK_OFF = (False, (), "off", "refuse")
+# The family's own rows: named under accept_risk, they only bound the rows that let a risk happen.
+FAMILY_ROWS = ("accept_risk.longest_hours",)
+REQUESTS = ("--risks", "--accept", "--refuse")   # the settings command's requests (control/accept_risk.py)
 
 
 @dataclass(frozen=True)
 class Setting:
     """One declared setting: its dotted name, type, default, floor and ceiling (numbers only), what it does, and the
-    texts it may take (a text setting whose values are a closed list; any other text keeps the default)."""
+    texts it may take (a text setting whose values are a closed list; any other text keeps the default). A row that
+    lets a risk happen carries ``risk``, one sentence of what it lets happen (None for an ordinary row), and
+    ``policy_key``, the key by which the organization's policy file locks it off (its own name)."""
 
     name: str
     type: type
@@ -74,13 +92,19 @@ class Setting:
     floor: int | float | None = None
     ceiling: int | float | None = None
     choices: tuple | None = None
+    risk: str | None = None
+    policy_key: str | None = None
 
 
-# Append-only. The type is bool, int, float or str. A row that loosens safety has the safe value as its default,
-# so a file that cannot be read as a whole, which leaves every default in force, can never loosen anything.
+# Append-only. The type is bool, int, float, str or tuple (a list of ids). A row that loosens safety has the safe
+# value as its default, so a file that cannot be read as a whole, which leaves every default in force, can never
+# loosen anything.
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+    Setting("accept_risk.longest_hours", int, 0,
+            "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a "
+            "policy may set a shorter one.", 0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 
@@ -91,6 +115,7 @@ class Value:
     value: object
     default: object
     source: str  # SOURCE_DEFAULT or SOURCE_FILE
+    until: datetime.datetime | None = None  # a row that lets a risk happen: its bound, in UTC, when the file gives one
 
 
 @dataclass(frozen=True)
@@ -137,6 +162,8 @@ def _shown(value: object) -> str:
         return "true" if value else "false"
     if isinstance(value, str):
         text = repr(value)
+    elif isinstance(value, tuple):  # a LIST row's value in force; a list found in the file stays 'a list'
+        text = "[" + ", ".join(repr(item) for item in value) + "]"
     elif isinstance(value, (int, float)):
         try:
             text = repr(value)
@@ -152,6 +179,9 @@ def _allowed(row: Setting) -> str:
         return "true or false"
     if row.choices is not None:
         return "one of " + ", ".join(_shown(choice) for choice in row.choices)
+    if row.type is tuple:
+        return ("a list of ids, each once, each a lower-case letter and then 1 to 63 lower-case letters, digits, "
+                "'.', '_' or '-'")
     kind = {int: "a whole number", float: "a number", str: "a text"}[row.type]
     if row.floor is not None and row.ceiling is not None:
         return f"{kind} from {_shown(row.floor)} to {_shown(row.ceiling)}"
@@ -163,6 +193,9 @@ def _fits(row: Setting, value: object) -> bool:
         return isinstance(value, bool)
     if row.type is str:
         return isinstance(value, str) and (row.choices is None or value in row.choices)
+    if row.type is tuple:
+        return (isinstance(value, list) and all(type(item) is str and LIST_ID.fullmatch(item) for item in value)
+                and len(set(value)) == len(value))
     if isinstance(value, bool) or not isinstance(value, (int, float) if row.type is float else int):
         return False
     if isinstance(value, float) and not math.isfinite(value):
@@ -232,6 +265,19 @@ def _read(path: Path) -> tuple[dict | None, str | None]:
     return doc, None
 
 
+def _bounded(row: Setting, table: dict):
+    """A risk row written as ``{value = ..., until = <a time with its offset>}``: (value, until in UTC or None), or
+    (None, _QUOTED) when the table holds another key, no value, a value that does not fit or a time without offset."""
+    if not set(table) <= {"value", "until"} or "value" not in table or not _fits(row, table["value"]):
+        return None, _QUOTED
+    until = table.get("until")
+    if until is None:
+        return table["value"], None
+    if type(until) is not datetime.datetime or until.tzinfo is None or until.utcoffset() is None:
+        return None, _QUOTED
+    return table["value"], until.astimezone(datetime.timezone.utc)
+
+
 def _defaults() -> dict:
     return {row.name: Value(row.name, row.default, row.default, SOURCE_DEFAULT) for row in SETTINGS}
 
@@ -266,11 +312,21 @@ def load(environ) -> Loaded:
             hint = f"; did you mean {close[0]}?" if close else ""
             notes.append(Note(UNKNOWN_KEY, f"{_shown(name)} is not a setting this version knows; it is skipped{hint}",
                               warns=True))
+        elif row.risk is not None and isinstance(found, dict):
+            value, until = _bounded(row, found)
+            if until is _QUOTED:
+                notes.append(Note(OUT_OF_RANGE, f"{name}: found {_shown(found)}; allowed: {_allowed(row)}, or a "
+                                                "table with that value as value and until as a time with its offset "
+                                                "(such as 2026-12-01T09:00:00Z); the default "
+                                                f"{_shown(row.default)} stays in force"))
+            else:
+                values[name] = Value(name, tuple(value) if row.type is tuple else value, row.default, SOURCE_FILE,
+                                     until)
         elif not _fits(row, found):
             notes.append(Note(OUT_OF_RANGE, f"{name}: found {_shown(found)}; allowed: {_allowed(row)}; "
                                             f"the default {_shown(row.default)} stays in force"))
         else:
-            values[name] = Value(name, found, row.default, SOURCE_FILE)
+            values[name] = Value(name, tuple(found) if row.type is tuple else found, row.default, SOURCE_FILE)
     return Loaded(str(path), MappingProxyType(values), tuple(notes))
 
 
@@ -288,9 +344,13 @@ def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int
 
     argv = sys.argv[1:] if argv is None else argv
     out, err = out or sys.stdout, err or sys.stderr
+    if argv and argv[0] in REQUESTS:
+        from recursion_core.control import accept_risk  # the risks a person accepts: their confirmations live there
+        return accept_risk.main(list(argv), os.environ if environ is None else environ, out, err)
     if argv:
         print("usage: python -m recursion_core.settings   (no argument; it reads the one settings file and "
-              "writes nothing)", file=err)
+              "writes nothing), or with --risks, --accept <row> or --refuse <row> for the risks you accept",
+              file=err)
         return 2
     loaded = load(os.environ if environ is None else environ)
     print(f"settings file: {loaded.path or 'none'}", file=out)
@@ -309,6 +369,9 @@ def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int
           "accounts on a shared host); a daemon started another way writes them "
           "to its standard error, wherever that start sent it).", file=out)
     for line in lines(loaded):
+        print(line, file=out)
+    from recursion_core.control import accept_risk
+    for line in accept_risk.start_lines(loaded, os.environ if environ is None else environ):
         print(line, file=out)
     return EXIT_WARNED if any(note.warns for note in loaded.notes) else 0
 

@@ -298,6 +298,8 @@ class WorkerReadinessTests(_Base):
                 time.sleep(0.01)
             while not queue.ready and time.monotonic() < limit:
                 time.sleep(0.01)
+            self.assertGreaterEqual(len(reads), 2, "the worker never read the queue again after its failed read")
+            self.assertTrue(queue._worker_alive(), "the worker ended instead of reading the queue again")
             self.assertTrue(queue.ready, "the worker read the queue again but stays not ready")
             settled = len(sweeps)
             time.sleep(0.3)  # and it then waits, rather than sweeping without pause

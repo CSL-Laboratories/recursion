@@ -335,13 +335,16 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
     folder down is missing does not pass: another user could make that folder.
 
     ``judged``, a dict, receives ``identity``: ``(st_dev, st_ino)`` of the directory that was judged, which the one
-    opener must find again when it opens it, or None for an accepted absence. ``within``: an opened
+    opener must find again when it opens it, or None for an accepted absence; and ``way``: the directory's path as
+    this walk reached it, every link on the way followed and every '..' taken, which the one opener walks again from
+    the root, one folder at a time, by descriptor. ``within``: an opened
     ``PluginDirectory`` that holds ``path``; its way was judged when it was opened, so only the directory's own rule
     is applied, to the entry ``path.name`` looked at relative to its descriptor.
     """
-    def accepted(info):
+    def accepted(info, where=None):
         if judged is not None:
             judged['identity'] = None if info is None else (info.st_dev, info.st_ino)
+            judged['way'] = where
         return None
 
     def refused(found):
@@ -385,7 +388,7 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
                 return _way_refusal(text, folder, below, found, info.st_uid, entry.st_uid)
             if not todo:
                 found = _own_findings(entry)  # the directory itself
-                return refused(', '.join(found)) if found else accepted(entry)
+                return refused(', '.join(found)) if found else accepted(entry, below)
             if stat.S_ISLNK(entry.st_mode):
                 if (entry.st_dev, entry.st_ino) in links:
                     return refused('a loop of symbolic links on the way to it')
@@ -397,7 +400,7 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
                 continue
             way.append((below, entry))
         found = _own_findings(way[-1][1])  # the path ended at the root or in '..': the folder reached is the directory
-        return refused(', '.join(found)) if found else accepted(way[-1][1])
+        return refused(', '.join(found)) if found else accepted(way[-1][1], way[-1][0])
     except OSError as exc:
         return refused(type(exc).__name__)
 
@@ -416,7 +419,7 @@ def _changed():
                          repair=CHANGED_REPAIR)
 
 
-def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK):
+def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way=None):
     """Bytes of an operator-owned regular file nobody else can write, or a typed refusal. It never waits.
 
     The one function that opens anything at or under a plugin directory. The file's directory must pass
@@ -436,6 +439,14 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK):
     ``O_NOFOLLOW``), and returns the ``PluginDirectory``: it must be the directory the verdict judged (``judged``,
     its ``st_dev`` and ``st_ino``), else it is refused as changed. ``within`` then holds it, as for a plugin
     directory inside the install directory. ``judged`` None: an absence the verdict accepted; nothing is opened.
+
+    A directory is never opened by its whole path. Its way is walked again by descriptor: from the root, each folder
+    is looked at (``lstat``) and opened by its name relative to the folder above it, along ``way``, the path the
+    verdict reached it by (its links followed, its '..' taken; the caller's path where none is given), or by its
+    one name in ``within``. A folder of the way that is a link now, or anything but a directory, is refused as
+    changed and never followed, so whatever a folder on the way leads to after the look is never entered. The
+    folders above are opened only to pass through them (``O_PATH`` where the system has it, which needs no read
+    permission); only the root itself is opened by a path.
     """
     # Same shape as subscription_routes.policy._check_home: a typed refusal before any
     # file is opened. Windows has no O_NOFOLLOW; a no-follow open for it is not this round,
@@ -454,20 +465,34 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK):
             refusal = plugin_directory_verdict(folder, absent_ok=missing_ok, judged=found, within=within)
             if refusal is not None:
                 raise refusal
-            judged = found['identity']
+            judged, way = found['identity'], found.get('way')
         if judged is None:
             return None  # nothing there, and the nearest folder above passes the rule of the way
-        try:
-            seen = os.lstat(folder.name, dir_fd=within.fd) if within is not None else os.lstat(folder)
-        except OSError:
-            raise _changed() from None
-        if (seen.st_dev, seen.st_ino) != judged or not stat.S_ISDIR(seen.st_mode):
-            raise _changed()
+        if within is not None:
+            names, parent = [folder.name], within.fd
+        else:
+            text = os.fsdecode(way if way is not None else folder)
+            names, parent = ['/'] + _components(text if text.startswith('/') else os.path.join(os.getcwd(), text)), None
+        passing = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, 'O_PATH', os.O_RDONLY)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        held, seen = [], None
         try:
-            fd = os.open(folder.name, flags, dir_fd=within.fd) if within is not None else os.open(folder, flags)
+            for index, name in enumerate(names):
+                seen = os.lstat(name, dir_fd=parent)
+                last = index == len(names) - 1
+                if not stat.S_ISDIR(seen.st_mode) or (last and (seen.st_dev, seen.st_ino) != judged):
+                    seen = None  # a link or anything else where the way had a folder, or another directory
+                    break
+                held.append(os.open(name, flags if last else passing, dir_fd=parent))
+                parent = held[-1]
         except OSError:
-            raise _changed() from None
+            seen = None
+        finally:
+            fd = held.pop() if seen is not None and len(held) == len(names) else None
+            for each in held:
+                os.close(each)
+        if fd is None:
+            raise _changed()
         opened = PluginDirectory(folder, fd, judged)
         try:
             info = os.fstat(fd)
@@ -652,6 +677,8 @@ class PluginHost:
         self._refused_dirs = {}
         # One verdict per directory per start: str(path) -> (st_dev, st_ino) judged, or None for a trusted absence.
         self._judged = {}
+        # The way each judged directory was reached by, for the one opener's walk: str(path) -> path text, or None.
+        self._ways = {}
         # Each judged directory opened once in this run: str(path) -> PluginDirectory, or None (absent). close() and
         # the host's collection close them.
         self._opened = {}
@@ -784,6 +811,7 @@ class PluginHost:
             with self._dirs_lock:
                 if refusal is None:
                     self._judged.setdefault(key, judged.get('identity'))
+                    self._ways.setdefault(key, judged.get('way'))
                     return None
                 known = self._refused_dirs.setdefault(key, (refusal.code, refusal.detail, refusal.repair))
         return PluginRefused(*known)
@@ -798,10 +826,10 @@ class PluginHost:
         with self._dirs_lock:
             if key in self._opened:
                 return self._opened[key]
-            identity = self._judged[key]
+            identity, way = self._judged[key], self._ways.get(key)
         try:
             opened = (None if identity is None else
-                      _read_owned(path, OPEN_DIRECTORY, judged=identity, within=self._holder(path)))
+                      _read_owned(path, OPEN_DIRECTORY, judged=identity, within=self._holder(path), way=way))
         except PluginRefused as exc:
             with self._dirs_lock:
                 known = self._refused_dirs.setdefault(key, (exc.code, exc.detail, exc.repair))
@@ -860,7 +888,8 @@ class PluginHost:
             signature = None if signature is None else signature.decode('ascii', 'replace').strip()
             # The label is for these manifest bytes. Any other digest is not this manifest's label.
             label = self._labels.get(hashlib.sha256(manifest).hexdigest())
-            loaded = self.loader.load(manifest, signature, artifact, registry_label=label, package_dir=source)
+            # The loader is handed the judged folder itself (its descriptor), never its path.
+            loaded = self.loader.load(manifest, signature, artifact, registry_label=label, package_dir=directory.fd)
         except (PluginRefused, Refused) as exc:
             findings = list(self.loader.last_findings) if isinstance(exc, Refused) else []
             record.update(code=exc.code, detail=exc.detail,

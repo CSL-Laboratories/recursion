@@ -34,6 +34,8 @@ from recursion_core.daemon import plugins
 from recursion_core.daemon.tests import plugin_fixture as fx
 from recursion_core.daemon.tests import test_plugin_read_guard as guard
 from recursion_core.plugin_security import canonical
+from recursion_core.plugin_security import loader as plugin_loader
+from recursion_core.plugin_security.tests.test_manifest_v1 import NOTES_SOURCE, v1
 from recursion_core.plugin_security.tests.support import FakeGilProbe
 
 # The builds of each race below. It becomes a row of the person's settings file (shipped default 300, the count of
@@ -771,6 +773,199 @@ class PluginWayTests(unittest.TestCase):
                 self.assertEqual(outcome(host), expected)
                 self.assertEqual(layout.ran(), sorted(n for n, (s, _, _) in expected.items() if s == 'loaded'))
                 self.assertEqual([line for line in lines if line.startswith(SENTENCE)], [])
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class PluginFolderByDescriptorTests(unittest.TestCase):
+    """No plugin folder, and no install directory, is opened by its whole path in a start: the host walks the way
+    from the root by descriptor, and the loader is handed the judged folder's descriptor. So a folder above that is
+    swapped for a link into a file system whose open never answers (a stand-in) is never entered."""
+
+    setUp, layout, start = PluginWayTests.setUp, PluginWayTests.layout, PluginWayTests.start
+
+    def package(self, inner):
+        """A signed version 1 package whose manifest lists files besides plugin.py, named by --plugin or inside the
+        install directory (the signature check is stood in, as test_plugins does): (root, config, package)."""
+        self.count += 1
+        root = self.tmp / ('signed-%d' % self.count)
+        config = root / 'config' / 'recursion'
+        config.mkdir(parents=True, mode=0o700)
+        raw = v1(fx.FAKE_DEVELOPER_KEY, source=fx.OPERATOR_SOURCE, plugin_id='fixture.operator', permissions=())
+        fx.write_install(config, trusted={'dev': fx.FAKE_DEVELOPER_KEY})
+        package = config / 'plugins' / 'fixture' if inner else root / 'own' / 'fixture'
+        fx.write_plugin(package, fx.OPERATOR_SOURCE, manifest=raw, signature='test signature')
+        (package / 'notes').mkdir(mode=0o700)
+        (package / 'notes' / '__init__.py').write_bytes(b'')
+        (package / 'notes' / 'index.py').write_bytes(NOTES_SOURCE)
+        return root, config, package
+
+    def signed_start(self, root, config, package, inner, opener=None, seam=None):
+        """A start with the signed package, bounded by PLUGIN_READ_GUARD_SECONDS: (host, every path opened)."""
+        box = {}
+
+        def run():
+            del _OPENED[:]
+            _RECORDING.set()
+            try:
+                box['host'] = plugins.PluginHost(config, root / 'state', plugin_dirs=[] if inner else [package],
+                                                 gil_probe=FakeGilProbe(), verification_available=lambda: True)
+            except Exception as exc:  # noqa: BLE001 - the case reports it
+                box['host'] = exc
+            finally:
+                _RECORDING.clear()
+                box['opened'] = list(_OPENED)
+
+        patches = [mock.patch.object(plugins, 'backend_available', return_value=True),
+                   mock.patch('recursion_core.plugin_security.manifest.verify', return_value=True)]
+        if opener is not None:
+            patches.append(mock.patch.object(os, 'open', opener))
+        if seam is not None:
+            patches.append(mock.patch.object(plugin_loader, '_package_file_present', seam))
+        for patcher in patches:
+            patcher.start()
+        try:
+            thread = threading.Thread(target=run, name='plugin-way-signed-start', daemon=True)
+            thread.start()
+            thread.join(guard.PLUGIN_READ_GUARD_SECONDS)
+            alive = thread.is_alive()
+        finally:
+            for patcher in reversed(patches):
+                patcher.stop()
+        self.assertFalse(alive, 'the start did not answer within %g s' % guard.PLUGIN_READ_GUARD_SECONDS)
+        host = box['host']
+        if isinstance(host, BaseException):
+            self.fail('an exception left the plugin host constructor: %s: %s' % (type(host).__name__, host))
+        self.addCleanup(host.close)
+        return host, box['opened']
+
+    def test_a_folder_above_swapped_at_the_hosts_open_is_never_entered(self):
+        """The folder above the install directory, or above a --plugin directory, is renamed away and a link put in
+        its place to a copy that lies on a file system whose open is never answered (a stand-in): just before the
+        host opens the directory, or right after the verdict on it. At the open the folder above is already held by
+        its descriptor, so the judged directory itself is opened and read; after the verdict the host's walk finds
+        a link where the way had a folder and refuses the directory as changed. The start answers within the bound
+        and nothing there is opened."""
+        for when in ('at the open', 'after the verdict'):
+            for which in ('the install directory', 'a --plugin directory'):
+                with self.subTest(when=when, directory=which):
+                    layout = self.layout()
+                    install = which == 'the install directory'
+                    target = layout.installed if install else layout.dirs[2]
+                    above = target.parent
+                    elsewhere = layout.root / 'elsewhere'
+                    shutil.copytree(above, elsewhere, symlinks=True)
+                    unanswered = _Unanswered(elsewhere)
+                    self.addCleanup(unanswered.release.set)
+                    real, done = plugins.plugin_directory_verdict, []
+
+                    def swap(above=above, elsewhere=elsewhere):
+                        os.rename(above, above.with_name(above.name + '.held'))
+                        os.symlink(elsewhere, above)
+
+                    def verdict(path, *args, target=target, swap=swap, done=done, real=real, **kwargs):
+                        got = real(path, *args, **kwargs)
+                        if not done and Path(path) == target:
+                            done.append(1)
+                            swap()
+                        return got
+
+                    if when == 'at the open':
+                        patchers = [PluginWayTests.swapped_at_open(self, target, swap, opener=unanswered)[0]]
+                    else:
+                        patchers = [mock.patch.object(plugins, 'plugin_directory_verdict', verdict),
+                                    mock.patch.object(os, 'open', unanswered)]
+                    try:
+                        for patcher in patchers:
+                            patcher.start()
+                        try:
+                            host, lines, _ = self.start(layout, dirs=None if install else [target])
+                        finally:
+                            for patcher in reversed(patchers):
+                                patcher.stop()
+                    finally:
+                        unanswered.release.set()
+                    self.assertTrue(above.with_name(above.name + '.held').is_dir(), 'the stand-in did not swap')
+                    self.assertEqual(unanswered.waited, [])
+                    record = next((r for r in host.records if r['source'] == str(target)), {})
+                    if when == 'at the open':
+                        self.assertEqual(outcome(host) if install else (record['state'], record['plugin_id']),
+                                         SOUND if install else ('loaded', 'way.grant'))
+                    else:
+                        self.assertEqual(layout.ran(), [])
+                        self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'))
+                        self.assertIn(plugins.CHANGED_WHILE_READ, record['detail'])
+
+    def test_a_way_through_a_link_and_a_dotdot_is_walked_as_the_verdict_found_it(self):
+        """A --plugin directory named through a link of your own, or with '..' in its path, is opened where the
+        verdict found it: '..' after a link steps back from the link's target, as the system reads it."""
+        layout = self.layout()
+        own = layout.base / 'own'
+        other = layout.base / 'other'
+        (other / 'x').mkdir(parents=True, mode=0o700)
+        os.chmod(other, 0o700)
+        os.symlink(own, layout.base / 'lnk')
+        os.symlink(other / 'x', own / 'tox')
+        cases = ((layout.base / 'lnk' / 'grant', ('loaded', 'way.grant')),
+                 (own / 'res' / '..' / 'grant', ('loaded', 'way.grant')),
+                 (own / 'tox' / '..' / 'grant', ('refused', None)))  # other/grant: there is nothing there
+        for path, expected in cases:
+            with self.subTest(path=str(path.relative_to(layout.base))):
+                layout.clear()
+                host, _, _ = self.start(layout, dirs=[path])
+                record, = [r for r in host.records if r['source'] == str(path)]
+                self.assertEqual((record['state'], record['plugin_id']), expected, record)
+                self.assertEqual(layout.ran(), ['grant'] if expected[0] == 'loaded' else [])
+
+    @staticmethod
+    def by_whole_path(opened, folders):
+        """The opens, by a whole path, of any of ``folders`` or of anything in them."""
+        return [p for p in opened for folder in folders if p == str(folder) or p.startswith(str(folder) + os.sep)]
+
+    def test_no_plugin_folder_or_install_directory_is_opened_by_its_whole_path_in_a_start(self):
+        for inner in (False, True):
+            with self.subTest(package='inside the install directory' if inner else 'named by --plugin'):
+                root, config, package = self.package(inner)
+                host, opened = self.signed_start(root, config, package, inner)
+                self.assertEqual([(r['state'], r.get('trust')) for r in host.records], [('loaded', 'signed')],
+                                 host.records)
+                self.assertEqual(self.by_whole_path(opened, [package, config / 'plugins']), [])
+            with self.subTest(plugins='four, unsigned, ' + ('inside the install directory' if inner else
+                                                            'named by --plugin')):
+                layout = self.layout(inner=inner)
+                host, _, opened = self.start(layout, dirs=[] if inner else None)
+                self.assertEqual(outcome(host), SOUND)
+                self.assertEqual(self.by_whole_path(opened, layout.dirs + [layout.installed]), [])
+
+    def test_a_folder_above_swapped_at_the_loaders_check_is_never_entered(self):
+        """Just before the loader looks for the listed files of a signed package, the folder above the package (the
+        install directory for a package inside it) is renamed away and a link put in its place to a copy that lies
+        on a file system whose open is never answered (a stand-in). The start answers within the bound, nothing
+        there is opened, and the package is loaded from the judged folder."""
+        for inner in (False, True):
+            with self.subTest(package='inside the install directory' if inner else 'named by --plugin'):
+                root, config, package = self.package(inner)
+                above = package.parent
+                elsewhere = root / 'elsewhere'
+                shutil.copytree(above, elsewhere, symlinks=True)
+                unanswered = _Unanswered(elsewhere)
+                self.addCleanup(unanswered.release.set)
+                real, done = plugin_loader._package_file_present, []
+
+                def seam(directory, path, above=above, elsewhere=elsewhere, done=done, real=real):
+                    if not done:
+                        done.append(1)
+                        os.rename(above, above.with_name(above.name + '.held'))
+                        os.symlink(elsewhere, above)
+                    return real(directory, path)
+
+                try:
+                    host, _ = self.signed_start(root, config, package, inner, opener=unanswered, seam=seam)
+                finally:
+                    unanswered.release.set()
+                self.assertEqual(done, [1], "the stand-in did not reach the loader's check")
+                self.assertEqual(unanswered.waited, [])
+                self.assertEqual([(r['state'], r.get('trust')) for r in host.records], [('loaded', 'signed')],
+                                 host.records)
 
 
 def race(kind, builds):

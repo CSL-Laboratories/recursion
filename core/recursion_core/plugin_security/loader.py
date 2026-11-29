@@ -104,7 +104,7 @@ _WALK_BY_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
 def _package_folder_present(directory: Path) -> bool:
     """True when the package folder itself is a folder, not a symbolic link."""
     try:
-        return stat.S_ISDIR(directory.lstat().st_mode)
+        return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
     except OSError:
         return False
 
@@ -139,7 +139,7 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
              | getattr(os, "O_NONBLOCK", 0))
     opened: list[int] = []
     try:
-        opened.append(os.open(directory, flags))
+        opened.append(os.dup(directory) if isinstance(directory, int) else os.open(directory, flags))  # held: a copy
         for part in parents:
             opened.append(os.open(part, flags, dir_fd=opened[-1]))
         return stat.S_ISREG(os.stat(name, dir_fd=opened[-1], follow_symlinks=False).st_mode)

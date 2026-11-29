@@ -85,6 +85,9 @@ class PluginReadGuardTests(unittest.TestCase):
 
         def recorded_open(path, *args, **kwargs):
             name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else repr(path)
+            fd = kwargs.get('dir_fd')
+            if fd is not None and not name.startswith('/'):  # a name opened in a folder: placed by that folder
+                name = os.path.join(os.readlink('/proc/self/fd/%d' % fd), name)
             self.opened.append(name)
             if self.swap is not None and name == self.swap[0]:
                 target, action = self.swap
@@ -506,9 +509,9 @@ class PluginReadGuardTests(unittest.TestCase):
             other = directory / 'other.json'
             other.write_bytes(manifest.replace(b'fixture.planted', b'fixture.swapped'))
             os.chmod(other, 0o600)
-            os.replace(other, target)  # the stand-in hands over the name opened; the entry is the judged folder's
+            os.replace(other, path)
 
-        self.swap = (target.name, replace)  # opened by its name in the judged folder
+        self.swap = (str(target), replace)
         host = self.host(config, True)
         record, = host.records
         self.assertEqual((record['code'], record['plugin_id']), ('plugin_file_untrusted', None))
@@ -519,11 +522,11 @@ class PluginReadGuardTests(unittest.TestCase):
         target = directory / 'manifest.json'
 
         def to_fifo(path):
-            os.unlink(target)  # the stand-in hands over the name opened; the entry is the judged folder's
-            os.mkfifo(target, 0o600)
-            self.fifos.append(target)
+            os.unlink(path)
+            os.mkfifo(path, 0o600)
+            self.fifos.append(path)
 
-        self.swap = (target.name, to_fifo)  # opened by its name in the judged folder
+        self.swap = (str(target), to_fifo)
         host = self.host(config, True)
         record, = host.records
         self.assertEqual(record['code'], 'plugin_file_untrusted')
@@ -550,18 +553,18 @@ class PluginReadGuardTests(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(self.bounded('the plugin rows', bare.route_records), [])
         install = empty / 'plugins' / 'install.json'
-        self.assertEqual([p for p in self.opened if p == install.name], [], 'no row, yet install.json was read')
+        self.assertEqual([p for p in self.opened if p == str(install)], [], 'no row, yet install.json was read')
 
         config, _, manifest = self.install()
         host = self.host(config, False)
         install = config / 'plugins' / 'install.json'
         for _ in range(3):
             self.assertTrue(self.row(host).endswith('; registry label: verified' + TAIL))
-        self.assertEqual(len([p for p in self.opened if p == install.name]), 1)
+        self.assertEqual(len([p for p in self.opened if p == str(install)]), 1)
         fx.write_install(config, grants=[], registry_labels={_digest(manifest): 'non_verified', '1' * 64: 'verified'})
         for _ in range(2):
             self.assertTrue(self.row(host).endswith('; registry label: non-verified' + TAIL))
-        self.assertEqual(len([p for p in self.opened if p == install.name]), 2)
+        self.assertEqual(len([p for p in self.opened if p == str(install)]), 2)
 
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)

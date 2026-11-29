@@ -26,7 +26,9 @@ child can take is its cap plus one chunk, whatever it writes. One deadline
 covers the read and the child's exit. On every way out of ``_run`` (a cap,
 the deadline, an error, an interrupt, and the normal end) the child's whole
 process group is killed, the child is reaped, and no member of the group may
-be left before ``_run`` returns or raises.
+be left before ``_run`` returns or raises. The end itself is finished whatever
+strikes while it runs: each of its steps is taken again until it is done or
+its wait is over, and what struck is raised after the end, as itself.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import time
 
 __all__ = ["SourceRefused", "fetch_plugin_source"]
@@ -69,6 +72,25 @@ _MAX_BLOB = 8 * 1024 * 1024  # git_source.max_blob_bytes: the plugin file
 _CHILD_DEADLINE_S = 30  # git_source.child_deadline_s: the read and the child's exit together
 _REAP_WAIT_S = 5  # git_source.reap_wait_s: the reap and the proof that the group is empty
 _REAP_POLL_S = 0.01  # git_source.reap_poll_s: the step of that proof
+# The largest value a figure may take, each with its reason. These are what the
+# platform can carry out, not choices of ours: past them a read or a wait of the
+# reader cannot be made at all, so a larger value is refused by its name.
+_LONGEST_WAIT_S = (2**31 - 1) // 1000  # the selector waits in milliseconds held in a C int
+_LARGEST_READ = 0x7FFFF000  # the most bytes Linux returns from one read
+_LARGEST_CAP = sys.maxsize - 2  # the reader asks one byte past a cap, and a blob's cap is its figure plus one
+_WAIT_REASON = "the longest wait the selector takes"
+_CAP_REASON = "the largest read that can be asked for, less the bytes the reader asks past a cap"
+# One rule per figure, read by _check_figures alone: the types it takes, its least
+# value, whether that least value itself is taken, its ceiling, and the ceiling's reason.
+_FIGURE_RULES = {
+    "read_chunk_bytes": ((int,), 1, True, _LARGEST_READ, "the most bytes Linux returns from one read"),
+    "max_listing_bytes": ((int,), 0, True, _LARGEST_CAP, _CAP_REASON),
+    "max_stderr_bytes": ((int,), 0, True, _LARGEST_CAP, _CAP_REASON),
+    "max_blob_bytes": ((int,), 0, True, _LARGEST_CAP, _CAP_REASON),
+    "child_deadline_s": ((int, float), 0, False, _LONGEST_WAIT_S, _WAIT_REASON),
+    "reap_wait_s": ((int, float), 0, True, _LONGEST_WAIT_S, _WAIT_REASON),
+    "reap_poll_s": ((int, float), 0, False, _LONGEST_WAIT_S, _WAIT_REASON),
+}
 # Values still to settle: whether a person should set them is open.
 _MAX_SYMLINK_TARGET = 4096  # the bytes of a symbolic link's target that are read
 _MAX_PATH_CHARS = 512  # the characters of the plugin file's path
@@ -89,33 +111,36 @@ class SourceRefused(Exception):
 
 
 class _Figures:
-    """The figures of one fetch, and whether a git child's end was left unproven."""
+    """The figures of one fetch, and how many of its git children's ends are still open.
 
-    __slots__ = ("read_chunk_bytes", "max_listing_bytes", "max_stderr_bytes", "max_blob_bytes",
-                 "child_deadline_s", "reap_wait_s", "reap_poll_s", "unended")
+    An end is open from just before a child is started until its group is proven empty;
+    a scratch is removed only when no end is open.
+    """
+
+    __slots__ = (*_FIGURE_RULES, "open_ends")
 
     def __init__(self, read_chunk_bytes, max_listing_bytes, max_stderr_bytes, max_blob_bytes,
                  child_deadline_s, reap_wait_s, reap_poll_s) -> None:
-        self.read_chunk_bytes = _whole("read_chunk_bytes", read_chunk_bytes, 1)
-        self.max_listing_bytes = _whole("max_listing_bytes", max_listing_bytes, 0)
-        self.max_stderr_bytes = _whole("max_stderr_bytes", max_stderr_bytes, 0)
-        self.max_blob_bytes = _whole("max_blob_bytes", max_blob_bytes, 0)
-        self.child_deadline_s = _seconds("child_deadline_s", child_deadline_s)
-        self.reap_wait_s = _seconds("reap_wait_s", reap_wait_s)
-        self.reap_poll_s = _seconds("reap_poll_s", reap_poll_s)
-        self.unended = None
+        values = dict(zip(_FIGURE_RULES, (read_chunk_bytes, max_listing_bytes, max_stderr_bytes,
+                                          max_blob_bytes, child_deadline_s, reap_wait_s, reap_poll_s)))
+        _check_figures(values)
+        for name, value in values.items():
+            setattr(self, name, value)
+        self.open_ends = 0
 
 
-def _whole(name: str, value: object, least: int) -> int:
-    if type(value) is not int or value < least:
-        raise ValueError(f"git_source.{name} must be a whole number of {least} or more, not {value!r}")
-    return value
-
-
-def _seconds(name: str, value: object) -> float:
-    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"git_source.{name} must be a number of seconds, 0 or more, not {value!r}")
-    return value
+def _check_figures(values: dict) -> None:
+    """Judge every figure of the reader by its rule, before any child starts. Refuse by name."""
+    for name, (kinds, least, least_taken, most, why) in _FIGURE_RULES.items():
+        value = values[name]
+        if (type(value) in kinds and (type(value) is int or math.isfinite(value))
+                and (value >= least if least_taken else value > least) and value <= most):
+            continue
+        unit = "a whole number" if kinds == (int,) else "a number of seconds"
+        floor = f"{least} or more" if least_taken else f"more than {least}"
+        raise ValueError(
+            f"git_source.{name} must be {unit}, {floor} and at most {most} ({why}), not {value!r}. "
+            "Set it to such a value, or leave it out for its shipped default.")
 
 
 _FIGURES: contextvars.ContextVar = contextvars.ContextVar("git_source_figures", default=None)
@@ -162,7 +187,7 @@ def fetch_plugin_source(repository: str, commit: str, path: str, *, expected_sha
             fetched = True
         finally:
             # A scratch where a git process may still run is kept, never removed.
-            if figures.unended is None:
+            if figures.open_ends == 0:
                 # A removal that fails while a refusal is being raised never replaces it.
                 try:
                     _remove_tree(scratch)
@@ -264,18 +289,23 @@ def _run(args: list[str], scratch: Path, *, cwd: Path | None = None, limit: int 
     """Start one git child, read it through the capped reader, end its group on every way out.
 
     ``limit`` caps stdout (the listing cap when None); stderr has its own cap.
+    The child's end counts as open from just before it is started until its group
+    is proven empty, so whatever stops the end on its way, the scratch is kept.
     """
     figures = _figures()
     if limit is None:
         limit = figures.max_listing_bytes
-    try:
-        proc = subprocess.Popen(
-            args, cwd=str(cwd or scratch / "repo"), env=_env(scratch), stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    except OSError:
-        raise SourceRefused("source_unavailable") from None
+    figures.open_ends += 1
+    proc = None
     in_flight = None
     try:
+        try:
+            proc = subprocess.Popen(
+                args, cwd=str(cwd or scratch / "repo"), env=_env(scratch), stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        except OSError:
+            figures.open_ends -= 1  # no child was started
+            raise SourceRefused("source_unavailable") from None
         deadline = time.monotonic() + figures.child_deadline_s
         try:
             out = _read_capped(proc, limit, figures.max_stderr_bytes, deadline, figures.read_chunk_bytes)
@@ -286,11 +316,22 @@ def _run(args: list[str], scratch: Path, *, cwd: Path | None = None, limit: int 
         in_flight = exc
         raise
     finally:
-        if not _end_group(proc, figures.reap_wait_s, figures.reap_poll_s):
-            figures.unended = scratch
-            # An interrupt, an exit and a MemoryError go on as themselves; the scratch is still kept.
-            if in_flight is None or (isinstance(in_flight, Exception) and not isinstance(in_flight, MemoryError)):
-                raise _unended(proc.pid, scratch) from in_flight
+        if proc is not None:
+            proven, struck = _end_group(proc, figures)
+            # What leaves: the exception in flight; one that struck during the end when none
+            # was, or when it is an interrupt, an exit or a MemoryError and the one in flight
+            # is not (an interrupt is never lost).
+            leaving = in_flight
+            if struck is not None and (leaving is None or (_goes_on(struck) and not _goes_on(leaving))):
+                leaving = struck
+            if not proven:
+                if leaving is None or not _goes_on(leaving):
+                    raise _unended(proc.pid, scratch) from leaving
+                # An interrupt, an exit and a MemoryError go on as themselves, carrying the words;
+                # the scratch is kept.
+                _add_words(leaving, _unended(proc.pid, scratch).detail)
+            if leaving is not in_flight:
+                raise leaving
     if proc.returncode != 0:
         raise SourceRefused("source_unavailable")
     return out
@@ -362,38 +403,103 @@ def _wait_exit_unreaped(proc: subprocess.Popen, deadline: float, poll: float) ->
         time.sleep(min(poll, left))
 
 
-def _end_group(proc: subprocess.Popen, reap_wait_s: float, poll: float) -> bool:
-    """Kill the child's session, reap the child, and prove no member is left. True when proven.
+def _goes_on(exc: BaseException | None) -> bool:
+    """An interrupt, an exit and a MemoryError go on as themselves; never made a refusal."""
+    return exc is not None and (not isinstance(exc, Exception) or isinstance(exc, MemoryError))
 
-    An interrupt that comes meanwhile waits until the end is proven or the wait is over.
-    """
-    mask = getattr(signal, "pthread_sigmask", None)
-    blocked = mask(signal.SIG_BLOCK, {signal.SIGINT}) if mask is not None else None
-    try:
+
+def _add_words(exc: BaseException, words: str) -> None:
+    """Give an exception that goes on the words a person needs; a failure to add them is not one."""
+    note = getattr(exc, "add_note", None)
+    if note is not None:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass  # A group that is gone is not an error; the proof below decides.
-        end = time.monotonic() + reap_wait_s
-        try:
-            proc.wait(timeout=reap_wait_s)
-        except (subprocess.TimeoutExpired, OSError):
+            note(words)
+        except Exception:
             pass
-        for stream in (proc.stdout, proc.stderr):
+
+
+class _Struck:
+    """The first exception that struck while a group was being ended."""
+
+    __slots__ = ("first",)
+
+    def __init__(self) -> None:
+        self.first = None
+
+    def take(self, step, *args, end: float) -> tuple:
+        """Take ``step`` until it is done or ``end`` is past. Keep the first exception; let none out."""
+        while True:
             try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
-        while not _group_gone(proc.pid):
+                return True, step(*args)
+            except BaseException as exc:  # every exit: kept for the caller, and the step taken again
+                if self.first is None:
+                    self.first = exc
+                if time.monotonic() >= end:
+                    return False, None
+
+
+def _end_group(proc: subprocess.Popen, figures: _Figures) -> tuple:
+    """Kill the child's session, reap the child, and prove no member is left.
+
+    Returns whether the end was proven, and the first exception that struck while it
+    ran (None when none did); the caller raises it after the end. Each step is taken
+    again until it is done or ``reap_wait_s`` is over, whatever strikes. The child's
+    end stops counting as open in ``figures`` only once its group is proven empty,
+    before the signal mask is restored. SIGINT is held meanwhile in this thread, so in a
+    process of one thread an interrupt arrives at the restore, after the proof.
+    """
+    struck = _Struck()
+    end = time.monotonic() + figures.reap_wait_s
+    pgid = proc.pid
+    mask = getattr(signal, "pthread_sigmask", None)
+    held = False
+    if mask is not None:
+        read, before = struck.take(mask, signal.SIG_BLOCK, (), end=end)
+        if read:
+            held = struck.take(mask, signal.SIG_BLOCK, {signal.SIGINT}, end=end)[0]
+    proven = False
+    try:
+        struck.take(_kill_group, pgid, end=end)
+        struck.take(_reap, proc, end, end=end)
+        struck.take(_close_pipes, proc, end=end)
+        while True:
+            struck.take(proc.poll, end=end)
+            done, gone = struck.take(_group_gone, pgid, end=end)
+            if done and gone:
+                figures.open_ends -= 1
+                proven = True
+                break
             left = end - time.monotonic()
             if left <= 0:
-                return False
-            time.sleep(min(poll, left))
-        return True
+                break
+            struck.take(time.sleep, min(figures.reap_poll_s, left), end=end)
     finally:
-        if blocked is not None:
-            mask(signal.SIG_SETMASK, blocked)
+        if held:
+            struck.take(mask, signal.SIG_SETMASK, before, end=end)
+    return proven, struck.first
+
+
+def _kill_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass  # A group that is gone is not an error; the proof decides.
+
+
+def _reap(proc: subprocess.Popen, end: float) -> None:
+    try:
+        proc.wait(timeout=max(0.0, end - time.monotonic()))
+    except (subprocess.TimeoutExpired, OSError):
+        pass  # The proof decides.
+
+
+def _close_pipes(proc: subprocess.Popen) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def _group_gone(pgid: int) -> bool:

@@ -1273,6 +1273,29 @@ class StrictAreaTests(unittest.TestCase):
         self.assertEqual(str(raised.exception), f"gate failed: {rel} (exit 3)")
         self.assertEqual(printed.getvalue(), f"RUN {rel}\n")
 
+    def test_k1_the_gate_runs_a_script_outside_every_area_by_its_own_entry_point(self) -> None:
+        rel = "tools/test_own_entry.py"
+        areas = (self.area("core/area_892/tests/"),)
+        files = {
+            self.AREA_FILE: self.ONE_RUN_ONE_SKIPPED,
+            rel: (
+                "import unittest\n"
+                "class Passes(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        pass\n"
+                'if __name__ == "__main__":\n'
+                "    raise SystemExit(3)\n"
+            ),
+        }
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate(files, areas)
+        words, _, printed = str(raised.exception).partition("\n--- printed ---\n")
+        self.assertEqual(words, f"gate failed: {rel} (exit 3)")
+        lines = printed.splitlines()
+        self.assertIn(f"RUN unittest {self.AREA_FILE} (counted: STRICT area)", lines)
+        self.assertEqual([line for line in lines if rel in line], [f"RUN {rel}"])
+        self.assertNotIn("CI_GATE_PASS", printed)
+
     def test_k1_the_could_not_count_words_name_the_file_and_its_exit_each_in_its_place(self) -> None:
         rel = "core/area_892/tests/test_script.py"
         write(self.repo / rel, 'if __name__ == "__main__":\n    assert 1 + 1 == 2\n')

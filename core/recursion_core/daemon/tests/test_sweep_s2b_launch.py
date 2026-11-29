@@ -5,6 +5,7 @@ The assertions describe the intended behavior and intentionally fail on 7cde3ec3
 No real settings, credentials, provider, logind or systemd manager are used.
 """
 import builtins
+import errno
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,24 @@ class S2bRegressions(unittest.TestCase):
         os.chmod(directory, 0)
         self.addCleanup(os.chmod, directory, 0o700)
         # Establish the premise with lstat; lexists suppresses this same error.
+        try:
+            os.lstat(path)
+        except PermissionError:
+            return uid
+        # The runner's credentials bypass directory modes (root keeps DAC override),
+        # so the kernel cannot deny this search. A stand-in lstat denies it for this
+        # one directory instead, and the probe under test still meets EACCES.
+        outer_lstat = os.lstat
+
+        def denying_lstat(target, *args, **kwargs):
+            where = Path(target)
+            if where == directory or directory in where.parents:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+            return outer_lstat(target, *args, **kwargs)
+
+        denial = patch('os.lstat', denying_lstat)
+        denial.start()
+        self.addCleanup(denial.stop)
         with self.assertRaises(PermissionError):
             os.lstat(path)
         return uid
@@ -109,6 +128,32 @@ class S2bRegressions(unittest.TestCase):
         with self.assertRaises(engine_user.SessionLaunchRefused):
             engine_user.refuse_session_launch(['systemd-run', '-qpPAMName=login', '--', '/bin/true'])
         engine_user.refuse_session_launch(['/opt/engine/bin/claude', '--print'])
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), 'Linux launcher witnesses')
+class S2bRunnerWithoutModeDenial(unittest.TestCase):
+    """The f01 probes must still run where directory modes deny nothing (root keeps DAC override)."""
+
+    def test_f01_probes_run_when_the_runner_bypasses_directory_modes(self):
+        real_lstat = os.lstat
+        spare = tempfile.gettempdir()
+
+        def bypassing_lstat(path, *args, **kwargs):
+            # A stand-in for a privileged runner: a mode of 0 does not deny the search.
+            try:
+                return real_lstat(path, *args, **kwargs)
+            except PermissionError:
+                return real_lstat(spare)
+
+        names = ('test_f01_manager_socket_eacces_is_not_absence',
+                 'test_f01_bus_eacces_is_not_absence')
+        suite = unittest.TestSuite(S2bRegressions(name) for name in names)
+        result = unittest.TestResult()
+        with patch('os.lstat', bypassing_lstat):
+            suite.run(result)
+        self.assertEqual(result.testsRun, 2)
+        self.assertEqual([str(test) for test, _ in result.failures + result.errors], [])
+        self.assertEqual(result.skipped, [])
 
 
 if __name__ == '__main__':

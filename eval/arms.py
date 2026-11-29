@@ -527,18 +527,18 @@ class DirectArm(Arm):
         # The same admission a run of the product passes: the stand-in is the one unmetered engine.
         adm = admission_module()
         gate = self.admission if self.admission is not None else adm.Admission(adm.settings_mod.load(os.environ))
+        ask = adm.Ask(run_id=f"eval-{task.id}-{trial_index}", road="eval_direct", engine=self.engine,
+                      model=self.model or "", connection=self.route or self.engine, tenant=EVAL_TENANT,
+                      metered=self.engine != "standin", attempt=trial_index)
         try:
-            answer = gate.admit(adm.Ask(run_id=f"eval-{task.id}-{trial_index}", road="eval_direct",
-                                        engine=self.engine, model=self.model or "",
-                                        connection=self.route or self.engine, tenant=EVAL_TENANT,
-                                        metered=self.engine != "standin", attempt=trial_index))
+            answer = gate.admit(ask)
         except Exception as exc:  # noqa: BLE001 - an admission that raises admits nothing
             answer = exc
-        answer = adm.read_answer(answer)  # admitted only with the function's own token
+        answer = adm.read_answer(answer, ask)  # admitted only with the token the function made for this ask
         if answer["admitted"] is not True:
             raise ArmRefused(f"direct arm ({self.engine}): {answer['code']}: {answer['reason']}")
         with adm.scope(answer):
-            adm.require_admitted("eval_direct")
+            adm.require_admitted("eval_direct", run_id=ask.run_id)
             done = run_process(self.argv(), cwd=work, env=env, stdin=message.encode("utf-8"),
                                timeout_s=task.timeout_s)
         parsed = parse_stream_json(done["stdout"], cost_basis=self.cost_basis)

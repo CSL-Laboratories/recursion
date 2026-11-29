@@ -203,6 +203,12 @@ class EvalArmTokenTests(unittest.TestCase):
         starts, raised = eval_arm(Answers({"admitted": True, "token": bare, "code": None, "reason": "", "by": "core"}))
         self.assertEqual(starts, 0, raised)
 
+    def test_another_eval_runs_answer_is_refused_and_starts_nothing(self):
+        gate = adm.Admission(ADMITTING)
+        starts, raised = eval_arm(Answers(lambda ask: gate.admit(dataclasses.replace(ask, run_id="eval-t-2"))))
+        self.assertEqual(starts, 0, raised)
+        self.assertIn(": admission_missing: ", raised)
+
 
 if __name__ == "__main__":
     unittest.main()

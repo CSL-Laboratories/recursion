@@ -37,9 +37,11 @@ any way (test names or a -k pattern after the command) prints NOT PROVEN, says h
 tests did not run and names a scenario that did not run; it exits with status 0 when every test it ran
 passed, and with status 1 when a test failed or no test ran.
 Where the daemon cannot run (any platform but Linux CPython) the file runs neither scenario: it prints NOT PROVEN
-with the platform's name and exits with the status of the tests that ran, so that a run on Windows or macOS
-passes while its words say that nothing was proven there. The tests of the whole-suite audit, which tells a
-process by /proc, run only on Linux.
+with the platform's name and exits with the status of the tests that ran, while its words say that nothing was
+proven there. The tests of the whole-suite audit, which tells a process by /proc, run only on Linux. The test of
+the routes past the hook asks the platform for what it needs (a call of the C library by ctypes.CDLL(None) and
+stand-in programs that start with #!/bin/sh): where the platform cannot give them, as Windows cannot, it is skipped
+with that reason, and the words of the run name it as not proven on this platform.
 Run so, it runs nothing when the static scan finds a file or folder under core/ that the interpreter may
 import in place of a module (it prints NOT PROVEN and names it): the tests folder is not scanned, and the
 interpreter puts it first on the import path of a script, so it is taken off that path before anything
@@ -250,6 +252,37 @@ def _hooked_child(code: str, events_path: Path, tmp: Path):
     return run
 
 
+# Tests that ask this platform for what they need, by name, each with why this platform cannot give it ("" where it
+# can). A test skipped for that reason is named in the words of a run as not proven on this platform, never as proven.
+PLATFORM_NEEDS = {}
+
+
+def _what_the_routes_test_lacks(platform=None, os_name=None, shell="/bin/sh"):
+    """Why this platform cannot give what the test of the routes past the hook needs, or "" where it can. That test runs
+    a call of the C library by ctypes.CDLL(None), which only a POSIX system loads by no name (CPython's ctypes on
+    Windows refuses None: a TypeError on 3.12), and stand-ins that start with #!/bin/sh, which only a POSIX system with
+    that shell starts. Read from the platform's names, without loading ctypes in this process."""
+    platform = sys.platform if platform is None else platform
+    os_name = os.name if os_name is None else os_name
+    if platform == "win32" or os_name != "posix":
+        return (f"this platform ({platform}, os.name {os_name}) cannot give what it needs: a call of the C library by "
+                "ctypes.CDLL(None) and stand-in programs that start with #!/bin/sh, which only a POSIX system gives. "
+                "To prove the routes past the hook, run this file on Linux")
+    if not os.access(shell, os.X_OK):
+        return (f"this platform has no {shell} to start the stand-in programs that start with #!/bin/sh (the test also "
+                "runs a call of the C library by ctypes.CDLL(None)). To prove the routes past the hook, run this file on "
+                "Linux")
+    return ""
+
+
+def _asks_the_platform(lacks):
+    """Skip the test where this platform cannot give what it needs, with that reason, and name it in PLATFORM_NEEDS."""
+    def mark(test):
+        PLATFORM_NEEDS[test.__qualname__] = lacks
+        return unittest.skipIf(bool(lacks), "not proven on this platform: " + lacks)(test)
+    return mark
+
+
 class JudgeTests(unittest.TestCase):
     """The judge is itself held: each kind of reach it must refuse is refused."""
 
@@ -280,6 +313,7 @@ class JudgeTests(unittest.TestCase):
                                 ["subprocess.Popen", [standin, ["systemctl"], None, {"PATH": "/usr/bin"}]]],
                                tmp=tmp, allowed_programs=(standin,)), [])
 
+    @_asks_the_platform(_what_the_routes_test_lacks())
     def test_the_routes_past_the_hook_are_seen_or_refused(self):
         # Each route runs for real in a small Python program of the test, under the same hook; nothing in it
         # reaches beyond this machine (a socket pair, a call of the C library's getpid, a program by path).
@@ -2010,6 +2044,31 @@ class ProofWordsTests(unittest.TestCase):
         self.assertEqual(_status(ran(False, 79), False, False, here=False), 1)
         self.assertEqual(_status(ran(True, 0), False, False, here=False), 1)
 
+    def test_the_routes_test_asks_this_platform_for_what_it_needs(self):
+        # The test of the routes past the hook runs a call of the C library by ctypes.CDLL(None) and stand-ins that
+        # start with #!/bin/sh: where this platform cannot give them it is skipped with that reason, and the words
+        # name it as not proven on this platform, never as proven.
+        routes = "JudgeTests.test_the_routes_past_the_hook_are_seen_or_refused"
+        self.assertIn(routes, PLATFORM_NEEDS)
+        self.assertEqual(PLATFORM_NEEDS[routes], _what_the_routes_test_lacks())
+        for platform, os_name in (("win32", "nt"), ("win32", "posix"), ("linux", "nt")):
+            with self.subTest(platform=platform, os_name=os_name):
+                lacks = _what_the_routes_test_lacks(platform, os_name)
+                self.assertIn("ctypes.CDLL(None)", lacks)
+                self.assertIn("#!/bin/sh", lacks)
+                self.assertIn(platform, lacks)
+        self.assertEqual(_what_the_routes_test_lacks("linux", "posix", sys.executable), "")
+        no_shell = str(Path(tempfile.gettempdir()) / "no-such-shell-never-made")
+        self.assertIn(no_shell, _what_the_routes_test_lacks("linux", "posix", no_shell))
+        both = [name for _label, name in SCENARIOS]
+        for here in (True, False):
+            with self.subTest(here=here):
+                proven, words = _proof(self._fake(passed=both, ran=[routes], skipped=[routes]), whole=both, here=here)
+                self.assertFalse(proven, words)
+                self.assertIn("Not proven on this platform: " + routes, words)
+                proven, words = _proof(self._fake(passed=both + [routes]), whole=both + [routes], here=here)
+                self.assertNotIn("Not proven on this platform", words)
+
     def test_the_two_scenarios_are_tests_of_this_file(self):
         for _label, name in SCENARIOS:
             with self.subTest(name=name):
@@ -2298,13 +2357,24 @@ def _proof(result, whole=None, here=True):
     """(proven, words): PROVEN only when every test of this file (``whole``, read from the file when not given)
     ran and passed in this very run, the two scenarios among them, read by name from the result and not from
     what the run was asked to select. Where the daemon cannot run (``here`` false: the report passes
-    DAEMON_RUNS_HERE) it is never PROVEN, and the words say first that this platform runs neither scenario."""
+    DAEMON_RUNS_HERE) it is never PROVEN, and the words say first that this platform runs neither scenario. A test
+    skipped because this platform cannot give what it needs (PLATFORM_NEEDS) is named as not proven on this platform,
+    and a run with one is never PROVEN."""
     proven, words = _proof_where_the_daemon_runs(result, whole)
+    lacking = _not_proven_on_this_platform(result)
     if here:
-        return proven, words
+        return proven and not lacking, words + lacking
     head = "NOT PROVEN (run-time):"
     rest = words[len(head):].strip() if words.startswith(head) else ""
-    return False, _platform_words() + (" " + rest if rest else "")
+    return False, _platform_words() + (" " + rest if rest else "") + lacking
+
+
+def _not_proven_on_this_platform(result):
+    """The words for the tests of PLATFORM_NEEDS that were skipped in this run, each with why ("" when none was)."""
+    skipped = getattr(result, "skipped_names", set())
+    named = [f"{name} ({PLATFORM_NEEDS[name]})" if PLATFORM_NEEDS[name] else name
+             for name in sorted(PLATFORM_NEEDS) if name in skipped]
+    return (" Not proven on this platform: " + "; ".join(named) + ".") if named else ""
 
 
 def _proof_where_the_daemon_runs(result, whole=None):

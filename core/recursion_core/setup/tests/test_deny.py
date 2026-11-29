@@ -14,6 +14,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from recursion_core.setup import deny
 
@@ -206,6 +207,45 @@ class DenyPathKindTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as caught:
                     deny.is_denied(value, self.home)
                 self.assertIn(type(value).__name__, str(caught.exception))
+
+
+class DenyWideFormTests(unittest.TestCase):
+    """The identity of a folder on the path's way, and the real name of each denied entry."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = os.path.realpath(folder.name)
+        self.home = os.path.join(self.base, "home")
+        os.mkdir(self.home, 0o700)
+
+    def test_a_denied_folder_reached_by_a_second_name_is_denied_by_its_identity(self):
+        # A bind mount gives a folder a second name that os.path.realpath cannot see. A stand-in
+        # for os.stat gives one folder made here the identity of the denied folder ~/.pi.
+        store = os.path.join(self.home, ".pi")
+        self.assertIn(store, deny.denied_paths(self.home))
+        os.makedirs(os.path.join(store, "agent"))
+        mirror = os.path.join(self.home, "mirror")
+        os.makedirs(os.path.join(mirror, "agent"))
+        path = os.path.join(mirror, "agent", "auth.json")
+        self.assertFalse(deny.is_denied(path, self.home))
+        real_stat = os.stat
+
+        def stat(target, *args, **kwargs):
+            if target == mirror:
+                return real_stat(store, *args, **kwargs)
+            return real_stat(target, *args, **kwargs)
+
+        with mock.patch.object(deny.os, "stat", stat):
+            self.assertTrue(deny.is_denied(path, self.home))
+
+    def test_a_home_given_by_a_link_denies_the_real_name_of_a_file_that_is_not_there(self):
+        link = os.path.join(self.base, "home-link")
+        os.symlink(self.home, link)
+        secret = os.path.join(self.home, ".claude", ".credentials.json")
+        self.assertFalse(os.path.lexists(secret))
+        self.assertIn(os.path.join(link, ".claude", ".credentials.json"), deny.denied_paths(link))
+        self.assertTrue(deny.is_denied(secret, link))
 
 
 if __name__ == "__main__":

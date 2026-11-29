@@ -354,6 +354,9 @@ class EachStepIsWrittenDown(unittest.TestCase):
     def test_the_manifests_newest_entry_is_the_number_its_file_carries(self):
         self.assert_newest_entry_is_the_files_number("manifest.v1.json")
 
+    def test_the_host_channels_newest_entry_is_its_number_and_speaks_of_its_own_step_only(self):
+        self.assert_newest_entry_is_the_files_number("host.v1.json")
+
 
 if __name__ == "__main__":
     unittest.main()

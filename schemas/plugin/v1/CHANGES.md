@@ -20,10 +20,9 @@ now refused `permission_reserved`; a validator refuses it at the same place as b
 '/permissions/N'). A consumer that holds this file to `1.0-draft.2` now reads `1.0-draft.4`. Nothing else a
 validator or the parser answers changes.
 
-## `host.v1.json` is `1.0-draft.6` (2026-11-28)
+## `host.v1.json` is `1.0-draft.9` (2026-11-28)
 
-Names only: no message, field or code changed. The draft numbers 4 and 5 are each written already in another
-open change of this file, so this step takes 6, the first number no change holds. The reserved call names a
+Names only: no message, field or code changed. The reserved call names a
 plugin's host sends to the daemon grow, appended in this order: `run.input`, `unit.stop`, `event.append`,
 `engine.register`, `routine.propose`, `occurrence.report`, `process.start`, `process.run`. Each is refused
 `call_reserved` with the words 'reserved; not available in this release' before any other check of the name,

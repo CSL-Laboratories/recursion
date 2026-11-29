@@ -692,8 +692,13 @@ names = ["ArgumentParser", "Namespace"]
 
 [[module]]
 name = "base64"
-reason = "Encodes bytes as text (a token made on this machine, data embedded in the browser view's own page)."
-names = ["b64encode", "urlsafe_b64encode"]
+reason = "Encodes bytes as text (a token made on this machine, data embedded in the browser view's own page). b64decode, in core/recursion_core/plugin_security/host_channel.py: DaemonEnd.receive decodes the bytes_b64 field of a message the plugin host sent, and _is_bytes checks that a field is valid base64, both on bytes in memory, so it reaches no network."
+names = ["b64decode", "b64encode", "urlsafe_b64encode"]
+
+[[module]]
+name = "binascii"
+reason = "The exception class of a base64 decode. Its import and Error, in core/recursion_core/plugin_security/host_channel.py: _is_bytes catches binascii.Error when a field is not valid base64; an exception class reaches no network."
+names = ["Error"]
 
 [[module]]
 name = "calendar"
@@ -749,6 +754,11 @@ names = ["asdict", "dataclass", "field", "replace"]
 name = "datetime"
 reason = "Dates and times in records and an engine's reset time."
 names = ["datetime", "timedelta", "timezone"]
+
+[[module]]
+name = "difflib"
+reason = "Compares strings for a hint. Its import and get_close_matches, in core/recursion_core/settings.py: load names the declared setting closest to an unknown key of the person's settings file in a did-you-mean hint, comparing text in memory and applying nothing, so it reaches no network."
+names = ["get_close_matches"]
 
 [[module]]
 name = "errno"
@@ -847,8 +857,8 @@ names = ["Real"]
 
 [[module]]
 name = "os"
-reason = "Files, descriptors, the environment and the process; its program starts each have a [[reach]] row."
-names = ["O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK", "O_RDONLY", "O_RDWR", "O_TRUNC", "O_WRONLY", "PathLike", "X_OK", "access", "chmod", "close", "defpath", "dup", "environ", "execve", "fchmod", "fdopen", "fsencode", "fspath", "fstat", "fsync", "geteuid", "getpid", "getuid", "kill", "link", "listdir", "lstat", "mkdir", "mkfifo", "name", "open", "pathsep", "pidfd_open", "pipe2", "read", "readlink", "rename", "replace", "rmdir", "sep", "stat", "stat_result", "terminal_size", "umask", "unlink", "walk", "write"]
+reason = "Files, descriptors, the environment and the process; its program starts each have a [[reach]] row. fsdecode, in core/recursion_core/daemon/plugins.py: _repair decodes a plugin folder's path to text for the advice it shows, a conversion of a string with no I/O, so it reaches no network. supports_dir_fd, in core/recursion_core/plugin_security/loader.py: the module value _WALK_BY_FD asks whether os.open and os.stat are in this set of the platform, a test of membership with no I/O, so it reaches no network. supports_follow_symlinks, in core/recursion_core/plugin_security/loader.py: the module value _WALK_BY_FD asks whether os.stat is in this set of the platform, a test of membership with no I/O, so it reaches no network."
+names = ["O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOCTTY", "O_NOFOLLOW", "O_NONBLOCK", "O_RDONLY", "O_RDWR", "O_TRUNC", "O_WRONLY", "PathLike", "X_OK", "access", "chmod", "close", "defpath", "dup", "environ", "execve", "fchmod", "fdopen", "fsdecode", "fsencode", "fspath", "fstat", "fsync", "geteuid", "getpid", "getuid", "kill", "link", "listdir", "lstat", "mkdir", "mkfifo", "name", "open", "pathsep", "pidfd_open", "pipe2", "read", "readlink", "rename", "replace", "rmdir", "sep", "stat", "stat_result", "supports_dir_fd", "supports_follow_symlinks", "terminal_size", "umask", "unlink", "walk", "write"]
 
 [[module]]
 name = "os.path"
@@ -887,8 +897,8 @@ names = ["POLLHUP", "POLLIN", "poll", "select"]
 
 [[module]]
 name = "shlex"
-reason = "Splits and quotes a command line the person typed."
-names = ["split"]
+reason = "Splits and quotes a command line the person typed. quote, in core/recursion_core/daemon/plugins.py: _repair quotes a plugin folder's path into the chmod hint it shows, quoting of a string only, so it reaches no network."
+names = ["quote", "split"]
 
 [[module]]
 name = "shutil"
@@ -917,8 +927,8 @@ names = ["Connection", "DatabaseError", "Error", "IntegrityError", "SQLITE_CREAT
 
 [[module]]
 name = "stat"
-reason = "File modes and ownership checks."
-names = ["S_IMODE", "S_ISDIR", "S_ISLNK", "S_ISREG", "S_ISSOCK", "S_ISVTX"]
+reason = "File modes and ownership checks. S_ISBLK, in core/recursion_core/daemon/plugins.py: the module table _KINDS turns the mode an lstat gave into the words 'a block device' that name a refused plugin file, a test of a number with no I/O, so it reaches no network. S_ISCHR, in the same table _KINDS of core/recursion_core/daemon/plugins.py: the words 'a character device', a test of a number with no I/O, so it reaches no network. S_ISFIFO, in the same table _KINDS of core/recursion_core/daemon/plugins.py: the words 'a FIFO (named pipe)', a test of a number with no I/O, so it reaches no network."
+names = ["S_IMODE", "S_ISBLK", "S_ISCHR", "S_ISDIR", "S_ISFIFO", "S_ISLNK", "S_ISREG", "S_ISSOCK", "S_ISVTX"]
 
 [[module]]
 name = "struct"
@@ -982,8 +992,8 @@ names = ["GetSetDescriptorType", "MappingProxyType", "MemberDescriptorType", "Mo
 
 [[module]]
 name = "typing"
-reason = "Annotations."
-names = ["Any", "Callable", "ContextManager", "Iterator", "NamedTuple", "Protocol", "TextIO"]
+reason = "Annotations. Mapping, in core/recursion_core/plugin_security/host_channel.py: a type name in the annotations of the module, so it reaches no network."
+names = ["Any", "Callable", "ContextManager", "Iterator", "Mapping", "NamedTuple", "Protocol", "TextIO"]
 
 [[module]]
 name = "unicodedata"

@@ -28,10 +28,14 @@ A row that is not a value (a wrong type, a number that is not finite or is past 
 text that is not one of its choices) is named in ``notes()`` and the safe value is in force: for
 ``admission.without_quota_check`` that is refusing, whatever the shipped default.
 
-An admitted answer carries a token. ``scope(answer)`` holds it for the thread that starts the run, and
-``require_admitted`` takes it once at the call that starts the process. A token is spent at its
-first use, so one answer starts one process. ``read_answer`` is what a road reads: admitted only for an
-answer that says ``True`` and carries a token of this function's own.
+An admitted answer carries a token. The function keeps every token it made, by identity and with the ask
+it answers, for as long as the token lives. ``read_answer(answer, ask)`` is what a road reads: admitted
+only for an answer that says ``True`` and carries a token the function made for that very ask and that no
+road has taken yet; the road then holds it. ``scope(answer)`` holds it for the thread that starts the run,
+and ``require_admitted(road, run_id=)`` spends it once at the call that starts the process, only for the
+road and the run it was made for. So a subclass (none can be made), a copy, a token restored or built by
+hand, another run's, another road's and a spent one all fail for one reason: none is the object the
+function made for this run.
 
 Registration is in process (``add_check``), the way the hooks seam registers lane code. The plugin
 contract's host channel will carry the same call under its reserved name; until that call is built,
@@ -46,6 +50,7 @@ import os
 import re
 import shlex
 import threading
+import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,9 +109,14 @@ _MINT = object()
 
 
 class Token:
-    """Proof that one ask was admitted. Made only by ``Admission.admit``; spent at its first use."""
+    """Proof that one ask was admitted. Made only by ``Admission.admit``, which keeps it by identity; spent
+    at its first use. Its fields are for reading only: what it answers is the ask the function kept."""
 
-    __slots__ = ("run_id", "road", "_spent", "_lock")
+    __slots__ = ("run_id", "road", "_spent", "_lock", "__weakref__")
+
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        raise TypeError("an admission token cannot be subclassed: only the token Admission.admit made and kept "
+                        "starts a run")
 
     def __init__(self, mint: object, run_id: str, road: str) -> None:
         if mint is not _MINT:
@@ -116,11 +126,54 @@ class Token:
         self._lock = threading.Lock()
 
     def spend(self) -> bool:
-        with self._lock:
-            if self._spent:
+        """Mark the token used: True only the first time, and only for a token the function made."""
+
+        with _MINTED_LOCK:
+            row = _row(self)
+            if row is None or row[2] == _USED:
                 return False
+            row[2] = _USED
             self._spent = True
             return True
+
+
+# The tokens the function made: id -> [weak reference, the ask it answers, its state]. A row lives as long as
+# its token (a token nobody holds any more is gone, and so is its row). Only the very object has a row.
+_MINTED: dict[int, list] = {}
+_MINTED_LOCK = threading.RLock()  # a weak reference's callback may run inside a section that holds it
+_LIVE, _HELD, _USED = "live", "held", "used"
+
+
+def _forget(ref: weakref.ref, key: int) -> None:
+    with _MINTED_LOCK:
+        row = _MINTED.get(key)
+        if row is not None and row[0] is ref:
+            del _MINTED[key]
+
+
+def _mint(ask: Ask) -> Token:
+    token = Token(_MINT, ask.run_id, ask.road)
+    key = id(token)
+    with _MINTED_LOCK:
+        _MINTED[key] = [weakref.ref(token, lambda ref, key=key: _forget(ref, key)), ask, _LIVE]
+    return token
+
+
+def _row(token: object) -> list | None:
+    """The function's own row for ``token`` (the caller holds the lock), or None for anything it did not make."""
+
+    if type(token) is not Token:
+        return None
+    row = _MINTED.get(id(token))
+    if row is None or row[0]() is not token:
+        return None
+    return row
+
+
+_NOT_THIS_RUN = ("this run has no admission of its own on record (the answer handed back was not made for this "
+                 "run on this road), so it was not started; every metered run starts through the admission function")
+_TAKEN = ("this run's admission was already taken by a start, so a second start was not made; a new attempt "
+          "asks again")
 
 
 Check = Callable[[Ask], object]
@@ -227,7 +280,7 @@ class Admission:
                            "not of the route or of a plugin", BY_CORE)
 
     def _admit(self, ask: object) -> dict:
-        if (not isinstance(ask, Ask) or ask.road not in ROADS or not isinstance(ask.metered, bool)
+        if (type(ask) is not Ask or ask.road not in ROADS or not isinstance(ask.metered, bool)
                 or not isinstance(ask.run_id, str) or not ask.run_id):
             return _answer(False, ASK_INVALID, "the run was not described in a form the core reads, so it was "
                            "not started; this is a fault of the caller, not of the route", BY_CORE)
@@ -240,7 +293,7 @@ class Admission:
             quota_admitted = quota_admitted or quota
         if ask.metered and not quota_admitted and self._values[ROW_WITHOUT_QUOTA] != ADMIT_METERED:
             return _answer(False, NO_QUOTA, self._first_paid_run_words(ask), BY_CORE)
-        return _answer(True, None, "", BY_CORE, Token(_MINT, ask.run_id, ask.road))
+        return _answer(True, None, "", BY_CORE, _mint(ask))
 
     def _first_paid_run_words(self, ask: Ask) -> str:
         kind, _, ident = str(ask.connection).partition(":")
@@ -338,10 +391,13 @@ def _ask_check(name: str, check: Check, ask: Ask, bound: float) -> dict | None:
                    "reason to refuse), so the run was not started; ask the plugin's maker", name)
 
 
-def read_answer(answer: object) -> dict:
+def read_answer(answer: object, ask: Ask | None = None) -> dict:
     """What a road reads from an admission's answer (or from the fault it raised): admitted only when the
-    answer says ``True`` and carries a token of this function's own; a refusal with its code and reason as
-    it came; anything else is refused as ``admission_failed``, and nothing starts."""
+    answer says ``True`` and carries a token the function made and has not seen taken; with ``ask`` (every
+    road gives the ask it built), only a token made for that very ask, which the road then holds. Another
+    run's, another road's or a taken token refuses as ``admission_missing`` or ``admission_spent``; a
+    refusal comes back with its code and reason as it came; anything else is refused as
+    ``admission_failed``, and nothing starts."""
 
     try:
         if isinstance(answer, BaseException):
@@ -349,8 +405,10 @@ def read_answer(answer: object) -> dict:
                            "was not started and nothing was charged", BY_CORE)
         if isinstance(answer, Mapping):
             said = answer.get("admitted")
-            if said is True and isinstance(answer.get("token"), Token):
-                return dict(answer)
+            token = answer.get("token")
+            if said is True and type(token) is Token:
+                refused = _claim(token, ask)
+                return dict(answer) if refused is None else refused
             code, reason = answer.get("code"), answer.get("reason")
             if said is False and isinstance(code, str) and code and isinstance(reason, str):
                 return dict(answer)
@@ -361,6 +419,21 @@ def read_answer(answer: object) -> dict:
                    "charged", BY_CORE)
 
 
+def _claim(token: Token, ask: Ask | None) -> dict | None:
+    """None when ``token`` is one the function made (for ``ask``, when given) and is not taken; the refusal
+    otherwise. With ``ask``, the road that read it holds it from now on."""
+
+    with _MINTED_LOCK:
+        row = _row(token)
+        if row is None or (ask is not None and not (type(ask) is Ask and row[1] == ask)):
+            return _answer(False, MISSING, _NOT_THIS_RUN, BY_CORE)
+        if row[2] != _LIVE:
+            return _answer(False, SPENT, _TAKEN, BY_CORE)
+        if ask is not None:
+            row[2] = _HELD
+    return None
+
+
 _local = threading.local()
 
 
@@ -369,7 +442,7 @@ class scope:
 
     def __init__(self, answer: Mapping) -> None:
         token = answer.get("token") if isinstance(answer, Mapping) and answer.get("admitted") is True else None
-        self._token = token if isinstance(token, Token) else None
+        self._token = token if type(token) is Token else None
         self._before = None
 
     def __enter__(self) -> Token | None:
@@ -382,13 +455,18 @@ class scope:
 
 
 def require_admitted(road: str, *, run_id: str | None = None) -> Token:
-    """Called at the line that starts a process. Takes this thread's admission once, or refuses."""
+    """Called at the line that starts a process. Spends this thread's admission once, or refuses: only a
+    token the function made, for this road (and this run, when ``run_id`` is given) by the ask it kept."""
 
     token = getattr(_local, "token", None)
-    if not isinstance(token, Token) or token.road != road or (run_id is not None and token.run_id != run_id):
-        raise AdmissionRefused(MISSING, "this run has no admission on record, so it was not started; every metered "
-                               "run starts through the admission function")
-    if not token.spend():
-        raise AdmissionRefused(SPENT, "this run's admission was already used to start a process, so a second "
-                               "one was not started; a new attempt asks again")
+    with _MINTED_LOCK:
+        row = _row(token)
+        if row is None or row[1].road != road or (run_id is not None and row[1].run_id != run_id):
+            raise AdmissionRefused(MISSING, "this run has no admission on record, so it was not started; every "
+                                   "metered run starts through the admission function")
+        if row[2] == _USED:
+            raise AdmissionRefused(SPENT, "this run's admission was already used to start a process, so a second "
+                                   "one was not started; a new attempt asks again")
+        row[2] = _USED
+        token._spent = True
     return token

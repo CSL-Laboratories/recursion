@@ -77,16 +77,17 @@ class RouteService:
             return c.result(rid, c.DEADLINE_EXCEEDED, detail="recursion deadline")
         # Admission first: a refusal leaves the breaker untouched (no probe lease is taken for a run that
         # does not start). The answer's token is held only while the adapter launches this attempt. Only an
-        # answer that says True and carries the function's own token starts it; any other answer, and an
-        # admission that raises, is a refusal (read_answer).
+        # answer that says True and carries the token the function made for this very ask starts it; any
+        # other answer (another run's, another road's, a taken one, a copy), and an admission that raises, is
+        # a refusal (read_answer).
+        ask = Ask(run_id=rid, road="route_service", engine=route["engine"], model=str(model),
+                  connection=str(connection), tenant=str(tenant),
+                  metered=getattr(adapter, "metered", True) is not False, attempt=attempt, deadline_s=remaining)
         try:
-            answer = self._admission.admit(Ask(run_id=rid, road="route_service", engine=route["engine"],
-                                               model=str(model), connection=str(connection), tenant=str(tenant),
-                                               metered=getattr(adapter, "metered", True) is not False,
-                                               attempt=attempt, deadline_s=remaining))
+            answer = self._admission.admit(ask)
         except Exception as exc:  # noqa: BLE001 - an admission that raises admits nothing
             answer = exc
-        answer = read_answer(answer)
+        answer = read_answer(answer, ask)
         if answer["admitted"] is not True:
             return c.result(rid, c.LAUNCH_REFUSED, detail=f"{answer['code']}: {answer['reason']}")
         # The probe lease is bounded by the time still left (plus grace), so a probe still running

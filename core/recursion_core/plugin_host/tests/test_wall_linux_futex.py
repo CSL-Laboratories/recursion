@@ -36,8 +36,14 @@ libc.mmap.restype = ctypes.c_void_p
 libc.mmap.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long)
 FUTEX = {"x86_64": 202, "aarch64": 98}[w._arch()]  # the kernel's numbers
 
-def page_of_the_file():  # a page of a file of the install, mapped shared and read only
-    fd = os.open(os.__file__, os.O_RDONLY)
+# a file of the test's own folder: no process of another test maps its pages, so none can wake a wait on them
+PAGE = os.path.join(spec["top"], "futex-page")
+if not os.path.exists(PAGE):
+    with open(PAGE, "wb") as handle:
+        handle.write(bytes(mmap.PAGESIZE))
+
+def page_of_the_file():  # a page of that file, mapped shared and read only
+    fd = os.open(PAGE, os.O_RDONLY)
     try:
         return libc.mmap(None, mmap.PAGESIZE, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     finally:
@@ -65,9 +71,10 @@ os.close(ready_w)
 os.read(ready_r, 1)
 os.close(ready_r)
 time.sleep(0.3)
+own_page = page_of_the_file()  # mapped before the wall (the wall lets no file outside its paths be read after it)
 w.apply_wall(spec["paths"], keep_descriptors=(1, 2))
 record = w.probe_wall(spec["canary"], spec["daemon"], write_folder=spec["folder"])
-address = page_of_the_file()  # mapped after the wall: no list read at the wall can see it
+address = own_page  # shared and read only: the lists read at the wall name only maps open for writing
 ctypes.set_errno(0)
 result = libc.syscall(ctypes.c_long(FUTEX), ctypes.c_void_p(address), ctypes.c_long(1), ctypes.c_long(1), None, None,
                       ctypes.c_long(0))
@@ -139,8 +146,14 @@ FUTEX = {"x86_64": 202, "aarch64": 98}[w._arch()]  # the kernel's numbers
 class Deadline(ctypes.Structure):
     _fields_ = [("s", ctypes.c_long), ("ns", ctypes.c_long)]
 
-def page_of_the_file():  # a page of a file of the install, mapped shared and read only
-    fd = os.open(os.__file__, os.O_RDONLY)
+# a file of the test's own folder: no process of another test maps its pages, so none can wake a wait on them
+PAGE = os.path.join(spec["top"], "futex-page")
+if not os.path.exists(PAGE):
+    with open(PAGE, "wb") as handle:
+        handle.write(bytes(mmap.PAGESIZE))
+
+def page_of_the_file():  # a page of that file, mapped shared and read only
+    fd = os.open(PAGE, os.O_RDONLY)
     try:
         return libc.mmap(None, mmap.PAGESIZE, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
     finally:
@@ -181,6 +194,7 @@ if mode == "unknown":  # a choice that is neither keep nor refuse
     except w.WallRefused as exc:
         print(json.dumps({"refused": exc.code, "detail": exc.detail, "applied": list(w._STATE["applied"])}))
     sys.exit(0)
+own_page = page_of_the_file()  # mapped before the wall (the wall lets no file outside its paths be read after it)
 built = []
 handed = []  # with the digest
 real_call = w._call  # with the digest
@@ -202,7 +216,7 @@ elif mode == "default":
 else:
     w.apply_wall(spec["paths"], keep_descriptors=(1, 2), shared_wait=mode)
 record = w.probe_wall(spec["canary"], spec["daemon"], write_folder=spec["folder"])
-address = page_of_the_file()  # mapped after the wall
+address = own_page
 out = {"shared": wait(address, spec["shared"]), "private": wait(address, spec["private"]), "built": built,
        "record": record, "words": w.why_not_proven(record), "costs": w.what_the_choice_costs(record)}
 out.update(in_force=w.filter_program_in_force(), handed=handed)  # with the digest

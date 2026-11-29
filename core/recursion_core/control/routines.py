@@ -72,9 +72,15 @@ clock that ends it whenever it is read: ``get`` moves it and writes it as ``list
 What a start from a record runs. The person admits a plugin to start ONE routine: what is run, as whom,
 on which engine. So a start from a record runs what the record says, never what the caller sends:
 ``admit_start`` answers with the record's ``tenant``, ``engine`` and ``prompt`` (``RUN_VALUES``), and the
-API starts those. A caller may leave the three out; each one it does send must be the record's, else the
-start is refused ``routine_differs``, whose sentence names which of the three differs (never the prompt's
-text). The record keeps its prompt by a digest as well as in text (``prompt_sha256``, the SHA-256 of its
+API starts those. A plugin's request names the routine only (``record_kind``, ``record_id``, ``revision``
+and ``occurrence``): a start from a record that still carries any of the three is refused
+``routine_values_not_taken`` before the store is asked for the start and before anything is charged, its
+answer naming which of the three were sent (never the prompt's text) and its sentence saying what to send
+instead; the API keeps it on the record (``keep_refusal``), so the person reads which plugin still sends
+the old form. ``admit_start`` still compares what it is given in ``asked`` with the record: with ``reread``
+a value that differs is ``routine_changed``; without it, ``routine_differs``, which no start of the API asks
+for any more (the API gives it no caller's value) and which a record written before this rule may still
+carry as its last refusal. The record keeps its prompt by a digest as well as in text (``prompt_sha256``, the SHA-256 of its
 UTF-8 bytes, written by ``admit`` and by every ``change`` of the prompt); a prompt in the store that no
 longer matches its digest, a tenant, engine or prompt that is no longer in its form, or a record that
 changed between the start's first read of it and the read that charges or relaunches it, is refused
@@ -82,7 +88,8 @@ changed between the start's first read of it and the read that charges or relaun
 
 Which refusals are kept on the record (``START_REFUSALS``): every refusal of a start that names this
 record: another plugin's ask (``routine_unknown``), ``routine_changed``, ``routine_differs``,
-``routine_lease_ended`` and ``routine_budget_spent``. Two refusals are not kept: a record id the store does
+``routine_lease_ended``, ``routine_budget_spent`` and ``routine_values_not_taken`` (kept by
+``keep_refusal``, which reads nothing for a start and charges nothing). Two refusals are not kept: a record id the store does
 not hold (there is no record to keep it on) and an origin whose ``record_kind`` is not ``routine.v1`` or is
 missing (it names a record of another kind, not this one, so it is not shown as an ask of this routine).
 A kept refusal carries the plugin and the occurrence it was asked with only when each is a value in its
@@ -181,6 +188,9 @@ TEXT = {
                               "name, so no run was started and nothing was charged. A run from a routine "
                               "carries only its tenant, engine and prompt; if you want another run, start it "
                               "yourself or write the routine again.",
+    "routine_values_not_taken": "A run request names only the routine. Its tenant, engine and prompt come from "
+                                "the routine the person wrote. Send record_kind, record_id, revision and "
+                                "occurrence, and leave out tenant, engine and prompt.",
     "routine_changed_while_starting": "The routine was changed, but a run started from it a moment before was "
                                       "still being launched and may run with what the routine said before "
                                       "({runs}). Stop that run if you do not want it.",
@@ -207,7 +217,7 @@ TEXT = {
 }
 # The refusals of a start that are kept on the record, for the person to read (module text: which are not).
 START_REFUSALS = ("routine_unknown", "routine_changed", "routine_differs", "routine_lease_ended",
-                  "routine_budget_spent")
+                  "routine_budget_spent", "routine_values_not_taken")
 
 
 def _refused(code: str, detail: str = "", differs: tuple = ()) -> dict:
@@ -571,6 +581,30 @@ class RoutineStore:
             if record is not None and self._measured(record, now):
                 self._put(db, record)
             return record
+
+    def keep_refusal(self, origin: Mapping, code: str) -> bool:
+        """Keep on the record ``origin`` names a start's refusal decided before the store was asked
+        (``routine_values_not_taken``), for the person to read: nothing is read for a start and nothing is
+        charged. As ``admit_start`` keeps its own (module text), nothing is kept for a record id the store does
+        not hold or an origin whose ``record_kind`` is not ``routine.v1``. True when kept; False when not, or
+        when the store cannot be written."""
+        if code not in START_REFUSALS:
+            raise ValueError("only a refusal of START_REFUSALS is kept on a record")
+        record_id = origin.get("record_id")
+        if type(record_id) is not str or origin.get("record_kind") != RECORD_KIND:
+            return False
+        try:
+            with self._write() as db:
+                now = self._clocks(db)
+                record = self._get(db, record_id)
+                if record is None:
+                    return False
+                self._measured(record, now)
+                record["last_refusal"] = _kept_refusal(code, _instant(self._wall()), origin, ())
+                self._put(db, record)
+        except sqlite3.Error:
+            return False
+        return True
 
     # -- the core's check, before a run is started from a record ----------------------------------
     def admit_start(self, origin: Mapping, asked: Mapping | None = None, *, charge: bool = True,

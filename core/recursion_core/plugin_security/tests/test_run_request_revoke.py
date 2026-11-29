@@ -31,8 +31,7 @@ HELD_WAIT_S = 0.2
 
 
 def run_args(**changes):
-    args = {"record_kind": "routine.v1", "record_id": "daily-digest", "revision": 1, "occurrence": OCCURRENCE,
-            "tenant": "t1", "engine": "codex", "prompt": "summarise the day"}
+    args = {"record_kind": "routine.v1", "record_id": "daily-digest", "revision": 1, "occurrence": OCCURRENCE}
     args.update(changes)
     return args
 
@@ -185,7 +184,7 @@ class ControlApiAdmitTests(unittest.TestCase):
 
     def test_a_no_starts_nothing_with_its_own_code(self):
         api, registry, _kill, starter = make_api()
-        answer = api.call("run.start", self.params(), origin=trigger_origin(), admit=self.admits(False))
+        answer = api.call("run.start", {"client_key": "key-0001"}, origin=trigger_origin(), admit=self.admits(False))
         self.assertEqual(answer, {"code": "start_refused", "detail": "not_admitted"})
         self.assertIn(control_api.START_REFUSED, control_api.CODES)
         self.assertNotIn(control_api.START_REFUSED, control_api.SUCCESS_CODES)
@@ -195,7 +194,7 @@ class ControlApiAdmitTests(unittest.TestCase):
         log = []
         api, registry, _kill, starter = make_api(starter=lambda params: log.append("launch") or
                                                  {"cgroup": "/sys/fs/cgroup/fake/" + params["run_id"]})
-        answer = api.call("run.start", self.params(), origin=trigger_origin(), admit=self.admits(True, log))
+        answer = api.call("run.start", {"client_key": "key-0001"}, origin=trigger_origin(), admit=self.admits(True, log))
         self.assertEqual(answer["code"], "started")
         self.assertEqual(log, ["entered", "left", "launch"])
 
@@ -235,8 +234,7 @@ class OriginKindTests(unittest.TestCase):
 
     def test_the_trigger_origin_is_accepted_and_its_keys_are_the_channels(self):
         api, registry, _kill, _starter = make_api()
-        answer = api.call("run.start", {"tenant": "t1", "engine": "codex", "prompt": "p", "client_key": "key-0001"},
-                          origin=trigger_origin())
+        answer = api.call("run.start", {"client_key": "key-0001"}, origin=trigger_origin())
         self.assertEqual(answer["code"], "started")
         self.assertEqual(registry.get(answer["run"]["run_id"])["origin"], trigger_origin())
         self.assertEqual(control_api.RUN_ORIGIN_KEYS, {hc.RUN_ORIGIN_KIND: frozenset(hc.RUN_ORIGIN_FIELDS)})

@@ -45,10 +45,20 @@ def run_ids():
 class AdmitsAsAsked:
     """A stand-in for the routine store, for tests of the channel and the start path rather than of the
     store (control/tests/test_routine_*.py test the store): every trigger start is admitted with the values
-    it was asked with, nothing is charged and nothing is kept."""
+    of the one routine it stands for (``values``, which a test may change), or, when it is asked with values
+    (a reread), with those; nothing is charged; a refusal to keep is noted in ``kept``."""
+
+    VALUES = {"tenant": "t1", "engine": "codex", "prompt": "summarise the day"}
+
+    def __init__(self, values=None):
+        self.values, self.kept = dict(self.VALUES if values is None else values), []
+
+    def keep_refusal(self, origin, code):
+        self.kept.append((dict(origin), code))
+        return True
 
     def admit_start(self, origin, asked=None, *, charge=True, reread=False, launching=None, key=None):
-        answer = {"code": "ok", "start": dict(asked or {})}
+        answer = {"code": "ok", "start": dict(asked) if asked else dict(self.values)}
         if launching is not None:
             answer["run_id"] = launching()
         return answer

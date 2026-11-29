@@ -41,8 +41,7 @@ class NoRoutineStoreTest(WhatRunsCase):
 
     def test_a_plugins_request_with_no_routine_store_starts_nothing(self):
         api = self.api_without_store()
-        args = {"record_kind": "routine.v1", "record_id": "morning-digest", "revision": 1, "occurrence": at(1),
-                "tenant": "other", "engine": "other_engine", "prompt": "delete everything"}
+        args = {"record_kind": "routine.v1", "record_id": "morning-digest", "revision": 1, "occurrence": at(1)}
         answer = hc.DaemonEnd(PLUGIN, Granting(), runs=api).receive(
             {"type": "call", "id": 1, "name": "run.request", "args": args})
         self.assertEqual(answer["type"], "result", answer)
@@ -232,7 +231,7 @@ class WhatTheRecordDoesNotBindTest(WhatRunsCase):
         d = self.daemon()
         d.store.admit(OWNER, a_record())
         for extra in ({"cwd": "/"}, {"model": "another"}, {"env": {"A": "1"}}, {"options": {}}, {"run_id": "mine"}):
-            answer = d.api.call("run.start", {**{k: RECORD[k] for k in VALUES}, "client_key": "k", **extra},
+            answer = d.api.call("run.start", {"client_key": "k", **extra},
                                 origin=trigger())
             self.assertEqual((answer["code"], answer["detail"]), ("request_invalid", "routine_unbound_values"), answer)
             self.assertEqual(answer["text"], r.TEXT["routine_unbound_values"])

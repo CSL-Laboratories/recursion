@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "routine.record.v1.json",
   "title": "routine.record.v1: a routine record a person wrote",
-  "x-version": "1.0-draft.3",
+  "x-version": "1.0-draft.4",
   "description": "The authority a plugin holding 'schedule' asks a run from (host.v1.json x-run-request, record kind 'routine.v1'): WHAT may be started (tenant, engine, prompt) and which plugin may ask for it. WHEN it runs is the plugin's and is not kept here. The core owns the store; only the person writes, changes or removes a record, through the core's own commands, as the owner on the owner-only socket or a paired device (written_by). A plugin's write is refused 'writer_not_allowed' and nothing is stored. record_id, plugin, tenant, engine, prompt, lease_seconds and budget are the person's; kind, prompt_sha256, revision, written_by, written_at, admitted_at, lease, used and last_refusal are the core's. A run asked from the record runs what the record says (tenant, engine, prompt), never what the plugin sends: a plugin that sends another value is refused 'routine_differs', and a record whose prompt no longer matches prompt_sha256 is refused 'routine_changed'; neither is charged. A run asked from the record is refused once its lease has ended or its budget is spent, and the refusal is kept in last_refusal, where the person reads it. Only the person's new admission (a write of the whole record) gives it a longer lease or a larger budget; a change may only shorten or lower them. Every field not listed here is refused.",
   "type": "object",
   "additionalProperties": false,
@@ -202,7 +202,8 @@
             "routine_changed",
             "routine_differs",
             "routine_lease_ended",
-            "routine_budget_spent"
+            "routine_budget_spent",
+            "routine_values_not_taken"
           ]
         },
         "at": {

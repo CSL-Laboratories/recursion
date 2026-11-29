@@ -50,8 +50,7 @@ class Daemon:
                               new_run_id=case.run_ids, routines=self.store)
 
     def ask(self, occurrence, plugin=PLUGIN, record_id="morning-digest"):
-        args = {"record_kind": "routine.v1", "record_id": record_id, "revision": 1, "occurrence": occurrence,
-                "tenant": "default", "engine": "claude_code", "prompt": "Summarise what changed overnight."}
+        args = {"record_kind": "routine.v1", "record_id": record_id, "revision": 1, "occurrence": occurrence}
         end = hc.DaemonEnd(plugin, Granting(), runs=self.api)
         answer = end.receive({"type": "call", "id": 1, "name": "run.request", "args": args})
         self.case.assertEqual(answer["type"], "result", answer)
@@ -303,8 +302,7 @@ class WhatIsAskedTest(BoundsCase):
     def test_a_trigger_start_with_no_routine_store_is_refused_and_starts_nothing(self):
         api = ControlAPI(self.registry, FakeKillTree(), FakeStarter(), clock=lambda: 1000.0, new_run_id=run_ids())
         end = hc.DaemonEnd(PLUGIN, Granting(), runs=api)
-        args = {"record_kind": "routine.v1", "record_id": "nowhere", "revision": 1, "occurrence": at(1),
-                "tenant": "default", "engine": "claude_code", "prompt": "p"}
+        args = {"record_kind": "routine.v1", "record_id": "nowhere", "revision": 1, "occurrence": at(1)}
         answer = end.receive({"type": "call", "id": 1, "name": "run.request", "args": args})
         self.assertEqual((answer["value"]["code"], answer["value"]["detail"]),
                          ("request_invalid", "routine_store_absent"))

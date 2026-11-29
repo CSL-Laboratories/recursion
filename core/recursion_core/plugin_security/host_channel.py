@@ -30,17 +30,20 @@ later work):
   holds the ``schedule`` permission; otherwise ``call_not_offered``. The permission is read again in one
   step with the start (``run.start``'s ``admit``), so a revocation that returned before the start is
   recorded means no start (``call_not_offered``); one that lands later stops nothing already started (Stop
-  is the way to end that run). Its seven arguments are checked
-  before anything starts (``call_args_invalid``); ``tenant``, ``engine`` and ``prompt`` exactly as
-  ``run.start`` checks them. The run is started by ``runs.call("run.start", ..., origin=...)``: the one
+  is the way to end that run). Its four arguments name the routine only (``record_kind``, ``record_id``,
+  ``revision``, ``occurrence``) and are checked before anything starts (``call_args_invalid``). The tenant,
+  the engine and the prompt come from the routine the person wrote: a call that still carries any of them
+  is refused ``routine_values_not_taken`` before every other check of its arguments, before the store is
+  asked and before anything is charged, its detail naming which were sent and saying what to send instead;
+  where the call is offered, the refusal is kept on the routine it names, where the person reads it. The
+  run is started by ``runs.call("run.start", ..., origin=...)``: the one
   admission path of ``run.start``, with the start key derived here from the plugin, the record, its
   revision and the occurrence (never taken from the plugin), so the same plugin, record, revision and
   occurrence start at most one run for one tenant; the same occurrence for another tenant is another run.
   The record gains ``origin``: kind ``trigger``, the plugin the channel was opened for, and the record.
-  What the code does today: a plugin granted ``schedule`` can ask for a run of any engine, with any
-  prompt, for any tenant, in any number; the record it names is a label the core does not read; the
-  permission is granted with no ask-once step; these limits are for the merge to settle and for the
-  slices above this one to narrow.
+  What the code does today: a plugin granted ``schedule`` asks for a run of a routine the person wrote,
+  and the run carries that routine's tenant, engine and prompt (``control/routines.py``); the permission
+  is granted with no ask-once step, which is for the merge to settle.
 * ``HostEnd``: the host's side of one channel: it answers the daemon's calls and takes a ``result``
   only for an id it called.
 * Frame size: a ``load`` frame (daemon to host only) may be as large as the daemon's largest package
@@ -63,7 +66,9 @@ from typing import Any, Callable, Iterator, Mapping
 from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES, decode_body, encode_frame
 
-from recursion_core.control.api import START_REFUSED, start_params_problem
+from recursion_core.control.api import START_REFUSED
+from recursion_core.control.routines import RUN_VALUES
+from recursion_core.control.routines import TEXT as ROUTINE_WORDS
 
 from .canonical import canonical, parse
 from .limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
@@ -97,8 +102,12 @@ CALL_NAMES: dict[str, tuple[str, ...]] = {
     "operator": ("command",),
     "surfaces": (),
     "surface": ("kind", "name"),
-    "run.request": ("record_kind", "record_id", "revision", "occurrence", "tenant", "engine", "prompt"),
+    "run.request": ("record_kind", "record_id", "revision", "occurrence"),
 }
+# run.request: the values a request does not take (each is the routine's own); a call that carries any of
+# them is refused VALUES_NOT_TAKEN before every other check of its arguments (module text).
+VALUES_NOT_TAKEN = "routine_values_not_taken"
+_NOT_TAKEN: dict[str, tuple[str, ...]] = {"run.request": RUN_VALUES}
 # run.request (host.v1.json x-run-request): the record kinds a run may be asked from (append-only), the
 # permission that offers the call, and the origin the daemon writes into the run's record.
 RUN_REQUEST_RECORD_KINDS = ("routine.v1",)
@@ -121,7 +130,7 @@ INVENTORY: dict[str, tuple[str, str | None]] = {
 }
 REFUSAL_CODES = ("message_invalid", "message_unknown", "message_reserved", "message_wrong_side", "caller_forged",
                  "call_unknown", "call_reserved", "call_args_invalid", "call_not_offered", "call_failed",
-                 "load_too_large")
+                 "routine_values_not_taken", "load_too_large")
 
 SIDES = ("daemon", "host")
 MAX_ID = 2 ** 53 - 1
@@ -327,7 +336,7 @@ def _run_request_problem(args: Mapping) -> str | None:
         return "revision"
     if not _occurrence_ok(args["occurrence"]):
         return "occurrence"
-    return start_params_problem(args)
+    return None
 
 
 # Value checks of a call name whose arguments have forms of their own, run once the names are exact.
@@ -348,6 +357,12 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
             raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
         if name not in CALL_NAMES:
             raise ChannelRefusal("call_unknown", name)
+        sent = [arg for arg in _NOT_TAKEN.get(name, ()) if arg in args]
+        if sent:  # named before every other check of the arguments; kept where the receiver keeps it
+            keep = getattr(handlers, "values_not_taken", None)
+            if callable(keep):
+                keep(args, sent)
+            raise ChannelRefusal(VALUES_NOT_TAKEN, f"{', '.join(sent)}: {ROUTINE_WORDS[VALUES_NOT_TAKEN]}")
         if set(args) != set(CALL_NAMES[name]):
             raise ChannelRefusal("call_args_invalid", f"{name} takes: {', '.join(CALL_NAMES[name]) or 'nothing'}")
         problem = _ARG_CHECKS[name](args) if name in _ARG_CHECKS else None
@@ -444,8 +459,14 @@ class DaemonEnd:
         with self._held(self.plugin_id, permission) as granted:
             yield granted is True
 
-    def _run_request(self, record_kind: str, record_id: str, revision: int, occurrence: str, tenant: str,
-                     engine: str, prompt: str) -> dict:
+    def _origin(self, record_kind: str, record_id: str, revision: int, occurrence: str) -> tuple[dict, str]:
+        """The origin written into the run's record and the start key, both derived here from this channel's
+        plugin and the routine the call names (never taken from the plugin)."""
+        origin = {"kind": RUN_ORIGIN_KIND, "plugin": self.plugin_id, "record_kind": record_kind,
+                  "record_id": record_id, "revision": revision, "occurrence": occurrence}
+        return origin, f"{RUN_ORIGIN_KIND}/{self.plugin_id}/{record_kind}/{record_id}/{revision}/{occurrence}"
+
+    def _run_request(self, record_kind: str, record_id: str, revision: int, occurrence: str) -> dict:
         """Start one run from a record through ``run.start``'s path. The caller is this channel's plugin; the
         start key is derived here, so the same plugin, record, revision and occurrence
         start at most one run for one tenant; the same occurrence for another tenant is another run.
@@ -453,11 +474,8 @@ class DaemonEnd:
         ``schedule`` is read again in one step with the start (``admit``): a revocation that returned before
         the start is recorded means no start, answered ``call_not_offered``; one that lands after it stops
         nothing already started (Stop is the way to end that run)."""
-        origin = {"kind": RUN_ORIGIN_KIND, "plugin": self.plugin_id, "record_kind": record_kind,
-                  "record_id": record_id, "revision": revision, "occurrence": occurrence}
-        key = f"{RUN_ORIGIN_KIND}/{self.plugin_id}/{record_kind}/{record_id}/{revision}/{occurrence}"
-        params = {"tenant": tenant, "engine": engine, "prompt": prompt, "client_key": key}
-        answer = self._runs.call("run.start", params, origin=origin,
+        origin, key = self._origin(record_kind, record_id, revision, occurrence)
+        answer = self._runs.call("run.start", {"client_key": key}, origin=origin,
                                  admit=lambda: self._holding(RUN_REQUEST_PERMISSION))
         if type(answer) is dict and answer.get("code") == START_REFUSED:
             raise _NotOffered()
@@ -480,6 +498,22 @@ class _DaemonOffers:
         if name == "run.request" and end._runs is not None and end._granted(RUN_REQUEST_PERMISSION):
             return end._run_request
         return default
+
+    def values_not_taken(self, args: Mapping, sent: list) -> None:
+        """A run.request refused ``routine_values_not_taken``: where the call is offered and the routine is
+        named in its form, the request goes to ``run.start``'s path as it came, which refuses it before the
+        store is asked for a start and keeps the refusal on the routine; nothing is started or charged. A
+        failure to keep it changes nothing in the answer."""
+        end, named = self._end, ("record_kind", "record_id", "revision", "occurrence")
+        if end._runs is None or not all(name in args for name in named) or _run_request_problem(args) is not None:
+            return
+        try:
+            if not end._granted(RUN_REQUEST_PERMISSION):
+                return
+            origin, key = end._origin(*(args[name] for name in named))
+            end._runs.call("run.start", {**{name: args[name] for name in sent}, "client_key": key}, origin=origin)
+        except Exception:  # noqa: BLE001 - the refusal is answered the same whether or not it could be kept
+            return
 
 
 class HostEnd:

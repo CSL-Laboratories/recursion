@@ -116,10 +116,15 @@ anything is written or charged, its sentence saying what is missing and what the
 daemon says once in its start lines that plugins cannot start runs until a routine store is configured.
 
 What a trigger start runs, when the API is given the routine store: what the record says, never what the
-caller sends. Before the start lock is taken, the store is asked (charging nothing) for the record's
-``tenant``, ``engine`` and ``prompt``; the caller may leave any of them out, each one it sends must be the
-record's (``request_invalid`` / ``routine_differs`` otherwise, its sentence naming which differs), and the
-start goes on with the record's three values. Every way to the one launch call reads them again from the
+caller sends. A start from a record names the routine only: one that still carries ``tenant``, ``engine``
+or ``prompt``, whatever their values, is refused ``request_invalid`` / ``routine_values_not_taken`` (``sent``
+names which of the three came, never the prompt's text, and ``text`` says what to send instead) before the
+store is asked for the start and before anything is charged, and the refusal is kept on the record
+(``keep_refusal``, ``control/routines.py``) where the person reads which plugin still sends the old form.
+Before the start lock is taken, the store is asked (charging nothing) for the record's ``tenant``,
+``engine`` and ``prompt``, and the start goes on with those three values. A start with no origin
+(``run.start`` from the person's own surfaces) keeps its three values as before: it is the person writing
+them. Every way to the one launch call reads them again from the
 record inside the start lock: a fresh start in the transaction that charges it, and the relaunch of a
 same-key start whose launch failed (charged once already) in a check that charges nothing. A same-key
 retry answered from the run it already has launches nothing.
@@ -178,6 +183,7 @@ ADMITTED_RUN_ORIGINS = ("trigger",)
 ORIGIN_NOT_ADMITTED = "origin_not_admitted"
 ROUTINE_STORE_ABSENT = "routine_store_absent"      # a trigger start where no routine store is given
 ROUTINE_UNBOUND_VALUES = "routine_unbound_values"  # a start from a record that carries what it does not bind
+ROUTINE_VALUES_NOT_TAKEN = "routine_values_not_taken"  # a start from a record that carries its tenant, engine or prompt
 # What a start from a record carries: the record's values (each checked against it) and the caller's key.
 RECORD_START_KEYS = RUN_VALUES + ("client_key",)
 
@@ -317,14 +323,18 @@ class ControlAPI:
         # A trigger start with the routine store runs the record's values: the caller may leave them out.
         from_record = (origin is not None and self._routines is not None
                        and origin.get("kind") in ADMITTED_RUN_ORIGINS)
-        sent = {name: params[name] for name in RUN_VALUES if name in params}
-        problem = start_params_problem({"tenant": "t", "engine": "e", "prompt": "p", **sent} if from_record else params)
+        sent = [name for name in RUN_VALUES if name in params]
+        if from_record and sent:  # a start from a record names the routine only (module text)
+            self._routines.keep_refusal(origin, ROUTINE_VALUES_NOT_TAKEN)
+            return {"code": REQUEST_INVALID, "detail": ROUTINE_VALUES_NOT_TAKEN, "sent": sent,
+                    "text": WORDS[ROUTINE_VALUES_NOT_TAKEN]}
+        problem = None if from_record else start_params_problem(params)
         if problem is not None:
             return {"code": REQUEST_INVALID, "detail": problem}
         if from_record and set(params) - set(RECORD_START_KEYS):  # what the record does not bind does not travel
             return {"code": REQUEST_INVALID, "detail": ROUTINE_UNBOUND_VALUES, "text": WORDS[ROUTINE_UNBOUND_VALUES]}
         if from_record:  # what the record says, read before the start lock (its tenant names the lock)
-            read = self._routines.admit_start(origin, sent, charge=False)
+            read = self._routines.admit_start(origin, {}, charge=False)
             if read["code"] != OK:
                 return {"code": REQUEST_INVALID, "detail": read["code"], "text": read["text"]}
             params = {**params, **read["start"]}

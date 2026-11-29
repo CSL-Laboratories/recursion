@@ -26,7 +26,15 @@ Nothing is frozen yet.
 | `transcript.line.v1.json` | 1.0-draft.3 |
 | `methods.v1.json` and `methods.table.v1.json` | 1.0-draft.10 |
 | `session.token.v1.json` | 1.0-draft.1 |
-| `routine.record.v1.json` | 1.0-draft.3 |
+| `routine.record.v1.json` | 1.0-draft.4 |
+
+## A run request names only the routine (Nov 28, 2026)
+
+`routine.record` draft 4; every other schema keeps its draft. A start from a record no longer takes the
+caller's tenant, engine or prompt: one that still carries any of them is refused before the store is asked
+for the start and before anything is charged, and `last_refusal` may now carry the code
+`routine_values_not_taken`, so the person reads which plugin still sends the old form. What it breaks: a
+reader that knew only the codes of draft 3.
 
 ## A start from a routine record runs what the record says (Nov 24, 2026)
 

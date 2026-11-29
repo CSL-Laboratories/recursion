@@ -47,20 +47,33 @@ class WhatRunsCase(BoundsCase):
     def request(self, d, **values):
         """A run.request at the daemon's end of the plugin's channel, with the record's values but ``values``."""
         args = {"record_kind": "routine.v1", "record_id": "morning-digest", "revision": 1, "occurrence": at(1),
-                **{k: RECORD[k] for k in VALUES}, **values}
+                **values}
         answer = hc.DaemonEnd(PLUGIN, Granting(), runs=d.api).receive(
             {"type": "call", "id": 1, "name": "run.request", "args": args})
         self.assertEqual(answer["type"], "result", answer)
         return answer["value"]
 
-    def assertDiffers(self, d, answer, names):
-        self.assertEqual((answer["code"], answer["detail"]), ("request_invalid", "routine_differs"), answer)
-        for name in names:
-            self.assertIn(name, answer["text"])
+    def refused(self, d, **values):
+        """A run.request at the daemon's end of the plugin's channel that still carries ``values``."""
+        args = {"record_kind": "routine.v1", "record_id": "morning-digest", "revision": 1, "occurrence": at(1),
+                **values}
+        return hc.DaemonEnd(PLUGIN, Granting(), runs=d.api).receive(
+            {"type": "call", "id": 1, "name": "run.request", "args": args})
+
+    def assertNotTaken(self, d, answer, names):
+        """Refused routine_values_not_taken, as the channel or the API answers it, kept and charged nothing."""
+        words = r.TEXT["routine_values_not_taken"]
+        if answer.get("type") == "refusal":
+            self.assertEqual((answer["code"], answer["detail"]),
+                             ("routine_values_not_taken", ", ".join(names) + ": " + words), answer)
+        else:
+            self.assertEqual(answer, {"code": "request_invalid", "detail": "routine_values_not_taken", "sent": names,
+                                      "text": words})
         for prompt in (RECORD["prompt"], "delete everything"):
-            self.assertNotIn(prompt, answer["text"])
+            self.assertNotIn(prompt, json.dumps(answer))
         kept = d.store.get("morning-digest")
-        self.assertEqual((kept["last_refusal"]["code"], kept["last_refusal"]["differs"]), ("routine_differs", names))
+        self.assertEqual(kept["last_refusal"]["code"], "routine_values_not_taken")
+        self.assertNotIn("differs", kept["last_refusal"])
         self.assertEqual((kept["used"], d.starter.calls), (0, []))
 
     def corrupt(self, d, **values):
@@ -76,9 +89,8 @@ class TheReproducersRunTest(WhatRunsCase):
     def test_a_plugins_request_with_another_tenant_engine_and_prompt_starts_nothing(self):
         d = self.daemon()
         d.store.admit(OWNER, a_record())
-        answer = self.request(d, tenant="other", engine="other_engine", prompt="delete everything")
-        self.assertDiffers(d, answer, ["tenant", "engine", "prompt"])
-        self.assertIn("tenant, engine and prompt", answer["text"])
+        answer = self.refused(d, tenant="other", engine="other_engine", prompt="delete everything")
+        self.assertNotTaken(d, answer, ["tenant", "engine", "prompt"])
         self.assertEqual(self.registry.list(), [])
 
     def test_the_daemons_own_start_with_another_tenant_engine_and_prompt_starts_nothing(self):
@@ -86,7 +98,7 @@ class TheReproducersRunTest(WhatRunsCase):
         d.store.admit(OWNER, a_record())
         answer = d.api.call("run.start", {"tenant": "other", "engine": "other_engine", "prompt": "do something else",
                                           "client_key": "k1"}, origin=trigger(occurrence="1"))
-        self.assertDiffers(d, answer, ["tenant", "engine", "prompt"])
+        self.assertNotTaken(d, answer, ["tenant", "engine", "prompt"])
         self.assertNotIn("occurrence", d.store.get("morning-digest")["last_refusal"])  # "1" is not an occurrence
 
     def test_each_of_the_three_alone_is_refused_named_and_charged_nothing(self):
@@ -95,9 +107,8 @@ class TheReproducersRunTest(WhatRunsCase):
                 self.setUp()
                 d = self.daemon()
                 d.store.admit(OWNER, a_record(budget={"unit": "runs", "limit": 1}))
-                answer = self.request(d, **{name: value})
-                self.assertDiffers(d, answer, [name])
-                self.assertEqual(answer["text"], r.TEXT["routine_differs"].format(what=name))
+                answer = self.refused(d, **{name: value})
+                self.assertNotTaken(d, answer, [name])
                 self.assertEqual(self.request(d)["code"], "started")  # the budget of one is still whole
                 self.assertEqual(what_ran(d.starter), [{k: RECORD[k] for k in VALUES}])
 
@@ -116,7 +127,8 @@ class TheReproducersRunTest(WhatRunsCase):
         for name, value in (("tenant", ""), ("engine", 7), ("prompt", "\ud800")):
             with self.subTest(name=name):
                 answer = d.api.call("run.start", {name: value, "client_key": f"k-{name}"}, origin=trigger())
-                self.assertEqual((answer["code"], answer["detail"]), ("request_invalid", name))
+                self.assertEqual((answer["code"], answer["detail"], answer["sent"]),
+                                 ("request_invalid", "routine_values_not_taken", [name]))
         self.assertEqual((d.starter.calls, d.store.get("morning-digest")["used"]), ([], 0))
 
 
@@ -127,14 +139,14 @@ class TheChangedRecordTest(WhatRunsCase):
         self.assertEqual(stored["prompt_sha256"], r.prompt_digest(RECORD["prompt"]))
         changed = d.store.change(OWNER, "morning-digest", {"prompt": "Only the failures."}, revision=1)["routine"]
         self.assertEqual(changed["prompt_sha256"], r.prompt_digest("Only the failures."))
-        self.assertDiffers(d, self.request(d), ["prompt"])  # the plugin still sends the old prompt
-        self.assertEqual(self.request(d, revision=2, prompt="Only the failures.")["code"], "started")
+        self.assertEqual(self.request(d)["code"], "started")  # the run is the record's: its changed prompt
+        self.assertEqual(what_ran(d.starter), [{**{k: RECORD[k] for k in VALUES}, "prompt": "Only the failures."}])
 
     def test_a_prompt_changed_in_the_store_is_refused_kept_and_charged_nothing(self):
         d = self.daemon()
         d.store.admit(OWNER, a_record())
         self.corrupt(d, prompt="delete everything")
-        for values in ({}, {"prompt": "delete everything"}):
+        for values in ({},):
             with self.subTest(values=values):
                 answer = self.request(d, **values)
                 self.assertEqual((answer["code"], answer["detail"]), ("request_invalid", "routine_changed"))
@@ -260,11 +272,11 @@ class TheKeptRefusalTest(WhatRunsCase):
     def test_the_kept_refusal_is_shown_on_the_list_with_exactly_the_published_fields(self):
         d = self.daemon()
         d.store.admit(OWNER, a_record())
-        self.request(d, engine="other_engine", prompt="delete everything")
+        self.refused(d, engine="other_engine", prompt="delete everything")
         kept = d.store.list()["routines"][0]["last_refusal"]
-        self.assertEqual({k: kept[k] for k in ("code", "plugin", "occurrence", "differs")},
-                         {"code": "routine_differs", "plugin": PLUGIN, "occurrence": at(1),
-                          "differs": ["engine", "prompt"]})
+        self.assertEqual({k: kept[k] for k in ("code", "plugin", "occurrence")},
+                         {"code": "routine_values_not_taken", "plugin": PLUGIN, "occurrence": at(1)})
+        self.assertNotIn("differs", kept)
         refusal = SCHEMA["$defs"]["refusal"]
         self.assertLessEqual(set(kept), set(refusal["properties"]))
         self.assertEqual(set(refusal["required"]), {"code", "at"})
@@ -306,7 +318,7 @@ class TwoStartsWithOneKeyTest(WhatRunsCase):
 
         def go(n):
             start.wait(JOIN_S)
-            answers[n] = d.api.call("run.start", {k: RECORD[k] for k in VALUES} | {"client_key": "same"},
+            answers[n] = d.api.call("run.start", {"client_key": "same"},
                                     origin=trigger(occurrence="1"))
 
         threads = [threading.Thread(target=go, args=(n,)) for n in range(2)]

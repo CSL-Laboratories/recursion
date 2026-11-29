@@ -14,8 +14,14 @@ plugin's host sends to the daemon grow, appended in this order: `run.input`, `un
 and nothing is built for it: no handler, no record writer, and no permission, since a reservation grants
 nothing; `process.start` and `process.run` will need the existing permission `process` when they are built.
 A plugin's host whose functions offer a held call name is refused `call_reserved` with the same words before
-its end is made. The names held for the core are one table in `README.md`. What it breaks: a host that sent one
-of these names got `call_unknown` and now gets `call_reserved`; a plugin whose functions offer one is refused.
+its end is made. A new list, `x-reserved.daemon_call_names`, holds the call names the daemon is to send a
+plugin's host, apart from `call_names`, whose names a host sends: `computer.snapshot` and `computer.perform`
+(the daemon to the computer and browser executor), `run.ended` (a run ended, with its usage) and
+`admission.check` (whether a run may start; the core's answer is the last). At the host each is refused
+`call_reserved` with the same words before any other check of the name; at the daemon each is a name it
+does not know. The names held for the core are one table in `README.md`. What it breaks: a host that sent one
+of these names got `call_unknown` and now gets `call_reserved`, and so does a daemon that sends a host one of
+the daemon's names; a plugin whose functions offer one is refused.
 
 ## `host.v1.json` is `1.0-draft.4` (2026-11-26)
 

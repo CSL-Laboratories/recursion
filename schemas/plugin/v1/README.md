@@ -84,6 +84,10 @@ held name may be corrected until the first build that answers it.
 | `occurrence.report` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
 | `process.start` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
 | `process.run` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.snapshot` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `computer.perform` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `run.ended` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `admission.check` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
 | `event` | message type | `host.v1.json`, `x-reserved.message_types` |
 | `guard` | message type | `host.v1.json`, `x-reserved.message_types` |
 | `surface.update` | message type | `host.v1.json`, `x-reserved.message_types` |

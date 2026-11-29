@@ -15,6 +15,7 @@ import re
 import unittest
 from pathlib import Path
 
+from recursion_core.plugin_security import PROTOCOL
 from recursion_core.plugin_security import host_channel as hc
 from recursion_core.plugin_security.errors import Refused
 from recursion_core.plugin_security.manifest import parse_manifest
@@ -24,6 +25,7 @@ REPO = Path(__file__).resolve().parents[4]
 V1 = REPO / "schemas" / "plugin" / "v1"
 
 TO_DAEMON = "call a plugin's host sends the daemon"
+TO_HOST = "call the daemon sends a plugin's host"
 MESSAGE = "message type"
 ORIGIN = "run origin"
 PERMISSION = "permission"
@@ -47,6 +49,10 @@ HELD = (
     ("occurrence.report", TO_DAEMON),
     ("process.start", TO_DAEMON),
     ("process.run", TO_DAEMON),
+    ("computer.snapshot", TO_HOST),
+    ("computer.perform", TO_HOST),
+    ("run.ended", TO_HOST),
+    ("admission.check", TO_HOST),
     ("event", MESSAGE),
     ("guard", MESSAGE),
     ("surface.update", MESSAGE),
@@ -117,6 +123,8 @@ def listed() -> dict:
     reserved = host_schema()["x-reserved"]
     return {
         TO_DAEMON: (tuple(r["name"] for r in reserved["call_names"]), hc.RESERVED_CALL_NAMES),
+        TO_HOST: (tuple(r["name"] for r in reserved.get("daemon_call_names", ())),
+                  getattr(hc, "RESERVED_DAEMON_CALL_NAMES", ())),
         MESSAGE: (tuple(r["name"] for r in reserved["message_types"]), hc.RESERVED_MESSAGE_TYPES),
         ORIGIN: (tuple(r["name"] for r in reserved["run_origin"]), hc.RESERVED_RUN_ORIGINS),
         PERMISSION: (tuple(manifest_reserved("permission")), None),
@@ -165,6 +173,11 @@ class UsedWhereItBelongs(unittest.TestCase):
                     answer = hc.DaemonEnd("demo.plugin", core).receive(call(name))
                     self.assertEqual((answer["code"], answer["detail"]), ("call_reserved", f"{name}: {WORDS}"))
                     self.assertEqual(core.requests, [])
+                elif kind == TO_HOST:
+                    handlers = Looked(**{name: lambda *a: self.fail("a held name ran")})
+                    answer = hc.HostEnd({}).receive(call(name))
+                    self.assertEqual((answer["code"], answer["detail"]), ("call_reserved", f"{name}: {WORDS}"))
+                    self.assertEqual(handlers.looked_up, [])
                 elif kind == MESSAGE:
                     for receiver in hc.SIDES:
                         with self.assertRaises(hc.ChannelRefusal) as caught:
@@ -180,11 +193,50 @@ class UsedWhereItBelongs(unittest.TestCase):
                     self.assertIn(kind, (PERMISSION, RUNTIME))  # used only by being declared: below
 
 
+class TheSideThatSendsEach(unittest.TestCase):
+    """The daemon's names are a list of their own: the pinned sentence that each name of call_names is sent by a
+    host stays true, and each name is refused at the end that is to receive it, and only there."""
+
+    def test_a_name_the_daemon_sends_is_refused_at_the_host_and_is_unknown_at_the_daemon(self):
+        names = held(TO_HOST)
+        self.assertTrue(names)
+        for name in names:
+            with self.subTest(name=name):
+                handlers = Looked(**{name: lambda *a: self.fail("a held name ran")})
+                host = hc.HostEnd({})
+                host._handlers = handlers  # offered after the end was made: the refusal still comes first
+                answer = host.receive({"type": "call", "id": 5, "name": name, "args": {"Not A Name": 1}})
+                self.assertEqual((answer["code"], answer["id"]), ("call_reserved", 5))
+                self.assertEqual(handlers.looked_up, [])
+                core = FakeCore()
+                at_daemon = hc.DaemonEnd("demo.plugin", core).receive(call(name))
+                self.assertEqual((at_daemon["code"], at_daemon["detail"]), ("call_unknown", name))
+                self.assertEqual(core.requests, [])
+
+    def test_the_two_lists_share_no_name_and_neither_names_a_core_op_or_a_call_of_the_list(self):
+        to_daemon, to_host = set(hc.RESERVED_CALL_NAMES), set(hc.RESERVED_DAEMON_CALL_NAMES)
+        self.assertTrue(to_host)
+        self.assertEqual(to_daemon & to_host, set())
+        self.assertEqual(to_host & set(hc.CALL_NAMES), set())
+        self.assertEqual(to_host & set(PROTOCOL["ops"]), set(), "a name the daemon sends is a csl-core/v0 op")
+        self.assertEqual(to_host & set(hc.MESSAGE_TYPES), set())
+
+    def test_the_daemons_list_has_its_own_about_and_the_hosts_sentence_stays(self):
+        reserved = host_schema()["x-reserved"]
+        about = reserved["daemon_call_names_about"]
+        self.assertIn("the daemon is to send to a plugin's host", about)
+        self.assertIn(WORDS, about)
+        self.assertIn("each reserved call name here is sent by a plugin's host to the daemon", reserved["about"])
+        for row in reserved["daemon_call_names"]:
+            self.assertEqual(sorted(row), ["about", "name"])
+            self.assertTrue(row["about"].strip())
+
+
 class DeclaredOrOfferedByAPlugin(unittest.TestCase):
     def test_each_held_name_a_plugin_declares_or_offers_is_refused_at_load(self):
         for name, kind in HELD:
             with self.subTest(name=name, kind=kind):
-                if kind == TO_DAEMON:
+                if kind in (TO_DAEMON, TO_HOST):
                     ran = []
                     with self.assertRaises(hc.ChannelRefusal) as caught:
                         hc.HostEnd({"registry": lambda: 1, name: lambda *a: ran.append(a)})

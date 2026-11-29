@@ -109,7 +109,7 @@ from .protocol import HOST
 
 __all__ = [
     "CALL_NAMES", "CHANNEL", "INVENTORY", "MAX_FRAME_BYTES", "MAX_LOAD_FRAME_BYTES", "MESSAGE_TYPES",
-    "RESERVED_CALL_NAMES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
+    "RESERVED_CALL_NAMES", "RESERVED_DAEMON_CALL_NAMES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
     "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_message", "decode", "encode",
     "frame_limit", "refusal",
 ]
@@ -140,9 +140,12 @@ CALL_NAMES: dict[str, tuple[str, ...]] = {
 RESERVED_CALL_NAMES = ("run.request", "computer.open", "computer.act", "computer.observe", "computer.close",
                        "net.request", "net.connect", "run.input", "unit.stop", "event.append", "engine.register",
                        "routine.propose", "occurrence.report", "process.start", "process.run")
+# Reserved names the daemon is to send a plugin's host (host.v1.json x-reserved.daemon_call_names), apart from
+# the list above: refused as reserved at the host, never built here; at the daemon each is a name it does not know.
+RESERVED_DAEMON_CALL_NAMES = ("computer.snapshot", "computer.perform", "run.ended", "admission.check")
 RESERVED_MESSAGE_TYPES = ("event", "guard", "surface.update")
 # Every held call name, whichever side is to send it: no plugin's functions may offer one (HostEnd).
-_HELD_CALL_NAMES = frozenset(RESERVED_CALL_NAMES)
+_HELD_CALL_NAMES = frozenset(RESERVED_CALL_NAMES + RESERVED_DAEMON_CALL_NAMES)
 RESERVED_RUN_ORIGINS = ("trigger", "agent", "packet")
 # Every function daemon/plugins.py calls on a plugin today, in the daemon's own process -> the message that
 # is to carry it once the daemon calls through this channel, and its call name. host.v1.json x-inventory.
@@ -371,7 +374,7 @@ def check_message(message: object, *, receiver: str) -> dict:
 
     Order: an object whose field names are all plain text (``str`` itself) with a type; a reserved type (``message_reserved``); a type nobody defined
     (``message_unknown``); at the daemon, a call whose name is reserved (``call_reserved``, before any
-    other check of that name); a type this receiver's peer never sends (``message_wrong_side``); then
+    other check of that name), and at the host the same for a reserved name the daemon is to send; a type this receiver's peer never sends (``message_wrong_side``); then
     exactly its fields, a core message that names a caller (``caller_forged``) first among them,
     and their forms (``message_invalid``). The caller may answer every refusal with ``refusal``
     and keep the channel up.
@@ -392,6 +395,9 @@ def check_message(message: object, *, receiver: str) -> dict:
         raise ChannelRefusal("message_unknown", kind)
     if (kind == "call" and receiver == "daemon" and type(message.get("name")) is str
             and message["name"] in RESERVED_CALL_NAMES):  # the type first: no value's own comparison runs
+        raise ChannelRefusal("call_reserved", f"{message['name']}: {RESERVED_TEXT}")
+    if (kind == "call" and receiver == "host" and type(message.get("name")) is str
+            and message["name"] in RESERVED_DAEMON_CALL_NAMES):  # the same at the host, for the daemon's names
         raise ChannelRefusal("call_reserved", f"{message['name']}: {RESERVED_TEXT}")
     senders, fields = MESSAGE_TYPES[kind]
     sender = "host" if receiver == "daemon" else "daemon"

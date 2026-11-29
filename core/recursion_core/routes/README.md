@@ -129,6 +129,11 @@ figures are not read says why in `data["not_read"]` (`no_report`, `no_recorded_f
 | Claude Code | the `result` envelope, span `session_total`: `usage.input_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`, `.output_tokens_details.thinking_tokens` (`known` when positive, a written 0 a `lower_bound`), `.output_tokens` as a `lower_bound`, and `total_cost_usd` (the engine's own estimate, `modelled`) | the recorded fixture `engines/fixtures/claude_code/captured-2.1.326-not-signed-in.jsonl` (a REFUSED run: not signed in; figures and identifiers stand-ins, shape exact) | a field that is absent or not a count; `modelUsage`; a run that ends before its result (`not_read` `no_report`); what a successful run's report holds beyond these names is not verified |
 | OpenCode | each `step_finish`, span `call` (unchanged) | `engines/opencode.py` | as that module says |
 
+Claude Code's not-signed-in run, as the same recorded fixture shows it (an `assistant` envelope with `error`
+`authentication_failed` and `is_api_error_message` true, then an error `result` that the result alone files as
+`engine_error`), is `auth_failed` on the subscription route, its detail `claude_code.NOT_SIGNED_IN`: the person
+signs Claude Code in and starts the run again. On another route the same envelope leaves the result as it was.
+
 Codex's stop and steer calls are the schema's own (`turn/interrupt`, `turn/steer`); their params are built by
 `codex.interrupt_params` and `codex.steer_params` and sent on no road yet.
 

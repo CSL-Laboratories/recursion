@@ -38,6 +38,14 @@ never 0. When no figure at all is read (the run ended before its ``result``, or 
 fields), every figure is ``unknown`` and ``not_read`` is ``no_report``. ``modelUsage`` (empty in the recording, so
 the shape of its members is not seen), the usage of ``assistant`` envelopes and every other field are not read.
 What the report of a successful run holds beyond these names is not verified.
+
+Not signed in: on the subscription route, an ``assistant`` envelope whose own ``error`` is
+``authentication_failed`` and whose ``is_api_error_message`` is true, followed by an error ``result`` that the
+result alone files as ``engine_error``, is read as the run of an engine that is not signed in: the case the same
+recorded fixture shows. That run is ``auth_failed`` and its detail is ``NOT_SIGNED_IN``, words that name the one
+thing to do and hold no address and no code. Only those two fields of the envelope are read, not its message. On
+any other route the same envelope leaves the result as it was (no such run is recorded), and every other result
+is classified as before.
 """
 
 from __future__ import annotations
@@ -125,6 +133,11 @@ RESULT_COUNTS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_rea
                  "cache_write_tokens": "cache_creation_input_tokens"}
 RESULT_OUTPUT = "output_tokens"
 RESULT_REASONING = ("output_tokens_details", "thinking_tokens")
+# The not-signed-in run, by the same recorded fixture's own fields (the assistant envelope's ``error`` and
+# ``is_api_error_message``; pinned by routes/tests/test_claude_code_not_signed_in.py).
+NOT_SIGNED_IN_ERROR = "authentication_failed"
+NOT_SIGNED_IN = ("Claude Code is not signed in on this machine. Sign in to Claude Code yourself, "
+                 "then start the run again.")
 
 
 def _method_var_missing(name: str, value: str | None) -> bool:
@@ -226,12 +239,14 @@ class ClaudeCodeAdapter(RouteAdapter):
         process.close_stdin()
         conn = c.connection_key(request["route"])
         unread = result_usage_event(None, conn, model)
-        seen: dict = {}
+        seen: dict = {"subscription": request["route"]["connection"]["kind"] == "subscription"}
         try:
             res = self._until_result(process, rid, model, deadline_at, events, seen)
         except BaseException:
             events.append(unread)  # a deadline or a protocol error: its result reads ``events``
             raise
+        if res["code"] == c.ENGINE_ERROR and seen.get("not_signed_in"):
+            res = c.result(rid, c.AUTH_FAILED, events=res["events"], detail=NOT_SIGNED_IN)
         res["events"].append(result_usage_event(seen.get("result"), conn, model))
         return res
 
@@ -244,6 +259,8 @@ class ClaudeCodeAdapter(RouteAdapter):
                     return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="exit after limit")
                 return c.result(rid, c.ENGINE_EXITED, events=events, detail="stdout closed before result")
             kind, sub = msg.get("type"), msg.get("subtype")
+            if kind == "assistant" and seen["subscription"] and _not_signed_in(msg):
+                seen["not_signed_in"] = True  # see the module text, "Not signed in"
             if kind == "system" and sub == "api_retry":
                 events.append(c.event("retry", "claude.system.api_retry", {
                     k: scalar(msg.get(k)) for k in ("attempt", "max_retries", "retry_delay_ms", "error_status", "error")}))
@@ -297,6 +314,12 @@ def _cost(value: object) -> dict:
     if number is None:
         return u.unknown()
     return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
+
+
+def _not_signed_in(msg: dict) -> bool:
+    """Only the envelope's own ``error`` and ``is_api_error_message`` are read, not its message."""
+
+    return msg.get("error") == NOT_SIGNED_IN_ERROR and msg.get("is_api_error_message") is True
 
 
 def _info_fields(info: object) -> dict:

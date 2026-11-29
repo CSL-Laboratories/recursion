@@ -36,6 +36,10 @@ above) and the tests that check that the judge and the hook refuse what they sho
 any way (test names or a -k pattern after the command) prints NOT PROVEN, says how many of the file's
 tests did not run and names a scenario that did not run; it exits with status 0 when every test it ran
 passed, and with status 1 when a test failed or no test ran.
+Where the daemon cannot run (any platform but Linux CPython) the file runs neither scenario: it prints NOT PROVEN
+with the platform's name and exits with the status of the tests that ran, so that a run on Windows or macOS
+passes while its words say that nothing was proven there. The tests of the whole-suite audit, which tells a
+process by /proc, run only on Linux.
 Run so, it runs nothing when the static scan finds a file or folder under core/ that the interpreter may
 import in place of a module (it prints NOT PROVEN and names it): the tests folder is not scanned, and the
 interpreter puts it first on the import path of a script, so it is taken off that path before anything
@@ -316,6 +320,9 @@ class JudgeTests(unittest.TestCase):
             self.assertEqual(judge(read_events(events_path), tmp=tmp, allowed_programs=allowed), [])
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the whole-suite audit (tools/network_audit.py) tells a "
+                     "process by /proc, which only Linux has, and runs nothing where /proc is missing: its tests run "
+                     "only on Linux")
 class SuiteHookTests(unittest.TestCase):
     """tools/network_audit.py, the hook that is run once over the whole suite, is itself held."""
 
@@ -1810,6 +1817,8 @@ class ReadmeWordsTests(unittest.TestCase):
         self.assertIn("Not covered by this proof:", run.stdout)
 
 
+@unittest.skipUnless(DAEMON_RUNS_HERE, "the proof's two scenarios run only where the daemon runs (Linux CPython); "
+                     "on any other platform this file proves nothing and says so")
 class ConfiguredEngineTests(unittest.TestCase):
     """The engine is started by the product's spawn function with build_child_env's environment: not by the
     daemon's launcher (a systemd-run unit), which this test does not run (see NOT_COVERED)."""
@@ -1966,6 +1975,40 @@ class ProofWordsTests(unittest.TestCase):
         run = self._run_file("-k", "no_test_has_this_name")
         self.assertEqual(self._proven_lines(run.stdout), [], run.stdout)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+
+    def test_where_the_daemon_cannot_run_the_words_say_this_platform_runs_neither_scenario(self):
+        both = [name for _label, name in SCENARIOS]
+        for result in (self._fake(passed=both), self._fake(ran=both, skipped=both), self._fake(passed=both[1:])):
+            with self.subTest(passed=sorted(result.passed), skipped=sorted(result.skipped_names)):
+                proven, words = _proof(result, whole=both, here=False)
+                self.assertFalse(proven)
+                self.assertTrue(words.startswith("NOT PROVEN (run-time): this platform runs neither scenario"), words)
+                self.assertIn(sys.platform, words)
+                self.assertIn("nothing is proven on this platform", words)
+        # Where the daemon runs, the words are as before.
+        proven, words = _proof(self._fake(passed=both), whole=both, here=True)
+        self.assertTrue(proven, words)
+        self.assertTrue(words.startswith("PROVEN (run-time):"), words)
+        proven, words = _proof(self._fake(passed=both[1:], ran=both[:1], skipped=both[:1]), whole=both, here=True)
+        self.assertFalse(proven)
+        self.assertIn("the idle daemon scenario was skipped", words)
+        self.assertNotIn("this platform", words)
+
+    def test_where_the_daemon_cannot_run_the_status_is_that_of_the_tests_that_ran(self):
+        import types
+
+        def ran(ok, count):
+            return types.SimpleNamespace(wasSuccessful=lambda: ok, testsRun=count)
+        # Where the daemon runs: a whole run exits 0 only when PROVEN (a skipped scenario is status 1); a narrowed
+        # run exits with the status of the tests it ran.
+        self.assertEqual(_status(ran(True, 79), True, False, here=True), 0)
+        self.assertEqual(_status(ran(True, 79), False, False, here=True), 1)
+        self.assertEqual(_status(ran(True, 2), False, True, here=True), 0)
+        self.assertEqual(_status(ran(False, 2), False, True, here=True), 1)
+        # Where it cannot: the status of the tests that ran; a failure, or no test at all, is status 1.
+        self.assertEqual(_status(ran(True, 79), False, False, here=False), 0)
+        self.assertEqual(_status(ran(False, 79), False, False, here=False), 1)
+        self.assertEqual(_status(ran(True, 0), False, False, here=False), 1)
 
     def test_the_two_scenarios_are_tests_of_this_file(self):
         for _label, name in SCENARIOS:
@@ -2239,10 +2282,33 @@ def _every_test():
 JUDGE_CLASSES = ("JudgeTests", "SuiteHookTests")
 
 
-def _proof(result, whole=None):
+PLATFORM_NAMES = {"darwin": "macOS", "win32": "Windows", "cygwin": "Cygwin on Windows"}
+
+
+def _platform_words():
+    """The words of a run where the daemon cannot run, with the platform's name."""
+    plat = sys.platform
+    label = f"{PLATFORM_NAMES[plat]}, {plat}" if plat in PLATFORM_NAMES else plat
+    return (f"NOT PROVEN (run-time): this platform runs neither scenario ({label}, {sys.implementation.name}): the "
+            "daemon runs only on Linux CPython, so nothing is proven on this platform, and this run's status is that "
+            "of the tests that ran here. To prove it, run " + RUN_BOTH + " on Linux.")
+
+
+def _proof(result, whole=None, here=True):
     """(proven, words): PROVEN only when every test of this file (``whole``, read from the file when not given)
     ran and passed in this very run, the two scenarios among them, read by name from the result and not from
-    what the run was asked to select."""
+    what the run was asked to select. Where the daemon cannot run (``here`` false: the report passes
+    DAEMON_RUNS_HERE) it is never PROVEN, and the words say first that this platform runs neither scenario."""
+    proven, words = _proof_where_the_daemon_runs(result, whole)
+    if here:
+        return proven, words
+    head = "NOT PROVEN (run-time):"
+    rest = words[len(head):].strip() if words.startswith(head) else ""
+    return False, _platform_words() + (" " + rest if rest else "")
+
+
+def _proof_where_the_daemon_runs(result, whole=None):
+    """The words of _proof where the daemon runs."""
     whole = _every_test() if whole is None else set(whole)
     passed = getattr(result, "passed", set())
     ran = getattr(result, "ran", set())
@@ -2284,10 +2350,18 @@ def _proof(result, whole=None):
                   "only that address. The daemon's own launch of an engine was not run.")
 
 
+def _status(result, proven, narrowed, here=True):
+    """The exit status of a run of this file as a script. Where the daemon runs, a whole run exits 0 only when
+    PROVEN, and a narrowed run with the status of the tests it ran (never PROVEN). Where it cannot (``here`` false:
+    the script passes DAEMON_RUNS_HERE), the status of the tests that ran. A run in which no test ran is status 1."""
+    ok = result.wasSuccessful() and result.testsRun > 0
+    return 0 if ok and (proven or narrowed or not here) else 1
+
+
 def _report(result):
     """The words a person reads after a run of this file: what was proven, and what was not. True when proven."""
     print()
-    proven, words = _proof(result)
+    proven, words = _proof(result, here=DAEMON_RUNS_HERE)
     print(words)
     print("Not covered by this proof:")
     for line in NOT_COVERED:
@@ -2321,6 +2395,6 @@ if __name__ == "__main__":
     program = unittest.main(exit=False, testRunner=_Runner)
     proven = _report(program.result)
     narrowed = bool(_every_test() - program.result.ran)
-    ok = program.result.wasSuccessful() and program.result.testsRun > 0
-    # The whole file: status 0 only when PROVEN. A narrowed run: the status of the tests it ran (never PROVEN).
-    raise SystemExit(0 if ok and (proven or narrowed) else 1)
+    # The whole file: status 0 only when PROVEN. A narrowed run, or a run where the daemon cannot run: the status of
+    # the tests it ran (never PROVEN).
+    raise SystemExit(_status(program.result, proven, narrowed, here=DAEMON_RUNS_HERE))

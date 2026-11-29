@@ -63,7 +63,8 @@ reserved for a future content check.
 Each name below is held so that no plugin takes it first, and nothing behind it is built here. A held name
 used where it belongs is refused with its code and the words 'reserved; not available in this release' (a
 held runtime with its own words); a plugin that declares or offers one is refused at load the same way. A
-held record kind has no field that declares it yet, so it is only held. The tests hold this table equal to the
+held record kind has no field that declares it yet, so it is only held; a manifest field named here
+belongs to a later step and is listed only, never refused on the channel. The tests hold this table equal to the
 schemas and the code, row by row and by count. Every list is only appended to, and reserved is not frozen: a
 held name may be corrected until the first build that answers it.
 
@@ -84,10 +85,17 @@ held name may be corrected until the first build that answers it.
 | `occurrence.report` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
 | `process.start` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
 | `process.run` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.read` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.move` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.propose` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.propose_rule` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `prefs.put` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `prefs.get` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
 | `computer.snapshot` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
 | `computer.perform` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
 | `run.ended` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
 | `admission.check` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `run.brief` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
 | `event` | message type | `host.v1.json`, `x-reserved.message_types` |
 | `guard` | message type | `host.v1.json`, `x-reserved.message_types` |
 | `surface.update` | message type | `host.v1.json`, `x-reserved.message_types` |
@@ -107,6 +115,7 @@ held name may be corrected until the first build that answers it.
 | `session.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
 | `routine.record.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
 | `node.receipt.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `tuning_rules` | manifest field, listed only | `manifest.v1.json`, no field yet: a later step of model control |
 
 ## What is not decided
 

@@ -31,6 +31,7 @@ ORIGIN = "run origin"
 PERMISSION = "permission"
 RUNTIME = "runtime"
 RECORD = "record kind"
+FIELD = "manifest field, listed only"
 
 # THE TABLE: every held name and its kind, each list in its own order.
 HELD = (
@@ -49,10 +50,17 @@ HELD = (
     ("occurrence.report", TO_DAEMON),
     ("process.start", TO_DAEMON),
     ("process.run", TO_DAEMON),
+    ("levers.read", TO_DAEMON),
+    ("levers.move", TO_DAEMON),
+    ("levers.propose", TO_DAEMON),
+    ("levers.propose_rule", TO_DAEMON),
+    ("prefs.put", TO_DAEMON),
+    ("prefs.get", TO_DAEMON),
     ("computer.snapshot", TO_HOST),
     ("computer.perform", TO_HOST),
     ("run.ended", TO_HOST),
     ("admission.check", TO_HOST),
+    ("run.brief", TO_HOST),
     ("event", MESSAGE),
     ("guard", MESSAGE),
     ("surface.update", MESSAGE),
@@ -72,6 +80,7 @@ HELD = (
     ("session.v1", RECORD),
     ("routine.record.v1", RECORD),
     ("node.receipt.v1", RECORD),
+    ("tuning_rules", FIELD),
 )
 # What each list held before this change: the new names come after these, in the table's order.
 HELD_BEFORE = {
@@ -153,7 +162,7 @@ class OneTable(unittest.TestCase):
                 self.assertEqual(schema, held(kind))
                 if code is not None:
                     self.assertEqual(code, held(kind))
-        self.assertEqual({k for _, k in HELD}, set(listed()))
+        self.assertEqual({k for _, k in HELD} - {FIELD}, set(listed()))
 
     def test_each_list_keeps_the_names_it_held_and_appends_the_new_ones_in_order(self):
         for kind, before in HELD_BEFORE.items():
@@ -209,6 +218,10 @@ class UsedWhereItBelongs(unittest.TestCase):
                     self.assertIn("no field is made", host_schema()["x-reserved"]["run_origin_about"])
                 elif kind == RECORD:
                     self.assertTrue(manifest_reserved("record_kind")[name]["description"].strip())
+                elif kind == FIELD:
+                    manifest = json.loads((V1 / "manifest.v1.json").read_text(encoding="utf-8"))
+                    self.assertNotIn(name, manifest["properties"], "a listed field is built now")
+                    self.assertNotIn(name, hc.RESERVED_CALL_NAMES + hc.RESERVED_DAEMON_CALL_NAMES)
                 else:
                     self.assertIn(kind, (PERMISSION, RUNTIME))  # used only by being declared: below
 
@@ -276,7 +289,7 @@ class DeclaredOrOfferedByAPlugin(unittest.TestCase):
                     manifest = json.loads((V1 / "manifest.v1.json").read_text(encoding="utf-8"))
                     self.assertNotIn("record_kinds", manifest["properties"], "a field declares record kinds now")
                 else:
-                    self.assertIn(kind, (MESSAGE, ORIGIN))  # a plugin declares no message type or origin
+                    self.assertIn(kind, (MESSAGE, ORIGIN, FIELD))  # declared nowhere yet
         host = hc.HostEnd({"registry": lambda: {"panels": []}, "surfaces": lambda: []})
         self.assertEqual(host.receive(call("registry"))["type"], "result", "a plugin offering no held name is refused")
 

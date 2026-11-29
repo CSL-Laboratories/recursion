@@ -36,7 +36,13 @@
       {"name": "routine.propose", "about": "A plugin offers a routine a model drafted; it is kept inert until the person admits it."},
       {"name": "occurrence.report", "about": "A plugin offers what happened to an occurrence (missed, overlap-skipped); it is stored as the plugin's claim."},
       {"name": "process.start", "about": "A plugin's host asks the core to start a program the plugin owns, as a run of its own with its own Stop."},
-      {"name": "process.run", "about": "A plugin's host asks the core to run a program to its end and return its exit and output."}
+      {"name": "process.run", "about": "A plugin's host asks the core to run a program to its end and return its exit and output."},
+      {"name": "levers.read", "about": "A plugin's host reads, within an open call of the daemon, the settings the model it serves may see."},
+      {"name": "levers.move", "about": "A plugin's host moves settings for the model it serves, within an open call of the daemon and inside the tiers the person set."},
+      {"name": "levers.propose", "about": "A plugin's host proposes a value for a setting out of the model's reach; only the person's act admits it."},
+      {"name": "levers.propose_rule", "about": "A plugin's host proposes a tuning rule a model drafted; a move of continuous tuning cites a declared rule, and only the person's act admits one."},
+      {"name": "prefs.put", "about": "A plugin's host keeps one private preference of its own plugin; the core never reads it for a decision."},
+      {"name": "prefs.get", "about": "A plugin's host reads back its own plugin's private preferences."}
     ],
     "message_types": [
       {"name": "event", "about": "An event delivered to a host that subscribed to it."},
@@ -53,7 +59,8 @@
       {"name": "computer.snapshot", "about": "The daemon asks the computer and browser executor for what its session shows now."},
       {"name": "computer.perform", "about": "The daemon asks the computer and browser executor to perform one action in its session."},
       {"name": "run.ended", "about": "The daemon tells a plugin that a run ended, with its usage and its leaf readings."},
-      {"name": "admission.check", "about": "The daemon asks a plugin's admission check whether a run may start; the core's answer is the last."}
+      {"name": "admission.check", "about": "The daemon asks a plugin's admission check whether a run may start; the core's answer is the last."},
+      {"name": "run.brief", "about": "At a run's start the daemon asks a plugin of model control for the run's start brief; the answer is bounded and labelled."}
     ],
     "daemon_call_names_about": "Call names reserved for later work that the daemon is to send to a plugin's host, kept apart from call_names, whose names a host sends: here the core asks a plugin and the plugin answers by result or refusal. A host refuses each one 'call_reserved' with the words 'reserved; not available in this release' before any other check of the name, and nothing runs; at the daemon such a name is one it does not know. This list is append-only, and reserved is not frozen."
   },

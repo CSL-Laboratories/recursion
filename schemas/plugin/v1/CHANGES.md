@@ -28,7 +28,10 @@ plugin's host, apart from `call_names`, whose names a host sends: `computer.snap
 (the daemon to the computer and browser executor), `run.ended` (a run ended, with its usage) and
 `admission.check` (whether a run may start; the core's answer is the last). At the host each is refused
 `call_reserved` with the same words before any other check of the name; at the daemon each is a name it
-does not know. The names held for the core are one table in `README.md`. What it breaks: a host that sent one
+does not know. The seam of model control and a plugin's private preferences are held the same way: the
+names a host sends grow by `levers.read`, `levers.move`, `levers.propose`, `levers.propose_rule`,
+`prefs.put` and `prefs.get`, and the names the daemon sends by `run.brief` (a run's start brief). The
+names held for the core are one table in `README.md`. What it breaks: a host that sent one
 of these names got `call_unknown` and now gets `call_reserved`, and so does a daemon that sends a host one of
 the daemon's names; a plugin whose functions offer one is refused.
 

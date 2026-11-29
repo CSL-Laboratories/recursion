@@ -462,6 +462,24 @@ class DirectionTests(unittest.TestCase):
     def test_process_run_from_the_host_is_reserved(self):
         self.assert_reserved_from_the_host("process.run")
 
+    def test_levers_read_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.read")
+
+    def test_levers_move_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.move")
+
+    def test_levers_propose_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.propose")
+
+    def test_levers_propose_rule_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.propose_rule")
+
+    def test_prefs_put_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("prefs.put")
+
+    def test_prefs_get_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("prefs.get")
+
     def test_every_reserved_call_name_has_its_test_from_the_host(self):
         tested = {name[len("test_"):-len("_from_the_host_is_reserved")].replace("_", ".", 1)
                   for name in dir(self) if name.endswith("_from_the_host_is_reserved")}

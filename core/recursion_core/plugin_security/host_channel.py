@@ -139,10 +139,11 @@ CALL_NAMES: dict[str, tuple[str, ...]] = {
 # reserved call name is sent by a plugin's host to the daemon.
 RESERVED_CALL_NAMES = ("run.request", "computer.open", "computer.act", "computer.observe", "computer.close",
                        "net.request", "net.connect", "run.input", "unit.stop", "event.append", "engine.register",
-                       "routine.propose", "occurrence.report", "process.start", "process.run")
+                       "routine.propose", "occurrence.report", "process.start", "process.run", "levers.read",
+                       "levers.move", "levers.propose", "levers.propose_rule", "prefs.put", "prefs.get")
 # Reserved names the daemon is to send a plugin's host (host.v1.json x-reserved.daemon_call_names), apart from
 # the list above: refused as reserved at the host, never built here; at the daemon each is a name it does not know.
-RESERVED_DAEMON_CALL_NAMES = ("computer.snapshot", "computer.perform", "run.ended", "admission.check")
+RESERVED_DAEMON_CALL_NAMES = ("computer.snapshot", "computer.perform", "run.ended", "admission.check", "run.brief")
 RESERVED_MESSAGE_TYPES = ("event", "guard", "surface.update")
 # Every held call name, whichever side is to send it: no plugin's functions may offer one (HostEnd).
 _HELD_CALL_NAMES = frozenset(RESERVED_CALL_NAMES + RESERVED_DAEMON_CALL_NAMES)

@@ -107,6 +107,11 @@ STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
 # first request, in bytes, the socket reads before a connection holds a slot.
 CONTROL_IDLE_ROW = 'daemon.control_idle_ms'
 READING_FRAME_ROW = 'daemon.control_reading_frame_bytes'
+# The settings row of how many connections whose first request is not read yet the socket reads at once.
+READING_MAX_ROW = 'daemon.control_reading_max'
+# Open descriptors kept for the daemon's own files above the socket's reading stage: the row above may be at most
+# the soft descriptor limit less this (a named figure, to become a row of its own).
+DESCRIPTOR_MARGIN = 64
 # The member of a control request by which a relay names the paired key it forwards the request for. A request
 # without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
 # a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
@@ -1191,14 +1196,33 @@ def control_server(directory, handler, loaded):
     and at most so many at once for one paired key, named by ``relayed_for``. No connection holds a slot before
     its whole first request is read: it must be whole within ``STOP_SILENT_ROW``, a first request larger than
     ``READING_FRAME_ROW`` is read on an ordinary slot, and between requests a connection may wait
-    ``CONTROL_IDLE_ROW``."""
+    ``CONTROL_IDLE_ROW``. The reading stage holds at most ``READING_MAX_ROW`` connections; a value above the soft
+    descriptor limit less ``DESCRIPTOR_MARGIN`` is refused here, with words naming the row and the limit."""
+    reading_max = _in_force(loaded, READING_MAX_ROW)
+    soft = _soft_descriptor_limit()
+    if soft is not None and reading_max > soft - DESCRIPTOR_MARGIN:
+        raise ValueError(f"{READING_MAX_ROW} = {reading_max} is more than this daemon may hold open: its soft limit of "
+                         f"open descriptors is {soft}, and {DESCRIPTOR_MARGIN} of them are kept for its own files; "
+                         f"set {READING_MAX_ROW} to {max(soft - DESCRIPTOR_MARGIN, 0)} or less in the settings file, "
+                         f"or raise the limit (ulimit -n) before the daemon starts; the daemon does not start")
     total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
     return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
                              reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
                              reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
                              first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
                              idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
-                             reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW))
+                             reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW),
+                             reading_max=reading_max, reading_max_name=READING_MAX_ROW)
+
+
+def _soft_descriptor_limit():
+    """This process's soft limit of open descriptors, or None where it has none or it cannot be read."""
+    try:
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, OSError, ValueError):
+        return None
+    return None if soft == resource.RLIM_INFINITY or soft < 0 else soft
 
 
 def _in_force(loaded, name):

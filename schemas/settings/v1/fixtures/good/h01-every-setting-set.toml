@@ -16,3 +16,5 @@ stop_reserved_silent_ms = 1500
 # slot.
 control_idle_ms = 20000
 control_reading_frame_bytes = 32768
+# At most 256 connections that have not sent their first request are read at once.
+control_reading_max = 256

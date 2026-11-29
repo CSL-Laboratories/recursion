@@ -123,6 +123,11 @@ SETTINGS: tuple[Setting, ...] = (
             "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection "
             "whose first request is announced larger is read on an ordinary connection slot, or answered busy when "
             "none is free.", floor=4096, ceiling=1048576),
+    Setting("daemon.control_reading_max", int, 512,
+            "How many connections that have not yet sent their whole first request the daemon reads at once; "
+            "when one more comes, the oldest such connection of the process that holds the most of them is "
+            "closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open "
+            "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

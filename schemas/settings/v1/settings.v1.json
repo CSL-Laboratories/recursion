@@ -64,6 +64,13 @@
           "description": "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection whose first request is announced larger is read on an ordinary connection slot, or answered busy when none is free.",
           "minimum": 4096,
           "maximum": 1048576
+        },
+        "control_reading_max": {
+          "type": "integer",
+          "default": 512,
+          "description": "How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start.",
+          "minimum": 16,
+          "maximum": 65536
         }
       },
       "additionalProperties": true

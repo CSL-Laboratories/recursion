@@ -20,10 +20,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if sys.platform.startswith("linux"):
     from recursion_core import settings
-    from recursion_core.control_transport import UnixControlClient
+    from recursion_core.control.client import SocketAPI
+    from recursion_core.control_transport import TransportBusy, UnixControlClient
     from recursion_core.control_transport.framing import encode_frame, read_frame
     from recursion_core.daemon import control_adapter
 
@@ -249,6 +251,66 @@ class AFirstRequestLargerThanTheStageReadsTakesAnOrdinarySlot(_Case):
         self.assertEqual(("busy", False), (reply["error"]["code"], reply["error"]["delivered"]), reply)
         self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "q-small"},
                          self._send(server, _stop("small")))   # a Stop the stage reads finds its reserved slot
+
+
+class AFullStageLetsGoTheOldestOfTheProcessHoldingTheMost(_Case):
+    def test_t5_the_oldest_of_the_process_holding_the_most_go_first_and_no_stop_is_kept_out(self):
+        """The stage at 32 by the row; one process holds one older silent connection, a second keeps opening 64
+        silent ones; another client sends a Stop every 50 ms. Every Stop is answered; the connections let go are
+        the second process's oldest, each told reading_full; the first process's one is kept."""
+        server = self.serve("control_reading_max = 32\nstop_reserved_silent_ms = 20000\n")
+        older = self.peer(server, "silent", held=1, seconds=10)
+        counted = self.peer(server, "probe", seconds=3.0, every=0.05)
+        many = self.peer(server, "silent", held=64, gap=0.02, seconds=10)
+        counted.wait(3.0 + PROCESS_WAIT_S)
+        self.assert_every_stop_answered(self.report(counted)["outcomes"], 15)
+        self.assertLessEqual(server.reading, 32)
+        ends = self.report(many)["ends"]
+        let_go = len(ends) - ends[::-1].index("busy:reading_full") if "busy:reading_full" in ends else 0
+        self.assertGreaterEqual(let_go, 64 + 1 - 32, ends)
+        self.assertEqual((["busy:reading_full"] * let_go, ["open"] * (64 - let_go)), (ends[:let_go], ends[let_go:]),
+                         "the connections let go are not the oldest of the process holding the most")
+        self.assertEqual(["open"], self.report(older)["ends"], "the other process's older connection was let go")
+
+    def test_a_client_let_go_reads_the_words_and_the_stop_is_not_delivered(self):
+        server = self.serve("control_reading_max = 16\nstop_reserved_silent_ms = 20000\n")
+        first = UnixControlClient(server.path, timeout_s=5.0)      # this process's two oldest connections
+        self.addCleanup(first.close)
+        second = UnixControlClient(server.path, timeout_s=5.0)
+        self.addCleanup(second.close)
+        others = []
+        for _ in range(16):
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(sock.close)
+            sock.connect(server.path)
+            others.append(sock)
+        deadline = time.monotonic() + PROCESS_WAIT_S
+        while server.refused.count("reading_full") < 2:
+            self.assertLess(time.monotonic(), deadline, f"no connection was let go: {server.refused}")
+            time.sleep(0.01)
+        with self.assertRaises(TransportBusy) as caught:
+            first.request(_stop("r1"))
+        words = str(caught.exception)
+        for part in ("closed to make room", "daemon.control_reading_max = 16", "request not delivered",
+                     "a Stop sent whole is not affected"):
+            self.assertIn(part, words)
+        self.assertNotIn("stopped", words)
+        receipt = SocketAPI(server.path, connect=lambda path, timeout_s: second).call("run.stop", {"run_id": "r2"})
+        self.assertEqual((False, "busy"), (receipt["delivered"], receipt["detail"]), receipt)
+
+    def test_the_row_above_the_soft_descriptor_limit_less_64_is_refused_at_start_with_words(self):
+        self.assertEqual(512, self.rows()["daemon.control_reading_max"])
+        loaded = self.rows("control_reading_max = 100\n")
+        with mock.patch("resource.getrlimit", return_value=(150, 4096)):
+            with self.assertRaises(ValueError) as caught:
+                control_adapter.control_server(str(self.tmp / "s"), self.handler, loaded)
+        words = str(caught.exception)
+        for part in ("daemon.control_reading_max = 100", "150", "set daemon.control_reading_max to 86 or less",
+                     "the daemon does not start"):
+            self.assertIn(part, words)
+        with mock.patch("resource.getrlimit", return_value=(164, 4096)):
+            control_adapter.control_server(str(self.tmp / "s"), self.handler, loaded)   # 100 = 164 less 64: taken
+        self.assertEqual(512, self.rows("control_reading_max = 15\n")["daemon.control_reading_max"])
 
 
 if __name__ == "__main__":

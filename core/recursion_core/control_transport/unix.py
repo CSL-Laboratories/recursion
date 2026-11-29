@@ -61,6 +61,10 @@ IDLE_TIMEOUT_S = 30.0
 # The largest first request the reading stage reads itself; one announced larger is read on an ordinary slot, as
 # before. The daemon passes its row daemon.control_reading_frame_bytes.
 READING_FRAME_BYTES = 65536
+# How many connections the reading stage holds at once; the daemon passes its row daemon.control_reading_max.
+READING_MAX = 512
+# The reason of the busy frame the reading stage sends a connection it lets go to make room; the client reads it.
+READING_REASONS = ("reading_full",)
 # Sent, without reading anything, to an authenticated peer over the connection cap, so a
 # client can tell "not delivered, server busy" from a refusal or a crash.
 BUSY_FRAME = encode_frame(
@@ -318,6 +322,12 @@ class UnixControlServer:
     (None: ``idle_timeout_s``), or the connection is closed with no frame. One whose header announces more than
     ``reading_frame_bytes`` leaves the stage for an ordinary slot, which reads the rest as before (``busy`` if
     none is free). ``reading`` is how many connections the stage holds now.
+
+    The stage holds at most ``reading_max`` connections. When one more comes, the oldest staged connection of the
+    process that holds the most staged connections (its pid at accept; a peer with no pid is one holder) gets a
+    ``busy`` frame (reason ``reading_full``, the bound under the name ``reading_max_name``), not delivered, and is
+    let go. A connection that writes its request whole at connect leaves the stage on its first turn, so it is
+    never the oldest that waits there.
     """
 
     def __init__(
@@ -340,6 +350,8 @@ class UnixControlServer:
         reserved_names: tuple[str, str, str] = RESERVED_NAMES,
         first_request_timeout_s: float | None = None,
         reading_frame_bytes: int = READING_FRAME_BYTES,
+        reading_max: int = READING_MAX,
+        reading_max_name: str = "reading_max",
     ) -> None:
         directory = refuse_remote_bind(directory)
         if not name or "/" in name or name in (".", ".."):
@@ -354,6 +366,8 @@ class UnixControlServer:
                                    else _seconds("first_request_timeout_s", first_request_timeout_s))
         if isinstance(reading_frame_bytes, bool) or not isinstance(reading_frame_bytes, int) or reading_frame_bytes < 0:
             raise ValueError(f"reading_frame_bytes must be a whole number, 0 or more; found {reading_frame_bytes!r}")
+        if isinstance(reading_max, bool) or not isinstance(reading_max, int) or reading_max < 1:
+            raise ValueError(f"reading_max must be a whole number, 1 or more; found {reading_max!r}")
         # Checked only when it is used: a server with no reserved slots ignores it, as before.
         if reserved_connections:
             reserved_timeout_s = _seconds("reserved_timeout_s", reserved_timeout_s)
@@ -382,6 +396,10 @@ class UnixControlServer:
         # accept thread changes it; ``reading`` reads its size.
         self._stage: dict[int, _Staged] = {}
         self._next_stage_id = 0
+        self._reading_max = reading_max
+        self._reading_max_name = reading_max_name
+        # The staged connections of each holder (the peer's pid at accept, None when it has none), oldest first.
+        self._holders: dict[int | None, dict[int, _Staged]] = {}
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._sock: socket.socket | None = None
@@ -557,6 +575,7 @@ class UnixControlServer:
         with self._lock:
             self.accepted += 1
         self._stage[staged.stage_id] = staged
+        self._holders.setdefault(staged.holder, {})[staged.stage_id] = staged
         # One read at once: a request written whole before the accept is whole now, and leaves the stage here.
         if self._read_staged(staged, selector) and staged.stage_id in self._stage:
             try:
@@ -565,6 +584,30 @@ class UnixControlServer:
             except (OSError, ValueError):
                 self._unstage(staged, selector)
                 _close_quietly(conn)
+        while len(self._stage) > self._reading_max:
+            self._make_room(selector)
+
+    def _make_room(self, selector: selectors.BaseSelector) -> None:
+        """Let go the oldest staged connection of the holder with the most staged connections (of two holding as
+        many, the one whose oldest came first), with a busy frame that says why."""
+        holder = max(self._holders, key=lambda h: (len(self._holders[h]), -next(iter(self._holders[h]))))
+        staged = next(iter(self._holders[holder].values()))
+        self._unstage(staged, selector)
+        self._refuse(READING_REASONS[0])
+        with self._lock:
+            self.accepted -= 1  # let go for want of room: not counted as taken in
+        _send_nowait(staged.conn, self._reading_full_frame())
+        _close_quietly(staged.conn)
+
+    def _reading_full_frame(self) -> bytes:
+        limit, name = self._reading_max, self._reading_max_name
+        words = (f"busy: this connection had not sent its whole request and was closed to make room: the daemon "
+                 f"reads at most {limit} connections that have not sent one ({name} = {limit}), and the process "
+                 f"holding the most of them loses its oldest first; request not delivered; send it again, written "
+                 f"whole as soon as the connection is open; a Stop sent whole is not affected")
+        return encode_frame({"ok": False, "error": {"code": "busy", "layer": "transport", "delivered": False,
+                                                    "retryable": True, "reason": READING_REASONS[0], "limit": limit,
+                                                    "setting": name, "detail": words}})
 
     def _read_staged(self, staged: _Staged, selector: selectors.BaseSelector) -> bool:
         """Read what ``staged`` has sent (its header, then its body: at most one first frame). True while it
@@ -613,6 +656,11 @@ class UnixControlServer:
 
     def _unstage(self, staged: _Staged, selector: selectors.BaseSelector) -> None:
         self._stage.pop(staged.stage_id, None)
+        held = self._holders.get(staged.holder)
+        if held is not None:
+            held.pop(staged.stage_id, None)
+            if not held:
+                del self._holders[staged.holder]
         if staged.registered:
             staged.registered = False
             try:
@@ -836,12 +884,14 @@ class UnixControlServer:
 class _Staged:
     """A connection in the reading stage: taken in, its first whole request not read yet; it holds no slot."""
 
-    __slots__ = ("stage_id", "conn", "cred", "deadline", "buf", "registered")
+    __slots__ = ("stage_id", "conn", "cred", "deadline", "buf", "registered", "holder")
 
     def __init__(self, stage_id: int, conn: socket.socket, cred: PeerCred, deadline: float) -> None:
         self.stage_id, self.conn, self.cred, self.deadline = stage_id, conn, cred, deadline
         self.buf = bytearray()
         self.registered = False
+        pid = cred.pid
+        self.holder = pid if type(pid) is int and pid > 0 else None  # who it is counted under for making room
 
 
 class _Prefix:
@@ -1015,12 +1065,13 @@ def _transport_refusal(response: Message) -> TransportBusy | PeerNotAdmitted | N
 
 
 def _share_refusal(response: Message) -> str | None:
-    """The words of the busy frame a reserved connection sends when a peer's share is in use, else None. Only the
-    transport sends it: a handler's reply that claims the transport layer is rewritten (``_handler_reply``)."""
+    """The words of the busy frame a reserved connection sends when a peer's share is in use, or the reading stage
+    sends a connection it let go to make room (``READING_REASONS``), else None. Only the transport sends it: a
+    handler's reply that claims the transport layer is rewritten (``_handler_reply``)."""
     error = response.get("error")
     if (set(response) == {"ok", "error"} and response.get("ok") is False and isinstance(error, dict)
             and error.get("code") == "busy" and error.get("layer") == "transport" and error.get("delivered") is False
-            and error.get("reason") in SHARE_REASONS and isinstance(error.get("detail"), str)):
+            and error.get("reason") in (*SHARE_REASONS, *READING_REASONS) and isinstance(error.get("detail"), str)):
         return error["detail"]
     return None
 

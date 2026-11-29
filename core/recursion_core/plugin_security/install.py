@@ -498,7 +498,8 @@ def _fetch_named(git_repository: str | None, chosen) -> bytes:
             repository, chosen.source_commit, chosen.source_path,
             expected_sha256=manifest.artifact_sha256, install_scripts=manifest.install_scripts)
     except SourceRefused as exc:
-        raise InstallRefused(exc.code) from None
+        # A refusal that carries words (a git process left running, a folder kept) shows them under the code.
+        raise InstallRefused(exc.code, detail=exc.detail, show_detail=bool(exc.detail)) from None
 
 
 def _parsed_manifest(raw: bytes):

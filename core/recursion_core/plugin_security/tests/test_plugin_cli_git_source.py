@@ -811,9 +811,12 @@ class GitPathOSErrorTests(unittest.TestCase):
             str(self.bare), "a" * 40, "plugin.py", expected_sha256="0" * 64)
 
     def child(self, *outcomes):
-        """A stand-in for the git child whose ``communicate`` gives ``outcomes`` in turn."""
+        """A stand-in for the git child whose reader meets ``outcomes[0]``; its group is then proven empty."""
         proc = unittest.mock.Mock(pid=object(), returncode=None)
-        proc.communicate.side_effect = list(outcomes)
+        for started in (patch.object(self.gs, "_read_capped", side_effect=list(outcomes[:1])),
+                        patch.object(self.gs, "_group_gone", return_value=True)):
+            started.start()
+            self.addCleanup(started.stop)
         return proc
 
     def no_group_signal(self, **kwargs):

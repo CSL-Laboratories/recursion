@@ -76,6 +76,10 @@ class Setting:
     choices: tuple | None = None
 
 
+# The ceiling of admission.check_time_bound_s: a plugin check that has not answered within a day is hung, and
+# the figure stays below threading.TIMEOUT_MAX on every platform, so waiting for a check can never raise.
+ADMISSION_CHECK_BOUND_CEILING_S = 86400.0
+
 # Append-only. The type is bool, int, float or str. A row that loosens safety has the safe value as its default,
 # so a file that cannot be read as a whole, which leaves every default in force, can never loosen anything.
 SETTINGS: tuple[Setting, ...] = (
@@ -83,11 +87,17 @@ SETTINGS: tuple[Setting, ...] = (
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
     Setting("admission.check_time_bound_s", float, 5.0,
             "How many seconds the core waits for one plugin's admission check before it refuses the run; a "
-            "check that has not answered by then refuses, with the plugin's name.", floor=0.0),
+            "check that has not answered by then refuses, with the plugin's name.", floor=0.0,
+            ceiling=ADMISSION_CHECK_BOUND_CEILING_S),
     Setting("admission.without_quota_check", str, "refuse_metered",
-            "What the core does with a paid route when no quota plugin admitted it: refuse_metered (the "
-            "default) refuses it with the reason; admit_metered starts it.",
+            "What the core does with a paid route when no quota plugin admitted it: refuse_metered refuses it "
+            "and names the one step that allows paid runs; admit_metered starts it. A value that is not one "
+            "of the two refuses.",
             choices=("refuse_metered", "admit_metered")),
+    Setting("admission.quota_check", str, "",
+            "The name of the one plugin whose admission check answers for spend: only its yes lets a paid "
+            "route start past the core's own rule. Empty: no plugin answers for spend, and the core's own "
+            "rule decides."),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

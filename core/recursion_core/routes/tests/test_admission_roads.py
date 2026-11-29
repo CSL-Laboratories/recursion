@@ -45,8 +45,14 @@ def gate(**rows):
     return adm, adm.Admission(rows or None)
 
 
+def refusing():
+    """An admission that says so: paid routes refused while no quota plugin answers (the row, passed)."""
+    from recursion_core import admission as adm
+    return adm.Admission({adm.ROW_WITHOUT_QUOTA: adm.REFUSE_METERED})
+
+
 def recorder(adm, seen, *, quota=True):
-    gate_ = adm.Admission()
+    gate_ = adm.Admission({adm.ROW_QUOTA_CHECK: "recorder"})
     gate_.add_check("recorder", lambda a: seen.append((a.road, a.attempt)) or True, quota=quota)
     return gate_
 
@@ -78,11 +84,13 @@ class RouteServiceRoadTest(Folder):
     def test_a_paid_route_with_no_quota_plugin_is_refused_with_words_and_nothing_starts(self) -> None:
         clock = FakeClock()
         launcher = FakeLauncher([claude_ok()], clock)
-        res = self.service(launcher, clock).handle(request())
+        res = self.service(launcher, clock, admission=refusing()).handle(request())
         self.assertEqual(launcher.calls, [], "nothing may start")
         self.assertEqual(res["code"], c.LAUNCH_REFUSED)
-        self.assertTrue(res["detail"].startswith("admission_no_quota_check: no quota plugin answered, so a paid "
-                                                 "route was not started; unmetered routes still run"), res["detail"])
+        self.assertTrue(res["detail"].startswith("admission_no_quota_check: This run would be charged to "),
+                        res["detail"])
+        self.assertIn("no quota plugin answered, so a paid route was not started; unmetered routes still run",
+                      res["detail"])
 
     def test_an_unmetered_route_runs(self) -> None:
         clock = FakeClock()
@@ -119,7 +127,7 @@ class RouteServiceRoadTest(Folder):
         breaker = ConnectionBreaker(clock)
         breaker.admit = mock.Mock(wraps=breaker.admit)
         service = RouteService({"claude_code": ClaudeCodeAdapter(FakeLauncher([], clock), clock, lambda *a: "x", {})},
-                               breaker, clock)
+                               breaker, clock, admission=refusing())
         service.handle(request())
         breaker.admit.assert_not_called()
 
@@ -145,6 +153,12 @@ class EvalDirectArmRoadTest(Folder):
 
     def test_the_direct_arm_is_refused_without_a_quota_plugin_and_nothing_starts(self) -> None:
         from eval import arms
+        # The arm builds its admission from the person's settings file: here one that says paid runs are refused.
+        config = self.root / "config" / "recursion"
+        config.mkdir(parents=True, mode=0o700)
+        (config / "settings.toml").write_text('version = 1\n[admission]\nwithout_quota_check = "refuse_metered"\n',
+                                             encoding="utf-8")
+        os.chmod(config / "settings.toml", 0o600)
         started, refused = self.run_arm(arms.DirectArm("claude_code", model="m"))
         self.assertEqual(started, [], "nothing may start")
         self.assertIsNotNone(refused)

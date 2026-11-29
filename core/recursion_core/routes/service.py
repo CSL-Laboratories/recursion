@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
-from recursion_core.admission import Admission, Ask, scope
+from recursion_core.admission import Admission, Ask, read_answer, scope
 from recursion_core.routes import contract as c
 from recursion_core.routes import limits as lim
 from recursion_core.routes.base import RouteAdapter
@@ -22,8 +22,8 @@ class RouteService:
                  clock: Callable[[], float], *, limits: Mapping | None = None,
                  admission: Admission | None = None) -> None:
         self._adapters, self._breaker, self._clock = dict(adapters), breaker, clock
-        # The one admission function. None: the shipped rows, which refuse a paid route while no quota
-        # plugin answers; the daemon passes the one built from the person's settings and plugins.
+        # The one admission function. None: the shipped rows (admission.without_quota_check decides a paid
+        # route no quota plugin admitted); the daemon passes the one built from the person's settings and plugins.
         self._admission = admission if admission is not None else Admission()
         # The user's default limit behaviour; a request's own route.limits overrides it. Default: ask.
         self._limits = lim.validate_limits(limits if limits is not None else lim.DEFAULT_LIMITS)
@@ -76,12 +76,18 @@ class RouteService:
         if remaining <= 0:
             return c.result(rid, c.DEADLINE_EXCEEDED, detail="recursion deadline")
         # Admission first: a refusal leaves the breaker untouched (no probe lease is taken for a run that
-        # does not start). The answer's token is held only while the adapter launches this attempt.
-        answer = self._admission.admit(Ask(run_id=rid, road="route_service", engine=route["engine"],
-                                           model=str(model), connection=str(connection), tenant=str(tenant),
-                                           metered=getattr(adapter, "metered", True) is not False,
-                                           attempt=attempt, deadline_s=remaining))
-        if not answer["admitted"]:
+        # does not start). The answer's token is held only while the adapter launches this attempt. Only an
+        # answer that says True and carries the function's own token starts it; any other answer, and an
+        # admission that raises, is a refusal (read_answer).
+        try:
+            answer = self._admission.admit(Ask(run_id=rid, road="route_service", engine=route["engine"],
+                                               model=str(model), connection=str(connection), tenant=str(tenant),
+                                               metered=getattr(adapter, "metered", True) is not False,
+                                               attempt=attempt, deadline_s=remaining))
+        except Exception as exc:  # noqa: BLE001 - an admission that raises admits nothing
+            answer = exc
+        answer = read_answer(answer)
+        if answer["admitted"] is not True:
             return c.result(rid, c.LAUNCH_REFUSED, detail=f"{answer['code']}: {answer['reason']}")
         # The probe lease is bounded by the time still left (plus grace), so a probe still running
         # inside its deadline is never joined by a second probe on the same connection (11.2, C1-18).

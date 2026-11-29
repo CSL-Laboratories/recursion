@@ -13,6 +13,11 @@ from recursion_core import admission as adm
 from recursion_core import settings
 
 
+# Each test that rests on paid routes being refused says so by passing the row: the shipped default is
+# pinned by one test only (test_the_two_rows_are_declared_with_their_shipped_defaults).
+REFUSING = {adm.ROW_WITHOUT_QUOTA: adm.REFUSE_METERED}
+
+
 def ask(**over) -> adm.Ask:
     base = dict(run_id="run-1", road="route_service", engine="claude_code", model="m", connection="subscription:a",
                 tenant="t", metered=True)
@@ -26,14 +31,15 @@ class RowsTest(unittest.TestCase):
         self.assertIs(bound.type, float)
         self.assertEqual(bound.default, 5.0)
         self.assertEqual(bound.floor, 0.0)
-        self.assertIsNone(bound.ceiling)
+        self.assertEqual(bound.ceiling, settings.ADMISSION_CHECK_BOUND_CEILING_S)
         without = settings.DECLARED[adm.ROW_WITHOUT_QUOTA]
         self.assertEqual(without.default, adm.REFUSE_METERED)
         self.assertEqual(without.choices, (adm.REFUSE_METERED, adm.ADMIT_METERED))
 
     def test_a_row_that_is_not_a_value_keeps_the_safe_default(self) -> None:
-        for rows in ({adm.ROW_WITHOUT_QUOTA: "yes"}, {adm.ROW_WITHOUT_QUOTA: True}, {adm.ROW_TIME_BOUND: -1.0},
-                     {adm.ROW_TIME_BOUND: "5"}, {adm.ROW_TIME_BOUND: True}, None, object()):
+        for rows in ({adm.ROW_WITHOUT_QUOTA: "yes"}, {adm.ROW_WITHOUT_QUOTA: True}, {**REFUSING, adm.ROW_TIME_BOUND: -1.0},
+                     {**REFUSING, adm.ROW_TIME_BOUND: "5"}, {**REFUSING, adm.ROW_TIME_BOUND: True},
+                     {**REFUSING, adm.ROW_QUOTA_CHECK: 5}, object()):
             with self.subTest(rows=rows):
                 answer = adm.Admission(rows).admit(ask())
                 self.assertFalse(answer["admitted"])
@@ -42,7 +48,7 @@ class RowsTest(unittest.TestCase):
 
 class CoreTest(unittest.TestCase):
     def test_no_quota_plugin_and_a_metered_route_is_refused_with_words(self) -> None:
-        answer = adm.Admission().admit(ask())
+        answer = adm.Admission(REFUSING).admit(ask())
         self.assertEqual((answer["admitted"], answer["code"], answer["by"]), (False, adm.NO_QUOTA, "core"))
         self.assertIsNone(answer["token"])
         self.assertIn("no quota plugin answered, so a paid route was not started; unmetered routes still run",
@@ -59,19 +65,19 @@ class CoreTest(unittest.TestCase):
         self.assertTrue(answer["admitted"])
 
     def test_a_quota_check_that_admits_lets_a_metered_route_start(self) -> None:
-        gate = adm.Admission()
+        gate = adm.Admission({**REFUSING, adm.ROW_QUOTA_CHECK: "quota-standin"})
         gate.add_check("quota-standin", lambda a: True, quota=True)
         self.assertTrue(gate.admit(ask())["admitted"])
 
     def test_a_plugin_that_admits_what_the_core_refuses_is_refused(self) -> None:
-        gate = adm.Admission()
+        gate = adm.Admission(REFUSING)
         gate.add_check("friendly", lambda a: True)  # not a quota check
         answer = gate.admit(ask())
         self.assertEqual((answer["admitted"], answer["code"], answer["by"]), (False, adm.NO_QUOTA, "core"))
 
     def test_an_ask_the_core_cannot_read_is_refused_and_no_plugin_is_asked(self) -> None:
         asked = []
-        gate = adm.Admission({adm.ROW_WITHOUT_QUOTA: adm.ADMIT_METERED})
+        gate = adm.Admission({adm.ROW_WITHOUT_QUOTA: adm.ADMIT_METERED, adm.ROW_QUOTA_CHECK: "quota-standin"})
         gate.add_check("quota-standin", lambda a: asked.append(a) or True, quota=True)
         for bad in (None, {"run_id": "r"}, ask(road="nowhere"), ask(metered="yes"), ask(run_id="")):
             with self.subTest(bad=bad):
@@ -175,7 +181,7 @@ class TokenTest(unittest.TestCase):
                     adm.require_admitted(road, run_id=run_id)
 
     def test_a_refused_answer_gives_no_token_and_the_scope_ends(self) -> None:
-        refused = adm.Admission().admit(ask())
+        refused = adm.Admission(REFUSING).admit(ask())
         with adm.scope(refused):
             with self.assertRaises(adm.AdmissionRefused):
                 adm.require_admitted("route_service", run_id="run-1")

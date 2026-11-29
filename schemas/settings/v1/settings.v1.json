@@ -30,6 +30,7 @@
           "type": "number",
           "default": 5.0,
           "minimum": 0.0,
+          "maximum": 86400.0,
           "description": "How many seconds the core waits for one plugin's admission check before it refuses the run; a check that has not answered by then refuses, with the plugin's name."
         },
         "without_quota_check": {
@@ -39,7 +40,12 @@
             "refuse_metered",
             "admit_metered"
           ],
-          "description": "What the core does with a paid route when no quota plugin admitted it: refuse_metered (the default) refuses it with the reason; admit_metered starts it."
+          "description": "What the core does with a paid route when no quota plugin admitted it: refuse_metered refuses it and names the one step that allows paid runs; admit_metered starts it. A value that is not one of the two refuses."
+        },
+        "quota_check": {
+          "type": "string",
+          "default": "",
+          "description": "The name of the one plugin whose admission check answers for spend: only its yes lets a paid route start past the core's own rule. Empty: no plugin answers for spend, and the core's own rule decides."
         }
       },
       "additionalProperties": true

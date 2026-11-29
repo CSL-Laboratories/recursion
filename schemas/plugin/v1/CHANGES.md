@@ -4,7 +4,7 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
-## `host.v1.json` is `1.0-draft.7`: what a `host_gil_enabled` refusal says (2026-11-28)
+## `host.v1.json` is `1.0-draft.8`: what a `host_gil_enabled` refusal says (2026-11-28)
 
 A `host_gil_enabled` refusal now says in its `detail` whether the load or call it answers ran in this host:
 `ran` (it ran and the host read its GIL as enabled after it: its effects are not known to the host and its
@@ -14,18 +14,25 @@ work answered `ran` again by itself. No field is added and the `detail`'s form i
 this code with another detail still validates and is still read, since a newer peer may say more. The
 fixtures `h10-host-gil-enabled.json` (`ran`) and `h12-host-gil-enabled-work-not-run.json` (`not_run`) show
 both words. The texts of `x-refusal-codes` are the only change to the file; by the rule above any change
-bumps `N`, so the file is now `1.0-draft.7` (`1.0-draft.5` and `1.0-draft.6` stand on other branches). What it breaks: a reader that took every
+bumps `N`, so the file is now `1.0-draft.8` (`1.0-draft.5` and `1.0-draft.6` stand on other branches, and `1.0-draft.7` was this entry's number before its last change). What it breaks: a reader that took every
 `host_gil_enabled` refusal for work that never ran reads one whose detail is `ran` wrongly.
 
-`call_failed` now means that the work it answers ran: plugin code ran and failed. A load whose artifact
+`call_failed` now means that the work it answers ran: plugin code ran and failed. At a load before any plugin
+code ran in this host (the first, or one retried after artifacts that did not compile), a load whose artifact
 does not compile ran no plugin code, and is refused `message_invalid` with the detail
 `load: the artifact does not compile` (before, it was `call_failed` naming `SyntaxError`); the host stays up
 and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
 What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
 This holds whatever `compile` raises as an `Exception` (a `SyntaxError`, a `ValueError` for a null byte, a
 `RecursionError` or a `MemoryError` for an artifact nested too deep). A `KeyboardInterrupt` or `SystemExit`
-raised inside `compile` is the host's own end: only the first load reaches `compile`, so no plugin code exists
-yet; the host sends nothing for that load and its process ends with that exception.
+raised inside `compile` at such a load is the host's own end: no plugin code has run in the host yet; the host
+sends nothing for that load and its process ends with that exception. Once plugin code has run in this host
+(a load whose module raised at its top level, or whose `bind_core` raised, may be retried), plugin code it left
+behind (a trace or profile function, say) may run inside a later load's `compile` and raise there; the host
+cannot tell it from the compiler, so whatever `compile` raises then, an interrupt or an exit too, is answered as
+every other failure of plugin code: `call_failed` (with the lock found on, `host_gil_enabled` with `ran`), and
+the host stays up. What it breaks: a reader that took a compile failure at a retried load for a load that ran
+no plugin code; nothing in the product retries a load today.
 
 `not_run` is said of that load or call only: the host did not enter the plugin's code for it. It does not
 say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or

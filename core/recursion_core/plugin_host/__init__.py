@@ -232,19 +232,20 @@ def _ran(answer, failure):
     False only when the channel's own checks refused the work before any plugin code ran: the answer is a refusal
     of any code but call_failed and nothing was raised (an unknown, reserved or not offered call name, arguments
     that are not the call's own, a load of another plugin or a second load). Everything else ran: a result, a load
-    that bound, and every failure, also a plugin's SystemExit (an artifact that does not compile is refused
-    message_invalid by the load itself, so it did not run)."""
+    that bound, and every failure, also a plugin's SystemExit (an artifact that does not compile at a load before any
+    plugin code ran in this host is refused message_invalid by the load itself, so it did not run)."""
     if failure is not None or answer is None or answer["type"] != "refusal":
         return True
     return answer["code"] == "call_failed"
 
 
-# The detail of a load whose artifact does not compile (message_invalid: no plugin code ran).
+# The detail of a load whose artifact does not compile before any plugin code ran in this host (message_invalid).
 _NOT_COMPILED = "load: the artifact does not compile"
 
 
 class _HostEnds(BaseException):
-    """Carries a KeyboardInterrupt or SystemExit raised inside compile at a load out to _work: the host's own end."""
+    """Carries a KeyboardInterrupt or SystemExit raised inside compile, at a load before any plugin code ran in this
+    host, out to _work: the host's own end."""
 
 
 # The words of a core request made inside another one's wait on the same thread (a ChannelReentered).
@@ -263,6 +264,8 @@ class _Program:
         self._plugin_id = self._module = None
         self._greeted = self._closed = self._gil_latched = self._core_pending = self._worked = False
         self._gil_check, self._gil = DEFAULT_GIL_CHECK, "unknown"
+        # Set just before the module's code is first executed: from then on plugin code has run in this host.
+        self._plugin_code_ran = False
 
     def status(self) -> dict:
         """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
@@ -386,19 +389,30 @@ class _Program:
 
         # Verification and admission already ran. The manifest stays opaque.
         files = {path: base64.b64decode(data) for path, data in message["files"].items()}
+        # At a load before any plugin code ran in this host (the first, or one retried after artifacts that did not
+        # compile), what compile raises comes from the compiler alone. Once plugin code has run (a load whose module
+        # raised at its top level, or whose bind_core raised, may be retried), plugin code it left behind (a trace
+        # or profile function, say) may run inside compile and raise there: the host cannot tell it from the
+        # compiler, so anything compile raises is then handled as every other failure of plugin code (call_failed,
+        # or ran with the lock on), the safer word: the work may have run.
         try:
             code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
         except Exception:
+            if self._plugin_code_ran:
+                raise
             # No plugin code ran, whatever compile raised (a SyntaxError, a ValueError for a null byte, a
             # RecursionError or a MemoryError for an artifact nested too deep): the load cannot be taken
             # (call_failed is kept for plugin code that ran).
             return hc.refusal(message, hc.ChannelRefusal("message_invalid", _NOT_COMPILED))
         except BaseException as exc:
-            # A KeyboardInterrupt or SystemExit inside compile: only the first load reaches compile, so no plugin
-            # code exists in this host yet, and the exception is the host's own end, never an answer.
+            if self._plugin_code_ran:
+                raise
+            # A KeyboardInterrupt or SystemExit inside compile before any plugin code ran in this host: the
+            # exception is the host's own end, never an answer.
             raise _HostEnds(exc) from None
         module = types.ModuleType("csl_plugin_" + plugin_id.replace(".", "_").replace("-", "_"))
         module.__dict__["package"] = _Package(files)
+        self._plugin_code_ran = True
         exec(code, module.__dict__)
         bind = module.__dict__.get("bind_core")
         if callable(bind):

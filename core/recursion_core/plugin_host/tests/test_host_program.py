@@ -657,6 +657,63 @@ class HostProgramTests(unittest.TestCase):
                         prelude=self.INTERRUPTED % raised)
                     self.assertEqual(replies, [])
 
+    # A first load that leaves plugin code behind in the host (a profile function that raises %s when the host next
+    # calls compile) and then raises at its top level: such a load may be retried, so the next load reaches compile
+    # after plugin code ran in this host.
+    LEFT_BEHIND = textwrap.dedent("""
+        import sys
+
+        def _profile(frame, event, arg):
+            if event == "c_call" and getattr(arg, "__name__", "") == "compile":
+                sys.setprofile(None)
+                raise %s
+
+        sys.setprofile(_profile)
+        raise RuntimeError("private detail")
+        """)
+
+    def test_h4_after_plugin_code_ran_an_error_inside_a_later_compile_is_call_failed(self):
+        # The host cannot tell the compiler from plugin code there: the load, whose artifact compiles, is not answered
+        # as one that does not compile, and the safer word is that the work may have run.
+        first = load((self.LEFT_BEHIND % "RuntimeError('mine')").encode())
+        replies, status, _, _ = self.exchange(HELLO, first, load(), call(7, command="after"), BYE)
+        self.assertEqual(len(replies), 3, replies)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[1], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[2], 7, "call_not_offered")
+        self.assertTrue(status["accepting_work"])
+        # With the lock found on after that load, it is answered ran.
+        replies, status, _, _ = self.exchange(HELLO, first, load(), BYE, states=(False, False, True))
+        self.assertEqual(len(replies), 2, replies)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[1], None, "host_gil_enabled", "ran")
+        self.assertFalse(status["accepting_work"])
+
+    def test_h4_after_plugin_code_ran_an_interrupt_or_an_exit_inside_a_later_compile_is_call_failed_and_the_host_stays_up(self):
+        # As far as the host can tell, plugin code raised it, as from any plugin function: the load is answered
+        # call_failed and the host takes the next load and call.
+        for raised, name in (("KeyboardInterrupt", "KeyboardInterrupt"), ("SystemExit(5)", "SystemExit")):
+            with self.subTest(raised=raised):
+                replies, status, _, _ = self.exchange(
+                    HELLO, load((self.LEFT_BEHIND % raised).encode()), load(), load(), call(7, command="after"), BYE)
+                self.assertEqual(len(replies), 3, replies)
+                self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+                self.assert_refusal(replies[1], None, "call_failed", name)
+                self.assertEqual(replies[2]["type"], "result", replies[2])
+                self.assertEqual(replies[2]["value"]["command"], "after")
+                self.assertTrue(status["accepting_work"])
+
+    def test_h4_before_any_plugin_code_ran_artifacts_too_deep_stay_message_invalid_also_when_retried(self):
+        # An artifact that did not compile ran no plugin code, so a load retried after it is still a load before any
+        # plugin code ran in this host.
+        replies, status, _, _ = self.exchange(
+            HELLO, load(self.TOO_DEEP[0]), load(self.TOO_DEEP[1]), load(), call(7, command="after"), BYE)
+        self.assertEqual(len(replies), 3, replies)
+        for reply in replies[:2]:
+            self.assert_refusal(reply, None, "message_invalid", "load: the artifact does not compile")
+        self.assertEqual(replies[2]["type"], "result", replies[2])
+        self.assertTrue(status["accepting_work"])
+
     def test_h3_a_profile_function_the_plugin_set_runs_while_the_call_after_the_latch_is_not_run(self):
         # A pin of what 'not_run' may claim (host.v1.json): the host did not enter call 8, yet plugin code (a profile
         # function the plugin set at its load) ran in the host while call 8 was refused. The plugin writes its two

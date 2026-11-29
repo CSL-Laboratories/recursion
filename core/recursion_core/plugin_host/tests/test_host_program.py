@@ -546,6 +546,28 @@ class HostProgramTests(unittest.TestCase):
                 self.assert_refusal(replies[0], id_, "host_gil_enabled", word)
                 self.assertFalse(status["accepting_work"])
 
+    def test_h3_a_load_that_does_not_compile_is_refused_invalid_and_call_failed_means_ran(self):
+        # No plugin code runs for an artifact that does not compile: the load is refused as a load that cannot be
+        # taken, the host stays up, and a load that compiles is taken after it.
+        for artifact in (b"def (", b"x = 1\0\n"):
+            with self.subTest(artifact=artifact):
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), load(), call(7, command="after"), BYE)
+                self.assert_refusal(replies[0], None, "message_invalid", "load: the artifact does not compile")
+                self.assertEqual(len(replies), 2)
+                self.assertEqual(replies[1]["type"], "result", replies[1])
+                self.assertTrue(status["accepting_work"])
+        # With the lock found on after it, such a load did not run.
+        replies, _, _, _ = self.exchange(HELLO, load(b"def ("), BYE, states=(True,))
+        self.assert_refusal(replies[0], None, "host_gil_enabled", "not_run")
+        # The control: a module that raises at its top level ran, and stays call_failed.
+        replies, _, _, _ = self.exchange(HELLO, load(b"raise RuntimeError('private detail')\n"), BYE)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        schema = json.loads((CORE.parent / "schemas/plugin/v1/host.v1.json").read_text(encoding="utf-8"))
+        codes = schema["x-refusal-codes"]
+        self.assertNotIn("compilation", codes["call_failed"])
+        self.assertIn("The work it answers ran", codes["call_failed"])
+        self.assertIn("a load whose artifact does not compile", codes["message_invalid"])
+
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(
             dict(HELLO, gil_check="off"), load(), call(7, command="first"),

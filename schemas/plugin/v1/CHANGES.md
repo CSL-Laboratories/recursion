@@ -17,6 +17,12 @@ both words. Nothing a validator answers changed (the text of `x-refusal-codes` i
 file), so the file keeps its draft number `1.0-draft.4`. What it breaks: a reader that took every
 `host_gil_enabled` refusal for work that never ran reads one whose detail is `ran` wrongly.
 
+`call_failed` now means that the work it answers ran: plugin code ran and failed. A load whose artifact
+does not compile ran no plugin code, and is refused `message_invalid` with the detail
+`load: the artifact does not compile` (before, it was `call_failed` naming `SyntaxError`); the host stays up
+and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
+What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-25)
 
 Two changes made side by side, each first written as `1.0-draft.3`, are one draft here: the

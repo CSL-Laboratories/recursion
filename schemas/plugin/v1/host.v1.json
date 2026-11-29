@@ -53,7 +53,7 @@
     ]
   },
   "x-refusal-codes": {
-    "message_invalid": "The message is not one object of a known type with exactly its fields and their forms; or it is out of sequence (among others: it came after a bye, or it is a second hello); or a load cannot be taken for this plugin; or it is an answer with no matching request (among others: a result for an id the receiver never called).",
+    "message_invalid": "The message is not one object of a known type with exactly its fields and their forms; or it is out of sequence (among others: it came after a bye, or it is a second hello); or a load cannot be taken for this plugin (a load whose artifact does not compile is one: detail 'load: the artifact does not compile', and no plugin code ran); or it is an answer with no matching request (among others: a result for an id the receiver never called).",
     "message_unknown": "The receiver does not know the message type; the channel stays up.",
     "message_reserved": "The message type is reserved; not available in this release. The channel stays up.",
     "message_wrong_side": "The message type is known but is never sent by this side of the channel.",
@@ -62,7 +62,7 @@
     "call_reserved": "The call name is reserved; not available in this release. Nothing ran.",
     "call_args_invalid": "The call's arguments are not exactly the ones listed for its name; nothing ran.",
     "call_not_offered": "The plugin does not offer this call; nothing ran.",
-    "call_failed": "Plugin compilation, activation, a function or result encoding failed (the detail names the exception's type only); or the plugin's function tried to end the host process (SystemExit: the detail says so, and the host goes on), or returned a value that cannot be written as JSON (the detail names the value's type).",
+    "call_failed": "The plugin's code ran and failed: its activation (the load's own code), a function or result encoding failed (the detail names the exception's type only); or the plugin's function tried to end the host process (SystemExit: the detail says so, and the host goes on), or returned a value that cannot be written as JSON (the detail names the value's type). The work it answers ran; the daemon never sends it again by itself. An artifact that does not compile is not this code: it is message_invalid, and no plugin code ran.",
     "host_gil_enabled": "An enforcing host read its own GIL as enabled after a load or call. It refuses that work and all later loads and calls on this channel. The detail says whether the work it answers ran in this host: 'ran' (the load or call ran and the GIL was read as enabled after it: its effects are not known to the host and its result is withheld; the daemon never sends such work again by itself) or 'not_run' (the host refused it before it ran: every load and call after the first such refusal, and work the channel's own checks refused before any plugin code ran). A detail of another value is still a refusal of this code: a newer peer may say more.",
     "host_start_refused": "The host could not start with a clean environment: the restart could not be made (detail restart_failed), or the environment was still not clean after the one restart (detail environment_not_clean). The host sends it once, after its hello, and ends with a named exit status; no plugin code ran.",
     "load_too_large": "The daemon's side: a manifest or a package file is over its size, or a package does not fit one load frame, so no load is sent; never a frame error."

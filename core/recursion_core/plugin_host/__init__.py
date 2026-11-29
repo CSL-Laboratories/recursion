@@ -232,11 +232,15 @@ def _ran(answer, failure):
     False only when the channel's own checks refused the work before any plugin code ran: the answer is a refusal
     of any code but call_failed and nothing was raised (an unknown, reserved or not offered call name, arguments
     that are not the call's own, a load of another plugin or a second load). Everything else ran: a result, a load
-    that bound, and every failure, also a plugin's SystemExit and a compile error (the host does not tell those
-    apart from plugin code that ran)."""
+    that bound, and every failure, also a plugin's SystemExit (an artifact that does not compile is refused
+    message_invalid by the load itself, so it did not run)."""
     if failure is not None or answer is None or answer["type"] != "refusal":
         return True
     return answer["code"] == "call_failed"
+
+
+# The detail of a load whose artifact does not compile (message_invalid: no plugin code ran).
+_NOT_COMPILED = "load: the artifact does not compile"
 
 
 # The words of a core request made inside another one's wait on the same thread (a ChannelReentered).
@@ -356,7 +360,11 @@ class _Program:
 
         # Verification and admission already ran. The manifest stays opaque.
         files = {path: base64.b64decode(data) for path, data in message["files"].items()}
-        code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+        try:
+            code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError):
+            # No plugin code ran: the load cannot be taken (call_failed is kept for plugin code that ran).
+            return hc.refusal(message, hc.ChannelRefusal("message_invalid", _NOT_COMPILED))
         module = types.ModuleType("csl_plugin_" + plugin_id.replace(".", "_").replace("-", "_"))
         module.__dict__["package"] = _Package(files)
         exec(code, module.__dict__)

@@ -504,8 +504,9 @@ def _plain_copy(value: object) -> tuple[str | None, object]:
     length of it (no ``list()`` of a plugin's object: that asks its ``__len__`` first); and, when the copy lets
     them go, the finalizer (``__del__``) of what ``items`` returned, of its iterator and of each pair, and the rest
     of the code (a ``finally``) of a generator ``items`` returned that the copy stops early, as when the writer let
-    them go; what ``items`` and the iteration of what it returns raise passes to the caller, which runs this inside
-    the handler's guard (module header). A value of another type is named by ``_type_name``; a container that holds
+    them go; what ``items`` and the iteration of what it returns raise passes to the caller (``answer_call`` runs
+    this inside the handler's guard, module header; a message an end sends lets it pass before anything of the end
+    is kept, ``_frame_of``). A value of another type is named by ``_type_name``; a container that holds
     itself is named so. The walk keeps its own stack, so a value nested deep is copied whole and left to the
     writer, which names its depth."""
     keep: list[object] = []  # every container met stays alive while its id is a key below
@@ -607,8 +608,8 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     and only the copy is written. Named here: a type JSON has no form for, a key that is not text, NaN, a value
     that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. Any
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
-    of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller, which runs this inside its
-    guard and names it by its type."""
+    of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
+    inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
     problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
@@ -623,6 +624,32 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
         return None, written.encode("utf-8")
     except UnicodeEncodeError:
         return "str (it holds a lone surrogate)", b""
+
+
+def _frame_of(message: dict) -> tuple[str | None, dict | None, bytes | None]:
+    """A message an end sends, written as its frame BEFORE anything of the end is kept: ``(None, its plain copy, its
+    frame)``, or ``(its field and what in it cannot be written, None, None)``. Each field's value is copied into plain
+    values and written as JSON first (``_as_json``), so what cannot be written (a lone surrogate, a type JSON has no
+    form for, NaN) is named with its field; the frame is then encoded from those plain copies, never from a value
+    the caller handed in. A frame over ``MAX_FRAME_BYTES`` is named so."""
+    plain = {}
+    for field, value in message.items():
+        problem, written = _as_json(value)
+        if problem is not None:
+            return f"{field}: {problem}", None, None
+        plain[field] = json.loads(written)
+    try:
+        return None, plain, encode(plain)
+    except FrameError as exc:
+        if str(exc) != "frame_too_large":
+            raise
+        return f"the message is larger than a frame holds ({MAX_FRAME_BYTES} bytes, MAX_FRAME_BYTES)", None, None
+
+
+def _unsendable(kind: str, problem: str) -> str:
+    return (f"{kind}: {problem}: it cannot be written as a frame, so nothing was sent and this end is as it was "
+            "before; send plain JSON (objects with text keys, lists, text without a lone surrogate, finite numbers, "
+            "true, false, null)")
 
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
@@ -734,17 +761,23 @@ class _Order:
         """The frame of this end's own ``bye``; the channel ends at this end as when it takes a bye: every later
         message is refused ``message_invalid`` and nothing more is sent. ``ValueError`` when the channel ended
         already (nothing is sent) or ``reason`` is not text of at most 200 characters (the channel stays up);
-        ``ChannelReentered`` from the thread inside this end already. The caller sends the frame."""
+        ``ValueError`` naming ``reason`` when it cannot be written as a frame (a lone surrogate): the frame is
+        written before the channel is ended, so nothing is sent and the channel stays up; ``ChannelReentered``
+        from the thread inside this end already. The caller sends the frame."""
         message = {"type": "bye", "reason": reason}
         try:
-            self._take(message)
+            return self._take(message, send=True)
         except ChannelRefusal as exc:
             raise ValueError(_ENDED_SEND if exc.detail == _ENDED else
                              "bye: a reason is text of at most 200 characters; nothing was sent") from None
-        return encode(message)
 
-    def _take(self, message: object, settle: Callable[[dict], bool] | None = None) -> dict | None:
+    def _take(self, message: object, settle: Callable[[dict], bool] | None = None,
+              send: bool = False) -> dict | bytes | None:
         """``message`` checked and taken in the channel's order, or ``ChannelRefusal``.
+
+        With ``send`` the message is this end's own (a ``bye``): it is written as its frame (``_frame_of``) after it
+        is checked and before the lock, and the frame is returned; one that cannot be written is a ``ValueError``
+        naming its field and changes nothing.
 
         ``None`` for a ``hello`` or a ``bye`` (nothing to answer). After a ``bye`` every message is refused,
         whatever its form, but a refusal of its own form, which is dropped (``None``). ``settle(kind, id_, checked)`` runs under the end's lock for every other message,
@@ -765,11 +798,14 @@ class _Order:
             # int or None, under field names that are exact str, so these reads run nothing of the caller's.
             kind = checked["type"] if checked is not None else None
             id_ = checked.get("id") if checked is not None else None
+            problem, frame = None, None
+            if send and checked is not None:
+                problem, _, frame = _frame_of(checked)
             stop, keep = 0, True
             with self._lock:
                 if self._ended:
                     stop = _STOP_ENDED
-                elif form is not None:
+                elif form is not None or problem is not None:  # out of form, or a frame that cannot be written
                     stop = _STOP_FORM
                 elif kind == "bye":
                     self._ended, keep = True, False
@@ -786,12 +822,16 @@ class _Order:
             if kind == "refusal":  # a refusal after a bye is dropped: two ended ends fall silent (module header)
                 return None
             raise ChannelRefusal("message_invalid", _ENDED)
+        if problem is not None:  # nothing of the end was kept for it
+            raise ValueError(_unsendable(kind, problem))
         if stop == _STOP_FORM:
             raise form
         if stop == _STOP_SECOND_HELLO:
             raise ChannelRefusal("message_invalid", _SECOND_HELLO)
         if stop == _STOP_SETTLE:
             raise ChannelRefusal("message_invalid", f"result: id {id_} answers no call this host sent")
+        if send:
+            return frame
         return checked if keep else None
 
 
@@ -893,19 +933,24 @@ class HostEnd(_Order):
 
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict:
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past
-        ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used)."""
+        ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used). The call is
+        written as its frame with the largest id (``_frame_of``) before an id is used: a ``name`` or ``args``
+        that cannot be written (a lone surrogate, a value JSON has no form for) or a frame over
+        ``MAX_FRAME_BYTES`` is a ``ValueError`` naming it, no id is used and no call is kept open. What is
+        returned holds that plain copy of ``name`` and ``args``, so its frame can be written."""
         inside = self._inside
         if _running(getattr(inside, "on", None)):
             raise ChannelReentered()
         stop, id_ = None, None
         inside.on = sys._getframe()
         try:
+            problem, plain, _ = _frame_of({"type": "call", "id": MAX_ID, "name": name, "args": dict(args or {})})
             with self._lock:
                 if self._ended:
                     stop = _ENDED_SEND
                 elif self._next_id > MAX_ID:
                     stop = _IDS_USED
-                else:
+                elif problem is None:  # only a call whose frame was written uses an id and is kept open
                     id_ = self._next_id
                     self._next_id = id_ + 1
                     self._open.add(id_)
@@ -913,7 +958,9 @@ class HostEnd(_Order):
             inside.on = None
         if stop is not None:
             raise ValueError(stop)
-        return {"type": "call", "id": id_, "name": name, "args": dict(args or {})}
+        if problem is not None:
+            raise ValueError(_unsendable("call", problem))
+        return {"type": "call", "id": id_, "name": plain["name"], "args": plain["args"]}
 
     def _settle(self, kind: str, id_: int | None, checked: dict) -> bool:
         """Under the end's lock, with the message's type and id as plain values read before it: a result or a

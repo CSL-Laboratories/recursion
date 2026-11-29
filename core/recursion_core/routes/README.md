@@ -115,6 +115,22 @@ Lesson: [CSL-608](https://linear.app/csl-laboratories/issue/CSL-608) (Done resea
 keyed by engine, shared by every tenant and never reset. This module does not claim to have measured
 anything; no real limit capture has gone through it.
 
+## Usage (`usage.py`)
+
+An engine's usage report becomes ONE route event of kind `usage` whose `data` holds the figures keyed by span,
+`{"spans": {<span>: <event.v1 usage payload>}}`; each payload's own `span` is its key, and no count stands at
+the top of `data`, so a `turn` figure and a `session_total` figure are never under one key. A `session_total`
+replaces the one before it and is never summed. A figure not known is `unknown`, never 0; an event whose
+figures are not read says why in `data["not_read"]` (`no_report`, `no_recorded_fixture`).
+
+| engine | what is read | from | what stays `unknown` |
+|---|---|---|---|
+| Codex | each `thread/tokenUsage/updated`: `turn` from `tokenUsage.last`, `session_total` from `.total`; input, cached input, cache writes, reasoning (`known` when positive, a written 0 a `lower_bound`), output as a `lower_bound` | the recorded schema `engines/fixtures/codex/app-server-0.160.0.json` | the cost (none reported); a count that is not a whole number; cache writes when absent; a turn with no update |
+| OpenCode | each `step_finish`, span `call` (unchanged) | `engines/opencode.py` | as that module says |
+
+Codex's stop and steer calls are the schema's own (`turn/interrupt`, `turn/steer`); their params are built by
+`codex.interrupt_params` and `codex.steer_params` and sent on no road yet.
+
 ## Candidate and unwired
 
 - The daemon calls `RouteService` for Claude Code and Codex with a real launcher

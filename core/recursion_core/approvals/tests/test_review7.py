@@ -49,6 +49,27 @@ class _RaiseOnceAsLetGo:
         return let_go
 
 
+class _RaiseAtALetGo:
+    """The queue's lock, raising ``SystemExit`` once, in the starting thread, as it is let go for the ``at``-th
+    time; it notes whether the start had then held the surfaces back (``_late`` set)."""
+
+    def __init__(self, lock, starter, queue, at: int) -> None:
+        self._lock, self._starter, self._queue, self._at = lock, starter, queue, at
+        self.exits, self.raised, self.held_back_then = 0, False, None
+
+    def __enter__(self):
+        return self._lock.__enter__()
+
+    def __exit__(self, *exc_info):
+        let_go = self._lock.__exit__(*exc_info)
+        if not self.raised and threading.current_thread() is self._starter:
+            self.exits += 1
+            if self.exits == self._at:
+                self.raised, self.held_back_then = True, self._queue._late is not None
+                raise SystemExit("synthetic signal once the start holds the surfaces back")
+        return let_go
+
+
 @needs_fakes
 class HeldBackSnapshotTests(_Base):
     def _interrupted_start(self, queue) -> None:
@@ -92,6 +113,22 @@ class HeldBackSnapshotTests(_Base):
         approval_id = self.plugin_request()
         self.assertIn(approval_id, offered, "an interrupted restart kept the surfaces back")
         self.assertIsNone(queue._late)
+
+    def test_a_start_interrupted_after_it_held_the_surfaces_back_lets_them_go(self) -> None:
+        queue, offered = self.restarted(), []
+        queue.subscribe_requested(lambda held: offered.append(held["approval_id"]))
+        real = queue._lock
+        lock = _RaiseAtALetGo(real, threading.current_thread(), queue, 2)  # the second: once ``_late`` is set
+        queue._lock = lock
+        try:
+            with self.assertRaises(SystemExit):
+                queue.start(_context(self.store))
+        finally:
+            queue._lock = real
+        self.assertTrue(lock.held_back_then, "the interruption did not land after the start held the surfaces back")
+        self.assertIsNone(queue._late, "the interrupted start left the surfaces held back")
+        approval_id = self.plugin_request(queue=queue)
+        self.assertIn(approval_id, offered)
 
 
 @needs_fakes

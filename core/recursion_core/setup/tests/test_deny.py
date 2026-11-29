@@ -10,6 +10,7 @@ denied, and the check opens no file.
 from __future__ import annotations
 
 import os
+import pathlib
 import sys
 import tempfile
 import unittest
@@ -122,6 +123,89 @@ class DenySpellingTests(unittest.TestCase):
         finally:
             _WATCHING.pop()
         self.assertEqual(_OPENED[before:], [])
+
+
+class _Text(str):
+    """A str subclass, the kind a caller's own path type may be."""
+
+
+class _GivesBytes:
+    """A path object whose ``__fspath__`` gives bytes."""
+
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    def __fspath__(self):
+        return self.raw
+
+
+class _GivesNumber:
+    """A path object whose ``__fspath__`` gives neither str nor bytes."""
+
+    def __fspath__(self):
+        return 7
+
+
+class DenyPathKindTests(unittest.TestCase):
+    """Every kind of path value goes through one decoding step; a value it cannot decode is refused."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = os.path.join(os.path.realpath(folder.name), "home")
+        os.mkdir(self.home, 0o700)
+        self.folder = os.path.join(self.home, ".claude")
+        os.mkdir(self.folder, 0o700)
+        self.secret = os.path.join(self.folder, ".credentials.json")
+        self.notes = os.path.join(self.folder, "notes.txt")
+        for path in (self.secret, self.notes):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("made up for this test")
+        self.assertIn(self.secret, deny.denied_paths(self.home))
+
+    def entry(self, listing, name):
+        with os.scandir(listing) as found:
+            for item in found:
+                if item.name == name:
+                    return item
+        raise AssertionError(f"{name!r} not in {listing!r}")
+
+    def kinds(self, path):
+        raw = os.fsencode(path)
+        leaf = os.path.basename(path)
+        return (
+            ("str", path),
+            ("a str subclass", _Text(path)),
+            ("bytes", raw),
+            ("a path object of str", pathlib.PurePath(path)),
+            ("a path object of bytes", _GivesBytes(raw)),
+            ("a folder entry of a str listing", self.entry(self.folder, leaf)),
+            ("a folder entry of a bytes listing", self.entry(os.fsencode(self.folder), os.fsencode(leaf))),
+        )
+
+    def test_each_kind_names_the_denied_file(self):
+        for kind, value in self.kinds(self.secret):
+            with self.subTest(kind=kind):
+                self.assertIs(deny.is_denied(value, self.home), True)
+
+    def test_each_kind_of_a_file_that_is_not_denied_stays_not_denied(self):
+        for kind, value in self.kinds(self.notes):
+            with self.subTest(kind=kind):
+                self.assertIs(deny.is_denied(value, self.home), False)
+
+    def test_a_value_of_another_type_is_refused_with_its_type_named(self):
+        for value in (7, True, 1.5, None, bytearray(os.fsencode(self.secret)), [self.secret], _GivesNumber()):
+            with self.subTest(kind=type(value).__name__):
+                with self.assertRaises(TypeError) as caught:
+                    deny.is_denied(value, self.home)
+                self.assertIn(type(value).__name__, str(caught.exception))
+
+    def test_a_path_that_holds_a_nul_is_refused_with_its_type_named(self):
+        for value in (self.secret + "\0", os.fsencode(self.secret) + b"\0", _GivesBytes(os.fsencode(self.secret) + b"\0")):
+            with self.subTest(kind=type(value).__name__):
+                with self.assertRaises(ValueError) as caught:
+                    deny.is_denied(value, self.home)
+                self.assertIn(type(value).__name__, str(caught.exception))
 
 
 if __name__ == "__main__":

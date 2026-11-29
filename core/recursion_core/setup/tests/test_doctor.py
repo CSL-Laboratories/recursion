@@ -252,6 +252,11 @@ class DoctorReportTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=False):
                 report = doctor.run(None)
             for raw in _OPENED[before:]:
+                if isinstance(raw, int):
+                    # A file descriptor names no path: the deny check refuses it by its type.
+                    with self.assertRaises(TypeError):
+                        deny.is_denied(raw, home)
+                    continue
                 self.assertFalse(deny.is_denied(raw, home), raw)
             self.assertNotIn(_CANARY, json.dumps(report))
             _validate(report)

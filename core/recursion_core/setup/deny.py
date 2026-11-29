@@ -5,6 +5,13 @@ The list is seeded from the stores the daemon already names
 and from ``~/.claude/.credentials.json``, which that sign-in table leaves unconfirmed.
 A path here is a file or a directory prefix.
 
+A path value goes through one decoding step first: a ``str`` (a subclass too), ``bytes``, or an
+``os.PathLike`` giving either (a ``pathlib`` path, a folder entry of a str or of a bytes listing)
+comes out as one ``str``, bytes decoded as the file system decodes them (``os.fsdecode``). A value
+of any other type is refused with ``TypeError`` and a path that holds a NUL character, or bytes
+that cannot be decoded, with ``ValueError``, each naming the type it was given as: neither is
+answered as not denied.
+
 A path is denied when one of its names is a denied entry or lies inside one, each name of the
 path against each name of the entry: the name made absolute, with a leading ``//`` read as ``/``
 (POSIX leaves exactly two leading slashes to the system; Linux reads them as one), and the
@@ -55,15 +62,18 @@ def denied_paths(home: str) -> tuple[str, ...]:
 
 
 def is_denied(path, home: str) -> bool:
-    """True when ``path`` is a denied path or a file inside a denied directory, however it is spelled."""
+    """True when ``path`` is a denied path or a file inside a denied directory, as the module text describes.
+
+    ``path`` is read by ``_decode``, which refuses what it cannot read (``TypeError`` or
+    ``ValueError``). An error that ``os.path.abspath`` or ``os.path.realpath`` raises for the
+    path reaches the caller; it is not answered as not denied. A home that is not a non-empty
+    ``str`` answers not denied.
+    """
 
     text = _decode(path)
-    if text is None or type(home) is not str or not home:
+    if type(home) is not str or not home:
         return False
-    try:
-        names = _names(text)
-    except (TypeError, ValueError, OSError):
-        return False
+    names = _names(text)
     entries = denied_paths(home)
     for denied in entries:
         try:
@@ -136,17 +146,20 @@ def _place(home: str, raw) -> str | None:
     return os.path.abspath(os.path.join(home, raw))
 
 
-def _decode(path):
-    if isinstance(path, bytes):
+def _decode(path) -> str:
+    """The one decoding step: the text of a path value of any kind, or a refusal naming its type."""
+
+    kind = type(path).__name__
+    try:
+        value = os.fspath(path)
+    except TypeError:
+        raise TypeError(f"the deny check reads a path given as str, bytes or os.PathLike, not as {kind}") from None
+    if isinstance(value, bytes):
         try:
-            return os.fsdecode(path)
-        except (UnicodeDecodeError, ValueError):
-            return None
-    if isinstance(path, os.PathLike):
-        try:
-            return os.fspath(path)
-        except TypeError:
-            return None
-    if type(path) is str:
-        return path
-    return None
+            value = os.fsdecode(value)
+        except UnicodeDecodeError:
+            raise ValueError(f"the deny check cannot decode the bytes of the path given as {kind}") from None
+    value = str.__str__(value)
+    if "\0" in value:
+        raise ValueError(f"the deny check refuses the path given as {kind}: it holds a NUL character")
+    return value

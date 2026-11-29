@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 7
+for_owner_max = 8
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -75,9 +75,9 @@ placed_by = [
 
 [[package]]
 name = "plugin_host"
-section = "core"
+section = "for_owner"
 what = "The plugin host's own wall on Linux: Landlock read paths, one deny-by-default call filter, and the record wall.v1."
-placed_by = [
+builds_it = [
   { kind = "lane", ref = "G5", contract = "pinned" },
 ]
 

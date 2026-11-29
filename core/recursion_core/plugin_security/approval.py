@@ -224,6 +224,12 @@ def effect_digest(effect: object) -> str:
     return hashlib.sha256(check_effect(effect)).hexdigest()
 
 
+def _run_of(record: dict):
+    """The run an approval record belongs to: its own ``run_id``, or its effect's when it names none, as the
+    approval store names the log of a record made with no session (``approvals.store.log_of``)."""
+    return record["run_id"] if record["run_id"] is not None else record["effect"]["run_id"]
+
+
 @dataclass
 class _Approval:
     digest: str
@@ -627,7 +633,9 @@ class ApprovalGate:
         """``(requested_at seconds, approval_id, state, now)`` of the run's newest plugin approval, or ``None``;
         ``now`` is the gate's clock as read inside the transaction, once the store's write lock is held. Two
         requested in the same second (the gate's clock counts whole seconds) go by the order the store kept their
-        rows, which is the order they were made, as the gate without a store goes by insertion; never by id."""
+        rows, which is the order they were made, as the gate without a store goes by insertion; never by id. A run's
+        approvals are found by their run, not by their log: one made through the approval queue with a session
+        goes to that session's log, and an approval of another run in that session is not counted."""
         _, _, _, milliseconds, _ = _durable()
         if type(run_id) is not str:
             return None
@@ -635,15 +643,17 @@ class ApprovalGate:
         def work(tx):
             now = self._clock()  # read holding the store: a run that waited for it is told where it stands now
             newest = None
+            # The run's own log, or a record whose text names the run: a pattern that only narrows the rows read.
             found = tx.execute("SELECT approval_id FROM approvals_records WHERE source = 'plugin_effect' "
-                               "AND log_id = ? ORDER BY rowid", ("run:" + run_id,))
+                               "AND (log_id = ? OR record LIKE ?) ORDER BY rowid",
+                               ("run:" + run_id, '%"run_id":' + canonical(run_id).decode("utf-8") + '%'))
             for (approval_id,) in found:
                 try:
                     held = self._load(tx, approval_id, now)
                 except Refused:
                     continue  # a record that cannot be read says nothing about the run
-                if held is None:
-                    continue
+                if held is None or _run_of(held) != run_id:
+                    continue  # another run's approval, which the pattern only resembled or which shares a session
                 at = milliseconds(held["requested_at"]) / 1000
                 if newest is None or at >= newest[0]:
                     newest = (at, approval_id, held["state"], now)

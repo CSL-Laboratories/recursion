@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 7
+for_owner_max = 10
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -111,6 +111,14 @@ placed_by = [
 ]
 
 [[package]]
+name = "_entrypoints"
+section = "for_owner"
+what = "The recursiond console script: install, upgrade, uninstall and serve, each answer one JSON line."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
 name = "child_env"
 section = "for_owner"
 what = "The environment of an engine child process: which names reach it."
@@ -137,6 +145,14 @@ builds_it = [
 ]
 
 [[package]]
+name = "daemon_install"
+section = "for_owner"
+what = "The per-user installer: the daemon's systemd user unit written, upgraded and removed, read as systemd reads it."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
 name = "events"
 section = "for_owner"
 what = "The one SQLite event store and its transaction helper."
@@ -158,6 +174,14 @@ builds_it = [
 name = "settings"
 section = "for_owner"
 what = "A person's own settings: one owner-only file read at daemon start, each trade-off a setting with a default."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
+name = "setup"
+section = "for_owner"
+what = "Setup and agent install, named by the hooks seam: today the tests of the recursiond command and its packaging."
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
@@ -189,11 +213,6 @@ what = "Approval records and verbs, named by the hooks seam."
 name = "launch_check"
 section = "expected"
 what = "The launch check, named by the hooks seam."
-
-[[package]]
-name = "setup"
-section = "expected"
-what = "Setup and agent install, named by the hooks seam."
 
 [[package]]
 name = "remote"

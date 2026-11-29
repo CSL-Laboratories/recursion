@@ -119,7 +119,8 @@ def state_elsewhere(unit: bytes, home: str) -> str | None:
     file is skipped and that line is read (one at byte 0 already counts); a later column-0 mark stays on
     the key. On a syntax error in one of these settings (a backslash then a space or a tab, an unknown
     escape), the words already accepted stay and that line stops. A ``\\u`` noncharacter skips that word
-    and the line continues; a ``\\U`` noncharacter stops the line. What remains is applied, and a unit
+    and the line continues, unless an escape systemd refuses follows in that word, which stops the line there;
+    a ``\\U`` noncharacter stops the line. What remains is applied, and a unit
     whose applied state is the default is rewritten. Lines end where systemd ends
     them, at ``\\r\\n``, ``\\r``, ``\\n`` or a NUL byte only, and words are split and C escapes decoded by systemd's
     table (``_words``), and an empty ``XDG_STATE_HOME`` is the daemon's default, as the
@@ -180,7 +181,8 @@ def state_elsewhere(unit: bytes, home: str) -> str | None:
         words = _words(value)
         if words is None:
             # A syntax error keeps every word already accepted and stops the line. A \u noncharacter skips
-            # that word; a \U noncharacter stops the line. A line that stored nothing leaves earlier lines
+            # that word (an escape systemd refuses later in it stops the line there); a \U noncharacter stops
+            # the line. A line that stored nothing leaves earlier lines
             # (Grok r14 R1, R2). Any other value this check cannot read refuses the unit.
             kept = _kept_words(value)
             if kept is None:
@@ -342,16 +344,27 @@ def _unicode_noncharacter(value: str, i: int) -> str:
     return letter
 
 
-def _past_word(value: str, i: int, quote: str) -> int:
-    """Index of the blank after the word that holds the ``\\u`` noncharacter at ``i``, or the end."""
+def _past_word(value: str, i: int, quote: str) -> int | None:
+    """Index of the blank after the word that holds the ``\\u`` noncharacter at ``i``, or the end; ``None`` when
+    an escape later in that word is one systemd refuses.
+
+    systemd reads the whole word before it drops it, so such an escape ends the line there, as it does in any
+    other word: nothing after it is read. A later ``\\u`` noncharacter or surrogate is decoded by systemd and
+    read on.
+    """
 
     size = 4 if value[i + 1] == "u" else 8
     i += 2 + size
     while i < len(value):
         c = value[i]
         if c == "\\":
-            _decoded, nxt = _escape(value, i)
-            i = nxt if nxt > i else i + 1
+            if _unicode_noncharacter(value, i) == "u":
+                i += 6
+                continue
+            decoded, nxt = _escape(value, i)
+            if decoded is None:
+                return None
+            i = nxt
             continue
         if quote:
             if c == quote:
@@ -387,8 +400,11 @@ def _kept_words(value: str) -> list[str] | None:
         if c == "\\":
             mark = _unicode_noncharacter(value, i)
             if mark == "u":
+                end = _past_word(value, i, quote)
+                if end is None:
+                    return words if words else None
                 word, started = [], False
-                i = _past_word(value, i, quote)
+                i = end
                 quote = ""
                 continue
             if mark == "U":

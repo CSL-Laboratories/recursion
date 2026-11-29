@@ -645,11 +645,15 @@ class PluginWayTests(unittest.TestCase):
     # (k2) a folder that is not the person's own is never the one they are told to change --------------------------
     def test_a_folder_that_is_not_yours_is_never_named_as_the_one_to_change(self):
         other = os.geteuid() + 1
-        for case in ('another user', 'root', 'sticky'):
+        for case in ('another user', 'root', 'sticky', 'another user, sticky, next folder missing'):
             with self.subTest(case=case):
                 layout = self.layout()
                 if case == 'another user':
                     failed, owners = layout.xdg, {layout.xdg: other}  # its mode is sound: only its owner fails
+                elif case.endswith('missing'):  # its owner can remove what anyone makes in it: not the next folder
+                    os.chmod(layout.xdg, 0o1777)
+                    shutil.rmtree(layout.config)
+                    failed, owners = layout.xdg, {layout.xdg: other}
                 elif case == 'root':
                     os.chmod(layout.xdg, 0o777)
                     failed, owners = layout.xdg, {layout.xdg: 0}
@@ -707,6 +711,54 @@ class PluginWayTests(unittest.TestCase):
                 for directory in layout.dirs:
                     record = next(r for r in host.records if r['source'] == str(directory))
                     self.assertEqual((record['state'], record['code']), ('refused', 'plugin_directory_untrusted'))
+
+    # (k4) the two arms about another user, the opened directory, and the one verdict kept for the run -------------
+    def test_the_arms_of_the_rule_about_another_user_hold(self):
+        """A sticky folder whose next folder down is another user's is refused, and so is a folder above that another
+        user owns although its mode is sound; the same folders as your own load."""
+        other = os.geteuid() + 1
+        for case in ('sticky', 'owner'):
+            for whose in ('yours', 'another user'):
+                with self.subTest(case=case, owner=whose):
+                    layout = self.layout()
+                    if case == 'sticky':
+                        os.chmod(layout.xdg, 0o1777)
+                    owners = {} if whose == 'yours' else {layout.config if case == 'sticky' else layout.xdg: other}
+                    with mock.patch.object(os, 'lstat', _Owner(owners)):
+                        host, lines, opened = self.start(layout)
+                        if whose == 'yours':
+                            self.assertEqual(outcome(host), SOUND)
+                        else:
+                            self.assert_refused_for(layout, host, lines, opened, layout.xdg)
+
+    def test_the_install_directory_swapped_between_its_look_and_its_open_is_refused(self):
+        layout = self.layout()
+        install, alt = layout.installed, layout.alt
+
+        def action():
+            os.rename(install, layout.config / 'held')
+            os.rename(alt, install)
+
+        patcher, done = self.swapped_at_open(install, action)
+        with patcher:
+            host, lines, _ = self.start(layout)
+        self.assertEqual(done, [1], 'the stand-in did not reach the open of the install directory')
+        self.assertEqual(layout.ran(), [])
+        self.assertIsNone(host.loader)
+        self.assertTrue(all(r['state'] == 'refused' and 'changed between the look and the open' in r['detail']
+                            for r in host.records), host.records)
+        self.assertEqual(len([line for line in lines if line.startswith(SENTENCE)]), 1, lines)
+
+    def test_folders_loosened_after_a_sound_start_leave_every_row_as_the_start_judged_it(self):
+        layout = self.layout(labels=True)
+        host, _, _ = self.start(layout, available=False)
+        rows, inventory = self.rows(host), host.inventory()
+        os.chmod(layout.installed, 0o770)
+        for directory in layout.dirs:
+            os.chmod(directory, 0o770)
+        self.assertEqual(self.rows(host), rows)
+        self.assertEqual(host.inventory(), inventory)
+        self.assertTrue(all('not read' not in row for row in rows.values()), rows)
 
     # the sound way, as the read guard's tests have it: sound, no install.json, no install directory ---------------
     def test_with_a_sound_way_the_four_plugins_load_as_before(self):

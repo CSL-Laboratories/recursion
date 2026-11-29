@@ -459,5 +459,57 @@ class TheClassFirstValuesAreRowsThePersonSets(_Person):
         self.assertEqual("model_tunes", self.resolve(loaded, "work", tier="model_tunes", bounded=True, harm="none"))
 
 
+
+class MetaIsDeclaredAndTheStricterSideIsDeclared(unittest.TestCase):
+    """A row that decides who moves what says so (``meta``); nothing is inferred from its name."""
+
+    def faults(self, *stand_ins: settings.Setting) -> str:
+        declare(self, PRODUCT + stand_ins)
+        return "; ".join(the_table_faults())
+
+    def test_the_products_rows_that_decide_who_moves_what_are_declared_meta(self) -> None:
+        meta = {r.name for r in PRODUCT if r.meta}
+        self.assertEqual({"accept_risk.longest_hours", "tiers.first_tier.look", "tiers.first_tier.work",
+                          "tiers.first_tier.reach", "tiers.first_tier.risk"}, meta)
+        self.assertFalse(settings.DECLARED["plugin_host.gil_check"].meta)
+        self.assertFalse(row().meta)
+
+    def test_a_core_row_under_a_meta_name_without_meta_is_refused(self) -> None:
+        for name in ("plugins.x", "tiers.x", "accept_risk.x"):
+            with self.subTest(row=name):
+                said = self.faults(row(name))
+                self.assertIn(f"the row {name!r} is the person's alone: its name begins", said)
+                self.assertIn("it is not declared meta; give it meta=True", said)
+
+    def test_a_meta_row_in_a_model_tier_is_refused(self) -> None:
+        for stand_in in (row("stand_in.meta", meta=True, tier="model_sets"),
+                         row("stand_in.meta", meta=True, tier_ceiling="model_sets"),
+                         row("plugins.x", meta=True, tier="model_tunes", band=(1, 2), harm="none", applies="live")):
+            with self.subTest(row=stand_in):
+                self.assertIn("it is declared meta, so it decides who moves what", self.faults(stand_in))
+
+    def test_a_meta_row_that_is_the_persons_alone_passes(self) -> None:
+        self.assertEqual("", self.faults(row("plugins.x", meta=True), row("stand_in.meta", meta=True)))
+
+    def test_meta_is_true_or_false(self) -> None:
+        self.assertIn("meta='yes'", self.faults(row(meta="yes")))
+
+    def test_only_a_number_row_names_its_stricter_side(self) -> None:
+        self.assertEqual("", self.faults(row("stand_in.int", direction="higher_is_stricter"),
+                                         row("stand_in.low", direction="lower_is_stricter"),
+                                         row("stand_in.real", float, 0.5, floor=0.0, ceiling=1.0,
+                                             direction="lower_is_stricter")))
+        for stand_in in (row("stand_in.mode", str, "a", choices=("a", "b"), direction="lower_is_stricter"),
+                         row("stand_in.mode", str, "a", choices=("a", "b"), direction="higher_is_stricter"),
+                         row("stand_in.flag", bool, True, direction="higher_is_stricter"),
+                         row("stand_in.text", str, "x", direction="lower_is_stricter")):
+            with self.subTest(row=stand_in):
+                self.assertIn("has no stricter side, so give it direction='both'", self.faults(stand_in))
+
+    def test_the_three_directions_and_no_other(self) -> None:
+        self.assertEqual(("both", "higher_is_stricter", "lower_is_stricter"), settings.DIRECTIONS)
+        self.assertIn("direction='tighten_only'", self.faults(row(direction="tighten_only")))
+
+
 if __name__ == "__main__":
     unittest.main()

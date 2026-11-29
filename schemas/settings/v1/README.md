@@ -38,9 +38,13 @@ version added.
   `model_tunes` (the model tunes this as it works) or `person_only` (only you change this). The schema carries
   it on each leaf as the annotation `x-tier`; the table above says it in words. A setting that does not say is
   `person_only`.
-- A setting that decides who may change what (its name begins `tiers.` or `accept_risk.`), a setting that lets
-  a risk happen, and a setting marked never for a model are `person_only` by structure: a table that says
-  otherwise is refused when the core starts, with words that name the setting.
+- A setting that decides who may change what (tiers, bands, rates, the policy, the bounds of proposals, or what
+  plugins or a model may reach) is declared so in the core's table (`meta`); a setting whose name begins
+  `tiers.`, `accept_risk.` or `plugins.` must be. Such a setting, a setting that lets a risk happen, and a
+  setting marked never for a model are `person_only` by structure: a table that says otherwise is refused when
+  the core starts, with words that name the setting.
+- A number setting may say which side of it is stricter (`higher_is_stricter` or `lower_is_stricter`); a
+  setting of choices, a text or a list has no stricter side.
 - A setting a model tunes is bounded (closed choices, or a floor and a ceiling), carries a band inside them,
   harms nothing when its value is wrong, and reaches the work between calls.
 - Nothing in this version lets a model change any setting; the tier is the frame such a change is checked

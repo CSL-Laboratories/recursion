@@ -40,9 +40,10 @@ The rules this module keeps:
   takes, each once; it is read as a tuple.
 * WHO MAY MOVE A ROW. Every row carries a ``tier``, one of ``TIERS``: ``model_sets`` (the model may set this for
   you), ``model_tunes`` (the model tunes this as it works) or ``person_only`` (only you change this). A row that
-  does not say is ``person_only``. A row that decides who moves what (a ``META_PREFIXES`` name, a row with
-  ``risk``, a row marked ``never_model``) is ``person_only`` by structure, and a ``model_tunes`` row is bounded,
-  harmless and applied live; ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
+  does not say is ``person_only``. A row that decides who moves what is declared ``meta`` (a row whose name
+  begins with one of ``META_PREFIXES`` must say so; nothing is inferred from a name), and a ``meta`` row, a row
+  with ``risk`` and a row marked ``never_model`` are ``person_only`` by structure; a ``model_tunes`` row is
+  bounded, harmless and applied live, and only a number row names which side is stricter (``direction``); ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
   this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row.
 * WHERE A PLUGIN'S ROWS START. A plugin's own row belongs to a class (``CLASSES``: look, work, reach, risk). The
   person's rows ``tiers.first_tier.<class>`` give the tier a row of that class takes when its declaration names
@@ -99,10 +100,11 @@ TIER_WORDS = MappingProxyType({
 # The tiers from the loosest to the strictest: tuning moves a row most often, a stated move less, a person's row never.
 TIER_ORDER = ("model_tunes", "model_sets", "person_only")
 HARMS = ("none", "some")            # what a wrong value can do: nothing, or something a person would mind
-DIRECTIONS = ("both", "tighten_only")
+DIRECTIONS = ("both", "higher_is_stricter", "lower_is_stricter")  # the stricter side, for a number row only
 APPLIES = ("live", "start")         # when a value reaches the work: between calls, or at the daemon's next start
-# Names of the rows that decide who moves what: the tiers' own rows and the risks a person accepts.
-META_PREFIXES = ("tiers.", "accept_risk.")
+# A core row whose name begins so decides who moves what (the tiers' own rows, the risks a person accepts, the bounds
+# on plugins) and must be declared ``meta``; a row of another name that decides it is declared ``meta`` too.
+META_PREFIXES = ("tiers.", "accept_risk.", "plugins.")
 # The classes of a plugin's own rows, the person's row that says where each starts, and the loosest tier a plugin's
 # declaration may give a row of each (work: only a bounded row whose wrong value harms nothing; else the person's).
 CLASSES = ("look", "work", "reach", "risk")
@@ -133,7 +135,8 @@ class Setting:
     # Who may move it (``TIERS``; a row that does not say is the person's alone) and the loosest tier the person may
     # raise it to (None: its own tier). The rest bound a row a model tunes: ``band`` (floor and ceiling inside the
     # range, or the choices a model may pick), ``harm``, ``noticeable``, ``direction`` and ``applies``;
-    # ``never_model`` keeps a row out of every model's reach whatever else is set.
+    # ``never_model`` keeps a row out of every model's reach whatever else is set. ``meta``: the row decides tiers,
+    # bands, rates, the door, the policy, proposals' bounds, or bounds what plugins or a model may reach.
     tier: str = PERSON_ONLY
     tier_ceiling: str | None = None
     band: tuple | None = None
@@ -142,6 +145,7 @@ class Setting:
     direction: str = "both"
     never_model: bool = False
     applies: str = "start"
+    meta: bool = False
 
     def __post_init__(self) -> None:
         if self.tier_ceiling is None:
@@ -208,7 +212,8 @@ def tier_faults(rows) -> list[str]:
                                       ("applies", row.applies, APPLIES)):
             if value not in allowed:
                 faults.append(f"{who} has {field}={value!r}; give one of " + ", ".join(allowed))
-        for field, value in (("noticeable", row.noticeable), ("never_model", row.never_model)):
+        for field, value in (("noticeable", row.noticeable), ("never_model", row.never_model),
+                             ("meta", getattr(row, "meta", False))):
             if type(value) is not bool:
                 faults.append(f"{who} has {field}={value!r}; give true or false")
         mine = []  # why a row is the person's alone, whatever its declaration says
@@ -216,8 +221,15 @@ def tier_faults(rows) -> list[str]:
             mine.append("it lets a risk happen")
             if row.never_model is not True:
                 faults.append(f"{who} lets a risk happen and is not marked never_model; give it never_model=True")
-        if str(row.name).startswith(META_PREFIXES):
-            mine.append("it decides who moves what (" + " or ".join(META_PREFIXES) + ")")
+        prefix = next((p for p in META_PREFIXES if str(row.name).startswith(p)), None)
+        if prefix is not None and getattr(row, "meta", False) is not True:
+            faults.append(f"{who} is the person's alone: its name begins {prefix!r}, so it decides who moves what, "
+                          "but it is not declared meta; give it meta=True with tier and tier_ceiling 'person_only'")
+        if getattr(row, "meta", False) is True:
+            mine.append("it is declared meta, so it decides who moves what")
+        if row.direction != "both" and row.direction in DIRECTIONS and row.type not in (int, float):
+            faults.append(f"{who} has direction={row.direction!r} but is not a number; a row of choices, a text or "
+                          "a list has no stricter side, so give it direction='both'")
         if row.never_model is True:
             mine.append("it is marked never_model")
         if mine and (tier, ceiling) != (PERSON_ONLY, PERSON_ONLY):
@@ -252,23 +264,23 @@ SETTINGS: tuple[Setting, ...] = (
             tier=PERSON_ONLY),
     Setting("accept_risk.longest_hours", int, 0,
             "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a "
-            "policy may set a shorter one.", 0, tier=PERSON_ONLY),
+            "policy may set a shorter one.", 0, tier=PERSON_ONLY, meta=True),
     Setting("tiers.first_tier.look", str, "model_sets",
             "Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may "
             "set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you "
             "write here also caps every such setting.",
-            choices=("model_sets", "model_tunes", "person_only"), tier=PERSON_ONLY),
+            choices=("model_sets", "model_tunes", "person_only"), tier=PERSON_ONLY, meta=True),
     Setting("tiers.first_tier.work", str, "person_only",
             "Who may change a plugin's setting of how it does its work when the plugin does not say: only you "
             "(person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, "
             "only for a bounded setting that harms nothing); what you write here also caps every such setting.",
-            choices=("person_only", "model_sets", "model_tunes"), tier=PERSON_ONLY),
+            choices=("person_only", "model_sets", "model_tunes"), tier=PERSON_ONLY, meta=True),
     Setting("tiers.first_tier.reach", str, "person_only",
             "Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see "
-            "the rule.", choices=("person_only",), tier=PERSON_ONLY),
+            "the rule.", choices=("person_only",), tier=PERSON_ONLY, meta=True),
     Setting("tiers.first_tier.risk", str, "person_only",
             "Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you "
-            "see the rule.", choices=("person_only",), tier=PERSON_ONLY),
+            "see the rule.", choices=("person_only",), tier=PERSON_ONLY, meta=True),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 _refuse_a_wrong_table(SETTINGS)  # a row that breaks the rule no tier breaks stops the import, with its words

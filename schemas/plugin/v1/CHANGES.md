@@ -4,9 +4,9 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
-## `manifest.v1.json` stays `1.0-draft.2` (2026-11-28)
+## `manifest.v1.json` is `1.0-draft.4` (2026-11-28)
 
-Names only, under the same draft number: three record kinds join the held record kinds, appended in this
+Names only; no field of a manifest changed: three record kinds join the held record kinds, appended in this
 order: `session.v1` (a session a plugin keeps for the runs it asks for), `routine.record.v1` (the person's
 routine record: what a routine may start) and `node.receipt.v1` (what one machine reported for one run's
 Stop). The five held before keep their words. No field declares record kinds yet, so a validator answers
@@ -17,7 +17,8 @@ for it is refused `permission_reserved` with the words 'levers is reserved; not 
 release' before its permissions are checked for an unknown name or for their order, and nothing grants
 it. What it breaks: a manifest that asked for `levers` was refused `manifest_unknown_permission` and is
 now refused `permission_reserved`; a validator refuses it at the same place as before ('enum' at
-'/permissions/N'). Nothing else a validator or the parser answers changes.
+'/permissions/N'). A consumer that holds this file to `1.0-draft.2` now reads `1.0-draft.4`. Nothing else a
+validator or the parser answers changes.
 
 ## `host.v1.json` is `1.0-draft.6` (2026-11-28)
 

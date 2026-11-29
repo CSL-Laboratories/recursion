@@ -131,7 +131,7 @@ class RuntimeField(unittest.TestCase):
 
     def test_the_schema_lists_the_runtimes_and_holds_the_reserved_ones_out(self) -> None:
         schema = _schema()
-        self.assertEqual(schema["x-version"], "1.0-draft.2")
+        self.assertEqual(schema["x-version"], "1.0-draft.4")
         self.assertEqual(schema["properties"]["runtime"]["enum"], [SANDBOXED, INPROCESS])
         reserved = _reserved("runtime")
         self.assertEqual(sorted(reserved), ["data/1", "wasm-component/1"])

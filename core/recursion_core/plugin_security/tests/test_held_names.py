@@ -115,6 +115,22 @@ def manifest_reserved(group: str) -> dict:
     return json.loads((V1 / "manifest.v1.json").read_text(encoding="utf-8"))["$defs"]["reserved"]["$defs"][group]["$defs"]
 
 
+def changes_entries(schema_file: str) -> list:
+    """Each entry of CHANGES.md for one schema file, newest first: (its draft number, its heading, its words)."""
+    text = (V1 / "CHANGES.md").read_text(encoding="utf-8")
+    entries = []
+    for part in text.split("\n## ")[1:]:
+        heading, _, body = part.partition("\n")
+        if heading.startswith(f"`{schema_file}` "):
+            found = re.search(r"`1\.0-draft\.(\d+)`", heading)
+            entries.append((int(found.group(1)) if found else None, "## " + heading, " ".join(body.split())))
+    return entries
+
+
+# Words by which an entry would speak of other changes and their numbers: an entry says what its own step is.
+OTHER_CHANGES_WORDS = ("open change", "no change holds", "first number")
+
+
 def call(name: str, id_: int = 4) -> dict:
     return {"type": "call", "id": id_, "name": name, "args": {}}
 
@@ -316,6 +332,27 @@ class AHeldPermissionIsAnsweredFirst(unittest.TestCase):
                         parse_manifest(v1(runtime="python-sandboxed/1", permissions=permissions))
                     self.assertEqual((caught.exception.code, caught.exception.detail),
                                      ("permission_reserved", f"{name} is {WORDS}"))
+
+
+class EachStepIsWrittenDown(unittest.TestCase):
+    """CHANGES.md's own rule: while a schema is 1.0-draft.N, any change bumps N and is listed with what it
+    breaks. The newest entry of a changed schema says the number its file carries, a number above the one
+    before, and speaks of its own step only."""
+
+    def assert_newest_entry_is_the_files_number(self, schema_file: str) -> None:
+        version = json.loads((V1 / schema_file).read_text(encoding="utf-8"))["x-version"]
+        entries = changes_entries(schema_file)
+        self.assertGreaterEqual(len(entries), 2)
+        (number, heading, words), (before, _, _) = entries[0], entries[1]
+        self.assertTrue(heading.startswith(f"## `{schema_file}` is `{version}` ("), heading)
+        self.assertEqual(f"1.0-draft.{number}", version)
+        self.assertGreater(number, before)
+        self.assertIn("What it breaks:", words)
+        for other in OTHER_CHANGES_WORDS:
+            self.assertNotIn(other, words)
+
+    def test_the_manifests_newest_entry_is_the_number_its_file_carries(self):
+        self.assert_newest_entry_is_the_files_number("manifest.v1.json")
 
 
 if __name__ == "__main__":

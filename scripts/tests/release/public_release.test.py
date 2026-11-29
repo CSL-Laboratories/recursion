@@ -5,11 +5,14 @@ shows what it is; step two checks it again and pushes nothing.
 Each test makes a disposable repository in a temporary folder, with a made-up identity, copies this
 checkout's program and scope gate into it, commits them, and runs the program there. A stand-in git
 first on PATH records every subcommand; after every test, no run may have asked git to push, fetch
-or list a remote. Provider-free; nothing reaches another repository. Needs git and a POSIX sh on
-PATH; a test that finds them missing skips with words.
+or list a remote. Provider-free; nothing reaches a repository outside the test's temporary folder:
+one test clones the made-up repository into a partial clone in that folder, with a stand-in on the
+origin's side that counts every fetch that reaches it. Needs git and a POSIX sh on PATH; a test
+that finds them missing skips with words.
 """
 import os
 import re
+import shlex
 import sys
 import unittest
 from pathlib import Path
@@ -288,6 +291,52 @@ class StepTwoTests(ReleaseTestCase):
         code, output = self.check("0" * 12)
         self.assertEqual(code, 1, output)
         self.assertIn(f"the release branch {RELEASE_BRANCH} does not exist: run step one", output)
+
+
+class PartialCloneTests(ReleaseTestCase):
+
+    def test_a_clone_that_lacks_objects_of_the_source_is_refused_and_nothing_is_fetched(self):
+        # A blobless clone (git clone --filter=blob:none) of the made-up repository, whose origin
+        # is a folder of this test. A file of the source commit changed after it is not in the
+        # clone, so reading it would make git fetch it. The origin's upload-pack is a stand-in
+        # that writes one line each time a fetch reaches the origin, then runs git's own.
+        scratch = self.scratch
+        scratch.write("docs/second.md", "made-up second doc, changed after the source\n")
+        scratch.commit_all("made-up commit after the reviewed one")
+        scratch.git("config", "uploadpack.allowFilter", "true")
+        scratch.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        reached = scratch.base / "fetches-that-reached-the-origin.log"
+        upload = scratch.base / "counting-upload-pack"
+        upload.write_text(f"#!/bin/sh\necho reached >> {shlex.quote(str(reached))}\n"
+                          f"exec {shlex.quote(GIT)} upload-pack \"$@\"\n")
+        upload.chmod(0o755)
+        clone = scratch.base / "partial"
+        scratch.git("clone", "-q", "--filter=blob:none", "--upload-pack", str(upload),
+                    f"file://{scratch.repo}", str(clone), cwd=scratch.base)
+        scratch.git("config", "remote.origin.uploadpack", str(upload), cwd=clone)
+        self.assertTrue(reached.exists(), "the stand-in on the origin's side did not count the clone")
+        reached.write_text("")
+        listed = scratch.git("rev-list", "--objects", "--no-walk", "--missing=print", self.source,
+                             cwd=clone).splitlines()
+        missing = [line[1:] for line in listed if line.startswith("?")]
+        self.assertGreater(len(missing), 0, listed)
+        self.assertEqual(reached.read_text(), "")
+        for step in (["prepare", self.source], ["check", self.source, "--confirm", "0" * 12]):
+            with self.subTest(step=step[0]):
+                result = scratch.run(["python", "-I", "tools/public_release.py", *step], cwd=clone)
+                output = result.stdout + result.stderr
+                self.assertEqual(reached.read_text(), "", f"a fetch reached the origin: {output}")
+                self.assertEqual(result.returncode, 1, output)
+                self.assertIn(f"this clone lacks {len(missing)} objects of the source commit "
+                              f"{self.source} (the first is {missing[0]})", output)
+                self.assertIn("Make a complete clone (git clone without --filter)", output)
+                self.assertNotIn("CHECK HOLDS", output)
+        self.assertEqual(scratch.run([GIT, "rev-parse", "--verify", "-q",
+                                      f"refs/heads/{RELEASE_BRANCH}"], cwd=clone).stdout, "")
+        again = scratch.git("rev-list", "--objects", "--no-walk", "--missing=print", self.source,
+                            cwd=clone).splitlines()
+        self.assertEqual([line[1:] for line in again if line.startswith("?")], missing,
+                         "objects of the source came into the clone")
 
 
 class SettingsTests(ReleaseTestCase):

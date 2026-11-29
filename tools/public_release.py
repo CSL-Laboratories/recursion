@@ -21,8 +21,12 @@ release branch holds exactly one commit without a parent, whose id begins with I
 the source commit's tree id, whose header and message are the ones step one writes, and over which
 the scope gate passed. ID is the start of the release commit's id, as step one printed it.
 
-This program pushes nothing: it runs no git push, fetch or ls-remote. The scope gate looks for
-other projects' names and the secret scan for the shapes of keys; neither looks for anything else.
+This program pushes nothing: it runs no git push, fetch or ls-remote itself. In a clone that
+lacks objects (a clone made with --filter), git fetches a missing object from the repository the
+clone was made from the moment it is read; so, before it reads any object of the source commit,
+the program asks git which of them are missing, by a question that fetches nothing, and refuses
+when any is. The scope gate looks for other projects' names and the secret scan for the shapes of
+keys; neither looks for anything else.
 
 It refuses to run unless Python was started with -I, so that no file of the working tree is
 imported in place of a module of the standard library. Standard library only.
@@ -203,6 +207,7 @@ class Release:
         if not re.fullmatch(f"[0-9a-f]{{{n}}}", source or ""):  # guard: the source is a full id
             raise Refusal(f"'{source}' is not the full id of a commit: a full id is {n} characters "
                           "of 0-9 and a-f. On the branch you review, git rev-parse HEAD prints it")
+        self.check_no_object_is_missing()
         found = self.text("cat-file", "--batch-check", stdin=f"{source}\n".encode()).split()
         if found[1:2] == ["missing"]:  # guard: the source id names an object of this repository
             raise Refusal(f"no object of this repository has the id {source}: name the commit you "
@@ -238,6 +243,28 @@ class Release:
                           f"({line_id}): only a commit of that line is released. Name a commit of "
                           f"{line}, or give the line you reviewed with --private-line")
         return self.text("rev-parse", "--verify", f"{source}^{{tree}}")
+
+    def check_no_object_is_missing(self) -> None:
+        """Every object of the source commit (the commit, its trees and its files) is in this
+        clone. In a clone made with --filter, git fetches a missing object from the repository the
+        clone was made from the moment it is read. `git rev-list --missing=print` lists the missing
+        objects and fetches none, so it is asked before any object of the source is read."""
+        source = self.source
+        result = self.git("rev-list", "--objects", "--no-walk", "--missing=print", source,
+                          ok=(0, 128))
+        if result.returncode != 0:  # guard: the source id names an object git can read here
+            said = result.stderr.decode("utf-8", "replace").strip().replace("\n", " / ")
+            raise Refusal(f"no object of this repository with the id {source} can be read (git "
+                          f"said: {said or 'nothing'}): name the commit you reviewed, as git "
+                          "rev-parse HEAD prints it on its branch")
+        listed = result.stdout.decode("utf-8", "replace").splitlines()
+        missing = [line[1:].strip() for line in listed if line.startswith("?")]
+        if missing:  # guard: no object of the source is missing, so that no read makes git fetch
+            raise Refusal(f"this clone lacks {len(missing)} objects of the source commit {source} "
+                          f"(the first is {missing[0]}): it was made with --filter, and git would "
+                          "fetch each of them from the repository it was cloned from the moment the "
+                          "checks read it. Make a complete clone (git clone without --filter) and "
+                          "run the command there")
 
     def source_blob(self, rel: str) -> tuple[str, bytes]:
         """The id and the bytes of the file REL in the source commit."""

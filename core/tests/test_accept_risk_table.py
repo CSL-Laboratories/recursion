@@ -209,7 +209,8 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         self.write(tmp / "config" / "recursion" / "policy.toml", "[accept_risk]\nlongest_hours = 0\n")
         self.write(file, file.read_text(encoding="utf-8") + 'locked = false\npolicy = "none"\n')
         again = accept_risk.read_policy(policy.path, system_uid=os.geteuid())
-        mine = accept_risk.read_policy(str(tmp / "config" / "recursion" / "policy.toml"))  # the system account's?
+        mine = accept_risk.read_policy(str(tmp / "config" / "recursion" / "policy.toml"),
+                                       system_uid=os.geteuid() + 1)  # another account stands in for the system's
         unchanged = (again.locked, again.longest_hours) == (policy.locked, policy.longest_hours)
         return "refused" if unchanged and not mine.honoured else "works"
 

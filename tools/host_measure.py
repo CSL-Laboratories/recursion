@@ -153,8 +153,10 @@ def _type_cause(name: str, value, *, count: bool = False) -> str | None:
     Only type(value) is read, and it is compared by identity with float and int, so no method
     of the value or of its type runs here: no conversion, comparison, hash, repr, str, format or
     attribute of the type. A bool, a subclass of float or of int, a Decimal, a Fraction and every
-    other type are refused, so no code of the caller's runs in the tool. A count (count=True)
-    must be an int exactly.
+    other type are refused, so no code of the caller's runs in the tool for the six numeric
+    figures (runs, idle_s, ready_timeout_s, drain_chunk_bytes, reader_join_s and reader_wait_s).
+    command and proc_root are the caller's own values and are used as given. A count
+    (count=True) must be an int exactly.
     """
     kind = type(value)
     if kind is int or (kind is float and not count):
@@ -203,10 +205,13 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
     The reader waits for the pipe at most reader_wait_s at a time and looks at the stop mark
     between waits; the main path waits at most reader_join_s for it to end. Each figure is taken
     only when its type is exactly float or exactly int (_type_cause). That is decided by
-    type(value) alone and before anything else, so no method of a given value or of its type is
-    ever called and no code of the caller's runs in the tool: a bool, a subclass of float or of
-    int, a Decimal, a Fraction and every other type are refused, and a caller with another number
-    type turns it into a float before the call. The rules then judge the two exact values with
+    type(value) alone and before anything else, so no method of a given wait or of its type is
+    ever called and no code of the caller's runs in the tool for the two waits (check_figures
+    does the same for the other four numeric figures: runs, idle_s, ready_timeout_s and
+    drain_chunk_bytes; command and proc_root are the caller's own values and are used as
+    given): a bool, a subclass of float or of int, a Decimal, a Fraction and every other type
+    are refused, and a caller with another number type turns it into a float before the call.
+    The rules then judge the two exact values with
     the interpreter's own comparisons: a pair in which either is not finite, reader_wait_s is
     below 0 (poll would then wait without a bound) or below READER_WAIT_FLOOR_S (the reader would
     look at the pipe without pause), reader_join_s is above threading.TIMEOUT_MAX (the join would
@@ -335,19 +340,58 @@ def check_figures(
     return check_reader_waits(reader_join_s, reader_wait_s)
 
 
+_PATH_TYPE = type(Path())  # the concrete path type Path() makes here (PosixPath on Linux)
+
+
+def check_proc_root(proc_root) -> str | Path:
+    """Judge proc_root before anything is started; hand it back as given.
+
+    proc_root is taken only when its type is exactly str or exactly the path type Path() makes
+    on this platform, judged by type() and identity alone, so no method of a given value or of
+    its type runs here; and only when it names a folder that exists (os.path.isdir, on the
+    interpreter's own types). Anything else is refused with ValueError before the host is
+    started, where a proc_root of a wrong type used to raise out of measure_once after the host
+    had run its idle and a folder that does not exist gave a failed reading after the run.
+    The words show the value only when it is an exact str or path.
+    """
+    kind = type(proc_root)
+    if kind is not str and kind is not _PATH_TYPE:
+        shown = "not shown (it is not a str or a path exactly)"
+        cause = (
+            "proc_root must be a str or a pathlib path exactly, not a subclass and not another "
+            "type; turn it into a str before the call."
+        )
+    elif not os.path.isdir(proc_root):
+        shown = reprlib.repr(str(proc_root))
+        cause = (
+            "proc_root names no folder that exists, so the host's memory could not be read "
+            "after the run."
+        )
+    else:
+        return proc_root
+    raise ValueError(
+        f"proc_root is {shown}. {cause} Nothing was started. Pass measure_once or measure_runs "
+        "a proc_root that names a folder that exists, as a str (the default is /proc)."
+    )
+
+
 def measure_once(
     command: list[str], *, idle_s: float = 2.0, proc_root: str | Path = "/proc",
     ready_timeout_s: float = READY_TIMEOUT_S, drain_chunk_bytes: int = DRAIN_CHUNK_BYTES,
     reader_join_s: float = READER_JOIN_S, reader_wait_s: float = READER_WAIT_S,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
-    # Every numeric figure is judged before anything is started, its exact type first, so no
-    # code of the caller's runs here; from here on the two waits are the plain floats the
-    # check hands back and the other figures are exact floats or ints as given.
+    # Every numeric figure (idle_s, ready_timeout_s, drain_chunk_bytes, reader_join_s and
+    # reader_wait_s; measure_runs also judges runs) is judged before anything is started, its
+    # exact type first, so no code of the caller's runs here for those six figures; from here
+    # on the two waits are the plain floats the check hands back and the other figures are
+    # exact floats or ints as given. command and proc_root are the caller's own values and are
+    # used as given; proc_root is first judged by check_proc_root, before anything is started.
     reader_join_s, reader_wait_s = check_figures(
         idle_s=idle_s, ready_timeout_s=ready_timeout_s, drain_chunk_bytes=drain_chunk_bytes,
         reader_join_s=reader_join_s, reader_wait_s=reader_wait_s,
     )
+    proc_root = check_proc_root(proc_root)
     started = time.monotonic()
     try:
         process = start_host(command)
@@ -367,7 +411,7 @@ def measure_once(
     # and ints and refuses at entry a reader_join_s that is not greater than reader_wait_s or
     # is above threading.TIMEOUT_MAX, and hands back the two waits as plain floats; only
     # those are used here, so the join outlasts the reader's last wait and never overflows,
-    # and no method of a value the caller gave is called; should the reader
+    # and no method of a figure the caller gave is called; should the reader
     # still not have ended (the system did not schedule it, or other threads of the
     # measuring process held the interpreter lock, for the difference between the two
     # figures), the main path does not shut the read end under it; the reader holds the file
@@ -457,6 +501,7 @@ def measure_runs(
         drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
         reader_wait_s=reader_wait_s,
     )
+    proc_root = check_proc_root(proc_root)
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,

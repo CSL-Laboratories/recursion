@@ -2,6 +2,7 @@
 """Tests for the offline host start-time and memory measurement tool."""
 from __future__ import annotations
 
+import abc
 import contextlib
 import decimal
 import fractions
@@ -9,6 +10,7 @@ import importlib.util
 import io
 import json
 import math
+import numbers
 import os
 import shutil
 import subprocess
@@ -661,44 +663,74 @@ def _raise_unreadable_words() -> None:
     raise _UnreadableError()
 
 
-def counting(base: type, act, *args, extra: dict | None = None):
+# What the metaclass of a counting value counts when meta_counts is set (with __getattribute__,
+# which it always counts), and what those its base lacks give back.
+_META_COUNTED = (
+    "__instancecheck__", "__subclasscheck__", "__eq__", "__ne__", "__hash__", "__repr__",
+    "__str__", "__format__", "__call__", "__lt__", "__le__", "__gt__", "__ge__", "__dir__",
+    "__sizeof__", "__reduce_ex__", "__setattr__", "__delattr__", "__or__", "__ror__",
+    "__bool__", "__len__", "__contains__", "__iter__", "__getitem__", "__getattr__",
+)
+_META_GIVES = {"__bool__": True, "__len__": 1, "__contains__": False}
+
+
+def counting(base: type, act, *args, extra: dict | None = None, meta: type = type,
+             meta_counts: bool = False, claims: type | None = None, register=None):
     """A value of a new subclass of base whose every method counts a call and then acts.
 
     Every special method base has (but those that make the value) and those of extra (name:
-    what it returns, for a base that lacks them) are replaced, and so is the look-up of an
-    attribute of the value and of its type (__getattribute__ of the value and of its metaclass).
-    The value counts nothing while it is made; _CALLS[id(value)][0] is its count from then on.
+    what it returns in place of base's own, or for a base that lacks it; a __getattr__ of extra
+    raises AttributeError) are replaced, and so is the look-up of an attribute of the value and
+    of its type (__getattribute__ of the value and of its metaclass, a subclass of meta). With
+    meta_counts every method of _META_COUNTED of the metaclass counts too: the type's own
+    checks, equality, hash, repr and the rest. With claims the value's __class__ is a counting
+    property that answers claims; with register the type is registered as a virtual subclass of
+    that abstract class. The value counts nothing while it is made; _CALLS[id(value)][0] is its
+    count from then on.
     """
     calls, armed = [0], [False]
 
-    def counted(name: str):
-        original = getattr(base, name, None)
-        given = (extra or {}).get(name)
+    def hit() -> None:
+        if armed[0]:
+            calls[0] += 1
+            act()
+
+    def counted(owner: type, name: str, gives: dict):
+        original = None if name in gives else getattr(owner, name, None)
+        given = gives.get(name)
 
         def method(self, *margs, **mkwargs):
-            if armed[0]:
-                calls[0] += 1
-                act()
-            if original is None:
-                return given
-            return original(self, *margs, **mkwargs)
+            hit()
+            if original is not None:
+                return original(self, *margs, **mkwargs)
+            if name == "__getattr__":
+                raise AttributeError(margs[0] if margs else name)
+            return given
         return method
 
-    class CountingType(type):
-        def __getattribute__(cls, name):
-            if armed[0]:
-                calls[0] += 1
-                act()
-            return type.__getattribute__(cls, name)
+    def look_up(cls, name):
+        hit()
+        return meta.__getattribute__(cls, name)
+
+    meta_ns = {"__getattribute__": look_up}
+    if meta_counts:
+        meta_ns.update({name: counted(meta, name, _META_GIVES) for name in _META_COUNTED})
+    CountingType = type(f"Counting{meta.__name__}", (meta,), meta_ns)
 
     names = {
         name for name in dir(base)
         if name.startswith("__") and name.endswith("__") and name not in _NOT_COUNTED
         and callable(getattr(base, name))
     } | set(extra or {})
-    kind = CountingType(f"Counting{base.__name__.capitalize()}", (base,), {
-        name: counted(name) for name in names
-    })
+    ns = {name: counted(base, name, extra or {}) for name in names}
+    if claims is not None:
+        def claimed(self):
+            hit()
+            return claims
+        ns["__class__"] = property(claimed)
+    kind = CountingType(f"Counting{base.__name__.capitalize()}", (base,), ns)
+    if register is not None:
+        register.register(kind)
     made = kind(*args)
     _CALLS[id(made)] = calls
     armed[0] = True
@@ -730,6 +762,29 @@ COUNTING_ROWS = (
     ("not a number type, it converts to 0.2 and 1, every method of which raises a BaseException",
      counting(object, _raise_a_base_exception,
               extra={"__float__": 0.2, "__index__": 1, "__int__": 1})),
+    # Values whose TYPE counts too: its checks, equality and hash, or its __class__.
+    ("a float of 0.2 whose type's metaclass counts its checks, equality, hash and the rest,"
+     " each starting a thread",
+     counting(float, _start_a_thread, 0.2, meta_counts=True)),
+    ("not a float, whose __class__ is a counting property that answers float",
+     counting(object, _start_a_thread, claims=float,
+              extra={"__float__": 0.2, "__index__": 1, "__int__": 1})),
+    ("an int of 1 whose __index__ and __int__ answer 65536 and whose __class__ counts,"
+     " each raising a BaseException",
+     counting(int, _raise_a_base_exception, 1, claims=int,
+              extra={"__index__": 65536, "__int__": 65536})),
+    ("a float of 0.2 whose __bool__ answers False, with __index__, __len__, __iter__,"
+     " __fspath__, __copy__, __call__ and __getattr__ that count, each opening a descriptor",
+     counting(float, _open_a_descriptor, 0.2, extra={
+         "__bool__": False, "__index__": 1, "__len__": 0, "__iter__": None,
+         "__fspath__": "/proc", "__copy__": None, "__deepcopy__": None, "__call__": None,
+         "__enter__": None, "__exit__": None, "__getattr__": None,
+     })),
+    ("not a number type, a virtual numbers.Real whose ABCMeta metaclass counts its checks,"
+     " equality and hash, each starting a thread",
+     counting(object, _start_a_thread, meta=abc.ABCMeta, meta_counts=True,
+              register=numbers.Real,
+              extra={"__float__": 0.2, "__index__": 1, "__int__": 1, "__getattr__": None})),
 )
 
 
@@ -1134,6 +1189,64 @@ class NothingIsLeftTests(unittest.TestCase):
             with self.assertRaises(ValueError) as refusal:
                 host_measure.check_reader_waits(10.5, wait_s)
         self.assertIn("reader_join_s is above 10 seconds", str(refusal.exception))
+
+    def test_a_proc_root_that_cannot_be_read_is_refused_before_anything_starts(self) -> None:
+        # proc_root is judged before the host is started: an exact str or path naming a
+        # folder that exists is taken as given; anything else is refused with ValueError, no
+        # host started, the threads, descriptors and child processes as before, and no method
+        # of a refused value called (a counting value counts no call).
+        self.addCleanup(end_counting_values)
+        a_file = self.tmp / "a-file"
+        a_file.write_text("")
+        refused = (
+            ("an int", 12345),
+            ("None", None),
+            ("bytes naming a folder", os.fsencode(str(self.tmp))),
+            ("a str naming no folder", str(self.tmp / "missing")),
+            ("a str naming a file", str(a_file)),
+            ("an empty str", ""),
+            ("a path naming no folder", self.tmp / "missing"),
+            ("a str subclass naming a folder", PlainSubStr(str(self.tmp))),
+            ("a str naming a folder, every method of which starts a thread",
+             counting(str, _start_a_thread, str(self.tmp))),
+            ("not a path, whose __fspath__ names a folder, every method of which starts a thread",
+             counting(object, _start_a_thread, extra={"__fspath__": str(self.tmp)})),
+        )
+        threads_before = set(threading.enumerate())
+        fds_before = sorted(os.listdir("/proc/self/fd"))
+        children_before = self.children()
+        started = AssertionError("a host was started")
+        for label, value in refused:
+            for run in (host_measure.measure_once, host_measure.measure_runs):
+                with self.subTest(run=run.__name__, proc_root=label):
+                    calls = _CALLS.get(id(value))
+                    if calls is not None:
+                        calls[0] = 0
+                    with mock.patch.object(host_measure, "start_host", side_effect=started) as start:
+                        with self.assertRaises(ValueError) as refusal:
+                            run(
+                                host_program("os.write(1, b'ready\\n')\n"), idle_s=0,
+                                ready_timeout_s=1, proc_root=value,
+                            )
+                    start.assert_not_called()
+                    if calls is not None:
+                        self.assertEqual(
+                            calls[0], 0, "a method of the value or of its type was called",
+                        )
+                    words = str(refusal.exception)
+                    self.assertIn("proc_root is ", words)
+                    self.assertIn("Nothing was started", words)
+                    if type(value) is str or type(value) is type(self.tmp):
+                        self.assertIn("proc_root names no folder that exists", words)
+                    else:
+                        self.assertIn("proc_root must be a str or a pathlib path exactly", words)
+                        self.assertIn("not shown", words)
+        self.assertEqual(set(threading.enumerate()) - threads_before, set(), "a thread is left")
+        self.assertEqual(sorted(os.listdir("/proc/self/fd")), fds_before, "a descriptor is left")
+        self.assertEqual(self.children(), children_before, "a child process is left")
+        # An exact str and an exact path naming a folder are taken, and used as given.
+        for value in (str(self.tmp), self.tmp, "/proc"):
+            self.assertIs(host_measure.check_proc_root(value), value)
 
     def test_nothing_is_left_after_a_good_run_at_the_longest_join_the_tool_accepts(self) -> None:
         # reader_join_s at the interpreter's own limit: the join does not overflow.

@@ -153,13 +153,7 @@ class EvalDirectArmRoadTest(Folder):
 
     def test_the_direct_arm_is_refused_without_a_quota_plugin_and_nothing_starts(self) -> None:
         from eval import arms
-        # The arm builds its admission from the person's settings file: here one that says paid runs are refused.
-        config = self.root / "config" / "recursion"
-        config.mkdir(parents=True, mode=0o700)
-        (config / "settings.toml").write_text('version = 1\n[admission]\nwithout_quota_check = "refuse_metered"\n',
-                                             encoding="utf-8")
-        os.chmod(config / "settings.toml", 0o600)
-        started, refused = self.run_arm(arms.DirectArm("claude_code", model="m"))
+        started, refused = self.run_arm(arms.DirectArm("claude_code", model="m", admission=refusing()))
         self.assertEqual(started, [], "nothing may start")
         self.assertIsNotNone(refused)
         self.assertIn("no quota plugin answered, so a paid route was not started", refused)

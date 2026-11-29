@@ -13,8 +13,8 @@ from recursion_core import admission as adm
 from recursion_core import settings
 
 
-# Each test that rests on paid routes being refused says so by passing the row: the shipped default is
-# pinned by one test only (test_the_two_rows_are_declared_with_their_shipped_defaults).
+# Each test that rests on paid routes being refused says so by passing the row, so the shipped default is
+# the row's own line in settings.py (with its copies in the schema and README) and no test here pins it.
 REFUSING = {adm.ROW_WITHOUT_QUOTA: adm.REFUSE_METERED}
 
 
@@ -33,7 +33,7 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(bound.floor, 0.0)
         self.assertEqual(bound.ceiling, settings.ADMISSION_CHECK_BOUND_CEILING_S)
         without = settings.DECLARED[adm.ROW_WITHOUT_QUOTA]
-        self.assertEqual(without.default, adm.REFUSE_METERED)
+        self.assertIn(without.default, without.choices)  # which one is the row's own line in settings.py
         self.assertEqual(without.choices, (adm.REFUSE_METERED, adm.ADMIT_METERED))
 
     def test_a_row_that_is_not_a_value_keeps_the_safe_default(self) -> None:

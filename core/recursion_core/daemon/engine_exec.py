@@ -79,6 +79,17 @@ MARK_RESEND = 'mark.resend'
 # unprivileged user make the other three).
 NAMESPACES = (('user', 'CLONE_NEWUSER'), ('mnt', 'CLONE_NEWNS'), ('cgroup', 'CLONE_NEWCGROUP'),
               ('pid', 'CLONE_NEWPID'))
+# The kernel's own value of each flag of NAMESPACES, from the kernel's ABI header include/uapi/linux/sched.h (as
+# installed on a Linux host, /usr/include/linux/sched.h: CLONE_NEWNS at its line 20, CLONE_NEWCGROUP at 28,
+# CLONE_NEWUSER at 31 and CLONE_NEWPID at 32 in linux-libc-dev for Linux 6.8). A flag is taken from this table only
+# where this Python's os module does not name it (a CPython built against headers without CLONE_NEWCGROUP is one),
+# so that every CPython asks the kernel for the same four namespaces. Part of the kernel's ABI, not a setting.
+KERNEL_FLAGS = {
+    'CLONE_NEWNS': 0x00020000,
+    'CLONE_NEWCGROUP': 0x02000000,
+    'CLONE_NEWUSER': 0x10000000,
+    'CLONE_NEWPID': 0x20000000,
+}
 FORWARDED = ('SIGINT', 'SIGTERM', 'SIGHUP')
 # mount(2) flags from the kernel's ABI.
 MS_NOSUID, MS_NODEV, MS_NOEXEC, MS_REC, MS_PRIVATE = 2, 4, 8, 16384, 1 << 18
@@ -130,15 +141,17 @@ def errname(number):
     return errno.errorcode.get(number, str(number))
 
 
-def _probe_in_child(bits):
-    """0 when a child can unshare ``bits``, else the errno it got. The child exits at once."""
+def _probe_in_child(bits, unshare=None):
+    """0 when a child can unshare ``bits``, else the errno it got. The child exits at once, whatever it met."""
     pid = os.fork()
     if pid == 0:
         try:
-            os.unshare(bits)
+            (unshare or os.unshare)(bits)
             os._exit(0)
         except OSError as exc:
             os._exit(exc.errno or 1)
+        finally:
+            os._exit(errno.ENOSYS)  # anything else (no unshare in this Python): never back into the caller
     _, status = os.waitpid(pid, 0)
     return os.waitstatus_to_exitcode(status)
 
@@ -151,15 +164,25 @@ def _write(path, text):
         os.close(fd)
 
 
+def namespace_flags(module=None):
+    """``[(namespace, flag), ...]`` in the order of NAMESPACES: the flag of the os module where it names one, else the
+    kernel's own value from KERNEL_FLAGS. Never raises for a flag this Python does not name."""
+    module = module or os
+    return [(name, getattr(module, attr, KERNEL_FLAGS[attr])) for name, attr in NAMESPACES]
+
+
 def enter_namespaces(unshare=None, probe=None):
     """Move this process into the run's four namespaces. None, or ``(which, errno name)`` refused.
 
     The pid namespace takes effect for this process's children only. On a refusal the namespace
-    is named by trying each with the user namespace in a throwaway child.
+    is named by trying each with the user namespace in a throwaway child. Where this Python offers
+    no unshare at all, the answer is ``('unshare', 'ENOSYS')`` before anything is tried.
     """
+    if unshare is None and getattr(os, 'unshare', None) is None:
+        return 'unshare', errname(errno.ENOSYS)
     unshare = unshare or os.unshare
-    probe = probe or _probe_in_child
-    flags = [(name, getattr(os, attr)) for name, attr in NAMESPACES]
+    probe = probe or (lambda bits: _probe_in_child(bits, unshare))
+    flags = namespace_flags()
     bits = 0
     for _, flag in flags:
         bits |= flag
@@ -390,9 +413,13 @@ def run_first(env, argv, report_path, isolated, *, unshare=None, probe=None):
         refusal = enter_namespaces(unshare, probe)
         if refusal is not None:
             os.write(report, b'refused %s %s\n' % (refusal[0].encode(), refusal[1].encode()))
-            which = 'the four namespaces together' if refusal[0] == 'namespaces' else 'the %s namespace' % refusal[0]
-            sys.stderr.write('recursion engine_exec: launch refused: run isolation: this host refused %s (%s)\n'
-                             % (which, refusal[1]))
+            if refusal[0] == 'unshare':
+                words = 'this Python offers no os.unshare, so it cannot ask for the four namespaces'
+            else:
+                which = ('the four namespaces together' if refusal[0] == 'namespaces'
+                         else 'the %s namespace' % refusal[0])
+                words = 'this host refused %s' % which
+            sys.stderr.write('recursion engine_exec: launch refused: run isolation: %s (%s)\n' % (words, refusal[1]))
             os._exit(127)
     go_r, go_w = os.pipe()
     ready_r, ready_w = os.pipe()

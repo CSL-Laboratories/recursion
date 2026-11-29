@@ -287,17 +287,17 @@ SETTINGS: tuple[Setting, ...] = (
             tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_connections", int, 4,
             "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with "
-            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0),
+            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_local", int, 2,
             "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it "
-            "may be at most daemon.stop_reserved_connections.", floor=0),
+            "may be at most daemon.stop_reserved_connections.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_per_peer", int, 1,
             "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
-            "them.", floor=0),
+            "them.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_silent_ms", int, 2000,
             "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent "
             "its whole Stop in this long is closed, so connections that send nothing hold one only this long; "
-            "at least 1.", floor=1),
+            "at least 1.", floor=1, tier=PERSON_ONLY),
     Setting("accept_risk.longest_hours", int, 0,
             "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a "
             "policy may set a shorter one.", 0, tier=PERSON_ONLY, meta=True),

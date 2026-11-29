@@ -90,6 +90,34 @@ so one plugin can run its code under another plugin's signed name and grants unt
 contained. An unsigned package is not held to its listing: only `plugin.py` is compared with the
 manifest's digest.
 
+The row a person reads of a loaded plugin (the daemon's `route_records`) says which of its files were
+checked, from the record's `verified` field and with no second read: `files checked: every file its
+signed manifest lists, before any of its code ran (Python reads a file again when the plugin imports
+it, after that check)` for a signed version 1 package that passed the checks above; `files checked:
+plugin.py only, as its signed manifest lists no other file` for a signed manifest of the older form
+`csl-plugin-manifest/vNext`, which names no other file; and `files checked: plugin.py only, as its
+manifest is not signed by a trusted key` for an unsigned load. When the plugin imported modules that
+no check covered, the row names them: `modules it imported that no check covered: ...`, from the
+finding `plugin_imported_unverified_modules`. A listed file of a package whose every listed file was
+checked, imported by the plugin itself, is not such a module: it gets the finding
+`plugin_imported_listed_files` (info) and the row does not name it, since the row's words already say
+that Python read it again after the check. A listed file that the loader cannot open as a regular file
+while it checks it (its mode, or the mode of a folder on its path, does not let the daemon's user read
+it; it is gone since the presence check; or a folder stands in its place) is refused
+`package_file_missing`, naming the path; an input or output error while the opened file is read for its
+SHA-256 is refused `package_file_unreadable`, naming the path. Either refusal comes before any plugin
+code runs; the daemon records that plugin refused and goes on with the others.
+
+The walk that reads a signed package holds open only the folder in use and the folders above it, so it
+holds at most the tree's depth plus two descriptors (the package folder, each folder on the path in
+use, and the file it reads), where the depth is the number of folders on the longest listed path,
+however many folders the package has. A
+folder opened again is compared with the folder first opened at that path (its device and inode);
+one replaced in between is refused `package_folder_changed`, naming it, so every step still reads the
+folders the first visit saw. If the daemon runs out of open files during the walk for another reason,
+the load is refused `package_open_files_exhausted`, whose words say to raise the daemon's limit of
+open files, and never as a missing file; the daemon goes on with the other plugins.
+
 ## What is not decided
 
 - **Recommended, not decided:** that the plugin contract is frozen as version 1 now (as a draft

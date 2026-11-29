@@ -1,8 +1,9 @@
 """approval.list, approval.open and approval.answer (lane APPROVALS; rows in SPINE's method table, beta).
 
 * approval.list (scope read, no command id) returns summaries and counts as showing nothing.
-* approval.open (scope approve, command id) is called by a surface when it actually displays the prompt: it
-  records (principal, surface, revision, time) and returns the record with its rendered lines.
+* approval.open (scope approve, command id) is called by a surface when it asks to open the request, before
+  its lines are shown: it records (principal, surface, revision, time) and returns the record with its rendered
+  lines. The opening is kept even when the surface then cannot show them (the command line's closed pipe).
 * approval.answer (scope approve, command id) is taken only from a principal that opened the current
   revision on that surface, for that digest, while the request is pending and before its deadline; the
   first valid answer wins and later ones are ``conflict``/``already_resolved``.

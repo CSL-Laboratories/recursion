@@ -5,6 +5,7 @@ start_new_session). It exercises the real trampoline, pidfd and evidence logic; 
 not prove kernel cgroup behaviour. Set RECURSION_CGROUP_ROOT to a writable delegated
 cgroup v2 directory containing this process to run the live cell.
 """
+import contextlib
 import errno
 import inspect
 import os
@@ -582,6 +583,31 @@ def started(pid):
         return None
 
 
+def started_ns(pid):
+    """The start of pid in ns since boot (field 22 of /proc/<pid>/stat, whole clock ticks), or None once
+    it is gone: compared with the moment of a write into the leaf's cgroup.procs."""
+    start = started(pid)
+    if start is None:
+        return None
+    return int(start) * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
+
+
+def since_boot_ns(wall_ns):
+    """A moment of the wall clock (a file's modification time) in ns since boot, the clock of started_ns."""
+    return wall_ns - time.time_ns() + time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+
+
+# /proc counts a process's start in whole clock ticks since boot, rounded down, so a process forked in
+# the very tick of a write into cgroup.procs can read a start up to one tick before that write.
+# START_SLACK_TICKS is that allowance. A test value: it decides no result of the product.
+START_SLACK_TICKS = 1
+
+# How long the table below (and the fixture test of a process started before the attach) pauses
+# between two steps whose order in time matters: far beyond one clock tick and beyond the coarse clock
+# that stamps a file's modification time. A test value: it decides no result of the product.
+ORDER_GAP_S = 0.2
+
+
 # A process that has begun to exit reads its command line empty (the kernel drops it with the
 # process's memory) while /proc can still show it running, and the kernel reads a cgroup
 # unpopulated only after that, yet a moment before the process turns into a zombie. So after an
@@ -678,52 +704,99 @@ class InheritedCgroup(FakeCgroup):
     """Membership the way cgroup v2 keeps it: inherited at fork, kept through setsid() and through
     the exit of a parent. FakeCgroup models the leaf as the main's process group, so a setsid()
     grandchild is outside it there; here it stays inside. Membership is inherited from a recorded
-    attach: the number the leaf's cgroup.procs holds (the trampoline's write) must name a live
+    attach: a number written into the leaf's cgroup.procs (the trampoline's write) must name a live
     process that carries the leaf's mark, the main launched into the leaf with detached_tree_argv.
-    The fake records that process the first time it reads it so: when the launcher asks member()
-    where its child is (right after exec, while the main runs), or else at the first scan. Only then
-    does a process whose command line carries the mark join the leaf, so a launch that never writes
-    cgroup.procs, or that writes the number of any other process or of none, leaves the leaf without
-    members, as the kernel's leaf would have none. The mark is read once, when a scan first sees the
-    process alive (every stand-in is forked with it); from then on the process is a member until it
-    reads Z or gone, by its pid and start time, never by a command line read while it exits.
-    kill() ends every member, as cgroup.kill does.
+    The fake records each such process the first time it reads it so: when the launcher asks member()
+    where its child is (right after exec, while the main runs), or else at the first scan. A process
+    written in is a member; any other process whose command line carries the mark joins the leaf only
+    if it started not earlier than the first such write, less START_SLACK_TICKS: the kernel moves
+    only the process written, so one forked before the attach stays outside. So a launch that never
+    writes cgroup.procs, or writes the number of any other process or of none, or writes the main in
+    only after it forked its tree, leaves the tree outside, as the kernel's leaf would. The mark is
+    read once, when a scan first sees the process alive (every stand-in is forked with it); from then
+    on the process is a member until it reads Z or gone, by its pid and start time, never by a command
+    line read while it exits. A process without the mark is never a member, even one written in: the
+    fake's kill must reach only stand-ins of the test (STAND_IN_TABLE marks that row DIFFERS BY
+    DESIGN). kill() ends every member, as cgroup.kill does.
+    ``write_procs`` is one write into cgroup.procs taken or refused as the kernel does (the table's
+    writes). A write another writer made into the file itself (the trampoline's) is read as one write
+    at the file's modification time, and a text that is not one process number reads as a write the
+    kernel refuses: nothing is attached.
     ``empty_reads`` records, for each populated() that answered False, whether ``watch`` was alive.
     """
     def __init__(self, mount):
         super().__init__(mount)
         self.watch = None
         self.empty_reads = []
-        self.joined = {}  # leaf -> {pid: start time}, filled only after the attach was recorded
-        self.attached = {}  # leaf -> (pid, start time) of the live marked process cgroup.procs named
+        self.writes = {}  # leaf -> [(pid, ns since boot)], the writes write_procs took, oldest first
+        self.joined = {}  # leaf -> {pid: start time}, filled only after an attach was recorded
+        self.attached = {}  # leaf -> {pid: (start time, ns since boot of its write)}: live marked processes written in
+
+    def write_procs(self, leaf, text):
+        """One write of text into the leaf's cgroup.procs, taken or refused as the kernel takes it: one
+        process number per write. Any other text is refused with EINVAL, a number of no live process
+        with ESRCH, and a refused write changes nothing. A taken write lists the process in
+        cgroup.procs (each number on a line of its own, as the kernel lists members) and records the
+        moment of the write."""
+        words = text.split()
+        if len(words) != 1 or not words[0].isdigit():
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        pid = int(words[0])
+        if not alive(pid):
+            raise OSError(errno.ESRCH, os.strerror(errno.ESRCH))
+        log = self.writes.setdefault(leaf, [])
+        log.append((pid, time.clock_gettime_ns(time.CLOCK_BOOTTIME)))
+        (leaf / 'cgroup.procs').write_text(''.join(f'{p}\n' for p, _ in log))
+
+    def written(self, leaf):
+        """The writes the leaf's cgroup.procs took, oldest first, as (pid, ns since boot of the write):
+        those write_procs took, or else the one write another writer made into the file, at its
+        modification time. A text that is not one process number is a write the kernel refuses
+        (EINVAL): no write was taken."""
+        procs = leaf / 'cgroup.procs'
+        try:
+            text = procs.read_text()
+            when = since_boot_ns(os.stat(procs).st_mtime_ns)
+        except OSError:
+            return []  # the leaf is gone
+        log = self.writes.get(leaf)
+        if log and text == ''.join(f'{p}\n' for p, _ in log):
+            return list(log)
+        word = text.strip()
+        return [(int(word), when)] if word.isdigit() else []
 
     def attach(self, leaf):
-        """The process the leaf's cgroup.procs names, recorded once it was read alive and carrying
-        this leaf's mark; None while no such read was made (nothing written, or the number of a
-        process without the mark, or of no process)."""
-        if leaf not in self.attached:
-            try:
-                pid = self.main(leaf)
-            except OSError:
-                return None  # the leaf is gone
-            if pid is None or not alive(pid):
-                return None
+        """The live processes carrying this leaf's mark that were written into its cgroup.procs, each
+        recorded the first time it was read so: {pid: (start time, ns since boot of its write)}. Empty
+        while no such read was made (nothing written, or the number of a process without the mark, or
+        of no process)."""
+        attached = self.attached.setdefault(leaf, {})
+        for pid, when in self.written(leaf):
+            if pid in attached or not alive(pid):
+                continue
             wait_exec(pid)  # a main read in the middle of its exec reads no command line yet
-            if not marked(pid, leaf):
-                return None
-            self.attached[leaf] = (pid, started(pid))
-        return self.attached[leaf]
+            if marked(pid, leaf):
+                attached[pid] = (started(pid), when)
+        return attached
 
     def member(self, pid):
-        where = super().member(pid)
-        if where is not None:
-            self.attach(where)  # the launcher asks right after exec, while its child runs
-        return where
+        """The leaf pid is a member of, as /proc/<pid>/cgroup names a process's cgroup, or None."""
+        if self.member_override:
+            return self.member_override
+        for procs in self.mount.rglob('cgroup.procs'):
+            if pid in self.members(procs.parent):  # the launcher asks right after exec, while its child runs
+                return procs.parent
+        return None
 
     def members(self, leaf):
-        if self.attach(leaf) is None:
+        attached = self.attach(leaf)
+        if not attached:
             return []  # no attach recorded: nothing inherited the leaf
+        first = min(when for _, when in attached.values())
+        slack = START_SLACK_TICKS * 1_000_000_000 // os.sysconf('SC_CLK_TCK')
         joined = self.joined.setdefault(leaf, {})
+        for pid, (start, _) in attached.items():
+            joined.setdefault(pid, start)
         for entry in Path('/proc').iterdir():
             if not entry.name.isdigit():
                 continue
@@ -731,7 +804,9 @@ class InheritedCgroup(FakeCgroup):
             if pid in joined and joined[pid] == started(pid):
                 continue  # already a member: its mark is not read again
             if marked(pid, leaf) and alive(pid):
-                joined[pid] = started(pid)
+                began = started_ns(pid)
+                if began is not None and began >= first - slack:  # forked after the attach, not before it
+                    joined[pid] = started(pid)
         return [pid for pid, start in joined.items() if alive(pid) and started(pid) == start]
 
     def kill(self, leaf):
@@ -892,6 +967,32 @@ class DetachedGrandchildFixtureTests(unittest.TestCase):
         self.assertEqual(fs.members(leaf), [stand_in.pid])
         self.assertIs(fs.populated(leaf), True)
 
+    def test_marked_process_started_before_the_attach_is_not_a_member(self):
+        # A process carrying the leaf's mark runs; then the main starts and its number is written into
+        # the leaf's cgroup.procs, as the trampoline writes it. The kernel moves only the process
+        # written, so the one started before stays outside: the leaf's one member is the main.
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        mount = Path(os.path.realpath(temp.name)) / 'cgroup'
+        leaf = mount / 'user.slice' / 'delegated' / 'run-a'
+        leaf.parent.mkdir(parents=True)
+        InheritedCgroup(mount).make_leaf(leaf)
+        stand_ins = []
+        for _ in range(2):
+            time.sleep(ORDER_GAP_S * len(stand_ins))  # the main starts well after the first
+            stand_in = subprocess.Popen([sys.executable, '-I', '-S', '-c', 'import time; time.sleep(60)',
+                                         f'{LEAF_MARK}{leaf}'])
+            self.addCleanup(stand_in.wait, 5)
+            self.addCleanup(stand_in.kill)
+            wait_exec(stand_in.pid)
+            stand_ins.append(stand_in)
+        before, main = stand_ins
+        (leaf / 'cgroup.procs').write_text(str(main.pid))
+        fs = InheritedCgroup(mount)
+        self.assertEqual(fs.members(leaf), [main.pid])
+        self.assertIs(fs.populated(leaf), True)
+        self.assertIsNone(fs.member(before.pid))
+
     def test_launch_that_fails_waiting_leaves_no_open_pidfd_and_no_live_main(self):
         case = self.inner()
         launched = []
@@ -953,6 +1054,307 @@ class DetachedGrandchildFixtureTests(unittest.TestCase):
         finally:
             self.finish(case)
         self.assertIsNotNone(window['gc'])  # the window was made
+
+
+# THE TABLE: the stand-in (InheritedCgroup) held to the kernel. Each row is a scenario in data: which
+# processes run, which carry the leaf's mark, who forks whom and when, what is written into the leaf's
+# cgroup.procs and when (several numbers in one write, or several writes), and the answers the KERNEL
+# gives: whether each write is taken or refused (and with which errno), and at each look the leaf's
+# members, whether it reads populated, and that every member and no other live process of the row
+# reads the leaf as its cgroup. StandInKernelTableTests runs every row against the stand-in on every
+# Linux host, and against a leaf of the test's own under a delegated cgroup v2 root where
+# RECURSION_CGROUP_ROOT names one that holds this process (where none is named, the kernel half is
+# skipped with words). For every row the stand-in's answer EQUALS the kernel's, or the row is marked
+# DIFFERS BY DESIGN with why, and with the product cuts that can reach it and that each is red on the
+# stand-in and on the kernel. The next odd scenario is one more row.
+#
+# Steps (the names are the row's own processes):
+#   ('start', 'M')                  a process carrying the leaf's mark; ('start', 'S', 'no mark') one without
+#   ('fork', 'M', 'C')              M forks C, which keeps M's command line, the mark with it
+#   ('fork', 'M', 'G', 'detached')  M forks a middle process that forks G and exits; G calls setsid()
+#   ('pause',)                      ORDER_GAP_S, so that what follows is later in time
+#   ('write', 'M', 'taken')         one write into cgroup.procs and the kernel's answer: 'taken', or the
+#                                   errno that refuses it. 'M S' writes both numbers in ONE write;
+#                                   'no process' writes a number above pid_max
+#   ('end', 'M')                    M is killed and reaped
+#   ('kill',)                       the leaf's cgroup.kill, then the wait, bounded by EXIT_WAIT_S, for the
+#                                   leaf to read unpopulated
+#   ('look', ['M'], True)           the kernel's members and populated; on a row marked DIFFERS BY DESIGN
+#                                   'stand-in' and the stand-in's own answer follow
+#   ('gone', 'G', 'M')              each process named reads Z or gone (after wait_exit)
+TABLE_NO_MARK_WHY = (
+    "The stand-in never counts a process without the leaf's mark, even one written in: its kill must reach "
+    "only stand-ins of the test, never the test runner or any other process, and the kernel's answer here "
+    "(the process is a member) would make it signal one.")
+TABLE_NO_MARK_PROOF = (
+    "A product cut reaches this row only through the trampoline's write naming a process other than the one "
+    "that execs. The trampoline writing its parent's number with the launcher's check cut: red on the "
+    "stand-in (six of the cases and fixture tests on each interpreter) and red on the kernel (the launcher itself joins the leaf and the first kill of the leaf ends the test run, on each interpreter). The trampoline writing its own number and "
+    "a second one in one write: refused on the kernel and read as refused by the stand-in (the first row), "
+    "red on both (on the kernel the trampoline fails before exec with EINVAL, four of four live cells; on the stand-in six of the cases and fixture tests).")
+STAND_IN_TABLE = [
+    {'name': 'the main and a process without the mark in one write',
+     'steps': [('start', 'M'), ('start', 'S', 'no mark'), ('write', 'M S', 'EINVAL'), ('look', [], False)]},
+    {'name': 'the main, then a process without the mark, in two writes',
+     'steps': [('start', 'M'), ('start', 'S', 'no mark'), ('write', 'M', 'taken'), ('write', 'S', 'taken'),
+               ('look', ['M', 'S'], True, 'stand-in', ['M'], True)],
+     'differs': (TABLE_NO_MARK_WHY, TABLE_NO_MARK_PROOF)},
+    {'name': 'empty, then the main written late',
+     'steps': [('start', 'M'), ('look', [], False), ('pause',), ('write', 'M', 'taken'), ('look', ['M'], True)]},
+    {'name': 'a marked process started before the main is written in',
+     'steps': [('start', 'A'), ('pause',), ('start', 'M'), ('write', 'M', 'taken'), ('look', ['M'], True)]},
+    {'name': 'the number of no process',
+     'steps': [('start', 'M'), ('write', 'no process', 'ESRCH'), ('look', [], False)]},
+    {'name': 'the main written in after it forked its tree',
+     'steps': [('start', 'M'), ('fork', 'M', 'G', 'detached'), ('pause',), ('write', 'M', 'taken'),
+               ('look', ['M'], True)]},
+    {'name': 'a live process without the mark written in',
+     'steps': [('start', 'S', 'no mark'), ('write', 'S', 'taken'), ('look', ['S'], True, 'stand-in', [], False)],
+     'differs': (TABLE_NO_MARK_WHY, TABLE_NO_MARK_PROOF)},
+    {'name': 'a child forked after the attach',
+     'steps': [('start', 'M'), ('write', 'M', 'taken'), ('fork', 'M', 'C'), ('look', ['C', 'M'], True)]},
+    {'name': 'a detached grandchild forked after the attach, its middle process gone',
+     'steps': [('start', 'M'), ('write', 'M', 'taken'), ('fork', 'M', 'G', 'detached'), ('look', ['G', 'M'], True)]},
+    {'name': 'the main ends after the attach',
+     'steps': [('start', 'M'), ('write', 'M', 'taken'), ('end', 'M'), ('look', [], False)]},
+    {'name': 'the main written twice',
+     'steps': [('start', 'M'), ('write', 'M', 'taken'), ('write', 'M', 'taken'), ('look', ['M'], True)]},
+    {'name': 'a marked process started before, written in by a second write',
+     'steps': [('start', 'A'), ('pause',), ('start', 'M'), ('write', 'M', 'taken'), ('write', 'A', 'taken'),
+               ('look', ['A', 'M'], True)]},
+    {'name': 'the kill reaches a detached grandchild',
+     'steps': [('start', 'M'), ('write', 'M', 'taken'), ('fork', 'M', 'G', 'detached'), ('kill',),
+               ('look', [], False), ('gone', 'G', 'M')]},
+]
+TABLE_LIFE_S = '30'  # test value: every process of a row ends by itself after it, so nothing outlives a failed row long
+TABLE_TASKS_MAX = 16  # test value: pids.max of the kernel's leaf of a row, where the pids controller is given
+TABLE_STAND_IN = '''import os, sys, time
+ctl, life = sys.argv[1], float(sys.argv[2])
+deadline = time.monotonic() + life
+
+
+def tell(name):
+    with open(os.path.join(ctl, name + '.part'), 'w') as out:
+        out.write(str(os.getpid()))
+    os.rename(os.path.join(ctl, name + '.part'), os.path.join(ctl, name))
+
+
+def serve():
+    while time.monotonic() < deadline:
+        ask = os.path.join(ctl, 'fork-%d' % os.getpid())
+        try:
+            with open(ask) as f:
+                child, how = f.read().split()
+            os.unlink(ask)
+        except (OSError, ValueError):
+            time.sleep(0.005)
+            continue
+        if how == 'child':
+            if os.fork() == 0:
+                tell(child)
+                serve()
+        else:
+            middle = os.fork()
+            if middle == 0:
+                me = os.getpid()
+                if os.fork() == 0:
+                    os.setsid()
+                    while os.getppid() == me and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    tell(child)
+                    serve()
+                os._exit(0)
+            os.waitpid(middle, 0)
+    os._exit(0)
+
+
+serve()
+'''
+
+
+class TableSide:
+    """One half of a row: its leaf, its processes, its writes, its looks and its kill. Every process
+    it starts and every leaf it makes is ended and removed by the row's own ExitStack."""
+    half = None
+
+    def __init__(self, stack):
+        self.stack = stack
+        self.ctl = Path(os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory())))
+        self.pids, self.popen = {}, {}
+
+    def start(self, name, with_mark=True):
+        argv = [sys.executable, '-I', '-S', '-c', TABLE_STAND_IN, str(self.ctl), TABLE_LIFE_S]
+        if with_mark:
+            argv.append(f'{LEAF_MARK}{self.leaf}')
+        proc = subprocess.Popen(argv, cwd=self.ctl)
+        self.stack.callback(proc.wait, 5)
+        self.stack.callback(proc.kill)
+        wait_exec(proc.pid)
+        self.pids[name], self.popen[name] = proc.pid, proc
+
+    def fork(self, parent, name, how='child'):
+        (self.ctl / 'ask.part').write_text(f'{name} {how}')
+        os.rename(self.ctl / 'ask.part', self.ctl / f'fork-{self.pids[parent]}')
+        self.pids[name] = int(wait_file(self.ctl / name))
+
+    def numbers(self, text):
+        if text == 'no process':
+            return str(int(Path('/proc/sys/kernel/pid_max').read_text()) + 1)
+        return '\n'.join(str(self.pids[name]) for name in text.split())
+
+    def end(self, name):
+        self.popen[name].kill()
+        self.popen[name].wait(5)
+
+    def settle(self):
+        deadline = time.monotonic() + EXIT_WAIT_S
+        while self.populated() and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+    def look(self):
+        names = {pid: name for name, pid in self.pids.items()}
+        members = sorted(names.get(pid, f'pid {pid}, of no process of the row') for pid in self.members())
+        inside = sorted(name for name, pid in self.pids.items() if alive(pid) and self.member(pid) == self.leaf)
+        return members, self.populated(), inside
+
+
+class StandInSide(TableSide):
+    half = 'stand-in'
+
+    def __init__(self, stack):
+        super().__init__(stack)
+        mount = self.ctl / 'cgroup'
+        self.leaf = mount / 'user.slice' / 'delegated' / 'run-table'
+        self.leaf.parent.mkdir(parents=True)
+        self.fs = InheritedCgroup(mount)
+        self.fs.make_leaf(self.leaf)
+        stack.callback(end_marked, self.leaf)
+
+    def write(self, text):
+        try:
+            self.fs.write_procs(self.leaf, text)
+        except OSError as exc:
+            return errno.errorcode[exc.errno]
+        return 'taken'
+
+    def members(self):
+        return self.fs.members(self.leaf)
+
+    def populated(self):
+        return self.fs.populated(self.leaf)
+
+    def member(self, pid):
+        return self.fs.member(pid)
+
+    def kill(self):
+        self.fs.kill(self.leaf)
+
+
+class KernelSide(TableSide):
+    half = 'kernel'
+
+    def __init__(self, stack):
+        super().__init__(stack)
+        root = DelegatedRoot(os.environ['RECURSION_CGROUP_ROOT'])
+        self.fs = root.fs
+        self.leaf = root.leaf(f'run-table{os.getpid()}x{time.monotonic_ns()}')
+        stack.callback(end_marked, self.leaf)
+        self.fs.make_leaf(self.leaf)
+        stack.callback(self.remove)
+        if (self.leaf / 'pids.max').exists():
+            (self.leaf / 'pids.max').write_text(str(TABLE_TASKS_MAX))
+
+    def remove(self):
+        self.kill()
+        self.settle()
+        os.rmdir(self.leaf)
+
+    def write(self, text):
+        fd = os.open(self.leaf / 'cgroup.procs', os.O_WRONLY | os.O_CLOEXEC)
+        try:
+            os.write(fd, text.encode())
+        except OSError as exc:
+            return errno.errorcode[exc.errno]
+        finally:
+            os.close(fd)
+        return 'taken'
+
+    def members(self):
+        return [int(word) for word in (self.leaf / 'cgroup.procs').read_text().split()]
+
+    def populated(self):
+        return self.fs.populated(self.leaf)
+
+    def member(self, pid):
+        return self.fs.member(pid)
+
+    def kill(self):
+        self.fs.kill(self.leaf)
+
+
+@unittest.skipIf(NOT_LINUX, LINUX_ONLY)
+class StandInKernelTableTests(unittest.TestCase):
+    """STAND_IN_TABLE run: every row against the stand-in, and against a leaf of the test's own under
+    the delegated root RECURSION_CGROUP_ROOT names; where it names none, the kernel half is skipped
+    with words and the stand-in half still runs against the answers the row writes for the kernel."""
+
+    NO_ROOT = ('no delegated cgroup root: RECURSION_CGROUP_ROOT is unset, so this row is not run on the '
+               "kernel; its stand-in half ran against the kernel's answers the row writes")
+
+    def test_every_row_answers_as_the_kernel(self):
+        for row in STAND_IN_TABLE:
+            with self.subTest(row=row['name'], half='the row'):
+                self.check_row(row)
+            with self.subTest(row=row['name'], half='stand-in'):
+                self.run_row(row, StandInSide)
+            with self.subTest(row=row['name'], half='kernel'):
+                if not os.environ.get('RECURSION_CGROUP_ROOT'):
+                    self.skipTest(self.NO_ROOT)
+                self.run_row(row, KernelSide)
+
+    def check_row(self, row):
+        """A row is EQUAL, or DIFFERS BY DESIGN with why and proof: never a difference without them."""
+        differs = [step for step in row['steps'] if step[0] == 'look' and len(step) > 3]
+        if not differs:
+            self.assertNotIn('differs', row, "DIFFERS BY DESIGN on a row where every answer is the kernel's")
+            return
+        why, proof = row.get('differs') or ('', '')
+        self.assertTrue(why and proof, "a stand-in answer other than the kernel's needs its why and its proof")
+        for step in differs:
+            self.assertEqual(step[3], 'stand-in')
+            self.assertNotEqual(step[1:3], step[4:6], "a stand-in answer equal to the kernel's is no difference")
+
+    def run_row(self, row, side_type):
+        with contextlib.ExitStack() as stack:
+            side = side_type(stack)
+            for step in row['steps']:
+                self.run_step(side, step)
+
+    def run_step(self, side, step):
+        kind, args = step[0], step[1:]
+        if kind == 'start':
+            side.start(args[0], with_mark=len(args) == 1)
+        elif kind == 'fork':
+            side.fork(*args)
+        elif kind == 'pause':
+            time.sleep(ORDER_GAP_S)
+        elif kind == 'write':
+            self.assertEqual(side.write(side.numbers(args[0])), args[1], f'the write of {args[0]!r}')
+        elif kind == 'end':
+            side.end(args[0])
+        elif kind == 'kill':
+            side.kill()
+            side.settle()
+        elif kind == 'look':
+            members, populated = (args[3], args[4]) if side.half == 'stand-in' and len(args) > 2 else args[:2]
+            self.assertEqual(side.look(), (sorted(members), populated, sorted(members)),
+                             'members, populated, and the live processes of the row that read the leaf as theirs')
+        elif kind == 'gone':
+            for name in args:
+                wait_exit(side.pids[name])
+                self.assertFalse(alive(side.pids[name]), f'{name} still runs')
+        else:
+            self.fail(f'unknown step {kind!r}')
 
 
 if __name__ == '__main__':

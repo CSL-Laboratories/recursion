@@ -190,6 +190,12 @@ MOVE_REPAIR = 'leave %s as it is, since it is not yours (it belongs to %s): move
 INSTALL_MOVED = ('; the daemon looks for the install directory in $XDG_CONFIG_HOME/recursion/plugins, so start it with '
                  'XDG_CONFIG_HOME set to a folder of your own that holds recursion/plugins')
 PLUGIN_MOVED = ' and name its new place with --plugin'
+# The repair where the directory itself is another user's or root's: never the person's to change, so the words say to
+# leave it and to put what it holds in a folder of the person's own (then where the daemon finds it, as above).
+OWN_MOVE_REPAIR = ('leave %s as it is, since it is not yours (it belongs to %s): put what it holds in a folder of '
+                   'your own')
+# A directory of the person's own that they cannot list (no read permission) or enter (no search permission).
+DIRECTORY_UNREADABLE = 'must be a directory you can list and enter'
 CHANGED_WHILE_READ = 'it changed between the look and the open, so nothing in it was read'
 CHANGED_REPAIR = 'make sure nothing moves or replaces it while the daemon starts'
 REMOVED_WHILE_READ = 'it was removed while the daemon started, so what it held could not be read'
@@ -309,6 +315,29 @@ def _unsearchable(path, folder, owner):
     return PluginRefused('plugin_directory_untrusted', detail, repair=repair)
 
 
+def _unreadable(path, info):
+    """The refusal of the directory ``path`` (``info``: its ``lstat``) that this user owns but cannot list or enter, by
+    the owner's bits of its mode: what was found and the one command that gives the permission back. None where it
+    can be listed and entered, or where it is not this user's (the verdict says so), or for root, whom no mode binds."""
+    if os.geteuid() == 0 or info.st_uid != os.geteuid():
+        return None
+    missing = [(letter, words) for bit, letter, words in ((0o100, 'x', 'cannot be entered by you'),
+                                                          (0o400, 'r', 'cannot be listed by you'))
+               if not info.st_mode & bit]
+    if not missing:
+        return None
+    text = os.fsdecode(os.fspath(path))
+    repair = 'give yourself permission to list and enter %s' % text
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        repair += (' (its path holds a line break or another control character, so no command is printed: add the '
+                   'read and search permission of its owner)')
+    else:
+        letters = ''.join(sorted(letter for letter, _ in missing))
+        repair += ' (only its mode is wrong: chmod u+%s -- %s)' % (letters, shlex.quote(text))
+    found = ', '.join(words for _, words in missing)
+    return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_UNREADABLE, found), repair=repair)
+
+
 def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None):
     """Whether any file under the plugin directory ``path`` may be read at all.
 
@@ -347,8 +376,12 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
             judged['way'] = where
         return None
 
-    def refused(found):
-        return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED, found))
+    def refused(found, info=None):
+        # ``info``: the directory itself. Where it is not the person's own, the repair says to leave it as it is.
+        repair = None
+        if info is not None and info.st_uid != os.geteuid():
+            repair = OWN_MOVE_REPAIR % (os.fsdecode(os.fspath(path)), _whose(info.st_uid))
+        return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED, found), repair=repair)
 
     try:
         if within is not None:
@@ -357,7 +390,7 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
             except FileNotFoundError:
                 return refused('nothing at that path')
             found = _own_findings(info)
-            return refused(', '.join(found)) if found else accepted(info)
+            return refused(', '.join(found), info) if found else accepted(info)
         text = os.fsdecode(os.fspath(path))
         if not text.startswith('/'):
             text = os.path.join(os.getcwd(), text)
@@ -388,7 +421,7 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
                 return _way_refusal(text, folder, below, found, info.st_uid, entry.st_uid)
             if not todo:
                 found = _own_findings(entry)  # the directory itself
-                return refused(', '.join(found)) if found else accepted(entry, below)
+                return refused(', '.join(found), entry) if found else accepted(entry, below)
             if stat.S_ISLNK(entry.st_mode):
                 if (entry.st_dev, entry.st_ino) in links:
                     return refused('a loop of symbolic links on the way to it')
@@ -400,7 +433,7 @@ def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None)
                 continue
             way.append((below, entry))
         found = _own_findings(way[-1][1])  # the path ended at the root or in '..': the folder reached is the directory
-        return refused(', '.join(found)) if found else accepted(way[-1][1], way[-1][0])
+        return refused(', '.join(found), way[-1][1]) if found else accepted(way[-1][1], way[-1][0])
     except OSError as exc:
         return refused(type(exc).__name__)
 
@@ -483,6 +516,9 @@ def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way
                 if not stat.S_ISDIR(seen.st_mode) or (last and (seen.st_dev, seen.st_ino) != judged):
                     seen = None  # a link or anything else where the way had a folder, or another directory
                     break
+                refusal = _unreadable(folder, seen) if last else None
+                if refusal is not None:
+                    raise refusal  # nothing in it can be read: said so, never 'changed'
                 held.append(os.open(name, flags if last else passing, dir_fd=parent))
                 parent = held[-1]
         except OSError:
@@ -898,7 +934,10 @@ class PluginHost:
             manifest_ok = next((f for f in findings if f.get('code') == 'manifest_ok'), None)
             if manifest_ok is not None:
                 record['plugin_id'] = manifest_ok.get('detail')
-            log.error('plugin at %s refused: %s; the daemon runs without it', source, exc)
+            repair = getattr(exc, 'repair', None)
+            log.error('plugin at %s refused: %s%s; the daemon runs without it', source, exc,
+                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair
+                      else '')
             return record
         record.update(plugin_id=loaded.plugin_id, state='loaded', code=None, trust=loaded.trust,
                       signer_key_id=loaded.signer_key_id, registry_label=loaded.registry_label,

@@ -968,6 +968,151 @@ class PluginFolderByDescriptorTests(unittest.TestCase):
                                  host.records)
 
 
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class PluginWayWordsTests(unittest.TestCase):
+    """What a person reads when the directory itself is not theirs, when they cannot list or enter it, and when a
+    folder of root's above it cannot be searched; and that the install directory is listed by its descriptor."""
+
+    setUp, layout, start, rows = PluginWayTests.setUp, PluginWayTests.layout, PluginWayTests.start, PluginWayTests.rows
+
+    def start_at(self, config, dirs):
+        """A start with the config folder ``config`` (a real folder of the system), bounded as the others."""
+        box, lines = {}, _Lines()
+        logger = logging.getLogger('recursion_core.daemon.plugins')
+
+        def run():
+            try:
+                box['host'] = plugins.PluginHost(config, self.tmp / 'state', plugin_dirs=dirs, gil_probe=FakeGilProbe(),
+                                                 verification_available=lambda: True)
+            except Exception as exc:  # noqa: BLE001 - the case reports it
+                box['host'] = exc
+        logger.addHandler(lines)
+        try:
+            thread = threading.Thread(target=run, name='plugin-way-start-at', daemon=True)
+            thread.start()
+            thread.join(guard.PLUGIN_READ_GUARD_SECONDS)
+            alive = thread.is_alive()
+        finally:
+            logger.removeHandler(lines)
+        self.assertFalse(alive, 'the start did not answer within %g s' % guard.PLUGIN_READ_GUARD_SECONDS)
+        host = box['host']
+        if isinstance(host, BaseException):
+            self.fail('an exception left the plugin host constructor: %s: %s' % (type(host).__name__, host))
+        self.addCleanup(host.close)
+        return host, lines.lines
+
+    def test_a_directory_that_is_roots_or_another_users_is_never_named_as_the_one_to_change(self):
+        """The install directory itself, or a --plugin directory itself, owned by root (a real folder of the system,
+        /usr/lib) or by another user (a stand-in for the look): the start line and the row say to leave it as it is
+        and to put what it holds in a folder of your own, and where the daemon then finds it; never to make it yours,
+        never a chmod or a chown."""
+        lib, other = Path('/usr/lib'), os.geteuid() + 1
+        info = os.lstat(lib)
+        real_root = os.geteuid() != 0 and info.st_uid == 0 and stat.S_ISDIR(info.st_mode)
+        leave = 'leave %s as it is, since it is not yours (it belongs to %s): put what it holds in a folder of your own'
+        for kind in ('install directory', '--plugin directory'):
+            for whose in ('root', 'another user'):
+                with self.subTest(directory=kind, owner=whose):
+                    if whose == 'root' and not real_root:
+                        self.skipTest('/usr/lib is not a folder of root here, or the tests run as root')
+                    layout = self.layout()
+                    if kind == 'install directory':
+                        if whose == 'root':
+                            with mock.patch.object(plugins, 'PLUGINS_DIR', lib.name):
+                                host, lines = self.start_at(lib.parent, [])
+                            failed = lib
+                        else:
+                            failed = layout.installed
+                            with mock.patch.object(os, 'lstat', _Owner({failed: other})):
+                                host, lines, _ = self.start(layout)
+                        said = host.install_file or ''
+                        words = (leave % (failed, whose)) + plugins.INSTALL_MOVED + ', then restart the daemon'
+                        self.assertIn(words, said)
+                        self.assertIn(said, lines)
+                        record = next(r for r in host.records if r['source'] == str(failed))
+                        self.assertIn(words, record['detail'])
+                        shown = [said, record['detail']]
+                    else:
+                        failed = lib if whose == 'root' else layout.dirs[2]
+                        owners = {} if whose == 'root' else {failed: other}
+                        with mock.patch.object(os, 'lstat', _Owner(owners)):
+                            host, lines, _ = self.start(layout, dirs=[failed])
+                            row = self.rows(host)['plugin:' + failed.name]
+                        words = (leave % (failed, whose)) + plugins.PLUGIN_MOVED + ', then restart the daemon'
+                        self.assertIn(words, row)
+                        line, = [line for line in lines if line.startswith('plugin at %s refused' % failed)]
+                        self.assertIn(words, line)
+                        shown = [row, line]
+                    self.assertEqual(layout.ran(), [])
+                    for text in shown:
+                        self.assertNotIn('make %s' % failed, text)
+                        self.assertNotIn('chmod', text)
+                        self.assertNotIn('chown', text)
+
+    def test_an_install_directory_you_cannot_list_or_enter_says_what_was_found_and_what_to_do(self):
+        for mode, found, letters in ((0o000, 'cannot be entered by you, cannot be listed by you', 'rx'),
+                                     (0o300, 'cannot be listed by you', 'r'),
+                                     (0o600, 'cannot be entered by you', 'x')):
+            with self.subTest(mode=oct(mode)):
+                layout = self.layout()
+                os.chmod(layout.installed, mode)
+                try:
+                    host, lines, opened = self.start(layout)
+                    rows = self.rows(host)
+                finally:
+                    os.chmod(layout.installed, 0o700)
+                self.assertEqual(layout.ran(), [])
+                self.assertIsNone(host.loader)
+                said = [line for line in lines if line.startswith(SENTENCE)]
+                self.assertEqual(len(said), 1, lines)
+                self.assertIn('the install directory %s must be a directory you can list and enter; found: %s; '
+                              % (layout.installed, found), said[0])
+                self.assertIn('(only its mode is wrong: chmod u+%s -- %s), then restart the daemon'
+                              % (letters, shlex.quote(str(layout.installed))), said[0])
+                self.assertNotIn(plugins.CHANGED_WHILE_READ, said[0])
+                self.assertEqual([r['source'] for r in host.records if r['source'].endswith('install.json')], [])
+                self.assertEqual([p for p in opened if p.endswith('install.json')], [])
+                for name in SOUND:
+                    self.assertIn('install.json was not read', rows['plugin:' + name])
+
+    def test_a_folder_of_roots_that_you_cannot_search_is_never_yours_to_chmod(self):
+        layout = self.layout()
+        os.chmod(layout.config, 0o600)
+        try:
+            with mock.patch.object(os, 'lstat', _Owner({layout.config: 0})):
+                host, lines, _ = self.start(layout)
+        finally:
+            os.chmod(layout.config, 0o700)
+        said = [line for line in lines if line.startswith(SENTENCE)]
+        self.assertEqual(len(said), 1, lines)
+        self.assertIn('lies under a folder you cannot search: the folder %s' % layout.config, said[0])
+        self.assertIn('leave %s as it is, since it is not yours (it belongs to root): move %s to a folder of your own'
+                      % (layout.config, layout.installed), said[0])
+        self.assertNotIn('chmod', said[0])
+        self.assertEqual(layout.ran(), [])
+
+    def test_the_install_directory_is_listed_by_its_descriptor(self):
+        """Right after the install directory is opened, it is renamed away and the other user's directory (no plugin
+        folder in it) renamed into its place: the plugin folders listed are the judged directory's own."""
+        layout = self.layout(inner=True)
+        install, alt = layout.installed, layout.alt
+        real, done = plugins._read_owned, []
+
+        def read(path, limit, **kwargs):
+            got = real(path, limit, **kwargs)
+            if not done and Path(path) == install and limit is plugins.OPEN_DIRECTORY:
+                done.append(1)
+                os.rename(install, layout.config / 'held')
+                os.rename(alt, install)
+            return got
+
+        with mock.patch.object(plugins, '_read_owned', read):
+            host, _, _ = self.start(layout, dirs=[])
+        self.assertEqual(done, [1], 'the stand-in did not reach the open of the install directory')
+        self.assertEqual(outcome(host), SOUND)
+        self.assertEqual(layout.ran(), ['grant', 'plain'])
+
+
 def race(kind, builds):
     """One race against the start, ``builds`` starts while a thread changes the folders:
 

@@ -18,6 +18,7 @@ class PrivateHome(unittest.TestCase):
 
 from recursion_core.child_env import EnvRefused
 from recursion_core.subscription_routes import launch_env, spawn_route_process
+from recursion_core.routes.tests.fakes import admitted_spawn
 
 @unittest.skipIf(os.name == "nt", "POSIX launch checks")
 class OpenAIExecutableTest(PrivateHome):
@@ -32,7 +33,7 @@ class OpenAIExecutableTest(PrivateHome):
         proc = None
         try:
             with self.assertRaises(EnvRefused):
-                proc = spawn_route_process([str(script)], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
+                proc = admitted_spawn(spawn_route_process, [str(script)], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
         finally:
             if proc is not None:
                 proc.wait(timeout=5)
@@ -40,7 +41,7 @@ class OpenAIExecutableTest(PrivateHome):
 
     def test_relative_executable_is_refused(self):
         with self.assertRaises(EnvRefused) as caught:
-            spawn_route_process(["./engine"], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
+            admitted_spawn(spawn_route_process, ["./engine"], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
         self.assertEqual(caught.exception.cause, "argv0_relative")
 
     def test_credential_name_and_value_are_checked(self):
@@ -56,6 +57,6 @@ class OpenAIExecutableTest(PrivateHome):
         script.write_text("#!/bin/sh\nprintf '%s' \"$OPENAI_API_KEY|$ANTHROPIC_API_KEY|$R3_PARENT_SECRET\" > '" + str(marker) + "'\n")
         script.chmod(0o700)
         with mock.patch.dict(os.environ, {"R3_PARENT_SECRET":"FAKE-parent-secret"}):
-            proc = spawn_route_process([str(script)], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
+            proc = admitted_spawn(spawn_route_process, [str(script)], self.env(), route_home=str(self.home), credential_env="OPENAI_API_KEY")
             self.assertEqual(proc.wait(timeout=5), 0)
         self.assertEqual(marker.read_text(), "FAKE-r3-route-key||")

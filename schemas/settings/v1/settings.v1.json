@@ -22,6 +22,27 @@
         }
       },
       "additionalProperties": true
+    },
+    "admission": {
+      "type": "object",
+      "properties": {
+        "check_time_bound_s": {
+          "type": "number",
+          "default": 5.0,
+          "minimum": 0.0,
+          "description": "How many seconds the core waits for one plugin's admission check before it refuses the run; a check that has not answered by then refuses, with the plugin's name."
+        },
+        "without_quota_check": {
+          "type": "string",
+          "default": "refuse_metered",
+          "enum": [
+            "refuse_metered",
+            "admit_metered"
+          ],
+          "description": "What the core does with a paid route when no quota plugin admitted it: refuse_metered (the default) refuses it with the reason; admit_metered starts it."
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

@@ -4,6 +4,7 @@ from unittest.mock import patch
 from recursion_core.routes import CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, codex_script, request
+from recursion_core.routes.tests.fakes import admitting
 
 class MalformedRpcTest(unittest.TestCase):
     # The test drives the adapter through a fake launcher only. DRIVER-CC's R3-7 (#376) refuses native
@@ -21,7 +22,7 @@ class MalformedRpcTest(unittest.TestCase):
                         if message.get("id") == response_id:
                             script[index] = {"id":response_id,"error":error}
                     launcher = FakeLauncher([script],clock)
-                    service = RouteService({"codex":CodexAdapter(launcher,clock,lambda *_:"",{})},ConnectionBreaker(clock),clock)
+                    service = RouteService({"codex":CodexAdapter(launcher,clock,lambda *_:"",{})},ConnectionBreaker(clock),clock, admission=admitting())
                     result = service.handle(request(engine="codex",model="gpt-5"))
                     self.assertEqual(result["code"], c.PROTOCOL_ERROR)
                     self.assertEqual(launcher.processes[0].fenced, ["protocol_error"])

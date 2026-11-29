@@ -8,6 +8,8 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
+| `admission.check_time_bound_s` | number | `5.0` | How many seconds the core waits for one plugin's admission check before it refuses the run; a check that has not answered by then refuses, with the plugin's name. The core asks no plugin check until one is registered. |
+| `admission.without_quota_check` | string | `"refuse_metered"` | What the core does with a paid route when no quota plugin admitted it: refuse_metered (the default) refuses it with the reason; admit_metered starts it. Unmetered routes start either way. |
 
 ## What holds for the file
 

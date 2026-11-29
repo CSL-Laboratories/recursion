@@ -26,6 +26,7 @@ from recursion_core.daemon import CGROUP_UNRECORDED, Daemon, Registry, RUN_ID
 from recursion_core.daemon import control_adapter as adapter
 from recursion_core.daemon import engine_exec, launcher
 from recursion_core.daemon.tests.adv1_support import BOOT, ComposedBase, ProcessUnitManager, wait_for
+from recursion_core.routes.tests.fakes import admitting
 
 LINUX = sys.platform.startswith('linux')
 UNIT = 'recursion-run-run-x.service'
@@ -565,7 +566,7 @@ class ComposedStopTest(ComposedBase):
         self.routes = None  # let compose read the file
         daemon = Daemon(Registry(self.state), self.manager(), boot_id=lambda: BOOT)
         with self.assertLogs(adapter.log, 'ERROR'):
-            composed = adapter.compose_control(daemon, self.state, environ=self.environ)
+            composed = adapter.compose_control(daemon, self.state, environ=self.environ, admission=admitting())
         self.open.append((daemon, composed))
         answer = self.api(composed).call('run.start', {'tenant': 't', 'engine': 'claude_code', 'prompt': 'p'})
         self.assertEqual((answer['code'], answer['start_error']['code']), ('start_failed', 'route_not_configured'))

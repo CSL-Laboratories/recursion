@@ -19,6 +19,7 @@ from recursion_core.control.client import SocketAPI
 from recursion_core.daemon import Daemon, Registry
 from recursion_core.daemon import control_adapter as adapter
 from recursion_core.daemon.tests.test_composition import BOOT, STANDIN, ProcessUnitManager, Units, until
+from recursion_core.routes.tests.fakes import admitting
 
 __all__ = ['BOOT', 'STANDIN', 'ComposedBase', 'ProcessUnitManager', 'Units', 'until']
 
@@ -70,7 +71,7 @@ class ComposedBase(unittest.TestCase):
     def boot(self, manager=None, **options):
         daemon = Daemon(Registry(self.state), manager or self.manager(), boot_id=lambda: BOOT)
         daemon.sweep()
-        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes, **options)
+        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes, **options, admission=admitting())
         composed.control.reconcile()
         self.open.append((daemon, composed))
         return daemon, composed

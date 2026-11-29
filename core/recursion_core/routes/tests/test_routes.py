@@ -13,6 +13,7 @@ from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import (
     HANG, FakeClock, FakeLauncher, claude_error, claude_limit, claude_ok, codex_script, request,
 )
+from recursion_core.routes.tests.fakes import admitting
 
 PARENT_ENV = {
     "PATH": "/usr/bin", "HOME": "/home/op", "LANG": "C.UTF-8", "SECRET_THING": "x",
@@ -37,7 +38,7 @@ class Harness:
         self.service = RouteService(
             {"claude_code": ClaudeCodeAdapter(*args, wall_clock=self.clock),
              "codex": CodexAdapter(*args, wall_clock=self.clock)},
-            self.breaker, self.clock)
+            self.breaker, self.clock, admission=admitting())
 
     def handle(self, req: dict) -> dict:
         res = self.service.handle(json.loads(json.dumps(req)))  # requests cross the boundary as JSON
@@ -141,7 +142,7 @@ class ClaudeCodeTest(unittest.TestCase):
         mono, wall = FakeClock(1_000.0), FakeClock(1_700_000_000.0)
         launcher = FakeLauncher([claude_limit(reset_at=wall.now + 300.0)], mono)
         adapter = ClaudeCodeAdapter(launcher, mono, credentials, PARENT_ENV, wall_clock=wall)
-        service = RouteService({"claude_code": adapter}, ConnectionBreaker(mono), mono)
+        service = RouteService({"claude_code": adapter}, ConnectionBreaker(mono), mono, admission=admitting())
         res = service.handle(request())
         self.assertEqual(res["code"], c.PLAN_LIMIT)
         self.assertEqual(res["limit"]["reset_at"], 1_300.0)
@@ -175,7 +176,7 @@ class ClaudeCodeTest(unittest.TestCase):
         clock = FakeClock()
         pipe = Pipe()
         adapter = ClaudeCodeAdapter(lambda argv, **kwargs: pipe, clock, credentials, PARENT_ENV, wall_clock=clock)
-        service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock)
+        service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock, admission=admitting())
         res = service.handle(request())
         self.assertEqual(res["code"], c.ENGINE_ERROR)
         self.assertIn("BrokenPipeError", res["detail"])

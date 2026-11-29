@@ -81,6 +81,13 @@ class Setting:
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+    Setting("admission.check_time_bound_s", float, 5.0,
+            "How many seconds the core waits for one plugin's admission check before it refuses the run; a "
+            "check that has not answered by then refuses, with the plugin's name.", floor=0.0),
+    Setting("admission.without_quota_check", str, "refuse_metered",
+            "What the core does with a paid route when no quota plugin admitted it: refuse_metered (the "
+            "default) refuses it with the reason; admit_metered starts it.",
+            choices=("refuse_metered", "admit_metered")),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

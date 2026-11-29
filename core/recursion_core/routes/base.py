@@ -21,6 +21,9 @@ class RouteAdapter:
     """One engine behind the route contract. Subclasses build argv/env and drive the protocol."""
 
     engine = ""
+    # Whether a run of this engine can spend a person's allowance or key. Every engine of the core can. A
+    # stand-in or a local engine says False; the admission function then starts it without a quota check.
+    metered = True
 
     def __init__(self, launcher: Launcher, clock: Callable[[], float], credentials: Credentials,
                  parent_env: Mapping[str, str], *, wall_clock: Callable[[], float] | None = None) -> None:

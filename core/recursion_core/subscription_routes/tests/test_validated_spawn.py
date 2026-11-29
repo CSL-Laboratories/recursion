@@ -24,6 +24,7 @@ from recursion_core.subscription_routes import (
 )
 from recursion_core.subscription_routes.tests.test_owner_calls import _Calls
 from recursion_core.subscription_routes.tests.test_subscription_routes import FAKE_KEY
+from recursion_core.routes.tests.fakes import admitted_spawn
 
 # A poisoned parent. The route key used below is FAKE_KEY, never one of these values.
 POISON = {
@@ -89,7 +90,7 @@ class HarnessSpawnTests(_Calls):
 
     def _popen_env(self, decision) -> dict:
         with mock.patch("subprocess.Popen") as popen, mock.patch("subprocess.run") as run:
-            spawn_route_process(
+            admitted_spawn(spawn_route_process,
                 [str(self.fake), "run"], decision.child_env, route_home=str(self.home),
                 credential_env=decision.credential_env, cwd=str(self.home),
             )
@@ -159,7 +160,7 @@ class HarnessSpawnTests(_Calls):
     def test_subprocess_run_is_not_the_launch(self) -> None:
         decision, _ = self.launch("cursor")
         with mock.patch("subprocess.run") as run, mock.patch("subprocess.Popen") as popen:
-            spawn_route_process(
+            admitted_spawn(spawn_route_process,
                 [str(self.fake)], decision.child_env, route_home=str(self.home),
                 credential_env=decision.credential_env,
             )
@@ -208,7 +209,7 @@ class OwnLoopSpawnTests(unittest.TestCase):
 
     def test_copilot_spawn_scrubs_the_poisoned_parent(self) -> None:
         env = self._spawn(
-            lambda route, parent, argv, home: spawn_copilot_own_loop(
+            lambda route, parent, argv, home: admitted_spawn(spawn_copilot_own_loop,
                 route, parent, argv, home=home, has_copilot_login=lambda: True,
             ),
             {"engine": "copilot", "auth": "subscription", "method": "copilot_cli_sign_in"},
@@ -219,7 +220,7 @@ class OwnLoopSpawnTests(unittest.TestCase):
 
     def test_nous_spawn_scrubs_proxies_and_the_poisoned_parent(self) -> None:
         env = self._spawn(
-            lambda route, parent, argv, home: spawn_nous_own_loop(
+            lambda route, parent, argv, home: admitted_spawn(spawn_nous_own_loop,
                 route, parent, argv, home=home, current_user="u", interactive_users=["u"],
             ),
             {"engine": "nous", "auth": "subscription", "method": "hermes_local_proxy",
@@ -231,7 +232,7 @@ class OwnLoopSpawnTests(unittest.TestCase):
     def test_userinfo_proxy_never_reaches_popen(self) -> None:
         parent = {**self.base, "HTTPS_PROXY": POISON["HTTPS_PROXY"]}
         with mock.patch("subprocess.Popen") as popen:
-            decision, proc = spawn_copilot_own_loop(
+            decision, proc = admitted_spawn(spawn_copilot_own_loop,
                 {"engine": "copilot", "auth": "subscription", "method": "copilot_cli_sign_in"},
                 parent, self.argv, home=str(self.home), has_copilot_login=lambda: True,
             )
@@ -244,7 +245,7 @@ class OwnLoopSpawnTests(unittest.TestCase):
     def test_an_unsafe_path_never_reaches_popen(self) -> None:
         parent = {**self.base, "PATH": "relative-bin"}
         with mock.patch("subprocess.Popen") as popen, self.assertRaises(EnvRefused):
-            spawn_copilot_own_loop(
+            admitted_spawn(spawn_copilot_own_loop,
                 {"engine": "copilot", "auth": "subscription", "method": "copilot_cli_sign_in"},
                 parent, self.argv, home=str(self.home), has_copilot_login=lambda: True,
             )

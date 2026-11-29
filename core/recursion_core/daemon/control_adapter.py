@@ -61,6 +61,8 @@ from recursion_core.control_transport import UnixControlServer, with_ping_health
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.gui.client import ControlClient
 from recursion_core.plugin_security import Refused
+from recursion_core import settings as settings_mod
+from recursion_core.admission import Admission
 from recursion_core.routes import ClaudeCodeAdapter, CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
@@ -1246,7 +1248,7 @@ class Composition:
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, admission=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -1301,7 +1303,12 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
         launcher = ProductionLauncher(engine, daemon, manager, state_dir)
         options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
         adapters[engine] = cls(launcher, clock, no_custody, environ, **options)
-    service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
+    if admission is None:
+        # The one admission function of this daemon, on the person's settings rows. A caller that composes
+        # with checks of its own (a plugin's, in process) passes its own ``Admission``.
+        admission = Admission(settings_mod.load(environ))
+    service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock,
+                           admission=admission)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable)
     api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)

@@ -28,6 +28,7 @@ from unittest.mock import patch
 from recursion_core.routes import CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import codex as codex_module
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, codex_script, request
+from recursion_core.routes.tests.fakes import admitting
 
 on_any_host = patch("recursion_core.routes.base.platform_supported", lambda: True, create=True)  # see finding_4
 
@@ -153,7 +154,7 @@ def drive(scripts, **req) -> list:
     clock = FakeClock()
     launcher = FakeLauncher(list(scripts), clock)
     service = RouteService({"codex": CodexAdapter(launcher, clock, lambda *_: "FAKE-key", {}, wall_clock=clock)},
-                           ConnectionBreaker(clock), clock)
+                           ConnectionBreaker(clock), clock, admission=admitting())
     for i, _ in enumerate(scripts):
         service.handle(request(rid=f"r{i}", engine="codex", model="gpt-5", **req))
     return [msg for proc in launcher.processes for msg in proc.sent]

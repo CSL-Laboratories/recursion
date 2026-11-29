@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
+from recursion_core.admission import require_admitted
 from recursion_core.child_env import ChildRoute, EnvRefused, ValidatedEnv, build_child_env, spawn
 
 __all__ = ["launch_env", "spawn_route_process"]
@@ -91,8 +92,10 @@ def spawn_route_process(
     route_home: str,
     credential_env: str = "",
     cwd: str | None = None,
+    launcher: Callable[..., subprocess.Popen] | None = None,
 ) -> subprocess.Popen:
-    """Start ``argv`` with ``launch_env``. ``Popen`` is looked up at the call, so a test can patch it.
+    """Start ``argv`` with ``launch_env`` through the injected ``launcher``, once the run holds its admission
+    (``admission.scope``) on this thread; without it nothing starts.
 
     When the launched mapping is exactly the ``ValidatedEnv``, ``child_env.spawn`` is the caller.
     A harness credential that profile does not name is passed as an explicit ``env`` on that same
@@ -100,10 +103,14 @@ def spawn_route_process(
     """
 
     validated, launched = launch_env(child_env, route_home=route_home, credential_env=credential_env)
+    require_admitted("route_process")
+    if not callable(launcher):
+        raise TypeError("a route process is started only by the launcher handed in (launcher=)")
+
     def launch(resolved_argv, **kwargs):
         # Only launch_env's checked credential overlay differs from the validated
         # mapping. Executable resolution and process options always go through spawn.
         kwargs["env"] = dict(launched)
-        return subprocess.Popen(resolved_argv, **kwargs)
+        return launcher(resolved_argv, **kwargs)
 
     return spawn(argv, validated, cwd=cwd, popen=launch)

@@ -100,6 +100,13 @@ whose only imports were checked listed files no longer carries `plugin_imported_
 and a read error on one listed file, which stopped the daemon from listing any plugin, now refuses
 that plugin alone. No schema changed.
 
+The walk that reads a signed package no longer keeps every folder it visited open until it ends. A
+valid package with many listed folders (601 listed files in 1,200 folders, under a limit of 1,024
+open files) was refused `package_file_missing` and loads now; the walk holds at most one open folder
+per segment of a listed path. A folder replaced between two visits of the walk is refused
+`package_folder_changed`, and running out of open files is refused `package_open_files_exhausted`.
+What it breaks: nothing that loaded before. No schema changed.
+
 ## `manifest.v1.json` is `1.0-draft.2` (2026-11-18)
 
 `runtime` takes `python-sandboxed/1` (the name for a plugin run by a host outside the daemon; in this

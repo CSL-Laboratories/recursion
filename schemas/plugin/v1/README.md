@@ -105,6 +105,14 @@ that Python read it again after the check. A listed file that cannot be read whi
 input or output error) is refused `package_file_unreadable`, naming the path, before any plugin code
 runs; the daemon records that plugin refused and goes on with the others.
 
+The walk that reads a signed package holds open only the folder in use and the folders above it, so it
+needs at most one open file per segment of a listed path, however many folders the package has. A
+folder opened again is compared with the folder first opened at that path (its device and inode);
+one replaced in between is refused `package_folder_changed`, naming it, so every step still reads the
+folders the first visit saw. If the daemon runs out of open files during the walk for another reason,
+the load is refused `package_open_files_exhausted`, whose words say to raise the daemon's limit of
+open files, and never as a missing file; the daemon goes on with the other plugins.
+
 ## What is not decided
 
 - **Recommended, not decided:** that the plugin contract is frozen as version 1 now (as a draft

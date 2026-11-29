@@ -30,7 +30,7 @@ from recursion_core.daemon_install import (
     upgrade,
 )
 from recursion_core.daemon_install.tests.test_unit_skipped_word import _tree
-from recursion_core.daemon_install.unit import _kept_words, state_elsewhere
+from recursion_core.daemon_install.unit import _escape_end, _kept_words, state_elsewhere
 
 PY = "/opt/recursion/venv/bin/python3.14t"
 POSIX_PATHS = os.path.isabs(PY)
@@ -68,6 +68,9 @@ ROWS = (
     ("\\nnn", "\\000", False),
     ("\\nnn", "\\400", False),
     ("\\nnn", "\\12", False),
+    ("\\nnn", "\\08", False),
+    ("\\nnn", "\\18x", False),
+    ("\\nnn", "\\1", False),
     ("\\unnnn", "\\u0041", True),
     ("\\unnnn", "\\u00e9", True),
     ("\\unnnn", "\\uFFFE", True),
@@ -111,6 +114,10 @@ class RowTableTests(unittest.TestCase):
             with self.subTest(form=form, value=value):
                 kept = [DEFAULT, "XDG_STATE_HOME=/srv/custom"] if reads_on else [DEFAULT]
                 self.assertEqual(_kept_words(value), kept)
+
+    def test_a_backslash_at_the_values_very_end_is_refused(self) -> None:
+        # Not reached through a unit (an odd run of backslashes at a line's end continues the line); held directly.
+        self.assertIsNone(_escape_end("a\\", 1))
 
 
 @unittest.skipUnless(os.name == "posix", "the installer is Linux-only")

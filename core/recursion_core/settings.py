@@ -44,7 +44,8 @@ The rules this module keeps:
   begins with one of ``META_PREFIXES`` must say so; nothing is inferred from a name), and a ``meta`` row, a row
   with ``risk`` and a row marked ``never_model`` are ``person_only`` by structure; a ``model_tunes`` row is
   bounded, harmless and applied live, and only a number row names which side is stricter (``direction``); ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
-  this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row.
+  this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row. The command
+  and the start log give each row's tier on a line of its own after the lines of ``lines``: ``tier_lines``.
 * WHERE A PLUGIN'S ROWS START. A plugin's own row belongs to a class (``CLASSES``: look, work, reach, risk). The
   person's rows ``tiers.first_tier.<class>`` give the tier a row of that class takes when its declaration names
   none, and a person's table ``[tiers.first_tier.plugins."<plugin id>"]`` (``look`` and ``work``) caps one
@@ -629,6 +630,13 @@ def lines(loaded: Loaded) -> list[str]:
     return out + [f"{WARNED if note.warns else ''}note {note}" for note in loaded.notes]
 
 
+def tier_lines(loaded: Loaded) -> list[str]:
+    """Who may change each row: one line per row, in the table's order, ``tier: <row name> <token>``, the token one
+    of ``TIERS`` (its words for a person are ``TIER_WORDS``). The command prints them after the lines of ``lines``
+    and the start log gives them after every ``settings: `` line; neither changes a line of ``lines``."""
+    return [f"tier: {name} {DECLARED[name].tier if name in DECLARED else PERSON_ONLY}" for name in loaded.values]
+
+
 def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int:
     """Show what a daemon started from this environment would read. It takes no argument and writes nothing."""
 
@@ -659,6 +667,8 @@ def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int
           "accounts on a shared host); a daemon started another way writes them "
           "to its standard error, wherever that start sent it).", file=out)
     for line in lines(loaded):
+        print(line, file=out)
+    for line in tier_lines(loaded):
         print(line, file=out)
     for line in plugin_tier_lines(loaded):
         print(line, file=out)

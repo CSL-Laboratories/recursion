@@ -511,5 +511,98 @@ class MetaIsDeclaredAndTheStricterSideIsDeclared(unittest.TestCase):
         self.assertIn("direction='tighten_only'", self.faults(row(direction="tighten_only")))
 
 
+RISK_STAND_IN = settings.Setting(
+    "accept_risk.stand_in_tiers", bool, False, "Whether the stand-in risk is accepted; a row of this test only.",
+    risk="This lets the stand-in do a thing for you without asking you first; a row of this test only.",
+    policy_key="accept_risk.stand_in_tiers", never_model=True, meta=True)
+# A row of each tier and a row that lets a risk happen, so that a line with one fixed token cannot pass.
+SHOWN_STAND_INS = (row("stand_in.sets", tier="model_sets"), tunable(), RISK_STAND_IN)
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), "the settings file is read only where there is an owner check")
+class EachRowSaysItsTierWhereItIsShown(_Person):
+    """The command and the start log give one line per row, ``tier: <row name> <token>``, after today's lines,
+    which keep their text: the rows' own lines, the person's caps per plugin and the lines for risk rows the file
+    sets."""
+
+    FILE = '[accept_risk]\nstand_in_tiers = true\n[tiers.first_tier.plugins."csl.one"]\nlook = "person_only"\n'
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.environ["XDG_STATE_HOME"] = str(self.tmp / "state")
+        declare(self, PRODUCT + SHOWN_STAND_INS)
+        from recursion_core.control import accept_risk
+        self.accept_risk = accept_risk
+        self.none = accept_risk.Policy(str(self.tmp / "no-policy.toml"), False, frozenset(), None)
+        patcher = mock.patch.object(accept_risk, "read_policy", return_value=self.none)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def start_log(self) -> list[tuple[str, str]]:
+        from recursion_core.daemon import __main__ as daemon_main
+
+        class Reached(Exception):
+            pass
+        with mock.patch.dict(os.environ, self.environ), \
+                mock.patch.object(daemon_main, "require_posix"), \
+                mock.patch.object(daemon_main, "require_free_threaded"), \
+                mock.patch.object(daemon_main, "refuse_engine_user"), \
+                mock.patch.object(daemon_main, "check_operator_linger"), \
+                mock.patch.object(daemon_main.logging, "basicConfig"), \
+                mock.patch.object(daemon_main.signal, "signal"), \
+                mock.patch.object(daemon_main, "UserLock"), \
+                mock.patch.object(daemon_main, "Registry", side_effect=Reached), \
+                self.assertLogs("recursion_core.daemon", "INFO") as logs, \
+                self.assertRaises(Reached):
+            daemon_main.main()
+        return [(record.levelname, record.getMessage()) for record in logs.records]
+
+    def set_lines(self, loaded) -> list[str]:
+        return self.accept_risk.start_lines(loaded, self.environ, policy=self.none)
+
+    def test_every_row_has_its_tier_line_in_the_tables_order_with_its_token(self) -> None:
+        loaded = self.person(self.FILE)
+        shown = settings.tier_lines(loaded)
+        self.assertEqual([f"tier: {r.name} {r.tier}" for r in settings.SETTINGS], shown)
+        self.assertEqual([r.name for r in settings.SETTINGS], list(loaded.values))
+        for line in shown:
+            with self.subTest(line=line):
+                word, name, token = line.split(" ")
+                self.assertEqual(("tier:", settings.DECLARED[name].tier), (word, token))
+                self.assertIn(token, settings.TIERS)
+        self.assertEqual(["tier: stand_in.sets model_sets", "tier: stand_in.tuned model_tunes",
+                          "tier: accept_risk.stand_in_tiers person_only"], shown[-3:])
+
+    def test_the_command_prints_the_rows_then_their_tiers_then_the_caps_then_the_set_lines(self) -> None:
+        loaded = self.person(self.FILE)
+        out = io.StringIO()
+        code = settings.main([], environ=self.environ, out=out, err=io.StringIO())
+        rows, tiers = settings.lines(loaded), settings.tier_lines(loaded)
+        caps, last = settings.plugin_tier_lines(loaded), self.set_lines(loaded)
+        self.assertEqual(1, len(caps))
+        self.assertTrue(any("is set in your settings file to true and is NOT in force" in line for line in last))
+        self.assertEqual((0, rows + tiers + caps + last), (code, out.getvalue().splitlines()[2:]))
+
+    def test_the_start_log_gives_each_tier_line_at_info_after_every_settings_line(self) -> None:
+        loaded = self.person(self.FILE)
+        records = self.start_log()
+        messages = [message for _, message in records]
+        logged = [message for message in messages if message.startswith("settings: ")]
+        self.assertEqual(["settings: " + line for line in settings.lines(loaded) + self.set_lines(loaded)], logged)
+        tiers = [record for record in records if record[1].startswith("tier: ")]
+        self.assertEqual([("INFO", line) for line in settings.tier_lines(loaded)], tiers)
+        first = messages.index(tiers[0][1])
+        self.assertEqual([message for _, message in tiers], messages[first:first + len(tiers)])
+        self.assertEqual(logged, [message for message in messages[:first] if message.startswith("settings: ")])
+
+    def test_with_no_risk_row_set_the_start_logs_settings_lines_are_the_lines_of_lines(self) -> None:
+        loaded = self.person("[plugin_host]\ngil_check = false\n")
+        records = self.start_log()
+        self.assertEqual(["settings: " + line for line in settings.lines(loaded)],
+                         [message for _, message in records if message.startswith("settings: ")])
+        self.assertEqual([("INFO", line) for line in settings.tier_lines(loaded)],
+                         [record for record in records if record[1].startswith("tier: ")])
+
+
 if __name__ == "__main__":
     unittest.main()

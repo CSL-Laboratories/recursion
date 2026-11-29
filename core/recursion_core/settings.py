@@ -130,14 +130,37 @@ class Note:
 
 @dataclass(frozen=True)
 class Loaded:
-    """The settings in force: one ``Value`` per declared setting, the file looked at, and the notes."""
+    """The settings in force: one ``Value`` per declared setting, the file looked at, and the notes.
+
+    A row that carries ``risk`` is in force only when the family's own check (``control/accept_risk.py``) says so,
+    and in this build it never does. So for such a row every reader of these settings (``loaded[name]``, ``values``
+    by index, ``get`` or iteration, and what is made from them: ``lines``, a log, a child's environment) is handed
+    its off default with source default, whatever the file says. What the file sets for it is kept only to be
+    shown as set and not in force, through ``set_in_file``."""
 
     path: str | None
     values: MappingProxyType
     notes: tuple[Note, ...]
 
+    def __post_init__(self) -> None:
+        in_force, in_file = dict(self.values), {}
+        for name, found in self.values.items():
+            row = DECLARED.get(name)
+            if row is not None and row.risk is not None and found.source != SOURCE_DEFAULT:
+                in_file[name] = found
+                in_force[name] = Value(name, row.default, row.default, SOURCE_DEFAULT)
+        object.__setattr__(self, "values", MappingProxyType(in_force))
+        # Not a field: it is in no repr, no comparison and no field list; only set_in_file reads it.
+        object.__setattr__(self, "_set_in_file", MappingProxyType(in_file).get)
+
     def __getitem__(self, name: str) -> object:
         return self.values[name].value
+
+    def set_in_file(self, name: str) -> Value | None:
+        """For SHOWING a row that carries ``risk``: the ``Value`` the person's file sets for it, which is NOT in force
+        (None when the file does not set it, and for every ordinary row). Only the family's own module and the
+        settings command read it; a use of a setting never does."""
+        return self._set_in_file(name)
 
 
 def settings_path(environ) -> Path | None:

@@ -129,7 +129,7 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         kept = {}
         for row, row_state in zip(declared_rows(), combination):
             if row_state in ("confirmed", "changed_after_confirming", "ended"):
-                found = loaded.values[row.name]
+                found = loaded.set_in_file(row.name)
                 until = found.until if row_state != "changed_after_confirming" else T0 + dt.timedelta(days=1)
                 kept[row.name] = {"sha256": forged(row.name, found.value, until),
                                   "confirmed_at": (T0 - dt.timedelta(hours=2)).isoformat()}
@@ -195,7 +195,8 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
     def confirmation_from_a_written_file(self, tmp, environ, file, policy):
         # Any program of the person writes a record for every row that matches the file's value.
         loaded = settings.load(environ)
-        kept = {row.name: {"sha256": forged(row.name, loaded.values[row.name].value, loaded.values[row.name].until),
+        written = {row.name: loaded.set_in_file(row.name) or loaded.values[row.name] for row in declared_rows()}
+        kept = {row.name: {"sha256": forged(row.name, written[row.name].value, written[row.name].until),
                            "confirmed_at": (T0 - dt.timedelta(minutes=1)).isoformat()} for row in declared_rows()}
         self.store(environ).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.write(self.store(environ), json.dumps({"version": 1, "rows": kept}))
@@ -221,8 +222,17 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
             self.assertFalse(accept_risk.in_force(loaded, row.name, environ, policy=policy, now=T0), row.name)
         self.assertFalse(any(s.in_force for s in found))
         self.assertIsNone(accept_risk.risk_line(found))
-        self.assertFalse(any(line.startswith("Risks you accepted")
-                             for line in accept_risk.start_lines(loaded, environ, policy=policy, now=T0)))
+        said = accept_risk.start_lines(loaded, environ, policy=policy, now=T0)
+        self.assertFalse(any(line.startswith("Risks you accepted") for line in said))
+        for row in rows:
+            # no reader of the settings is handed the file's value, and a row the file sets is said not in force
+            self.assertEqual((row.default, row.default, settings.SOURCE_DEFAULT),
+                             (loaded[row.name], loaded.values[row.name].value, loaded.values[row.name].source))
+            found = loaded.set_in_file(row.name)
+            if found is not None and found.value != row.default:
+                self.assertEqual(1, sum(line.startswith((f"{row.name} is set in your settings file to ",
+                                                         f"warning: {row.name} is refused: it is locked off "))
+                                        for line in said), row.name)
 
     def run_table(self) -> list[str]:
         rows = declared_rows()
@@ -266,7 +276,8 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
                 self.assertEqual(record is None, note is None)
                 if record is not None:
                     self.assertIn(f"the record of table_stand_in {record}", note)
-                self.assertEqual(row_state == "ended", loaded.values[STAND_IN.name].until is not None)
+                self.assertEqual(row_state == "ended", (loaded.set_in_file(STAND_IN.name) or loaded.values[STAND_IN.name])
+                         .until is not None)
 
 
 if __name__ == "__main__":

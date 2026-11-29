@@ -22,6 +22,10 @@ build it is NEVER in force, whatever that file or any other file says:
   only when the system account owns it and its folder and no other account can write either; a link or any other
   file is ignored, and one status line says so.
 
+* SHOWN AS SET, NEVER HANDED OUT AS ON. Every reader of the loaded settings gets a row's off default; what the
+  file sets is read here only through ``Loaded.set_in_file``, to be shown as set and not in force: ``--risks``, and
+  one line for each set row in the settings command's listing and in the daemon's start log.
+
 Nothing here is reachable from a plugin's connection, a paired device or a run: no method of the control door,
 the plugin protocol or the host channel names it. The status line (``risk_line``) is one line while any row is in
 force; in this build no row is, so it is never shown.
@@ -128,6 +132,12 @@ def _uid() -> int:
     return os.geteuid() if hasattr(os, "geteuid") else -1   # no uid: nothing is anyone's, nothing is read
 
 
+def as_written(loaded, name: str):
+    """The ``Value`` of row ``name`` as the person's file writes it, for SHOWING it: for a row that carries ``risk``
+    what the file sets (``Loaded.set_in_file``), which is not in force; else what is in force."""
+    return loaded.set_in_file(name) or loaded.values[name]
+
+
 # ---- reading a file of this family, failing closed ----------------------------------------------------------
 
 def _read_owned(path, *, owner: int, limit: int) -> tuple[bytes | None, str | None]:
@@ -211,7 +221,7 @@ def _record_reason(loaded, name: str, record, now: _dt.datetime) -> str:
         return f"{who} has no readable time"
     if at > now:
         return f"{who} is dated later than now"
-    found = loaded.values[row.name]
+    found = as_written(loaded, row.name)
     if record.get("sha256") != _digest(row.name, found.value, getattr(found, "until", None)):
         return f"{who} does not match the value in your settings file"
     return f"{who} would match your settings file, but no record is trusted"
@@ -377,7 +387,7 @@ def _off(row, value) -> bool:
 def state(loaded, row, *, policy: Policy, now: _dt.datetime, refused=frozenset()) -> RowState:
     """The state of ``row`` at ``now``. In this build no row is in force: nothing can be accepted yet, and no
     file is read for a confirmation."""
-    found = loaded.values[row.name]
+    found = as_written(loaded, row.name)
     until = getattr(found, "until", None)
     locked = row.name in policy.locked
     ended = until is not None and now >= until
@@ -448,7 +458,8 @@ def four_lines(row) -> list[str]:
 
 def start_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> list[str]:
     """What the daemon's start log and the settings command add: the policy's notes, a confirmations file that is
-    ignored, a refusals file that is not used, a locked row that the file sets, and the status line."""
+    ignored, a refusals file that is not used, one line for each row the file sets (locked off, or not in force),
+    and the status line."""
     policy = read_policy() if policy is None else policy
     out = [settings.WARNED + note for note in policy.notes]
     note = confirmations_note(loaded, environ, now=now)
@@ -459,11 +470,23 @@ def start_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datet
         out.append(settings.WARNED + why)
     found = states(loaded, environ, policy=policy, now=now)
     for s in found:
-        if s.locked and s.source == settings.SOURCE_FILE and not _off(settings.DECLARED[s.name], s.value):
+        row = settings.DECLARED[s.name]
+        if s.source != settings.SOURCE_FILE or _off(row, s.value):
+            continue
+        if s.locked:
             out.append(f"{settings.WARNED}{s.name} is refused: it is locked off by the policy file {policy.path}, "
                        "and only its administrator can change that; it stays off")
+        elif not s.in_force:
+            out.append(set_line(row, s.value))
     line = risk_line(found)
     return out + ([line] if line else [])
+
+
+def set_line(row, value) -> str:
+    """The one line for a row that the file sets and nothing puts in force, in the listing and the start log."""
+    return (f"{row.name} is set in your settings file to {settings._shown(value)} and is NOT in force: {NOT_AVAILABLE}"
+            f", so a daemon takes its default {settings._shown(row.default)}; there is nothing to do today, and "
+            f"{COMMAND} --risks shows what it would allow")
 
 
 def risks_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> list[str]:
@@ -527,7 +550,7 @@ def refuse(name: str, environ, *, out=None, err=None, now=None) -> int:
               "same.", file=err)
         return 1
     loaded = settings.load(environ)
-    found = loaded.values[row.name]
+    found = as_written(loaded, row.name)
     print(f"Off now: {short(row.name)} is not in force, and your refusal is kept.", file=out)
     if found.source == settings.SOURCE_FILE:
         written = _toml(found.value)

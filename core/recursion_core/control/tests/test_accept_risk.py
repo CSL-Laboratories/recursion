@@ -11,6 +11,8 @@ bounded by a timeout and ends with the test.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import datetime as dt
 import hashlib
 import io
@@ -56,6 +58,13 @@ def refused_words(row: str) -> str:
             f"What you can do today: see each row and what it would allow with {COMMAND} --risks, and set nothing.\n"
             "Accepting becomes available with a confirming step that proves you are present, which a program "
             "running as you cannot take in your place. Nothing changed.\n")
+
+
+def set_words(name: str, written: str, default: str) -> str:
+    """The one line the settings command's listing and the daemon's start log give a row the file sets."""
+    return (f"{name} is set in your settings file to {written} and is NOT in force: accepting a risk is not "
+            f"available in this build, so a daemon takes its default {default}; there is nothing to do today, and "
+            f"{COMMAND} --risks shows what it would allow")
 
 
 def forged_digest(name: str, value, until=None) -> str:
@@ -188,9 +197,11 @@ class TheListType(_Folder):
         self.put('version = 1\n[accept_risk]\nstand_in_plugins = ["demo.plugin", "other-one"]\n')
         loaded = settings.load(self.environ)
         self.assertEqual([], [n.code for n in loaded.notes])
-        self.assertEqual(("demo.plugin", "other-one"), loaded["accept_risk.stand_in_plugins"])
-        self.assertIn("accept_risk.stand_in_plugins = ['demo.plugin', 'other-one'] (default []; source: settings "
-                      "file)", settings.lines(loaded))
+        self.assertEqual(("demo.plugin", "other-one"), loaded.set_in_file("accept_risk.stand_in_plugins").value)
+        self.assertEqual((), loaded["accept_risk.stand_in_plugins"])
+        self.assertIn("accept_risk.stand_in_plugins = [] (default []; source: default)", settings.lines(loaded))
+        self.assertIn(set_words("accept_risk.stand_in_plugins", "['demo.plugin', 'other-one']", "[]"),
+                      self.start_lines())
 
     def test_the_empty_list_is_the_default(self) -> None:
         loaded = settings.load(self.environ)
@@ -298,10 +309,11 @@ class NothingCanBeAcceptedYet(_Folder):
                           "no file can confirm one; the record of stand_in_flag would match your settings file, but "
                           "no record is trusted; the record of stand_in_plugins would match your settings file, but "
                           "no record is trusted. Every row of [accept_risk] stays off; the file is not used and not "
-                          "deleted."], self.start_lines())
+                          "deleted.", set_words(FLAG.name, "true", "false"),
+                          set_words(PLUGINS.name, "['demo.plugin']", "[]")], self.start_lines())
         code, out, _ = self.command()
         self.assertNotIn("Risks you accepted", out)
-        self.assertIn(f"warning: {self.store()} is ignored", out.splitlines()[-1])
+        self.assertIn(f"warning: {self.store()} is ignored", out.splitlines()[-3])
         code, out, _ = self.command("--risks")
         self.assertIn("accept_risk.stand_in_flag: set in your settings file, not in force", out)
         self.assertNotIn(": on", out)
@@ -314,7 +326,7 @@ class NothingCanBeAcceptedYet(_Folder):
         for written in ("true", "{ value = true }", "{ value = true, until = 2027-01-01T00:00:00Z }"):
             with self.subTest(written=written):
                 self.put(f"version = 1\n[accept_risk]\nstand_in_flag = {written}\nlongest_hours = 0\n")
-                found = settings.load(self.environ).values[FLAG.name]
+                found = settings.load(self.environ).set_in_file(FLAG.name)
                 self.forge({FLAG.name: self.matching(FLAG, True, found.until)})
                 self.assertFalse(self.in_force(FLAG.name))
                 self.assertFalse(self.in_force(FLAG.name, now=T0 + dt.timedelta(days=3650)))
@@ -334,7 +346,7 @@ class TheReadingThatStaysFailsClosed(_Folder):
                 "deleted.")
 
     def assert_ignored(self, reasons: str) -> None:
-        self.assertEqual([self.line(reasons)], self.start_lines())
+        self.assertEqual([self.line(reasons), set_words(FLAG.name, "true", "false")], self.start_lines())
         self.assertFalse(self.in_force(FLAG.name))
         self.assertNotIn("Risks you accepted", self.command()[1])
 
@@ -604,6 +616,178 @@ class ThePolicyFile(_Folder):
         self.assertEqual("/etc/recursion/policy.toml", accept_risk.POLICY_PATHS["linux"])
         self.assertEqual("/Library/Application Support/Recursion/policy.toml", accept_risk.POLICY_PATHS["darwin"])
         self.assertEqual("%ProgramData%\\Recursion\\policy.toml", accept_risk.POLICY_PATHS["win32"])
+
+
+# Every way a reader of the loaded settings can take a row's value. No code of this head hands the settings to a
+# child's environment; the last two are the forms one would take, as a launcher writes them.
+ACCESSORS = {
+    "loaded[name]": lambda loaded, name: loaded[name],
+    "values[name]": lambda loaded, name: loaded.values[name].value,
+    "values.get(name)": lambda loaded, name: loaded.values.get(name).value,
+    "iteration of values()": lambda loaded, name: {v.name: v.value for v in loaded.values.values()}[name],
+    "iteration of items()": lambda loaded, name: dict(loaded.values.items())[name].value,
+    "iteration of the names": lambda loaded, name: next(loaded.values[k] for k in loaded.values if k == name).value,
+    "dict(values)": lambda loaded, name: dict(loaded.values)[name].value,
+    "a copy": lambda loaded, name: copy.copy(loaded)[name],
+    "dataclasses.replace": lambda loaded, name: dataclasses.replace(loaded)[name],
+    "a child's environment as JSON": lambda loaded, name: json.loads(json.dumps(
+        {v.name: list(v.value) if isinstance(v.value, tuple) else v.value for v in loaded.values.values()}))[name],
+    "a child's environment as text": lambda loaded, name: {
+        "RECURSION_" + v.name.upper().replace(".", "_"): str(v.value) for v in loaded.values.values()}[
+        "RECURSION_" + name.upper().replace(".", "_")],
+}
+# A third stand-in, of the choices kind, declared only here: the tests below never name it.
+MODE = settings.Setting(
+    "accept_risk.stand_in_mode", str, "off", "Which approvals the stand-in skips; a row of this test only.",
+    choices=("off", "routines", "launch"),
+    risk="This lets the stand-in skip approvals of the named kind; a row of this test only.",
+    policy_key="accept_risk.stand_in_mode")
+MARK = "only.in.the.file"   # an id only the file holds: it must reach no reader that takes values
+
+
+def written_on(row) -> str:
+    """What a person writes to turn ``row`` on, in TOML; a list names the marked id."""
+    if row.type is tuple:
+        return f'["{MARK}"]'
+    if row.type is str:
+        return json.dumps(next(choice for choice in row.choices if choice != row.default))
+    return "true"
+
+
+def plain(value):
+    return list(value) if isinstance(value, tuple) else value
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class NoReaderOfTheSettingsIsHandedARiskAsOn(_Folder):
+    """For every row that carries ``risk`` (each declared now or later: the loop takes them from the registry), set in
+    the file to a value that would turn it on: every accessor of the loaded settings hands out its off default, and
+    only ``set_in_file`` shows what the file sets."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        registry(self, settings.SETTINGS + (MODE,))   # after the stand-ins _Folder declares
+
+    def set_every_row(self, until: str | None = None) -> settings.Loaded:
+        lines = ["version = 1", "[accept_risk]"]
+        for row in accept_risk.rows():
+            on = written_on(row)
+            lines.append(f"{accept_risk.short(row.name)} = " + (f"{{ value = {on}, until = {until} }}" if until else on))
+        self.put("\n".join(lines) + "\n")
+        loaded = settings.load(self.environ)
+        self.assertEqual([], [n.code for n in loaded.notes])
+        return loaded
+
+    def test_every_accessor_hands_out_off_for_every_risk_row_set_in_the_file(self) -> None:
+        for until in (None, "2099-01-01T00:00:00Z"):
+            loaded = self.set_every_row(until)
+            self.assertLessEqual({FLAG, PLUGINS, MODE}, set(accept_risk.rows()))
+            for row in accept_risk.rows():
+                self.assertFalse(accept_risk.in_force(loaded, row.name, self.environ, policy=self.none, now=T0))
+                for accessor, read in ACCESSORS.items():
+                    with self.subTest(row=row.name, accessor=accessor, until=until):
+                        taken = read(loaded, row.name)
+                        if accessor.endswith("as text"):
+                            self.assertEqual(str(row.default), taken)
+                        else:
+                            self.assertEqual(plain(row.default), plain(taken))
+                with self.subTest(row=row.name, accessor="source and bound"):
+                    self.assertEqual((settings.SOURCE_DEFAULT, None),
+                                     (loaded.values[row.name].source, loaded.values[row.name].until))
+                with self.subTest(row=row.name, accessor="settings.lines"):
+                    shown = settings._shown(row.default)
+                    self.assertIn(f"{row.name} = {shown} (default {shown}; source: default)", settings.lines(loaded))
+            for dump in (repr(loaded), str(vars(loaded)), "\n".join(settings.lines(loaded)), str(loaded.values)):
+                self.assertNotIn(MARK, dump)
+                self.assertNotIn("launch", dump)
+            self.assertIsNone(accept_risk.risk_line(accept_risk.states(loaded, self.environ, policy=self.none,
+                                                                        now=T0)))
+
+    def test_only_set_in_file_shows_what_the_file_sets_and_says_it_is_not_in_force(self) -> None:
+        loaded = self.set_every_row("2099-01-01T00:00:00Z")
+        for row in accept_risk.rows():
+            with self.subTest(row=row.name):
+                found = loaded.set_in_file(row.name)
+                self.assertEqual((settings.SOURCE_FILE, dt.datetime(2099, 1, 1, tzinfo=UTC)), (found.source, found.until))
+                self.assertNotEqual(plain(row.default), plain(found.value))
+                self.assertEqual(found.value, accept_risk.as_written(loaded, row.name).value)
+        self.assertIsNone(loaded.set_in_file("plugin_host.gil_check"))   # an ordinary row: what is in force
+        self.assertIsNone(loaded.set_in_file("accept_risk.longest_hours"))
+        self.assertIsNone(settings.load({**self.environ, "XDG_CONFIG_HOME": str(self.tmp / "none")})
+                          .set_in_file(MODE.name))
+
+    def test_a_loaded_made_by_hand_is_held_the_same(self) -> None:
+        """Not only what load returns: any Loaded built from values hands out a risk row's off default."""
+        values = {row.name: settings.Value(row.name, row.default, row.default, settings.SOURCE_DEFAULT)
+                  for row in settings.SETTINGS}
+        values[MODE.name] = settings.Value(MODE.name, "launch", "off", settings.SOURCE_FILE)
+        loaded = settings.Loaded("/nowhere", MappingProxyType(values), ())
+        self.assertEqual("off", loaded[MODE.name])
+        self.assertEqual("launch", loaded.set_in_file(MODE.name).value)
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class WhereASetRiskRowIsListedItIsSaidNotInForce(_Folder):
+    """The settings command's listing of the values a daemon would take, and the daemon's start log: for every row
+    the file sets, one line that says it is set and not in force, and why."""
+
+    FILE = ('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = ["demo.plugin"]\n'
+            'stand_in_mode = "routines"\n')
+
+    def setUp(self) -> None:
+        super().setUp()
+        registry(self, settings.SETTINGS + (MODE,))   # after the stand-ins _Folder declares
+
+    def expected(self) -> list[str]:
+        return [set_words(FLAG.name, "true", "false"), set_words(PLUGINS.name, "['demo.plugin']", "[]"),
+                set_words(MODE.name, "'routines'", "'off'")]
+
+    def test_the_settings_commands_listing(self) -> None:
+        self.put(self.FILE)
+        code, out, err = self.command()
+        shown = out.splitlines()
+        self.assertEqual((0, ""), (code, err))
+        self.assertTrue(shown[1].startswith("These are the values a daemon started from this environment would take"))
+        for row, line in zip((FLAG, PLUGINS, MODE), self.expected()):
+            off = settings._shown(row.default)
+            self.assertIn(f"{row.name} = {off} (default {off}; source: default)", shown)
+            self.assertEqual(1, shown.count(line))
+        self.assertEqual(self.expected(), shown[-3:])
+        self.assertNotIn("source: settings file", out)
+
+    def test_the_daemons_start_log(self) -> None:
+        from recursion_core.daemon import __main__ as daemon_main
+        self.put(self.FILE)
+
+        class Reached(Exception):
+            pass
+        with mock.patch.dict(os.environ, self.environ), \
+                mock.patch.object(accept_risk, "read_policy", return_value=self.none), \
+                mock.patch.object(daemon_main, "require_posix"), \
+                mock.patch.object(daemon_main, "require_free_threaded"), \
+                mock.patch.object(daemon_main, "refuse_engine_user"), \
+                mock.patch.object(daemon_main, "check_operator_linger"), \
+                mock.patch.object(daemon_main.logging, "basicConfig"), \
+                mock.patch.object(daemon_main.signal, "signal"), \
+                mock.patch.object(daemon_main, "UserLock"), \
+                mock.patch.object(daemon_main, "Registry", side_effect=Reached), \
+                self.assertLogs("recursion_core.daemon", "INFO") as logs, \
+                self.assertRaises(Reached):
+            daemon_main.main()
+        logged = [record.getMessage() for record in logs.records]
+        for row, line in zip((FLAG, PLUGINS, MODE), self.expected()):
+            off = settings._shown(row.default)
+            self.assertIn(f"settings: {row.name} = {off} (default {off}; source: default)", logged)
+            self.assertEqual(1, logged.count("settings: " + line))
+        self.assertFalse(any("source: settings file" in message for message in logged))
+
+    def test_a_locked_row_has_its_one_line_and_a_row_set_off_none(self) -> None:
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\nstand_in_plugins = []\n')
+        policy = self.honoured('[accept_risk]\nstand_in_flag = "locked_off"\n')
+        self.assertEqual([f"warning: accept_risk.stand_in_flag is refused: it is locked off by the policy file "
+                          f"{policy.path}, and only its administrator can change that; it stays off"],
+                         self.start_lines(policy))
+        self.assertEqual([set_words(FLAG.name, "true", "false")], self.start_lines())
 
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)

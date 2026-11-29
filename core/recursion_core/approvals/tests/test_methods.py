@@ -7,6 +7,7 @@ after-commit callbacks are the real ones.
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import types
@@ -153,15 +154,15 @@ class MethodTests(unittest.TestCase):
         self.assertEqual(dict(self.store.receipts), receipts)
 
     def test_the_command_line_shows_then_answers(self) -> None:
+        root = argparse.ArgumentParser()
+        cli.parser(root.add_subparsers(dest="command"))  # the command's own parser reads every argument
+
         def run(*argv) -> tuple:
             out, err = io.StringIO(), io.StringIO()
-            args = types.SimpleNamespace(command="approval", out=out, err=err)
-            if argv[0] == "list":
-                args.approval_action, args.session, args.state = "list", None, None
-            elif argv[0] == "open":
-                args.approval_action, args.approval_id = "open", argv[1]
-            else:
-                args.approval_action, args.approval_id, args.answer, args.revision, args.digest = argv
+            if argv[0] == "answer":
+                argv = ("answer", argv[1], argv[2], "--revision", str(argv[3]), "--digest", argv[4])
+            args = root.parse_args(["approval", *argv])
+            args.out, args.err = out, err
             client = types.SimpleNamespace(call=lambda method, params: self.call(method, params))
             return cli.dispatch(args, client), out.getvalue(), err.getvalue()
 

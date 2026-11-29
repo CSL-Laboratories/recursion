@@ -23,8 +23,10 @@ The rules are the published ones (SPINE's #368: ``approval.v1``, ``conformance/r
   of the core's own words is ``trusted``; a line carrying anything an engine or plugin supplied is
   ``untrusted`` and goes through one encoder, which writes as an escape every character a surface must
   not be handed raw. A line holds at most 4,000 characters of its text, the label included; the rest
-  continues on lines that start with two spaces. Nothing is ever cut: an effect that needs more than 200
-  lines, or a call larger than 262,144 bytes, is refused and no approval is made of it.
+  continues on lines that start with two spaces, each holding the next 4,000 characters, so a continuation
+  line is at most 4,002 characters long, inside the 4,096 a line may have. Nothing is ever cut: an effect
+  that needs more than 200 lines, or a call larger than 262,144 bytes, is refused and no approval is made of
+  it.
 
 PROPOSED, not decided by Lucas (the brief's "what a prompt does when an input is too long to show"): such
 an effect is refused with a typed code and never truncated, which is what the published rules say too.
@@ -54,7 +56,7 @@ MAX_DEPTH = 64
 # too long to show). Built as the brief proposes: past these limits the effect is refused with a typed
 # code (too_large, too_many_lines) and never truncated.
 CALL_MAX = 262144
-LINE_PIECE = 4000
+LINE_PIECE = 4000  # characters of text on one line; a continuation line adds its two spaces before them
 LINE_MAX = 4096
 LINES_MAX = 200
 LINES_FORM = "csl-approval-lines/v0"

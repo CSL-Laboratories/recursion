@@ -10,7 +10,7 @@ import types
 import unittest
 from unittest import mock
 
-from recursion_core.approvals import model
+from recursion_core.approvals import effects, model
 from recursion_core.approvals import queue as queue_module
 from recursion_core.approvals import store as rows
 from recursion_core.approvals.tests.test_queue import needs_fakes
@@ -110,6 +110,20 @@ class ConsumeRevisionTypeTests(_Base):
         """What must stay."""
         record = self.approved_record()
         self.assertEqual(model.consume(record, None, record["revision"], record["digest"], None)["state"], "consumed")
+
+
+class ContinuationLineTests(unittest.TestCase):
+    def test_a_continuation_line_is_its_piece_after_two_spaces_within_the_line_cap(self) -> None:
+        """What must stay: the published rules (``conformance/rules.py``) cut the text into pieces of
+        ``LINE_PIECE`` characters and start each continuation line with two spaces, so such a line holds up to
+        ``LINE_PIECE`` + 2 characters, inside ``LINE_MAX``. The core draws the same lines; the words say so."""
+        text = "a" * (2 * effects.LINE_PIECE)
+        lines = effects._wrap(text, "untrusted")
+        self.assertEqual([len(line["text"]) for line in lines], [effects.LINE_PIECE, effects.LINE_PIECE + 2])
+        self.assertTrue(all(len(line["text"]) <= effects.LINE_MAX for line in lines))
+        self.assertTrue(lines[1]["text"].startswith("  "))
+        self.assertEqual("".join([lines[0]["text"]] + [line["text"][2:] for line in lines[1:]]), text)
+        self.assertIn("4,002", effects.__doc__)
 
 
 if __name__ == "__main__":

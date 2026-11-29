@@ -3,8 +3,16 @@
 The list is seeded from the stores the daemon already names
 (``daemon.engine_user.SIGNIN_STORES`` and ``subscription_routes.policy.ENGINE_STORE_ENTRIES``)
 and from ``~/.claude/.credentials.json``, which that sign-in table leaves unconfirmed.
-A path here is a file or a directory prefix. This module only compares path text.
-It opens nothing.
+A path here is a file or a directory prefix.
+
+A path is denied when one of its names is a denied entry or lies inside one, each name of the
+path against each name of the entry: the name made absolute, with a leading ``//`` read as ``/``
+(POSIX leaves exactly two leading slashes to the system; Linux reads them as one), and the
+name with every link resolved (``os.path.realpath``, which reads links and opens no file).
+Where the path and a denied entry both exist, the path is also denied when it, or a folder on
+its resolved way, is the same file as a denied entry (``st_dev`` and ``st_ino`` from
+``os.stat``), so a hard link, or another spelling of the same file, is denied too.
+This module reads names, resolved names and file identities. It opens nothing.
 """
 
 from __future__ import annotations
@@ -23,13 +31,16 @@ def denied_paths(home: str) -> tuple[str, ...]:
 
     if type(home) is not str or not home:
         return ()
-    root = os.path.abspath(home)
+    root = _fold(os.path.abspath(home))
     found: list[str] = []
     seen: set[str] = set()
 
     def add(raw) -> None:
         path = _place(root, raw)
-        if path is None or path in seen:
+        if path is None:
+            return
+        path = _fold(path)
+        if path in seen:
             return
         seen.add(path)
         found.append(path)
@@ -44,22 +55,72 @@ def denied_paths(home: str) -> tuple[str, ...]:
 
 
 def is_denied(path, home: str) -> bool:
-    """True when ``path`` is a denied path or a file inside a denied directory."""
+    """True when ``path`` is a denied path or a file inside a denied directory, however it is spelled."""
 
     text = _decode(path)
     if text is None or type(home) is not str or not home:
         return False
     try:
-        text = os.path.abspath(text)
+        names = _names(text)
     except (TypeError, ValueError, OSError):
         return False
-    for denied in denied_paths(home):
-        if text == denied:
+    entries = denied_paths(home)
+    for denied in entries:
+        try:
+            spellings = _names(denied)
+        except (TypeError, ValueError, OSError):
+            spellings = (denied,)
+        for entry in spellings:
+            for name in names:
+                if _within(name, entry):
+                    return True
+    return _same_file(names[-1], entries)
+
+
+def _names(text: str) -> tuple[str, ...]:
+    plain = _fold(os.path.abspath(text))
+    resolved = _fold(os.path.realpath(text))
+    return (plain,) if resolved == plain else (plain, resolved)
+
+
+def _within(name: str, denied: str) -> bool:
+    if name == denied:
+        return True
+    prefix = denied if denied.endswith(os.sep) else denied + os.sep
+    return name.startswith(prefix)
+
+
+def _fold(text: str) -> str:
+    # abspath and realpath fold three or more leading slashes to one; exactly two they keep.
+    if text.startswith("//") and not text.startswith("///"):
+        return text[1:]
+    return text
+
+
+def _identity(path: str):
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return (info.st_dev, info.st_ino)
+
+
+def _same_file(resolved: str, entries) -> bool:
+    marks = set()
+    for denied in entries:
+        mark = _identity(denied)
+        if mark is not None:
+            marks.add(mark)
+    if not marks:
+        return False
+    probe = resolved
+    while True:
+        if _identity(probe) in marks:
             return True
-        prefix = denied if denied.endswith(os.sep) else denied + os.sep
-        if text.startswith(prefix):
-            return True
-    return False
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return False
+        probe = parent
 
 
 def _place(home: str, raw) -> str | None:

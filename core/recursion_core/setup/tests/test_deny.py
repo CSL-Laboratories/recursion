@@ -1,0 +1,128 @@
+"""The deny check answers the same however a denied file is spelled.
+
+Each case is a made-up sign-in file in a home this test made: the name with two leading
+slashes (as text and as bytes), a link to the file, a link to its folder with the file's name,
+the same two links when the file is not there, a hard link, and a home spelled with two
+leading slashes. The spellings denied before stay denied, a file that is not denied stays not
+denied, and the check opens no file.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+
+from recursion_core.setup import deny
+
+_OPENED: list = []
+_WATCHING: list = []
+
+
+def _remember_open(event, args):
+    if _WATCHING and event == "open" and args:
+        try:
+            _OPENED.append(args[0])
+        except Exception:
+            return
+
+
+sys.addaudithook(_remember_open)
+
+
+class DenySpellingTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = os.path.join(os.path.realpath(folder.name), "home")
+        os.mkdir(self.home, 0o700)
+        self.folder = os.path.join(self.home, ".claude")
+        os.mkdir(self.folder, 0o700)
+        self.secret = os.path.join(self.folder, ".credentials.json")
+        with open(self.secret, "w", encoding="utf-8") as handle:
+            handle.write("made up for this test")
+        self.assertIn(self.secret, deny.denied_paths(self.home))
+
+    def denied(self, path):
+        return deny.is_denied(path, self.home)
+
+    def test_two_leading_slashes_as_text(self):
+        path = "/" + self.secret
+        self.assertTrue(path.startswith("//") and not path.startswith("///"))
+        self.assertTrue(self.denied(path))
+
+    def test_two_leading_slashes_as_bytes(self):
+        self.assertTrue(self.denied(os.fsencode("/" + self.secret)))
+
+    def test_a_home_with_two_leading_slashes_names_the_same_entries(self):
+        entries = deny.denied_paths("/" + self.home)
+        self.assertEqual(entries, deny.denied_paths(self.home))
+        self.assertFalse(any(entry.startswith("//") for entry in entries), entries)
+        self.assertTrue(deny.is_denied(self.secret, "/" + self.home))
+
+    def test_a_link_to_the_file(self):
+        pointer = os.path.join(self.home, "pointer")
+        os.symlink(self.secret, pointer)
+        self.assertTrue(self.denied(pointer))
+
+    def test_a_link_to_its_folder_and_the_name(self):
+        door = os.path.join(self.home, "door")
+        os.symlink(self.folder, door)
+        self.assertTrue(self.denied(os.path.join(door, ".credentials.json")))
+
+    def test_a_link_to_the_file_when_the_file_is_not_there(self):
+        os.remove(self.secret)
+        pointer = os.path.join(self.home, "pointer")
+        os.symlink(self.secret, pointer)
+        self.assertTrue(self.denied(pointer))
+
+    def test_a_link_to_its_folder_when_the_file_is_not_there(self):
+        os.remove(self.secret)
+        door = os.path.join(self.home, "door")
+        os.symlink(self.folder, door)
+        self.assertTrue(self.denied(os.path.join(door, ".credentials.json")))
+
+    def test_a_hard_link_to_the_file(self):
+        twin = os.path.join(self.home, "twin")
+        os.link(self.secret, twin)
+        self.assertTrue(self.denied(twin))
+
+    def test_the_spellings_denied_before_stay_denied(self):
+        bare = self.secret.lstrip("/")
+        for path in ("///" + bare, self.secret + "/", self.folder + "/./.credentials.json",
+                     self.folder + "/../.claude/.credentials.json", self.folder + "//.credentials.json",
+                     os.path.relpath(self.secret), os.fsencode(self.secret), self.secret):
+            with self.subTest(path=path):
+                self.assertTrue(self.denied(path))
+
+    def test_a_file_that_is_not_denied_stays_not_denied(self):
+        notes = os.path.join(self.home, "notes.txt")
+        with open(notes, "w", encoding="utf-8") as handle:
+            handle.write("not a sign-in file")
+        pointer = os.path.join(self.home, "to-notes")
+        os.symlink(notes, pointer)
+        twin = os.path.join(self.home, "notes-twin")
+        os.link(notes, twin)
+        for path in (notes, "/" + notes, pointer, twin, self.secret + ".bak", self.folder + "-other",
+                     os.path.join(self.home, ".config", "systemd", "user", "recursion-daemon.service")):
+            with self.subTest(path=path):
+                self.assertFalse(self.denied(path))
+
+    def test_the_check_opens_no_file(self):
+        pointer = os.path.join(self.home, "pointer")
+        os.symlink(self.secret, pointer)
+        twin = os.path.join(self.home, "twin")
+        os.link(self.secret, twin)
+        before = len(_OPENED)
+        _WATCHING.append(True)
+        try:
+            for path in ("/" + self.secret, pointer, twin, self.secret, os.path.join(self.home, "absent")):
+                deny.is_denied(path, self.home)
+        finally:
+            _WATCHING.pop()
+        self.assertEqual(_OPENED[before:], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -501,7 +501,8 @@ class ApprovalQueue:
         return taken
 
     def wait(self, approval_id: str, timeout: float | None = None):
-        """The record once it is resolved, or ``None`` if ``timeout`` passed first or the id is unknown.
+        """The record once it is resolved, or ``None`` if ``timeout`` passed first, the id is unknown, or its row
+        could not be read once it was woken (the sweep set it aside).
 
         The waiter is registered BEFORE the record is read, so a resolution that commits in between still
         wakes it. A request made before a restart can be waited for too. The deadline is the worker's: a
@@ -532,8 +533,11 @@ class ApprovalQueue:
             return held
         if not done.wait(timeout):
             return None
-        with self._store.transaction() as tx:
-            return rows.load(tx, approval_id)
+        try:
+            with self._store.transaction() as tx:
+                return rows.load(tx, approval_id)
+        except ApprovalRefused:
+            return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
 
     def _resolved(self, record: dict, binding) -> None:
         """After the commit that resolved a request: wake its waiters (and those another queue on the same store
@@ -586,6 +590,8 @@ class ApprovalQueue:
                 except Exception as exc:  # noqa: BLE001 - tried again at the next turn; the others go on
                     log.error("approval %s could not be set aside (%s)", approval_id, type(exc).__name__)
                     failure = failure or exc
+                    continue
+                self._wake_waiters([approval_id])  # set aside, it is never resolved: its waiters are told now
                 continue
             except Exception as exc:  # noqa: BLE001 - one row's failure holds back no other deadline
                 log.error("approval %s could not be expired (%s)", approval_id, type(exc).__name__)

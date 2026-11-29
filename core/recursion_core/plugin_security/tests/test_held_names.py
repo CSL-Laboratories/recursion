@@ -28,6 +28,7 @@ TO_DAEMON = "call a plugin's host sends the daemon"
 TO_HOST = "call the daemon sends a plugin's host"
 MESSAGE = "message type"
 ORIGIN = "run origin"
+EVENT = "event type"
 PERMISSION = "permission"
 RUNTIME = "runtime"
 RECORD = "record kind"
@@ -67,6 +68,7 @@ HELD = (
     ("trigger", ORIGIN),
     ("agent", ORIGIN),
     ("packet", ORIGIN),
+    ("levers.changed", EVENT),
     ("schedule", PERMISSION),
     ("memory", PERMISSION),
     ("computer", PERMISSION),
@@ -148,6 +150,7 @@ def listed() -> dict:
                   getattr(hc, "RESERVED_DAEMON_CALL_NAMES", ())),
         MESSAGE: (tuple(r["name"] for r in reserved["message_types"]), hc.RESERVED_MESSAGE_TYPES),
         ORIGIN: (tuple(r["name"] for r in reserved["run_origin"]), hc.RESERVED_RUN_ORIGINS),
+        EVENT: (tuple(r["name"] for r in reserved.get("event_types", ())), getattr(hc, "RESERVED_EVENT_TYPES", ())),
         PERMISSION: (tuple(manifest_reserved("permission")), None),
         RUNTIME: (tuple(manifest_reserved("runtime")), None),
         RECORD: (tuple(manifest_reserved("record_kind")), None),
@@ -213,6 +216,11 @@ class UsedWhereItBelongs(unittest.TestCase):
                             hc.check_message({"type": name}, receiver=receiver)
                         self.assertEqual((caught.exception.code, caught.exception.detail),
                                          ("message_reserved", f"{name}: {WORDS}"))
+                elif kind == EVENT:
+                    self.assertIn(name, hc.RESERVED_EVENT_TYPES)
+                    self.assertIn("no field is made", host_schema()["x-reserved"]["event_types_about"])
+                    self.assertNotIn(name, set(hc.MESSAGE_TYPES) | set(hc.RESERVED_MESSAGE_TYPES) | set(hc.CALL_NAMES))
+                    self.assertRegex(name, r"^[a-z]+(\.[a-z_]+)?$")  # a subscription's form in api.v1.json
                 elif kind == ORIGIN:
                     self.assertIn(name, hc.RESERVED_RUN_ORIGINS)
                     self.assertIn("no field is made", host_schema()["x-reserved"]["run_origin_about"])
@@ -289,7 +297,7 @@ class DeclaredOrOfferedByAPlugin(unittest.TestCase):
                     manifest = json.loads((V1 / "manifest.v1.json").read_text(encoding="utf-8"))
                     self.assertNotIn("record_kinds", manifest["properties"], "a field declares record kinds now")
                 else:
-                    self.assertIn(kind, (MESSAGE, ORIGIN, FIELD))  # declared nowhere yet
+                    self.assertIn(kind, (MESSAGE, ORIGIN, EVENT, FIELD))  # declared nowhere yet
         host = hc.HostEnd({"registry": lambda: {"panels": []}, "surfaces": lambda: []})
         self.assertEqual(host.receive(call("registry"))["type"], "result", "a plugin offering no held name is refused")
 

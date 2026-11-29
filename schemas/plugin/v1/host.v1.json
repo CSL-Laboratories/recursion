@@ -62,6 +62,10 @@
       {"name": "admission.check", "about": "The daemon asks a plugin's admission check whether a run may start; the core's answer is the last."},
       {"name": "run.brief", "about": "At a run's start the daemon asks a plugin of model control for the run's start brief; the answer is bounded and labelled."}
     ],
+    "event_types": [
+      {"name": "levers.changed", "about": "Settings moved for a model, or the person's fixes, holds, switch or tiers changed: model control's one change event."}
+    ],
+    "event_types_about": "Event types held by name for later work, delivered once built with the existing subscribe permission. No message on this channel carries an event type yet, so no field is made for it: each type is held here by name, and its refusal is placed when a field carries it. This list is append-only, and reserved is not frozen.",
     "daemon_call_names_about": "Call names reserved for later work that the daemon is to send to a plugin's host, kept apart from call_names, whose names a host sends: here the core asks a plugin and the plugin answers by result or refusal. A host refuses each one 'call_reserved' with the words 'reserved; not available in this release' before any other check of the name, and nothing runs; at the daemon such a name is one it does not know. This list is append-only, and reserved is not frozen."
   },
   "x-inventory": {

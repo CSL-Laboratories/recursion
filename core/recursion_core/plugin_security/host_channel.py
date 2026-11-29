@@ -109,7 +109,7 @@ from .protocol import HOST
 
 __all__ = [
     "CALL_NAMES", "CHANNEL", "INVENTORY", "MAX_FRAME_BYTES", "MAX_LOAD_FRAME_BYTES", "MESSAGE_TYPES",
-    "RESERVED_CALL_NAMES", "RESERVED_DAEMON_CALL_NAMES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
+    "RESERVED_CALL_NAMES", "RESERVED_DAEMON_CALL_NAMES", "RESERVED_EVENT_TYPES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
     "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_message", "decode", "encode",
     "frame_limit", "refusal",
 ]
@@ -148,6 +148,9 @@ RESERVED_MESSAGE_TYPES = ("event", "guard", "surface.update")
 # Every held call name, whichever side is to send it: no plugin's functions may offer one (HostEnd).
 _HELD_CALL_NAMES = frozenset(RESERVED_CALL_NAMES + RESERVED_DAEMON_CALL_NAMES)
 RESERVED_RUN_ORIGINS = ("trigger", "agent", "packet")
+# Event types held by name (host.v1.json x-reserved.event_types): no message on this channel carries an event
+# type yet, so their refusal is placed when one does.
+RESERVED_EVENT_TYPES = ("levers.changed",)
 # Every function daemon/plugins.py calls on a plugin today, in the daemon's own process -> the message that
 # is to carry it once the daemon calls through this channel, and its call name. host.v1.json x-inventory.
 # At this head no end here sends these calls: the daemon's own call through the channel is later work.

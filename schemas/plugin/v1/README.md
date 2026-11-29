@@ -102,6 +102,7 @@ held name may be corrected until the first build that answers it.
 | `trigger` | run origin | `host.v1.json`, `x-reserved.run_origin` |
 | `agent` | run origin | `host.v1.json`, `x-reserved.run_origin` |
 | `packet` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `levers.changed` | event type | `host.v1.json`, `x-reserved.event_types` |
 | `schedule` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
 | `memory` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
 | `computer` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |

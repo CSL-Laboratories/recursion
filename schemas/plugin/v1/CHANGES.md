@@ -31,7 +31,9 @@ plugin's host, apart from `call_names`, whose names a host sends: `computer.snap
 does not know. The seam of model control and a plugin's private preferences are held the same way: the
 names a host sends grow by `levers.read`, `levers.move`, `levers.propose`, `levers.propose_rule`,
 `prefs.put` and `prefs.get`, and the names the daemon sends by `run.brief` (a run's start brief). The
-names held for the core are one table in `README.md`. What it breaks: a host that sent one
+names held for the core are one table in `README.md`. A new list, `x-reserved.event_types`, holds event
+types by name: `levers.changed`, model control's one change event; no message carries an event type yet,
+so it is held and not refused here. What it breaks: a host that sent one
 of these names got `call_unknown` and now gets `call_reserved`, and so does a daemon that sends a host one of
 the daemon's names; a plugin whose functions offer one is refused.
 

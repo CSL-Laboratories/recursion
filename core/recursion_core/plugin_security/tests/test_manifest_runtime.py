@@ -37,7 +37,8 @@ WASM_TEXT = "wasm-component/1 is reserved for a later release; this release runs
 UNKNOWN_TEXT = ("unknown runtime; this release accepts python-sandboxed/1, and python-inprocess/1 until 1.1.0 "
                 "with the finding runtime_inprocess_retiring; write python-sandboxed/1 as the manifest's runtime")
 RESERVED_PERMISSIONS = ("schedule", "memory", "computer")
-RESERVED_RECORD_KINDS = ("trigger.v1", "agent.v1", "memory.lesson.v1", "work.packet.v1", "node.v1")
+RESERVED_RECORD_KINDS = ("trigger.v1", "agent.v1", "memory.lesson.v1", "work.packet.v1", "node.v1",
+                         "session.v1", "routine.record.v1", "node.receipt.v1")
 NOT_FROZEN = "reserved is not frozen: a reserved name may be corrected until the first build that answers it"
 # Words that would say a list is closed. A later runtime, permission or record kind is an append.
 CLOSED_WORDS = ("the only runtime", "only python-inprocess/1 is defined", "only python-sandboxed/1 is defined",
@@ -163,7 +164,7 @@ class ReservedPermissions(unittest.TestCase):
 
 
 class ReservedRecordKinds(unittest.TestCase):
-    def test_the_schema_holds_the_five_record_kinds_with_a_sentence_each(self) -> None:
+    def test_the_schema_holds_the_eight_record_kinds_with_a_sentence_each(self) -> None:
         # The manifest has no field that declares record kinds, so the names are held in the reserved
         # list and no field is invented for them.
         reserved = _reserved("record_kind")

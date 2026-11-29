@@ -99,7 +99,10 @@
             "agent.v1": {"description": "A persistent agent: its name, its instructions and what it may do."},
             "memory.lesson.v1": {"description": "One lesson a persistent agent keeps between runs."},
             "work.packet.v1": {"description": "A unit of work handed from one node to another."},
-            "node.v1": {"description": "A machine that takes part in running work."}
+            "node.v1": {"description": "A machine that takes part in running work."},
+            "session.v1": {"description": "A session a plugin keeps for the runs it asks for: what a run.request continues."},
+            "routine.record.v1": {"description": "The person's routine record: what a routine may start."},
+            "node.receipt.v1": {"description": "What one machine reported for one run's Stop: confirmed with what it observed, pending, or not reached."}
           }
         }
       }

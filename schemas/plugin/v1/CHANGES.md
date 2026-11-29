@@ -4,6 +4,15 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `manifest.v1.json` stays `1.0-draft.2` (2026-11-28)
+
+Names only, under the same draft number: three record kinds join the held record kinds, appended in this
+order: `session.v1` (a session a plugin keeps for the runs it asks for), `routine.record.v1` (the person's
+routine record: what a routine may start) and `node.receipt.v1` (what one machine reported for one run's
+Stop). The five held before keep their words. No field declares record kinds yet, so a validator answers
+every manifest as before and nothing is refused for these names here; they are held so that no plugin
+claims one first. What it breaks: nothing a validator or the parser answers.
+
 ## `host.v1.json` is `1.0-draft.6` (2026-11-28)
 
 Names only: no message, field or code changed. The draft numbers 4 and 5 are each written already in another

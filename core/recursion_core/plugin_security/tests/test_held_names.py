@@ -69,11 +69,23 @@ HELD = (
     ("memory.lesson.v1", RECORD),
     ("work.packet.v1", RECORD),
     ("node.v1", RECORD),
+    ("session.v1", RECORD),
+    ("routine.record.v1", RECORD),
+    ("node.receipt.v1", RECORD),
 )
 # What each list held before this change: the new names come after these, in the table's order.
 HELD_BEFORE = {
     TO_DAEMON: ("run.request", "computer.open", "computer.act", "computer.observe", "computer.close",
                 "net.request", "net.connect"),
+    RECORD: ("trigger.v1", "agent.v1", "memory.lesson.v1", "work.packet.v1", "node.v1"),
+}
+# The words each record kind held before keeps, word for word.
+RECORD_WORDS_BEFORE = {
+    "trigger.v1": "What starts a scheduled or event-driven run.",
+    "agent.v1": "A persistent agent: its name, its instructions and what it may do.",
+    "memory.lesson.v1": "One lesson a persistent agent keeps between runs.",
+    "work.packet.v1": "A unit of work handed from one node to another.",
+    "node.v1": "A machine that takes part in running work.",
 }
 WORDS = hc.RESERVED_TEXT
 
@@ -162,6 +174,14 @@ class OneTable(unittest.TestCase):
         self.assertEqual(len(rows), len(HELD))
         self.assertEqual([(name, kind) for name, kind, _ in rows], list(HELD))
         self.assertIn(WORDS, section)
+
+
+class RecordKinds(unittest.TestCase):
+    def test_the_new_record_kinds_follow_the_five_whose_words_stay(self):
+        kinds = manifest_reserved("record_kind")
+        self.assertEqual(tuple(kinds)[5:], ("session.v1", "routine.record.v1", "node.receipt.v1"))
+        for name, words in RECORD_WORDS_BEFORE.items():
+            self.assertEqual(kinds[name], {"description": words})
 
 
 class UsedWhereItBelongs(unittest.TestCase):

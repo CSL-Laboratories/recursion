@@ -232,6 +232,10 @@ STRICT_AREAS: tuple[StrictArea, ...] = (
     StrictArea(
         "a run's unit under the real service manager",
         ("core/recursion_core/daemon/tests/test_adv1_real_manager.py",),
+        (
+            ("win32", "a run's unit needs Linux and a running systemd --user manager: its tests skip here"),
+            ("darwin", "a run's unit needs Linux and a running systemd --user manager: its tests skip here"),
+        ),
     ),
 )
 
@@ -546,6 +550,29 @@ def strict_area_files(
     }
 
 
+def strict_table_refusals(areas: tuple[StrictArea, ...] | None = None) -> dict[str, str]:
+    """Map each area whose skip marks the gate refuses to the words that say why.
+
+    An area marked as expected to skip on a system other than Linux has its proofs run
+    on Linux only. A mark that would also excuse it on Linux is refused with the table,
+    and none of that area's marks excuses a skip.
+    """
+    areas = STRICT_AREAS if areas is None else areas
+    refused: dict[str, str] = {}
+    for area in areas:
+        systems = [platform for platform, _ in area.expected_skip]
+        linux = [platform for platform in systems if platform.startswith("linux")]
+        others = [platform for platform in systems if not platform.startswith("linux")]
+        if linux and others:
+            refused[area.name] = (
+                f"STRICT_AREAS in tools/ci_gate.py is refused: area '{area.name}' is marked as expected "
+                f"to skip on {', '.join(others)}, so its proofs run on Linux only, and it is marked to "
+                f"skip on {', '.join(linux)} too. Remove the mark for {', '.join(linux)}: a skip on "
+                "Linux is never excused for an area that runs only there."
+            )
+    return refused
+
+
 def check_strict_areas(
     tests: list[str],
     counts: dict[str, FileCounts],
@@ -556,7 +583,8 @@ def check_strict_areas(
     """Return (failures, report lines) of the STRICT area check after the suite."""
     areas = STRICT_AREAS if areas is None else areas
     platform = sys.platform if platform is None else platform
-    failures: list[str] = []
+    refused = strict_table_refusals(areas)
+    failures: list[str] = list(refused.values())
     report: list[str] = []
     files_by_area = strict_area_files(tests, areas)
     for area in areas:
@@ -594,7 +622,7 @@ def check_strict_areas(
             f"{counts[path].first_skip_reason or 'none given'}"
             for path in files
         )
-        expected = dict(area.expected_skip).get(platform)
+        expected = None if area.name in refused else dict(area.expected_skip).get(platform)
         if expected:
             report.append(
                 f"STRICT area '{area.name}' skipped whole on {platform}, as STRICT_AREAS "

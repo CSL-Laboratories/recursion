@@ -1503,6 +1503,9 @@ class StrictAreaTests(unittest.TestCase):
         ),
     }
 
+    # The systems where an area of MORE_STRICT_KINDS may skip whole; an area not named here may skip nowhere.
+    MORE_STRICT_SKIPS = {"a run's unit under the real service manager": ("win32", "darwin")}
+
     def test_k2_the_plugin_host_the_control_door_stop_under_load_and_the_real_manager_are_areas(self) -> None:
         by_area = ci_gate.strict_area_files(ci_gate.assert_tests_accounted())
         for name, paths in self.MORE_STRICT_KINDS.items():
@@ -1510,7 +1513,9 @@ class StrictAreaTests(unittest.TestCase):
                 self.assertIn(name, by_area)
                 self.assertEqual(sorted(by_area[name]), list(paths))
                 area = next(area for area in ci_gate.STRICT_AREAS if area.name == name)
-                self.assertEqual(area.expected_skip, ())
+                self.assertEqual(
+                    tuple(platform for platform, _ in area.expected_skip), self.MORE_STRICT_SKIPS.get(name, ())
+                )
 
     # Every area of the table with its prefixes and the platforms where it may skip whole:
     # an area, a prefix or a mark leaves the table only with an edit of this list too.
@@ -1580,7 +1585,7 @@ class StrictAreaTests(unittest.TestCase):
         "Stop under a flood of output": (("core/recursion_core/tui/tests/test_stop_load.py",), ()),
         "a run's unit under the real service manager": (
             ("core/recursion_core/daemon/tests/test_adv1_real_manager.py",),
-            (),
+            ("win32", "darwin"),
         ),
     }
 
@@ -1593,6 +1598,85 @@ class StrictAreaTests(unittest.TestCase):
         for name, pinned in self.WHOLE_TABLE.items():
             with self.subTest(area=name):
                 self.assertEqual(table[name], pinned)
+
+    REAL_MANAGER = "a run's unit under the real service manager"
+    REAL_MANAGER_FILE = "core/recursion_core/daemon/tests/test_adv1_real_manager.py"
+
+    def all_skipped(self, *paths: str) -> dict:
+        return {
+            path: ci_gate.FileCounts(
+                collected=4, run=4, skipped=4, skipped_run=4,
+                first_skip_reason="needs a running systemd --user manager",
+            )
+            for path in paths
+        }
+
+    def test_l1_the_real_manager_area_is_excused_on_windows_and_macos_and_judged_on_linux(self) -> None:
+        area = next(area for area in ci_gate.STRICT_AREAS if area.name == self.REAL_MANAGER)
+        counts = self.all_skipped(self.REAL_MANAGER_FILE)
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform=platform):
+                failures, report = ci_gate.check_strict_areas(
+                    [self.REAL_MANAGER_FILE], counts, platform=platform, areas=(area,)
+                )
+                self.assertEqual(failures, [])
+                self.assertEqual(len(report), 1, report)
+                self.assertTrue(
+                    report[0].startswith(
+                        f"STRICT area '{self.REAL_MANAGER}' skipped whole on {platform}, as STRICT_AREAS "
+                        "expects there: a run's unit needs Linux and a running systemd --user manager"
+                    ),
+                    report[0],
+                )
+        failures, report = ci_gate.check_strict_areas(
+            [self.REAL_MANAGER_FILE], counts, platform="linux", areas=(area,)
+        )
+        self.assertEqual(report, [])
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith(f"STRICT area '{self.REAL_MANAGER}' ran no test on linux"), failures[0])
+
+    def test_l1_a_linux_mark_on_an_area_marked_for_another_system_refuses_the_table(self) -> None:
+        areas = (
+            ci_gate_area(
+                "area 892",
+                (self.AREA_FILE,),
+                (("win32", "needs Linux"), ("darwin", "needs Linux"), ("linux", "a mark that may never excuse")),
+            ),
+        )
+        counts = self.all_skipped(self.AREA_FILE)
+        for platform in ("linux", "win32", "darwin"):
+            with self.subTest(platform=platform):
+                failures, report = ci_gate.check_strict_areas(
+                    [self.AREA_FILE], counts, platform=platform, areas=areas
+                )
+                self.assertTrue(failures, report)
+                self.assertTrue(
+                    failures[0].startswith(
+                        "STRICT_AREAS in tools/ci_gate.py is refused: area 'area 892' is marked as expected "
+                        "to skip on win32, darwin, so its proofs run on Linux only, and it is marked to skip on "
+                        "linux too."
+                    ),
+                    failures[0],
+                )
+                self.assertFalse([line for line in report if "skipped whole" in line], report)
+
+    def test_l1_the_table_as_shipped_is_not_refused(self) -> None:
+        self.assertEqual(ci_gate.strict_table_refusals(), {})
+        self.assertEqual(ci_gate.strict_table_refusals(ci_gate.STRICT_AREAS), {})
+
+    def test_l1_an_area_after_an_area_expected_to_skip_is_still_judged(self) -> None:
+        second = "core/area_893/tests/test_unmarked.py"
+        areas = (
+            ci_gate_area("area 892", (self.AREA_FILE,), (("win32", "needs Linux"),)),
+            ci_gate_area("area 893", (second,), ()),
+        )
+        failures, report = ci_gate.check_strict_areas(
+            [self.AREA_FILE, second], self.all_skipped(self.AREA_FILE, second), platform="win32", areas=areas
+        )
+        self.assertEqual(len(report), 1, report)
+        self.assertTrue(report[0].startswith("STRICT area 'area 892' skipped whole on win32"), report[0])
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith("STRICT area 'area 893' ran no test on win32"), failures[0])
 
 
 def ci_gate_area(name, prefixes, expected_skip):

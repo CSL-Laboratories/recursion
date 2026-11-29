@@ -31,6 +31,16 @@ READER_WAIT_S = 0.05
 # processor busy; on Linux poll waits at least one millisecond for any wait above 0, and a
 # platform that waits with select may not.
 READER_WAIT_FLOOR_S = 0.001
+# The most bytes the reader keeps before the ready line is seen, its newline included (a first
+# value, a guess, not a measured budget: one default read of the host's output, far above the 6
+# bytes the built-in host prints). A host that writes this many bytes with no newline is said to
+# have a start line longer than the bound and none of its bytes are kept after that. The floor
+# is the one byte of a lone newline, which is a ready line. The ceiling keeps what the reader
+# holds before the ready line (the gathered line, its one copy handed to the main path and one
+# read) to about 3 MiB.
+READY_LINE_MAX_BYTES = 65536
+READY_LINE_MAX_FLOOR_BYTES = 1
+READY_LINE_MAX_CEILING_BYTES = 1024 * 1024
 
 
 def builtin_command() -> list[str]:
@@ -153,8 +163,9 @@ def _type_cause(name: str, value, *, count: bool = False) -> str | None:
     Only type(value) is read, and it is compared by identity with float and int, so no method
     of the value or of its type runs here: no conversion, comparison, hash, repr, str, format or
     attribute of the type. A bool, a subclass of float or of int, a Decimal, a Fraction and every
-    other type are refused, so no code of the caller's runs in the tool for the six numeric
-    figures (runs, idle_s, ready_timeout_s, drain_chunk_bytes, reader_join_s and reader_wait_s).
+    other type are refused, so no code of the caller's runs in the tool for the seven numeric
+    figures (runs, idle_s, ready_timeout_s, drain_chunk_bytes, ready_line_max_bytes,
+    reader_join_s and reader_wait_s).
     command and proc_root are the caller's own values and are used as given. A count
     (count=True) must be an int exactly.
     """
@@ -207,8 +218,9 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
     only when its type is exactly float or exactly int (_type_cause). That is decided by
     type(value) alone and before anything else, so no method of a given wait or of its type is
     ever called and no code of the caller's runs in the tool for the two waits (check_figures
-    does the same for the other four numeric figures: runs, idle_s, ready_timeout_s and
-    drain_chunk_bytes; command and proc_root are the caller's own values and are used as
+    does the same for the other five numeric figures: runs, idle_s, ready_timeout_s,
+    drain_chunk_bytes and ready_line_max_bytes; command and proc_root are the caller's own
+    values and are used as
     given): a bool, a subclass of float or of int, a Decimal, a Fraction and every other type
     are refused, and a caller with another number type turns it into a float before the call.
     The rules then judge the two exact values with
@@ -273,14 +285,17 @@ def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
 
 def check_figures(
     *, idle_s, ready_timeout_s, drain_chunk_bytes, reader_join_s, reader_wait_s, runs=1,
+    ready_line_max_bytes=READY_LINE_MAX_BYTES,
 ) -> tuple[float, float]:
     """Judge every numeric figure of a measurement before anything is started.
 
     The figures are runs (measure_runs; measure_once measures once), idle_s, ready_timeout_s,
-    drain_chunk_bytes, reader_join_s and reader_wait_s. Each is first judged by its exact type
-    alone (_type_cause: the two counts, runs and drain_chunk_bytes, an int exactly; the others a
-    float or an int exactly), so no method of a given value or of its type is called; then by
-    the interpreter's own comparisons: runs and drain_chunk_bytes not below 1; idle_s finite and
+    drain_chunk_bytes, ready_line_max_bytes, reader_join_s and reader_wait_s. Each is first
+    judged by its exact type alone (_type_cause: the three counts, runs, drain_chunk_bytes and
+    ready_line_max_bytes, an int exactly; the others a float or an int exactly), so no method of
+    a given value or of its type is called; then by the interpreter's own comparisons: runs and
+    drain_chunk_bytes not below 1; ready_line_max_bytes not below READY_LINE_MAX_FLOOR_BYTES and
+    not above READY_LINE_MAX_CEILING_BYTES (both read each time the check runs); idle_s finite and
     not below 0; ready_timeout_s finite, above 0 and not above threading.TIMEOUT_MAX; the two
     waits as check_reader_waits says. The first figure that does not fit is refused with
     ValueError naming it, its value only when its type is one taken (_said), the cause, that
@@ -337,8 +352,30 @@ def check_figures(
             f"Pass measure_once or measure_runs a drain_chunk_bytes of 1 or more (the default "
             f"is {DRAIN_CHUNK_BYTES}).", True,
         )
+    floor_bytes = READY_LINE_MAX_FLOOR_BYTES
+    ceiling_bytes = READY_LINE_MAX_CEILING_BYTES
+    cause = _type_cause("ready_line_max_bytes", ready_line_max_bytes, count=True)
+    if cause is None and ready_line_max_bytes < floor_bytes:
+        cause = (
+            f"ready_line_max_bytes is below {floor_bytes} (READY_LINE_MAX_FLOOR_BYTES), so not "
+            "even a lone newline could be taken as a ready line."
+        )
+    elif cause is None and ready_line_max_bytes > ceiling_bytes:
+        cause = (
+            f"ready_line_max_bytes is above {ceiling_bytes} (READY_LINE_MAX_CEILING_BYTES), the "
+            "most the reader may keep of the host's output before its ready line."
+        )
+    if cause:
+        refuse(
+            "ready_line_max_bytes", ready_line_max_bytes, "bytes", cause,
+            f"Pass measure_once or measure_runs a ready_line_max_bytes from {floor_bytes} to "
+            f"{ceiling_bytes} (the default is {READY_LINE_MAX_BYTES}).", True,
+        )
     return check_reader_waits(reader_join_s, reader_wait_s)
 
+
+# What the reader hands the main path when ready_line_max_bytes bytes came with no newline.
+_LINE_TOO_LONG = object()
 
 _PATH_TYPE = type(Path())  # the concrete path type Path() makes here (PosixPath on Linux)
 
@@ -379,17 +416,20 @@ def measure_once(
     command: list[str], *, idle_s: float = 2.0, proc_root: str | Path = "/proc",
     ready_timeout_s: float = READY_TIMEOUT_S, drain_chunk_bytes: int = DRAIN_CHUNK_BYTES,
     reader_join_s: float = READER_JOIN_S, reader_wait_s: float = READER_WAIT_S,
+    ready_line_max_bytes: int = READY_LINE_MAX_BYTES,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
-    # Every numeric figure (idle_s, ready_timeout_s, drain_chunk_bytes, reader_join_s and
-    # reader_wait_s; measure_runs also judges runs) is judged before anything is started, its
-    # exact type first, so no code of the caller's runs here for those six figures; from here
+    # Every numeric figure (idle_s, ready_timeout_s, drain_chunk_bytes, ready_line_max_bytes,
+    # reader_join_s and reader_wait_s; measure_runs also judges runs) is judged before anything
+    # is started, its exact type first, so no code of the caller's runs here for those seven
+    # figures; from here
     # on the two waits are the plain floats the check hands back and the other figures are
     # exact floats or ints as given. command and proc_root are the caller's own values and are
     # used as given; proc_root is first judged by check_proc_root, before anything is started.
     reader_join_s, reader_wait_s = check_figures(
         idle_s=idle_s, ready_timeout_s=ready_timeout_s, drain_chunk_bytes=drain_chunk_bytes,
         reader_join_s=reader_join_s, reader_wait_s=reader_wait_s,
+        ready_line_max_bytes=ready_line_max_bytes,
     )
     proc_root = check_proc_root(proc_root)
     started = time.monotonic()
@@ -427,8 +467,16 @@ def measure_once(
     def read_ready() -> None:
         pending = bytearray()  # the ready line while it is gathered, never a byte after it
         while True:
+            # Before the ready line no read asks for more than the room left under
+            # ready_line_max_bytes, so pending never holds more than that many bytes.
+            room = ready_line_max_bytes - len(pending)
+            if room <= 0:  # the bound is full and no newline came
+                del pending
+                ready_lines.put((_LINE_TOO_LONG, time.monotonic()))
+                drain_output(output, drain_chunk_bytes, stop.is_set)
+                return
             try:
-                chunk = output.read1(drain_chunk_bytes)
+                chunk = output.read1(min(drain_chunk_bytes, room))
             except Exception as exc:  # surfaced as data, never as a failing measurement
                 ready_lines.put((exc, time.monotonic()))
                 return
@@ -461,6 +509,13 @@ def measure_once(
             return None, None, None, f"no ready line within {ready_timeout_s:g} seconds"
         if isinstance(line, Exception):
             return None, None, None, f"cannot read ready line: {line}"
+        if line is _LINE_TOO_LONG:
+            return None, None, None, (
+                f"child wrote {ready_line_max_bytes} bytes with no newline, so its start line is "
+                f"longer than the bound of {ready_line_max_bytes} bytes (ready_line_max_bytes); "
+                "not a ready line, and no more of it was kept. Pass a larger ready_line_max_bytes, "
+                f"up to {READY_LINE_MAX_CEILING_BYTES}, if the host's ready line is that long."
+            )
         if not line:
             return None, None, None, "child exited before printing a ready line"
         if not line.endswith(b"\n"):
@@ -493,20 +548,20 @@ def measure_runs(
     command: list[str], *, runs: int = 5, idle_s: float = 2.0,
     proc_root: str | Path = "/proc", ready_timeout_s: float = READY_TIMEOUT_S,
     drain_chunk_bytes: int = DRAIN_CHUNK_BYTES, reader_join_s: float = READER_JOIN_S,
-    reader_wait_s: float = READER_WAIT_S,
+    reader_wait_s: float = READER_WAIT_S, ready_line_max_bytes: int = READY_LINE_MAX_BYTES,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
     """Measure sequential child processes."""
     reader_join_s, reader_wait_s = check_figures(
         runs=runs, idle_s=idle_s, ready_timeout_s=ready_timeout_s,
         drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
-        reader_wait_s=reader_wait_s,
+        reader_wait_s=reader_wait_s, ready_line_max_bytes=ready_line_max_bytes,
     )
     proc_root = check_proc_root(proc_root)
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,
             drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
-            reader_wait_s=reader_wait_s,
+            reader_wait_s=reader_wait_s, ready_line_max_bytes=ready_line_max_bytes,
         )
         for _ in range(runs)
     ]
@@ -547,6 +602,7 @@ def main(argv: list[str] | None = None, *, proc_root: str | Path = "/proc") -> i
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--idle-s", type=float, default=2.0)
     parser.add_argument("--ready-timeout-s", type=float, default=READY_TIMEOUT_S)
+    parser.add_argument("--ready-line-max-bytes", type=int, default=READY_LINE_MAX_BYTES)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.runs < 1:
@@ -555,11 +611,17 @@ def main(argv: list[str] | None = None, *, proc_root: str | Path = "/proc") -> i
         parser.error("--idle-s must be finite and non-negative")
     if not math.isfinite(args.ready_timeout_s) or args.ready_timeout_s <= 0:
         parser.error("--ready-timeout-s must be finite and positive")
+    if not READY_LINE_MAX_FLOOR_BYTES <= args.ready_line_max_bytes <= READY_LINE_MAX_CEILING_BYTES:
+        parser.error(
+            f"--ready-line-max-bytes must be from {READY_LINE_MAX_FLOOR_BYTES} to "
+            f"{READY_LINE_MAX_CEILING_BYTES}: the most bytes kept of the host's output before "
+            f"its ready line (the default is {READY_LINE_MAX_BYTES})"
+        )
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
     command = command or builtin_command()
     results = measure_runs(
         command, runs=args.runs, idle_s=args.idle_s, proc_root=proc_root,
-        ready_timeout_s=args.ready_timeout_s,
+        ready_timeout_s=args.ready_timeout_s, ready_line_max_bytes=args.ready_line_max_bytes,
     )
     for row in result_rows(results, command):
         print(json.dumps(row, separators=(",", ":")))

@@ -1416,5 +1416,121 @@ class NothingIsLeftTests(unittest.TestCase):
         self.assertEqual(cells, 3 * len(COUNT_TABLE))
 
 
+class ReadyLineBoundTests(unittest.TestCase):
+    """What the reader keeps of the host's output before its ready line is seen."""
+
+    # Named figures of these tests (a guess each, chosen far from the figures they judge).
+    WRITTEN_BYTES = 32 * 1024 * 1024  # what the stand-in host writes with no newline
+    SLACK_BYTES = 1024 * 1024  # what a run allocates besides the bytes it reads
+    WAIT_S = 3.0  # the ready timeout of these runs
+
+    def bound(self) -> int:
+        # The shipped first value of the setting; where the tool has no such setting, the same
+        # figure, so the peak below is judged against the bound the setting ships with.
+        return getattr(host_measure, "READY_LINE_MAX_BYTES", 65536)
+
+    def test_the_peak_before_a_newline_stays_under_a_figure_of_the_bound(self) -> None:
+        # Measured with tracemalloc in this process, as the drain's peak test does: every byte
+        # the reader keeps in any form raises the traced peak. The host writes WRITTEN_BYTES
+        # with no newline and keeps running. The reader may hold the gathered line, its one copy
+        # handed to the main path and one read, each at most the bound.
+        bound = self.bound()
+        command = host_program(f"put({self.WRITTEN_BYTES})\ntime.sleep(60)\n")
+        tracemalloc.start()
+        try:
+            base, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            result = host_measure.measure_once(command, idle_s=0, ready_timeout_s=self.WAIT_S)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        print(f"ready-line bound {bound} bytes: {self.WRITTEN_BYTES >> 20} MiB with no newline, "
+              f"traced peak {(peak - base) / 1024:.0f} KiB", file=sys.stderr)
+        self.assertLess(peak - base, 3 * bound + self.SLACK_BYTES)
+        self.assertEqual(result[:3], (None, None, None))
+        self.assertIn("start line is longer than the bound", result[3])
+        self.assertIn(f"of {bound} bytes (ready_line_max_bytes)", result[3])
+
+    def test_the_bound_still_tells_nothing_a_fragment_and_a_first_line_apart(self) -> None:
+        cases = (
+            # (bound, what the host writes, then ends (True) or keeps running, words or None)
+            (8, b"1234567\n", False, None),
+            (8, b"12345678\n", False, "start line is longer than the bound of 8 bytes"),
+            (8, b"12345678", True, "start line is longer than the bound of 8 bytes"),
+            (8, b"123", True, "unterminated fragment, not a ready line"),
+            (8, b"", True, "child exited before printing a ready line"),
+            (1, b"\n", False, None),
+            (1, b"r\n", False, "start line is longer than the bound of 1 bytes"),
+        )
+        for bound, written, ends, words in cases:
+            with self.subTest(bound=bound, written=written, ends=ends):
+                body = f"os.write(1, {written!r})\n" + ("" if ends else "time.sleep(60)\n")
+                result = host_measure.measure_once(
+                    host_program(body), idle_s=0, ready_timeout_s=10, ready_line_max_bytes=bound,
+                )
+                if words is None:
+                    self.assertIsNone(result[3])
+                    self.assertIsNotNone(result[0])
+                else:
+                    self.assertEqual(result[:3], (None, None, None))
+                    self.assertIn(words, result[3])
+
+    def test_the_setting_is_judged_before_anything_starts(self) -> None:
+        floor = host_measure.READY_LINE_MAX_FLOOR_BYTES
+        ceiling = host_measure.READY_LINE_MAX_CEILING_BYTES
+        self.assertEqual((host_measure.READY_LINE_MAX_BYTES, floor, ceiling), (65536, 1, 1048576))
+        refused = (
+            (floor - 1, "is below 1 (READY_LINE_MAX_FLOOR_BYTES)"),
+            (ceiling + 1, "is above 1048576 (READY_LINE_MAX_CEILING_BYTES)"),
+            (True, "must be an int exactly"),
+            (PlainSubInt(8), "must be an int exactly"),
+            (8.0, "must be an int exactly"),
+            ("8", "must be an int exactly"),
+        )
+        never = mock.Mock(side_effect=AssertionError("a host was started"))
+        with mock.patch.object(host_measure, "start_host", never):
+            for value, words in refused:
+                for entry in (host_measure.measure_once, host_measure.measure_runs):
+                    with self.subTest(value=value, entry=entry.__name__):
+                        with self.assertRaises(ValueError) as caught:
+                            entry([sys.executable], idle_s=0, ready_line_max_bytes=value)
+                        said = str(caught.exception)
+                        self.assertIn("ready_line_max_bytes", said)
+                        self.assertIn(words, said)
+                        self.assertIn("Nothing was started.", said)
+                        self.assertIn("from 1 to 1048576 (the default is 65536)", said)
+        never.assert_not_called()
+        for value in (floor, ceiling):
+            self.assertEqual(host_measure.check_figures(
+                idle_s=0, ready_timeout_s=1, drain_chunk_bytes=1, reader_join_s=0.5,
+                reader_wait_s=0.05, ready_line_max_bytes=value,
+            ), (0.5, 0.05))
+
+    def test_the_command_line_takes_the_setting_and_refuses_it_out_of_range(self) -> None:
+        for value in ("0", "1048577"):
+            with self.subTest(value=value):
+                words = io.StringIO()
+                with contextlib.redirect_stderr(words), self.assertRaises(SystemExit) as caught:
+                    host_measure.main(["--runs", "1", "--ready-line-max-bytes", value])
+                self.assertEqual(caught.exception.code, 2)
+                self.assertIn("--ready-line-max-bytes must be from 1 to 1048576", words.getvalue())
+        printed = io.StringIO()
+        host = host_program("os.write(1, b'ready\\n')\ntime.sleep(60)\n")
+        with contextlib.redirect_stdout(printed):
+            code = host_measure.main(
+                ["--runs", "1", "--idle-s", "0", "--ready-line-max-bytes", "4", "--", *host],
+                proc_root=self.proc_root(),
+            )
+        self.assertEqual(code, 0)
+        rows = {row["name"]: row for row in map(json.loads, printed.getvalue().splitlines())}
+        self.assertEqual(rows["host_start_ms"]["status"], "unavailable")
+        self.assertIn("longer than the bound of 4 bytes", rows["host_start_ms"]["detail"])
+
+    def proc_root(self) -> str:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        return temporary.name
+
+
 if __name__ == "__main__":
     unittest.main()

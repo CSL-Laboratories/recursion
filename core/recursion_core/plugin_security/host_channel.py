@@ -89,6 +89,27 @@ later work):
   pass it with a refusal (``call_failed``), each saying it is too large to send.
 * ``refusal`` reads the id of a message only when every field name of it is plain text; a message
   refused for its field names is not read at all, so no caller's code runs in a refusal at either end.
+* Naming what a plugin handed back: ``call_failed`` names the type of a plugin's value or exception by the
+  type's own name as the interpreter keeps it (``type.__name__``'s own slot), never through the class or its
+  metaclass; where that name is empty or holds a character that is not printed (a line break, a control
+  character), the words say "a value of an unnamed type". Nothing of a plugin's value or of its type is called
+  to name it: no ``repr``, ``str`` or format of it, no attribute a class can define. A value is first copied into
+  plain values (``str``, ``int``, ``float``, ``True``, ``False``, ``None``, ``list`` and ``dict`` with text keys),
+  and only that copy is written as JSON, so the writer's own words about a value (a key named by its ``repr`` in
+  a note, a float in its message) never run a plugin's code. What of a plugin's value can run while it is
+  copied is a ``dict`` subclass's own code, and only this, inside the handler's guard: the lookup of its
+  ``items`` attribute (a ``__getattribute__`` or ``__getattr__`` its class defines, or a descriptor that lookup
+  finds) and the ``items`` it finds, once; then the ``__iter__`` of what ``items`` returns, once (where that
+  defines no ``__iter__``, its ``__getitem__``, once for each pair and once more), and the ``__next__`` of the
+  iterator that ``__iter__`` returns, at most once for each pair and once at the end; and, when the copy lets
+  them go, the finalizer (``__del__``) of what ``items`` returned, of its iterator and of each pair, and the
+  rest of the code (a ``finally``) of a generator ``items`` returned that the copy stops early, as when the
+  writer let them go; a ``list`` or ``tuple`` subclass is read by the interpreter's own iterator of ``list`` or
+  ``tuple`` (no ``__iter__``, ``__len__`` or ``__getitem__`` of it runs), a subclass of ``str``, ``int`` or
+  ``float`` by its base type's own code, a pair that ``items`` yields by ``tuple``'s own code, and no
+  ``__len__``, ``__length_hint__``, ``__contains__``, ``__bool__``, ``__eq__``, ``__hash__``, ``__repr__``,
+  ``__str__`` or ``__format__`` of a value or of what its ``items`` returns runs. A value nested deeper than
+  the writer follows is "a value nested too deep", the same words on every interpreter.
 """
 
 from __future__ import annotations
@@ -96,6 +117,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import re
 import sys
 import threading
@@ -433,48 +455,179 @@ def refusal(message: object, exc: ChannelRefusal) -> dict:
     return {"type": "refusal", "id": _id_of(message), "code": exc.code, "detail": exc.detail[:1000]}
 
 
-class _NotJSON(TypeError):
-    """Raised by ``_as_json``'s own ``default`` only: the encoder met a value JSON has no form for."""
+# The type's own name as the interpreter keeps it (the descriptor of ``type.__name__`` itself), and an exception's
+# own arguments (that of ``BaseException.args``): reading either runs no code of a class or of its metaclass.
+_SLOT_NAME = type.__dict__["__name__"].__get__
+_ARGS = BaseException.__dict__["args"].__get__
+_UNNAMED = "a value of an unnamed type"
+_KEY_NOT_TEXT = "dict (a key that is not text, a number, true, false or null)"
+_HOLDS_ITSELF = "a value that holds itself"
+_NOT_FINITE = "float (NaN or infinity)"
+_NESTED = "a value nested too deep"
+_OPEN = object()  # _plain_copy's mark for a container whose copy is still being made
+
+
+def _type_name(kind: type) -> str:
+    """The name of the type ``kind`` for a person's words: the type's own name as the interpreter keeps it, never
+    read through the class or its metaclass (no ``__name__`` a metaclass defines runs, nor any other code of the
+    class). A name set as a subclass of text is read as its text by ``str`` itself. A name that is empty or holds a
+    character that is not printed (a line break, a control character) is not shown: the words are then
+    ``a value of an unnamed type``."""
+    name = _SLOT_NAME(kind)
+    if type(name) is not str:
+        name = str.__str__(name)
+    return name if name and name.isprintable() else _UNNAMED
+
+
+def _int_too_long() -> str:
+    return (f"int (more than {sys.get_int_max_str_digits()} digits, the most this interpreter writes as text; "
+            "send it as text of your own making)")
+
+
+def _plain_key(key: object) -> tuple[str | None, str | None]:
+    """A dict key as the JSON writer writes it, as exact text: ``(None, text)``, or ``(what cannot be written,
+    None)``. Each kind is read by its own type's code (``str``, ``int``, ``float``), never by the key's."""
+    kind = type(key)
+    if kind is str:
+        return None, key
+    if key is True or key is False or key is None:
+        return None, "true" if key is True else "false" if key is False else "null"
+    if issubclass(kind, str):
+        return None, str.__str__(key)
+    if issubclass(kind, float):
+        number = float.__float__(key)
+        return (None, float.__repr__(number)) if math.isfinite(number) else (_NOT_FINITE, None)
+    if issubclass(kind, int):
+        try:
+            return None, int.__repr__(int.__int__(key))
+        except ValueError:
+            return _int_too_long(), None
+    return _KEY_NOT_TEXT, None
+
+
+def _plain_copy(value: object) -> tuple[str | None, object]:
+    """``value`` copied into plain values as the JSON writer would read it: ``(None, the copy)``, or ``(the name of
+    what cannot be written, None)``. Text, numbers, ``True``, ``False`` and ``None`` are copied by their own types'
+    code (a subclass of ``str``, ``int`` or ``float`` becomes the plain value it holds); a ``list`` or ``tuple``, a
+    subclass too, becomes a ``list``, read by the interpreter's own iterator of ``list`` or ``tuple`` as the writer
+    reads it (no method of the subclass runs), and a ``dict`` a ``dict`` with text keys (as the writer writes
+    them). The code of the value that can run is a ``dict`` subclass's own: the lookup of its ``items`` and the
+    ``items`` found, once for each such container, then ``iter`` and ``next`` on what that returns (its
+    ``__iter__``, or its ``__getitem__`` where it has no ``__iter__``, and its iterator's ``__next__``), never a
+    length of it (no ``list()`` of a plugin's object: that asks its ``__len__`` first); and, when the copy lets
+    them go, the finalizer (``__del__``) of what ``items`` returned, of its iterator and of each pair, and the rest
+    of the code (a ``finally``) of a generator ``items`` returned that the copy stops early, as when the writer let
+    them go; what ``items`` and the iteration of what it returns raise passes to the caller, which runs this inside
+    the handler's guard (module header). A value of another type is named by ``_type_name``; a container that holds
+    itself is named so. The walk keeps its own stack, so a value nested deep is copied whole and left to the
+    writer, which names its depth."""
+    keep: list[object] = []  # every container met stays alive while its id is a key below
+    done: dict[int, object] = {}
+    path: set[int] = set()
+    stack: list[list[Any]] = []
+
+    def plain(item: object) -> tuple[str | None, object]:
+        kind = type(item)
+        if item is None or kind is bool or kind is str or kind is int or kind is float:
+            return None, item
+        if issubclass(kind, str):
+            return None, str.__str__(item)
+        if issubclass(kind, int):
+            return None, int.__int__(item)
+        if issubclass(kind, float):
+            return None, float.__float__(item)
+        mapping = issubclass(kind, dict)
+        if not mapping and not issubclass(kind, (list, tuple)):
+            return _type_name(kind), None
+        if id(item) in done:
+            return None, done[id(item)]
+        if id(item) in path:
+            return _HOLDS_ITSELF, None
+        keep.append(item)
+        path.add(id(item))
+        if mapping:
+            pairs = dict.items(item) if kind is dict else item.items()
+            stack.append([item, {}, iter(pairs), True, None])
+        else:
+            stack.append([item, [], (list.__iter__ if issubclass(kind, list) else tuple.__iter__)(item), False, None])
+        return None, _OPEN
+
+    problem, top = plain(value)
+    if problem is not None or top is not _OPEN:
+        return problem, top
+    while True:
+        frame = stack[-1]
+        entered = False
+        while True:
+            try:
+                item = next(frame[2])
+            except StopIteration:
+                break
+            key = None
+            if frame[3]:
+                if not issubclass(type(item), tuple) or tuple.__len__(item) != 2:
+                    raise ValueError("items must return 2-tuples")
+                problem, key = _plain_key(tuple.__getitem__(item, 0))
+                child = None
+                if problem is None:
+                    problem, child = plain(tuple.__getitem__(item, 1))
+            else:
+                problem, child = plain(item)
+            if problem is not None:
+                return problem, None
+            if child is _OPEN:
+                frame[4] = key
+                entered = True
+                break
+            if frame[3]:
+                frame[1][key] = child
+            else:
+                frame[1].append(child)
+        if entered:
+            continue
+        stack.pop()
+        path.discard(id(frame[0]))
+        done[id(frame[0])] = frame[1]
+        if not stack:
+            return None, frame[1]
+        parent = stack[-1]
+        if parent[3]:
+            parent[1][parent[4]] = frame[1]
+        else:
+            parent[1].append(frame[1])
 
 
 def _encoder_fault(exc: BaseException) -> str | None:
-    """The name of what the JSON encoder itself could not write, read from its own exception (its exact type
-    and its own words), or None: then the exception is not the encoder's but the value's own (raised by its own
-    code while it was written) and is named by its type, as every other exception of the value is."""
-    text = str(exc)
-    if type(exc) is TypeError and text.startswith("keys must be "):
-        return "dict (a key that is not text, a number, true, false or null)"
+    """The name of what the JSON writer itself could not write in a plain copy (``_plain_copy``), read from its
+    own exception by its exact type and its own words (its arguments, never its ``str``), or None. No code of the
+    plugin's runs while the copy is written, so every ``RecursionError`` there is the writer's own depth: "a value
+    nested too deep", whatever words the interpreter gave it."""
+    if type(exc) is RecursionError:
+        return _NESTED
     if type(exc) is ValueError:
-        if text.startswith("Circular reference detected"):
-            return "a value that holds itself"
+        args = _ARGS(exc)
+        text = args[0] if len(args) == 1 and type(args[0]) is str else ""
         if text.startswith("Out of range float values are not JSON compliant"):
-            return "float (NaN or infinity)"
+            return _NOT_FINITE
         if text.startswith("Exceeds the limit (") and "integer string conversion" in text:
-            return (f"int (more than {sys.get_int_max_str_digits()} digits, the most this interpreter writes as text; "
-                    "send it as text of your own making)")
-    if type(exc) is RecursionError and "while encoding a JSON" in text:
-        return "a value nested too deep"
+            return _int_too_long()
     return None
 
 
 def _as_json(value: object) -> tuple[str | None, bytes]:
     """``value`` written as a frame's JSON (as ``framing.encode_frame`` writes it): ``(None, its bytes)``, or
-    ``(the name of what cannot be written, b"")``. Only the encoder's own faults are named here (a type JSON has
-    no form for, a key that is not text, NaN, a value that holds itself, a value nested too deep, an int longer
-    than the interpreter writes, a lone surrogate). Any other exception, raised by the value's own code while it
-    is written (a ``dict`` subclass's ``items``), a ``TypeError`` or a ``ValueError`` too, passes to the caller,
-    which runs this inside its guard and names it by its type."""
-    found: list[str] = []
-
-    def default(obj: object) -> object:
-        found.append(type(obj).__name__)
-        raise _NotJSON("not JSON")
-
+    ``(the name of what cannot be written, b"")``. The value is copied into plain values first (``_plain_copy``),
+    and only the copy is written. Named here: a type JSON has no form for, a key that is not text, NaN, a value
+    that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. Any
+    exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
+    of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller, which runs this inside its
+    guard and names it by its type."""
+    problem, plain = _plain_copy(value)
+    if problem is not None:
+        return problem, b""
     try:
-        written = json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=default)
-    except _NotJSON:
-        return found[-1], b""
-    except (TypeError, ValueError, RecursionError) as exc:
+        written = json.dumps(plain, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    except (ValueError, RecursionError) as exc:
         problem = _encoder_fault(exc)
         if problem is None:
             raise
@@ -512,7 +665,9 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
     must not swallow it. The result holds the checked copy of the value (the JSON text that was checked,
     read again), never the live object, so nothing of the plugin's code runs when it is sent. A result
     whose frame would pass ``MAX_FRAME_BYTES`` is ``call_failed`` saying it is too large to send. So the
-    sending loop never meets a value it cannot write.
+    sending loop never meets a value it cannot write. A type is named by its own name as the interpreter keeps it
+    (``a value of an unnamed type`` where that name cannot be shown), and nothing of the value or of its type is
+    called to name it (module header).
     """
     name, args = message["name"], message["args"]
     try:
@@ -532,7 +687,7 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
         except SystemExit:
             raise ChannelRefusal("call_failed", _SYSTEM_EXIT) from None
         except BaseException as exc:  # noqa: BLE001 - the plugin's failure is answered typed, never guessed around
-            raise ChannelRefusal("call_failed", type(exc).__name__) from None
+            raise ChannelRefusal("call_failed", _type_name(type(exc))) from None
         if problem is not None:
             raise ChannelRefusal("call_failed", f"{problem}: the function returned a value that cannot be written as "
                                  "JSON; a call returns plain JSON (objects with text keys, lists, text, finite "

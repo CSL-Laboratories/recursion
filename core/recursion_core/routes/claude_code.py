@@ -23,16 +23,27 @@ connection scope. Assistant and user message content is model payload and is
 never inspected, so JSON or limit wording inside it cannot trip the breaker. Free text on an error
 ``result`` that only sounds like a quota is a SHORT_FAULT (grill Q23). Stderr is not read.
 
-Usage (``routes/usage.py``): NOT READ. No recorded fixture of ours holds the fields of the ``result``
-envelope's usage or of the engine's own cost figure (``routes/engines/fixtures`` has no Claude Code folder),
-so no such field name is read here. Every run whose message was sent ends with ONE route event of kind
-``usage``: span ``session_total``, every count and the cost ``unknown``, ``not_read`` ``no_recorded_fixture``.
-A spend count that reads it knows that it does not know this run's figures; it never reads them as 0.
+Usage (``routes/usage.py``): read from the ``result`` envelope only, by the names of the recorded fixture
+``routes/engines/fixtures/claude_code/captured-2.1.326-not-signed-in.jsonl``: one real run of 2.1.326 that the
+engine refused because it was not signed in; its figures and identifiers are stand-ins and its shape is exact.
+The names read are ``usage.input_tokens``, ``usage.output_tokens``, ``usage.cache_read_input_tokens``,
+``usage.cache_creation_input_tokens``, ``usage.output_tokens_details.thinking_tokens`` and ``total_cost_usd``.
+Every run whose message was sent ends with ONE route event of kind ``usage``, span ``session_total`` (the route
+sends one message per run and the result is its last report). Each count is ``observed``: a positive whole count
+is ``known``, a written 0 a ``lower_bound`` of 0; ``output_tokens`` is a ``lower_bound``, the larger of
+``output_tokens`` and ``thinking_tokens``, because the recording does not say whether one holds the other. The
+cost is the engine's own estimate, ``modelled``: ``known`` when above 0, a ``lower_bound`` of 0 when 0. A field
+that is absent, or is not a whole count (for the cost: not a finite JSON number of 0 or more), is ``unknown``,
+never 0. When no figure at all is read (the run ended before its ``result``, or the result carries none of these
+fields), every figure is ``unknown`` and ``not_read`` is ``no_report``. ``modelUsage`` (empty in the recording, so
+the shape of its members is not seen), the usage of ``assistant`` envelopes and every other field are not read.
+What the report of a successful run holds beyond these names is not verified.
 """
 
 from __future__ import annotations
 
 import json
+import math
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
@@ -105,7 +116,15 @@ _SWITCH_ON = ("1", "true", "yes", "on")
 # anthropics/claude-code#50518. Retrieved 2026-11-09. The two family windows are per model family;
 # every other listed type, and any type not listed, is the login's window.
 _MODEL_FAMILY = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
-USAGE_SOURCE = "claude.result"  # the envelope whose usage is not read (see the module text)
+USAGE_SOURCE = "claude.result"  # the envelope whose usage is read (see the module text)
+# The result envelope's usage fields, by the recorded fixture's own names (engines/fixtures/claude_code; each
+# is pinned against that file by routes/tests/test_usage_claude_code_recorded.py).
+RESULT_USAGE = "usage"
+RESULT_COST = "total_cost_usd"
+RESULT_COUNTS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read_input_tokens",
+                 "cache_write_tokens": "cache_creation_input_tokens"}
+RESULT_OUTPUT = "output_tokens"
+RESULT_REASONING = ("output_tokens_details", "thinking_tokens")
 
 
 def _method_var_missing(name: str, value: str | None) -> bool:
@@ -205,16 +224,18 @@ class ClaudeCodeAdapter(RouteAdapter):
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
         process.close_stdin()
-        unread = result_usage_event(c.connection_key(request["route"]), model)
+        conn = c.connection_key(request["route"])
+        unread = result_usage_event(None, conn, model)
+        seen: dict = {}
         try:
-            res = self._until_result(process, rid, model, deadline_at, events)
+            res = self._until_result(process, rid, model, deadline_at, events, seen)
         except BaseException:
             events.append(unread)  # a deadline or a protocol error: its result reads ``events``
             raise
-        res["events"].append(unread)
+        res["events"].append(result_usage_event(seen.get("result"), conn, model))
         return res
 
-    def _until_result(self, process, rid, model, deadline_at, events):
+    def _until_result(self, process, rid, model, deadline_at, events, seen):
         limit = None
         while True:
             msg = self.read_message(process, deadline_at)
@@ -233,15 +254,49 @@ class ClaudeCodeAdapter(RouteAdapter):
                 events.append(c.event("usage", "claude.rate_limit_event", _info_fields(info)))
                 limit = _rejected(info, "claude.rate_limit_event", self.vendor_reset) or limit
             elif kind == "result":
+                seen["result"] = msg
                 return _classify_result(rid, msg, limit, events, model, self.vendor_reset)
             # assistant / user / other system envelopes: model payload or progress, never classified
 
 
-def result_usage_event(connection_id: str, model: str | None) -> dict:
-    """The run's ONE usage event: span ``session_total``, every figure ``unknown``, because no recorded
-    fixture of ours holds the result envelope's usage fields."""
+def result_usage_event(envelope: object, connection_id: str, model: str | None) -> dict:
+    """The run's ONE usage event, span ``session_total``, read from its ``result`` envelope (``None`` when the
+    run ended before one came); see the module text for what each figure means."""
 
-    return u.unread(USAGE_SOURCE, connection_id, model, "session_total", "no_recorded_fixture")
+    envelope = envelope if isinstance(envelope, dict) else {}
+    usage = envelope.get(RESULT_USAGE)
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get(RESULT_REASONING[0])
+    reasoning = u.whole(details.get(RESULT_REASONING[1])) if isinstance(details, dict) else None
+    parts = [n for n in (u.whole(usage.get(RESULT_OUTPUT)), reasoning) if n is not None]
+    counts = {name: _count(usage.get(field)) for name, field in RESULT_COUNTS.items()}
+    counts["output_tokens"] = u.measure(max(parts), "lower_bound", "observed") if parts else u.unknown()
+    counts["reasoning_tokens"] = _count(reasoning)
+    p = u.payload(connection_id, model, "session_total", counts, _cost(envelope.get(RESULT_COST)))
+    if all(p[name] == u.unknown() for name in (*u.COUNTS, "cost_usd")):
+        return u.unread(USAGE_SOURCE, connection_id, model, "session_total", "no_report")
+    return u.event(USAGE_SOURCE, {"session_total": p})
+
+
+def _count(value: object) -> dict:
+    number = u.whole(value)
+    if number is None:
+        return u.unknown()
+    return u.measure(number, "known" if number > 0 else "lower_bound", "observed")
+
+
+def _cost(value: object) -> dict:
+    """``total_cost_usd``, the engine's own estimate: a finite JSON number of 0 or more, else ``unknown``."""
+
+    if type(value) is int:
+        number = u.whole(value)
+    elif type(value) is float and math.isfinite(value) and value >= 0:
+        number = value
+    else:
+        number = None
+    if number is None:
+        return u.unknown()
+    return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
 
 
 def _info_fields(info: object) -> dict:

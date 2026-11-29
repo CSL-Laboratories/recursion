@@ -126,7 +126,7 @@ figures are not read says why in `data["not_read"]` (`no_report`, `no_recorded_f
 | engine | what is read | from | what stays `unknown` |
 |---|---|---|---|
 | Codex | each `thread/tokenUsage/updated`: `turn` from `tokenUsage.last`, `session_total` from `.total`; input, cached input, cache writes, reasoning (`known` when positive, a written 0 a `lower_bound`), output as a `lower_bound` | the recorded schema `engines/fixtures/codex/app-server-0.160.0.json` | the cost (none reported); a count that is not a whole number; cache writes when absent; a turn with no update |
-| Claude Code | nothing: no recorded fixture of ours holds the result envelope's usage or cost fields, so no such name is read | none | every figure: each run whose message was sent ends with one `session_total` event, `not_read` `no_recorded_fixture` |
+| Claude Code | the `result` envelope, span `session_total`: `usage.input_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`, `.output_tokens_details.thinking_tokens` (`known` when positive, a written 0 a `lower_bound`), `.output_tokens` as a `lower_bound`, and `total_cost_usd` (the engine's own estimate, `modelled`) | the recorded fixture `engines/fixtures/claude_code/captured-2.1.326-not-signed-in.jsonl` (a REFUSED run: not signed in; figures and identifiers stand-ins, shape exact) | a field that is absent or not a count; `modelUsage`; a run that ends before its result (`not_read` `no_report`); what a successful run's report holds beyond these names is not verified |
 | OpenCode | each `step_finish`, span `call` (unchanged) | `engines/opencode.py` | as that module says |
 
 Codex's stop and steer calls are the schema's own (`turn/interrupt`, `turn/steer`); their params are built by

@@ -1,9 +1,9 @@
-"""Claude Code's usage is NOT read, and every run says so in its events instead of reading as 0.
+"""A Claude Code run whose result carries no usage field says its figures are unknown instead of reading as 0.
 
-No recorded fixture of ours holds the fields of the ``result`` envelope's usage or of the engine's own cost
-figure, so no such field name is read (``routes/claude_code.py``, "Usage"). Each run whose message was sent ends
-with one ``usage`` event, span ``session_total``, every figure ``unknown``, ``not_read`` ``no_recorded_fixture``.
-Fakes only: no real ``claude``, no credential, no network.
+Each run whose message was sent ends with one ``usage`` event, span ``session_total``. When the run ends before
+its ``result``, or the result carries none of the recorded usage fields (the stand-in scripts here carry none),
+every figure is ``unknown`` and ``not_read`` is ``no_report``. The read of the recorded fields is
+``test_usage_claude_code_recorded.py``. Fakes only: no real ``claude``, no credential, no network.
 """
 
 import unittest
@@ -38,7 +38,7 @@ class UnreadTest(UsageShape, unittest.TestCase):
         e = events[0]
         self.check_event(e)
         self.assertEqual(e["source"], "claude.result")
-        self.assertEqual(e["data"]["not_read"], "no_recorded_fixture")
+        self.assertEqual(e["data"]["not_read"], "no_report")
         self.assertEqual(set(e["data"]["spans"]), {"session_total"})
         p = e["data"]["spans"]["session_total"]
         self.assertEqual((p["connection_id"], p["model"], p["bucket"]), ("subscription:login-A", "claude-sonnet", None))
@@ -58,12 +58,8 @@ class UnreadTest(UsageShape, unittest.TestCase):
                 self.assertEqual(res["code"], code)
                 self.check_unread(res)
 
-    def test_whatever_the_result_envelope_carries_no_figure_is_read(self):
-        # The condition under which the usage stays unread. A recorded Claude Code fixture, once added, turns
-        # this red: then its usage fields are read from it, each pinned against it, and this assertion goes.
-        folders = sorted(p.name for p in FIXTURES.iterdir() if p.is_dir())
-        self.assertEqual([n for n in folders if "claude" in n.lower()], [], folders)
-        # Keys made here, not names of the engine's: the adapter reads none of the envelope's figures.
+    def test_names_outside_the_recorded_fields_give_no_figure(self):
+        # Keys made here, not names of the engine's: the adapter reads none of them.
         extra = {f"x{n}": n * 100 + 1 for n in range(6)}
         extra["x6"] = {f"y{n}": n + 7 for n in range(6)}
         script = claude_ok()

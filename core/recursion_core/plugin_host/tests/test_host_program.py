@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import inspect
 import json
 import os
 import signal
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import unittest.mock
 import venv
@@ -1413,3 +1415,95 @@ class OneRuleAndArrivingRefusalTests(unittest.TestCase):
             return channel.sent
 
         self.assertEqual(self.bounded(scenario), [core(0, b"from-handler"), result(7, "handler-answer")])
+
+
+class _AnsweringChannel:
+    """A stand-in daemon for a whole serve: the real codec on every frame sent. A core request sent and not yet
+    answered is answered at the next receive (``answer-<id>``), after ``delay`` seconds; else the next message
+    comes. A wait unwound inside that delay leaves its answer owed, so it arrives at a later receive."""
+
+    def __init__(self, incoming, delay=0.0):
+        self.incoming, self.sent, self.delay, self.answered = list(incoming), [], delay, set()
+
+    def receive(self):
+        owed = [m["id"] for m in self.sent if m["type"] == "core" and m["id"] not in self.answered]
+        if owed:
+            if self.delay:
+                time.sleep(self.delay)
+            self.answered.add(owed[-1])
+            return core(owed[-1], b"answer-%d" % owed[-1])
+        return self.incoming.pop(0) if self.incoming else None
+
+    def send(self, message):
+        hc.encode(hc.check_message(message, receiver="daemon"))
+        self.sent.append(message)
+
+
+def serve_stand_in(source, *calls, delay=0.0):
+    """Serve hello, a load of ``source``, ``calls`` and a bye over ``_AnsweringChannel``: the frames sent after hello."""
+    from recursion_core.plugin_host import _Program
+
+    channel = _AnsweringChannel([dict(HELLO, gil_check="off"), load(source), *calls, BYE], delay)
+    _Program(channel, FakeGilProbe((False,))).serve()
+    return [m for m in channel.sent if m["type"] != "hello"]
+
+
+STALE_FLAG_SOURCE = textwrap.dedent("""
+    import sys
+    relay = None
+
+    def bind_core(given):
+        global relay
+        relay = given
+
+    def operator(command):
+        line = command.get("line")
+        if line is None:
+            return {"later": relay(b"later").decode()}
+        code, fired = relay.__func__.__code__, []
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == line and not fired:
+                fired.append(line)
+                raise TimeoutError("raised by the plugin's own trace function")
+            return local
+
+        sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+        try:
+            try:
+                first = relay(b"first").decode()
+            except TimeoutError:
+                first = "raised"
+        finally:
+            sys.settrace(None)
+        return {"fired": bool(fired), "first": first, "again": relay(b"again").decode()}
+    """).encode()
+
+
+class StaleNestingFlagTests(unittest.TestCase):
+    """A core request is refused as nested only while another one of this program really waits on this thread. A
+    plugin's trace function that raises at the first or the last line of a wait (the line of its ``try``, or the
+    reset in its ``finally``) leaves neither a later request of the same call nor one of a later call refused."""
+
+    @staticmethod
+    def line_of(text, after=None):
+        """The line in the module of the first line of ``_relay_core`` that reads ``text`` (after the line that reads
+        ``after``, when given): found by the source text, so the test follows the code when its lines move."""
+        from recursion_core.plugin_host import _Program
+
+        lines, first = inspect.getsourcelines(_Program._relay_core)
+        texts = [line.strip() for line in lines]
+        start = texts.index(after) + 1 if after is not None else 0
+        return first + texts.index(text, start)
+
+    def assert_served(self, line, sent_first):
+        sent = serve_stand_in(STALE_FLAG_SOURCE, call(7, command={"line": line}), call(8, command={}))
+        self.assertEqual(sent, [*sent_first, core(1, b"again"),
+                                result(7, {"fired": True, "first": "raised", "again": "answer-1"}),
+                                core(2, b"later"), result(8, {"later": "answer-2"})])
+
+    def test_a_trace_that_raises_at_the_line_of_the_waits_try_leaves_no_later_request_refused(self):
+        self.assert_served(self.line_of("try:"), [])
+
+    def test_a_trace_that_raises_at_the_reset_in_the_waits_finally_leaves_no_later_request_refused(self):
+        self.assert_served(self.line_of("self._core_pending = False", after="finally:"), [core(0, b"first")])

@@ -430,14 +430,20 @@ class _Program:
         the plugin's own call with ``hc.ChannelReentered`` (a ``RuntimeError``) before anything is sent or
         read, so it never waits on the channel or on the end's lock and no answer comes late; the request
         the thread was busy with still gets its own answer, and a request made after it returns is sent
-        as usual with the next id. A refusal of this request that arrives is raised as
+        as usual with the next id. A request is refused as nested only while a wait of this program's
+        ``_relay_core`` is still running below it on this thread (its frame is on the stack): a mark left
+        set by plugin code that raised at the first or the last line of a wait (a trace function, say) is
+        cleared, and the request goes on. A refusal of this request that arrives is raised as
         ``hc.ChannelRefusal`` whatever its code: a code this release does not list is kept as it came
         (``known`` is then False).
         """
         if get_ident() != self._thread:
             raise RuntimeError("core requests run on the plugin dispatch thread")
         if self._core_pending:
-            raise hc.ChannelReentered(_NESTED)
+            if self._waiting_below():
+                raise hc.ChannelReentered(_NESTED)
+            # Left set by plugin code that raised at the first or the last line of a wait: no wait runs below.
+            self._core_pending = False
         if self._end._inside():
             raise hc.ChannelReentered()
         if self._closed:
@@ -445,8 +451,8 @@ class _Program:
         if type(request) is not bytes:
             raise TypeError("core requests are bytes")
         id_ = next(self._core_ids)
-        self._core_pending = True
         try:
+            self._core_pending = True
             self._channel.send({"type": "core", "id": id_, "bytes_b64": base64.b64encode(request).decode("ascii")})
             while (message := self._read_peer()) is not None:
                 kind = message["type"]
@@ -461,6 +467,15 @@ class _Program:
             raise EOFError("plugin channel ended")
         finally:
             self._core_pending = False
+
+    def _waiting_below(self):
+        """True while a frame of this program's ``_relay_core`` runs below the caller's own frame on this thread."""
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code is _Program._relay_core.__code__ and frame.f_locals.get("self") is self:
+                return True
+            frame = frame.f_back
+        return False
 
 
 def main(*, gil_probe: GilProbe | None = None) -> dict:

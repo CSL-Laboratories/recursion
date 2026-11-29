@@ -428,9 +428,14 @@ class _Program:
         profile function, a signal handler or a finalizer runs): while a core request waits for its
         answer, or while this thread is inside the channel end's own section, a core request is refused at
         the plugin's own call with ``hc.ChannelReentered`` (a ``RuntimeError``) before anything is sent or
-        read, so it never waits on the channel or on the end's lock and no answer comes late; the request
-        the thread was busy with still gets its own answer, and a request made after it returns is sent
-        as usual with the next id. A request is refused as nested only while a wait of this program's
+        read, so it never waits on the channel or on the end's lock and no answer of it comes late; the
+        request the thread was busy with still gets its own answer when the handler or trace function that
+        made the nested request catches its refusal, and a request made after it returns is sent as usual
+        with the next id. A refusal that a signal handler or a trace function lets escape unwinds the
+        waiting request, as any exception raised there does: the waiting request raises it, the call is
+        answered ``call_failed`` unless the plugin's own code catches it, the daemon's answer that arrives
+        after it is refused ``message_invalid`` (detail ``core: no pending request``), and the host goes
+        on. A request is refused as nested only while a wait of this program's
         ``_relay_core`` is still running below it on this thread (its frame is on the stack): a mark left
         set by plugin code that raised at the first or the last line of a wait (a trace function, say) is
         cleared, and the request goes on. A refusal of this request that arrives is raised as

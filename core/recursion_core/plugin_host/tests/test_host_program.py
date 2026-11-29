@@ -1507,3 +1507,56 @@ class StaleNestingFlagTests(unittest.TestCase):
 
     def test_a_trace_that_raises_at_the_reset_in_the_waits_finally_leaves_no_later_request_refused(self):
         self.assert_served(self.line_of("self._core_pending = False", after="finally:"), [core(0, b"first")])
+
+
+class NestingWordsTests(unittest.TestCase):
+    def test_the_words_say_when_the_outer_request_gets_its_answer_and_what_happens_on_the_other_road(self):
+        from recursion_core.plugin_host import _Program
+
+        words = " ".join(_Program._relay_core.__doc__.split())
+        self.assertIn('the request the thread was busy with still gets its own answer when the handler or trace function that made the nested request catches its refusal', words)
+        self.assertIn("A refusal that a signal handler or a trace function lets escape unwinds the waiting request, as any exception raised there does: the waiting request raises it, the call is answered ``call_failed`` unless the plugin's own code catches it, the daemon's answer that arrives after it is refused ``message_invalid`` (detail ``core: no pending request``), and the host goes on.", words)
+
+
+SIGNAL_SOURCE = textwrap.dedent("""
+    import signal
+    relay = None
+
+    def bind_core(given):
+        global relay
+        relay = given
+
+    def operator(command):
+        def handler(signum, frame):
+            relay(b"inner")  # refused as nested; the handler lets the refusal escape
+
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, command["after"])
+        try:
+            return {"outer": relay(b"outer").decode()}
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+    def registry():
+        return {"next": relay(b"next").decode()}
+    """).encode()
+
+
+@unittest.skipUnless(hasattr(signal, "setitimer"), "POSIX only: a SIGALRM made by setitimer")
+class EscapedNestingRefusalTests(unittest.TestCase):
+    """A nested request's refusal that a signal handler lets escape unwinds the outer wait, as any exception raised
+    there does: the call is answered call_failed, the daemon's answer that comes after it is refused, the host goes on."""
+
+    def test_a_refusal_a_signal_handler_lets_escape_fails_the_call_and_the_late_answer_is_refused(self):
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        # The alarm comes while the outer request waits (0.05 s into a wait of 0.5 s), in this main thread.
+        sent = serve_stand_in(SIGNAL_SOURCE, call(7, command={"after": 0.05}), call(8, "registry"), delay=0.5)
+        self.assertEqual(sent, [
+            core(0, b"outer"),
+            {"type": "refusal", "id": 7, "code": "call_failed", "detail": "ChannelReentered"},
+            {"type": "refusal", "id": 0, "code": "message_invalid", "detail": "core: no pending request"},
+            core(1, b"next"),
+            result(8, {"next": "answer-1"}),
+        ])

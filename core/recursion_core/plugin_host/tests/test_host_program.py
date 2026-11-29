@@ -1560,3 +1560,38 @@ class EscapedNestingRefusalTests(unittest.TestCase):
             core(1, b"next"),
             result(8, {"next": "answer-1"}),
         ])
+
+
+class HostEndsWithItsChannelTests(unittest.TestCase):
+    """A real host child ends with status 0 once its channel has ended, also when its plugin left a thread running."""
+
+    # A bound of the test's own: on the build host a host with no plugin thread ends within 0.016 s of the bye.
+    BOUND = 10
+
+    THREAD_SOURCE = (b"import threading\n_never = threading.Event()\n"
+                     b"threading.Thread(target=_never.wait, name='left-by-the-plugin').start()\n"
+                     b"def operator(command):\n    return {'threads': threading.active_count()}\n")
+    PLAIN_SOURCE = b"import threading\ndef operator(command):\n    return {'threads': threading.active_count()}\n"
+
+    def end_after_bye(self, source):
+        stdin = b"".join(hc.encode(m) for m in (dict(HELLO, gil_check="off"), load(source), call(7, command={}), BYE))
+        env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
+        process = subprocess.Popen([sys.executable, "-B", "-m", "recursion_core.plugin_host"], cwd=CORE, env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with process:
+            try:
+                stdout, stderr = process.communicate(stdin, timeout=self.BOUND)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                self.fail("the host was still running %d s after its channel ended" % self.BOUND)
+        self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+        return list(frames(stdout))
+
+    def test_a_host_whose_plugin_left_a_thread_running_ends_after_the_bye(self):
+        replies = self.end_after_bye(self.THREAD_SOURCE)
+        self.assertEqual(replies, [HELLO, result(7, {"threads": 2})])
+
+    def test_a_host_whose_plugin_left_no_thread_ends_after_the_bye_as_before(self):
+        replies = self.end_after_bye(self.PLAIN_SOURCE)
+        self.assertEqual(replies, [HELLO, result(7, {"threads": 1})])

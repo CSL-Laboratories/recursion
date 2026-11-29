@@ -45,6 +45,7 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 from recursion_core.routes.tests.fakes import FakeClock, request
 from recursion_core.routes.tests.fakes import admitting
+from recursion_core.routes.tests.fakes import admitted_run
 
 LINUX = sys.platform.startswith('linux')
 LINUX_ONLY = ('Linux-only: the composed daemon needs pidfd, FIFO stdio, AF_UNIX peer credentials and systemd '
@@ -1832,7 +1833,7 @@ class RealUserManagerTest(unittest.TestCase):
         ctx = launcher.RunContext(run_id)
         self.addCleanup(lambda: subprocess.run(['systemctl', '--user', 'stop', f'recursion-run-{run_id}.service'],
                                                capture_output=True, check=False))
-        with launcher.bound_run(ctx):
+        with launcher.bound_run(ctx), admitted_run(ctx.run_id):
             process = launcher.ProductionLauncher('claude_code', daemon, manager, tmp / 'state')(
                 [str(engine), '-p'], env={'PATH': '/usr/bin:/bin'})
         self.addCleanup(process.close)

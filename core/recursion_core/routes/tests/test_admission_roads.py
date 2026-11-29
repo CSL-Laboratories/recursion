@@ -257,6 +257,7 @@ _STARTS_OS = {"system", "popen", "posix_spawn", "posix_spawnp", "fork", "forkpty
 
 # The road files, and in each the function where a metered process starts; each must call the gate first.
 ROADS = {
+    "core/recursion_core/daemon/launcher.py": {"ProductionLauncher.__call__"},
     "core/recursion_core/subscription_routes/own_loop.py": {"_spawn_checked"},
     "core/recursion_core/subscription_routes/validated_launch.py": {"spawn_route_process"},
     "eval/arms.py": {"DirectArm.run"},
@@ -350,6 +351,10 @@ def structure_findings(root: Path = REPO) -> list[str]:
             found.append(f"routes/service.py: adapter.run at line {launch.lineno} is not after self._admission.admit")
         if id(launch) not in scoped:
             found.append(f"routes/service.py: adapter.run at line {launch.lineno} is not inside scope(answer)")
+    launcher_src = (root / "core/recursion_core/daemon/launcher.py").read_text(encoding="utf-8")
+    if "ctx.breaker is not None and ctx.admitted is None" in launcher_src and "require_admitted('route_service'" \
+            not in launcher_src:
+        found.append("daemon/launcher.py: a run context with no breaker launches with no admission")
     return found
 
 

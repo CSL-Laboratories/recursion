@@ -1296,6 +1296,90 @@ class StrictAreaTests(unittest.TestCase):
         self.assertEqual([line for line in lines if rel in line], [f"RUN {rel}"])
         self.assertNotIn("CI_GATE_PASS", printed)
 
+    # A file that ends within its limit: how long its one test runs, and the limit the test
+    # hands the gate, in seconds.
+    SLOW_FILE_SECONDS = 3
+    SLOW_FILE_LIMIT_SECONDS = 60
+
+    def run_driver(self, code: str, *args: str) -> subprocess.CompletedProcess:
+        """Run the gate's module in a child whose output and errors share one pipe, as a job's log does."""
+        driver = f"import sys\nsys.path.insert(0, {str(HERE)!r})\nimport ci_gate\nfrom pathlib import Path\n{code}"
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-c", driver, *args],
+            cwd=self.repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=ci_gate.RUN_TIMEOUT,
+        )
+
+    def test_k1_the_run_line_of_each_road_reaches_the_log_before_what_the_file_prints(self) -> None:
+        rel = "tools/test_says_892.py"
+        write(
+            self.repo / rel,
+            "import unittest\n"
+            "print('OUTPUT OF THE FILE 892', flush=True)\n"
+            "class Passes(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        pass\n",
+        )
+        code = "ci_gate.run_test_file(sys.argv[1], root=Path(sys.argv[2]), count=sys.argv[3] == 'counted')\n"
+        for road, run_line in (
+            ("plain", f"RUN unittest {rel}"),
+            ("counted", f"RUN unittest {rel} (counted: STRICT area)"),
+        ):
+            with self.subTest(road=road):
+                done = self.run_driver(code, rel, str(self.repo), road)
+                self.assertEqual(done.returncode, 0, done.stdout)
+                lines = done.stdout.splitlines()
+                self.assertIn(run_line, lines, done.stdout)
+                self.assertIn("OUTPUT OF THE FILE 892", lines, done.stdout)
+                self.assertLess(lines.index(run_line), lines.index("OUTPUT OF THE FILE 892"), done.stdout)
+
+    def test_k1_the_area_report_reaches_the_log_before_the_failure_words(self) -> None:
+        code = (
+            "ran = ci_gate.StrictArea('area that ran 892', ('core/ran_892/tests/',))\n"
+            "skipped = ci_gate.StrictArea('area that skipped 892', ('core/skipped_892/tests/',))\n"
+            "ci_gate.STRICT_AREAS = (ran, skipped)\n"
+            "tests = ['core/ran_892/tests/test_a.py', 'core/skipped_892/tests/test_b.py']\n"
+            "counts = {\n"
+            "    tests[0]: ci_gate.FileCounts(collected=1, run=1),\n"
+            "    tests[1]: ci_gate.FileCounts(collected=1, run=1, skipped=1, skipped_run=1),\n"
+            "}\n"
+            "ci_gate.strict_area_check(tests, counts)\n"
+        )
+        done = self.run_driver(code)
+        self.assertEqual(done.returncode, 1, done.stdout)
+        lines = done.stdout.splitlines()
+        report = [
+            index
+            for index, line in enumerate(lines)
+            if line.startswith("STRICT area 'area that ran 892': 1 of 1 tests ran (0 skipped) in 1 file(s) on ")
+        ]
+        self.assertEqual(len(report), 1, done.stdout)
+        self.assertIn("gate failed: STRICT area check", lines, done.stdout)
+        self.assertLess(report[0], lines.index("gate failed: STRICT area check"), done.stdout)
+
+    def test_k1_a_file_that_ends_within_its_limit_passes_on_both_roads(self) -> None:
+        rel = "tools/test_slow_892.py"
+        write(
+            self.repo / rel,
+            "import time, unittest\n"
+            "class Slow(unittest.TestCase):\n"
+            "    def test_slow(self):\n"
+            f"        time.sleep({self.SLOW_FILE_SECONDS})\n",
+        )
+        for count in (False, True):
+            with self.subTest(count=count):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    counted = ci_gate.run_test_file(
+                        rel, root=self.repo, timeout=self.SLOW_FILE_LIMIT_SECONDS, count=count
+                    )
+                if count:
+                    self.assertEqual((counted.collected, counted.run, counted.skipped), (1, 1, 0))
+                else:
+                    self.assertIsNone(counted)
+
     def test_k1_the_could_not_count_words_name_the_file_and_its_exit_each_in_its_place(self) -> None:
         rel = "core/area_892/tests/test_script.py"
         write(self.repo / rel, 'if __name__ == "__main__":\n    assert 1 + 1 == 2\n')

@@ -65,9 +65,11 @@ class StallSecondsTests(unittest.TestCase):
 class RawCallCapTests(unittest.TestCase):
     def test_the_cap_is_measured_on_the_raw_input_before_it_is_parsed(self) -> None:
         from recursion_core.approvals import effects
-        with self.assertRaises(effects.EffectRefused) as refused:
+        with mock.patch.object(effects, "read_json_strict", wraps=effects.read_json_strict) as parse, \
+                self.assertRaises(effects.EffectRefused) as refused:
             effects.read_call("Tool", " " * effects.CALL_MAX + "{}", None)
         self.assertEqual(refused.exception.code, "too_large")
+        parse.assert_not_called()  # refused on its raw size: nothing of it was parsed
 
     def test_an_input_of_exactly_the_cap_is_read(self) -> None:
         """What must stay: the raw measure refuses only what is over the cap."""

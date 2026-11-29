@@ -57,6 +57,14 @@ scan = ["core/CORE-PACKAGES.toml", "core/tests"]
 leave_out = []
 
 [[package]]
+name = "admission"
+section = "core"
+what = "The one admission function that every start of a run passes, with the person's rows and the plugins' checks."
+placed_by = [
+  { kind = "section", ref = "3.3", contract = "pinned" },
+]
+
+[[package]]
 name = "cgroup_leaf"
 section = "core"
 what = "Same-user cgroup v2 leaf launch with a kill of the whole tree on every exit path."

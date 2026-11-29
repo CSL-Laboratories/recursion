@@ -568,6 +568,18 @@ class HostProgramTests(unittest.TestCase):
         self.assertIn("The work it answers ran", codes["call_failed"])
         self.assertIn("a load whose artifact does not compile", codes["message_invalid"])
 
+    def test_h3_not_run_is_said_of_the_message_and_nothing_refused_is_sent_again(self):
+        root = CORE.parent / "schemas/plugin/v1"
+        text = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))["x-refusal-codes"]["host_gil_enabled"]
+        changes = " ".join((root / "CHANGES.md").read_text(encoding="utf-8").split())
+        for words in ("'not_run' is said of that load or call only", "the host did not enter the plugin's code for it",
+                      "it does not say that no plugin code ran in the host at that time",
+                      "sends again no load or call this host refused, 'not_run' work included",
+                      "a new host would load the plugin again"):
+            self.assertIn(words, text)
+        for words in ("`not_run` is said of that load or call only", "`not_run` work included"):
+            self.assertIn(words, changes)
+
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(
             dict(HELLO, gil_check="off"), load(), call(7, command="first"),

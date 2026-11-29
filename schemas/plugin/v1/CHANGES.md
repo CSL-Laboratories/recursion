@@ -23,6 +23,12 @@ does not compile ran no plugin code, and is refused `message_invalid` with the d
 and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
 What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
 
+`not_run` is said of that load or call only: the host did not enter the plugin's code for it. It does not
+say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or
+profile function the plugin set may run then). The daemon by itself sends again no load or call the host
+refused, `not_run` work included: the host refuses for the rest of its life, and a new host would load the
+plugin again.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-25)
 
 Two changes made side by side, each first written as `1.0-draft.3`, are one draft here: the

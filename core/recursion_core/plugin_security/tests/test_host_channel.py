@@ -499,14 +499,13 @@ class DirectionTests(unittest.TestCase):
 
 
 OCCURRENCE = "2026-11-20T09:00:00Z"
-RUN_ARGS = ("record_kind", "record_id", "revision", "occurrence", "tenant", "engine", "prompt")
+RUN_ARGS = ("record_kind", "record_id", "revision", "occurrence")
 OTHER_RESERVED_CALL_NAMES = ("computer.open", "computer.act", "computer.observe", "computer.close",
                              "net.request", "net.connect")
 
 
 def run_args(**changes):
-    args = {"record_kind": "routine.v1", "record_id": "daily-digest", "revision": 1, "occurrence": OCCURRENCE,
-            "tenant": "t1", "engine": "codex", "prompt": "summarise the day"}
+    args = {"record_kind": "routine.v1", "record_id": "daily-digest", "revision": 1, "occurrence": OCCURRENCE}
     args.update(changes)
     return args
 
@@ -580,7 +579,7 @@ class RunRequestTests(unittest.TestCase):
                 self.assertEqual(self.end.receive(call(name, run_args()))["code"], "call_reserved")
         self.assertEqual(len(self.starter.calls), 1)
 
-    # (2) exactly seven arguments, each in its form, refused before anything starts
+    # (2) exactly four arguments, each in its form, refused before anything starts
     def test_the_arguments_are_exactly_the_seven_and_a_bad_set_starts_nothing(self):
         self.assertEqual(hc.CALL_NAMES["run.request"], RUN_ARGS)
         self.assertEqual(hc.RUN_REQUEST_RECORD_KINDS, ("routine.v1",))
@@ -598,14 +597,19 @@ class RunRequestTests(unittest.TestCase):
                "revision": [0, -1, True, 1.0, "1", None],
                "occurrence": ["2026-11-20T09:00:00.5Z", "2026-11-20T09:00:00+00:00", "2026-11-20 09:00:00Z",
                               "2026-02-30T09:00:00Z", "2026-11-20T09:00:00z", "2026-11-20T24:00:00Z",
-                              "2026-11-20T09:00:60Z", "2026-11-20T09:00:00Z\n", 5, None],
-               "tenant": ["", 1, None], "engine": ["", 1, None], "prompt": ["", "\ud800", 1, None]}
+                              "2026-11-20T09:00:60Z", "2026-11-20T09:00:00Z\n", 5, None]}
         for field, values in bad.items():
             for value in values:
                 with self.subTest(field=field, value=value):
                     answer = self.ask(run_args(**{field: value}))
                     self.assertEqual((answer["type"], answer["code"]), ("refusal", "call_args_invalid"))
                     self.assertIn(field, answer["detail"])
+        for field, values in {"tenant": ["", 1, None], "engine": ["", 1, None], "prompt": ["", "\ud800", 1, None]}.items():
+            for value in values:  # whatever their form, the routine's own values are not taken
+                with self.subTest(field=field, value=value):
+                    answer = self.ask(run_args(**{field: value}))
+                    self.assertEqual((answer["type"], answer["code"]), ("refusal", "routine_values_not_taken"))
+                    self.assertTrue(answer["detail"].startswith(field + ": "))
         self.assert_nothing_started()
         good = {"record_id": ["a", "A-Z_a.z-0", "x" * 64], "revision": [1, 2 ** 40],
                 "occurrence": ["2028-02-29T23:59:59Z", "2026-01-01T00:00:00Z"]}
@@ -621,7 +625,7 @@ class RunRequestTests(unittest.TestCase):
                 params = {"tenant": "t1", "engine": "codex", "prompt": "p", field: value}
                 self.assertEqual(self.api.call("run.start", params), {"code": "request_invalid", "detail": field})
                 answer = self.ask(run_args(**{field: value}))
-                self.assertEqual(answer["code"], "call_args_invalid")
+                self.assertEqual(answer["code"], "routine_values_not_taken")
                 self.assertIn(field, answer["detail"])
         self.assert_nothing_started()
 
@@ -983,14 +987,15 @@ class RunRequestTests(unittest.TestCase):
             control = DaemonControl(self.api, self.registry, None, Starter(), state)
             control._observe = lambda run, full: None
             end = hc.DaemonEnd("demo.plugin", GrantingCore(), runs=control)
-            first = self.ask(run_args(tenant="t1"), id_=1, end=end)
-            again = self.ask(run_args(tenant="t1"), id_=2, end=end)
+            first = self.ask(run_args(), id_=1, end=end)
+            again = self.ask(run_args(), id_=2, end=end)
             self.assertEqual(first["value"]["code"], "started")
             self.assertEqual(again["value"]["run"]["run_id"], first["value"]["run"]["run_id"])
             self.assertTrue(again["value"]["duplicate"])
             self.assertEqual(len(self.starter.calls), 1)
             self.assertEqual(len(self.registry.list()), 1)
-            other = self.ask(run_args(tenant="t2"), id_=3, end=end)
+            self.api._routines.values["tenant"] = "t2"  # the person's routine now names another tenant
+            other = self.ask(run_args(), id_=3, end=end)
             self.assertEqual(other["value"]["code"], "started")
             self.assertFalse(other["value"].get("duplicate", False))
             self.assertNotEqual(other["value"]["run"]["run_id"], first["value"]["run"]["run_id"])
@@ -999,9 +1004,9 @@ class RunRequestTests(unittest.TestCase):
             self.assertEqual(len(self.starter.calls), 2)
             self.assertEqual(len(self.registry.list()), 2)
             self.assertEqual(self.registry.get(first["value"]["run"]["run_id"])["origin"],
-                             origin_of(run_args(tenant="t1")))
+                             origin_of(run_args()))
             self.assertEqual(self.registry.get(other["value"]["run"]["run_id"])["origin"],
-                             origin_of(run_args(tenant="t2")))
+                             origin_of(run_args()))
 
 
 class FixtureConformanceTests(unittest.TestCase):

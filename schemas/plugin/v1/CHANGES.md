@@ -4,6 +4,16 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `host.v1.json` is `1.0-draft.6` (2026-11-28)
+
+A run request names only the routine: `run.request` takes `record_kind`, `record_id`, `revision` and
+`occurrence`, and no longer `tenant`, `engine` or `prompt`, which come from the routine the person wrote.
+A call that still carries any of the three is refused with the new code `routine_values_not_taken`
+(added to `x-refusal-codes` before `load_too_large`) before every other check of its arguments, with
+nothing started or charged; its detail names which of the three were sent and says what to send instead.
+What it breaks: a host that sends the seven arguments; it sends the four. The good fixture of the call
+holds the four. `1.0-draft.5` is not used here: another change of this file, still a draft, holds it.
+
 ## `install.v1.json` is `1.0-draft.3` (2026-11-21)
 
 A grant's `permissions` list gains `schedule`, matching the eight permissions today's reader takes

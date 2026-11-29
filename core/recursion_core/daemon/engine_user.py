@@ -259,9 +259,16 @@ def _runtime_path_present(path: Path) -> bool:
 
 
 def refuse_session_launch(argv):
-    """Refuse argv whose executable is a known session launcher (su, runuser -l, ...) or systemd-run with a PAM property.
+    """Refuse argv that would open a PAM/logind session or change the lines of a unit file.
 
-    Wrappers such as env are not inspected: the check uses the base name of argv[0] only, after a trailing slash is stripped, so ``env su -`` is not a session launcher here.
+    Refused: a known session launcher as argv[0] (su, runuser -l, ...); a NUL in any
+    element; and for systemd-run, its options read the way its own getopt_long reads
+    them, a PAMName property given by --property or -p, and a line break or a backslash
+    in any element up to the bare ``--`` that ends its options, except inside an
+    Environment= value given by --property or -p.
+    Wrappers such as env are not inspected: the launcher is named by the base name of
+    argv[0] only, after a trailing slash is stripped, so ``env su -`` is not a session
+    launcher here.
     For the later cross-uid engine spawn (B7, CSL-734), not for same-uid operator runs.
     """
     if (not isinstance(argv, (list, tuple)) or not argv

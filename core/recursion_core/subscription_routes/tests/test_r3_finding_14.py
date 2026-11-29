@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 from recursion_core.subscription_routes import policy
 from recursion_core.subscription_routes.tests import test_subscription_routes as original
+from recursion_core.routes.tests.fakes import admitted_spawn
 
 @unittest.skipIf(os.name == "nt", "POSIX home checks in the test under mutation")
 class NonvacuousProviderTest(unittest.TestCase):
@@ -53,7 +54,7 @@ printf '%s|%s|%s' "$OPENAI_API_KEY" "$ANTHROPIC_API_KEY" "$R3_PARENT_SECRET" > "
 
             with mock.patch.dict(os.environ, {"R3_PARENT_SECRET": "FAKE-parent-only-secret"}), \
                  mock.patch.object(validated_launch.subprocess, "Popen", side_effect=recording_popen):
-                proc = validated_launch.spawn_route_process(
+                proc = admitted_spawn(validated_launch.spawn_route_process,
                     [str(executable)], child_env, route_home=str(home), credential_env="OPENAI_API_KEY"
                 )
                 self.assertEqual(proc.wait(timeout=5), 0)

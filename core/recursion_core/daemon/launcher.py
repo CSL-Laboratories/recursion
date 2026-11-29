@@ -48,6 +48,7 @@ except ImportError:  # Windows, as above
 import threading
 import time
 
+from recursion_core.admission import AdmissionRefused, require_admitted
 from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env
 from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
@@ -453,6 +454,13 @@ class ProductionLauncher:
         payload = json.dumps(validated.to_dict()).encode('utf-8')
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
+        try:
+            # Whatever the breaker: an engine starts only with the admission the route service asked for
+            # this run id on this thread, taken here, before the first folder, FIFO or unit of the launch.
+            # A run context with no breaker no longer launches unadmitted.
+            require_admitted('route_service', run_id=ctx.run_id)
+        except AdmissionRefused as exc:
+            raise refused(exc.code) from None
         run_dir = private_dir(self._state / 'runs' / ctx.run_id)
         home = self._state / 'homes' / self.engine
         if not _unit_path_ok(run_dir) or not _unit_path_ok(home):

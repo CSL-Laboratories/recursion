@@ -4,3 +4,10 @@ version = 1
 [plugin_host]
 # The person turned the check off; the reason can stay beside it.
 gil_check = false
+
+[admission]
+# A plugin's check may take ten seconds; paid routes start before a quota plugin is installed; the quota
+# plugin the person installs later is named here.
+check_time_bound_s = 10.0
+without_quota_check = "admit_metered"
+quota_check = "a-quota-plugin"

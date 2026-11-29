@@ -19,6 +19,7 @@ from recursion_core.daemon import Daemon, Registry
 from recursion_core.daemon import breaker as daemon_breaker
 from recursion_core.daemon import control_adapter as adapter
 from recursion_core.daemon.tests.test_composition import BOOT, STANDIN, ProcessUnitManager, Units, until
+from recursion_core.routes.tests.fakes import admitting
 
 LINUX = sys.platform.startswith('linux')
 LINUX_ONLY = 'Linux-only: the composed daemon needs pidfd, FIFO stdio and AF_UNIX peer credentials'
@@ -66,7 +67,7 @@ class Adv2BrokenStoreTests(unittest.TestCase):
     def boot(self):
         daemon = Daemon(Registry(self.state), ProcessUnitManager(self.units), boot_id=lambda: BOOT)
         daemon.sweep()
-        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes)
+        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes, admission=admitting())
         composed.control.reconcile()
         self.open.append((daemon, composed))
         return daemon, composed

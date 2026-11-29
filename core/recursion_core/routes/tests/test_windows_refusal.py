@@ -17,6 +17,7 @@ from recursion_core.routes.breaker import ConnectionBreaker
 from recursion_core.routes.profile_route import profile_adapters
 from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, request
+from recursion_core.routes.tests.fakes import admitting
 
 WINDOWS_ONLY = "Windows-only assertions; a POSIX host runs them simulated (child_env/tests/test_simulated_windows.py)"
 
@@ -32,7 +33,7 @@ class WindowsRefusalTests(unittest.TestCase):
         adapters = profile_adapters(launcher, clock, lambda cid, name: "sk-test",
                                     {"PATH": "/usr/bin", "HOME": "/home/operator"},
                                     argv=lambda req: [req["route"]["engine"]], driver=drive, operator_home="/home/operator")
-        service = RouteService(adapters, ConnectionBreaker(clock), clock)
+        service = RouteService(adapters, ConnectionBreaker(clock), clock, admission=admitting())
         profile = {"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"}
         res = service.handle(request(engine="opencode", model="m", kind="api_key", conn_id="k1",
                                      credential_env="ANTHROPIC_API_KEY", profile=profile, home=home))

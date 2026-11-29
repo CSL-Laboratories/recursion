@@ -113,3 +113,35 @@ def codex_script(text="answer", limits=None, notes=(), turn=None):
             *notes,
             {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": text}}},
             {"method": "turn/completed", "params": {"turn": turn or {"id": "tu-1", "status": "completed"}}}]
+
+
+# -- admission (the one admission function asks before every run) -----------------------------
+def admitting():
+    """An ``Admission`` that starts paid routes with no quota plugin: what a test of a route's own behaviour
+    composes. The shipped default refuses them; tests of admission itself use their own."""
+    from recursion_core.admission import ADMIT_METERED, ROW_WITHOUT_QUOTA, Admission
+    return Admission({ROW_WITHOUT_QUOTA: ADMIT_METERED})
+
+
+_SPAWN_ROADS = {"spawn_route_process": "route_process", "spawn_copilot_own_loop": "own_loop",
+                "spawn_nous_own_loop": "own_loop"}
+
+
+def admitted_spawn(spawn, *args, **kwargs):
+    """Call a subscription spawn as an admitted run: its admission held on this thread, and the
+    ``subprocess.Popen`` in force at the call (a test's patch included) handed in as its launcher."""
+    import subprocess
+    from recursion_core import admission as adm
+    answer = admitting().admit(adm.Ask(run_id="test-run", road=_SPAWN_ROADS[spawn.__name__], engine="test",
+                                       model="test", connection="test", tenant="test", metered=True))
+    kwargs.setdefault("launcher", subprocess.Popen)
+    with adm.scope(answer):
+        return spawn(*args, **kwargs)
+
+
+def admitted_run(run_id):
+    """The admission a route service holds for ``run_id`` while its adapter launches, for a test that drives
+    the production launcher itself: ``with bound_run(ctx), admitted_run(ctx.run_id):``."""
+    from recursion_core import admission as adm
+    return adm.scope(admitting().admit(adm.Ask(run_id=run_id, road="route_service", engine="test", model="test",
+                                               connection="test", tenant="test", metered=True)))

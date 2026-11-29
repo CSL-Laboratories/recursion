@@ -25,6 +25,7 @@ from eval import record as record_mod
 from eval import scratch as scratch_mod
 
 STANDIN_SCRIPT = PACKAGE_ROOT / "standin_engine.py"
+EVAL_TENANT = "eval"
 ENGINES = ("standin", "claude_code")
 # Claude Code's own flags, as `claude --help` (2.1.318) lists them: --effort and --permission-mode.
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
@@ -72,6 +73,18 @@ NOT_BUILT = (
     "recursion arm refused: the base has {found}, but the arm itself is lane EVAL's slice 3 and is not "
     "built yet. The other arms run."
 )
+
+
+def admission_module():
+    """The core's admission function, from this checkout's core/ when it is not on the path already."""
+    try:
+        from recursion_core import admission
+    except ImportError:
+        core = str(REPO_ROOT / "core")
+        if core not in sys.path:
+            sys.path.append(core)
+        from recursion_core import admission
+    return admission
 
 
 class ArmRefused(RuntimeError):
@@ -406,7 +419,7 @@ class DirectArm(Arm):
 
     def __init__(self, engine: str, *, model: str | None = None, route: str | None = None,
                  effort: str | None = None, claude: ClaudeCodeSettings | None = None,
-                 cost_basis: str = "reported_not_billed") -> None:
+                 cost_basis: str = "reported_not_billed", admission=None) -> None:
         if engine not in ENGINES:
             raise ArmRefused(f"direct arm: engine {engine!r} is not wired (wired: {', '.join(ENGINES)})")
         self.claude = claude or ClaudeCodeSettings()
@@ -416,6 +429,8 @@ class DirectArm(Arm):
                          permission_mode=self.claude.permission_mode if engine == "claude_code" else None,
                          extra_args=self.claude.extra_args if engine == "claude_code" else ())
         self.cost_basis = cost_basis
+        # The core's Admission to ask; None: one on the person's settings rows, made at each attempt.
+        self.admission = admission
 
     def argv(self) -> list:
         if self.engine == "standin":
@@ -509,7 +524,23 @@ class DirectArm(Arm):
                 raise ArmRefused(_settings_refusal(found))
         message = json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": task.prompt}]}}) + "\n"
-        done = run_process(self.argv(), cwd=work, env=env, stdin=message.encode("utf-8"), timeout_s=task.timeout_s)
+        # The same admission a run of the product passes: the stand-in is the one unmetered engine.
+        adm = admission_module()
+        gate = self.admission if self.admission is not None else adm.Admission(adm.settings_mod.load(os.environ))
+        ask = adm.Ask(run_id=f"eval-{task.id}-{trial_index}", road="eval_direct", engine=self.engine,
+                      model=self.model or "", connection=self.route or self.engine, tenant=EVAL_TENANT,
+                      metered=self.engine != "standin", attempt=trial_index)
+        try:
+            answer = gate.admit(ask)
+        except Exception as exc:  # noqa: BLE001 - an admission that raises admits nothing
+            answer = exc
+        answer = adm.read_answer(answer, ask)  # admitted only with the token the function made for this ask
+        if answer["admitted"] is not True:
+            raise ArmRefused(f"direct arm ({self.engine}): {answer['code']}: {answer['reason']}")
+        with adm.scope(answer):
+            adm.require_admitted("eval_direct", run_id=ask.run_id)
+            done = run_process(self.argv(), cwd=work, env=env, stdin=message.encode("utf-8"),
+                               timeout_s=task.timeout_s)
         parsed = parse_stream_json(done["stdout"], cost_basis=self.cost_basis)
         failure, detail = parsed["failure"], parsed["detail"]
         if done["timed_out"]:

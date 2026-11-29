@@ -23,6 +23,12 @@ from eval.tests import build_record, make_suite, outside_folder, scratch_bases, 
 from eval.tests.tests_harvest import Repo
 from eval.tests.tests_record import good
 
+
+def admitting():
+    """An admission that starts the claude_code arm with no quota plugin (the shipped default refuses it)."""
+    adm = arms.admission_module()
+    return adm.Admission({adm.ROW_WITHOUT_QUOTA: adm.ADMIT_METERED})
+
 SUCCESS = b'{"type":"result","subtype":"success","is_error":false}\n'
 
 
@@ -171,9 +177,9 @@ class EffortTests(unittest.TestCase):
         with scratch_bases() as (tmp, xdg), outside_folder() as folder:
             (folder / "t.txtar").write_text(tiny_task("t", ["solve"]), encoding="utf-8")
             task = task_mod.load_txtar(folder / "t.txtar")
-            low = self.launches(arms.DirectArm("claude_code", model="m", effort="low"), task, folder, tmp, xdg)
+            low = self.launches(arms.DirectArm("claude_code", model="m", effort="low", admission=admitting()), task, folder, tmp, xdg)
             high = self.launches(arms.DirectArm("claude_code", model="m", effort="high", claude=arms.ClaudeCodeSettings(
-                permission_mode="acceptEdits")), task, folder, tmp, xdg)
+                permission_mode="acceptEdits"), admission=admitting()), task, folder, tmp, xdg)
         self.assertEqual(low[0][low[0].index("--effort") + 1], "low")
         self.assertEqual(high[0][high[0].index("--effort") + 1], "high")
         self.assertEqual(high[0][high[0].index("--permission-mode") + 1], "acceptEdits")
@@ -427,7 +433,7 @@ class SessionAndEnvironmentTests(unittest.TestCase):
                 return {"stdout": SUCCESS, "stderr": b"", "exit": 0, "signal": None, "timed_out": False, "seconds": 0.0}
 
             arm = arms.DirectArm("claude_code", model="m", claude=arms.ClaudeCodeSettings(
-                binary=sys.executable, pass_env=["TMPDIR", "XDG_RUNTIME_DIR", "HOME"]))
+                binary=sys.executable, pass_env=["TMPDIR", "XDG_RUNTIME_DIR", "HOME"]), admission=admitting())
             with scratch_mod.attempt("pass-env", tmp, xdg) as sc, patch.object(arms, "run_process", fake), \
                     patch.dict(os.environ, {"TMPDIR": str(tmp), "XDG_RUNTIME_DIR": str(xdg), "HOME": "/nowhere"}):
                 arm.run(task, folder, sc, 1)

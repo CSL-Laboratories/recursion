@@ -44,6 +44,8 @@ from recursion_core.routes import ClaudeCodeAdapter, ConnectionBreaker, RouteSer
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 from recursion_core.routes.tests.fakes import FakeClock, request
+from recursion_core.routes.tests.fakes import admitting
+from recursion_core.routes.tests.fakes import admitted_run
 
 LINUX = sys.platform.startswith('linux')
 LINUX_ONLY = ('Linux-only: the composed daemon needs pidfd, FIFO stdio, AF_UNIX peer credentials and systemd '
@@ -171,7 +173,7 @@ class ComposedDaemonTest(unittest.TestCase):
     def boot(self, **options):
         daemon = Daemon(Registry(self.state), ProcessUnitManager(self.units), boot_id=lambda: BOOT)
         daemon.sweep()
-        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes, **options)
+        composed = adapter.compose_control(daemon, self.state, environ=self.environ, routes=self.routes, **options, admission=admitting())
         composed.control.reconcile()
         self.open.append((daemon, composed))
         return daemon, composed
@@ -1434,7 +1436,7 @@ class LauncherTest(unittest.TestCase):
         clock = FakeClock()
         breaker = ConnectionBreaker(clock)
         service = RouteService({'claude_code': ClaudeCodeAdapter(self.launcher(), clock, lambda *_: '',
-                                                                 {'PATH': '/usr/bin:/bin'})}, breaker, clock)
+                                                                 {'PATH': '/usr/bin:/bin'})}, breaker, clock, admission=admitting())
         result = service.handle(request())
         self.assertEqual((result['code'], result['detail'], result['breaker_effect']),
                          (c.LAUNCH_REFUSED, 'no_run_context', 'none'))
@@ -1831,7 +1833,7 @@ class RealUserManagerTest(unittest.TestCase):
         ctx = launcher.RunContext(run_id)
         self.addCleanup(lambda: subprocess.run(['systemctl', '--user', 'stop', f'recursion-run-{run_id}.service'],
                                                capture_output=True, check=False))
-        with launcher.bound_run(ctx):
+        with launcher.bound_run(ctx), admitted_run(ctx.run_id):
             process = launcher.ProductionLauncher('claude_code', daemon, manager, tmp / 'state')(
                 [str(engine), '-p'], env={'PATH': '/usr/bin:/bin'})
         self.addCleanup(process.close)

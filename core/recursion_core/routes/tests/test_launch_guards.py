@@ -18,6 +18,7 @@ from recursion_core.routes.profile_route import profile_adapters
 from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, codex_script, request
 from recursion_core.subscription_routes import WrapperInstall, measure_package_pin
+from recursion_core.routes.tests.fakes import admitting
 
 PKG = pathlib.Path(__file__).resolve().parents[1]
 NOT_POSIX = os.name == "nt" or not hasattr(os, "geteuid")
@@ -30,7 +31,7 @@ class CodexUpdaterTest(unittest.TestCase):
         clock = FakeClock()
         launcher = FakeLauncher(lambda argv, env: codex_script("ok"), clock)
         service = RouteService({"codex": CodexAdapter(launcher, clock, lambda *_: "", {"PATH": "/usr/bin"})},
-                               ConnectionBreaker(clock), clock)
+                               ConnectionBreaker(clock), clock, admission=admitting())
         for i in range(48):  # 48 turns, one every 90 s: 72 minutes of fake clock
             res = service.handle(request(rid=f"r{i}", engine="codex", model="gpt-5"))
             self.assertEqual(res["status"], "ok")
@@ -82,7 +83,7 @@ class SubscriptionRouteReuseTest(unittest.TestCase):
         adapters = profile_adapters(self.launcher, self.clock, lambda cid, name: {"k1": "sk-test"}[cid],
                                     {"PATH": "/usr/bin", "HOME": "/home/operator", "CLAUDE_CODE_OAUTH_TOKEN": "x"},
                                     argv=pinned_argv, driver=drive, operator_home="/home/operator")
-        self.service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock)
+        self.service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock, admission=admitting())
 
     def pin(self) -> WrapperInstall:
         root = pathlib.Path(tempfile.mkdtemp(prefix="route-pin-"))
@@ -104,7 +105,7 @@ class SubscriptionRouteReuseTest(unittest.TestCase):
         adapters = profile_adapters(self.launcher, self.clock, lambda cid, name: "sk-test",
                                     {"PATH": "/usr/bin", "HOME": "/home/operator"},
                                     argv=pinned_argv, driver=drive, operator_home="/home/operator")
-        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock)
+        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock, admission=admitting())
         res = service.handle(self.req("pi", {"provider": "anthropic", "auth": "api_key",
                                               "credential_env": "ANTHROPIC_API_KEY"}, wrapper=self.pin()))
         self.assertEqual(res["code"], c.DEADLINE_EXCEEDED)
@@ -141,7 +142,7 @@ class SubscriptionRouteReuseTest(unittest.TestCase):
         adapters = profile_adapters(self.launcher, self.clock, lambda cid, name: "sk-test",
                                     {"PATH": "/usr/bin", "HOME": "/home/operator"},
                                     argv=lambda req: ["pi"], driver=lambda *a: {}, operator_home="/home/operator")
-        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock)
+        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock, admission=admitting())
         profile = {"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"}
         res = service.handle(self.req("pi", profile, wrapper=self.pin()))
         self.assertEqual((res["code"], res["detail"]), (c.SUBSCRIPTION_ROUTE_REFUSED, "argv0_not_pinned"))
@@ -162,7 +163,7 @@ class SubscriptionRouteReuseTest(unittest.TestCase):
         adapters = profile_adapters(self.launcher, self.clock, lambda cid, name: asked.append(name) or "sk-test",
                                     {"PATH": "/usr/bin"}, argv=lambda req: ["pi"], driver=lambda *a: {},
                                     operator_home="/home/operator")
-        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock)
+        service = RouteService(adapters, ConnectionBreaker(self.clock), self.clock, admission=admitting())
         profile = {"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"}
         for name in ("SECRET_THING", "OPENAI_API_KEY"):  # not listed for pi; listed but not the profile's
             req = request(engine="pi", model="m", kind="api_key", conn_id="k1", credential_env=name,

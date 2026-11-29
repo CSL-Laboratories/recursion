@@ -20,6 +20,7 @@ from recursion_core.routes.codex import CodexAdapter
 from recursion_core.routes.service import RouteService
 from recursion_core.routes.tests.fakes import (HANG, FakeClock, FakeLauncher, claude_error, claude_limit, claude_ok,
                                                codex_script, request)
+from recursion_core.routes.tests.fakes import admitting
 
 PKG = Path(__file__).resolve().parents[1]
 PARENT = {
@@ -48,7 +49,7 @@ class Harness:
         self.service = RouteService(
             {"claude_code": ClaudeCodeAdapter(*args, wall_clock=self.clock),
              "codex": CodexAdapter(*args, wall_clock=self.clock)},
-            self.breaker, self.clock, limits=limits)
+            self.breaker, self.clock, limits=limits, admission=admitting())
 
     def handle(self, req):
         res = self.service.handle(json.loads(json.dumps(req)))
@@ -79,7 +80,7 @@ class SubscriptionRouteTest(unittest.TestCase):
         launcher = FakeLauncher([claude_ok()], clock)
         parent = {k: v for k, v in PARENT.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
         svc = RouteService({"claude_code": ClaudeCodeAdapter(launcher, clock, lambda *a: "x", parent)},
-                           ConnectionBreaker(clock), clock)
+                           ConnectionBreaker(clock), clock, admission=admitting())
         svc.handle(request())
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", launcher.calls[0]["env"])
         self.assertNotIn("DISABLE_LOGIN_COMMAND", launcher.calls[0]["env"])
@@ -464,7 +465,7 @@ class LimitsTest(unittest.TestCase):
             return Proc()
 
         adapter = ClaudeCodeAdapter(launch, clock, lambda *a: "", PARENT, wall_clock=clock)
-        service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock)
+        service = RouteService({"claude_code": adapter}, ConnectionBreaker(clock), clock, admission=admitting())
         order = [{"engine": "claude_code", "model": "m-b", "connection": {"kind": "subscription", "id": "login-B"},
                   "api_key_helper": "absent"}]
         res = service.handle(request(deadline_s=60, limits={"on_limit": "fallback", "fallback": order}))

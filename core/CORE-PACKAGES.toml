@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 7
+for_owner_max = 8
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -107,6 +107,14 @@ name = "subscription_routes"
 section = "core"
 what = "The limits on a route that runs on a subscription login, in the loop the core runs itself."
 placed_by = [
+  { kind = "section", ref = "3.3", contract = "pinned" },
+]
+
+[[package]]
+name = "admission"
+section = "for_owner"
+what = "The one admission function that every start of a run passes, with the person's rows and the plugins' checks."
+builds_it = [
   { kind = "section", ref = "3.3", contract = "pinned" },
 ]
 

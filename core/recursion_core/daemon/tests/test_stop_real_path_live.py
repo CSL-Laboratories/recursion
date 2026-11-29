@@ -85,6 +85,7 @@ import tempfile
 import threading
 import time
 import unittest
+from recursion_core.routes.tests.fakes import admitted_run
 
 LIVE_CELLS_ENV = 'RECURSION_USER_MANAGER_CELLS'
 
@@ -523,7 +524,7 @@ class StopOnTheRealPathTests(_TimerOffInCleanup, unittest.TestCase):
         out = folder / 'standin.pid'
         argv = [sys.executable, '-I', '-c', STANDIN, str(out), self.mark, str(STANDIN_LIFE_S), self.detach]
         ctx = launcher.RunContext(run_id)
-        with launcher.bound_run(ctx):
+        with launcher.bound_run(ctx), admitted_run(ctx.run_id):
             process = self.launch(argv, env={'PATH': '/usr/bin:/bin'})
         self.processes.append(process)
         print(f'{STARTED_LINE} {unit}', file=sys.stderr, flush=True)

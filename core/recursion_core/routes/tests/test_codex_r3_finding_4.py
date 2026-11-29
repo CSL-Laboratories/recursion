@@ -18,6 +18,7 @@ from recursion_core.routes import CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import codex as codex_module
 from recursion_core.routes import contract as c
 from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, request
+from recursion_core.routes.tests.fakes import admitting
 
 # These tests drive the adapter through a fake launcher only. DRIVER-CC's R3-7 (#376) refuses native Windows
 # at the shared adapter boundary before the launcher; pinning the host test keeps them running there (the
@@ -39,7 +40,7 @@ class AstraCodexReadFailureTest(unittest.TestCase):
                        {"id":4,"result":{}}, {"method":"turn/completed","params":{"turn":{"status":"completed"}}}]
         launcher = FakeLauncher([script], clock)
         breaker = ConnectionBreaker(clock)
-        service = RouteService({"codex":CodexAdapter(launcher,clock,lambda *_:"FAKE-key",{})},breaker,clock)
+        service = RouteService({"codex":CodexAdapter(launcher,clock,lambda *_:"FAKE-key",{})},breaker,clock, admission=admitting())
         result = service.handle(request(engine="codex",model="gpt-5",kind="api_key",conn_id="key",credential_env="CODEX_API_KEY"))
         return result, launcher.processes[0], breaker
 
@@ -80,7 +81,7 @@ class _Reads:
         launcher = FakeLauncher([script], clock)
         breaker = ConnectionBreaker(clock)
         service = RouteService({"codex": CodexAdapter(launcher, clock, lambda *_: "FAKE-key", {}, wall_clock=clock)},
-                               breaker, clock)
+                               breaker, clock, admission=admitting())
         extra = {"conn_id": "key", "credential_env": "CODEX_API_KEY"} if kind == "api_key" else {"conn_id": "login"}
         res = service.handle(request(engine="codex", model="gpt-5", kind=kind, **extra))
         return res, launcher.processes[0], breaker
@@ -168,7 +169,7 @@ class ErrorBoundaryTest(_Reads, unittest.TestCase):
                       "id": "tu-1", "items": [], "status": "failed", "error": error}}}]
         launcher = FakeLauncher([script], clock)
         service = RouteService({"codex": CodexAdapter(launcher, clock, lambda *_: "FAKE-key", {}, wall_clock=clock)},
-                               ConnectionBreaker(clock), clock)
+                               ConnectionBreaker(clock), clock, admission=admitting())
         return service.handle(request(engine="codex", model="gpt-5", conn_id="login"))
 
     def test_unknown_error_info_is_not_saved_as_raw_detail(self):

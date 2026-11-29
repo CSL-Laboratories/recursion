@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
+from recursion_core.admission import require_admitted
 from recursion_core.child_env import build_child_env, spawn
 from recursion_core.child_env.policy import (
     BASE_NAMES, VALUE_ALL_PROXY, VALUE_URLS, _ALL_PROXY_SCHEMES, _unsafe_proxy,
@@ -311,12 +312,19 @@ def _is_provider_credential(name: str) -> bool:
     return upper.endswith(("_API_KEY", "_TOKEN", "_AUTH_TOKEN")) or upper in ("OPENAI_BASE_URL",)
 
 
-def _spawn_checked(argv: Sequence[str], decision: OwnLoopDecision, home: str, cwd: str | None) -> subprocess.Popen:
-    """Rebuild the checked child through ``build_child_env`` and start it. ``Popen`` is read at the call."""
+def _spawn_checked(argv: Sequence[str], decision: OwnLoopDecision, home: str, cwd: str | None,
+                   launcher: Callable[..., subprocess.Popen] | None) -> subprocess.Popen:
+    """Rebuild the checked child through ``build_child_env`` and start it with the injected ``launcher``.
+
+    The run must hold its admission (``admission.scope``) on this thread; without it nothing starts.
+    """
 
     parent = {name: value for name, value in decision.child_env.items() if name != "HOME"}
     validated = build_child_env("codex", home=home, auth_mode="subscription", parent=parent)
-    return spawn(list(argv), validated, cwd=cwd, popen=subprocess.Popen)
+    require_admitted("own_loop")
+    if not callable(launcher):
+        raise TypeError("an own-loop child is started only by the launcher handed in (launcher=)")
+    return spawn(list(argv), validated, cwd=cwd, popen=launcher)
 
 
 def spawn_copilot_own_loop(
@@ -327,11 +335,12 @@ def spawn_copilot_own_loop(
     home: str,
     has_copilot_login: Callable[[], bool] | None = None,
     cwd: str | None = None,
+    launcher: Callable[..., subprocess.Popen] | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_copilot_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 
     decision = check_copilot_own_loop(route, parent_env, has_copilot_login=has_copilot_login)
-    return decision, _spawn_checked(argv, decision, home, cwd)
+    return decision, _spawn_checked(argv, decision, home, cwd, launcher)
 
 
 def spawn_nous_own_loop(
@@ -343,10 +352,11 @@ def spawn_nous_own_loop(
     current_user: str | None = None,
     interactive_users: Iterable[str] | None = None,
     cwd: str | None = None,
+    launcher: Callable[..., subprocess.Popen] | None = None,
 ) -> tuple[OwnLoopDecision, subprocess.Popen]:
     """``check_nous_own_loop`` then ``child_env.spawn``. A refused env never reaches ``Popen``."""
 
     decision = check_nous_own_loop(
         route, parent_env, current_user=current_user, interactive_users=interactive_users,
     )
-    return decision, _spawn_checked(argv, decision, home, cwd)
+    return decision, _spawn_checked(argv, decision, home, cwd, launcher)

@@ -248,6 +248,166 @@ class S2bRegressions(unittest.TestCase):
                 self.assertEqual(written(words), line)
                 self.assertFalse(set('\n\r') & set(line))
 
+    @staticmethod
+    def joins_next_line(line):
+        # systemd v255's unit-file reader (config_parse, src/shared/conf-parser.c lines 382
+        # to 402): the escape state is carried along the line, and a line whose last
+        # backslash is not itself escaped takes the next line of the file into it.
+        escaped = False
+        for character in line:
+            if escaped:
+                escaped = False
+            elif character == '\\':
+                escaped = True
+        return escaped
+
+    def assert_backslash_refused(self, argv, named):
+        with self.assertRaises(engine_user.SessionLaunchRefused) as raised:
+            engine_user.refuse_session_launch(argv)
+        text = str(raised.exception)
+        self.assertIn(named, text)
+        self.assertIn('ends in a backslash', text)
+        for leaked in ('\\', 'S2B_VALUE'):
+            self.assertNotIn(leaked, text)
+
+    def test_f08_a_value_that_ends_in_an_odd_run_of_backslashes_is_refused(self):
+        # Written raw, ``Description=x\`` takes the next line of the unit file into the
+        # value; in an argv that also sets ``-p User=`` that line could be the account.
+        cases = (
+            (['systemd-run', '--description=x\\'], '--description'),
+            (['systemd-run', '-pSyslogIdentifier=x\\'], '--property SyslogIdentifier='),
+            (['systemd-run', '--description', 'x\\'], '--description'),
+            (['systemd-run', '-pDescription=x\\\\\\'], '--property Description='),
+            (['systemd-run', '-p', 'Description=x\\'], '--property Description='),
+            (['systemd-run', '--property=UnsetEnvironment=S2B_VALUE\\'],
+             '--property UnsetEnvironment='),
+            (['systemd-run', '-qpUser=S2B_VALUE\\'], '--property User='),
+        )
+        for argv, named in cases:
+            with self.subTest(argv=argv):
+                self.assert_backslash_refused(argv + ['--', '/bin/true'], named)
+        options = (
+            'host', 'machine', 'unit', 'description', 'slice', 'expand-environment',
+            'service-type', 'uid', 'gid', 'nice', 'working-directory', 'setenv',
+            'path-property', 'socket-property', 'on-active', 'on-boot', 'on-startup',
+            'on-unit-active', 'on-unit-inactive', 'on-calendar', 'timer-property',
+        )
+        for option in options:
+            for argv in (['systemd-run', f'--{option}=Environment=S2B_VALUE\\'],
+                         ['systemd-run', f'--{option}', 'Environment=S2B_VALUE\\']):
+                with self.subTest(argv=argv):
+                    self.assert_backslash_refused(argv + ['--', '/bin/true'], f'--{option}')
+        for letter, option in (('H', 'host'), ('M', 'machine'), ('u', 'unit'), ('E', 'setenv')):
+            for argv in (['systemd-run', f'-{letter}S2B_VALUE\\'],
+                         ['systemd-run', f'-q{letter}', 'S2B_VALUE\\']):
+                with self.subTest(argv=argv):
+                    self.assert_backslash_refused(argv + ['--', '/bin/true'], f'--{option}')
+        with self.subTest(element='X=S2B_VALUE\\'):
+            self.assert_backslash_refused(['systemd-run', 'X=S2B_VALUE\\', '--', '/bin/true'],
+                                          'before "--"')
+        # An even run ends the escape, and a backslash inside the value is no line end.
+        for argv in (['systemd-run', '--description=x\\\\'],
+                     ['systemd-run', '-pSyslogIdentifier=x\\\\'],
+                     ['systemd-run', '-pDescription=x\\\\\\\\'],
+                     ['systemd-run', '--description', 'a\\b']):
+            with self.subTest(argv=argv):
+                engine_user.refuse_session_launch(argv + ['--', '/bin/true'])
+        # After the options' ``--`` the command's own arguments are not options.
+        engine_user.refuse_session_launch(['systemd-run', '--', '/bin/echo', 'y\\'])
+
+    def test_f08_an_environment_value_that_ends_in_a_backslash_is_written_safe(self):
+        # systemd v255 writes an Environment word quoted and C-escaped (unit_concat_strv
+        # with UNIT_ESCAPE_C, dbus-execute.c; cescape doubles the backslash), so the
+        # written line ends in a quote. A raw Description line ends in the backslash.
+        def written(words):
+            def escaped(word):
+                for raw, esc in (('\\', '\\\\'), ('"', '\\"'), ('\n', '\\n'), ('\r', '\\r')):
+                    word = word.replace(raw, esc)
+                return word
+            return 'Environment=' + ' '.join(f'"{escaped(word)}"' for word in words)
+
+        # systemd-run unescapes ``"A=1\\"`` and ``A=1\\`` to the one word ``A=1\``.
+        for element in ('-pEnvironment="A=1\\\\"', '-pEnvironment=A=1\\\\',
+                        '--property=Environment=A=1\\'):
+            with self.subTest(element=element):
+                engine_user.refuse_session_launch(['systemd-run', element, '--', '/bin/true'])
+        line = written(['A=1\\'])
+        self.assertEqual(line, 'Environment="A=1\\\\"')
+        self.assertFalse(self.joins_next_line(line))
+        self.assertFalse(self.joins_next_line(written(['A=1\\\\\\', 'B=\\'])))
+        self.assertTrue(self.joins_next_line('Description=x\\'))
+        self.assertTrue(self.joins_next_line('SyslogIdentifier=a\\b\\\\\\'))
+        self.assertFalse(self.joins_next_line('Description=x\\\\'))
+        self.assertFalse(self.joins_next_line('Description=a\\b'))
+        # The check's rule is the reader's rule, on raw lines of each parity.
+        for value in ('x', 'x\\', 'x\\\\', 'x\\\\\\', 'a\\b', '\\', ''):
+            with self.subTest(value=value):
+                argv = ['systemd-run', f'--description={value}', '--', '/bin/true']
+                if self.joins_next_line(f'Description={value}'):
+                    with self.assertRaises(engine_user.SessionLaunchRefused):
+                        engine_user.refuse_session_launch(argv)
+                else:
+                    engine_user.refuse_session_launch(argv)
+
+    def test_f08_a_nul_in_any_argv_element_is_refused_by_the_check(self):
+        # systemd's unit-file reader takes NUL as a line end (read_line, fileio.c); the
+        # check refuses it itself and does not rest on the exec layer refusing it.
+        for argv in (['systemd-run', '-pDescription=x\0[Service]\0PAMName=login', '--', '/bin/true'],
+                     ['systemd-run', '-pEnvironment=A=1\0B=2', '--', '/bin/true'],
+                     ['systemd-run', '--', '/bin/echo', 'S2B_VALUE\0'],
+                     ['/opt/engine/bin/claude', '--print', 'S2B_VALUE\0x'],
+                     ['/fake\0']):
+            with self.subTest(argv=argv):
+                with self.assertRaises(engine_user.SessionLaunchRefused) as raised:
+                    engine_user.refuse_session_launch(argv)
+                text = str(raised.exception)
+                self.assertIn('NUL', text)
+                for leaked in ('\0', 'S2B_VALUE', '[Service]', 'PAMName='):
+                    self.assertNotIn(leaked, text)
+
+    def test_f08_the_options_are_read_as_systemd_run_reads_them(self):
+        # getopt_long gives an option that takes an argument the next element even when it
+        # is ``--`` (src/run/run.c lines 199 to 243 and 254, v255), so the options go on.
+        with self.subTest(example='--description --'):
+            self.assertRaisesRegex(
+                engine_user.SessionLaunchRefused, 'PAMName property',
+                engine_user.refuse_session_launch,
+                ['systemd-run', '--description', '--', '-pPAMName=login', '--', '/bin/true'])
+        with self.subTest(example='-p --'):
+            self.assert_line_break_refused(
+                ['systemd-run', '-p', '--', '-pDescription=x\n[Service]\nPAMName=login', '--',
+                 '/bin/true'], '--property Description=')
+        bare = ['--host', '--machine', '--unit', '--property', '--description', '--slice',
+                '--expand-environment', '--service-type', '--uid', '--gid', '--nice',
+                '--working-directory', '--setenv', '--path-property', '--socket-property',
+                '--on-active', '--on-boot', '--on-startup', '--on-unit-active',
+                '--on-unit-inactive', '--on-calendar', '--timer-property', '--descr', '--prop',
+                '-H', '-M', '-u', '-p', '-E', '-qp', '-qGE']
+        for option in bare:
+            with self.subTest(option=option):
+                with self.assertRaises(engine_user.SessionLaunchRefused) as raised:
+                    engine_user.refuse_session_launch(
+                        ['systemd-run', option, '--', '-pPAMName=login', '--', '/bin/true'])
+                self.assertIn('PAMName property', str(raised.exception))
+        # A flag takes no argument: its ``--`` ends the options, and what follows is the command.
+        for flag in ('--quiet', '-q', '--system', '--user', '--tty', '--pty', '-qG'):
+            with self.subTest(flag=flag):
+                engine_user.refuse_session_launch(
+                    ['systemd-run', flag, '--', '/bin/echo', '-pPAMName=login'])
+
+    def test_f08_the_environment_key_is_matched_whole(self):
+        # Only the key Environment keeps a line break; a key that begins or ends with it is
+        # another property and is refused (a prefix match of the key would let these by).
+        for key in ('EnvironmentFile', 'Environments', 'PassEnvironment', 'UnsetEnvironment'):
+            for argv in (['systemd-run', f'-p{key}=x\n[Service]\nPAMName=login'],
+                         ['systemd-run', f'--property={key}=S2B_VALUE\rB=1'],
+                         ['systemd-run', '-p', f'{key}=S2B_VALUE\r\nB=1']):
+                with self.subTest(argv=argv):
+                    self.assert_line_break_refused(argv + ['--', '/bin/true'], f'--property {key}=')
+            with self.subTest(key=key, backslash=True):
+                self.assert_backslash_refused(
+                    ['systemd-run', f'-p{key}=S2B_VALUE\\', '--', '/bin/true'], f'--property {key}=')
+
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux launcher witnesses')
 class S2bRunnerWithoutModeDenial(unittest.TestCase):

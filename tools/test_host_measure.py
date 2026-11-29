@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import decimal
+import fractions
 import importlib.util
 import io
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -447,6 +450,196 @@ class DrainPromiseTests(unittest.TestCase):
         self.assertEqual(fds, fds_before, "the read end of the pipe is still open")
 
 
+def _says_no(self, other) -> bool:
+    return False
+
+
+def _refuses(*args, **kwargs):
+    raise RuntimeError("this value refuses to be used")
+
+
+class SaysNoFloat(float):
+    """A float every comparison of which answers False."""
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = _says_no
+    __hash__ = float.__hash__
+
+
+class ContraryFloat(float):
+    """A float every comparison of which answers the opposite of the truth."""
+    __lt__, __le__, __gt__, __ge__ = float.__ge__, float.__gt__, float.__le__, float.__lt__
+    __eq__, __ne__ = float.__ne__, float.__eq__
+    __hash__ = float.__hash__
+
+
+class RaisingFloat(float):
+    """A float whose comparisons, hash, repr, str and format raise."""
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuses
+    __hash__ = __repr__ = __str__ = __format__ = _refuses
+
+
+class FloatRaisesFloat(float):
+    """A float whose conversion to float raises."""
+    __float__ = _refuses
+
+
+class FloatLiesFloat(float):
+    """A float of 0.01 that says it is 0.2 when it is turned into a float."""
+    def __float__(self) -> float:
+        return 0.2
+
+
+class FloatGivesTextFloat(float):
+    """A float whose conversion to float gives text."""
+    def __float__(self):
+        return "0.2"
+
+
+class FloatGivesSubclassFloat(float):
+    """A float whose conversion gives a float subclass of 1e10 whose comparisons answer False."""
+    def __float__(self):
+        return SaysNoFloat(1e10)
+
+
+class OnceOnlyFloat(float):
+    """A float that can be turned into a float once; every later conversion raises."""
+    def __float__(self) -> float:
+        if getattr(self, "converted", False):
+            raise RuntimeError("this value was already turned into a float once")
+        self.converted = True
+        return float.__float__(self)
+
+
+class _NamelessType(type):
+    @property
+    def __name__(cls):
+        raise RuntimeError("this type's name cannot be read")
+
+
+class NamelessFloat(float, metaclass=_NamelessType):
+    """A float whose type's name cannot be read (so a plain repr of it cannot be made)."""
+
+
+class SaysNoInt(int):
+    """An int every comparison of which answers False."""
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = _says_no
+    __hash__ = int.__hash__
+
+
+class RaisingInt(int):
+    """An int whose comparisons, hash and repr raise."""
+    __lt__ = __le__ = __gt__ = __ge__ = __eq__ = __ne__ = _refuses
+    __hash__ = __repr__ = _refuses
+
+
+class IntFloatRaisesInt(int):
+    """An int whose conversion to float raises."""
+    __float__ = _refuses
+
+
+class IntIndexRaisesInt(int):
+    """An int whose __index__ raises (float() does not need it)."""
+    __index__ = _refuses
+
+
+class DuckSeconds:
+    """Not a number type, but it turns itself into the float 0.2."""
+    def __float__(self) -> float:
+        return 0.2
+
+
+class Fresh:
+    """A row whose value is made anew for every use (for a value that changes when used)."""
+    def __init__(self, make) -> None:
+        self.make = make
+
+
+LEFT_OUT = object()  # the cell leaves the argument out, so the default applies
+A, R = "accepted", "refused"  # what a cell must be; "either" lets a row take either
+
+_W, _J, _LIMIT = host_measure.READER_WAIT_S, host_measure.READER_JOIN_S, threading.TIMEOUT_MAX
+
+# THE TABLE of values for the reader's two waits: (label, value, as reader_join_s, as
+# reader_wait_s). Each row is run in both positions, against the default of the other, through
+# measure_once and through measure_runs. A cell must be REFUSED with nothing started or
+# ACCEPTED and leave nothing after a run with a silent descendant holding the pipe, and it must
+# be the one the row says. The next odd value is one more row.
+WAIT_TABLE = (
+    ("left out (the default)", LEFT_OUT, A, A),
+    ("0.0", 0.0, R, A),
+    ("-0.0", -0.0, R, A),
+    ("the least float above 0", 5e-324, R, A),
+    ("the least float below 0", -5e-324, R, R),
+    ("-1.0", -1.0, R, R),
+    ("the default wait", _W, R, A),
+    ("just below the default wait", math.nextafter(_W, 0.0), R, A),
+    ("just above the default wait", math.nextafter(_W, math.inf), A, A),
+    ("the default join", _J, A, R),
+    ("just below the default join", math.nextafter(_J, 0.0), A, A),
+    ("just above the default join", math.nextafter(_J, math.inf), A, R),
+    ("1e9", 1e9, A, R),
+    ("the join limit", _LIMIT, A, R),
+    ("just below the join limit", math.nextafter(_LIMIT, 0.0), A, R),
+    ("just above the join limit", math.nextafter(_LIMIT, math.inf), R, R),
+    ("twice the join limit", _LIMIT * 2, R, R),
+    ("the largest float", sys.float_info.max, R, R),
+    ("minus the largest float", -sys.float_info.max, R, R),
+    ("nan", math.nan, R, R),
+    ("inf", math.inf, R, R),
+    ("-inf", -math.inf, R, R),
+    ("int 0", 0, R, A),
+    ("int 1", 1, A, R),
+    ("int -1", -1, R, R),
+    ("int at the join limit", int(_LIMIT), A, R),
+    ("int just above the join limit", int(_LIMIT) + 1, R, R),
+    ("int 10**10", 10**10, R, R),
+    ("a huge int (10**400)", 10**400, R, R),
+    ("a huge negative int", -(10**400), R, R),
+    ("an int too long to show (10**5000)", 10**5000, R, R),
+    ("Decimal 0.5", decimal.Decimal("0.5"), A, R),
+    ("Decimal 0.05", decimal.Decimal("0.05"), R, A),
+    ("Decimal -0.5", decimal.Decimal("-0.5"), R, R),
+    ("Decimal 1e10", decimal.Decimal("1e10"), R, R),
+    ("Decimal NaN", decimal.Decimal("NaN"), R, R),
+    ("Decimal sNaN", decimal.Decimal("sNaN"), R, R),
+    ("Decimal Infinity", decimal.Decimal("Infinity"), R, R),
+    ("Fraction 1/2", fractions.Fraction(1, 2), A, R),
+    ("Fraction 1/20", fractions.Fraction(1, 20), R, A),
+    ("Fraction 1/10**400 (a float of 0)", fractions.Fraction(1, 10**400), R, A),
+    ("Fraction 10**400 (too large for a float)", fractions.Fraction(10**400, 1), R, R),
+    ("bool True", True, R, R),
+    ("bool False", False, R, R),
+    ("None", None, R, R),
+    ("text 0.5", "0.5", R, R),
+    ("text abc", "abc", R, R),
+    ("bytes 0.5", b"0.5", R, R),
+    ("a memoryview of 0.5", memoryview(b"0.5"), R, R),
+    ("complex 1j", 1j, R, R),
+    ("a plain object", object(), R, R),
+    ("a float of 1e10 whose comparisons answer False", SaysNoFloat(1e10), R, R),
+    ("a float of 0.01 whose comparisons answer False", SaysNoFloat(0.01), R, A),
+    ("a float of 0.2 whose comparisons answer False", SaysNoFloat(0.2), A, A),
+    ("a float of 1e10 whose comparisons answer the opposite", ContraryFloat(1e10), R, R),
+    ("a float of 0.01 whose comparisons answer the opposite", ContraryFloat(0.01), R, A),
+    ("a float of 0.2 whose comparisons answer the opposite", ContraryFloat(0.2), A, A),
+    ("a float of 0.2 whose comparisons, hash and repr raise", RaisingFloat(0.2), A, A),
+    ("a float of 1e10 whose comparisons, hash and repr raise", RaisingFloat(1e10), R, R),
+    ("a float of 0.2 whose type's name cannot be read", NamelessFloat(0.2), A, A),
+    ("a float of 1e10 whose type's name cannot be read", NamelessFloat(1e10), R, R),
+    ("a float of 0.2 whose conversion raises", FloatRaisesFloat(0.2), R, R),
+    ("a float of 0.01 that converts to 0.2", FloatLiesFloat(0.01), A, A),
+    ("a float whose conversion gives text", FloatGivesTextFloat(0.2), R, R),
+    ("a float whose conversion gives a float subclass of 1e10", FloatGivesSubclassFloat(0.2), R, R),
+    ("a float of 0.2 that can be turned into a float only once",
+     Fresh(lambda: OnceOnlyFloat(0.2)), A, A),
+    ("an int of 10**10 whose comparisons answer False", SaysNoInt(10**10), R, R),
+    ("an int of 0 whose comparisons answer False", SaysNoInt(0), R, A),
+    ("an int of 1 whose comparisons, hash and repr raise", RaisingInt(1), A, R),
+    ("an int of 1 whose conversion to float raises", IntFloatRaisesInt(1), R, R),
+    ("an int of 1 whose __index__ raises", IntIndexRaisesInt(1), A, R),
+    ("not a number type, converts to 0.2", DuckSeconds(), A, A),
+)
+
+
 @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "requires /proc/self/fd")
 class NothingIsLeftTests(unittest.TestCase):
     """After every run the tool has the threads and the open descriptors it had before it."""
@@ -721,6 +914,93 @@ class NothingIsLeftTests(unittest.TestCase):
         )
         self.assertIsNone(result[3])
         self.assertTrue(alive, "the descendant should still hold the pipe")
+
+    def run_cell(self, entry: str, command: list[str], options: dict) -> tuple:
+        """One run of a cell of WAIT_TABLE: (refusal or None, hosts started), nothing left."""
+        handles = []
+        original_start = host_measure.start_host
+
+        def keep_handle(cmd: list[str]):
+            child = original_start(cmd)
+            handles.append(child)
+            return child
+
+        run = getattr(host_measure, entry)
+        extra = {"runs": 1} if entry == "measure_runs" else {}
+        threads_before = set(threading.enumerate())
+        fds_before = sorted(os.listdir("/proc/self/fd"))
+        children_before = self.children()
+        refusal = escaped = None
+        try:
+            with mock.patch.object(host_measure, "start_host", side_effect=keep_handle):
+                run(command, idle_s=0, ready_timeout_s=10, **extra, **options)
+        except ValueError as exc:
+            refusal = exc
+        except Exception as exc:
+            escaped = exc
+        threads_after = set(threading.enumerate())
+        fds_after = sorted(os.listdir("/proc/self/fd"))
+        children_after = self.children()
+        closed = [child.stdout.closed for child in handles]
+        descendant_alive = self.descendant_alive()
+        self.end_descendant()
+        for child in handles:
+            if child.poll() is None:
+                host_measure.stop_host(child)
+            if not child.stdout.closed:
+                child.stdout.close()
+        self.assertIsNone(escaped, f"neither refused nor run: {type(escaped).__name__}: {escaped}")
+        self.assertEqual(threads_after - threads_before, set(), "a thread is left")
+        self.assertEqual(fds_after, fds_before, "a descriptor is left")
+        self.assertEqual(children_after, children_before, "a child process is left")
+        if refusal is not None:
+            self.assertEqual(handles, [], "refused, but a host was started")
+            self.assertIn("Nothing was started", str(refusal))
+        else:
+            self.assertEqual(len(handles), 1, "accepted, but no host was run")
+            self.assertEqual(closed, [True], "the read end of the pipe is still open")
+            self.assertTrue(descendant_alive, "the descendant should hold the pipe")
+        return refusal
+
+    def test_every_value_of_either_wait_is_refused_with_nothing_started_or_leaves_nothing(
+        self,
+    ) -> None:
+        # Generated from WAIT_TABLE: each row in both positions, against the default of the
+        # other, through measure_once and measure_runs. A cell is REFUSED (ValueError, no host
+        # started, the threads, descriptors and child processes as before) or ACCEPTED (one
+        # host, a good run with a silent descendant holding the pipe, and when the run returns
+        # the read end shut and the threads, descriptors and child processes as before), and it
+        # is what its row says. Anything else fails with the cell named.
+        host_after = "os.write(1, b'ready\\n')\ntime.sleep(120)\n"
+        defaults = {
+            "reader_join_s": host_measure.READER_JOIN_S,
+            "reader_wait_s": host_measure.READER_WAIT_S,
+        }
+        cells = 0
+        for label, value, *expected in WAIT_TABLE:
+            for position, want in zip(defaults, expected):
+                def options() -> dict:
+                    if value is LEFT_OUT:
+                        return {}
+                    return {position: value.make() if isinstance(value, Fresh) else value}
+
+                for entry in ("measure_once", "measure_runs"):
+                    with self.subTest(cell=f"{entry}, {position} = {label}"):
+                        cells += 1
+                        self.pidfile = self.tmp / f"descendant-{cells}"
+                        command = self.with_descendant(self.SILENT, host_after)
+                        refusal = self.run_cell(entry, command, options())
+                        got = A if refusal is None else R
+                        self.assertIn(want, (A, R, "either"))
+                        if want != "either":
+                            self.assertEqual(got, want, f"{got}, where the row says {want}")
+                        if refusal is not None:
+                            self.assertIn(f"{position} is", str(refusal))
+                            continue
+                        # The check hands back two plain floats: those are what a run uses.
+                        pair = host_measure.check_reader_waits(**{**defaults, **options()})
+                        self.assertEqual([type(figure) for figure in pair], [float, float])
+        self.assertEqual(cells, 4 * len(WAIT_TABLE))
 
 
 if __name__ == "__main__":

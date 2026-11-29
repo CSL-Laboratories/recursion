@@ -8,6 +8,7 @@ import math
 import os
 import platform
 import queue
+import reprlib
 import select
 import statistics
 import subprocess
@@ -141,48 +142,99 @@ class PipeOutput:
         return b""
 
 
-def check_reader_waits(reader_join_s: float, reader_wait_s: float) -> None:
-    """Refuse a pair of the reader's two waits with which a run could leave the reader behind.
+def _shown(value) -> str:
+    """The value as a caller gave it, for the words of a refusal; never raises."""
+    try:
+        return reprlib.repr(value)
+    except Exception:
+        return "a value that cannot be shown"
+
+
+def _plain_seconds(name: str, value) -> tuple[float | None, str | None]:
+    """Turn one of the reader's waits into a plain float, once: (seconds, None) or (None, cause).
+
+    A bool is refused, and so is a value whose type has neither __float__ nor __index__ (text,
+    bytes, None: it is not a number). Any other value is passed to float() exactly once; what
+    float() raises is a refusal, never an escape. float() hands back a plain float whatever the
+    type of the value, so the value's own comparisons, conversion or hash decide nothing later.
+    """
+    try:
+        kind = type(value)
+        if issubclass(kind, bool):
+            return None, f"{name} is a bool, not a number of seconds."
+        if not (hasattr(kind, "__float__") or hasattr(kind, "__index__")):
+            return None, f"{name} is not a number of seconds."
+        return float(value), None
+    except Exception as exc:
+        try:
+            words = f"{type(exc).__name__}: {exc}"
+        except Exception:
+            words = "an error that cannot be shown"
+        return None, f"{name} cannot be turned into a number of seconds ({words})."
+
+
+def check_reader_waits(reader_join_s, reader_wait_s) -> tuple[float, float]:
+    """Turn the reader's two waits into plain floats once, judge them, and hand them back.
 
     The reader waits for the pipe at most reader_wait_s at a time and looks at the stop
-    mark between waits; the main path waits at most reader_join_s for it to end. A pair in
-    which either figure is not a finite number, reader_wait_s is below 0 (poll would then
-    wait without a bound), reader_join_s is above threading.TIMEOUT_MAX (the join would
-    raise OverflowError and leave the reader and the read end behind) or reader_join_s is
-    not greater than reader_wait_s is refused with ValueError, before anything is started.
-    The words name the cause first. The limit of the join is the interpreter's own, read
-    each time the check runs; the tool writes no figure of its own for it.
+    mark between waits; the main path waits at most reader_join_s for it to end. Each figure
+    is first turned into a plain float exactly once (_plain_seconds: a bool, a value that is
+    not a number, or one float() cannot turn into a float is refused). Every rule then judges
+    only those two floats: a pair in which either is not a finite number, reader_wait_s is
+    below 0 (poll would then wait without a bound), reader_join_s is above
+    threading.TIMEOUT_MAX (the join would raise OverflowError and leave the reader and the
+    read end behind) or reader_join_s is not greater than reader_wait_s is refused with
+    ValueError, before anything is started. Otherwise the two floats are returned, and
+    measure_once and measure_runs use only them from then on: the value a caller gave is
+    never read again. The words name both figures and their values (the value as given too,
+    where it was not a plain float or int), then the cause. The limit of the join is the
+    interpreter's own, read each time the check runs; the tool writes no figure of its own
+    for it. That every value of either wait is either refused with nothing started or runs
+    and leaves nothing is held by one generated test over a table of values in
+    tools/test_host_measure.py.
     """
     join_limit_s = threading.TIMEOUT_MAX
-    if not math.isfinite(reader_join_s):
+    join_s, join_cause = _plain_seconds("reader_join_s", reader_join_s)
+    wait_s, wait_cause = _plain_seconds("reader_wait_s", reader_wait_s)
+    if join_cause or wait_cause:
+        cause = " ".join(words for words in (join_cause, wait_cause) if words)
+    elif not math.isfinite(join_s):
         cause = "reader_join_s is not a finite number."
-    elif not math.isfinite(reader_wait_s):
+    elif not math.isfinite(wait_s):
         cause = "reader_wait_s is not a finite number."
-    elif reader_wait_s < 0:
+    elif wait_s < 0:
         cause = "reader_wait_s is below 0, so the reader's wait for the pipe would have no bound."
-    elif reader_join_s > join_limit_s:
+    elif join_s > join_limit_s:
         cause = (
             f"reader_join_s is above {join_limit_s:.15g} seconds, the longest wait for a thread "
             "this interpreter allows (threading.TIMEOUT_MAX), so the wait for the reader would "
             "raise OverflowError."
         )
-    elif reader_join_s <= reader_wait_s:
+    elif join_s <= wait_s:
         cause = (
             "reader_join_s is not greater than reader_wait_s, so the run could stop waiting for "
             "the reader before the reader's last wait ends."
         )
     else:
-        return
+        return join_s, wait_s
+
+    def said(given, seconds: float | None) -> str:
+        if seconds is None:
+            return _shown(given)
+        if type(given) is float or type(given) is int:
+            return f"{seconds:g} seconds"
+        return f"{seconds:g} seconds (given as {_shown(given)})"
+
     raise ValueError(
-        f"the reader's two waits do not fit: reader_join_s is {reader_join_s:g} seconds and "
-        f"reader_wait_s is {reader_wait_s:g} seconds. {cause} The reader waits up to "
+        f"the reader's two waits do not fit: reader_join_s is {said(reader_join_s, join_s)} and "
+        f"reader_wait_s is {said(reader_wait_s, wait_s)}. {cause} The reader waits up to "
         "reader_wait_s at a time for the host's output and the run waits up to reader_join_s "
-        "for the reader to end, so both must be finite, reader_wait_s not below 0 and "
-        "reader_join_s greater than reader_wait_s and not above "
-        f"{join_limit_s:.15g} seconds; with this pair the reader and the read end could be left "
-        "behind. Nothing was started. Pass measure_once or measure_runs a reader_join_s above "
-        f"reader_wait_s and not above {join_limit_s:.15g} seconds (the defaults are "
-        f"{READER_JOIN_S:g} and {READER_WAIT_S:g} seconds)."
+        "for the reader to end, so both must be numbers of seconds (a bool is not one), "
+        "finite, reader_wait_s not below 0 and reader_join_s greater than reader_wait_s and "
+        f"not above {join_limit_s:.15g} seconds; with this pair the reader and the read end "
+        "could be left behind. Nothing was started. Pass measure_once or measure_runs a "
+        f"reader_join_s above reader_wait_s and not above {join_limit_s:.15g} seconds (the "
+        f"defaults are {READER_JOIN_S:g} and {READER_WAIT_S:g} seconds)."
     )
 
 
@@ -192,7 +244,8 @@ def measure_once(
     reader_join_s: float = READER_JOIN_S, reader_wait_s: float = READER_WAIT_S,
 ) -> tuple[float | None, int | None, int | None, str | None]:
     """Return start milliseconds, RSS KiB, peak KiB, and an optional error."""
-    check_reader_waits(reader_join_s, reader_wait_s)
+    # From here on only the two plain floats the check hands back are used.
+    reader_join_s, reader_wait_s = check_reader_waits(reader_join_s, reader_wait_s)
     started = time.monotonic()
     try:
         process = start_host(command)
@@ -208,9 +261,10 @@ def measure_once(
     # never races a read (on the free-threaded build such a race can raise or block). The
     # reader is started inside the guarded part: a reader that cannot be started ends the
     # run with the host stopped and the read end shut. After a run the tool holds the
-    # threads and the descriptors it held before it. check_reader_waits refuses at entry a
-    # reader_join_s that is not greater than reader_wait_s or is above threading.TIMEOUT_MAX,
-    # so the join outlasts the reader's last wait and never overflows; should the reader
+    # threads and the descriptors it held before it. check_reader_waits turns both waits
+    # into plain floats once and refuses at entry a reader_join_s that is not greater than
+    # reader_wait_s or is above threading.TIMEOUT_MAX; only those floats are used here, so
+    # the join outlasts the reader's last wait and never overflows; should the reader
     # still not have ended (the system did not schedule it, or other threads of the
     # measuring process held the interpreter lock, for the difference between the two
     # figures), the main path does not shut the read end under it; the reader holds the file
@@ -292,7 +346,7 @@ def measure_runs(
     reader_wait_s: float = READER_WAIT_S,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
     """Measure sequential child processes."""
-    check_reader_waits(reader_join_s, reader_wait_s)
+    reader_join_s, reader_wait_s = check_reader_waits(reader_join_s, reader_wait_s)
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,

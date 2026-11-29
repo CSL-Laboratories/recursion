@@ -9,7 +9,10 @@ The layer above may also pass ``admit``, asked at accept before a slot is taken:
 refuses gets one typed frame and is closed, so it can never hold a slot. And it may name
 ``priority`` requests (Stop) with ``reserved_connections``: when every ordinary slot is
 taken, a connection is served on a reserved slot for one such request, so ``busy`` does
-not keep a Stop out.
+not keep a Stop out. With ``peer_of`` the reserved slots are shared per peer: a request that
+names a peer (a paired key whose requests a relay forwards) may hold at most
+``reserved_per_peer`` of them at once, and all peers together never the ``reserved_local``
+slots kept for requests that name none (this machine's own), so one peer cannot take them all.
 Remote control reaches this socket over an SSH stdio relay; nothing here opens a network
 listener, and any network-shaped address raises ``RemoteBindRefused``.
 
@@ -61,6 +64,15 @@ NOT_ADMITTED_FRAME = encode_frame(
 )
 # A connection on a reserved slot must send its one priority request within this long.
 RESERVED_TIMEOUT_S = 2.0
+# The names of the three counts of the reserved slots: the server's refusal of its own arguments always uses these.
+# The busy words of a reserved slot use the names the layer above passes, those a person changes (the daemon: its
+# settings rows).
+RESERVED_NAMES = ("reserved_connections", "reserved_local", "reserved_per_peer")
+# What a priority request is counted under when ``peer_of`` cannot name its peer: a peer, never this machine.
+UNNAMED_PEER = "(unreadable)"
+# The reasons of the busy frame a reserved connection sends when the peer's share is in use, or when no reserved
+# slot is open to a peer at all (the per peer count is 0, or the local count is the total); the client reads them.
+SHARE_REASONS = ("peer_share_in_use", "peer_shares_in_use", "no_peer_share")
 _ACCEPT_POLL_S = 0.1
 # Linux sun_path is 108 bytes including the trailing NUL.
 _MAX_SUN_PATH = 107
@@ -249,6 +261,24 @@ def _seconds(name: str, value: object) -> float:
     return seconds
 
 
+def check_reserved_shares(total: int, local: int, per_peer: int | None) -> None:
+    """Refuse arguments of the reserved slots that cannot all hold: ``local`` (kept for requests that name no peer)
+    and ``per_peer`` (what one peer may hold; None: no bound of its own) are whole numbers, 0 or more, and this
+    machine's share plus one peer's share fit in ``total``. A guard of the server's own arguments: the words name
+    them by their own names (``RESERVED_NAMES``) with their values. Whoever builds the server answers a person
+    before that (the daemon: its settings rows and the rule they hold, which hand it only counts that fit)."""
+
+    total_name, local_name, per_peer_name = RESERVED_NAMES
+    for name, value in ((local_name, local), (per_peer_name, per_peer)):
+        if value is None and name == per_peer_name:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{name} must be a whole number, 0 or more; found {value!r}")
+    if local + (per_peer or 0) > total:
+        raise ValueError(f"{local_name} ({local}) plus {per_peer_name} ({per_peer}) is more than {total_name} "
+                         f"({total}); a server is not made with arguments that do not fit together")
+
+
 class UnixControlServer:
     """Owner-only AF_UNIX listener that hands each frame to ``handler`` and writes its reply.
 
@@ -263,6 +293,14 @@ class UnixControlServer:
     when the ordinary ones are all taken: each serves one request, within
     ``reserved_timeout_s``, and only if ``priority`` says so; any other request gets the
     ``busy`` frame, not delivered. The handler still sees every request it is given.
+
+    ``peer_of(request) -> str | None`` names the peer a priority request on a reserved slot is counted
+    under (None: this machine). A peer holds at most ``reserved_per_peer`` reserved slots at once (None:
+    no bound of its own), and all peers together at most ``reserved_connections - reserved_local``, so
+    ``reserved_local`` slots stay for requests that name no peer. A request over its peer's share gets a
+    ``busy`` frame that says why (``reason``, the peer, the count it holds, the count allowed and the
+    name a person changes, from ``reserved_names``), not delivered. ``peer_shares`` is what each peer
+    holds now.
     """
 
     def __init__(
@@ -279,6 +317,10 @@ class UnixControlServer:
         priority: Callable[[Message], bool] | None = None,
         reserved_connections: int = 0,
         reserved_timeout_s: float = RESERVED_TIMEOUT_S,
+        peer_of: Callable[[Message], str | None] | None = None,
+        reserved_local: int = 0,
+        reserved_per_peer: int | None = None,
+        reserved_names: tuple[str, str, str] = RESERVED_NAMES,
     ) -> None:
         directory = refuse_remote_bind(directory)
         if not name or "/" in name or name in (".", ".."):
@@ -287,6 +329,7 @@ class UnixControlServer:
             raise ValueError("max_connections must be positive")
         if reserved_connections < 0 or (reserved_connections and priority is None):
             raise ValueError("reserved_connections needs a priority test and cannot be negative")
+        check_reserved_shares(reserved_connections, reserved_local, reserved_per_peer)
         idle_timeout_s = _seconds("idle_timeout_s", idle_timeout_s)
         # Checked only when it is used: a server with no reserved slots ignores it, as before.
         if reserved_connections:
@@ -302,6 +345,12 @@ class UnixControlServer:
         self._priority = priority
         self._reserved = threading.BoundedSemaphore(reserved_connections) if reserved_connections else None
         self._reserved_timeout_s = reserved_timeout_s
+        self._peer_of = peer_of
+        self._per_peer = reserved_per_peer
+        self._peer_room = reserved_connections - reserved_local  # what all peers together may hold
+        self._reserved_counts = (reserved_connections, reserved_local, reserved_per_peer)
+        self._reserved_names = tuple(reserved_names)
+        self._peer_held: dict[str, int] = {}
         self._idle_timeout_s = idle_timeout_s
         self._max_frame_bytes = max_frame_bytes
         self._stop = threading.Event()
@@ -319,6 +368,12 @@ class UnixControlServer:
     @property
     def path(self) -> str:
         return self._path
+
+    @property
+    def peer_shares(self) -> dict[str, int]:
+        """The reserved slots each peer holds now (a peer holding none is not listed)."""
+        with self._lock:
+            return dict(self._peer_held)
 
     def start(self) -> None:
         with self._lock:
@@ -470,6 +525,7 @@ class UnixControlServer:
 
     def _serve(self, conn: socket.socket, connection: Connection, slots: threading.BoundedSemaphore) -> None:
         reserved = slots is not self._slots
+        share = None  # the peer whose share this connection holds, once it holds one
         try:
             while not self._stop.is_set():
                 deadline = time.monotonic() + (self._reserved_timeout_s if reserved else self._idle_timeout_s)
@@ -487,6 +543,16 @@ class UnixControlServer:
                     self._refuse("max_connections")
                     _send_nowait(conn, BUSY_FRAME)
                     return
+                if reserved:
+                    peer = self._peer(request)
+                    if peer is not None:
+                        refusal = self._take_share(peer)
+                        if refusal is not None:
+                            # No handler saw it, as for a request over the cap; the frame says whose share is in use.
+                            self._refuse(refusal["error"]["reason"])
+                            _send_nowait(conn, encode_frame(refusal))
+                            return
+                        share = peer
                 try:
                     response = self._handler(request, connection)
                     if not isinstance(response, dict):
@@ -521,7 +587,9 @@ class UnixControlServer:
             # (``conn_close_failed``) and the descriptor it left open, if any, is released directly, so no socket
             # stays open untracked; then the worker leaves the sets (round 2, DeepSeek F4; round 3, N2). The slots
             # bound the handlers that run; a worker that has freed its slot and not yet disposed of its socket is
-            # not counted, so for a moment there can be several such tails.
+            # not counted, so for a moment there can be several such tails. A peer's share is given back first.
+            if share is not None:
+                self._give_share(share)
             slots.release()
             try:
                 conn.close()
@@ -538,6 +606,63 @@ class UnixControlServer:
                     self._workers.discard(threading.current_thread())
                     self._conns.discard(conn)
 
+
+    def _peer(self, request: Message) -> str | None:
+        """The peer a priority request is counted under, None for this machine. A ``peer_of`` that fails or
+        answers something that is not a text counts the request under ``UNNAMED_PEER``: never as this machine's."""
+        if self._peer_of is None:
+            return None
+        try:
+            peer = self._peer_of(request)
+        except Exception:  # noqa: BLE001 - a peer that cannot be named is still a peer
+            return UNNAMED_PEER
+        if peer is None:
+            return None
+        return peer if isinstance(peer, str) else UNNAMED_PEER
+
+    def _take_share(self, peer: str) -> Message | None:
+        """Count one reserved slot under ``peer``, or return the busy frame that says why it cannot hold one."""
+        total, local, per_peer = self._reserved_counts
+        total_name, local_name, per_peer_name = self._reserved_names
+        with self._lock:
+            held = self._peer_held.get(peer, 0)
+            if (per_peer is not None and per_peer <= 0) or self._peer_room <= 0:
+                # No reserved slot is open to any peer. The request is still served on an ordinary slot once one is
+                # free, so sending it again can help (the frame says retryable); the counts open reserved slots.
+                reason, limit, setting = SHARE_REASONS[2], 0, per_peer_name
+                raised = ([f"{total_name} above {local_name}"] if self._peer_room <= 0 else []) + (
+                    [f"{per_peer_name} to 1 or more"] if per_peer is not None and per_peer <= 0 else [])
+                words = (f"busy: no connection kept for Stop is open to a paired key ({per_peer_name} = "
+                         f"{per_peer}, {local_name} = {local}, {total_name} = {total}); this Stop of paired key "
+                         f"{peer} was not delivered; it is served on an ordinary connection as soon as one is free, "
+                         f"so sending it again can help; a Stop from this machine is not affected; so that a paired "
+                         f"key's Stop gets a connection kept for Stop, raise {' and '.join(raised)}")
+            elif per_peer is not None and held >= per_peer:
+                reason, limit, setting = SHARE_REASONS[0], per_peer, per_peer_name
+                words = (f"busy: paired key {peer} already holds its share of the connections kept for Stop "
+                         f"({per_peer_name} = {per_peer}); request not delivered; send it again once that key's "
+                         f"earlier Stop is answered, or raise {per_peer_name}; a Stop from this machine is not "
+                         f"affected")
+            elif sum(self._peer_held.values()) >= self._peer_room:
+                reason, limit, setting = SHARE_REASONS[1], self._peer_room, local_name
+                words = (f"busy: paired keys hold every connection kept for Stop that is not kept for this machine "
+                         f"({total_name} = {total} less {local_name} = {local}); request of paired key {peer} not "
+                         f"delivered; send it again once an earlier Stop is answered; a Stop from this machine is "
+                         f"not affected")
+            else:
+                self._peer_held[peer] = held + 1
+                return None
+        return {"ok": False, "error": {"code": "busy", "layer": "transport", "delivered": False, "retryable": True,
+                                       "reason": reason, "peer": peer, "held": held, "limit": limit,
+                                       "setting": setting, "detail": words}}
+
+    def _give_share(self, peer: str) -> None:
+        with self._lock:
+            held = self._peer_held.get(peer, 0) - 1
+            if held > 0:
+                self._peer_held[peer] = held
+            else:
+                self._peer_held.pop(peer, None)
 
     def _is_priority(self, request: Message) -> bool:
         try:
@@ -674,8 +799,22 @@ class UnixControlClient:
 def _transport_refusal(response: Message) -> TransportBusy | PeerNotAdmitted | None:
     if _is_busy(response):
         return TransportBusy("busy: server at its connection cap; request not delivered")
+    share = _share_refusal(response)
+    if share is not None:
+        return TransportBusy(share)
     if response == _NOT_ADMITTED_MESSAGE:
         return PeerNotAdmitted("scope_refused: the server did not admit this peer; request not delivered")
+    return None
+
+
+def _share_refusal(response: Message) -> str | None:
+    """The words of the busy frame a reserved connection sends when a peer's share is in use, else None. Only the
+    transport sends it: a handler's reply that claims the transport layer is rewritten (``_handler_reply``)."""
+    error = response.get("error")
+    if (set(response) == {"ok", "error"} and response.get("ok") is False and isinstance(error, dict)
+            and error.get("code") == "busy" and error.get("layer") == "transport" and error.get("delivered") is False
+            and error.get("reason") in SHARE_REASONS and isinstance(error.get("detail"), str)):
+        return error["detail"]
     return None
 
 

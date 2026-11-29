@@ -97,6 +97,7 @@ can add to it, never a plugin request.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import logging
@@ -281,6 +282,13 @@ class ApprovalGate:
             # This gate's end, declared on the store: the one consuming function ends a record there as well.
             rows.declare_end(store, self, "plugin_effect", self._end)
 
+    def _held(self):
+        """The gate's own lock for a gate without a store; with a store, none. The store's transaction keeps
+        the store path's calls apart, and the store tells its subscribers of a commit once that transaction has
+        ended, on the committing thread: a lock held around it would still be held while they run, so a
+        subscriber that asked this gate anything would wait on the lock for ever, and the gate with it."""
+        return contextlib.nullcontext() if self._store is not None else self._lock
+
     def _retire(self, approval_id: str, item: _Approval, state: str) -> None:
         """Make an entry terminal: drop its bytes, keep a bounded tombstone. Lock held."""
         item.state = state
@@ -406,7 +414,7 @@ class ApprovalGate:
         """Whether the operator vetoed this digest. The core's commit section asks it again
         after ``take``, so a veto acknowledged before the commit refuses it (R4-1). With a store,
         the store is asked, so a veto made through any gate on it counts."""
-        with self._lock:
+        with self._held():
             if self._store is not None:
                 return self._in_store(lambda tx: self._vetoed_in(tx, digest))
             return digest in self._vetoed
@@ -416,7 +424,7 @@ class ApprovalGate:
         approval, ``waiting_approval`` while it is unanswered and ``stalled`` once it is still unanswered at
         its stall time, or once it ended unused; ``None`` when the run met none, or its newest one is
         approved and not yet ended, used or refused."""
-        with self._lock:
+        with self._held():
             if self._store is None:
                 now = self._clock()
                 self._sweep(now)
@@ -438,7 +446,7 @@ class ApprovalGate:
         return {"state": state, "approval_id": approval_id, "says": SAYS[state]}
 
     # -- kept in the event store ------------------------------------------------------------------------
-    # Each runs under ``_lock`` and inside one transaction of the store; a refusal is raised only after
+    # Each runs inside one transaction of the store, not under ``_lock`` (``_held``); a refusal is raised only after
     # that transaction has ended, so an expiry written while it read is kept. Each reads the clock as the first
     # step of its transaction, once the store's write lock is held: a call that waited for another writer
     # compares with a deadline, and writes a time, as they stand when it holds the store.
@@ -522,7 +530,7 @@ class ApprovalGate:
 
     def _request_kept(self, effect: dict, raw: bytes, digest: str) -> tuple[str, str]:
         rows, model, timestamp_of, _, unknown = _durable()
-        with self._lock:
+        with self._held():
             approval_id = "apr-" + secrets.token_hex(16)
 
             def work(tx):
@@ -563,7 +571,7 @@ class ApprovalGate:
 
     def _decide_kept(self, approval_id: str, digest: str, approve: bool) -> str:
         rows, _, timestamp_of, _, _ = _durable()
-        with self._lock:
+        with self._held():
             def work(tx):
                 now = self._clock()  # read holding the store: a decide that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)
@@ -591,7 +599,7 @@ class ApprovalGate:
 
     def _take_kept(self, approval_id: str, raw: bytes, digest: str) -> str:
         rows = _durable()[0]
-        with self._lock:
+        with self._held():
             def work(tx):
                 now = self._clock()  # read holding the store: a take that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)  # one found past its deadline is ended here, for good

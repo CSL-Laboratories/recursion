@@ -99,5 +99,48 @@ class EachChannelStandsInTheRecordTests(unittest.TestCase):
         self.assertIn("which the record names (limits_of_proven)", text)
 
 
+class WhatTheChoiceCostsReadsAsMeasuredTests(unittest.TestCase):
+
+    def test_a_record_that_refuses_the_shared_wait_says_so_and_what_it_cost_as_measured(self):
+        record = {"proven": True, "allow_list": {"shipped": True}, "shared_waits_allowed": [],
+                  "limits_of_proven": wall_linux._limits_of_proven([])}
+        lines = wall_linux.what_the_choice_costs(record)
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0], "This plugin's sandbox also refuses a wait call that sandboxed processes can use to "
+                                   "signal each other, because the setting plugin_host.wall.shared_wait_refused names "
+                                   "this plugin.")
+        self.assertTrue(lines[1].startswith("Waiting on threads inside this plugin may fail on free-threaded Python."))
+        self.assertIn("a measurement of those runs, not a promise", lines[1])
+        measured = wall_linux.SHARED_WAIT_REFUSE_MEASURED
+        self.assertEqual(set(measured), {"cpython-3.12", "cpython-3.14t"})
+        for outcomes in measured.values():
+            self.assertEqual(tuple(outcomes), wall_linux.SHARED_WAIT_WORKLOADS)
+        self.assertIn("under free-threaded CPython 3.14, a thread started and joined ended the plugin host in 13 of 20 "
+                      "runs, a wait on a threading.Event worked, a hand-over through a queue.Queue worked, a pool of "
+                      "threads (concurrent.futures) shut down ended the plugin host in 15 of 20 runs, the end of the "
+                      "plugin host while a thread still ran ended the plugin host in 9 of 20 runs", lines[1])
+        self.assertIn("under CPython 3.12, a thread started and joined worked", lines[1])
+        self.assertTrue(lines[2].startswith("What you can do:"))
+        self.assertIn(wall_linux.SHARED_WAIT_ROW, lines[2])
+
+    def test_the_words_follow_the_measured_table(self):
+        words = wall_linux._measured_words({"cpython-9.9": dict.fromkeys(wall_linux.SHARED_WAIT_WORKLOADS, "hangs")})
+        self.assertEqual(words.count("did not finish"), len(wall_linux.SHARED_WAIT_WORKLOADS))
+        words = wall_linux._measured_words({"cpython-9.9": dict.fromkeys(wall_linux.SHARED_WAIT_WORKLOADS,
+                                                                          "raises RuntimeError")})
+        self.assertIn("a thread started and joined raised RuntimeError", words)
+        words = wall_linux._measured_words({"cpython-9.9": dict.fromkeys(wall_linux.SHARED_WAIT_WORKLOADS, "ends")})
+        self.assertIn("a thread started and joined ended the plugin host in every run", words)
+        self.assertNotIn("{", words)
+
+    def test_a_record_that_keeps_it_or_cannot_tell_reads_no_cost(self):
+        for record in ({"allow_list": {"shipped": True}, "shared_waits_allowed": [265]},  # keep
+                       {"allow_list": {"shipped": False}, "shared_waits_allowed": []},  # a list not shipped
+                       {"allow_list": None, "shared_waits_allowed": None}, {}):  # no filter; an older record
+            self.assertEqual(wall_linux.what_the_choice_costs(dict(record, proven=True)), [], record)
+        self.assertEqual(wall_linux._choice_of({"allow_list": {"shipped": True}, "shared_waits_allowed": [265]}), "keep")
+        self.assertIsNone(wall_linux._choice_of({"allow_list": {"shipped": False}, "shared_waits_allowed": []}))
+
+
 if __name__ == "__main__":
     unittest.main()

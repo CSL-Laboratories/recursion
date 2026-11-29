@@ -175,7 +175,8 @@ __all__ = ["ALLOW_LIST_FILE", "CALLER_ONLY_CALLS", "CALLER_ONLY_PRIORITY_CALLS",
            "ALLOWED_TERMINAL_COMMANDS", "DENIED_TERMINAL_COMMANDS", "HELD_KINDS", "HELD_NOT_TRIED", "HELD_OUTCOMES", "LANDLOCK_SCOPES", "NAMESPACE_CLONE_FLAGS", "OLD_LANDLOCK_DENIED_CALLS", "RECORD_CHECKS", "WORDS",
            "WRITES_NOT_TRIED", "WRITE_FILE_NAME", "WRITE_FOLDER_NAMES", "WRITE_KINDS", "WRITE_OUTCOMES", "WallRefused", "apply_wall",
            "load_allow_list", "prepare_write_folder", "probe_wall", "what_proven_does_not_cover", "why_not_proven",
-           "LIMITS_OF_PROVEN"]
+           "LIMITS_OF_PROVEN", "SHARED_WAIT_CHOICES", "SHARED_WAIT_DEFAULT", "SHARED_WAIT_ROW", "build_filter",
+           "shared_wait_for", "SHARED_WAIT_WORKLOADS", "SHARED_WAIT_REFUSE_MEASURED", "what_the_choice_costs"]
 
 # The wall's own definition (not a setting, not a tunable): each call is answered EPERM.
 DENIED_CALLS = (
@@ -259,6 +260,29 @@ _ALLOW_FUTEX: dict = {}  # the futex operations of each list read, by its path
 _FUTEX_PRIVATE_FLAG = 128  # include/uapi/linux/futex.h: the kernel's interface
 _FUTEX_CLOCK_REALTIME = 256
 _FUTEX_WAITS = (0, 9)  # FUTEX_WAIT, FUTEX_WAIT_BITSET: the only operations that wake no process
+# The one wait that is not private, the person's choice per plugin: keep lets it through (the C library's thread
+# join waits so, and the free-threaded interpreter joins its threads so), refuse answers it EPERM and keeps every
+# private form. The person's settings row SHARED_WAIT_ROW holds the ids of the plugins set to refuse; its shipped
+# default is empty, which keeps the wait for every plugin. Until that row stands in the person's settings file, the
+# default stands here as this one named value, the row's default.
+SHARED_WAIT_CHOICES = ("keep", "refuse")
+SHARED_WAIT_DEFAULT = "keep"
+SHARED_WAIT_ROW = "plugin_host.wall.shared_wait_refused"
+# What refusing the shared wait cost, as measured on one test host (x86_64, Linux 6.6 under WSL2, the C library of
+# Ubuntu 24.04), each workload in a walled child of its own, run again and again: works (every run), raises <the
+# error's name>, hangs, or ends <n>/<runs> (the process was ended in n of that many runs: the C library's join met
+# EPERM, wrote "The futex facility returned an unexpected error code." and could not raise its abort, which the
+# filter refuses; it ends only where the joined thread has not yet left the kernel, so not in every run). A
+# measurement of those runs, not a bound; an interpreter not named here was not measured. test_wall_linux_futex pins
+# it by running each workload again.
+SHARED_WAIT_WORKLOADS = ("thread_join", "event_wait", "queue_handover", "futures_pool", "exit_with_thread")
+SHARED_WAIT_REFUSE_MEASURED = {
+    "cpython-3.12": {"thread_join": "works", "event_wait": "works", "queue_handover": "works", "futures_pool": "works",
+                     "exit_with_thread": "works"},
+    "cpython-3.14t": {"thread_join": "ends 13/20", "event_wait": "works", "queue_handover": "works",
+                      "futures_pool": "ends 15/20", "exit_with_thread": "ends 9/20"},
+}
+_INTERPRETER_NAMES = {"cpython-3.12": "CPython 3.12", "cpython-3.14t": "free-threaded CPython 3.14"}
 _ALLOW_OPTIONS: dict = {}  # the prctl options of each list read, by its path
 _ALLOW_DIGESTS: dict = {}  # the digest of each row of each list read (see _row_digest), by its path and the row's call
 _ALLOW_CHUNK = 250  # allow rows per run of comparisons: a classic BPF jump reaches 255 rows forward at most
@@ -617,6 +641,37 @@ WORDS = {
     "limits_what_to_do": "What you can do: let no process start before the plugin host shuts itself in, as the daemon "
                          "does. A process started later on the same machine can still use the shared wait and the file "
                          "pages, so load only plugins you would let speak to the other programs on this machine.",
+    "shared_wait_unknown": "The plugin host was given the wait choice {value}, which the sandbox does not know (it "
+                           "knows keep and refuse), so it started no plugin. What you can do: in the setting {row}, "
+                           "list the plugins whose sandbox should refuse the shared wait, or leave it empty to keep it "
+                           "for every plugin.",
+    "shared_wait_row_unreadable": "The setting {row} is not a list of plugin names, so the plugin host started no "
+                                  "plugin. What you can do: write it as a list of plugin names, or leave it empty to "
+                                  "keep the shared wait for every plugin.",
+    "shared_wait_not_installed": "The setting {row} names {ids}, which is not an installed plugin, so it changes "
+                                 "nothing. What you can do: take that name out of {row}, or install the plugin.",
+    "shared_wait_host_refuses": "The sandbox of the plugin host of {ids} refuses the shared wait, because the setting "
+                                "{row} names {refused}.",
+    "shared_wait_not_applying": "The setting {row} does not apply to {ids}: it runs inside the daemon's own process, "
+                                "with no sandbox around it, so the sandbox refuses nothing for it, this wait included.",
+    "shared_wait_refused": "This plugin's sandbox also refuses a wait call that sandboxed processes can use to signal "
+                           "each other, because the setting {row} names this plugin.",
+    "shared_wait_cost": "Waiting on threads inside this plugin may fail on free-threaded Python. On one test machine, "
+                        "in a sandbox that refused that wait: {measured}. That is a measurement of those runs, not a "
+                        "promise, and Python versions not named here were not tried.",
+    "shared_wait_what_to_do": "What you can do: if this plugin needs threads on free-threaded Python, take it out of "
+                              "the setting {row}; its sandbox then lets the wait through again and names it among what "
+                              "the sandbox does not stop.",
+    "workload_thread_join": "a thread started and joined",
+    "workload_event_wait": "a wait on a threading.Event",
+    "workload_queue_handover": "a hand-over through a queue.Queue",
+    "workload_futures_pool": "a pool of threads (concurrent.futures) shut down",
+    "workload_exit_with_thread": "the end of the plugin host while a thread still ran",
+    "outcome_works": "worked",
+    "outcome_ends": "ended the plugin host in {ended} of {runs} runs",
+    "outcome_ends_every": "ended the plugin host in every run",
+    "outcome_hangs": "did not finish",
+    "outcome_raises": "raised {error}",
     "regular_file": "file",
     "block_device": "disk or other block device",
     "character_device": "terminal or other character device",
@@ -1026,6 +1081,34 @@ def _filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -
     return program
 
 
+def _rows_with_choice(allow_rows, shared_wait) -> tuple:
+    """``allow_rows`` with the person's choice of the shared wait: under keep the rows as they are, under refuse the
+    futex row without the forms that are not private (each private form kept). ``wall_choice_refused`` for a choice
+    that is not keep or refuse, before any change."""
+    if not isinstance(shared_wait, str) or shared_wait not in SHARED_WAIT_CHOICES:
+        raise WallRefused("wall_choice_refused", WORDS["shared_wait_unknown"].format(
+            value=repr(shared_wait)[:64], row=SHARED_WAIT_ROW))
+    if shared_wait == "keep":
+        return tuple(allow_rows)
+    return tuple(dict(row, operations=tuple(operation for operation in row.get("operations", ())
+                                            if operation & _FUTEX_PRIVATE_FLAG)) if row.get("call") == "futex" else row
+                 for row in allow_rows)
+
+
+def build_filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None,
+                 shared_wait: str = SHARED_WAIT_DEFAULT) -> dict:
+    """The ONE builder of the seccomp program from the table (the allow list's rows, None: the shipped list) with the
+    person's choice of the shared wait: ``program`` (the rows, as ``_filter`` gives them), ``shared_wait`` (the
+    choice) and ``shared_waits`` (the forms that are not private the program lets through). ``apply_wall`` loads
+    what this builds; a filter built elsewhere for the same host is built here as well, with the same choice."""
+    if allow_rows is None:
+        allow_rows = load_allow_list()["rows"]
+    rows = _rows_with_choice(allow_rows, shared_wait)
+    shared = sorted(operation for row in rows if row.get("call") == "futex" and row.get(arch) is not None
+                    for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
+    return {"program": _filter(arch, landlock_abi, rows), "shared_wait": shared_wait, "shared_waits": shared}
+
+
 class _SockFilter(ctypes.Structure):
     _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
 
@@ -1063,8 +1146,9 @@ def _no_new_privs(libc) -> None:
         raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS): {os.strerror(err)}")
 
 
-def _load_seccomp_filter(libc, arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -> None:
-    rows = _filter(arch, landlock_abi, allow_rows)
+def _load_seccomp_filter(libc, arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None,
+                         shared_wait: str = SHARED_WAIT_DEFAULT) -> None:
+    rows = build_filter(arch, landlock_abi, allow_rows, shared_wait)["program"]
     program = (_SockFilter * len(rows))(*(_SockFilter(*row) for row in rows))
     fprog = _SockFprog(len(rows), ctypes.addressof(program))
     _step("no_new_privs_before_filter", lambda: _no_new_privs(libc))
@@ -1153,7 +1237,7 @@ def _apply_landlock(libc, abi: int, opened: list[tuple[int, int]]) -> None:
         os.close(ruleset)
 
 
-def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None) -> None:
+def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT) -> None:
     """Wall this process in: Landlock (read and map only ``read_only_paths``), then the one seccomp filter.
 
     ``read_only_paths`` is read whole into a list before the threads are counted, so that reading it cannot
@@ -1174,6 +1258,12 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None) -> None:
     ``ALLOW_LIST_FILE``); it is read before any change, and a list that cannot be used is refused
     ``wall_allow_list_refused`` with the words of ``allow_list_refused``. The list in force is named in the record (``allow_list``): a
     row not in the shipped list keeps the record from proven, and a row taken out is named.
+
+    ``shared_wait`` is the person's choice for the plugin this host carries (``shared_wait_for`` gives it from the
+    setting ``SHARED_WAIT_ROW``): ``keep`` (the shipped default) lets the one wait that is not private through,
+    ``refuse`` answers it EPERM and keeps every private form. A value that is neither is refused
+    ``wall_choice_refused`` before any change. The record shows it: ``shared_waits_allowed`` names the shared wait
+    under keep and is empty under refuse (``what_the_choice_costs`` reads it so).
     """
     libc = _libc()
     arch = _arch()
@@ -1194,6 +1284,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None) -> None:
     if abi < _MIN_LANDLOCK_ABI:
         raise WallRefused("landlock_unavailable", "this kernel gives this process no Landlock (ABI 1, Linux 5.13, at least)")
     allow = load_allow_list(allow_list)  # refused before any change
+    chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
     kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
     for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
         os.close(_open_through_no_link(entry))
@@ -1209,14 +1300,14 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None) -> None:
         finally:
             for fd, _ in opened:
                 os.close(fd)
-        _load_seccomp_filter(libc, arch, abi, allow["rows"])
+        _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait)
         _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
         _STATE["allow_list"]["rows"] = len(allow["rows"])
         _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",
                                     "shipped": allow["shipped"], "digest": allow["digest"], "rows": len(allow["rows"]),
                                     "rows_not_shipped": list(allow["added"]), "rows_taken_out": list(allow["removed"])}
         # the waits that are not private the list in force lets through: the record names each and what it can show
-        _STATE["shared_waits"] = sorted(operation for row in allow["rows"] if row["call"] == "futex"
+        _STATE["shared_waits"] = sorted(operation for row in chosen if row["call"] == "futex"
                                         for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
         _alone("threads_after_filter", _threads_now)
         # what the kernel's own lists say after the wall (None for a list that could not be read: never proven)
@@ -2004,6 +2095,77 @@ def what_proven_does_not_cover(record: dict) -> list:
             lines.append(WORDS["limit_unknown"].format(name=str(name)[:64]))
     lines.append(WORDS["limits_what_to_do"])
     return lines
+
+
+def shared_wait_for(plugin_ids, refused=(), installed=None, walled: bool = True) -> dict:
+    """The choice of the shared wait for ONE host that carries ``plugin_ids``, from the value of the setting
+    ``SHARED_WAIT_ROW`` (``refused``: the ids of the plugins set to refuse; empty, its shipped default, keeps the wait
+    for every plugin). The host refuses if ANY plugin it carries is set to refuse, and says which (``refused_for``).
+    ``installed`` (the ids of the installed plugins, None: not known) names each id of the setting that is no
+    installed plugin (``not_installed``), with words that name the setting. ``walled`` False (a plugin that runs in
+    the daemon's own process): the choice is ``not_applying``, never keep. ``words``: what a person reads.
+    ``wall_choice_refused`` where the setting's value is not a list of names."""
+    if isinstance(refused, str) or not isinstance(refused, (list, tuple)) or not all(
+            isinstance(entry, str) and entry for entry in refused):
+        raise WallRefused("wall_choice_refused", WORDS["shared_wait_row_unreadable"].format(row=SHARED_WAIT_ROW))
+    ids = [str(entry) for entry in plugin_ids]
+    named = ", ".join(ids) or "no plugin"
+    refused_for = sorted(set(ids) & set(refused))
+    not_installed = [] if installed is None else sorted(set(refused) - set(installed))
+    words = [WORDS["shared_wait_not_installed"].format(row=SHARED_WAIT_ROW, ids=entry[:64]) for entry in not_installed]
+    if not walled:
+        choice = "not_applying"
+        words.append(WORDS["shared_wait_not_applying"].format(row=SHARED_WAIT_ROW, ids=named))
+    elif refused_for:
+        choice = "refuse"
+        words.append(WORDS["shared_wait_host_refuses"].format(row=SHARED_WAIT_ROW, ids=named,
+                                                              refused=", ".join(refused_for)))
+    else:
+        choice = SHARED_WAIT_DEFAULT
+    return {"choice": choice, "refused_for": refused_for if walled else [], "not_installed": not_installed,
+            "words": words}
+
+
+def _measured_words(table) -> str:
+    """The measured cost of refusing the shared wait, one part per interpreter, each workload with its outcome."""
+    parts = []
+    for interpreter, outcomes in table.items():
+        said = []
+        for workload in SHARED_WAIT_WORKLOADS:
+            outcome = str(outcomes.get(workload, "not tried"))
+            ended, _, runs = outcome[len("ends "):].partition("/")
+            if outcome.startswith("raises "):
+                done = WORDS["outcome_raises"].format(error=outcome[len("raises "):][:64])
+            elif outcome.startswith("ends ") and ended.isdigit() and runs.isdigit():
+                done = WORDS["outcome_ends"].format(ended=int(ended), runs=int(runs))
+            elif outcome == "ends":
+                done = WORDS["outcome_ends_every"]
+            else:
+                done = WORDS.get("outcome_" + outcome, outcome[:64])
+            said.append(f"{WORDS['workload_' + workload]} {done}")
+        parts.append(f"under {_INTERPRETER_NAMES.get(interpreter, interpreter)}, " + ", ".join(said))
+    return "; ".join(parts)
+
+
+def _choice_of(record: dict):
+    """The choice of the shared wait a record shows: refuse where the list in force is the shipped one (whose futex row
+    lets the shared wait through) and the record names no shared wait, keep where it names one, None where the record
+    cannot tell (a list that is not the shipped one, or no filter loaded)."""
+    allow, shared = record.get("allow_list"), record.get("shared_waits_allowed")
+    if not isinstance(allow, dict) or allow.get("shipped") is not True or not isinstance(shared, list):
+        return None
+    return "refuse" if not shared else "keep"
+
+
+def what_the_choice_costs(record: dict) -> list:
+    """The sentences a person reads where the record shows the shared wait refused (``_choice_of``; an empty list
+    where it does not): that the sandbox refuses it and why, what that cost as measured
+    (``SHARED_WAIT_REFUSE_MEASURED``), and what they can do. The record is read as data."""
+    if _choice_of(record) != "refuse":
+        return []
+    return [WORDS["shared_wait_refused"].format(row=SHARED_WAIT_ROW),
+            WORDS["shared_wait_cost"].format(measured=_measured_words(SHARED_WAIT_REFUSE_MEASURED)),
+            WORDS["shared_wait_what_to_do"].format(row=SHARED_WAIT_ROW)]
 
 
 def why_not_proven(record: dict) -> list:

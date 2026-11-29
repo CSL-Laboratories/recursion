@@ -210,5 +210,49 @@ class EvalArmTokenTests(unittest.TestCase):
         self.assertIn(": admission_missing: ", raised)
 
 
+class SeveralAsksOfOneRunTests(unittest.TestCase):
+    """One run may be asked for more than once (a fallback attempt after a refused engine): each admitted ask
+    has a token of its own, each spent once, and a later ask never takes the place of an earlier one."""
+
+    @staticmethod
+    def ask(attempt):
+        return adm.Ask(run_id="run-F", road="route_process", engine="claude_code", model="m",
+                       connection="subscription:login-A", tenant="t", metered=True, attempt=attempt)
+
+    def spend(self, answer):
+        with adm.scope(answer):
+            try:
+                adm.require_admitted("route_process", run_id="run-F")
+                return "started"
+            except adm.AdmissionRefused as exc:
+                return exc.code
+
+    def test_two_admitted_asks_of_one_run_each_start_once(self):
+        gate = adm.Admission(ADMITTING)
+        first, second = gate.admit(self.ask(0)), gate.admit(self.ask(1))
+        self.assertTrue(adm.read_answer(first, self.ask(0))["admitted"])
+        self.assertTrue(adm.read_answer(second, self.ask(1))["admitted"])
+        self.assertEqual([self.spend(first), self.spend(second)], ["started", "started"])
+        for answer in (first, second):
+            self.assertIn(self.spend(answer), (adm.SPENT, adm.MISSING))
+
+    def test_eight_threads_spending_two_tokens_of_one_run_start_it_twice(self):
+        gate = adm.Admission(ADMITTING)
+        answers = (gate.admit(self.ask(0)), gate.admit(self.ask(1)))
+        barrier, results = threading.Barrier(THREADS), []
+
+        def go(answer):
+            barrier.wait(10)
+            results.append(self.spend(answer))
+
+        workers = [threading.Thread(target=go, args=(answers[i % 2],)) for i in range(THREADS)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(30)
+        self.assertEqual(results.count("started"), 2, results)
+        self.assertEqual(results.count(adm.SPENT), THREADS - 2, results)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -90,8 +90,6 @@ class S2bRegressions(unittest.TestCase):
             f'-qpPAMName=login\n{marker}',
             f'--prop=PAMName={marker}',
             f'--prope=PAMName=login\n{marker}',
-            f'--property=Environment=A\nPAMName={marker}',
-            f'-pEnvironment=A\nPAMName={marker}',
             f'X=1\nPAMName={marker}',
             '-p',
             f'PAMName={marker}',
@@ -118,6 +116,8 @@ class S2bRegressions(unittest.TestCase):
         allowed = (
             '--property=Environment=S2B_EXAMPLE=PAMName=login',
             f'--property=Environment=S2B_EXAMPLE=PAMName=login\n{marker}',
+            f'--property=Environment=A\nPAMName={marker}',
+            f'-pEnvironment=A\nPAMName={marker}',
             '-p=PAMName=login',
             '--p=PAMName=login',
         )
@@ -128,6 +128,125 @@ class S2bRegressions(unittest.TestCase):
         with self.assertRaises(engine_user.SessionLaunchRefused):
             engine_user.refuse_session_launch(['systemd-run', '-qpPAMName=login', '--', '/bin/true'])
         engine_user.refuse_session_launch(['/opt/engine/bin/claude', '--print'])
+
+    def assert_line_break_refused(self, argv, named):
+        with self.assertRaises(engine_user.SessionLaunchRefused) as raised:
+            engine_user.refuse_session_launch(argv)
+        text = str(raised.exception)
+        self.assertIn(named, text)
+        self.assertIn('line break', text)
+        for leaked in ('\n', '\r', '[Service]', 'PAMName=', 'S2B_VALUE'):
+            self.assertNotIn(leaked, text)
+
+    def test_f08_a_line_break_in_an_option_value_is_refused_and_the_option_named(self):
+        # systemd v255 writes a Description value raw into the transient unit file, so a
+        # later line is read back as a directive of its own (here a PAM session).
+        injection = 'x\n[Service]\nPAMName=login'
+        cases = (
+            (['systemd-run', f'-pDescription={injection}'], '--property Description='),
+            (['systemd-run', f'--property=Description={injection}'], '--property Description='),
+            (['systemd-run', '-p', f'Description={injection}'], '--property Description='),
+            (['systemd-run', f'--description={injection}'], '--description'),
+            (['systemd-run', '--description', injection], '--description'),
+            (['systemd-run', '-pDescription=x\r[Service]\rPAMName=login'], '--property Description='),
+            (['systemd-run', '--description=x\r[Service]\rPAMName=login'], '--description'),
+            (['systemd-run', '--property=Description=x\r\n[Service]\r\nPAMName=login'], '--property Description='),
+            (['systemd-run', '--description', 'x\r\n[Service]\r\nPAMName=login'], '--description'),
+            (['systemd-run', '-qp', f'Description={injection}'], '--property Description='),
+            (['systemd-run', f'--descr={injection}'], '--description'),
+        )
+        for argv, named in cases:
+            with self.subTest(argv=argv):
+                self.assert_line_break_refused(argv + ['--', '/bin/true'], named)
+
+    def test_f08_every_option_value_with_a_line_break_is_refused(self):
+        # Every systemd-run option that takes a value, attached and as the next element.
+        options = (
+            'host', 'machine', 'unit', 'description', 'slice', 'expand-environment',
+            'service-type', 'uid', 'gid', 'nice', 'working-directory', 'setenv',
+            'path-property', 'socket-property', 'on-active', 'on-boot', 'on-startup',
+            'on-unit-active', 'on-unit-inactive', 'on-calendar', 'timer-property',
+        )
+        for option in options:
+            for breaks in ('\n', '\r', '\r\n'):
+                value = f'Environment=S2B_VALUE{breaks}B=1'
+                for argv in (['systemd-run', f'--{option}={value}'],
+                             ['systemd-run', f'--{option}', value]):
+                    with self.subTest(argv=argv):
+                        self.assert_line_break_refused(argv + ['--', '/bin/true'], f'--{option}')
+        shorts = (('H', 'host'), ('M', 'machine'), ('u', 'unit'), ('E', 'setenv'))
+        for letter, option in shorts:
+            for argv in (['systemd-run', f'-{letter}S2B_VALUE\nB=1'],
+                         ['systemd-run', f'-q{letter}', 'S2B_VALUE\rB=1']):
+                with self.subTest(argv=argv):
+                    self.assert_line_break_refused(argv + ['--', '/bin/true'], f'--{option}')
+        # Every property but Environment, the unknown and the miscased key too.
+        for key in ('Description', 'Documentation', 'UnsetEnvironment', 'PassEnvironment',
+                    'WorkingDirectory', 'User', 'SetCredential', 'environment'):
+            for argv in (['systemd-run', f'-p{key}=S2B_VALUE\nB=1'],
+                         ['systemd-run', '--property', f'{key}=S2B_VALUE\rB=1']):
+                with self.subTest(argv=argv):
+                    self.assert_line_break_refused(argv + ['--', '/bin/true'], f'--property {key}=')
+        # An element that is no option's value names no option.
+        for element in ('X=1\nB=2', '--no-such-option=S2B_VALUE\nB=1', '-q\npDescription=x',
+                        '--property\n=Environment=A'):
+            with self.subTest(element=element):
+                self.assert_line_break_refused(['systemd-run', element, '--', '/bin/true'],
+                                               'before "--"')
+
+    def test_f08_a_line_break_inside_an_environment_value_is_allowed(self):
+        allowed = (
+            ['systemd-run', '--property=Environment=FIRST=1\nPAMName=login'],
+            ['systemd-run', '-pEnvironment=FIRST=1\nPAMName=login'],
+            ['systemd-run', '-p', 'Environment=FIRST=1\nPAMName=login'],
+            ['systemd-run', '--prop=Environment=FIRST=1\rPAMName=login'],
+            ['systemd-run', '--property', 'Environment=FIRST=1\r\nSECOND=2'],
+            ['systemd-run', '-qpEnvironment=FIRST=1\nSECOND=2', '--unit=one'],
+            ['systemd-run', '-pEnvironment=A=1\n[Service]\nPAMName=login'],
+            ['systemd-run', '-pEnvironment="A=1\n[Service]\nPAMName=login"'],
+        )
+        for argv in allowed:
+            with self.subTest(argv=argv):
+                engine_user.refuse_session_launch(argv + ['--', '/bin/true'])
+        # The key itself is still compared, whatever follows it on later lines.
+        for argv in (['systemd-run', '--property=PAMName=login\nEnvironment=FIRST=1'],
+                     ['systemd-run', '-qpPAMName=login\nX=1'],
+                     ['systemd-run', '-p', 'PAMName=login\nX=1']):
+            with self.subTest(argv=argv):
+                with self.assertRaises(engine_user.SessionLaunchRefused) as raised:
+                    engine_user.refuse_session_launch(argv + ['--', '/bin/true'])
+                self.assertIn('PAMName property', str(raised.exception))
+
+    def test_f08_an_environment_value_is_written_escaped(self):
+        # What systemd v255 does with each allowed element: systemd-run splits the value into
+        # words (extract_first_word with EXTRACT_UNQUOTE|EXTRACT_CUNESCAPE, bus-unit-util.c),
+        # the manager checks them (strv_env_is_valid, env-util.c) and writes them quoted and
+        # C-escaped (unit_concat_strv with UNIT_ESCAPE_C, dbus-execute.c), on one line.
+        def written(words):
+            def escaped(word):
+                for raw, esc in (('\\', '\\\\'), ('"', '\\"'), ('\n', '\\n'), ('\r', '\\r')):
+                    word = word.replace(raw, esc)
+                return word
+            return 'Environment=' + ' '.join(f'"{escaped(word)}"' for word in words)
+
+        rows = (
+            ('-pEnvironment=A=1\nPAMName=login', ('A=1', 'PAMName=login'),
+             'Environment="A=1" "PAMName=login"'),
+            ('-pEnvironment="A=1\n[Service]\nPAMName=login"', ('A=1\n[Service]\nPAMName=login',),
+             'Environment="A=1\\n[Service]\\nPAMName=login"'),
+            ('-pEnvironment=A=1\r\nB=2', ('A=1', 'B=2'), 'Environment="A=1" "B=2"'),
+            # '[Service]' is no assignment: the manager answers 'Invalid environment block.'
+            # and writes nothing.
+            ('-pEnvironment=A=1\n[Service]\nPAMName=login', ('A=1', '[Service]', 'PAMName=login'), None),
+        )
+        for element, words, line in rows:
+            with self.subTest(element=element):
+                engine_user.refuse_session_launch(['systemd-run', element, '--', '/bin/true'])
+                if line is None:
+                    self.assertFalse(all('=' in word for word in words))
+                    continue
+                self.assertEqual(written(words), line)
+                self.assertFalse(set('\n\r') & set(line))
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux launcher witnesses')

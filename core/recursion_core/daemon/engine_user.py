@@ -63,20 +63,18 @@ _LONG_FLAGS = (
 _SHORT_WITH_ARG = frozenset('HMupE')  # -H -M -u -p -E
 _SHORT_FLAGS = frozenset('hrdtPqGS')
 _LONG_NAMES = _LONG_WITH_ARG + _LONG_FLAGS
+_SHORT_NAMES = {'H': 'host', 'M': 'machine', 'u': 'unit', 'p': 'property', 'E': 'setenv'}
 
-
-def _lines_of(arg: str) -> list[str]:
-    """Split on LF and CR only. A later line of the same element is its own assignment."""
-    lines: list[str] = []
-    buf: list[str] = []
-    for ch in arg:
-        if ch in '\n\r':
-            lines.append(''.join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-    lines.append(''.join(buf))
-    return lines
+# The unit properties whose value may hold a line break, given by --property/-p.
+# systemd v255 writes an Environment= value C-escaped and quoted into the
+# transient unit file (unit_concat_strv with UNIT_ESCAPE_C, src/core/dbus-execute.c),
+# so a line break stays a part of the value. Every other value systemd-run sends,
+# Description= first (src/core/dbus-unit.c writes it with no C escaping), goes
+# into that file raw, and a later line is read back as a directive of its own.
+# Not a setting: it follows systemd's own escaping, and a wider set opens that road.
+_LINE_BREAK_PROPERTIES = frozenset({'Environment'})
+_LINE_BREAKS = frozenset('\n\r')
+_PROPERTY_NAME = re.compile(r'[A-Za-z][A-Za-z0-9]*')
 
 
 def _long_option(name: str) -> str | None:
@@ -128,11 +126,75 @@ def _is_pam_name_property(arg: str) -> bool:
 
     The property key is compared, not searched. ``PAMName=`` inside another
     property's value (an ``Environment=`` assignment, for example) does not
-    open a PAM session. A clustered short option, an unambiguous prefix of
-    ``--property``, and a PAMName assignment on a later line of the same
-    element do. The value is never copied into a refusal.
+    open a PAM session. A clustered short option and an unambiguous prefix of
+    ``--property`` do. A line break is refused before this is asked, except
+    inside an ``Environment=`` value (``_line_break_refusal``). The value is
+    never copied into a refusal.
     """
-    return any(_element_sets_pam(line) for line in _lines_of(arg) if line)
+    return _element_sets_pam(arg)
+
+
+def _option_values(head):
+    """Each element of ``head`` with the systemd-run option whose value it holds.
+
+    Yields ``(element, option, value)``. ``option`` is the long name of the
+    option that takes ``value`` from this element: attached (``--name=value``,
+    ``-pvalue``, ``-qpvalue``) or the whole element after a bare option that
+    takes an argument. Both are None for an element that holds no option's
+    value: a flag, an unknown option, a bare word.
+    """
+    pending = None
+    for element in head:
+        if pending is not None:
+            yield element, pending, element
+            pending = None
+            continue
+        option = value = None
+        if element.startswith('--') and len(element) > 2:
+            name, sep, attached = element[2:].partition('=')
+            resolved = _long_option(name)
+            if resolved in _LONG_WITH_ARG:
+                if sep:
+                    option, value = resolved, attached
+                else:
+                    pending = resolved
+        elif element.startswith('-') and len(element) > 1 and element[1].isalpha():
+            for index, letter in enumerate(element[1:], 2):
+                if letter in _SHORT_WITH_ARG:
+                    if index < len(element):
+                        option, value = _SHORT_NAMES[letter], element[index:]
+                    else:
+                        pending = _SHORT_NAMES[letter]
+                    break
+                if letter not in _SHORT_FLAGS:
+                    break
+        yield element, option, value
+
+
+def _line_break_refusal(element, option, value) -> str | None:
+    """The refusal's words for a line break (LF or CR) in this element, or None.
+
+    A line break is kept only inside the value of a property of
+    ``_LINE_BREAK_PROPERTIES`` given by ``--property``/``-p``. The words name
+    the option, and the property when its name is a plain word; they never
+    copy the value.
+    """
+    if not _LINE_BREAKS.intersection(element):
+        return None
+    advice = ('put the value on one line (a line break is kept only inside an '
+              'Environment= value given by --property)')
+    if option == 'property' and value is not None:
+        key, sep, _ = value.partition('=')
+        if sep and key in _LINE_BREAK_PROPERTIES:
+            return None
+        where = f'--property {key}=' if _PROPERTY_NAME.fullmatch(key) else '--property'
+    elif option is not None:
+        where = f'--{option}'
+    else:
+        return ('systemd-run argument before "--" holds a line break and is no '
+                f"option's value; refused: {advice}")
+    return (f'systemd-run {where} value holds a line break, which systemd writes into '
+            f'the unit file as a line of its own; refused: {advice}')
 
 
 class EngineManagerPresent(RuntimeError):
@@ -172,11 +234,15 @@ def refuse_session_launch(argv):
         raise SessionLaunchRefused(f'{name} opens a PAM/logind session; refused')
     if name == 'systemd-run':
         # Inside systemd-run, only options before the command matter; a property
-        # PAMName= opens a PAM session for the unit.
+        # PAMName= opens a PAM session for the unit, and a line break in an option
+        # value (outside an Environment= value) becomes a line of the unit file.
         head = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-        for arg in head:
-            if _is_pam_name_property(arg):
+        for element, option, value in _option_values(head):
+            if _is_pam_name_property(element):
                 raise SessionLaunchRefused('systemd-run PAMName property opens a PAM session; refused')
+            refusal = _line_break_refusal(element, option, value)
+            if refusal is not None:
+                raise SessionLaunchRefused(refusal)
 
 
 def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subprocess.run,

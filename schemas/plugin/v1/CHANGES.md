@@ -11,7 +11,13 @@ order: `session.v1` (a session a plugin keeps for the runs it asks for), `routin
 routine record: what a routine may start) and `node.receipt.v1` (what one machine reported for one run's
 Stop). The five held before keep their words. No field declares record kinds yet, so a validator answers
 every manifest as before and nothing is refused for these names here; they are held so that no plugin
-claims one first. What it breaks: nothing a validator or the parser answers.
+claims one first. The permission `levers` joins the held permissions, after `computer`: to read and move
+settings for the model a person is working with, inside the tiers the person set. A manifest that asks
+for it is refused `permission_reserved` with the words 'levers is reserved; not available in this
+release' before its permissions are checked for an unknown name or for their order, and nothing grants
+it. What it breaks: a manifest that asked for `levers` was refused `manifest_unknown_permission` and is
+now refused `permission_reserved`; a validator refuses it at the same place as before ('enum' at
+'/permissions/N'). Nothing else a validator or the parser answers changes.
 
 ## `host.v1.json` is `1.0-draft.6` (2026-11-28)
 

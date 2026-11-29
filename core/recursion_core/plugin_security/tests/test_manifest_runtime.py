@@ -3,8 +3,8 @@
 ``python-sandboxed/1`` is accepted; ``python-inprocess/1`` is accepted as written with the finding
 ``runtime_inprocess_retiring``; a reserved name (``wasm-component/1``, ``data/1``) is refused
 ``runtime_reserved`` with its own text; any other value is refused ``manifest_runtime`` with a text
-that names what this release runs. The permission names ``schedule``, ``memory`` and ``computer`` are
-reserved and refused ``permission_reserved``. The record kinds a later release will use are held in
+that names what this release runs. The permission names ``schedule``, ``memory``, ``computer`` and
+``levers`` are reserved and refused ``permission_reserved``. The record kinds a later release will use are held in
 the schema's reserved list. Every list stays append-only: no text says it is closed. No text says a
 plugin is contained in this build: the schema and the README each say that nothing is contained yet,
 and a ``python-sandboxed/1`` load gives the warning ``runtime_not_yet_contained``, which changes no
@@ -36,7 +36,7 @@ INPROCESS = "python-inprocess/1"
 WASM_TEXT = "wasm-component/1 is reserved for a later release; this release runs python-sandboxed/1 only."
 UNKNOWN_TEXT = ("unknown runtime; this release accepts python-sandboxed/1, and python-inprocess/1 until 1.1.0 "
                 "with the finding runtime_inprocess_retiring; write python-sandboxed/1 as the manifest's runtime")
-RESERVED_PERMISSIONS = ("schedule", "memory", "computer")
+RESERVED_PERMISSIONS = ("schedule", "memory", "computer", "levers")
 RESERVED_RECORD_KINDS = ("trigger.v1", "agent.v1", "memory.lesson.v1", "work.packet.v1", "node.v1",
                          "session.v1", "routine.record.v1", "node.receipt.v1")
 NOT_FROZEN = "reserved is not frozen: a reserved name may be corrected until the first build that answers it"

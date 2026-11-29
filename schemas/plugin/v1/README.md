@@ -106,6 +106,7 @@ held name may be corrected until the first build that answers it.
 | `schedule` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
 | `memory` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
 | `computer` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `levers` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
 | `wasm-component/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
 | `data/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
 | `trigger.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
@@ -132,7 +133,7 @@ held name may be corrected until the first build that answers it.
   `python-inprocess/1` retires: every 1.0.x release accepts it and runs it the same way as
   `python-sandboxed/1`, with the finding `runtime_inprocess_retiring`, and from 1.1.0 on it is
   refused `runtime_retired`. Runtimes are only ever appended. Names held for a later release (two
-  runtimes, three permissions, eight record kinds) are listed under `$defs/reserved` in
+  runtimes, four permissions, eight record kinds) are listed under `$defs/reserved` in
   `manifest.v1.json`; each is refused with its own text, and reserved is not frozen.
 - **Not decided:** what an install does with a revoked-key list that has expired or cannot be
   fetched. Until that is answered, the last accepted list stays in force, and the absence of a list

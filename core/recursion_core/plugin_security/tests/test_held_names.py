@@ -72,6 +72,7 @@ HELD = (
     ("schedule", PERMISSION),
     ("memory", PERMISSION),
     ("computer", PERMISSION),
+    ("levers", PERMISSION),
     ("wasm-component/1", RUNTIME),
     ("data/1", RUNTIME),
     ("trigger.v1", RECORD),
@@ -88,6 +89,7 @@ HELD = (
 HELD_BEFORE = {
     TO_DAEMON: ("run.request", "computer.open", "computer.act", "computer.observe", "computer.close",
                 "net.request", "net.connect"),
+    PERMISSION: ("schedule", "memory", "computer"),
     RECORD: ("trigger.v1", "agent.v1", "memory.lesson.v1", "work.packet.v1", "node.v1"),
 }
 # The words each record kind held before keeps, word for word.
@@ -300,6 +302,20 @@ class DeclaredOrOfferedByAPlugin(unittest.TestCase):
                     self.assertIn(kind, (MESSAGE, ORIGIN, EVENT, FIELD))  # declared nowhere yet
         host = hc.HostEnd({"registry": lambda: {"panels": []}, "surfaces": lambda: []})
         self.assertEqual(host.receive(call("registry"))["type"], "result", "a plugin offering no held name is refused")
+
+
+class AHeldPermissionIsAnsweredFirst(unittest.TestCase):
+    """A held permission beside a name no release knows is answered as held, in either place of the list:
+    the held name is checked before the list is checked for an unknown name or for its order."""
+
+    def test_a_held_permission_is_refused_reserved_before_an_unknown_name_beside_it(self):
+        for name in held(PERMISSION):
+            for permissions in ((name, "no-such-permission"), ("no-such-permission", name), ("run", name)):
+                with self.subTest(permission=name, permissions=permissions):
+                    with self.assertRaises(Refused) as caught:
+                        parse_manifest(v1(runtime="python-sandboxed/1", permissions=permissions))
+                    self.assertEqual((caught.exception.code, caught.exception.detail),
+                                     ("permission_reserved", f"{name} is {WORDS}"))
 
 
 if __name__ == "__main__":

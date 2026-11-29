@@ -89,7 +89,8 @@
           "$defs": {
             "schedule": {"description": "To start runs on a schedule or on an event."},
             "memory": {"description": "To keep and read what a persistent agent remembers between runs."},
-            "computer": {"description": "To use a computer or a browser on the user's behalf."}
+            "computer": {"description": "To use a computer or a browser on the user's behalf."},
+            "levers": {"description": "To read and move settings for the model a person is working with, inside the tiers the person set."}
           }
         },
         "record_kind": {

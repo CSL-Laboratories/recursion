@@ -81,6 +81,12 @@ SCOPE_GATE = "tools/check_public_scope.py"
 # This program, relative to the repository's top folder.
 SELF_PATH = "tools/public_release.py"
 
+# The files of the working tree that this program compares with the source commit's own by the
+# git id of their raw bytes; check_tools_are_the_sources compares these and no other. Each has a
+# rule in .gitattributes that makes git write it with LF when git checks it out, and a test asks
+# git for the rule of every file of this list.
+RAW_BYTE_FILES = (SCOPE_GATE, SELF_PATH)
+
 # The scope gate's own first line when it finds another project's name in a commit; any other end
 # of a gate that does not pass is a gate that could not read the commit.
 GATE_FINDING = "FAIL: other-project identifiers present in commit "
@@ -280,7 +286,7 @@ class Release:
     def check_tools_are_the_sources(self) -> None:
         """The scope gate and this program in the working tree are the source commit's own files,
         compared by the git id of their raw bytes, made here without git and without any filter."""
-        for rel in (SCOPE_GATE, SELF_PATH):
+        for rel in RAW_BYTE_FILES:
             path = self.top / rel
             if path.is_symlink() or not path.is_file():  # guard: the reviewed file is in the working tree
                 raise Refusal(f"{rel} is missing from this working tree, so the release cannot be "

@@ -10,19 +10,43 @@ one test clones the made-up repository into a partial clone in that folder, with
 origin's side that counts every fetch that reaches it. Needs git and a POSIX sh on PATH; a test
 that finds them missing skips with words.
 """
+import json
 import os
 import re
 import shlex
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from release_helpers import (  # noqa: E402
-    FOREIGN_WORD, GIT, HAVE_TOOLS, NO_TOOLS, RELEASE_BRANCH, SCOPE_GATE, Scratch, confirmation_in,
+    FOREIGN_WORD, GIT, HAVE_TOOLS, NO_TOOLS, PROGRAM, RELEASE_BRANCH, REPO_ROOT, RUN_TIMEOUT_SECONDS,
+    SCOPE_GATE, Scratch, confirmation_in,
 )
 
 RELEASE_MESSAGE = "Recursion v3 — initial public release\n"
+
+# Loads this checkout's release program in a Python started with -I (the program refuses any
+# other), runs neither step, and prints one of its module-level values as JSON.
+LOAD_PROGRAM = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('public_release_under_test', sys.argv[1])\n"
+    "module = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(module)\n"
+    "print(json.dumps(getattr(module, sys.argv[2])))\n"
+)
+
+
+def program_value(name: str):
+    """The module-level value NAME of this checkout's tools/public_release.py."""
+    result = subprocess.run([sys.executable, "-I", "-c", LOAD_PROGRAM, str(REPO_ROOT / PROGRAM), name],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            timeout=RUN_TIMEOUT_SECONDS, check=False)
+    if result.returncode != 0:
+        raise AssertionError(f"the release program has no value {name}: {result.stdout}{result.stderr}")
+    return json.loads(result.stdout)
 
 
 @unittest.skipUnless(HAVE_TOOLS, NO_TOOLS)
@@ -337,6 +361,33 @@ class PartialCloneTests(ReleaseTestCase):
                             cwd=clone).splitlines()
         self.assertEqual([line[1:] for line in again if line.startswith("?")], missing,
                          "objects of the source came into the clone")
+
+
+@unittest.skipUnless(GIT, "needs git on PATH to ask git for the rules of .gitattributes: install git, "
+                          "or run this test where it is")
+class LineEndRuleTests(unittest.TestCase):
+
+    def test_every_file_the_program_compares_by_raw_bytes_is_kept_lf_by_gitattributes(self):
+        # The list is the program's own: a file added to it later without the rule turns this red.
+        files = program_value("RAW_BYTE_FILES")
+        self.assertTrue(files and all(isinstance(rel, str) for rel in files), files)
+        with tempfile.TemporaryDirectory(prefix="release-test-attr-") as home:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"), GIT_CONFIG_NOSYSTEM="1")
+            result = subprocess.run([GIT, "check-attr", "text", "eol", "--", *files], cwd=REPO_ROOT,
+                                    env=env, capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=RUN_TIMEOUT_SECONDS, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        said = {}
+        for line in result.stdout.splitlines():
+            path, attribute, value = line.rsplit(": ", 2)
+            said[(path, attribute)] = value
+        for rel in files:
+            with self.subTest(file=rel):
+                why = (f"{rel} needs the rule '{rel} text eol=lf' in .gitattributes: the release program "
+                       "compares its raw bytes, and a checkout with core.autocrlf=true writes CR LF")
+                self.assertEqual(said.get((rel, "text")), "set", why)
+                self.assertEqual(said.get((rel, "eol")), "lf", why)
 
 
 class SettingsTests(ReleaseTestCase):

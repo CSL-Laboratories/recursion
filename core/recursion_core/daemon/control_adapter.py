@@ -100,8 +100,13 @@ STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
 # many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
 STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
                      'daemon.stop_reserved_per_peer')
-# The settings row of how long, in milliseconds, a connection kept for run.stop may stay silent before it is cut.
+# The settings row of how long, in milliseconds, every connection has to send its whole first request; until it is
+# read the connection holds no slot, ordinary or kept for run.stop.
 STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
+# The settings rows of how long, in milliseconds, a connection may stay silent between requests, and of the largest
+# first request, in bytes, the socket reads before a connection holds a slot.
+CONTROL_IDLE_ROW = 'daemon.control_idle_ms'
+READING_FRAME_ROW = 'daemon.control_reading_frame_bytes'
 # The member of a control request by which a relay names the paired key it forwards the request for. A request
 # without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
 # a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
@@ -1183,12 +1188,26 @@ def relayed_for(message):
 def control_server(directory, handler, loaded):
     """The owner-only control socket as the daemon serves it, its Stop connections set by the settings in force
     (``loaded``, from ``settings.load``): ``STOP_RESERVE_ROWS`` in all, of those some only for this machine's Stop,
-    and at most so many at once for one paired key, named by ``relayed_for``; one that sends nothing is cut after
-    ``STOP_SILENT_ROW``."""
+    and at most so many at once for one paired key, named by ``relayed_for``. No connection holds a slot before
+    its whole first request is read: it must be whole within ``STOP_SILENT_ROW``, a first request larger than
+    ``READING_FRAME_ROW`` is read on an ordinary slot, and between requests a connection may wait
+    ``CONTROL_IDLE_ROW``."""
     total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
     return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
                              reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
-                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000)
+                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
+                             first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
+                             idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
+                             reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW))
+
+
+def _in_force(loaded, name):
+    """The value in force of the row ``name``; a mapping handed past the settings reader without it gets the row's
+    shipped first value."""
+    try:
+        return loaded[name]
+    except KeyError:
+        return settings_file.DECLARED[name].default
 
 
 def peer_is_engine(pid):

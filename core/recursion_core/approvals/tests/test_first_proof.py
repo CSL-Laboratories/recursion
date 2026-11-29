@@ -1,8 +1,9 @@
 """The brief's first proof (CONTRACT 1710): a tool call waits for an approval and is refused without one.
 
 A fake driver stands for an engine's permission bridge: it raises a tool permission request
-(``queue.request``), its call blocks (``queue.wait``), and it answers its engine only from the queue's
-after-commit answer (``subscribe_answered``, standing for driver.v2's ``approval_answer``). With no answer by
+(``queue.request``), and its call blocks and reads the outcome by ``queue.wait``, then runs the tool only on
+an approve it can consume. The queue's after-commit answer (``subscribe_answered``, standing for driver.v2's
+``approval_answer``) is recorded apart and checked on its own; it does not drive the call. With no answer by
 the deadline the call is denied and the tool never runs; an approve, given after ``approval.open`` and bound
 to that digest, lets exactly that call run, once, even when the answer is replayed. The event sequence of
 each case is printed.
@@ -39,7 +40,8 @@ class Clock:
 
 
 class FakeDriver:
-    """One engine's permission bridge: ask, block, and run the tool only on an approve it can consume."""
+    """One engine's permission bridge: ask, block on ``wait``, and run the tool only on an approve it can
+    consume. The after-commit answers it is told are kept in ``answers``, which the tests check apart."""
 
     def __init__(self, queue: ApprovalQueue, effect: dict) -> None:
         self.queue, self.effect = queue, effect

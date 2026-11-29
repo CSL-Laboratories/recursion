@@ -2,7 +2,8 @@
 
 The store is the one shared fake of the event store (``control/tests/test_seams.py``), the store the approval
 queue's own tests use; a restart is a new gate made on the same store, as a new daemon finds it. Time is a fake
-clock moved by hand: no test waits on the wall clock, and none starts a thread or a process.
+clock moved by hand: no test waits on the wall clock for an outcome, and only the cases of another writer
+holding the store start threads, each a daemon joined with a bound; none starts a process.
 
 The three mutants at the end are run by the suite itself: each one is a gate with one rule taken out, and the
 test it names must fail against it.
@@ -14,7 +15,9 @@ import contextlib
 import pathlib
 import re
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from recursion_core.approvals.model import principal_refusal
 from recursion_core.approvals import queue as queue_module
@@ -532,6 +535,114 @@ class StallAndStoreRoundTests(unittest.TestCase):
         self.assertNotIn("later", words)
         self.assertEqual(gate_module.words_for("store_unavailable"),
                          "The approval store could not be written, so nothing was done. Try again later.")
+
+
+@needs_store
+class ClockInsideTheTransactionTests(unittest.TestCase):
+    """A call of the kept gate that waits for another writer's transaction reads its clock once it holds the
+    store's write lock, so it meets the deadline as it stands when it reads and writes the record, never as it
+    stood before it waited. The shared fake takes the write lock when a transaction begins; a second thread holds
+    one while the clock passes the deadline. That the call waits is shown by a latch (it has asked the store for
+    its transaction while the other writer holds it), not by a sleep. Each case is red before this change but the
+    last, which holds what must stay."""
+
+    BOUND = 10  # seconds: the bound on a broken test, never a figure of the gate
+
+    def setUp(self) -> None:
+        self.store = FakeStore()
+        self.addCleanup(self.store.close)
+        self.clock = Clock()
+        self.gate = ApprovalGate(lambda *drawn: None, authenticate, self.clock, store=self.store)
+        self.end = self.clock.now + self.gate._end
+
+    def while_another_writer_holds_the_store(self, call, before: int, after: int) -> tuple:
+        """``call()`` on its own thread while another writer holds a transaction: the clock reads ``before``
+        when the call asks the store for its transaction, and ``after`` when the writer lets go."""
+        held, release, asking = threading.Event(), threading.Event(), threading.Event()
+        outcome: list = []
+        real = self.store.transaction
+        caller: list = []
+
+        def transaction():
+            if caller and threading.current_thread() is caller[0]:
+                asking.set()
+            return real()
+
+        def holder() -> None:
+            with real():
+                held.set()
+                release.wait(self.BOUND)
+
+        def run() -> None:
+            try:
+                outcome.append(("ok", call()))
+            except Refused as refused:
+                outcome.append(("refused", refused.code))
+
+        writer = threading.Thread(target=holder, daemon=True)
+        worker = threading.Thread(target=run, daemon=True)
+        caller.append(worker)
+        with mock.patch.object(self.store, "transaction", transaction):
+            writer.start()
+            try:
+                self.assertTrue(held.wait(self.BOUND))
+                self.clock.now = before
+                worker.start()
+                self.assertTrue(asking.wait(self.BOUND), "the call never asked the store for its transaction")
+                self.assertEqual(outcome, [], "the call answered while another writer held the store")
+                self.clock.now = after
+            finally:
+                release.set()
+                writer.join(self.BOUND)
+                worker.join(self.BOUND)
+        self.assertFalse(writer.is_alive() or worker.is_alive())
+        return outcome[0]
+
+    def answered(self) -> list:
+        return [event["payload"]["state"] for event in self.store.events if event["type"] == "approval.answered"]
+
+    def test_a_take_that_waited_on_the_store_past_the_deadline_is_refused(self) -> None:
+        approval_id, digest = self.gate.request(_note())
+        self.gate.decide(approval_id, digest, OPERATOR_TOKEN, True)
+        got = self.while_another_writer_holds_the_store(lambda: self.gate.take(approval_id, _note()),
+                                                        self.end - 1, self.end + 30)
+        self.assertEqual(got, ("refused", "approval_expired"))
+        self.assertEqual(_rows(self.store)[approval_id][0], "expired")
+
+    def test_a_decide_that_waited_on_the_store_past_the_deadline_is_refused(self) -> None:
+        approval_id, digest = self.gate.request(_note())
+        got = self.while_another_writer_holds_the_store(
+            lambda: self.gate.decide(approval_id, digest, OPERATOR_TOKEN, True), self.end - 1, self.end + 30)
+        self.assertEqual(got, ("refused", "approval_expired"))
+        self.assertEqual(_rows(self.store)[approval_id][0], "expired")
+        self.assertEqual(self.answered(), ["expired"])  # nothing was written approved
+
+    def test_a_run_state_that_waited_on_the_store_past_the_deadline_says_stalled(self) -> None:
+        approval_id, _ = self.gate.request(_note())
+        got = self.while_another_writer_holds_the_store(lambda: self.gate.run_state("run-1"),
+                                                        self.end - 1, self.end + 30)
+        self.assertEqual(got, ("ok", {"state": "stalled", "approval_id": approval_id,
+                                      "says": gate_module.SAYS["stalled"]}))
+        self.assertEqual(_rows(self.store)[approval_id][0], "expired")
+
+    def test_a_request_that_waited_on_the_store_keeps_its_whole_window(self) -> None:
+        start = self.clock.now
+        got = self.while_another_writer_holds_the_store(lambda: self.gate.request(_note()), start, start + 30)
+        self.assertEqual(got[0], "ok")
+        approval_id, digest = got[1]
+        self.clock.now = start + 30 + self.gate._end - 1  # inside the window counted from when it was kept
+        self.assertEqual(self.gate.decide(approval_id, digest, OPERATOR_TOKEN, True), "approved")
+        self.assertEqual(self.gate.take(approval_id, _note()), digest)
+
+    def test_with_no_other_writer_a_call_just_before_the_deadline_is_answered_as_before(self) -> None:
+        """What must stay: one second before the deadline, with nothing in the way, a take and a decide go on."""
+        taken, digest = self.gate.request(_note(intent="taken"))
+        self.gate.decide(taken, digest, OPERATOR_TOKEN, True)
+        decided, decided_digest = self.gate.request(_note(intent="decided"))
+        self.clock.now = self.end - 1
+        self.assertEqual(self.gate.take(taken, _note(intent="taken")), digest)
+        self.assertEqual(self.gate.decide(decided, decided_digest, OPERATOR_TOKEN, True), "approved")
+        self.assertEqual(self.gate.run_state("run-1"), None)  # its newest approval is approved and not ended
 
 
 class _ApproveExpiredOnReload(ApprovalGate):

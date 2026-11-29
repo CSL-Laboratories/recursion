@@ -33,7 +33,9 @@ the daemon running or not, is written ``expired`` when it is next read and is re
 the same transaction, and a second take, after a restart too, is ``approval_replayed``.
 The take consumes through the approval queue's own ``store.consume_in``, the one place every
 consumer of the store goes through: the deadline and the veto are read there, inside the
-transaction that marks the record consumed. The deadline read there is the end every gate and
+transaction that marks the record consumed. Every call of a gate on the store reads the gate's clock inside
+its transaction, once the store's write lock is held, so a call that waited for another writer meets the deadline
+as it stands when it reads and writes the record, never as it stood before it waited. The deadline read there is the end every gate and
 every consumer of the store enforces (``store.end_of``): a gate given a store declares its own end there
 (``store.declare_end``) for as long as it lives, so a shorter deadline or stall time of any
 gate on the store ends a record for the queue's ``consume`` exactly as for a gate's ``take``,
@@ -415,8 +417,8 @@ class ApprovalGate:
         its stall time, or once it ended unused; ``None`` when the run met none, or its newest one is
         approved and not yet ended, used or refused."""
         with self._lock:
-            now = self._clock()
             if self._store is None:
+                now = self._clock()
                 self._sweep(now)
                 met = [(item.requested_at, number, approval_id, item.state, item.answered)
                        for number, (approval_id, item) in enumerate(self._approvals.items())
@@ -425,10 +427,10 @@ class ApprovalGate:
                     return None
                 at, _, approval_id, state, _ = max(met)
             else:
-                found = self._newest_kept(run_id, now)
+                found = self._newest_kept(run_id)
                 if found is None:
                     return None
-                at, approval_id, state = found
+                at, approval_id, state, now = found  # its now was read inside the store's transaction
         # An approval that ended unused (unanswered, or approved and not taken in time) leaves its run stalled.
         if state not in ("pending", "expired"):
             return None
@@ -437,7 +439,9 @@ class ApprovalGate:
 
     # -- kept in the event store ------------------------------------------------------------------------
     # Each runs under ``_lock`` and inside one transaction of the store; a refusal is raised only after
-    # that transaction has ended, so an expiry written while it read is kept.
+    # that transaction has ended, so an expiry written while it read is kept. Each reads the clock as the first
+    # step of its transaction, once the store's write lock is held: a call that waited for another writer
+    # compares with a deadline, and writes a time, as they stand when it holds the store.
 
     def _in_store(self, work):
         """``work(tx)`` inside one transaction of the store. A store that cannot be written is
@@ -520,9 +524,9 @@ class ApprovalGate:
         rows, model, timestamp_of, _, unknown = _durable()
         with self._lock:
             approval_id = "apr-" + secrets.token_hex(16)
-            now = self._clock()
 
             def work(tx):
+                now = self._clock()  # read holding the store: a request that waited for it keeps its whole window
                 # Before any record or draw: a digest refused through any gate on this store, or through the
                 # queue, is refused here and nothing is written.
                 if self._vetoed_in(tx, digest):
@@ -553,9 +557,8 @@ class ApprovalGate:
     def _decide_kept(self, approval_id: str, digest: str, approve: bool) -> str:
         rows, _, timestamp_of, _, _ = _durable()
         with self._lock:
-            now = self._clock()
-
             def work(tx):
+                now = self._clock()  # read holding the store: a decide that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)
                 if held is None:
                     return "approval_unknown", None
@@ -582,9 +585,8 @@ class ApprovalGate:
     def _take_kept(self, approval_id: str, raw: bytes, digest: str) -> str:
         rows = _durable()[0]
         with self._lock:
-            now = self._clock()
-
             def work(tx):
+                now = self._clock()  # read holding the store: a take that waited for it meets the deadline as it is
                 held = self._load(tx, approval_id, now)  # one found past its deadline is ended here, for good
                 if held is None:
                     return ("approval_required",)
@@ -606,8 +608,9 @@ class ApprovalGate:
             raise Refused(*refusal)
         return digest
 
-    def _newest_kept(self, run_id: object, now: int):
-        """``(requested_at seconds, approval_id, state)`` of the run's newest plugin approval, or ``None``. Two
+    def _newest_kept(self, run_id: object):
+        """``(requested_at seconds, approval_id, state, now)`` of the run's newest plugin approval, or ``None``;
+        ``now`` is the gate's clock as read inside the transaction, once the store's write lock is held. Two
         requested in the same second (the gate's clock counts whole seconds) go by the order the store kept their
         rows, which is the order they were made, as the gate without a store goes by insertion; never by id."""
         _, _, _, milliseconds, _ = _durable()
@@ -615,6 +618,7 @@ class ApprovalGate:
             return None
 
         def work(tx):
+            now = self._clock()  # read holding the store: a run that waited for it is told where it stands now
             newest = None
             found = tx.execute("SELECT approval_id FROM approvals_records WHERE source = 'plugin_effect' "
                                "AND log_id = ? ORDER BY rowid", ("run:" + run_id,))
@@ -627,7 +631,7 @@ class ApprovalGate:
                     continue
                 at = milliseconds(held["requested_at"]) / 1000
                 if newest is None or at >= newest[0]:
-                    newest = (at, approval_id, held["state"])
+                    newest = (at, approval_id, held["state"], now)
             return newest
 
         return self._in_store(work)

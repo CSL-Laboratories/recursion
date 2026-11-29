@@ -28,11 +28,14 @@ python -I tools/public_release.py prepare SOURCE
 ```
 
 `tools/public_release.py` makes ONE commit without a parent on the branch `public/recursion-v3`
-from that commit's own tree, with `git commit-tree`. It does not read the index or the working
-tree, so no file of your working folder can enter the release. It refuses, and makes nothing, when
+from that commit's own tree, with `git commit-tree`. It makes the commit without reading the index
+or the working tree, so no file of your working folder can enter the release. For its checks it
+does read the working tree: it compares the scope gate and itself with the reviewed commit's files,
+and with the index it lists the paths of the WARNING below. It refuses, and makes nothing, when
 SOURCE is not the full id of a commit of `master`, when it is a commit without a parent or the
-release branch's own commit, when you are not at the repository's top folder, or when a branch or
-tag named `public/recursion-v3` exists (it names the command that removes it).
+release branch's own commit, when you are not at the repository's top folder, when a branch or
+tag named `public/recursion-v3` exists (it names the command that removes it), or when this clone
+lacks objects of that commit (a clone made with `--filter`): make a complete clone first.
 
 It then runs the scope gate (`tools/check_public_scope.py --rev`, the copy of the reviewed commit)
 and the secret scan over the release commit, and prints what the commit is: the source id, the

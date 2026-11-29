@@ -9,12 +9,15 @@ Run it from the repository's top folder, in two steps:
 SOURCE is the full id of the reviewed source commit (`git rev-parse HEAD` prints it on its branch).
 
 Step one (prepare) makes ONE commit without a parent with `git commit-tree` from the source
-commit's own tree object, on the release branch. It never reads the index or the working tree, so
-no file of the working tree can enter the release: an untracked, ignored, staged or changed file,
-a file's clean filter and a submodule's own commits stay out; the release holds the files of the
-source commit as committed. It runs the scope gate and the secret scan over that commit, then
-prints what the commit is: its id, its tree id and that it is the source commit's tree, its count
-of files, its author, committer, date and message, and the command of step two.
+commit's own tree object, on the release branch. It makes the commit without reading the index or
+the working tree, so no file of the working tree can enter the release: an untracked, ignored,
+staged or changed file, a file's clean filter and a submodule's own commits stay out; the release
+holds the files of the source commit as committed. For its checks it does read the working tree:
+it compares the scope gate and this program with the source commit's own files, and with the index
+it lists, as a warning, the paths that differ from the source commit. It runs the scope gate and
+the secret scan over that commit, then prints what the commit is: its id, its tree id and that it
+is the source commit's tree, its count of files, its author, committer, date and message, and the
+command of step two.
 
 Step two (check) makes every check again in its own process and says in one line whether the
 release branch holds exactly one commit without a parent, whose id begins with ID, whose tree id is

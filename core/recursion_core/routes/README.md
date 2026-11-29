@@ -126,6 +126,7 @@ figures are not read says why in `data["not_read"]` (`no_report`, `no_recorded_f
 | engine | what is read | from | what stays `unknown` |
 |---|---|---|---|
 | Codex | each `thread/tokenUsage/updated`: `turn` from `tokenUsage.last`, `session_total` from `.total`; input, cached input, cache writes, reasoning (`known` when positive, a written 0 a `lower_bound`), output as a `lower_bound` | the recorded schema `engines/fixtures/codex/app-server-0.160.0.json` | the cost (none reported); a count that is not a whole number; cache writes when absent; a turn with no update |
+| Claude Code | nothing: no recorded fixture of ours holds the result envelope's usage or cost fields, so no such name is read | none | every figure: each run whose message was sent ends with one `session_total` event, `not_read` `no_recorded_fixture` |
 | OpenCode | each `step_finish`, span `call` (unchanged) | `engines/opencode.py` | as that module says |
 
 Codex's stop and steer calls are the schema's own (`turn/interrupt`, `turn/steer`); their params are built by

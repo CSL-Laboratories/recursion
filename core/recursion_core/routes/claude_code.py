@@ -22,6 +22,12 @@ epoch seconds and is translated onto the breaker clock (``vendor_reset``) before
 connection scope. Assistant and user message content is model payload and is
 never inspected, so JSON or limit wording inside it cannot trip the breaker. Free text on an error
 ``result`` that only sounds like a quota is a SHORT_FAULT (grill Q23). Stderr is not read.
+
+Usage (``routes/usage.py``): NOT READ. No recorded fixture of ours holds the fields of the ``result``
+envelope's usage or of the engine's own cost figure (``routes/engines/fixtures`` has no Claude Code folder),
+so no such field name is read here. Every run whose message was sent ends with ONE route event of kind
+``usage``: span ``session_total``, every count and the cost ``unknown``, ``not_read`` ``no_recorded_fixture``.
+A spend count that reads it knows that it does not know this run's figures; it never reads them as 0.
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from __future__ import annotations
 import json
 
 from recursion_core.routes import contract as c
+from recursion_core.routes import usage as u
 from recursion_core.routes.base import RouteAdapter, scalar
 from recursion_core.routes.launch import child_env
 
@@ -98,6 +105,7 @@ _SWITCH_ON = ("1", "true", "yes", "on")
 # anthropics/claude-code#50518. Retrieved 2026-11-09. The two family windows are per model family;
 # every other listed type, and any type not listed, is the login's window.
 _MODEL_FAMILY = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+USAGE_SOURCE = "claude.result"  # the envelope whose usage is not read (see the module text)
 
 
 def _method_var_missing(name: str, value: str | None) -> bool:
@@ -197,6 +205,16 @@ class ClaudeCodeAdapter(RouteAdapter):
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
         process.close_stdin()
+        unread = result_usage_event(c.connection_key(request["route"]), model)
+        try:
+            res = self._until_result(process, rid, model, deadline_at, events)
+        except BaseException:
+            events.append(unread)  # a deadline or a protocol error: its result reads ``events``
+            raise
+        res["events"].append(unread)
+        return res
+
+    def _until_result(self, process, rid, model, deadline_at, events):
         limit = None
         while True:
             msg = self.read_message(process, deadline_at)
@@ -217,6 +235,13 @@ class ClaudeCodeAdapter(RouteAdapter):
             elif kind == "result":
                 return _classify_result(rid, msg, limit, events, model, self.vendor_reset)
             # assistant / user / other system envelopes: model payload or progress, never classified
+
+
+def result_usage_event(connection_id: str, model: str | None) -> dict:
+    """The run's ONE usage event: span ``session_total``, every figure ``unknown``, because no recorded
+    fixture of ours holds the result envelope's usage fields."""
+
+    return u.unread(USAGE_SOURCE, connection_id, model, "session_total", "no_recorded_fixture")
 
 
 def _info_fields(info: object) -> dict:

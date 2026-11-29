@@ -354,6 +354,30 @@ class SuiteHookTests(unittest.TestCase):
                 self.assertEqual(status, 1, out)
                 self.assertIn("NOT PROVEN", out)
 
+    def test_a_bind_to_every_interface_is_refused(self):
+        # A bind to the address of every interface listens where other machines can reach it, which is not a door
+        # on this machine. The events are raised by hand with sys.audit: nothing is bound and nothing is sent.
+        for host in ("0.0.0.0", "", "::", "::ffff:0.0.0.0"):
+            with self.subTest(host=host):
+                status, out = self._run("import sys; sys.audit('socket.bind', None, (%r, 8080))" % host)
+                self.assertEqual(status, 1, out)
+                self.assertIn("NOT PROVEN", out)
+                self.assertIn("listens on every interface", out)
+                self.assertEqual([line for line in out.splitlines() if line.startswith("PROVEN")], [], out)
+        # The controls: a bind to a loopback address or to a Unix socket path, and a connect to the unspecified
+        # address (which goes to this machine), still pass.
+        for code in ("import sys; sys.audit('socket.bind', None, ('127.0.0.1', 8080))",
+                     "import sys; sys.audit('socket.bind', None, ('::1', 8080, 0, 0))",
+                     "import sys; sys.audit('socket.bind', None, ('::ffff:127.0.0.1', 8080, 0, 0))",
+                     "import sys; sys.audit('socket.bind', None, ('localhost', 8080))",
+                     "import sys; sys.audit('socket.bind', None, '/tmp/rc-proof-never-made/door')",
+                     "import sys; sys.audit('socket.connect', None, ('0.0.0.0', 8080))"):
+            with self.subTest(code=code):
+                status, out = self._run(code)
+                self.assertEqual(status, 0, out)
+                self.assertIn("PROVEN", out)
+                self.assertNotIn("every interface", out)
+
     def test_a_program_that_is_not_python_is_named_and_refused_unless_allowed(self):
         code = "import sys; sys.audit('subprocess.Popen', None, ['bash', '-c', 'true'], None, None)"
         status, out = self._run(code)

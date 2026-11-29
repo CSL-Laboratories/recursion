@@ -9,7 +9,9 @@ Usage: python3 tools/network_audit.py [--allow-program NAME ...] [--] [command .
 A temporary folder holds a sitecustomize module that each Python process of the command loads at start
 (through PYTHONPATH); it records the socket connections, binds, name lookups, program starts and
 foreign-function loads that its process reports into the folder. After the command ends, each reached
-address must be a door on this machine: a Unix socket path, or a loopback address. The command itself is
+address must be a door on this machine: a Unix socket path, or a loopback address. A bind is judged apart: it
+passes only for a Unix socket path or a loopback address, and a bind to the address of every interface ('', 0.0.0.0,
+:: or ::ffff:0.0.0.0) is refused, for it listens where other machines reach it. The command itself is
 judged as a start of this audit, by the rules of a start the hook sees. A Python process whose start is seen
 (the command's included) and that is started with -I, -S, -E or a cleared environment does not load the
 hook, and is refused. The run matches each process to a load of the hook in that same process, never by a sum and
@@ -420,6 +422,28 @@ def _is_local_host(host) -> bool:
     return (mapped or address).is_loopback or (mapped or address).is_unspecified
 
 
+def _bound_where(host):
+    """Where a bind listens: 'loopback' for an address only this machine reaches (a loopback address, an
+    IPv4-mapped one read as its IPv4 address, or a name of LOCAL_NAMES), 'every' for the address of every interface
+    ('', 0.0.0.0, :: or ::ffff:0.0.0.0), None for any other."""
+    if not isinstance(host, str):
+        return None
+    bare = host.strip("[]").split("%", 1)[0]
+    if bare.lower() in LOCAL_NAMES:
+        return "loopback"
+    if bare == "":
+        return "every"
+    try:
+        address = ipaddress.ip_address(bare)
+    except ValueError:
+        return None
+    mapped = getattr(address, "ipv4_mapped", None)
+    address = mapped if mapped is not None else address
+    if address.is_loopback:
+        return "loopback"
+    return "every" if address.is_unspecified else None
+
+
 def program_of(event, args):
     """The program a start names: its last path part (the hook records the call, not the file run)."""
     if event in ("subprocess.Popen", "recursion.fork_exec"):
@@ -632,7 +656,16 @@ def judge(events, allowed_programs=(), launchers=None, pystarts=None, others=Non
             address = args[1] if len(args) > 1 else None
             if isinstance(address, str) or address is None:
                 continue  # a Unix socket path (or an unnamed one)
-            if isinstance(address, list) and address and _is_local_host(address[0]):
+            if event == "socket.bind":
+                where = _bound_where(address[0]) if isinstance(address, list) and address else None
+                if where == "loopback":
+                    continue
+                if where == "every":
+                    problems.append(f"process {pid}: socket.bind to {address}, which listens on every interface of "
+                                    f"this machine, so other machines can reach it: bind it to a loopback address "
+                                    f"(127.0.0.1 or ::1) or to a Unix socket path")
+                    continue
+            elif isinstance(address, list) and address and _is_local_host(address[0]):
                 continue
             problems.append(f"process {pid}: {event} to {address}, which is not a door on this machine")
         elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex",

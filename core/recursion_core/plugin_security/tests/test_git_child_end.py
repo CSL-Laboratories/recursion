@@ -456,6 +456,59 @@ class FigureCheckTests(unittest.TestCase):
             self.assertEqual(self.gs._run([sys.executable, "-I", "-c", "pass"], scratch, cwd=self.parent), b"")
             self.assertLess(time.monotonic() - begun, _JOIN_S)
 
+    def test_a_value_that_cannot_be_written_out_is_refused_by_name_in_the_same_form(self):
+        """k1: an int too long for Python to write, and a value of a type the check does not take
+        (whose own code could write anything or raise), are refused like every other value:
+        the setting named, its rule and ceiling, never the interpreter's words or the value's own."""
+        limit = sys.get_int_max_str_digits()
+        if not limit:
+            self.skipTest("this interpreter writes ints of any length")
+        rules = self.gs._FIGURE_RULES
+        long_int = 10 ** (limit + 700)
+        rows = []
+        for name in rules:
+            rows.append((name, long_int, f"not an int of more than {limit} digits."))
+            rows.append((name, -long_int, f"not a negative int of more than {limit} digits."))
+
+        class _Index(int):
+            def __index__(self):
+                raise RuntimeError("the value's own __index__")
+
+        class _Unwritable:
+            def __init__(self, error):
+                self.error = error
+
+            def __repr__(self):
+                raise self.error("the value's own words")
+
+        rows.append(("max_blob_bytes", _Index(long_int), "not a value of type "))
+        rows.append(("child_deadline_s", _Unwritable(ValueError), "not a value of type "))
+        rows.append(("reap_wait_s", _Unwritable(RuntimeError), "not a value of type "))
+        for name, value, shown in rows:
+            with self.subTest(name=name, value=type(value).__name__, sign=shown[:12]):
+                started = []
+
+                def spy(*args, **kwargs):
+                    started.append(args)
+                    raise OSError(errno.EPERM, "the test starts no child")
+
+                with patch.dict(os.environ, {"TMPDIR": str(self.parent)}), \
+                        patch.object(self.gs, "_require_local", return_value=self.parent), \
+                        patch.object(self.gs.subprocess, "Popen", spy), \
+                        self.assertRaises(ValueError) as caught:
+                    self.gs.fetch_plugin_source(str(self.parent), "a" * 40, "plugin.py",
+                                                expected_sha256="0" * 64, **{name: value})
+                self.assertEqual(started, [])
+                self.assertEqual(os.listdir(self.parent), [])
+                words = str(caught.exception)
+                self.assertTrue(words.startswith(f"git_source.{name} must be "), words[:200])
+                self.assertIn(f"at most {rules[name][3]} ({rules[name][4]})", words)
+                self.assertIn(shown, words)
+                self.assertTrue(words.endswith("Set it to such a value, or leave it out for its shipped default."))
+                self.assertNotIn("set_int_max_str_digits", words)
+                self.assertNotIn("the value's own", words)
+                self.assertLess(len(words), 600)
+
 
 if __name__ == "__main__":
     unittest.main()

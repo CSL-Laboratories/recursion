@@ -139,8 +139,27 @@ def _check_figures(values: dict) -> None:
         unit = "a whole number" if kinds == (int,) else "a number of seconds"
         floor = f"{least} or more" if least_taken else f"more than {least}"
         raise ValueError(
-            f"git_source.{name} must be {unit}, {floor} and at most {most} ({why}), not {value!r}. "
+            f"git_source.{name} must be {unit}, {floor} and at most {most} ({why}), not {_written(value)}. "
             "Set it to such a value, or leave it out for its shipped default.")
+
+
+def _written(value) -> str:
+    """A refused figure as its refusal writes it, so that every refusal names the setting.
+
+    An int, a float, a bool, a string, bytes and None are written by Python itself; an int
+    longer than Python writes (sys.get_int_max_str_digits) is told by its length; a value
+    of any other type is told by its type alone, so no code of that type runs here.
+    """
+    kind = type(value)
+    if kind is int:
+        try:
+            return int.__repr__(value)
+        except ValueError:
+            sign = "a negative int" if value < 0 else "an int"
+            return f"{sign} of more than {sys.get_int_max_str_digits()} digits"
+    if kind is float or kind is bool or kind is str or kind is bytes or value is None:
+        return repr(value)
+    return f"a value of type {type.__dict__['__qualname__'].__get__(kind)}"
 
 
 _FIGURES: contextvars.ContextVar = contextvars.ContextVar("git_source_figures", default=None)

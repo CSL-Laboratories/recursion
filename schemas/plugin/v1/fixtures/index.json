@@ -503,7 +503,12 @@
     {
       "file": "good/host.v1/h10-host-gil-enabled.json",
       "schema": "host.v1.json#/$defs/refusal",
-      "shows": "The host refuses a call after it reads an enabled GIL."
+      "shows": "A call ran and the host then read its GIL as enabled: the refusal says ran, the call's result is withheld, and the daemon never sends that call again by itself."
+    },
+    {
+      "file": "good/host.v1/h12-host-gil-enabled-work-not-run.json",
+      "schema": "host.v1.json#/$defs/refusal",
+      "shows": "After that refusal the host refuses every later load and call before running it: the refusal says not_run."
     },
     {
       "file": "good/host.v1/h11-host-start-refused.json",

@@ -226,6 +226,19 @@ def _check_json(value):
     raise TypeError("expected a JSON value")
 
 
+def _ran(answer, failure):
+    """Whether plugin code may have run for one load or call that has ended.
+
+    False only when the channel's own checks refused the work before any plugin code ran: the answer is a refusal
+    of any code but call_failed and nothing was raised (an unknown, reserved or not offered call name, arguments
+    that are not the call's own, a load of another plugin or a second load). Everything else ran: a result, a load
+    that bound, and every failure, also a plugin's SystemExit and a compile error (the host does not tell those
+    apart from plugin code that ran)."""
+    if failure is not None or answer is None or answer["type"] != "refusal":
+        return True
+    return answer["code"] == "call_failed"
+
+
 # The words of a core request made inside another one's wait on the same thread (a ChannelReentered).
 _NESTED = ("core requests do not nest: an earlier core request of this plugin is still waiting for its answer; "
            "make this request after that one returns")
@@ -299,7 +312,7 @@ class _Program:
 
     def _work(self, message):
         if self._gil_latched:
-            self._channel.send(self._gil_refusal(message))
+            self._channel.send(self._gil_refusal(message, hc.GIL_WORK_NOT_RUN))
             return
         answer = failure = None
         try:
@@ -312,7 +325,7 @@ class _Program:
             self._gil_latched = True
             self._handlers.clear()
             self._module = None
-            answer = self._gil_refusal(message)
+            answer = self._gil_refusal(message, hc.GIL_WORK_RAN if _ran(answer, failure) else hc.GIL_WORK_NOT_RUN)
         elif failure is not None:
             answer = self._failed(message, failure)
         if not self._closed and answer is not None:
@@ -324,8 +337,9 @@ class _Program:
                 self._channel.send(self._failed(message, exc))
 
     @staticmethod
-    def _gil_refusal(message):
-        return hc.refusal(message, hc.ChannelRefusal("host_gil_enabled"))
+    def _gil_refusal(message, word):
+        """host_gil_enabled, its detail the word that says whether the work it answers ran in this host."""
+        return hc.refusal(message, hc.ChannelRefusal("host_gil_enabled", word))
 
     @staticmethod
     def _failed(message, exc):

@@ -444,6 +444,108 @@ class HostProgramTests(unittest.TestCase):
                 self.assertFalse(status["accepting_work"])
                 self.assertEqual(reads, len(states))
 
+    # A host_gil_enabled refusal says in its detail whether the load or call it answers ran in this host
+    # (host.v1.json x-refusal-codes): "ran" or "not_run". This plugin sends one core request each time its
+    # load or its operator runs, so the frames it sends count what ran; asked to, its own call turns on the
+    # stand-in probe that this test's host reads, in the host's own process.
+    FLIP = "sys.modules['_recursion_host_test_startup'].probe.states[:] = [True]"
+    COUNTED = textwrap.dedent("""
+        import sys
+
+        def bind_core(client):
+            global core_call
+            core_call = client
+            client(b'load ran')
+
+        def operator(command):
+            core_call(b'call ran')
+            if command == 'turn the lock on':
+                %s
+            return command
+        """ % FLIP).encode()
+
+    def test_h3_t1_a_call_after_which_the_lock_is_on_is_answered_ran(self):
+        replies, status, _, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command="turn the lock on"), core(1, b""), BYE,
+        )
+        self.assertEqual(replies[:2], [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 3)
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "ran")
+        self.assertEqual((status["gil"], status["accepting_work"]), ("enabled", False))
+
+    def test_h3_t2_the_next_call_is_answered_not_run_and_does_not_run(self):
+        replies, _, _, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command="turn the lock on"), core(1, b""),
+            call(8, command={}), core(2, b""), BYE,
+        )
+        # Had call 8 run, the host would have sent core 2 before its answer; the daemon's core 2 then finds no
+        # request waiting and is refused.
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"],
+                         [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 5)
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[3], 8, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 2, "message_invalid")
+
+    def test_h3_t3_a_load_is_answered_ran_and_the_work_after_it_not_run(self):
+        replies, _, reads, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command={}), load(self.COUNTED), core(1, b""), BYE,
+            states=(True,),
+        )
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"], [core(0, b"load ran")])
+        self.assertEqual(len(replies), 5)
+        self.assert_refusal(replies[1], None, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[3], None, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 1, "message_invalid")
+        self.assertEqual(reads, 1)
+
+    def test_h3_t4_the_schema_and_two_fixtures_say_both_words_and_the_detail_stays_a_string(self):
+        root = CORE.parent / "schemas/plugin/v1"
+        schema = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))
+        self.assertEqual((hc.GIL_WORK_RAN, hc.GIL_WORK_NOT_RUN), ("ran", "not_run"))
+        text = schema["x-refusal-codes"]["host_gil_enabled"]
+        for words in ("'ran'", "'not_run'", "never sends such work again by itself"):
+            self.assertIn(words, text)
+        index = json.loads((root / "fixtures/index.json").read_text(encoding="utf-8"))["fixtures"]
+        details = {}
+        for row in index:
+            if row["file"].startswith("good/host.v1/"):
+                message = json.loads((root / "fixtures" / row["file"]).read_text(encoding="utf-8"))
+                if message.get("code") == "host_gil_enabled":
+                    self.assertEqual(hc.check_message(message, receiver="daemon"), message)
+                    details[message["detail"]] = row["file"]
+        self.assertEqual(sorted(details), ["not_run", "ran"])
+        # The detail's form is not narrowed: a newer peer may say more, and its refusal is still read.
+        newer = {"type": "refusal", "id": 7, "code": "host_gil_enabled", "detail": "ran; and words of a newer peer"}
+        self.assertEqual(hc.check_message(newer, receiver="daemon"), newer)
+        self.assertEqual(schema["$defs"]["refusal"]["properties"]["detail"], {"type": "string", "maxLength": 1000})
+
+    def test_h3_work_refused_before_any_plugin_code_ran_is_answered_not_run(self):
+        # The lock is found on after work that the channel's own checks refused before any plugin code ran:
+        # that work did not run. A function that turned the lock on and then failed, or tried to end the host,
+        # did run.
+        def failing(raised):
+            return ("import sys\ndef operator(command):\n    %s\n    raise %s('private detail')\n"
+                    % (self.FLIP, raised)).encode()
+
+        source = failing("RuntimeError")
+        cases = (
+            (source, call(7, "unknown"), 7, "not_run", (False, True)),
+            (source, call(7, "net.request"), 7, "not_run", (False, True)),
+            (source, call(7), 7, "not_run", (False, True)),
+            (source, call(7, "registry"), 7, "not_run", (False, True)),
+            (source, load(source, plugin_id="other.plugin"), None, "not_run", (False, True)),
+            (source, call(7, command={}), 7, "ran", (False,)),
+            (failing("SystemExit"), call(7, command={}), 7, "ran", (False,)),
+        )
+        for plugin, work, id_, word, states in cases:
+            with self.subTest(work=work.get("name", work["type"]), plugin=plugin):
+                replies, status, _, _ = self.exchange(HELLO, load(plugin), work, BYE, states=states)
+                self.assertEqual(len(replies), 1)
+                self.assert_refusal(replies[0], id_, "host_gil_enabled", word)
+                self.assertFalse(status["accepting_work"])
+
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(
             dict(HELLO, gil_check="off"), load(), call(7, command="first"),

@@ -127,6 +127,10 @@ INVENTORY: dict[str, tuple[str, str | None]] = {
 REFUSAL_CODES = ("message_invalid", "message_unknown", "message_reserved", "message_wrong_side", "caller_forged",
                  "call_unknown", "call_reserved", "call_args_invalid", "call_not_offered", "call_failed",
                  "host_gil_enabled", "host_start_refused", "load_too_large")
+# The detail of a host_gil_enabled refusal: whether the load or call it answers ran in this host (host.v1.json
+# x-refusal-codes). "ran": it ran and the GIL was read as enabled after it, so its effects are not known to the host and
+# its result is withheld; the daemon never sends such work again by itself. "not_run": it was refused before it ran.
+GIL_WORK_RAN, GIL_WORK_NOT_RUN = "ran", "not_run"
 
 SIDES = ("daemon", "host")
 MAX_ID = 2 ** 53 - 1

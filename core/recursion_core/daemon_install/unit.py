@@ -304,6 +304,43 @@ def _escape(value: str, i: int) -> tuple[str | None, int]:
     return None, i + 2  # an escape systemd's table does not have: systemd refuses the rest of the line
 
 
+def _escape_end(value: str, i: int) -> int | None:
+    """The index after the C escape at ``value[i]`` (a backslash) where systemd 255's ``cunescape_one`` ends it, or
+    ``None`` where that function refuses it, which stops the line. Only the end is read, not the character: the word
+    it stands in is dropped (``_past_word``). The forms are those of the table of escapes in systemd.syntax(7): the
+    eleven of ``_ESCAPES``; ``\\x`` and two hex digits, any byte but 0; three octal digits, any byte but 0, at most
+    0o377; ``\\u`` and four hex digits, any code point but 0, surrogates and noncharacters too; ``\\U`` and eight
+    hex digits, a code point ``unichar_is_valid`` takes. Anything else is refused, a backslash at the end too. The
+    rows of ``tests/test_unit_escape_forms.py`` hold each form and bound; where ``systemd-analyze`` is present they
+    are compared with that host's own systemd (systemd 255 when they were written; other versions not verified)."""
+
+    if i + 1 >= len(value):
+        return None
+    e = value[i + 1]
+    if e in _ESCAPES:
+        return i + 2
+    if e in _HEX_ESCAPES:
+        size = _HEX_ESCAPES[e]
+        digits = value[i + 2:i + 2 + size]
+        if len(digits) != size or not all(d in _HEX_DIGITS for d in digits):
+            return None
+        code = int(digits, 16)
+        if code == 0:
+            return None
+        if e == "U" and (code > 0x10FFFF or 0xD800 <= code <= 0xDFFF or _noncharacter(code)):
+            return None
+        return i + 2 + size
+    if e in _OCTAL_DIGITS:
+        digits = value[i + 1:i + 4]
+        if len(digits) != 3 or not all(d in _OCTAL_DIGITS for d in digits):
+            return None
+        code = int(digits, 8)
+        if code == 0 or code > 0xFF:
+            return None
+        return i + 4
+    return None
+
+
 def _one_mark(raw: str, skipped: bool) -> tuple[str, bool]:
     """Drop one column-0 U+FEFF. A later one stays, so the key is not the name systemd would read."""
 
@@ -349,8 +386,9 @@ def _past_word(value: str, i: int, quote: str) -> int | None:
     an escape later in that word is one systemd refuses.
 
     systemd reads the whole word before it drops it, so such an escape ends the line there, as it does in any
-    other word: nothing after it is read. A later ``\\u`` noncharacter or surrogate is decoded by systemd and
-    read on.
+    other word: nothing after it is read. Each escape in the word is stepped over where ``_escape_end`` ends it,
+    as systemd 255's own reader does: a later ``\\u`` noncharacter or surrogate, and a byte from 0x80 to 0xff
+    written ``\\x`` or in octal, are decoded by systemd and read on.
     """
 
     size = 4 if value[i + 1] == "u" else 8
@@ -358,11 +396,8 @@ def _past_word(value: str, i: int, quote: str) -> int | None:
     while i < len(value):
         c = value[i]
         if c == "\\":
-            if _unicode_noncharacter(value, i) == "u":
-                i += 6
-                continue
-            decoded, nxt = _escape(value, i)
-            if decoded is None:
+            nxt = _escape_end(value, i)
+            if nxt is None:
                 return None
             i = nxt
             continue

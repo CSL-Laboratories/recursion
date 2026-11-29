@@ -22,6 +22,10 @@ does not compile ran no plugin code, and is refused `message_invalid` with the d
 `load: the artifact does not compile` (before, it was `call_failed` naming `SyntaxError`); the host stays up
 and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
 What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
+This holds whatever `compile` raises as an `Exception` (a `SyntaxError`, a `ValueError` for a null byte, a
+`RecursionError` or a `MemoryError` for an artifact nested too deep). A `KeyboardInterrupt` or `SystemExit`
+raised inside `compile` is the host's own end: only the first load reaches `compile`, so no plugin code exists
+yet; the host sends nothing for that load and its process ends with that exception.
 
 `not_run` is said of that load or call only: the host did not enter the plugin's code for it. It does not
 say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or

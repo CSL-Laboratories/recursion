@@ -6,6 +6,7 @@ import base64
 import importlib.util
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -244,7 +245,7 @@ class HostProgramTests(unittest.TestCase):
         )
 
     def exchange(self, *messages, states=(False,), real=False, extra=None, secret=False, environ=None,
-                 standin=None, code=0, bare=False):
+                 standin=None, code=0, bare=False, prelude=""):
         # Isolated Python runs venv .pth files but ignores PYTHONPATH. This shim passes a probe to
         # main and writes its returned status to a file in the host's working folder, because the
         # host points its own stderr at the null device. The host may start itself again once with a
@@ -302,6 +303,7 @@ class HostProgramTests(unittest.TestCase):
             +
             "from recursion_core import plugin_host\n"
             "from recursion_core.plugin_security.tests.support import FakeGilProbe\n"
+            + prelude
             + bootstrap
             + textwrap.dedent(f"""
                 main = plugin_host.main
@@ -611,6 +613,97 @@ class HostProgramTests(unittest.TestCase):
             self.assertIn(words, text)
         for words in ("`not_run` is said of that load or call only", "`not_run` work included"):
             self.assertIn(words, changes)
+
+    # Artifacts for which compile itself raises something other than SyntaxError or ValueError, on CPython 3.12 and
+    # 3.14t: an expression nested too deep for the compiler (RecursionError) and one too deep for the parser's
+    # stack (MemoryError). No plugin code runs for either.
+    TOO_DEEP = (b"x = 1" + b"+1" * 300000 + b"\n", b"x = " + b"-" * 200000 + b"1\n")
+
+    def test_h3_whatever_compile_raises_the_load_is_refused_invalid_and_not_answered_as_work_that_ran(self):
+        for artifact in self.TOO_DEEP:
+            with self.subTest(artifact=artifact[:8], lock="off"):
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), load(), call(7, command="after"), BYE)
+                self.assert_refusal(replies[0], None, "message_invalid", "load: the artifact does not compile")
+                self.assertEqual(len(replies), 2)
+                self.assertEqual(replies[1]["type"], "result", replies[1])
+                self.assertTrue(status["accepting_work"])
+            with self.subTest(artifact=artifact[:8], lock="on"):
+                # With the lock found on after it, such a load did not run.
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), BYE, states=(True,))
+                self.assertEqual(len(replies), 1)
+                self.assert_refusal(replies[0], None, "host_gil_enabled", "not_run")
+                self.assertFalse(status["accepting_work"])
+
+    # compile raises KeyboardInterrupt or SystemExit at the plugin's own artifact (a stand-in for an interrupt
+    # that arrives inside it); every other compile is the interpreter's own.
+    INTERRUPTED = textwrap.dedent("""
+        import builtins
+        def _compile(source, filename, *args, **kwargs):
+            if filename.startswith("<plugin "):
+                raise %s
+            return builtins.compile(source, filename, *args, **kwargs)
+        plugin_host.compile = _compile
+        """)
+
+    def test_h3_an_interrupt_or_an_exit_inside_compile_ends_the_host_and_answers_nothing_for_the_load(self):
+        # No plugin code exists yet at the first load, so such an exception is the host's own end: the host sends
+        # nothing for the load (no answer that says it ran) and its process ends with that exception.
+        interrupted = 0xC000013A if os.name == "nt" else -signal.SIGINT
+        for raised, code in (("KeyboardInterrupt", interrupted), ("SystemExit(3)", 3)):
+            for states in ((False,), (True,)):
+                with self.subTest(raised=raised, states=states):
+                    replies, _, _, _ = self.exchange(
+                        HELLO, load(), call(7, command={}), BYE, states=states, code=code,
+                        prelude=self.INTERRUPTED % raised)
+                    self.assertEqual(replies, [])
+
+    def test_h3_a_profile_function_the_plugin_set_runs_while_the_call_after_the_latch_is_not_run(self):
+        # A pin of what 'not_run' may claim (host.v1.json): the host did not enter call 8, yet plugin code (a profile
+        # function the plugin set at its load) ran in the host while call 8 was refused. The plugin writes its two
+        # counters when the host's handling of call 8 returns.
+        seen = self.root / ("profiled-%d.json" % next(self.counter))
+        source = textwrap.dedent("""
+            import json
+            import sys
+
+            seen = {"handler": 0, "profile": 0}
+            inside = []
+
+            def save():
+                with open(%r, "w") as out:
+                    out.write(json.dumps(seen))
+
+            def profile(frame, event, arg):
+                if event == "call" and frame.f_code.co_name == "_work":
+                    message = frame.f_locals.get("message")
+                    if isinstance(message, dict) and message.get("id") == 8:
+                        inside.append(frame)
+                if inside:
+                    seen["profile"] += 1
+                    if event == "return" and frame is inside[0]:
+                        inside.clear()
+                        save()
+
+            def bind_core(client):
+                sys.setprofile(profile)
+
+            def operator(command):
+                if command == "turn the lock on":
+                    %s
+                else:
+                    seen["handler"] += 1
+                    save()
+                return command
+            """) % (str(seen), self.FLIP)
+        replies, status, _, _ = self.exchange(
+            HELLO, load(source.encode()), call(7, command="turn the lock on"), call(8, command={}), BYE)
+        self.assertEqual(len(replies), 2)
+        self.assert_refusal(replies[0], 7, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[1], 8, "host_gil_enabled", "not_run")
+        self.assertFalse(status["accepting_work"])
+        counters = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertEqual(counters["handler"], 0)
+        self.assertGreater(counters["profile"], 0)
 
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(

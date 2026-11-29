@@ -243,6 +243,10 @@ def _ran(answer, failure):
 _NOT_COMPILED = "load: the artifact does not compile"
 
 
+class _HostEnds(BaseException):
+    """Carries a KeyboardInterrupt or SystemExit raised inside compile at a load out to _work: the host's own end."""
+
+
 # The words of a core request made inside another one's wait on the same thread (a ChannelReentered).
 _NESTED = ("core requests do not nest: an earlier core request of this plugin is still waiting for its answer; "
            "make this request after that one returns")
@@ -341,6 +345,10 @@ class _Program:
         answer = failure = None
         try:
             answer = self._load(message) if message["type"] == "load" else self._end.receive(message)
+        except _HostEnds as end:
+            # Nothing is sent for this load: no answer may say that it ran, and the host ends with the exception.
+            self._closed = True
+            raise end.args[0] from None
         except BaseException as exc:
             # A plugin can raise SystemExit too. Read the GIL before answering.
             failure = exc
@@ -380,9 +388,15 @@ class _Program:
         files = {path: base64.b64decode(data) for path, data in message["files"].items()}
         try:
             code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
-        except (SyntaxError, ValueError):
-            # No plugin code ran: the load cannot be taken (call_failed is kept for plugin code that ran).
+        except Exception:
+            # No plugin code ran, whatever compile raised (a SyntaxError, a ValueError for a null byte, a
+            # RecursionError or a MemoryError for an artifact nested too deep): the load cannot be taken
+            # (call_failed is kept for plugin code that ran).
             return hc.refusal(message, hc.ChannelRefusal("message_invalid", _NOT_COMPILED))
+        except BaseException as exc:
+            # A KeyboardInterrupt or SystemExit inside compile: only the first load reaches compile, so no plugin
+            # code exists in this host yet, and the exception is the host's own end, never an answer.
+            raise _HostEnds(exc) from None
         module = types.ModuleType("csl_plugin_" + plugin_id.replace(".", "_").replace("-", "_"))
         module.__dict__["package"] = _Package(files)
         exec(code, module.__dict__)

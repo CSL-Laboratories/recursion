@@ -1,4 +1,4 @@
-"""Engine-user invariants for the later cross-uid path (CSL-738 B9, Lucas's Nov 8 call).
+"""Engine-user invariants for the later cross-uid path (CSL-738 B9, the owner's Nov 8 call).
 
 The engine user gets no linger and no systemd user manager; the operator keeps
 linger. Nothing here enables, disables, masks or starts anything: the probe only
@@ -43,10 +43,12 @@ SESSION_LAUNCHERS = frozenset({
 })
 
 
-# systemd-run's options, from ``systemd-run --help`` on this host. A long name may
-# be written as any unambiguous prefix, the way getopt_long accepts it. Short
-# options cluster, and an option that takes an argument consumes the rest of
-# the element (``-qpPAMName=login`` is ``-q`` then ``-p PAMName=login``).
+# systemd-run's options: the table ``options[]`` and the option string
+# ``"+hrH:M:E:p:tPqGdSu:"`` of its parse_argv (src/run/run.c lines 199 to 243 and
+# 254, systemd v255), read by glibc's getopt_long. A long name may be written as
+# any unambiguous prefix. Short options cluster, and an option that takes an
+# argument consumes the rest of the element (``-qpPAMName=login`` is ``-q`` then
+# ``-p PAMName=login``), or else the next element whatever it is, ``--`` too.
 _LONG_WITH_ARG = (
     'host', 'machine', 'unit', 'property', 'description', 'slice',
     'expand-environment', 'service-type', 'uid', 'gid', 'nice',
@@ -55,28 +57,37 @@ _LONG_WITH_ARG = (
     'on-calendar', 'timer-property',
 )
 _LONG_FLAGS = (
-    'help', 'version', 'no-ask-password', 'user', 'scope', 'slice-inherit',
+    'help', 'version', 'no-ask-password', 'user', 'system', 'scope', 'slice-inherit',
     'no-block', 'remain-after-exit', 'wait', 'send-sighup', 'same-dir',
-    'pty', 'pipe', 'quiet', 'collect', 'shell', 'on-timezone-change',
+    'tty', 'pty', 'pipe', 'quiet', 'collect', 'shell', 'on-timezone-change',
     'on-clock-change',
 )
 _SHORT_WITH_ARG = frozenset('HMupE')  # -H -M -u -p -E
 _SHORT_FLAGS = frozenset('hrdtPqGS')
 _LONG_NAMES = _LONG_WITH_ARG + _LONG_FLAGS
+_SHORT_NAMES = {'H': 'host', 'M': 'machine', 'u': 'unit', 'p': 'property', 'E': 'setenv'}
 
-
-def _lines_of(arg: str) -> list[str]:
-    """Split on LF and CR only. A later line of the same element is its own assignment."""
-    lines: list[str] = []
-    buf: list[str] = []
-    for ch in arg:
-        if ch in '\n\r':
-            lines.append(''.join(buf))
-            buf = []
-        else:
-            buf.append(ch)
-    lines.append(''.join(buf))
-    return lines
+# The unit properties whose value may hold a line break or a backslash, given by
+# --property/-p. systemd v255 writes an Environment= value C-escaped and quoted
+# into the transient unit file (unit_concat_strv with UNIT_ESCAPE_C,
+# src/core/dbus-execute.c), so a line break never becomes a line of the unit file:
+# systemd-run splits an unquoted value into assignments at it, and a quoted value
+# keeps it, C-escaped; every backslash is doubled and each word ends in a quote,
+# so the written line never ends in a backslash. Every other value goes into that
+# file raw (Description=, src/core/dbus-unit.c, with no C escaping), or raw after
+# systemd-run has unquoted it: for SupplementaryGroups=, ExecSearchPath=,
+# RequiresMountsFor=, Documentation= and the other keys it splits with
+# EXTRACT_UNQUOTE (src/shared/bus-unit-util.c), two backslashes reach the file as
+# one. A later line is read back as a directive of its own, and a backslash left
+# at the end of a line joins the next line of the file into it (config_parse,
+# src/shared/conf-parser.c lines 382 to 402). So a backslash is refused in every
+# other value, wherever it stands: no count of them is safe for every key.
+# Not a setting: it follows systemd's own escaping, and a wider set opens that road.
+_LINE_BREAK_PROPERTIES = frozenset({'Environment'})
+_LINE_BREAKS = frozenset('\n\r')
+_NUL = '\0'
+_BACKSLASH = '\\'
+_PROPERTY_NAME = re.compile(r'[A-Za-z][A-Za-z0-9]*')
 
 
 def _long_option(name: str) -> str | None:
@@ -128,11 +139,98 @@ def _is_pam_name_property(arg: str) -> bool:
 
     The property key is compared, not searched. ``PAMName=`` inside another
     property's value (an ``Environment=`` assignment, for example) does not
-    open a PAM session. A clustered short option, an unambiguous prefix of
-    ``--property``, and a PAMName assignment on a later line of the same
-    element do. The value is never copied into a refusal.
+    open a PAM session. A clustered short option and an unambiguous prefix of
+    ``--property`` do. A line break is refused before this is asked, except
+    inside an ``Environment=`` value (``_line_break_refusal``). The value is
+    never copied into a refusal.
     """
-    return any(_element_sets_pam(line) for line in _lines_of(arg) if line)
+    return _element_sets_pam(arg)
+
+
+def _option_values(args):
+    """Each element of ``args`` (argv after the program) with the option whose value it holds.
+
+    ``args`` is read the way systemd-run's getopt_long reads it (the table and
+    option string named above): an option that takes an argument takes the
+    rest of its element, or else the next element whatever it is, ``--``
+    included; a bare ``--`` that no option takes ends the options, and the walk
+    stops there. Up to systemd-run's first word that is no option, this is
+    systemd-run's own reading. That word is its command; the walk goes on past
+    it to the ``--`` and reads the later elements as options too, as the check
+    always did: stricter than systemd-run, never looser.
+
+    Yields ``(element, option, value)``. ``option`` is the long name of the
+    option that takes ``value`` from this element: attached (``--name=value``,
+    ``-pvalue``, ``-qpvalue``) or the whole element after a bare option that
+    takes an argument. Both are None for an element that holds no option's
+    value: a flag, an unknown option, a bare word.
+    """
+    pending = None
+    for element in args:
+        if pending is not None:
+            yield element, pending, element
+            pending = None
+            continue
+        if element == '--':
+            return
+        option = value = None
+        if element.startswith('--') and len(element) > 2:
+            name, sep, attached = element[2:].partition('=')
+            resolved = _long_option(name)
+            if resolved in _LONG_WITH_ARG:
+                if sep:
+                    option, value = resolved, attached
+                else:
+                    pending = resolved
+        elif element.startswith('-') and len(element) > 1 and element[1].isalpha():
+            for index, letter in enumerate(element[1:], 2):
+                if letter in _SHORT_WITH_ARG:
+                    if index < len(element):
+                        option, value = _SHORT_NAMES[letter], element[index:]
+                    else:
+                        pending = _SHORT_NAMES[letter]
+                    break
+                if letter not in _SHORT_FLAGS:
+                    break
+        yield element, option, value
+
+
+def _line_break_refusal(element, option, value) -> str | None:
+    """The refusal's words for this element's value, or None.
+
+    One data rule with two members: a line break (LF or CR) in the element,
+    and a backslash anywhere in it. Both are kept only inside the value of a
+    property of ``_LINE_BREAK_PROPERTIES`` given by ``--property``/``-p``. The
+    words name the option, and the property when its name is a plain word;
+    they never copy the value.
+    """
+    line_break = bool(_LINE_BREAKS.intersection(element))
+    if not line_break and _BACKSLASH not in element:
+        return None
+    if line_break:
+        advice = ('put the value on one line (a line break is kept only inside an '
+                  'Environment= value given by --property)')
+    else:
+        advice = ('remove the backslash (a backslash is kept only inside an '
+                  'Environment= value given by --property)')
+    if option == 'property' and value is not None:
+        key, sep, _ = value.partition('=')
+        if sep and key in _LINE_BREAK_PROPERTIES:
+            return None
+        where = f'--property {key}=' if _PROPERTY_NAME.fullmatch(key) else '--property'
+    elif option is not None:
+        where = f'--{option}'
+    elif line_break:
+        return ('systemd-run argument before "--" holds a line break and is no '
+                f"option's value; refused: {advice}")
+    else:
+        return ('systemd-run argument before "--" holds a backslash and is no '
+                f"option's value; refused: {advice}")
+    if line_break:
+        return (f'systemd-run {where} value holds a line break, which systemd writes into '
+                f'the unit file as a line of its own; refused: {advice}')
+    return (f'systemd-run {where} value holds a backslash, which systemd may leave at the '
+            f'end of its line in the unit file, joining the next line into it; refused: {advice}')
 
 
 class EngineManagerPresent(RuntimeError):
@@ -173,13 +271,25 @@ def refuse_session_launch(argv):
     name = os.path.basename(argv[0].rstrip('/\\'))
     if name in SESSION_LAUNCHERS:
         raise SessionLaunchRefused(f'{name} opens a PAM/logind session; refused')
+    if any(_NUL in a for a in argv):
+        # Refused here, not left to the exec layer: systemd's unit-file reader
+        # takes a NUL as a line end (read_line, src/basic/fileio.c, v255).
+        raise SessionLaunchRefused(
+            'an argv element holds a NUL character, which no program receives and '
+            "systemd's unit-file reader takes as a line end; refused: remove the NUL")
     if name == 'systemd-run':
         # Inside systemd-run, only options before the command matter; a property
-        # PAMName= opens a PAM session for the unit.
-        head = argv[1:argv.index('--')] if '--' in argv else argv[1:]
-        for arg in head:
-            if _is_pam_name_property(arg):
+        # PAMName= opens a PAM session for the unit, and a line break or a
+        # backslash in an option value (outside an Environment= value) changes
+        # the lines of the unit file. The walk reads argv as
+        # systemd-run's getopt_long does: ``--description --`` gives ``--`` to
+        # --description, and the options go on after it.
+        for element, option, value in _option_values(argv[1:]):
+            if _is_pam_name_property(element):
                 raise SessionLaunchRefused('systemd-run PAMName property opens a PAM session; refused')
+            refusal = _line_break_refusal(element, option, value)
+            if refusal is not None:
+                raise SessionLaunchRefused(refusal)
 
 
 def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subprocess.run,

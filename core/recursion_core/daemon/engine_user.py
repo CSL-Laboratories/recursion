@@ -259,13 +259,23 @@ def _runtime_path_present(path: Path) -> bool:
 
 
 def refuse_session_launch(argv):
-    """Refuse argv that would open a PAM/logind session (e.g. `su -`, `runuser -l`).
+    """Refuse argv that would open a PAM/logind session or change the lines of a unit file.
 
+    Refused: a known session launcher as argv[0] (su, runuser -l, ...); a NUL in any
+    element; and for systemd-run, its options read the way its own getopt_long reads
+    them, a PAMName property given by --property or -p, and a line break or a backslash
+    in any element up to the bare ``--`` that ends its options, except inside an
+    Environment= value given by --property or -p.
+    Wrappers such as env are not inspected: the launcher is named by the base name of
+    argv[0] only, after a trailing slash is stripped, so ``env su -`` is not a session
+    launcher here.
     For the later cross-uid engine spawn (B7, CSL-734), not for same-uid operator runs.
     """
-    if not argv or not all(isinstance(a, str) for a in argv):
+    if (not isinstance(argv, (list, tuple)) or not argv
+            or not all(isinstance(a, str) for a in argv)):
         raise SessionLaunchRefused('argv must be a non-empty list of strings')
-    name = os.path.basename(argv[0])
+    # A trailing slash is not part of the launcher name (`su/` is `su`).
+    name = os.path.basename(argv[0].rstrip('/\\'))
     if name in SESSION_LAUNCHERS:
         raise SessionLaunchRefused(f'{name} opens a PAM/logind session; refused')
     if any(_NUL in a for a in argv):
@@ -331,9 +341,11 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     # `systemctl is-active` prints inactive and exits 3. A probe killed by a
     # signal (returncode -9, or 137 when a wrapper stores 128+signal) can leave
     # the same text and must not attest that the manager is absent.
-    if state != 'inactive' or active.returncode != 3:
+    rc = active.returncode
+    # 3.0 == 3, and bool is an int, so only a real int 3 attests inactive.
+    if state != 'inactive' or type(rc) is not int or rc != 3:
         raise EngineManagerPresent(
-            f'user@{uid}.service is {state[:40]!r} (exit {active.returncode}), not inactive (exit 3)')
+            f'user@{uid}.service is {state[:40]!r} (exit {rc}), not inactive (exit 3)')
     evidence['user_manager'] = 'inactive'
 
     socket = Path(runtime_root) / str(uid) / 'systemd' / 'private'
@@ -366,12 +378,14 @@ SESSION_BUS_NAMES = ('DBUS_SESSION_BUS_ADDRESS', 'DBUS_STARTER_ADDRESS', 'DBUS_S
 
 
 def signin_without_session_bus(engine_env, uid, runtime_root=Path('/run/user')):
-    """Offline B9 check: the engine env reaches no session bus and no user manager.
+    """Offline B9 check: the engine env names no session bus and no bus socket exists; the user-manager check is check_engine_no_user_manager.
 
     It never opens a credential store and never reports sign-in success: the verdict
     is at best `pending`, because only a founder-attended signed-in run of each engine
     can confirm that its login still works with the bus absent.
     """
+    if isinstance(uid, bool) or not isinstance(uid, int) or uid <= 0:
+        raise ValueError('engine uid must be a positive int (never root)')
     leaked = sorted(name for name in SESSION_BUS_NAMES if name in engine_env)
     if leaked:
         raise EngineManagerPresent(f'engine env names a session bus: {", ".join(leaked)}')

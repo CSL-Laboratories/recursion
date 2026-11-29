@@ -67,6 +67,18 @@ def _audit(event, args):
 
 sys.addaudithook(_audit)
 
+# Every folder the process lists by a path while recording (a listing by a descriptor carries no path).
+_LISTED = []
+
+
+def _audit_listing(event, args):
+    if event in ('os.listdir', 'os.scandir') and _RECORDING.is_set() and args and isinstance(
+            args[0], (str, bytes, os.PathLike)):
+        _LISTED.append(os.fsdecode(args[0]))
+
+
+sys.addaudithook(_audit_listing)
+
 
 class _Lines(logging.Handler):
     def __init__(self):
@@ -966,6 +978,75 @@ class PluginFolderByDescriptorTests(unittest.TestCase):
                 self.assertEqual(unanswered.waited, [])
                 self.assertEqual([(r['state'], r.get('trust')) for r in host.records], [('loaded', 'signed')],
                                  host.records)
+
+    def test_a_signed_package_of_three_files_in_two_folders_is_verified_through_the_descriptor_alone(self):
+        """A signed version 1 package of three files in two folders (plugin.py, notes/__init__.py, notes/index.py)
+        is checked file by file before its code runs, and the record says so; nothing of the package folder is
+        opened or listed by its whole path in the start, the loader's presence check and its verification
+        included."""
+        for inner in (False, True):
+            with self.subTest(package='inside the install directory' if inner else 'named by --plugin'):
+                root, config, package = self.package(inner)
+                del _LISTED[:]
+                host, opened = self.signed_start(root, config, package, inner)
+                listed = list(_LISTED)
+                self.assertEqual([(r['state'], r.get('trust'), r.get('verified')) for r in host.records],
+                                 [('loaded', 'signed', plugins.VERIFIED_PACKAGE)], host.records)
+                self.assertEqual(self.by_whole_path(opened, [package]), [])
+                self.assertEqual(self.by_whole_path(listed, [package]), [])
+
+    def test_a_package_folder_replaced_after_the_open_is_never_the_one_verified_or_loaded(self):
+        """After the host has opened the package folder, and just before the loader is called or just before its
+        verification, the folder is renamed away and another put in its place: one whose notes/index.py differs,
+        or a copy that is the same byte for byte. The folder the host opened is the one verified and loaded (its
+        files match, so the record says the package was verified, which the differing one could never give), and
+        neither the replacement nor the renamed folder is opened or listed by its whole path."""
+        for inner in (False, True):
+            for step in ('the loader', 'the verification'):
+                for kind in ('one that differs', 'the same bytes'):
+                    with self.subTest(package='inside the install directory' if inner else 'named by --plugin',
+                                      swapped_before=step, replacement=kind):
+                        root, config, package = self.package(inner)
+                        held = package.with_name(package.name + '.held')
+                        other = root / 'replacement'
+                        shutil.copytree(package, other, symlinks=True)
+                        if kind == 'one that differs':
+                            (other / 'notes' / 'index.py').write_bytes(NOTES_SOURCE + b'# replaced\n')
+                        original = os.stat(package).st_ino
+                        done = []
+
+                        def swap(done=done, package=package, held=held, other=other):
+                            if not done:
+                                done.append(1)
+                                os.rename(package, held)
+                                os.rename(other, package)
+
+                        if step == 'the loader':
+                            real = plugin_loader.PluginLoader.load
+
+                            def load(loader, *args, swap=swap, real=real, **kwargs):
+                                swap()
+                                return real(loader, *args, **kwargs)
+
+                            patcher = mock.patch.object(plugin_loader.PluginLoader, 'load', load)
+                        else:
+                            real = plugin_loader._verify_package
+
+                            def verify(directory, files, swap=swap, real=real):
+                                swap()
+                                return real(directory, files)
+
+                            patcher = mock.patch.object(plugin_loader, '_verify_package', verify)
+                        del _LISTED[:]
+                        with patcher:
+                            host, opened = self.signed_start(root, config, package, inner)
+                        listed = list(_LISTED)
+                        self.assertEqual(done, [1], 'the stand-in did not swap the folder')
+                        self.assertEqual(os.stat(held).st_ino, original)
+                        self.assertEqual([(r['state'], r.get('trust'), r.get('verified')) for r in host.records],
+                                         [('loaded', 'signed', plugins.VERIFIED_PACKAGE)], host.records)
+                        self.assertEqual(self.by_whole_path(opened, [package, held]), [])
+                        self.assertEqual(self.by_whole_path(listed, [package, held]), [])
 
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)

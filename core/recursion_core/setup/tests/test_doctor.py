@@ -7,6 +7,7 @@ never turned into ok. Nothing in a run opens a path ``deny.py`` names.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -257,6 +258,81 @@ class DoctorReportTests(unittest.TestCase):
             socket = _check(report, "daemon.socket")
             self.assertIn(socket["state"], ("fail", "unknown"))
             self.assertNotEqual(socket["state"], "ok")
+
+
+@contextlib.contextmanager
+def _interpreter(gil):
+    """Free-threaded CPython 3.14 by build, with ``sys._is_gil_enabled`` answering ``gil`` (None: absent)."""
+
+    import sysconfig
+
+    real = sysconfig.get_config_var
+    missing = object()
+    before = getattr(sys, "_is_gil_enabled", missing)
+
+    def config(name):
+        return 1 if name == "Py_GIL_DISABLED" else real(name)
+
+    with mock.patch.object(sys, "version_info", (3, 14, 0, "final", 0)), \
+            mock.patch.object(sysconfig, "get_config_var", config):
+        try:
+            if gil is None:
+                if hasattr(sys, "_is_gil_enabled"):
+                    del sys._is_gil_enabled
+            else:
+                sys._is_gil_enabled = lambda: gil
+            yield
+        finally:
+            if before is missing:
+                if hasattr(sys, "_is_gil_enabled"):
+                    del sys._is_gil_enabled
+            else:
+                sys._is_gil_enabled = before
+
+
+class InterpreterCheckTests(unittest.TestCase):
+    """The interpreter check asks what the daemon's ``require_free_threaded`` asks."""
+
+    def _probe(self, gil):
+        import recursion_core.setup.doctor as doctor
+
+        with _interpreter(gil):
+            return doctor._probe_interpreter()
+
+    def test_a_free_threaded_build_with_the_gil_off_is_ok(self):
+        body = self._probe(False)
+        self.assertEqual(body["state"], "ok")
+        self.assertIn("GIL off", body["detail"])
+
+    def test_a_free_threaded_build_with_the_gil_on_at_run_time_is_fail(self):
+        body = self._probe(True)
+        self.assertEqual(body["state"], "fail")
+        self.assertIn("GIL on at run time", body["detail"])
+        self.assertNotIn("GIL off", body["detail"])
+        self.assertNotIn("with the GIL", body["detail"])  # the words for a build that has the GIL
+        self.assertIn("-X gil=0", body["fix"])
+        self.assertIn("PYTHON_GIL=0", body["fix"])
+
+    def test_an_interpreter_that_cannot_say_its_gil_state_is_fail(self):
+        body = self._probe(None)
+        self.assertEqual(body["state"], "fail")
+        self.assertNotIn("GIL off", body["detail"])
+
+    def test_the_check_is_ok_exactly_when_the_daemon_would_start(self):
+        import recursion_core.daemon as daemon
+        import recursion_core.setup.doctor as doctor
+
+        for gil in (False, True, None):
+            with self.subTest(gil=gil), _interpreter(gil):
+                body = doctor._probe_interpreter()
+                try:
+                    daemon.require_free_threaded()
+                except RuntimeError:
+                    starts = False
+                else:
+                    starts = True
+            self.assertIn(body["state"], ("ok", "fail"))
+            self.assertEqual(body["state"] == "ok", starts, (gil, body))
 
 
 if __name__ == "__main__":

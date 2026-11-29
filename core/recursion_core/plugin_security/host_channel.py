@@ -138,8 +138,11 @@ CALL_NAMES: dict[str, tuple[str, ...]] = {
 # Reserved names (host.v1.json x-reserved): answered as reserved, never built here. When built, each
 # reserved call name is sent by a plugin's host to the daemon.
 RESERVED_CALL_NAMES = ("run.request", "computer.open", "computer.act", "computer.observe", "computer.close",
-                       "net.request", "net.connect")
+                       "net.request", "net.connect", "run.input", "unit.stop", "event.append", "engine.register",
+                       "routine.propose", "occurrence.report", "process.start", "process.run")
 RESERVED_MESSAGE_TYPES = ("event", "guard", "surface.update")
+# Every held call name, whichever side is to send it: no plugin's functions may offer one (HostEnd).
+_HELD_CALL_NAMES = frozenset(RESERVED_CALL_NAMES)
 RESERVED_RUN_ORIGINS = ("trigger", "agent", "packet")
 # Every function daemon/plugins.py calls on a plugin today, in the daemon's own process -> the message that
 # is to carry it once the daemon calls through this channel, and its call name. host.v1.json x-inventory.
@@ -711,6 +714,14 @@ class DaemonEnd(_Order):
         return {"type": "core", "id": checked["id"], "bytes_b64": answer}
 
 
+def _refuse_held(handlers: Mapping[str, Callable[..., Any]]) -> None:
+    """A plugin that offers a function under a held call name is refused ``call_reserved`` with the reserved words,
+    before any end is made for it: a held name is the core's, and no plugin takes it first."""
+    for name in list(handlers):
+        if type(name) is str and name in _HELD_CALL_NAMES:  # the type first: no value's own comparison runs
+            raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
+
+
 class HostEnd(_Order):
     """The host's side of one channel.
 
@@ -722,10 +733,13 @@ class HostEnd(_Order):
     ``refusal``) is kept in ``answers`` under its id. At this head this end drops a ``core`` answer and a
     ``load``: ``receive`` checks them and returns ``None``, and nothing of them is kept; the host program
     above this end takes them. The channel's order (``bye``, a second ``hello``) and the one lock are as
-    the module header says; a handler runs outside the lock.
+    the module header says; a handler runs outside the lock. A plugin's functions may not offer a held call
+    name: ``handlers`` naming one is refused ``call_reserved`` with the reserved words before the end is made
+    (``ChannelRefusal``), so no plugin takes a name the core holds.
     """
 
     def __init__(self, handlers: Mapping[str, Callable[..., Any]]) -> None:
+        _refuse_held(handlers)
         super().__init__("host")
         self._handlers, self._open, self._next_id = handlers, set(), 0
         self._answers: dict[int, dict] = {}

@@ -438,6 +438,30 @@ class DirectionTests(unittest.TestCase):
     def test_net_connect_from_the_host_is_reserved(self):
         self.assert_reserved_from_the_host("net.connect")
 
+    def test_run_input_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("run.input")
+
+    def test_unit_stop_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("unit.stop")
+
+    def test_event_append_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("event.append")
+
+    def test_engine_register_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("engine.register")
+
+    def test_routine_propose_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("routine.propose")
+
+    def test_occurrence_report_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("occurrence.report")
+
+    def test_process_start_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("process.start")
+
+    def test_process_run_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("process.run")
+
     def test_every_reserved_call_name_has_its_test_from_the_host(self):
         tested = {name[len("test_"):-len("_from_the_host_is_reserved")].replace("_", ".", 1)
                   for name in dir(self) if name.endswith("_from_the_host_is_reserved")}

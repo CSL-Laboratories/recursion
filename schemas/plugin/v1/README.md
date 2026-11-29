@@ -58,6 +58,49 @@ folder itself and every folder on a listed path must be a real folder: no symbol
 followed. The loader checks file presence and the entry digest. The other file digests are
 reserved for a future content check.
 
+## Names held for the core
+
+Each name below is held so that no plugin takes it first, and nothing behind it is built here. A held name
+used where it belongs is refused with its code and the words 'reserved; not available in this release' (a
+held runtime with its own words); a plugin that declares or offers one is refused at load the same way. A
+held record kind has no field that declares it yet, so it is only held. The tests hold this table equal to the
+schemas and the code, row by row and by count. Every list is only appended to, and reserved is not frozen: a
+held name may be corrected until the first build that answers it.
+
+| Name | Kind | Held in |
+|---|---|---|
+| `run.request` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.open` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.act` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.observe` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.close` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `net.request` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `net.connect` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `run.input` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `unit.stop` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `event.append` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `engine.register` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `routine.propose` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `occurrence.report` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `process.start` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `process.run` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `event` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `guard` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `surface.update` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `trigger` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `agent` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `packet` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `schedule` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `memory` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `computer` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `wasm-component/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
+| `data/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
+| `trigger.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `agent.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `memory.lesson.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `work.packet.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `node.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+
 ## What is not decided
 
 - **Recommended, not decided:** that the plugin contract is frozen as version 1 now (as a draft

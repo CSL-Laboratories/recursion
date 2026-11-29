@@ -4,6 +4,19 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `host.v1.json` is `1.0-draft.6` (2026-11-28)
+
+Names only: no message, field or code changed. The draft numbers 4 and 5 are each written already in another
+open change of this file, so this step takes 6, the first number no change holds. The reserved call names a
+plugin's host sends to the daemon grow, appended in this order: `run.input`, `unit.stop`, `event.append`,
+`engine.register`, `routine.propose`, `occurrence.report`, `process.start`, `process.run`. Each is refused
+`call_reserved` with the words 'reserved; not available in this release' before any other check of the name,
+and nothing is built for it: no handler, no record writer, and no permission, since a reservation grants
+nothing; `process.start` and `process.run` will need the existing permission `process` when they are built.
+A plugin's host whose functions offer a held call name is refused `call_reserved` with the same words before
+its end is made. The names held for the core are one table in `README.md`. What it breaks: a host that sent one
+of these names got `call_unknown` and now gets `call_reserved`; a plugin whose functions offer one is refused.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-26)
 
 Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at

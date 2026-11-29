@@ -9,43 +9,55 @@ The push is irreversible for the destination repository; do it deliberately.
 
 ## Preconditions
 
-- You are on the review branch you intend to publish. (The history-pruning decision is D-017 in
+- The commit you reviewed is on the private line (`master`), and you know its full id: on that
+  branch, `git rev-parse HEAD` prints it. (The history-pruning decision is D-017 in
   `state/DECISIONS.md`; this branch does not assume it performed the pruning.)
-- The destination repository exists and is **empty** (no README, no license, no .gitignore).
-- You accept that this publishes whatever is in the working tree below, minus the exclusions.
+- You run the two commands below from the repository's top folder, with Python's `-I` as written.
+- You accept that the release holds exactly the files of that commit, as committed, and nothing of
+  your working folder: a file that is untracked, ignored, staged and not committed, or changed and
+  not committed is not in the release, and a file deleted in the working tree but not committed
+  IS published as it was committed. Commit every edit and every deletion you mean to publish
+  first.
 
-## 1. Build the clean history locally
+## 1. Make the release commit
 
-```bash
-# from the repository root
-git status --short                 # review: deletions + amendments
-git checkout --orphan public/recursion-v3
-git add -A
-```
-
-```bash
-git commit -m "Recursion v3 — initial public release"
-```
-
-## 2. Verify — all must hold
+Put the full id of the reviewed commit in place of SOURCE and run:
 
 ```bash
-git rev-list --count HEAD          # exactly 1
-git log --oneline                  # exactly one commit
-git status --short                 # clean
+python -I tools/public_release.py prepare SOURCE
 ```
 
-Confirm the scope gate passes, then:
+`tools/public_release.py` makes ONE commit without a parent on the branch `public/recursion-v3`
+from that commit's own tree, with `git commit-tree`. It does not read the index or the working
+tree, so no file of your working folder can enter the release. It refuses, and makes nothing, when
+SOURCE is not the full id of a commit of `master`, when it is a commit without a parent or the
+release branch's own commit, when you are not at the repository's top folder, or when a branch or
+tag named `public/recursion-v3` exists (it names the command that removes it).
+
+It then runs the scope gate (`tools/check_public_scope.py --rev`, the copy of the reviewed commit)
+and the secret scan over the release commit, and prints what the commit is: the source id, the
+release id in full, the tree id and that it is the source commit's tree, the count of files, the
+author and committer with their dates, and the message, then the command of step two. The scope
+gate looks for other projects' names and the secret scan for the shapes of keys; neither looks for
+anything else, so read the list of files yourself.
+
+When your working tree differs from the source commit, its last lines are a WARNING that lists the
+paths: D, deleted in the working tree but not committed, IS published as committed; M is published
+as committed, without your change; A and ? are not published.
+
+## 2. Check it
+
+Put the same id in place of SOURCE, and in place of ID the confirmation step one printed:
 
 ```bash
-python -X utf8 -B tools/check_public_scope.py
+python -I tools/public_release.py check SOURCE --confirm ID
 ```
 
-Secret scan over the exact published tree:
-
-```bash
-git grep -nIE "sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|passwd|api[_-]?key|client[_-]?secret)[[:space:]]*[:=][[:space:]]*[\"']?[A-Za-z0-9/_-]{12,}" || true
-```
+It makes every check again in its own process and prints one line that begins `CHECK HOLDS:` when
+the release branch holds exactly one commit without a parent, whose id begins with ID, whose tree
+id is the source commit's tree id, whose header and message are the ones step one writes, and over
+which the scope gate passed. Anything else is a line that begins `REFUSED:` with the reason and
+what to do, and a status that is not zero.
 
 ## Caveat — the history leak remains
 
@@ -58,9 +70,8 @@ Do not publish until the scope gate passes and the secret scan is empty.
 
 ## 3. Publish
 
-```bash
-git remote add public <NEW_EMPTY_REPO_URL>
-git push public public/recursion-v3:main
-```
+This program does not push the release, and this runbook holds no command that does. Do not push
+the branch `public/recursion-v3` by hand: the push will come as its own reviewed step. Until then
+the release is made and checked here, and stays in this repository.
 
 Then review the public repository as a fresh visitor before announcing it.

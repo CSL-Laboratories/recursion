@@ -3,16 +3,21 @@
 One owner-only file, `$XDG_CONFIG_HOME/recursion/settings.toml` (`$HOME/.config/recursion/settings.toml`
 when the variable is unset), holds the settings a person chooses for their own Recursion. It is TOML, so a
 person writes it by hand and may keep the reason for a choice in a comment beside it. `settings.v1.json`
-is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
+is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.2`; `CHANGES.md` says what each
+version added.
 
-| Setting | Type | Default | What it does |
-|---|---|---|---|
-| `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
-| `daemon.stop_reserved_connections` | integer | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. Allowed: a whole number, 0 or more. |
-| `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. |
-| `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. |
-| `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. Allowed: a whole number, 1 or more. |
-| `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. |
+| Setting | Type | Default | What it does | Who may change it |
+|---|---|---|---|---|
+| `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. | Only you change this |
+| `daemon.stop_reserved_connections` | integer | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. Allowed: a whole number, 0 or more. | Only you change this |
+| `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. | Only you change this |
+| `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. | Only you change this |
+| `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. Allowed: a whole number, 1 or more. | Only you change this |
+| `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. | Only you change this |
+| `tiers.first_tier.look` | string | `"model_sets"` | Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you write here also caps every such setting. | Only you change this |
+| `tiers.first_tier.work` | string | `"person_only"` | Who may change a plugin's setting of how it does its work when the plugin does not say: only you (person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, only for a bounded setting that harms nothing); what you write here also caps every such setting. | Only you change this |
+| `tiers.first_tier.reach` | string | `"person_only"` | Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
+| `tiers.first_tier.risk` | string | `"person_only"` | Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you see the rule. Any other value keeps the default. | Only you change this |
 
 ## What holds for the file
 
@@ -35,6 +40,45 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.
 - The daemon reads the file at start in this build; a later reload may read it again.
 - The list of settings is append-only: a row is added, never renamed or given another meaning.
+
+## Who may change a setting
+
+- Every setting says who may change it, in one of three tiers: `model_sets` (the model may set this for you),
+  `model_tunes` (the model tunes this as it works) or `person_only` (only you change this). The schema carries
+  it on each leaf as the annotation `x-tier`; the table above says it in words. A setting that does not say is
+  `person_only`.
+- A setting that decides who may change what (tiers, bands, rates, the policy, the bounds of proposals, or what
+  plugins or a model may reach) is declared so in the core's table (`meta`); a setting whose name begins
+  `tiers.`, `accept_risk.` or `plugins.` must be. Such a setting, a setting that lets a risk happen, and a
+  setting marked never for a model are `person_only` by structure: a table that says otherwise is refused when
+  the core starts, with words that name the setting.
+- A number setting may say which side of it is stricter (`higher_is_stricter` or `lower_is_stricter`); a
+  setting of choices, a text or a list has no stricter side.
+- A setting a model tunes is bounded (closed choices, or a floor and a ceiling), carries a band inside them,
+  harms nothing when its value is wrong, and reaches the work between calls.
+- Nothing in this version lets a model change any setting; the tier is the frame such a change is checked
+  against.
+
+## Where a plugin's own settings start: the table `[tiers.first_tier]`
+
+- A plugin's own setting belongs to a class: `look` (how it shows itself), `work` (how it does its work),
+  `reach` (what it may touch) or `risk` (it lets a risk happen). Where the plugin does not say who may change
+  it, the class's row here says: `look` starts at `model_sets`, `work` at `person_only`, `reach` and `risk`
+  are `person_only` always.
+- A plugin may declare a tier for its own setting up to its class's ceiling: `model_tunes` for `look`;
+  `model_tunes` for `work` only when the setting is bounded and declares `harm: none`, else `person_only`;
+  `person_only` for `reach` and `risk`. A declaration above it is refused when the plugin loads
+  (`plugin_settings_tier_above_class`).
+- What you write in this table caps every setting of the class: with `work = "person_only"` no work setting
+  of any plugin is moved by a model, whatever the plugin declares. A row left at its shipped value caps
+  nothing.
+- One plugin only: `[tiers.first_tier.plugins."<plugin id>"]` with `look` or `work` caps that plugin's
+  settings of the class and no other plugin's. An id that names no installed plugin changes nothing.
+- The organization's policy file may narrow the same classes (`[tiers.first_tier] work = "person_only"`); a
+  policy line that would let a model move more than the class's shipped value is skipped, and the start log
+  says so with the policy file's path. A policy file that cannot be read caps every class at `person_only`.
+- The tier a plugin's setting takes is the strictest of: its declaration (or the class's value), your cap,
+  and the policy's cap.
 
 ## The risks a person accepts: the table `[accept_risk]`
 

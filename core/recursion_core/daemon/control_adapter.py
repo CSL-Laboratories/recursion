@@ -13,6 +13,15 @@
   in ``DaemonControl.call``, so there is one Stop path (PRODUCT.md d84cdd26, CSLR-D-012,
   section 3.4 S6 line 888: Stop is the same on every surface).
 
+The socket keeps connections for ``run.stop`` when every ordinary one is taken, as three rows of the person's
+settings file (``STOP_RESERVE_ROWS``): how many in all, how many of those only a Stop from this machine may
+use, and how many one paired key may hold at once. A request a relay forwards for a paired key names that key
+in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
+every such connection, and a Stop made on this machine finds one while paired keys flood. It may still be
+answered busy in the instant when every such connection has been accepted and its request is not yet read,
+and while local connections that send nothing hold them, each until it is cut: how long such a connection
+may stay silent is the row ``STOP_SILENT_ROW``.
+
 What a surface reads is the stored record plus what the daemon last observed of the unit
 (``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and
 the route result once there is one (``result``). The control record's vocabulary has no word for a run that ended on its own
@@ -25,7 +34,8 @@ surface is a client of the same control API); a list that fits is answered as it
 Reads beyond the run records: ``route.list`` is the route inventory (the engines this daemon
 has adapters for, with what ``routes.json`` configured, the breaker's view of each connection,
 the surfaces it serves and the plugin rows), and ``plugin.list`` is the plugin registry as
-``plugins.PluginHost`` loaded it. The GUI's ``GET /v1/routes`` and ``POST /v1/operator`` are
+``plugins.PluginHost`` loaded it. ``plugin.status`` is one row of that registry, including the
+registry label the install recorded for that manifest. The GUI's ``GET /v1/routes`` and ``POST /v1/operator`` are
 those reads and the loaded operator plugin's O7 reads. A read with no source answers
 ``unavailable: <reason>``, never an empty or invented answer.
 
@@ -46,6 +56,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -56,12 +67,15 @@ import uuid
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
+from recursion_core import settings as settings_file
 from recursion_core.control_transport import UnixControlServer, with_ping_health
+from recursion_core.control_transport.unix import UNNAMED_PEER
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.gui.client import ControlClient
 from recursion_core.plugin_security import Refused
 from recursion_core.routes import ClaudeCodeAdapter, CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import contract as route_contract
+from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
 from .breaker import DurableRouteBreaker, open_breaker_store, store_probe_lease_s
@@ -82,8 +96,20 @@ NO_BAR_EVIDENCE = 'no bar evidence is recorded by the daemon'
 # reconcile() asks again for a Stop whose request never got through only after a wait that doubles
 # from the base to the cap (ADV1-6).
 STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
-# Socket connections kept for run.stop when every ordinary one is taken (ADV1-4).
-STOP_RESERVED_CONNECTIONS = 4
+# The settings rows of the socket connections kept for run.stop when every ordinary one is taken (ADV1-4): how
+# many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
+STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
+                     'daemon.stop_reserved_per_peer')
+# The settings row of how long, in milliseconds, a connection kept for run.stop may stay silent before it is cut.
+STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
+# The member of a control request by which a relay names the paired key it forwards the request for. A request
+# without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
+# a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
+# form, not a setting).
+RELAYED_FOR = 'relayed_for'
+_RELAYED_FOR_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+# What a request is counted under when it carries relayed_for but not a key id: a paired key, never this machine.
+RELAYED_FOR_UNREADABLE = UNNAMED_PEER
 # The most bytes a run.list answer may take: the socket's frame, less room for the reply envelope
 # ({"ok":true,"result":...} and next_after). The request's own "id" is counted per call (ADV1-5).
 LIST_ENVELOPE_BYTES = 4096
@@ -100,8 +126,111 @@ _LIST_RESULT_KEYS = ('status', 'code', 'detail')
 
 
 def _wire_size(value):
-    """Bytes ``value`` takes in a control frame (``framing.encode_frame``'s JSON settings)."""
-    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode('utf-8'))
+    """Bytes ``value`` takes with the control frame's JSON separators.
+
+    ``surrogatepass`` counts a lone surrogate instead of raising, and a non-finite float is
+    counted as its dump text. ``framing.encode_frame`` refuses both, so a route result is
+    rewritten with ``_frame_scalar`` before an answer carries it. Other text keeps the same
+    length as a strict UTF-8 encode.
+    """
+    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
+        'utf-8', 'surrogatepass'))
+
+
+def _frame_scalar(value):
+    """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
+
+    A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
+    A list, a tuple or an object is walked. When nothing needs that, ``value`` is returned
+    as it stands, so a clean result stays the same object.
+
+    Two object keys can frame to one text (two keys that differ only in lone surrogates, or
+    a lone surrogate and a key that already holds U+FFFD). Every member stays on the answer: a key
+    that was not rewritten keeps its name, and a rewritten key that meets a name already
+    taken gets a counted mark, ``~2``, then ``~3``, until the name is free.
+
+    The walk is an explicit stack. A call per nesting level raised ``RecursionError``
+    out of ``run.list`` on a result the frame encoder can send.
+    """
+    def frame_text(text):
+        if any('\ud800' <= char <= '\udfff' for char in text):
+            return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
+        return text
+
+    if isinstance(value, str):
+        return frame_text(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+
+    # ``pending`` stops a cyclic object from walking forever. A repeated object is left as it is.
+    framed = {}
+    pending = set()
+    stack = [('visit', value)]
+    while stack:
+        kind, node = stack.pop()
+        if kind == 'visit':
+            if id(node) in framed:
+                continue
+            if isinstance(node, str):
+                framed[id(node)] = frame_text(node)
+            elif isinstance(node, float):
+                framed[id(node)] = node if math.isfinite(node) else None
+            elif isinstance(node, dict):
+                if id(node) in pending:
+                    framed[id(node)] = node
+                    continue
+                pending.add(id(node))
+                stack.append(('dict', node))
+                for key, item in node.items():
+                    stack.append(('visit', item))
+                    if isinstance(key, str):
+                        stack.append(('visit', key))
+            elif isinstance(node, (list, tuple)):
+                if id(node) in pending:
+                    framed[id(node)] = node
+                    continue
+                pending.add(id(node))
+                stack.append(('seq', node))
+                for item in node:
+                    stack.append(('visit', item))
+            else:
+                framed[id(node)] = node
+        elif kind == 'dict':
+            pending.discard(id(node))
+            changed = False
+            for key, item in node.items():
+                new_key = framed[id(key)] if isinstance(key, str) else key
+                new_item = framed[id(item)]
+                if new_key is not key or new_item is not item:
+                    changed = True
+                    break
+            if not changed:
+                framed[id(node)] = node
+                continue
+            out = {}
+            kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
+            for key, item in node.items():
+                new_key = framed[id(key)] if isinstance(key, str) else key
+                if new_key is not key:
+                    base, count = new_key, 1
+                    while new_key in out or new_key in kept:
+                        count += 1
+                        new_key = f'{base}~{count}'
+                out[new_key] = framed[id(item)]
+            framed[id(node)] = out
+        else:
+            pending.discard(id(node))
+            changed = False
+            built = []
+            for item in node:
+                new_item = framed[id(item)]
+                if new_item is not item:
+                    changed = True
+                built.append(new_item)
+            framed[id(node)] = node if not changed else type(node)(built)
+    return framed[id(value)]
 
 
 def _fit_chars(short, key, *, force=False):
@@ -257,6 +386,25 @@ def _clear_result_temp(tmp):
         os.rmdir(tmp)
 
 
+def _discard_opened_result_temp(tmp):
+    """Remove a result temp this write opened, after that write failed.
+
+    A regular file or a symlink is unlinked. A directory is left in place, so a
+    planted directory and its entries stay. The result stays in memory either way.
+    A failure to remove the temp does not replace that in-memory result.
+    """
+    try:
+        info = os.lstat(tmp)
+    except OSError:
+        return
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+        return
+    try:
+        os.unlink(tmp)
+    except OSError:
+        return
+
+
 # -- registry ------------------------------------------------------------------------------------
 class ControlRecordInvalid(ValueError):
     """A stored control record is not a JSON object for the run it is filed under."""
@@ -305,13 +453,23 @@ class RoutesUnreadable(Exception):
     pass
 
 
+def _json_object(pairs):
+    """One JSON object. A key that appears twice is refused, at whatever depth it sits."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise RoutesUnreadable('routes file has a repeated member')
+        obj[key] = value
+    return obj
+
+
 def load_routes(path):
     """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
 
     Each entry is the route part of a ``recursion.route/v0`` request (model, connection, and the
     engine's own fields) plus ``deadline_s`` and an optional absolute ``binary``. Nothing is
-    defaulted: an engine with no entry cannot be started. The file must be a regular file of
-    ours that no one else can write.
+    defaulted: an engine with no entry cannot be started. A repeated key in any object is refused.
+    The file must be a regular file of ours that no one else can write.
     """
     require_launcher_platform()  # the owner check below needs a uid
     path = Path(path)
@@ -319,11 +477,11 @@ def load_routes(path):
         info = os.lstat(path)
     except FileNotFoundError:
         return {}
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if not owner_only_file(info):
         raise RoutesUnreadable('routes file must be an operator-owned regular file, not group/other writable')
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
+        data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
+    except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
     routes = data.get('routes') if isinstance(data, dict) else None
     if not isinstance(routes, dict):
@@ -548,7 +706,7 @@ class RouteStarter:
                     try:
                         result = self._service.handle(request)
                     except Exception as exc:  # noqa: BLE001 - a route bug must not leave the start waiting
-                        log.exception('route request for %s failed', ctx.run_id)
+                        log.error('route request for %s failed (%s)', ctx.run_id, type(exc).__name__)
                         result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
                                                        detail=f'route failure: {type(exc).__name__}')
                     except BaseException as exc:  # an interrupt or SystemExit from the callback (E34)
@@ -625,21 +783,27 @@ class RouteStarter:
                 log.error('handles for %s stayed open after an interrupt', ctx.run_id)
 
     def _record_result(self, run_id, result):
+        tmp = None
+        opened = False
         try:
             path = self._state / 'runs' / run_id / 'result.json'
             tmp = path.with_name('result.json.tmp')
             # A stale or planted file is replaced: opening a FIFO here would wait for a reader.
             # An empty planted directory is removed too. The result is durable only when this write
-            # succeeds; otherwise it is kept in memory.
+            # succeeds; otherwise it is kept in memory. A temp this write opened is removed on that
+            # failure when it is a regular file or a symlink. A directory at that name is left.
             _clear_result_temp(tmp)
             fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            opened = True
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(result, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
-        except (OSError, TypeError, ValueError):
-            log.exception('route result for %s was not written', run_id)
+        except (OSError, TypeError, ValueError) as exc:
+            log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
+            if opened:
+                _discard_opened_result_temp(tmp)
             with self._lock:
                 self.results[run_id] = result
 
@@ -654,8 +818,8 @@ class RouteStarter:
                 try:
                     if self._daemon.reconcile(ctx.run_id).state in TERMINAL:
                         return
-                except Exception:  # noqa: BLE001
-                    log.exception('observing %s after its result failed', ctx.run_id)
+                except Exception as exc:  # noqa: BLE001
+                    log.error('observing %s after its result failed (%s)', ctx.run_id, type(exc).__name__)
                     break
                 time.sleep(0.2)
             process.fence(reason)
@@ -694,6 +858,11 @@ class DaemonControl:
             if self.plugins is None:
                 return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
             return {'code': 'ok', **self.plugins.inventory()}
+        if method == 'plugin.status':
+            if self.plugins is None:
+                return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
+            body = params if isinstance(params, dict) else {}
+            return self.plugins.status(body.get('plugin_id'))
         if method != 'run.start':
             answer = self.api.call(method, dict(params or {}))
         else:
@@ -799,8 +968,8 @@ class DaemonControl:
             return self.daemon.registry.get(run_id)
         except KeyError:
             return None
-        except Exception:  # noqa: BLE001 - an unreadable registry is reported, never guessed around
-            log.exception('daemon registry read for %s failed', run_id)
+        except Exception as exc:  # noqa: BLE001 - an unreadable registry is reported, never guessed around
+            log.error('daemon registry read for %s failed (%s)', run_id, type(exc).__name__)
             return False
 
     def _observe(self, run, *, full):
@@ -820,6 +989,9 @@ class DaemonControl:
                 run['state'] = {'terminated': ENDED, 'lost_reboot': LOST_REBOOT}.get(row.state, 'unknown')
         result = self._result(run_id) if isinstance(run_id, str) else None
         if result is not None:
+            # Counted surrogates still sit in the answer. The frame encode refuses them, and a
+            # non-finite float, and the socket worker does not turn that into an error reply.
+            result = _frame_scalar(result)
             run['result'] = _status_result(result) if full else {k: result.get(k) for k in ('status', 'code', 'detail')}
         if full and isinstance(run_id, str):
             # run.status carries the tail of the engine's stdout, so every surface that can read a
@@ -850,13 +1022,18 @@ class DaemonControl:
             with _open_regular(self._state / 'runs' / run_id / 'stdout.jsonl') as handle:
                 size = os.fstat(handle.fileno()).st_size
                 start = max(0, size - OUTPUT_TAIL_BYTES)
+                # A nonzero start is mid-line unless the byte just before the window is a newline.
+                aligned = not start
+                if start:
+                    handle.seek(start - 1)
+                    aligned = handle.read(1) == b'\n'
                 handle.seek(start)
                 data = handle.read(OUTPUT_TAIL_BYTES)
         except FileNotFoundError:
             return None  # the run never reached a launch
         except OSError as exc:
             return {'unavailable': type(exc).__name__}
-        if start:  # the window opens mid-line: drop the partial first line
+        if start and not aligned:  # mid-line: drop the partial first line; a line start is kept
             data = data[data.find(b'\n') + 1:] if b'\n' in data else b''
         cut = data.rfind(b'\n')
         whole = data if not live else data[:cut + 1]  # a last line with no newline is complete once the engine is gone
@@ -932,12 +1109,20 @@ class DaemonControl:
 
     # -- socket --------------------------------------------------------------------------------
     def handle(self, message, conn):
-        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``."""
+        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``.
+
+        A request a relay forwards also carries ``relayed_for``, the id of the paired key it was sent for; one whose
+        ``relayed_for`` is not a key id is refused ``request_invalid`` and not carried out."""
         if message.get('op') != 'control':
             return {'ok': False, 'error': {'code': 'unknown_op', 'op': message.get('op')}}
         method, params = message.get('method'), message.get('params')
         if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
             return {'ok': False, 'error': {'code': 'request_invalid'}}
+        if relayed_for(message) == RELAYED_FOR_UNREADABLE:
+            return {'ok': False, 'error': {'code': 'request_invalid', 'detail': (
+                'relayed_for must be the id of a paired key: a letter or digit, then letters, digits, dots, '
+                'underscores or hyphens, 128 in all at most; the request was not carried out; the relay that sent '
+                'it names the key, so update the relay')}}
         if peer_is_engine(conn.peer.pid):
             # The uid check passes for every engine child too (control_transport.handlers). Until
             # scopes exist (D3), a peer inside a run unit, or one whose cgroup cannot be read, gets
@@ -982,6 +1167,28 @@ def admit_peer(cred):
 
 def is_stop_request(message):
     return message.get('op') == 'control' and message.get('method') == 'run.stop'
+
+
+def relayed_for(message):
+    """The paired key a request was forwarded for (its ``relayed_for``), or None for a request of this machine (no
+    such member). A member that is there but is not a key id gives ``RELAYED_FOR_UNREADABLE``: never this machine."""
+    if RELAYED_FOR not in message:
+        return None
+    value = message[RELAYED_FOR]
+    if type(value) is str and _RELAYED_FOR_SHAPE.fullmatch(value):
+        return value
+    return RELAYED_FOR_UNREADABLE
+
+
+def control_server(directory, handler, loaded):
+    """The owner-only control socket as the daemon serves it, its Stop connections set by the settings in force
+    (``loaded``, from ``settings.load``): ``STOP_RESERVE_ROWS`` in all, of those some only for this machine's Stop,
+    and at most so many at once for one paired key, named by ``relayed_for``; one that sends nothing is cut after
+    ``STOP_SILENT_ROW``."""
+    total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
+    return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
+                             reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
+                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000)
 
 
 def peer_is_engine(pid):
@@ -1093,7 +1300,7 @@ class Composition:
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -1107,6 +1314,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
+    ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
+    ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1157,8 +1366,11 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
                             else f'unavailable: {breaker_unavailable}')
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
-    server = UnixControlServer(directory, with_ping_health(control.handle), admit=admit_peer,
-                               priority=is_stop_request, reserved_connections=STOP_RESERVED_CONNECTIONS)
+    if loaded_settings is None:
+        loaded_settings = settings_file.load(environ)
+    server = control_server(directory, with_ping_health(control.handle), loaded_settings)
+    log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
+                                                         for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
     def release():
         door.close()  # removes only a token file this door wrote
         for item in (plugins, breaker):

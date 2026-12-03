@@ -1,4 +1,4 @@
-"""B6 (CSL-728, F23) acceptance contract over recorded host evidence (Lucas, 2026-11-08).
+"""B6 (CSL-728, F23) acceptance contract over recorded host evidence (the owner, 2026-11-08).
 
 This module runs no probe. It only judges an evidence record that a founder's host
 run produced (or a structural fixture in tests) and never touches systemd, cgroups
@@ -95,8 +95,8 @@ def _pid_key(key):
         return None
     if isinstance(key, int):
         return key if key > 0 else None
-    if isinstance(key, str) and key.isascii() and key.isdigit() and not key.startswith('0'):
-        return int(key)
+    if isinstance(key, str) and key.isascii() and key.isdigit() and not key.startswith('0') and len(key) <= 19:
+        return int(key)  # no pid has more digits than an int64; int() refuses 4301 (E27)
     return None
 
 

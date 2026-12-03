@@ -46,6 +46,7 @@ def attempt(call):
     return "applied"
 
 mode, out = spec["mode"], {}
+out["status_before"] = status()  # the child's own reading before any call of the wall: a runner may hold no-new-privileges
 chan = socket.socket(fileno=spec["chan"])
 if mode == "nowall":
     out["record"] = w.probe_wall(spec["canary"], spec["daemon"], write_file=spec["canary"], write_folder=spec["writes"])
@@ -249,7 +250,8 @@ class WallInAChildTests(unittest.TestCase):
     def test_a_second_thread_is_refused_before_any_change(self):
         result, _ = run_child("thread_then_apply")
         self.assertEqual(result["apply"], "wall_threads_running")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_the_filter_reaches_a_thread_started_before_it(self):
         result, _ = run_child("thread_then_filter")
@@ -259,17 +261,20 @@ class WallInAChildTests(unittest.TestCase):
     def test_no_landlock_is_refused_before_any_change(self):
         result, _ = run_child("no_landlock")
         self.assertEqual(result["apply"], "landlock_unavailable")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_another_arch_is_refused_before_any_change(self):
         result, _ = run_child("other_arch")
         self.assertEqual(result["apply"], "wall_arch_unsupported")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_without_the_two_calls_the_module_answers_unsupported_without_trying(self):
         result, _ = run_child("not_linux")
         self.assertEqual((result["apply"], result["probe"]), ("wall_system_unsupported", "wall_system_unsupported"))
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
 
 class WallDefinitionTests(unittest.TestCase):

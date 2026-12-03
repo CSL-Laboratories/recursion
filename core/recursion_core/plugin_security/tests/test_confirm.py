@@ -72,6 +72,21 @@ class _TwinRefusedInsideTake(ApprovalGate):
         return digest
 
 
+class _TwinRefusedAfterTheSecondQuestion(ApprovalGate):
+    """A gate where the person refuses a twin approval of the same use right after the gate
+    answered whether this use was refused (``is_vetoed``): the refusal lands after that
+    question and before the record."""
+
+    twin: tuple[str, str] | None = None
+
+    def is_vetoed(self, digest: str) -> bool:
+        answer = super().is_vetoed(digest)
+        if self.twin is not None:
+            twin, self.twin = self.twin, None
+            self.decide(twin[0], twin[1], _OPERATOR, False)
+        return answer
+
+
 class EachCaseTests(unittest.TestCase):
     """One test per handle, origin and lift (filled in below the class)."""
 
@@ -257,6 +272,53 @@ class RuleTests(unittest.TestCase):
                                          plugin_id="demo.plugin", run_id="run-2", connection="conn-a",
                                          first_uses=first_uses), "approved by the person")
                 self.assertEqual(len(area.drawn), 3)
+
+    def test_a_yes_in_another_run_lets_the_refused_use_go(self) -> None:
+        for handle in ("credential", "network", "process"):
+            with self.subTest(handle=handle):
+                area, first_uses = _Area("refuse"), NetworkFirstUses()
+                with self.assertRaises(Refused) as caught:
+                    area.use(handle, "model", first_uses=first_uses)
+                self.assertEqual((caught.exception.code, caught.exception.detail), ("approval_not_granted", "vetoed"))
+                with self.assertRaises(Refused) as again:
+                    area.use(handle, "model", first_uses=first_uses)
+                self.assertEqual(again.exception.code, "approval_vetoed")
+                self.assertEqual((len(area.drawn), area.waited), (1, 1))
+                # The person says yes to the same plugin and target in another run.
+                area.answer = "approve"
+                self.assertEqual(confirm(area.gate, area.wait, origin="model", handle=handle,
+                                         target=_TARGETS[handle], plugin_id="demo.plugin", run_id="run-2",
+                                         connection="conn-a", first_uses=first_uses), "approved by the person")
+                self.assertEqual((len(area.drawn), area.waited), (2, 2))
+                # The refused run's same use: a network use now goes, unasked and without
+                # reaching the gate; a credential or a program is still refused unasked.
+                if handle == "network":
+                    self.assertEqual(area.use(handle, "model", first_uses=first_uses),
+                                     "destination approved since the daemon started")
+                else:
+                    with self.assertRaises(Refused) as still:
+                        area.use(handle, "model", first_uses=first_uses)
+                    self.assertEqual(still.exception.code, "approval_vetoed")
+                self.assertEqual((len(area.drawn), area.waited), (2, 2))
+
+    def test_a_refusal_after_the_gate_was_asked_again_is_not_seen(self) -> None:
+        for handle in ("credential", "network", "process"):
+            with self.subTest(handle=handle):
+                area, first_uses = _Area(), NetworkFirstUses()
+                gate = _TwinRefusedAfterTheSecondQuestion(
+                    lambda i, d, raw: area.drawn.append((i, d, raw)),
+                    lambda credential: "operator_ui" if credential == _OPERATOR else None,
+                    area.clock, ttl_seconds=_TTL)
+                area.gate = gate
+                twin = confirmation_effect(handle, _TARGETS[handle], plugin_id="demo.plugin",
+                                           run_id="run-1", connection="conn-a")
+                gate.twin = gate.request(twin)
+                digest = gate.twin[1]
+                # The refusal reaches the gate after the gate was asked again: this call goes.
+                self.assertEqual(area.use(handle, "model", first_uses=first_uses), "approved by the person")
+                self.assertTrue(gate.is_vetoed(digest))
+                self.assertEqual(len(area.drawn), 2)
+                self.assertEqual(("demo.plugin", _TARGETS[handle]) in first_uses, handle == "network")
 
     def test_a_bare_destination_with_no_plugin_named_asks(self) -> None:
         area, first_uses = _Area(), NetworkFirstUses()

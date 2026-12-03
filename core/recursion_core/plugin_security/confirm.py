@@ -25,8 +25,14 @@ names the handle and whose payload names the handle and the target, so the perso
 which reference, destination or program is asked. The target is a name, never a secret.
 
 The gate's own rule applies: a veto is final for that effect until the daemon starts
-again, so once the person refuses a use, the same use by the same plugin in the same run
-and connection is refused without asking again.
+again. The effect names the plugin, the handle, the target, the run and the connection,
+so once the person refuses a use, the same use is refused without asking again for as
+long as ``decide`` answers ``"ask"`` for it. For a credential or a program that is until
+the daemon starts again. For a network use it is until the daemon starts again or until
+the person approves the same plugin and destination in any run, whichever comes first:
+from then on ``decide`` answers ``"go"`` for that pair, so the refused run's same use
+goes without asking and without reaching the gate. A lift by the person, or the origin
+``person``, lets the refused use go the same way.
 
 ``NetworkFirstUses`` is the record of the network first uses the person approved since
 the daemon started, each held as the pair of plugin and destination: the approval the
@@ -36,8 +42,9 @@ recorded; without a ``plugin_id`` it asks. The record lives in memory only: the 
 makes a new, empty one at each start, so a restart asks again. A pair is recorded only
 after its approval was taken, never on a refusal or a time-out; after the take the gate
 is asked once more whether the person refused this same use, and if so the use is
-refused with ``approval_vetoed`` and nothing is recorded. The plugin and the
-destination are compared exactly as given.
+refused with ``approval_vetoed`` and nothing is recorded. A refusal that reaches the
+gate after that question is not seen: the use goes and the pair is recorded. The plugin
+and the destination are compared exactly as given.
 """
 
 from __future__ import annotations
@@ -137,7 +144,9 @@ def confirm(gate: ApprovalGate, wait: Callable[[str, str], None], *, origin: str
     ``"destination approved since the daemon started"`` or ``"approved by the person"``.
     Raises the gate's ``Refused`` when the approval is refused, timed out or not given, and
     ``approval_vetoed`` when the person refused this same use after the approval was taken
-    and before the use was recorded; then nothing is recorded.
+    and before the gate was asked again, right after the take; then nothing is recorded.
+    A refusal that reaches the gate after that question is not seen by this call: the use
+    goes and, for a network use, the pair is recorded.
     """
     origin = _check(origin, handle, target, lifted)
     if decide(origin, handle, target, lifted=lifted, first_uses=first_uses, plugin_id=plugin_id) == GO:
@@ -150,8 +159,9 @@ def confirm(gate: ApprovalGate, wait: Callable[[str, str], None], *, origin: str
     approval_id, digest = gate.request(effect)
     wait(approval_id, digest)
     gate.take(approval_id, effect)
-    # A refusal of this same use that the person gave after the take returned is final too:
-    # ask the gate again before anything is recorded, as the core's commit section does.
+    # A refusal of this same use that the person gave after the take returned is final too,
+    # when it reaches the gate before this question: ask the gate again before anything is
+    # recorded, as the core's commit section does. A later refusal is not seen here.
     if gate.is_vetoed(digest):
         raise Refused("approval_vetoed")
     if handle == "network":

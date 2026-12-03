@@ -106,3 +106,25 @@ class AListWhoseProgramCannotBeBuiltIsRefusedBeforeAnyChangeTests(unittest.TestC
         self.assertEqual(result["after"], result["before"], "no no-new-privileges and no filter")
         self.assertEqual((result["outside_before"], result["outside_after"]), ("read", "read"), "no Landlock")
         self.assertGreater(added, 0)
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class APathHoldingANulByteIsRefusedBeforeAnyChangeTests(unittest.TestCase):
+    """The kernel reads a path up to its first NUL byte, so a path holding one would have the wall grant the folder
+    before it, which the caller did not name."""
+
+    def test_a_path_holding_a_nul_byte_is_refused_with_nothing_changed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            granted = os.path.join(folder, "granted")
+            os.mkdir(granted)
+            cases = {"after a folder, before a name": granted + "\0/no-such-name",
+                     "in the middle of the path": folder + "/\0granted",
+                     "at the end": granted + "\0"}
+            for case, path in cases.items():
+                with self.subTest(case=case):
+                    result = run_before_change_child(folder, extra_paths=[path])
+                    self.assertEqual(result["apply"], "ValueError", result.get("detail"))
+                    self.assertIn("NUL byte", result["detail"])
+                    self.assertEqual((result["applied"], result["failed"]), ([], None), "no step of the wall was applied")
+                    self.assertEqual(result["after"], result["before"], "no no-new-privileges and no filter")
+                    self.assertEqual((result["outside_before"], result["outside_after"]), ("read", "read"), "no Landlock")

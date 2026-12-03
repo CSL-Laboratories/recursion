@@ -1222,6 +1222,8 @@ def _open_through_no_link(entry) -> int:
     path = os.fspath(entry)
     if not isinstance(path, str) or not os.path.isabs(path):
         raise ValueError(f"a wall path must be an absolute path: {path!r}")
+    if "\0" in path:  # the kernel reads a path up to its first NUL byte: the wall would grant that prefix
+        raise ValueError(f"a wall path must not hold a NUL byte: {path!r}")
     how = ctypes.create_string_buffer(struct.pack("<QQQ", os.O_PATH | os.O_CLOEXEC, 0, _RESOLVE_NO_SYMLINKS), 24)
     name = ctypes.create_string_buffer(os.fsencode(path))
     libc = _libc()  # the C library directly: an open of a path only, which changes nothing

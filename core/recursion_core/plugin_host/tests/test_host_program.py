@@ -134,6 +134,41 @@ def venv_python(env: Path) -> Path:
     return windows if windows.is_file() else env / "bin/python"
 
 
+# child_env's simulated-Windows pass (child_env/tests/test_simulated_windows.py) runs this file on a POSIX host
+# with os.name "nt" and sys.platform "win32". A host child that HostProgramTests starts is still this host's own
+# interpreter there: venv lays out a Windows environment this host cannot run, and the Windows launch options
+# (msvcrt, STARTUPINFO) are not present. A real Windows CPython always has msvcrt; the simulation never does.
+SIMULATED_WINDOWS = os.name == "nt" and importlib.util.find_spec("msvcrt") is None
+REAL_HOST_CHILD = ("starts a host child with the Windows launch options, which a POSIX host cannot make under "
+                   "the simulated-Windows pass (child_env/tests/test_simulated_windows.py)")
+
+
+def host_child_tests(cls) -> set:
+    """The names of the tests of ``cls`` whose code, a nested function's included, calls ``exchange``."""
+    found = set()
+    for name in dir(cls):
+        member = getattr(cls, name)
+        if not (name.startswith("test_") and callable(member)):
+            continue
+        while hasattr(member, "__wrapped__"):
+            member = member.__wrapped__
+        codes = [member.__code__]
+        while codes:
+            code = codes.pop()
+            if "exchange" in code.co_names:
+                found.add(name)
+                break
+            codes.extend(const for const in code.co_consts if inspect.iscode(const))
+    return found
+
+
+def skip_host_children(cls, simulated=SIMULATED_WINDOWS):
+    """Skip each test of ``cls`` that starts a host child through ``exchange``, under the simulated pass only."""
+    for name in host_child_tests(cls):
+        setattr(cls, name, unittest.skipIf(simulated, REAL_HOST_CHILD)(getattr(cls, name)))
+    return cls
+
+
 class HostTestHelperTests(unittest.TestCase):
     def test_require_proc_skips_only_when_a_path_is_missing(self):
         def sample():
@@ -172,6 +207,24 @@ class HostTestHelperTests(unittest.TestCase):
                 chosen_windows = venv_python(windows_env)
             self.assertEqual(chosen_windows, windows_python)
             self.assertTrue(chosen_windows.is_file())
+
+    def test_under_the_simulated_pass_exactly_the_tests_that_start_a_host_child_are_skipped(self):
+        names = {name for name in dir(HostProgramTests) if name.startswith("test_")}
+        children = host_child_tests(HostProgramTests)
+        self.assertEqual(names - children, {
+            "test_h3_t4_the_schema_and_two_fixtures_say_both_words_and_the_detail_stays_a_string",
+            "test_h3_not_run_is_said_of_the_message_and_nothing_refused_is_sent_again",
+            "test_h3_the_newest_changes_entry_of_host_v1_names_the_draft_number_the_file_carries",
+            "test_schema_names_the_optional_hello_field",
+        })
+        copy = skip_host_children(type("HostProgramCopy", (HostProgramTests,), {}), simulated=True)
+        for name in names:
+            with self.subTest(name=name):
+                why = getattr(getattr(copy, name), "__unittest_skip_why__", None)
+                self.assertEqual(why == REAL_HOST_CHILD, name in children)
+                # This run's own class: skipped for that reason under the simulated pass only.
+                why = getattr(getattr(HostProgramTests, name), "__unittest_skip_why__", None)
+                self.assertEqual(why == REAL_HOST_CHILD, SIMULATED_WINDOWS and name in children)
 
 
     @staticmethod
@@ -228,6 +281,7 @@ class HostTestHelperTests(unittest.TestCase):
             self.assertEqual(reason, "requires /proc/self/cmdline")
 
 
+@skip_host_children
 class HostProgramTests(unittest.TestCase):
     counter = __import__("itertools").count()
 
@@ -236,6 +290,8 @@ class HostProgramTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
+        if SIMULATED_WINDOWS:
+            return  # no environment can be made there, and every test that needs one is skipped there
         env = cls.root / "python"
         venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(env)
         cls.python = venv_python(env)
@@ -1575,7 +1631,8 @@ class HostEndsWithItsChannelTests(unittest.TestCase):
 
     def end_after_bye(self, source):
         stdin = b"".join(hc.encode(m) for m in (dict(HELLO, gil_check="off"), load(source), call(7, command={}), BYE))
-        env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" else {}
+        # As the host keeps it: SYSTEMROOT is passed on only where the starter has it.
+        env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" and "SYSTEMROOT" in os.environ else {}
         process = subprocess.Popen([sys.executable, "-B", "-m", "recursion_core.plugin_host"], cwd=CORE, env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with process:

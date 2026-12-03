@@ -623,8 +623,10 @@ class UnixControlServer:
         for _ in range(2):
             if len(buf) >= HEADER.size:
                 (length,) = HEADER.unpack_from(buf)
-                if length > self._reading_frame_bytes:
-                    # Larger than the stage reads: an ordinary slot reads the rest, as before.
+                if length > self._reading_frame_bytes or length > self._max_frame_bytes:
+                    # Larger than the stage reads: an ordinary slot reads the rest, as before. Larger than any
+                    # frame may be: the body is not read or decoded here; the worker refuses it as read_frame
+                    # refuses a later request (bad_frame, frame_too_large), frees its slot and ends the connection.
                     self._unstage(staged, selector)
                     self._dispatch(staged, _Prefix(bytes(buf), length, staged.deadline), priority=False)
                     return False

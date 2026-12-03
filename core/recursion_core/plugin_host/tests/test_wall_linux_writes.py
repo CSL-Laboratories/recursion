@@ -442,12 +442,14 @@ elif mode == "fspath_thread":       # a thread starts while the paths are opened
                 start_thread()
             return self.path
     paths = [Late(path) for path in spec["paths"]]
-elif mode == "thread_in_filter":    # a thread starts after Landlock, while the filter is built
-    real_filter = w._filter
-    def filter_then_thread(*args, **kwargs):
-        start_thread()
-        return real_filter(*args, **kwargs)
-    w._filter = filter_then_thread
+elif mode == "thread_in_filter":    # a thread starts after Landlock, as the filter is loaded
+    real_no_new_privs, calls = w._no_new_privs, []
+    def no_new_privs_then_thread(libc):  # the second call is the loader's, after landlock_restrict_self
+        real_no_new_privs(libc)
+        calls.append(1)
+        if len(calls) == 2:
+            start_thread()
+    w._no_new_privs = no_new_privs_then_thread
 held = os.open(spec["held"], os.O_WRONLY | os.O_CLOEXEC) if mode == "descriptor" else None
 try:
     w.apply_wall(paths, keep_descriptors=w._descriptors_now())

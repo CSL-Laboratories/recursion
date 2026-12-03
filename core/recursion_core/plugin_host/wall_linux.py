@@ -1178,9 +1178,22 @@ def _no_new_privs(libc) -> None:
         raise OSError(err, f"prctl(PR_SET_NO_NEW_PRIVS): {os.strerror(err)}")
 
 
+def _built_or_refused(arch: str, landlock_abi: int, allow: dict, shared_wait: str) -> dict:
+    """``build_filter`` for the list in force, called by ``apply_wall`` before its first change: a list whose rows give
+    no program the kernel can be handed (a jump that cannot reach its target) is refused ``wall_allow_list_refused``
+    naming the list, and nothing in the process is changed."""
+    try:
+        return build_filter(arch, landlock_abi, allow["rows"], shared_wait)
+    except ValueError as exc:
+        raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(
+            path=allow["file"], problem=f"its rows give a seccomp program the kernel cannot be handed ({exc})")) from None
+
+
 def _load_seccomp_filter(libc, arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None,
-                         shared_wait: str = SHARED_WAIT_DEFAULT) -> None:
-    built = build_filter(arch, landlock_abi, allow_rows, shared_wait)
+                         shared_wait: str = SHARED_WAIT_DEFAULT, built=None) -> None:
+    """Loads the program ``built`` (what ``build_filter`` gave for these inputs; None builds it here)."""
+    if built is None:
+        built = build_filter(arch, landlock_abi, allow_rows, shared_wait)
     rows = built["program"]
     program = (_SockFilter * len(rows)).from_buffer_copy(built["bytes"])
     program_bytes = bytes(program)  # read back from the very array whose address the kernel is handed
@@ -1322,6 +1335,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
         raise WallRefused("landlock_unavailable", "this kernel gives this process no Landlock (ABI 1, Linux 5.13, at least)")
     allow = load_allow_list(allow_list)  # refused before any change
     chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
+    built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
     kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
     for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
         os.close(_open_through_no_link(entry))
@@ -1337,7 +1351,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
         finally:
             for fd, _ in opened:
                 os.close(fd)
-        _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait)
+        _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait, built=built)
         _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
         _STATE["allow_list"]["rows"] = len(allow["rows"])
         _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",

@@ -63,6 +63,26 @@ STOP_RESEND_MAX_S = 600.0
 # record that should name the cgroup carries none.
 CGROUP_UNREAD = 'unit gone; the recorded cgroup could not be read'
 CGROUP_UNRECORDED = 'unit gone; the control record carries no cgroup to walk'
+# The record of how a run ended, kept in the run's own directory: <state>/runs/<run_id>/end.json.
+END_RECORD = 'end.json'
+
+
+def end_words(end):
+    """What a person reads of a run's end beside ``terminated``: '' for a plain end.
+
+    A run in whose cgroup the kernel counted a memory kill is never a plain end: the words name the kill
+    and the run's own exit. Where the count could not be read the words say so, and why; the end is then
+    what the unit's Result says.
+    """
+    result = end.get('unit_result') or 'unknown'
+    kills = end.get('memory_kills')
+    if isinstance(kills, int) and kills > 0:
+        return (f'a process of this run was ended by the system for lack of memory ({kills} processes); '
+                f"the run's own exit was {end.get('exit') or 'unknown'} (systemd's result: {result})")
+    if kills is None:
+        return (f"the run ended (systemd's result: {result}); the memory kill count could not be read: "
+                f"{end.get('memory_kills_unknown') or 'no reason was given'}")
+    return ''
 
 
 def require_free_threaded():
@@ -910,7 +930,7 @@ class Daemon:
         try:
             if boot is None:
                 raise OSError('boot_id unreadable')
-            stopped = not_loaded = False
+            stopped = not_loaded = ended_itself = False
             if run.stop_requested and (send_stop or self._stop_send_due(run.run_id)):
                 try:
                     self.manager.stop(run.unit)
@@ -925,6 +945,7 @@ class Daemon:
                 # The last request failed and its wait is not over: only look, and keep saying why.
                 detail = detail or run.detail
             observation = self.manager.observe(run.unit)
+            ended_itself = observation == 'empty'  # the unit's own end, not one a Stop brought about
             # A gone (not-found) unit is terminated only with a recorded Stop and either
             # this reconcile's stop returning (systemctl stop waits for inactive, then
             # systemd garbage-collects the unit) or systemd answering that stop with "not
@@ -958,10 +979,65 @@ class Daemon:
         if state == 'terminated' and not self._termination_attested(run.unit):
             state = 'stopping' if run.stop_requested else 'unknown'
             detail = detail or 'process still alive; termination not attested'
+        if state == 'terminated' and ended_itself:
+            detail = self._read_end(run, detail)
         # An observation that changes nothing is not written: every write is a full publish
         # of the registry file (ADV1-6).
         if (state, detail[:500]) != (run.state, run.detail):
             self.registry.state(run.run_id, state, detail)
+
+    def _read_end(self, run, detail):
+        """The end of ``run`` as its manager reads it: said in the row's detail, kept in ``END_RECORD``.
+
+        Called once, when the run is first recorded ``terminated`` because its unit was seen ended on its
+        own. A run ended through a Stop reads as stopped, never as a plain end, and keeps its end as before.
+        A manager that reads no end (a stand-in) changes nothing. An end that cannot be read is said as a
+        count that could not be read, never taken as a plain end.
+        """
+        read = getattr(self.manager, 'read_end', None)
+        if not callable(read):
+            return detail
+        try:
+            end = dict(read(run.unit))
+        except Exception as exc:  # noqa: BLE001
+            log.exception('reading the end of %s failed', run.run_id)
+            end = {'unit_result': None, 'exit': None, 'memory_kills': None,
+                   'memory_kills_unknown': f'the end could not be read ({type(exc).__name__})'}
+        kills = end.get('memory_kills')
+        end['end_cause'] = 'memory_kill' if isinstance(kills, int) and kills > 0 else 'ended'
+        self._write_end_record(run.run_id, end)
+        said = end_words(end)
+        return f'{said}; {detail}' if said and detail else (said or detail)
+
+    def _write_end_record(self, run_id, end):
+        """Write ``END_RECORD`` into the run's own directory where the launcher made one.
+
+        A run with no directory of its own keeps its end in the row's detail only. A link is never
+        followed, and a write that fails is logged, never raised.
+        """
+        if not RUN_ID.fullmatch(run_id):
+            return
+        run_dir = Path(self.registry.directory) / 'runs' / run_id
+        try:
+            info = os.lstat(run_dir)
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return
+        tmp = run_dir / (END_RECORD + '.tmp')
+        try:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(end, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, run_dir / END_RECORD)
+        except (OSError, TypeError, ValueError) as exc:
+            log.error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
 
     def _recorded_cgroup_clear(self, run, cgroup=None):
         """``(clear, why)``. ``clear`` is True when every cgroup known for ``run`` is absent or

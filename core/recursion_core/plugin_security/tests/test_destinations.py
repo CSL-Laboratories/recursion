@@ -158,10 +158,14 @@ class DestinationCheckTests(unittest.TestCase):
                 self.assertEqual(check("api.example.com", ["api.example.com"], [address]),
                                  str(ipaddress.ip_address(address)))
 
-    def test_address_refused_ip_literal(self):
+    def test_an_ip_literal_destination_is_not_granted_under_every_setting(self):
+        # The manifest's host form takes names only, so an address written as the
+        # destination never reaches the address list.
         for asked in (PUBLIC, PUBLIC + ":8443", "127.1", "0x7f.0.0.1", "127.0.0.0x1", "8.8.8.8"):
-            with self.subTest(asked=asked):
-                self.assertRefused("address_refused", "ip_literal", asked, [asked], [PUBLIC])
+            for allow in (False, True):
+                with self.subTest(asked=asked, allow_private_addresses=allow):
+                    self.assertRefused("destination_not_granted", "", asked, [asked], [PUBLIC],
+                                       allow_private_addresses=allow)
 
     def test_a_name_whose_first_label_begins_with_a_digit_is_a_name(self):
         self.assertEqual(check("1.example.com", ["1.example.com"], [PUBLIC]), PUBLIC)
@@ -186,13 +190,15 @@ class DestinationCheckTests(unittest.TestCase):
                         self.assertRefused("address_refused", "platform_address", "api.example.com",
                                            ["api.example.com"], [written], allow_private_addresses=allow)
 
-    def test_a_platform_address_named_as_the_destination_is_refused_with_the_switch_on(self):
+    def test_a_platform_address_is_refused_with_the_switch_on_named_or_looked_up(self):
         for address in PLATFORM_ADDRESSES:
             if ":" in address:
                 continue
             with self.subTest(address=address):
-                self.assertRefused("address_refused", "platform_address", address, [address], [address],
+                self.assertRefused("destination_not_granted", "", address, [address], [address],
                                    allow_private_addresses=True)
+                self.assertRefused("address_refused", "platform_address", "metadata.example",
+                                   ["metadata.example"], [address], allow_private_addresses=True)
 
     def test_a_platform_address_with_a_zone_id_is_refused(self):
         for address in ("fd20:ce::254%eth0", "fd00:ec2::254%1"):
@@ -318,10 +324,10 @@ class DestinationCheckTests(unittest.TestCase):
                     self.assertRefused("address_refused", "not_routable", "api.example.com",
                                        ["api.example.com"], [address], allow_private_addresses=allow)
         for asked in ("0.0.0.1", "240.0.0.1"):
-            with self.subTest(asked=asked):
-                self.assertRefused("address_refused", "ip_literal", asked, [asked], [asked])
-                self.assertRefused("address_refused", "not_routable", asked, [asked], [asked],
-                                   allow_private_addresses=True)
+            for allow in (False, True):
+                with self.subTest(asked=asked, allow_private_addresses=allow):
+                    self.assertRefused("destination_not_granted", "", asked, [asked], [asked],
+                                       allow_private_addresses=allow)
 
     def test_an_ipv6_form_named_as_the_destination_is_not_granted(self):
         for address, _ in self.CARRIED:
@@ -331,11 +337,14 @@ class DestinationCheckTests(unittest.TestCase):
                         self.assertRefused("destination_not_granted", "", asked, [asked], [address],
                                            allow_private_addresses=allow)
 
-    def test_an_ip_literal_with_no_address_is_refused_before_the_list_is_read(self):
+    def test_an_ip_literal_with_no_address_is_not_granted_before_the_list_is_read(self):
         # The docstring says so: ValueError comes once the destination itself has passed.
-        self.assertRefused("address_refused", "ip_literal", "10.0.0.1", ["10.0.0.1"], [])
+        for allow in (False, True):
+            with self.subTest(allow_private_addresses=allow):
+                self.assertRefused("destination_not_granted", "", "10.0.0.1", ["10.0.0.1"], [],
+                                   allow_private_addresses=allow)
         with self.assertRaises(ValueError):
-            check("10.0.0.1", ["10.0.0.1"], [], allow_private_addresses=True)
+            check("nas.home.example", ["nas.home.example"], [], allow_private_addresses=True)
 
     # -- every address given is checked ---------------------------------------------
 
@@ -353,11 +362,11 @@ class DestinationCheckTests(unittest.TestCase):
 
     # -- the person's allow_private_addresses ----------------------------------------
 
-    def test_allow_private_addresses_lets_private_addresses_and_ip_literals_pass_and_nothing_else(self):
+    def test_allow_private_addresses_lets_private_addresses_pass_and_nothing_else(self):
         self.assertEqual(check("nas.home.example", ["nas.home.example"], ["192.168.1.10"],
                                allow_private_addresses=True), "192.168.1.10")
-        self.assertEqual(check("192.168.1.10", ["192.168.1.10"], ["192.168.1.10"],
-                               allow_private_addresses=True), "192.168.1.10")
+        self.assertRefused("destination_not_granted", "", "192.168.1.10", ["192.168.1.10"],
+                           ["192.168.1.10"], allow_private_addresses=True)
         for address, name in (("127.0.0.1", "loopback"), ("169.254.169.254", "platform_address"),
                               ("100.64.0.1", "carrier_grade_nat"), ("0.0.0.0", "unspecified"),
                               ("224.0.0.1", "multicast"), ("255.255.255.255", "broadcast")):
@@ -365,15 +374,19 @@ class DestinationCheckTests(unittest.TestCase):
                 self.assertRefused("address_refused", name, "nas.home.example", ["nas.home.example"],
                                    [address], allow_private_addresses=True)
 
-    def test_allow_private_addresses_still_checks_the_addresses_of_an_ip_literal(self):
+    def test_allow_private_addresses_still_checks_every_address_given(self):
+        # Named as the destination, an address is not granted; looked up for a name, the
+        # same address is refused by its class with the switch on.
         for asked, address, name in (("169.254.169.254", "169.254.169.254", "platform_address"),
                                      ("169.254.0.1", "169.254.0.1", "link_local"),
                                      ("127.0.0.1", "127.0.0.1", "loopback"),
                                      ("127.1", "127.0.0.1", "loopback"),
                                      ("100.64.0.1", "100.64.0.1", "carrier_grade_nat")):
             with self.subTest(asked=asked):
-                self.assertRefused("address_refused", name, asked, [asked], [address],
+                self.assertRefused("destination_not_granted", "", asked, [asked], [address],
                                    allow_private_addresses=True)
+                self.assertRefused("address_refused", name, "nas.home.example", ["nas.home.example"],
+                                   [address], allow_private_addresses=True)
 
     def test_allow_private_addresses_is_off_by_default(self):
         self.assertRefused("address_refused", "private", "nas.home.example", ["nas.home.example"],

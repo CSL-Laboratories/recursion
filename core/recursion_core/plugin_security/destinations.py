@@ -8,12 +8,13 @@ to use, or raises ``Refused`` with one of three codes:
   ``network_destinations``. Host and port must match a granted entry exactly. A
   destination with no port means port 443 only, in the grant and in the request. A port
   outside 1 to 65535 never matches (the manifest's host pattern accepts five digits, so
-  ``example.com:99999`` parses there and is refused here).
+  ``example.com:99999`` parses there and is refused here). A destination that names an
+  IP address is outside the manifest's host form, whose last label begins with a letter,
+  so it is refused here too, under every setting.
 * ``destination_reserved``: the host is one the core reserves for an effect owner,
   as ``ReservedEffects.host_reserved`` answers it (called, never copied).
 * ``address_refused``, with the class as its detail: an address the plugin may not
-  reach (``platform_address`` or a class of ``_CLASSES``), or ``ip_literal`` when the
-  destination names an address instead of a host name. Every address given is checked
+  reach (``platform_address`` or a class of ``_CLASSES``). Every address given is checked
   in the order given; the first that passes is answered, so one refused address among
   good ones is skipped. When none passes, the detail names each refused class once, in
   the order met.
@@ -22,12 +23,15 @@ An IPv4 address carried inside IPv6 (``::ffff:0:0/96``, ``::ffff:0:0:0/96``, ``:
 ``64:ff9b::/96``, ``64:ff9b:1::/48``, 6to4 ``2002::/16`` and Teredo ``2001::/32``) is
 checked as the IPv4 address it carries, by the same rules; a form that carries
 several (Teredo's server and client, the readings of a local NAT64 address) passes only
-if each of them passes. ``0.0.0.0/8``,
+if each of them passes. A local NAT64 address is read under each standard layout, so
+under the /48 and /56 layouts, whose last four bytes are zero, its /96 reading is
+0.0.0.0 and it is refused whatever it carries; under /64 two of its readings take in the
+operator's own bits, and it passes only when those readings pass too. ``0.0.0.0/8``,
 ``240.0.0.0/4`` and the old site-local ``fec0::/10`` are ``not_routable``. A known cloud
 platform address that holds secrets (``_PLATFORM_ADDRESSES``) is ``platform_address``,
 looked at before every class and refused under every setting. The person's
-``allow_private_addresses`` (default off; it loosens safety) lets the classes
-``private`` and ``ip_literal`` pass and no other. The address ranges are written out
+``allow_private_addresses`` (default off; it loosens safety) lets the class
+``private`` pass and no other. The address ranges are written out
 here rather than taken from ``ipaddress``'s ``is_private`` and similar properties,
 whose meaning has changed between Python versions.
 """
@@ -74,8 +78,8 @@ _PLATFORM_ADDRESSES = frozenset(ipaddress.ip_address(a) for a in (
     "fd00:ec2::254",    # one cloud's IPv6 instance metadata
     "fd20:ce::254",     # another cloud's IPv6 instance metadata
 ))
-# The classes the person's allow_private_addresses lets pass.
-_PRIVATE_ALLOWED = frozenset({"private", "ip_literal"})
+# The one class the person's allow_private_addresses lets pass.
+_PRIVATE_ALLOWED = frozenset({"private"})
 # IPv6 forms that carry an IPv4 address. Each is judged as the IPv4 address it carries,
 # by the same rules as that address written plainly.
 _V4_MAPPED = ipaddress.ip_network("::ffff:0:0/96")
@@ -98,13 +102,6 @@ def _split(destination: str) -> tuple | None:
     if port.startswith("0") or not 1 <= int(port) <= 65535:
         return None
     return host, int(port)
-
-
-def _is_ip_literal(host: str) -> bool:
-    # No top-level domain begins with a digit, and the system's resolver reads forms
-    # such as "127.1" or "0x7f.0.0.1" as addresses, so a last label that begins with a
-    # digit is an address written as a destination.
-    return host.rsplit(".", 1)[-1][:1].isdigit()
 
 
 def _carried_ipv4(address) -> tuple:
@@ -158,8 +155,8 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
     name gave, as data (this function never looks a name up). Raises ``Refused`` with
     ``destination_not_granted``, ``destination_reserved`` or ``address_refused``.
     Arguments of the wrong type raise ``TypeError``; once the destination itself has
-    passed (granted, not reserved, not an IP literal refused as one), an empty or
-    malformed address list raises ``ValueError`` (a caller's mistake, never an answer).
+    passed (granted and not reserved), an empty or malformed address list raises
+    ``ValueError`` (a caller's mistake, never an answer).
     """
     if type(destination) is not str or type(allow_private_addresses) is not bool:
         raise TypeError("destination is a string and allow_private_addresses a bool")
@@ -177,8 +174,6 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise Refused("destination_not_granted")
     if reserved.host_reserved(destination):
         raise Refused("destination_reserved")
-    if _is_ip_literal(asked[0]) and not allow_private_addresses:
-        raise Refused("address_refused", "ip_literal")
     if not addresses:
         raise ValueError("no address given")
     parsed = tuple(ipaddress.ip_address(a) for a in addresses)

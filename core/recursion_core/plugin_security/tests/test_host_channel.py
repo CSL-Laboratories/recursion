@@ -859,6 +859,9 @@ class OrderTests(unittest.TestCase):
                 for message in self.later_messages(side):
                     with self.subTest(side=side, message=message):
                         answer = end.receive(message)
+                        if message == {"type": "refusal", "id": 0, "code": "call_unknown", "detail": ""}:
+                            self.assertIsNone(answer)  # a refusal after a bye is dropped: two ended ends fall silent
+                            continue
                         self.assertEqual((answer["type"], answer["code"]), ("refusal", "message_invalid"))
                         self.assertIn("ended with a bye", answer["detail"])
                         self.assertIn("open a new channel", answer["detail"])

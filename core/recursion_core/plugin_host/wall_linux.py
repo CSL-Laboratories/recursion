@@ -561,7 +561,15 @@ WORDS = {
                          "security layer), so the test does not show that the sandbox would refuse it: {what}.",
     "error": "Could not be tested, so it shows nothing: {what}.",
     "not_tried": "Not tested, because the host gave no usable test file or folder for it: {what}.",
-    "no_landlock": "This system's kernel gives the host no Landlock, the part of Linux the sandbox is built on.",
+    "no_landlock": "The host had no Landlock, the part of Linux the sandbox is built on: either this kernel gives no "
+                   "Landlock, or a filter around Recursion refuses it the Landlock calls.",
+    "landlock_unavailable": "This process has no Landlock, the part of Linux the sandbox is built on: either this kernel "
+                            "gives no Landlock (it needs Linux 5.13 or newer with Landlock turned on), or a filter "
+                            "around Recursion refuses it (a container's or a service manager's seccomp filter can "
+                            "answer the Landlock calls so). The kernel answered the Landlock query with {errno}. The "
+                            "sandbox changed nothing in this process and no plugin is loaded. What you can do: run the "
+                            "plugin host on Linux 5.13 or newer with Landlock turned on, outside any filter that "
+                            "refuses the Landlock calls.",
     "other_arch": "The sandbox knows x86_64 and aarch64 machines only; this one is {arch}.",
     "partial": "A step of the sandbox failed while it was being put up, so the host loads nothing.",
     "second_thread": "The plugin host was not alone in its process when it shut itself in ({threads} threads "
@@ -702,6 +710,8 @@ _MADE: dict = {}
 # The objects apply_wall made of each kind of HELD_KINDS before its close step, in THIS process: per kind the
 # descriptor numbers and their identities at the making (or the reason a kind was not made).
 _PLANTED: dict = {}
+# The errno of the last Landlock version query in THIS process that gave no ABI (0 where it gave one).
+_LANDLOCK_ANSWER: dict = {"errno": 0}
 
 
 class WallRefused(Exception):
@@ -743,9 +753,18 @@ def _arch() -> str:
 
 
 def _landlock_abi(libc) -> int:
-    """The kernel's Landlock ABI for this process, read by the version flag; 0 when absent or disabled."""
-    abi, _ = _call(libc, _SYS_LANDLOCK_CREATE_RULESET, 0, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+    """The kernel's Landlock ABI for this process, read by the version flag; 0 when absent, disabled or refused. The
+    errno of a query that gave no ABI is kept in ``_LANDLOCK_ANSWER`` (0 where it gave one) for the refusal's words:
+    the same answer comes from a kernel without Landlock and from a filter around the process that refuses the call."""
+    abi, err = _call(libc, _SYS_LANDLOCK_CREATE_RULESET, 0, 0, _LANDLOCK_CREATE_RULESET_VERSION)
+    _LANDLOCK_ANSWER["errno"] = 0 if abi > 0 else err
     return abi if abi > 0 else 0
+
+
+def _no_landlock_words(err: int) -> str:
+    """The words of ``landlock_unavailable``: both causes, and the errno the Landlock query answered."""
+    read = f"{errno.errorcode.get(err, err)} ({os.strerror(err)})" if err else "no error number"
+    return WORDS["landlock_unavailable"].format(errno=read)
 
 
 def _thread_count() -> int:
@@ -1294,7 +1313,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
     ``read_only_paths`` is read whole into a list before the threads are counted, so that reading it cannot
     start a thread the count does not see. Refuses, before any change: ``wall_system_unsupported`` (not Linux;
     nothing is tried), ``wall_arch_unsupported`` (not x86_64 or aarch64), ``wall_threads_running`` (more than
-    one thread), ``wall_children_running`` (a child process alive), ``landlock_unavailable`` (no Landlock, or an ABI below 1). A bad path raises ``ValueError`` or
+    one thread), ``wall_children_running`` (a child process alive), ``landlock_unavailable`` (no Landlock: this kernel gives none, or a filter around Recursion refuses it; the words name both and the errno read). A bad path raises ``ValueError`` or
     ``OSError`` before any change as well, and a path that is a link, or has a link in any part of it, is refused
     ``wall_path_is_link`` (the wall would grant the place the link points to, not the one named). A kernel failure at any step, more than one thread immediately before
     ``landlock_restrict_self`` (``threads_before_landlock``) or after the filter (``threads_after_filter``), and a
@@ -1334,7 +1353,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
         raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
     abi = _landlock_abi(libc)
     if abi < _MIN_LANDLOCK_ABI:
-        raise WallRefused("landlock_unavailable", "this kernel gives this process no Landlock (ABI 1, Linux 5.13, at least)")
+        raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
     allow = load_allow_list(allow_list)  # refused before any change
     chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
     built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change

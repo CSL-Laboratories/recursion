@@ -37,6 +37,10 @@ def read(path):
     except OSError as exc:
         return errno.errorcode.get(exc.errno, str(exc.errno))
 
+if spec.get("landlock_errno"):  # a stand-in Landlock query: the kernel's call answers -1 with this errno
+    real_call, answer = w._call, getattr(errno, spec["landlock_errno"])
+    w._call = lambda libc, number, *args: ((-1, answer) if number == w._SYS_LANDLOCK_CREATE_RULESET
+                                           else real_call(libc, number, *args))
 out = {"before": status(), "outside_before": read(spec["outside"])}
 try:
     w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now(), allow_list=spec.get("allow_list"))
@@ -128,3 +132,30 @@ class APathHoldingANulByteIsRefusedBeforeAnyChangeTests(unittest.TestCase):
                     self.assertEqual((result["applied"], result["failed"]), ([], None), "no step of the wall was applied")
                     self.assertEqual(result["after"], result["before"], "no no-new-privileges and no filter")
                     self.assertEqual((result["outside_before"], result["outside_after"]), ("read", "read"), "no Landlock")
+
+
+KERNEL_CAUSE = "this kernel gives no Landlock"
+FILTER_CAUSE = "a filter around Recursion refuses it"
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class NoLandlockNamesBothCausesAndTheErrnoTests(unittest.TestCase):
+    """A Landlock query that gives no ABI reads the same from a kernel without Landlock and from a filter around the
+    process that refuses the call (it can answer ENOSYS as well as EPERM): the refusal names both, and the errno."""
+
+    def test_a_query_answered_enosys_or_eperm_is_refused_naming_both_causes_and_its_errno(self):
+        for name in ("ENOSYS", "EPERM"):
+            with self.subTest(errno=name), tempfile.TemporaryDirectory() as folder:
+                result = run_before_change_child(folder, landlock_errno=name)
+                self.assertEqual(result["apply"], "landlock_unavailable", result.get("detail"))
+                self.assertIn(KERNEL_CAUSE, result["detail"])
+                self.assertIn(FILTER_CAUSE, result["detail"])
+                self.assertIn(name, result["detail"])
+                self.assertEqual((result["applied"], result["failed"]), ([], None), "no step of the wall was applied")
+                self.assertEqual(result["after"], result["before"], "no no-new-privileges and no filter")
+
+    def test_no_words_of_the_module_give_the_kernel_alone_as_the_cause(self):
+        for key, words in wall_linux.WORDS.items():
+            if "no Landlock" in words:
+                with self.subTest(words=key):
+                    self.assertIn("a filter around Recursion", words)

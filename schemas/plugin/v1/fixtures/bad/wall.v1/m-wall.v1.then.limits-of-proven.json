@@ -80,6 +80,12 @@
   "shared_waits_allowed": [
     265
   ],
+  "shared_wait": "keep",
+  "filter_program": {
+    "algorithm": "sha256",
+    "digest": "sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4",
+    "instructions": 405
+  },
   "landlock_abi": 3,
   "landlock_scopes": [],
   "arch": "x86_64",

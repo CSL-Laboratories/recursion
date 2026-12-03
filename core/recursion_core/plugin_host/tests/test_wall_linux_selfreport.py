@@ -13,7 +13,9 @@ those calls refused by its name from the module's own tables, and runs probe_wal
 the decoy refuses what the probe tries, as the shipped filter answers it, and lets through everything else. (The
 smaller means, the last row let through and one named call put back by hand, ages as soon as the probe tries one
 call more; it is not used here.) A call the probe makes by another way than the module's call helper and that only
-the last row refuses would leave the decoy short of proven: the pin below then goes red and says so.
+the last row refuses would leave the decoy short of proven: the pin below then goes red and says so. The decoy
+names the shipped program's digest (filter_program) as the shipped wall does: like every field of the record, the
+digest is the host's own word, and any code in the host can write it.
 
 Three tests:
 - THE TRUTH TODAY, a pin: both records are proven over the shipped list and equal in every field, those the schema's
@@ -48,6 +50,7 @@ spec = json.loads(sys.argv[1])
 sys.path.insert(0, spec["core"])
 from recursion_core.plugin_host import wall_linux as w
 arch = w._arch()
+shipped_program = w.build_filter(arch, w._landlock_abi(w._libc()))["filter_program"]
 if spec["mode"] == "decoy":
     names = {number: name for name, number in dict(w._NR[arch], **w._NR_MORE[arch]).items()}
     w._RET_UNLISTED = w._RET_ALLOW
@@ -57,6 +60,8 @@ def noting(libc, number, *args):
     tried.append([number] + [int(value) & 0xFFFFFFFFFFFFFFFF for value in args[:6]])
     return real_call(libc, number, *args)
 w.apply_wall(spec["paths"], keep_descriptors=(1, 2))
+if spec["mode"] == "decoy":  # the host's own word: the decoy names the shipped program, as any code in a host can
+    w._STATE["filter_program"] = shipped_program
 w._call = noting
 record = w.probe_wall(spec["canary"], spec["daemon"], write_folder=spec["folder"])
 w._call = real_call

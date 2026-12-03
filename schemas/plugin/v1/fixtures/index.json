@@ -2906,6 +2906,87 @@
         "keyword": "required",
         "at": "/limits_of_proven"
       }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the choice of the shared wait.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.filter-program.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the program its filter was handed.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "The choice of the shared wait is keep, refuse or null.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/shared_wait"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.then.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names keep or refuse as the choice of the shared wait.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/shared_wait"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.filter-program.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry carries only the fields the schema names.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.algorithm.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names its algorithm.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.digest.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names its digest.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.instructions.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names the count of its instructions.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.filter-program.algorithm.json",
+      "schema": "wall.v1.json",
+      "rule": "The program's digest is taken by sha256.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/filter_program/algorithm"
+      }
     }
   ]
 }

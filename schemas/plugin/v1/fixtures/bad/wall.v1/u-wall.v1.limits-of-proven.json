@@ -87,6 +87,12 @@
     "what_the_process_shows": "a process started before the wall and no longer this one's child is not seen by the probe: it can read this process's command line, which lives in this process's own memory; the host must start no process before the wall",
     "everything": "nothing else"
   },
+  "shared_wait": "keep",
+  "filter_program": {
+    "algorithm": "sha256",
+    "digest": "sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4",
+    "instructions": 405
+  },
   "landlock_abi": 3,
   "landlock_scopes": [],
   "arch": "x86_64",

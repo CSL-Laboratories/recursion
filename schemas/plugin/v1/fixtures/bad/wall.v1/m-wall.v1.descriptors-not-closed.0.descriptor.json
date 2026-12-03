@@ -24,7 +24,7 @@
   ],
   "descriptors_not_closed": [
     {
-      "kind": "pipe"
+      "kind": "socket"
     }
   ],
   "reads_outside": true,

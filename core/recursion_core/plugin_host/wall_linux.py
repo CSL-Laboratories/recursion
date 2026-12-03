@@ -176,7 +176,7 @@ __all__ = ["ALLOW_LIST_FILE", "CALLER_ONLY_CALLS", "CALLER_ONLY_PRIORITY_CALLS",
            "WRITES_NOT_TRIED", "WRITE_FILE_NAME", "WRITE_FOLDER_NAMES", "WRITE_KINDS", "WRITE_OUTCOMES", "WallRefused", "apply_wall",
            "load_allow_list", "prepare_write_folder", "probe_wall", "what_proven_does_not_cover", "why_not_proven",
            "LIMITS_OF_PROVEN", "SHARED_WAIT_CHOICES", "SHARED_WAIT_DEFAULT", "SHARED_WAIT_ROW", "build_filter",
-           "shared_wait_for", "SHARED_WAIT_WORKLOADS", "SHARED_WAIT_REFUSE_MEASURED", "what_the_choice_costs"]
+           "shared_wait_for", "FILTER_DIGEST_ALGORITHM", "filter_program_in_force", "SHARED_WAIT_WORKLOADS", "SHARED_WAIT_REFUSE_MEASURED", "what_the_choice_costs"]
 
 # The wall's own definition (not a setting, not a tunable): each call is answered EPERM.
 DENIED_CALLS = (
@@ -268,6 +268,10 @@ _FUTEX_WAITS = (0, 9)  # FUTEX_WAIT, FUTEX_WAIT_BITSET: the only operations that
 SHARED_WAIT_CHOICES = ("keep", "refuse")
 SHARED_WAIT_DEFAULT = "keep"
 SHARED_WAIT_ROW = "plugin_host.wall.shared_wait_refused"
+# The digest of the seccomp program: over the program's own bytes as handed to the kernel (the array of struct
+# sock_filter, 8 bytes per instruction: code 16 bits, jt and jf 8 bits each, k 32 bits, in the machine's byte order),
+# by this algorithm, which the record names beside it.
+FILTER_DIGEST_ALGORITHM = "sha256"
 # What refusing the shared wait cost, as measured on one test host (x86_64, Linux 6.6 under WSL2, the C library of
 # Ubuntu 24.04), each workload in a walled child of its own, run again and again: works (every run), raises <the
 # error's name>, hangs, or ends <n>/<runs> (the process was ended in n of that many runs: the C library's join met
@@ -1100,17 +1104,45 @@ def build_filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=No
     """The ONE builder of the seccomp program from the table (the allow list's rows, None: the shipped list) with the
     person's choice of the shared wait: ``program`` (the rows, as ``_filter`` gives them), ``shared_wait`` (the
     choice) and ``shared_waits`` (the forms that are not private the program lets through). ``apply_wall`` loads
-    what this builds; a filter built elsewhere for the same host is built here as well, with the same choice."""
+    what this builds; a filter built elsewhere for the same host is built here as well, with the same choice.
+    ``bytes`` is the program as the kernel is handed it (an array of struct sock_filter) and ``filter_program`` what
+    the record says of it (``_program_record``): the same inputs give the same bytes and the same digest."""
     if allow_rows is None:
         allow_rows = load_allow_list()["rows"]
     rows = _rows_with_choice(allow_rows, shared_wait)
     shared = sorted(operation for row in rows if row.get("call") == "futex" and row.get(arch) is not None
                     for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
-    return {"program": _filter(arch, landlock_abi, rows), "shared_wait": shared_wait, "shared_waits": shared}
+    program = _filter(arch, landlock_abi, rows)
+    program_bytes = _program_bytes(program)
+    return {"program": program, "shared_wait": shared_wait, "shared_waits": shared, "bytes": program_bytes,
+            "filter_program": _program_record(program_bytes)}
 
 
 class _SockFilter(ctypes.Structure):
     _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8), ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+
+
+def _program_bytes(program) -> bytes:
+    """The bytes of ``program`` (its rows) as the kernel is handed them: the array of struct sock_filter."""
+    return bytes((_SockFilter * len(program))(*(_SockFilter(*row) for row in program)))
+
+
+def _filter_digest(program_bytes) -> str:
+    """The digest of a program's bytes, by ``FILTER_DIGEST_ALGORITHM``, written with the algorithm's name first."""
+    return "sha256:" + hashlib.sha256(bytes(program_bytes)).hexdigest()
+
+
+def _program_record(program_bytes) -> dict:
+    """What the record says of a program handed to the kernel: the algorithm, the digest and its instructions."""
+    return {"algorithm": FILTER_DIGEST_ALGORITHM, "digest": _filter_digest(program_bytes),
+            "instructions": len(program_bytes) // ctypes.sizeof(_SockFilter)}
+
+
+def filter_program_in_force():
+    """The program the seccomp filter of THIS process holds, as ``apply_wall`` handed it to the kernel (the record's
+    ``filter_program``): None where apply_wall loaded no filter in this process."""
+    loaded = _STATE.get("filter_program")
+    return None if loaded is None else dict(loaded)
 
 
 class _SockFprog(ctypes.Structure):
@@ -1148,8 +1180,10 @@ def _no_new_privs(libc) -> None:
 
 def _load_seccomp_filter(libc, arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None,
                          shared_wait: str = SHARED_WAIT_DEFAULT) -> None:
-    rows = build_filter(arch, landlock_abi, allow_rows, shared_wait)["program"]
-    program = (_SockFilter * len(rows))(*(_SockFilter(*row) for row in rows))
+    built = build_filter(arch, landlock_abi, allow_rows, shared_wait)
+    rows = built["program"]
+    program = (_SockFilter * len(rows)).from_buffer_copy(built["bytes"])
+    program_bytes = bytes(program)  # read back from the very array whose address the kernel is handed
     fprog = _SockFprog(len(rows), ctypes.addressof(program))
     _step("no_new_privs_before_filter", lambda: _no_new_privs(libc))
 
@@ -1164,6 +1198,8 @@ def _load_seccomp_filter(libc, arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI,
         if result != 0:  # a positive result is the id of a thread that could not be synced
             raise OSError(err or errno.EAGAIN, f"seccomp filter not loaded (result {result})")
     _step("seccomp_filter", load)
+    _STATE["filter_program"] = _program_record(program_bytes)
+    _STATE["shared_wait"] = shared_wait
     _STATE["filter_truncate"] = landlock_abi < _TRUNCATE_ABI  # what the loaded program refuses, for the record
 
 
@@ -1262,8 +1298,9 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
     ``shared_wait`` is the person's choice for the plugin this host carries (``shared_wait_for`` gives it from the
     setting ``SHARED_WAIT_ROW``): ``keep`` (the shipped default) lets the one wait that is not private through,
     ``refuse`` answers it EPERM and keeps every private form. A value that is neither is refused
-    ``wall_choice_refused`` before any change. The record shows it: ``shared_waits_allowed`` names the shared wait
-    under keep and is empty under refuse (``what_the_choice_costs`` reads it so).
+    ``wall_choice_refused`` before any change. The record names it (``shared_wait``); ``shared_waits_allowed`` names
+    the shared wait under keep and is empty under refuse (``what_the_choice_costs`` reads it so), and
+    ``filter_program`` names the program the kernel was handed, by its digest (``filter_program_in_force``).
     """
     libc = _libc()
     arch = _arch()
@@ -2322,6 +2359,8 @@ def probe_wall(canary_path, daemon_pid, write_file=None, write_folder=None) -> d
                                                       rows_taken_out=list(allow["rows_taken_out"])),
         "shared_waits_allowed": None if allow is None else list(_STATE.get("shared_waits", [])),
         "limits_of_proven": _limits_of_proven(_STATE.get("shared_waits", []) if allow is not None else []),
+        "shared_wait": None if allow is None else _STATE.get("shared_wait"),
+        "filter_program": filter_program_in_force(),
         "landlock_abi": _landlock_abi(libc),
         "landlock_scopes": list(_STATE["scopes"]),
         "arch": platform.machine() or "unknown",

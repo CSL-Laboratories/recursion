@@ -85,6 +85,12 @@
     "page_cache_residency": "any other process on the same machine that maps a file this one can read learns from the kernel's page cache which of its pages this process brought into memory: a channel out through reading alone, which no row of the allow list shuts (one run on a test host passed 64 of 64 bits in 0.4 seconds on the free-threaded interpreter: a measurement, not a bound)",
     "what_the_process_shows": "a process started before the wall and no longer this one's child is not seen by the probe: it can read this process's command line, which lives in this process's own memory; the host must start no process before the wall"
   },
+  "shared_wait": "keep",
+  "filter_program": {
+    "algorithm": "sha256",
+    "digest": "sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4",
+    "instructions": 405
+  },
   "landlock_abi": 3,
   "arch": "x86_64",
   "proven": true,

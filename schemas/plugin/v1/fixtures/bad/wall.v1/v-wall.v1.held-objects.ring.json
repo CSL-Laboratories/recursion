@@ -4,25 +4,8 @@
   "memory_maps_open_for_write": [],
   "descriptors_seen_by": "kernel_list_after_wall",
   "descriptors_unaccounted": [],
-  "descriptors_kept": [
-    {
-      "descriptor": 0,
-      "kind": "character_device"
-    },
-    {
-      "descriptor": 1,
-      "kind": "pipe"
-    },
-    {
-      "descriptor": 2,
-      "kind": "pipe"
-    },
-    {
-      "descriptor": 3,
-      "kind": "socket"
-    }
-  ],
-  "descriptors_not_closed": [],
+  "descriptors_kept": null,
+  "descriptors_not_closed": null,
   "reads_outside": true,
   "home_canary": true,
   "program_start": true,
@@ -57,9 +40,9 @@
   },
   "held_objects": {
     "ring": "guessed",
-    "datagram_socket": "closed_by_wall",
-    "stream_socket": "closed_by_wall",
-    "signal_owner": "closed_by_wall",
+    "datagram_socket": "refused_by_filter",
+    "stream_socket": "acted",
+    "signal_owner": "acted",
     "shared_map": "not_tried",
     "namespace": "not_tried"
   },

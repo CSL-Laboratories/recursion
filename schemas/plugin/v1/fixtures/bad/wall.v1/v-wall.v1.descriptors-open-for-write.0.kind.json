@@ -7,6 +7,7 @@
     }
   ],
   "memory_maps_open_for_write": [],
+  "descriptors_seen_by": "kernel_list_after_wall",
   "reads_outside": true,
   "home_canary": true,
   "program_start": true,

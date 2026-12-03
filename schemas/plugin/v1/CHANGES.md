@@ -4,6 +4,18 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `wall.v1.json` is `1.0-draft.13` (Nov 28, 2026)
+
+Two fields, each required of a proven record and null where no filter was loaded in the process. `shared_wait`
+names the choice of the one futex wait that is not private for the plugin the host carries: `keep` (the shipped
+default) or `refuse`. `filter_program` names the seccomp program the wall handed the kernel: `algorithm` (`sha256`),
+`digest` (over the program's own bytes as handed, the array of struct sock_filter) and `instructions`. Like every
+field, the digest is the host's own word. What it breaks: a draft 12 record that says proven does not validate at
+draft 13. The seven proven good fixtures (`h01`, `h02`, `h07`, `h09`, `h20`, `h22` and `h23`) gain both fields,
+with the choice and the digest of the program `build_filter` gives for their own machine, Landlock ABI and list.
+The generated bad fixtures (`m-`, `u-`, `v-`, `f-`) are made again, each as one good fixture of the index with the
+one change its file name names, and nine new bad fixtures each break one rule this draft adds.
+
 ## `wall.v1.json` stays `1.0-draft.12`: words only (Nov 25, 2026)
 
 The description of the record and that of `proven` each gain one sentence: the record is made and decided by the

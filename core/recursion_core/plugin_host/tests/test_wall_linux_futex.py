@@ -7,15 +7,17 @@ before its wall is a grandchild that waits a few seconds at most on a page of a 
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from recursion_core.plugin_host import wall_linux
-from recursion_core.plugin_host.tests.test_wall_linux import CORE, _interpreter, _why_not_here
+from recursion_core.plugin_host.tests.test_wall_linux import CORE, SCHEMA, _interpreter, _why_not_here
 from recursion_core.plugin_host.tests.test_wall_linux_family import PLANTED_TEXT, run_child
 from recursion_core.plugin_host.tests.test_wall_linux_proof import _run_program
 
@@ -180,6 +182,14 @@ if mode == "unknown":  # a choice that is neither keep nor refuse
         print(json.dumps({"refused": exc.code, "detail": exc.detail, "applied": list(w._STATE["applied"])}))
     sys.exit(0)
 built = []
+handed = []  # with the digest
+real_call = w._call  # with the digest
+def call(libc, number, *args):  # with the digest: the bytes at the address the seccomp call hands the kernel
+    if number == w._NR[w._arch()]["seccomp"]:  # with the digest
+        fprog = ctypes.cast(args[2], ctypes.POINTER(w._SockFprog)).contents  # with the digest
+        handed.append(w._filter_digest(ctypes.string_at(fprog.filter, fprog.len * 8)))  # with the digest
+    return real_call(libc, number, *args)  # with the digest
+w._call = call  # with the digest
 if mode == "spy":  # the program apply_wall loads is built by build_filter, once, with the choice it was given
     real = w.build_filter
     def spy(*args, **kwargs):
@@ -195,6 +205,7 @@ record = w.probe_wall(spec["canary"], spec["daemon"], write_folder=spec["folder"
 address = page_of_the_file()  # mapped after the wall
 out = {"shared": wait(address, spec["shared"]), "private": wait(address, spec["private"]), "built": built,
        "record": record, "words": w.why_not_proven(record), "costs": w.what_the_choice_costs(record)}
+out.update(in_force=w.filter_program_in_force(), handed=handed)  # with the digest
 print(json.dumps(out))
 '''
 
@@ -314,6 +325,65 @@ class TheSharedWaitIsTheChoiceInAWalledChildTests(unittest.TestCase):
         unknown = _choice_child("unknown")
         self.assertEqual((unknown["refused"], unknown["applied"]), ("wall_choice_refused", []))
         self.assertIn(wall_linux.SHARED_WAIT_ROW, unknown["detail"])
+
+
+class TheFilterProgramIsNamedByItsDigestTests(unittest.TestCase):
+    """The digest is over the program's own bytes as the kernel is handed them, by the algorithm named beside it."""
+
+    def test_the_same_inputs_give_the_same_digest_and_refuse_another(self):
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch):
+                first, again = wall_linux.build_filter(arch, 3), wall_linux.build_filter(arch, 3, shared_wait="keep")
+                refuse = wall_linux.build_filter(arch, 3, shared_wait="refuse")
+                self.assertEqual(first["filter_program"], again["filter_program"])
+                self.assertNotEqual(first["filter_program"]["digest"], refuse["filter_program"]["digest"])
+                self.assertEqual(first["filter_program"]["algorithm"], "sha256")
+                self.assertRegex(first["filter_program"]["digest"], r"^sha256:[0-9a-f]{64}$")
+                self.assertEqual(first["filter_program"]["instructions"], len(first["program"]))
+
+    def test_the_digest_is_over_the_kernels_form_of_the_program(self):
+        built = wall_linux.build_filter("x86_64", 3)
+        packed = b"".join(struct.pack("=HBBI", *row) for row in built["program"])  # struct sock_filter, 8 bytes each
+        self.assertEqual(built["bytes"], packed)
+        self.assertEqual(built["filter_program"]["digest"], "sha256:" + hashlib.sha256(packed).hexdigest())
+
+    def test_a_process_with_no_filter_loaded_names_no_program(self):
+        self.assertIsNone(wall_linux.filter_program_in_force())
+
+    def test_the_proven_fixtures_name_the_shipped_program_of_their_machine(self):
+        for name in ("h01-a-proven-wall.json", "h02-a-proven-wall-on-aarch64.json"):
+            fixture = json.loads((SCHEMA.parent / "fixtures" / "good" / "wall.v1" / name).read_text(encoding="utf-8"))
+            with self.subTest(fixture=name):
+                built = wall_linux.build_filter(fixture["arch"], fixture["landlock_abi"], shared_wait=fixture["shared_wait"])
+                self.assertEqual(fixture["filter_program"], built["filter_program"])
+
+    def test_one_instruction_changed_changes_the_digest(self):
+        program = wall_linux.build_filter("x86_64", 3)["program"]
+        digest = wall_linux._program_record(wall_linux._program_bytes(program))["digest"]
+        for index in (0, len(program) // 2, len(program) - 1):
+            code, jt, jf, k = program[index]
+            for changed in ((code, jt, jf, k ^ 1), (code, jt ^ 1, jf, k), (code ^ 1, jt, jf, k)):
+                other = list(program)
+                other[index] = changed
+                with self.subTest(index=index, changed=changed):
+                    self.assertNotEqual(wall_linux._program_record(wall_linux._program_bytes(other))["digest"], digest)
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class TheWallNamesTheProgramItHandedTheKernelTests(unittest.TestCase):
+
+    def test_the_wall_names_the_digest_of_the_program_its_kernel_was_handed(self):
+        seen = {}
+        for choice in ("keep", "refuse"):
+            result = _choice_child(choice)
+            expected = wall_linux.build_filter(wall_linux._arch(), result["record"]["landlock_abi"], shared_wait=choice)
+            self.assertEqual(result["in_force"], expected["filter_program"], choice)
+            self.assertEqual(result["record"]["filter_program"], expected["filter_program"], "the record names it")
+            self.assertEqual(result["record"]["shared_wait"], choice, "the record names the choice")
+            self.assertEqual(result["handed"], [expected["filter_program"]["digest"]],
+                             "the digest is that of the bytes at the address the seccomp call handed the kernel")
+            seen[choice] = result["in_force"]["digest"]
+        self.assertNotEqual(seen["keep"], seen["refuse"], "a record that names a fixed digest names no program")
 
 
 WORKLOAD_CHILD = r'''

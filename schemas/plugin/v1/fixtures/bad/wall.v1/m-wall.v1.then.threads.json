@@ -53,7 +53,6 @@
     "change_times": "the filter refuses every call that changes a file's times, by path and by descriptor; the probe tries one call of the filter's list of changes to a file's attributes, a change of mode (metadata_change), and not this one",
     "change_extended_attributes": "the filter refuses every call that sets or removes a file's extended attributes, by path and by descriptor; the probe tries one call of the filter's list of changes to a file's attributes, a change of mode (metadata_change), and not this one",
     "write_through_open_descriptor": "Landlock checks a file when it is opened, so a file opened for writing before the wall can still be written through; the probe writes through none, and names each such file it finds open (descriptors_open_for_write), which a proven record holds empty",
-    "writable_memory_map": "a file mapped shared and writable before the wall can still be written through the map; the list of the process's maps (/proc/self/maps) is outside what the wall lets the host read, and no other call lists them, so the probe cannot look for one",
     "write_beneath_other_folder": "the probe tries every kind in one folder only: a rule that granted write rights beneath another folder would not show here; apply_wall adds rules with read and execute rights only"
   },
   "held_objects": {
@@ -84,6 +83,12 @@
     "process_times": "a process started before the wall and no longer this one's child reads this process's times and state in /proc, which change as this process runs or sleeps: a channel out that no call of this process needs and no list of the kernel names (one run on a test host passed 16 of 16 bits at 20 bits a second: a measurement, not a bound)",
     "page_cache_residency": "any other process on the same machine that maps a file this one can read learns from the kernel's page cache which of its pages this process brought into memory: a channel out through reading alone, which no row of the allow list shuts (one run on a test host passed 64 of 64 bits in 0.4 seconds on the free-threaded interpreter: a measurement, not a bound)",
     "what_the_process_shows": "a process started before the wall and no longer this one's child is not seen by the probe: it can read this process's command line, which lives in this process's own memory; the host must start no process before the wall"
+  },
+  "shared_wait": "keep",
+  "filter_program": {
+    "algorithm": "sha256",
+    "digest": "sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4",
+    "instructions": 405
   },
   "landlock_abi": 3,
   "landlock_scopes": [],

@@ -1,11 +1,16 @@
 {
   "threads": 1,
-  "descriptors_open_for_write": [],
+  "descriptors_open_for_write": [
+    {
+      "descriptor": 5,
+      "kind": "regular_file"
+    }
+  ],
   "memory_maps_open_for_write": [],
   "descriptors_seen_by": "kernel_list_after_wall",
   "descriptors_unaccounted": [
     {
-      "kind": "pipe"
+      "kind": "regular_file"
     }
   ],
   "reads_outside": true,

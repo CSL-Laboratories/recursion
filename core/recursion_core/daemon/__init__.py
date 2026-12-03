@@ -1083,10 +1083,16 @@ def read_held_cgroup(parent_fd, name, identity):
     The leaf ``name`` is opened relative to ``parent_fd``. Its ``cgroup.procs``, its
     ``cgroup.events`` and each child directory are opened relative to their own directory's
     descriptor, each with ``O_NOFOLLOW``, so a path changed after the parent was opened is
-    not read. Returns ``(pids, populated)`` for the leaf and its descendants, ``'absent'``
-    when the held parent no longer holds ``name``, or None when the read cannot be made: a
-    link, a leaf that is not ``identity`` ``(st_dev, st_ino)``, a read error, a cycle, or a
-    tree past the walk bounds.
+    not read. The walk is depth first and opens a child directory only when it descends
+    into it. Each level it stands in keeps one descriptor and the names it has not visited
+    yet, so at most ``CGROUP_WALK_MAX_DEPTH + 1`` of its directory descriptors are open at
+    once, however many child directories a level holds, and one more only while a level's
+    file is read. Both walk bounds are checked before a child is opened, and every
+    descriptor the walk opened is shut before it answers.
+    Returns ``(pids, populated)`` for the leaf and its descendants, ``'absent'`` when the
+    held parent no longer holds ``name``, or None when the read cannot be made: a link, a
+    leaf that is not ``identity`` ``(st_dev, st_ino)``, a read error, a cycle, or a tree
+    past the walk bounds.
     """
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     directory_flag = getattr(os, 'O_DIRECTORY', 0)
@@ -1094,58 +1100,72 @@ def read_held_cgroup(parent_fd, name, identity):
         return None
     flags = os.O_RDONLY | directory_flag | nofollow | getattr(os, 'O_CLOEXEC', 0)
     try:
-        leaf = os.open(name, flags, dir_fd=parent_fd)
+        entered = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         return 'absent' if exc.errno == errno.ENOENT else None
     except (ValueError, TypeError, NotImplementedError):
         return None
-    stack = [(leaf, 0)]
+    # One frame per level the walk stands in: its descriptor, its depth, and the names of
+    # the level not visited yet. ``entered`` is a directory opened but not yet read.
+    frames = []
+    depth = 0
     seen = set()
     nodes = 0
     pids = []
     populated = False
     try:
-        info = os.fstat(leaf)
+        info = os.fstat(entered)
         if (info.st_dev, info.st_ino) != identity:
             return None
-        while stack:
-            fd, depth = stack.pop()
-            try:
+        while True:
+            if entered is not None:
                 nodes += 1
                 if depth > CGROUP_WALK_MAX_DEPTH or nodes > CGROUP_WALK_MAX_NODES:
                     return None
-                current = os.fstat(fd)
+                current = os.fstat(entered)
                 ident = (current.st_dev, current.st_ino)
                 if not stat.S_ISDIR(current.st_mode) or ident in seen:
                     return None
                 seen.add(ident)
-                for token in _read_held_file(fd, 'cgroup.procs').split():
+                for token in _read_held_file(entered, 'cgroup.procs').split():
                     if not token.isdigit():
                         return None
                     pids.append(int(token))
-                events = _read_held_file(fd, 'cgroup.events')
+                events = _read_held_file(entered, 'cgroup.events')
                 fields = dict(line.split() for line in events.splitlines() if line.strip())
                 if fields.get('populated') not in (None, '0', '1'):
                     return None
                 populated = populated or fields.get('populated') == '1'
-                for entry in os.listdir(fd):
-                    try:
-                        child = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-                    except OSError as exc:
-                        if exc.errno in (errno.ENOENT, errno.ESRCH):
-                            continue
-                        return None
-                    if stat.S_ISLNK(child.st_mode):
-                        return None
-                    if stat.S_ISDIR(child.st_mode):
-                        stack.append((os.open(entry, flags, dir_fd=fd), depth + 1))
-            finally:
+                frames.append((entered, depth, os.listdir(entered)))
+                entered = None
+            if not frames:
+                return pids, populated
+            fd, level, names = frames[-1]
+            if not names:
+                frames.pop()
                 os.close(fd)
-        return pids, populated
+                continue
+            entry = names.pop()
+            try:
+                child = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                return None
+            if stat.S_ISLNK(child.st_mode):
+                return None
+            if not stat.S_ISDIR(child.st_mode):
+                continue
+            if level + 1 > CGROUP_WALK_MAX_DEPTH or nodes + 1 > CGROUP_WALK_MAX_NODES:
+                return None
+            depth = level + 1
+            entered = os.open(entry, flags, dir_fd=fd)
     except (OSError, ValueError, TypeError, NotImplementedError):
         return None
     finally:
-        for fd, _ in stack:
+        if entered is not None:
+            os.close(entered)
+        for fd, _, _ in frames:
             os.close(fd)
 
 

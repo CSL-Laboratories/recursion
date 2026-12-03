@@ -11,8 +11,14 @@ break:
   disk may differ from them only in line endings, which a Windows checkout changes; anywhere else
   the file on disk is held byte for byte. In a checkout where git cannot be run at all the disk is
   read alone, as outside one; a git that does not answer within GIT_TIMEOUT seconds is named.
-- NOTICE is NOTICE_TEXT, up to line endings: its copyright line names HOLDER, the holder Lucas
-  named, and no other name, address or line is added.
+- NOTICE is NOTICE_TEXT, up to line endings: its copyright line is COPYRIGHT, and no other name,
+  address or line is added.
+- Wherever the four files state a copyright holder, comments and code blocks included, they state
+  the one COPYRIGHT names (HOLDER): a line that starts `Copyright <year>` or `Copyright (c)` or `©`
+  is COPYRIGHT word for word, to its end or to the `-->` that ends its comment, and `copyright holder
+  is` or `copyright holders are` is followed, its words read over line ends, by HOLDER and a full
+  stop. COPYRIGHT is the one place the line is written: NOTICE_TEXT, SIGN_OFF, these checks and the
+  tests read it from there.
 - CONTRIBUTING.md has one sign-off section, its heading a line of its own outside HTML comments
   and fenced code blocks, held word for word up to line endings (SIGN_OFF). What the rest of the
   file says is not judged.
@@ -101,11 +107,13 @@ GIT_TIMEOUT = 60  # seconds for one git call
 # bytes ship as /usr/share/common-licenses/Apache-2.0 on Ubuntu 24.04.
 APACHE_2_0_SHA256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
 
-# The copyright holder, in the words Lucas named it on Nov 18, 2026 (counsel item K13). NOTICE holds
-# its line exactly, and a test holds that line word for word.
-HOLDER = "The Recursion Developers"
+# The copyright line, written in this one place. NOTICE_TEXT, SIGN_OFF, holder_problems() and the
+# tests read it from here; a test holds that no other string of this file holds the holder's words. A new
+# holder is one edit of this line and of the files that state it, which the checks then name.
+COPYRIGHT = "Copyright 2026 CSL Laboratories and Contributors"
+HOLDER = re.fullmatch(r"Copyright [0-9]{4} (\S.*\S)", COPYRIGHT).group(1)  # the holder that line names
 NOTICE_TEXT = ("Recursion\n"
-               f"Copyright 2026 {HOLDER}\n"
+               f"{COPYRIGHT}\n"
                "\n"
                'Licensed under the Apache License, Version 2.0 (the "License"); you may not use\n'
                "the files in this repository except in compliance with the License. A copy of\n"
@@ -116,8 +124,7 @@ SIGN_OFF = """
 <!-- tools/release/licence_checks.py holds this section word for word (SIGN_OFF): change both together. -->
 
 Recursion is licensed under the Apache License 2.0 (`LICENSE`, `NOTICE`); its
-copyright holder is The Recursion Developers.
-From the commit that applies the licence on,
+""" + f"copyright holder is {HOLDER}.\n" + """From the commit that applies the licence on,
 every commit must carry a sign-off line naming the person who submits it:
 
 ```text
@@ -171,6 +178,10 @@ BREAK = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}|(?:_[ \t]*){3,}|(?:\*[ \t]*){3,}|=
 INLINE = re.compile(r"\\[!-/:-@\[-`{-~]|`+|<!--")  # in a paragraph: an escape, a code span's run, a comment
 SEEN = ("shown", "code", "raw", "indented")  # the kinds of piece a reader sees (see _pieces)
 PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")  # ASCII punctuation, which a backslash may escape
+# Where a file states a copyright: a copyright line, and a sentence that names the holder (its words may run
+# over line ends). Read in any case, so that a holder written in other case is named, not missed.
+COPYRIGHT_LINE = re.compile(r"(?:\bcopyright\s*(?:\(c\)|©)?\s*[0-9]{4}|©\s*[0-9]{4})", re.I)
+HOLDER_STATEMENT = re.compile(r"\bcopyright\s+(?:holder\s+is|holders\s+are)\s+", re.I)
 
 def _read(root: Path, rel: str, found: list[str]) -> bytes | None:
     path = root / rel
@@ -926,9 +937,41 @@ def security_problems(root: Path) -> list[str]:
     return found
 
 
+def holder_problems(root: Path) -> list[str]:
+    """Every statement of a copyright holder in the four files, as written (comments and code blocks
+    included, since they are committed too): each copyright line is COPYRIGHT word for word, up to the
+    end of its line or the `-->` that ends its comment, and each sentence that names the holder names
+    HOLDER and ends there. A file that cannot be read is named by its own check, not here."""
+    found: list[str] = []
+    for rel in FILES:
+        data = _read(root, rel, [])
+        if data is None:
+            continue
+        text = _text(data)
+        for mark in COPYRIGHT_LINE.finditer(text):
+            # Its line, read no further than COPYRIGHT and a little room: a longer line is not COPYRIGHT,
+            # and the work stays in step with the file's size.
+            limit = mark.start() + len(COPYRIGHT) + 64
+            end = text.find("\n", mark.start(), limit)
+            rest = text[mark.start():len(text) if end < 0 else end].rstrip(" \t")
+            if rest.endswith("-->"):
+                rest = rest[:-3].rstrip(" \t")
+            if rest != COPYRIGHT or (end < 0 and limit < len(text)):
+                line = text.count("\n", 0, mark.start()) + 1
+                found.append(f"{rel} has a copyright line that is not COPYRIGHT (line {line})")
+        for mark in HOLDER_STATEMENT.finditer(text):
+            window = text[mark.end():mark.end() + 4 * len(HOLDER) + 64]  # the holder's words, up to its full stop
+            stop = window.find(".")
+            if stop < 0 or " ".join(window[:stop].split()) != HOLDER:
+                line = text.count("\n", 0, mark.start()) + 1
+                found.append(f"{rel} names a copyright holder that is not HOLDER (line {line})")
+    return found
+
+
 def problems(root: Path | str) -> list[str]:
     root = Path(root)
-    return license_problems(root) + notice_problems(root) + contributing_problems(root) + security_problems(root)
+    return (license_problems(root) + notice_problems(root) + contributing_problems(root) + security_problems(root)
+            + holder_problems(root))
 
 
 class LicenceTests(unittest.TestCase):
@@ -941,11 +984,24 @@ class LicenceTests(unittest.TestCase):
         self.assertEqual(notice_problems(ROOT), [])
 
     def test_notice_holds_the_holder_line_lucas_named(self) -> None:
-        """Lucas named the copyright holder on Nov 18, 2026, in these words: NOTICE_TEXT and the
-        committed NOTICE each hold the line exactly."""
-        line = "Copyright 2026 The Recursion Developers"
-        self.assertEqual(NOTICE_TEXT.splitlines()[1], line)
-        self.assertEqual(_text((ROOT / "NOTICE").read_bytes()).splitlines()[1:2], [line])
+        """NOTICE_TEXT and the committed NOTICE each hold COPYRIGHT exactly, as their second line."""
+        self.assertEqual(NOTICE_TEXT.splitlines()[1], COPYRIGHT)
+        self.assertEqual(_text((ROOT / "NOTICE").read_bytes()).splitlines()[1:2], [COPYRIGHT])
+
+    def test_the_committed_files_state_the_one_holder(self) -> None:
+        """Wherever the committed files state a copyright holder, it is the one COPYRIGHT names."""
+        self.assertEqual(holder_problems(ROOT), [])
+
+    def test_the_copyright_line_is_written_in_one_place(self) -> None:
+        """Of this file's strings, only COPYRIGHT's holds the holder's words: every other use of the
+        line or of the holder reads it from there."""
+        tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+        holding = [node.lineno for node in ast.walk(tree)
+                   if isinstance(node, ast.Constant) and isinstance(node.value, str) and HOLDER in node.value]
+        assigned = [node.value.lineno for node in tree.body if isinstance(node, ast.Assign)
+                    and [getattr(t, "id", None) for t in node.targets] == ["COPYRIGHT"]]
+        self.assertEqual(len(assigned), 1, "COPYRIGHT is not assigned once at the top of the file")
+        self.assertEqual(holding, assigned)
 
     def test_contributing_states_the_sign_off_rule(self) -> None:
         self.assertEqual(contributing_problems(ROOT), [])
@@ -1224,15 +1280,48 @@ class BrokenRuleTests(unittest.TestCase):
                 (self.root / "NOTICE").write_bytes(saved)
 
     def test_notice_without_the_holder_line_lucas_named_is_named(self) -> None:
-        line = "Copyright 2026 The Recursion Developers\n"
-        for new in ("", "Copyright 2026\n", "Copyright 2026 The Recursion Developers, Jane Doe\n",
-                    "Copyright 2025 The Recursion Developers\n", "Copyright 2026 the Recursion Developers\n",
-                    "Copyright 2026 The Recursion Developers \n"):
+        line, year = COPYRIGHT + "\n", COPYRIGHT.split()[1]
+        for new in ("", f"Copyright {year}\n", f"{COPYRIGHT}, Jane Doe\n",
+                    COPYRIGHT.replace(year, str(int(year) - 1)) + "\n",
+                    COPYRIGHT.replace(HOLDER, HOLDER[0].swapcase() + HOLDER[1:]) + "\n",
+                    f"{COPYRIGHT} \n"):
             with self.subTest(new=new):
                 saved = (self.root / "NOTICE").read_bytes()
                 self.edit("NOTICE", line, new)
                 self.assertNamed(r"^NOTICE is not NOTICE_TEXT \(from line 2\)")
                 (self.root / "NOTICE").write_bytes(saved)
+
+    def test_a_holder_stated_anywhere_is_the_one_copyright_names(self) -> None:
+        year = COPYRIGHT.split()[1]
+        other = self.other("Jane Doe", HOLDER)
+        line_problem, holder_problem = "has a copyright line that is not COPYRIGHT", "names a copyright holder that is not HOLDER"
+        for rel in FILES:
+            for added, named in ((f"Copyright {year} {other}", line_problem),
+                                 (f"<!-- Copyright {year} {other} -->", line_problem),
+                                 (f"```text\nCopyright {year} {other}\n```", line_problem),
+                                 (f"{COPYRIGHT}, {other}", line_problem),
+                                 (f"{COPYRIGHT} and {other}", line_problem),
+                                 (COPYRIGHT.replace("Copyright", "copyright"), line_problem),
+                                 (COPYRIGHT.replace(year, str(int(year) + 1)), line_problem),
+                                 (COPYRIGHT.replace(year, f"© {year}"), line_problem),
+                                 (COPYRIGHT.replace(year, f"(c) {year}"), line_problem),
+                                 (f"© {year} {HOLDER}", line_problem),
+                                 (f"Its copyright holder is {other}.", holder_problem),
+                                 (f"Its Copyright Holder is {HOLDER.upper()}.", holder_problem),
+                                 (f"Its copyright holders are {HOLDER} and\n{other}.", holder_problem),
+                                 (f"<!-- its copyright holder is {other} -->", holder_problem)):
+                with self.subTest(rel=rel, added=added):
+                    saved = (self.root / rel).read_bytes()
+                    self.wrap(rel, "", "\n" + added + "\n")
+                    self.assertNamed(rf"^{re.escape(rel)} {named} \(line [0-9]+\)$")
+                    (self.root / rel).write_bytes(saved)
+        for added in (COPYRIGHT, f"<!-- {COPYRIGHT} -->", f"Its copyright holder is {HOLDER}.",
+                      f"Its copyright\nholders are {HOLDER}."):
+            with self.subTest(added=added):
+                saved = (self.root / "SECURITY.md").read_bytes()
+                self.wrap("SECURITY.md", "", "\n" + added + "\n")
+                self.assertEqual([p for p in self.found() if "copyright" in p], [])
+                (self.root / "SECURITY.md").write_bytes(saved)
 
     def test_notice_that_is_not_utf_8_is_named(self) -> None:
         (self.root / "NOTICE").write_bytes(b"Recursion\n\xff\xfe\n")
@@ -2139,9 +2228,11 @@ class BrokenRuleTests(unittest.TestCase):
                 self.assertEqual(self.named_in(source, "CONTACT", value, "x@example.invalid"),
                                  "HOLDER = 'h'\nCONTACT = 'x@example.invalid'  # named\nOTHER = 1\n")
 
-    def name_and_rerun(self, constant: str, old: str, rel: str, new: str) -> None:
-        """Make the two edits that name `constant` `new`, in it and in `rel`, in a copy of the four files
-        and of this file, and run that copy's tests as a child: they must pass."""
+    def name_and_rerun(self, constant: str, old: str, rel: str, new: str,
+                       edits: tuple[tuple[str, str, str], ...] | None = None) -> None:
+        """Make the two edits that name `constant` `new`, in it and in `rel` (or, given `edits`, each
+        (file, old, new) of them), in a copy of the four files and of this file, and run that copy's tests
+        as a child: they must pass."""
         if os.environ.get("LICENCE_CHECKS_CHILD"):
             self.skipTest("this is that run")
         source = Path(__file__).read_text(encoding="utf-8")
@@ -2151,19 +2242,29 @@ class BrokenRuleTests(unittest.TestCase):
         (tree / "tools/release").mkdir(parents=True)
         (tree / "tools/release/licence_checks.py").write_text(self.named_in(source, constant, old, new),
                                                               encoding="utf-8", newline="\n")
-        text = (tree / rel).read_text(encoding="utf-8")
-        self.assertIn(old, text)
-        (tree / rel).write_text(text.replace(old, new), encoding="utf-8", newline="\n")
+        for name, was, now in edits if edits is not None else ((rel, old, new),):
+            text = (tree / name).read_text(encoding="utf-8")
+            self.assertIn(was, text)
+            (tree / name).write_text(text.replace(was, now), encoding="utf-8", newline="\n")
         flags = [f"-X{k}" if v is True else f"-X{k}={v}" for k, v in sys._xoptions.items()]
         run = subprocess.run([sys.executable, *flags, "-B", str(tree / "tools/release/licence_checks.py")],
                              cwd=tree, capture_output=True, text=True, timeout=600,
                              env={**os.environ, "LICENCE_CHECKS_CHILD": "1"})
         self.assertEqual(run.returncode, 0, run.stderr[-3000:])
 
+    def test_a_new_holder_is_one_edit_of_copyright_and_of_its_files(self) -> None:
+        """A new copyright line is one edit of COPYRIGHT and of NOTICE and CONTRIBUTING.md, which state
+        it: this file's tests run again, as a child, on a copy so edited, and pass."""
+        holder = self.other(" ".join(("Jane", "Doe", "Holdings")), HOLDER)
+        line = COPYRIGHT.replace(HOLDER, holder)
+        self.name_and_rerun("COPYRIGHT", COPYRIGHT, "NOTICE", line,
+                            edits=(("NOTICE", COPYRIGHT, line),
+                                   ("CONTRIBUTING.md", f"holder is {HOLDER}.", f"holder is {holder}.")))
+
     def test_approved_contact_two_edits_keep_suite_green(self) -> None:
         """Naming the contact (CONTACT and SECURITY.md), as the comment above it says, keeps this
         file's tests green: they run again, as a child, on a copy of the four files and of this file
-        with the two edits made. The holder is named and held word for word, so it is not renamed here."""
+        with the two edits made."""
         for constant, old, rel, new in (("CONTACT", CONTACT, "SECURITY.md", self.other("security@example.invalid")),):
             with self.subTest(constant=constant):
                 self.name_and_rerun(constant, old, rel, new)

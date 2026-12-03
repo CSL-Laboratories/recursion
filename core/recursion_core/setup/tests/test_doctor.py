@@ -2,7 +2,9 @@
 
 The report is the object at ``methods.v1.json#/$defs/doctor_report``. A probe that raises,
 or that names a state outside ok, warn, fail and unknown, is reported unknown. Unknown is
-never turned into ok. Nothing in a run opens a path ``deny.py`` names.
+never turned into ok. Nothing in a run opens a path ``deny.py`` names. Checking a report against
+its schema resolves every reference from the schema files the repository ships: no URL is opened
+and no socket is made for it.
 """
 
 from __future__ import annotations
@@ -17,6 +19,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+try:
+    import jsonschema  # hosted CI installs it; the free-threaded interpreter has none
+except ImportError:
+    jsonschema = None
 
 REPO = Path(__file__).resolve().parents[4]
 SCHEMA_DIR = REPO / "schemas" / "control" / "v1"
@@ -80,18 +87,29 @@ def _plain_report(report):
             raise AssertionError("mend field")
 
 
+def _registry():
+    """Every schema file under ``SCHEMA_DIR``, by its ``$id``. The registry has no retrieve function: a
+    reference to anything else is refused, and nothing is opened to resolve it."""
+
+    from referencing import Registry, Resource
+    from referencing.jsonschema import DRAFT202012
+
+    resources = []
+    for path in sorted(SCHEMA_DIR.glob("*.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if "$id" in doc:
+            resources.append((doc["$id"], Resource(contents=doc, specification=DRAFT202012)))
+    return Registry().with_resources(resources)
+
+
 def _validate(report):
     _plain_report(report)
-    try:
-        import jsonschema
-    except ImportError:
+    if jsonschema is None:
         return  # free-threaded 3.14 does not install jsonschema; the plain check above is what runs there
-    import warnings
     methods = json.loads(METHODS_PATH.read_text(encoding="utf-8"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        resolver = jsonschema.RefResolver(base_uri=METHODS_PATH.as_uri(), referrer=methods)
-        jsonschema.validate(instance=report, schema=methods["$defs"]["doctor_report"], resolver=resolver)
+    jsonschema.Draft202012Validator.check_schema(methods["$defs"]["doctor_report"])
+    root = {"$ref": f"{methods['$id']}#/$defs/doctor_report"}
+    jsonschema.Draft202012Validator(root, registry=_registry()).validate(report)
 
 
 def _body(state, detail, fix=None, subject=None):
@@ -263,6 +281,62 @@ class DoctorReportTests(unittest.TestCase):
             socket = _check(report, "daemon.socket")
             self.assertIn(socket["state"], ("fail", "unknown"))
             self.assertNotEqual(socket["state"], "ok")
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed: no schema reference is resolved here")
+    def test_checking_a_report_against_its_schema_opens_no_url_and_no_socket(self):
+        import recursion_core.setup.doctor as doctor
+
+        report = doctor.run(_fake())
+        error = None
+        with _no_opener() as calls:
+            try:
+                _validate(report)
+            except Exception as exc:  # reported below, after the calls
+                error = f"{type(exc).__name__}: {exc}"
+        self.assertEqual(calls, [])
+        self.assertIsNone(error)
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed: no schema reference is resolved here")
+    def test_a_reference_outside_the_shipped_schema_files_is_refused_and_opens_nothing(self):
+        import recursion_core.setup.doctor as doctor
+
+        report = doctor.run(_fake())
+        shipped = json.dumps("common.v1.json#/$defs/timestamp")
+        elsewhere = json.dumps("https://schemas.example.invalid/common.v1.json#/$defs/timestamp")
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for path in SCHEMA_DIR.glob("*.json"):
+                (folder / path.name).write_bytes(path.read_bytes())
+            text = json.dumps(json.loads((folder / "methods.v1.json").read_text(encoding="utf-8")))
+            self.assertIn(shipped, text)
+            (folder / "methods.v1.json").write_text(text.replace(shipped, elsewhere), encoding="utf-8")
+            moved = {"SCHEMA_DIR": folder, "METHODS_PATH": folder / "methods.v1.json"}
+            with mock.patch.dict(_validate.__globals__, moved), _no_opener() as calls:
+                with self.assertRaises(Exception) as refused:
+                    _validate(report)
+        self.assertEqual(calls, [])
+        self.assertIn("schemas.example.invalid", str(refused.exception))
+
+
+@contextlib.contextmanager
+def _no_opener():
+    """urllib's openers and the socket constructor, each replaced by a stand-in that records the call and raises."""
+
+    import socket
+    import urllib.request
+
+    calls = []
+
+    def refuse(kind):
+        def stand_in(*args, **kwargs):
+            calls.append((kind, [repr(arg)[:120] for arg in args[:2]]))
+            raise OSError(f"{kind} was called while a schema reference was resolved")
+        return stand_in
+
+    with mock.patch.object(urllib.request, "urlopen", refuse("urllib.request.urlopen")), \
+            mock.patch.object(urllib.request.OpenerDirector, "open", refuse("OpenerDirector.open")), \
+            mock.patch.object(socket, "socket", refuse("socket.socket")):
+        yield calls
 
 
 @contextlib.contextmanager

@@ -12,3 +12,7 @@ stop_reserved_connections = 6
 stop_reserved_local = 3
 stop_reserved_per_peer = 2
 stop_reserved_silent_ms = 1500
+
+[accept_risk]
+# Accepted risks end after a day at most.
+longest_hours = 24

@@ -52,6 +52,19 @@
         }
       },
       "additionalProperties": true
+    },
+    "accept_risk": {
+      "type": "object",
+      "description": "The risks a person accepts. A row of this table that lets a risk happen ships off and is never in force in this build: accepting a risk is not available yet, and python -m recursion_core.settings --accept <row> says so; it may be written as its value or as a table with value and until (a time with its offset). This version declares no such row; its one row bounds them.",
+      "properties": {
+        "longest_hours": {
+          "type": "integer",
+          "default": 0,
+          "description": "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one.",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

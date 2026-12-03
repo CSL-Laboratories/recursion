@@ -3,7 +3,7 @@
 Ported from the vault prototype's SchemaTests and VendorIdentityTests (20261107-csl729-routing-config-q45-01,
 section 8.3), with the route contract's engine ids and the catalog the daemon already has (the key store's
 metadata and routes.json's sign-ins) in place of the prototype's fixture catalog. The prototype's table that
-kept every subscription on its own vendor's engines is not ported (it predates Lucas's Nov 8 answer); only
+kept every subscription on its own vendor's engines is not ported (it predates the owner's 2026-11-08 answer); only
 the Claude rule is kept, and ``test_engine_vendor_compatibility`` checks exactly that.
 """
 
@@ -388,7 +388,7 @@ class VendorIdentityTests(unittest.TestCase):
         for eng in ("codex", "pi", "hermes", "opencode"):
             self.assertRefused("claude_subscription_outside_claude_code", lambda c, e=eng: c["logins"][0]["engines"].append(e))
         # ... and the prototype's table keeping every other subscription on its own vendor's engines is gone
-        # (Lucas, Nov 8: a subscription may run through another harness's sign-in; subscription_routes
+        # (the owner, 2026-11-08: a subscription may run through another harness's sign-in; subscription_routes
         # decides which). An OpenAI subscription bound to Codex and to OpenCode loads.
         routes = copy.deepcopy(ROUTES)
         routes["opencode"]["route"]["connection"] = {"kind": "subscription", "id": "chatgpt-main"}
@@ -451,6 +451,36 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(rc.ConfigError) as cm:
             rc.catalog(_with_connection(ROUTES, "codex", {"kind": "subscription", "id": "claude-main"}), KEYS)
         self.assertEqual(cm.exception.code, "catalog_conflict")
+
+
+class _NoGeteuid:
+    """``os`` as a platform without an owner check (Windows) shows it to the reader: no ``geteuid``."""
+
+    def __getattr__(self, name):
+        if name == "geteuid":
+            raise AttributeError(name)
+        return getattr(os, name)
+
+
+class NoOwnerCheckTests(unittest.TestCase):
+    """Where the platform gives no owner check (no ``os.geteuid``: Windows), a routing file that is present is
+    refused as unreadable before it is opened or parsed, whatever it holds. So the reader's own rules (its owner,
+    a present null, a member named twice) cannot change an answer there, and the mutants of those rules are judged
+    only where the check exists (test_mutants, NEEDS_OWNER_CHECK). This runs on every platform."""
+
+    def test_without_an_owner_check_a_present_file_is_refused_before_it_is_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "routing.json"
+            for content in ("null", json.dumps(CONFIG), '{"version": 1, "version": 1}'):
+                path.write_text(content, encoding="utf-8")
+                no_uid = _NoGeteuid()
+                with self.subTest(content=content[:20]), mock.patch.object(rc, "os", no_uid), \
+                        mock.patch.object(no_uid, "open", side_effect=AssertionError("opened"), create=True) as opened, \
+                        mock.patch.object(rc.json, "loads", side_effect=AssertionError("parsed")) as parsed:
+                    with self.assertRaises(rc.RoutingUnreadable):
+                        rc.read_routing_file(path)
+                    opened.assert_not_called()  # refused before it is opened (astra r1's later note), and so
+                    parsed.assert_not_called()  # before it is parsed
 
 
 @unittest.skipUnless(POSIX_OWNER, "the routing file's owner check needs a POSIX uid")

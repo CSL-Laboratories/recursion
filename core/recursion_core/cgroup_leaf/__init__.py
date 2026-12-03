@@ -23,6 +23,7 @@ engine linger plus an operator leaf is not containment (the owner, 2026-11-07, o
 """
 from __future__ import annotations
 
+import contextvars
 import logging
 import math
 import os
@@ -54,6 +55,20 @@ except BaseException as exc:
     os.write(err, repr(exc).encode()[:4000] or b'?')
     os._exit(127)
 '''
+
+
+# The leaf a launch's make_leaf created, in a record that launch() sets for the thread that runs make_leaf.
+# It is a context variable, not an attribute of the filesystem object, so two launches on one object never
+# read or erase each other's. make_leaf records on the thread that calls it: a make_leaf that hands its mkdir
+# to another thread may write into another launch's record or into none.
+_LEAF_MADE = contextvars.ContextVar('cgroup_leaf_made')
+
+
+def _record_made(leaf):
+    """make_leaf calls this right after its mkdir: the leaf goes into the record of the launch running it."""
+    made = _LEAF_MADE.get(None)
+    if made is not None:
+        made.append(leaf)
 
 
 class LaunchError(RuntimeError):
@@ -124,6 +139,7 @@ class Cgroup2:
 
     def make_leaf(self, leaf: Path):
         os.mkdir(leaf, 0o755)  # exclusive: an existing leaf is never reused
+        _record_made(leaf)  # only after mkdir: a raise before it did not create this leaf
 
     def open_procs(self, leaf: Path) -> int:
         return os.open(leaf / 'cgroup.procs', os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -197,16 +213,54 @@ class DelegatedRoot:
             raise ValueError('Empty launch')
         leaf = self.leaf(name)
         kill_timeout = _kill_timeout(kill_timeout)  # before the leaf exists
-        self.fs.make_leaf(leaf)
-        if leaf.is_symlink() or os.lstat(leaf).st_uid != os.getuid():
-            raise PermissionError('Leaf is not an operator-owned directory')
-        run = LeafRun(self.fs, leaf, kill_timeout)
+        existed = os.path.lexists(leaf)
+        made = []  # this call's own record of the leaf its make_leaf created
+        try:
+            token = _LEAF_MADE.set(made)
+            try:
+                self.fs.make_leaf(leaf)
+            finally:
+                _LEAF_MADE.reset(token)
+            # An interrupt after mkdir, while the ownership check or LeafRun() runs,
+            # still has to drop a leaf this call created.
+            if leaf.is_symlink() or os.lstat(leaf).st_uid != os.getuid():
+                raise PermissionError('Leaf is not an operator-owned directory')
+            run = LeafRun(self.fs, leaf, kill_timeout)
+        except BaseException as exc:
+            # make_leaf can create the directory and then be interrupted, before spawn.
+            # Drop only a directory this call created. An OSError from removal is noted on exc.
+            # An interrupt during removal propagates, with exc as its cause.
+            self._drop_leaf_this_call_created(leaf, existed, made, exc)
+            raise
         try:
             run._spawn(list(argv), env, cwd, stdin, stdout, stderr, start_timeout)
         except BaseException as exc:
             run._cleanup_after(exc)
             raise
         return run
+
+    def _drop_leaf_this_call_created(self, leaf, existed, made, exc):
+        """Remove a leaf this call's mkdir recorded.
+
+        An interrupt during removal propagates, with ``exc`` as its cause. Any other
+        removal failure is noted on ``exc`` and does not take its place.
+        """
+        if isinstance(exc, FileExistsError) or not os.path.lexists(leaf):
+            return
+        # Sampled before make_leaf. A leaf that was already there is not this call's,
+        # even when this call's record names it.
+        if existed:
+            return
+        # Recorded only after this call's own mkdir, in a record no other launch writes.
+        # An interrupt before that leaves another creator's leaf in place.
+        if leaf not in made:
+            return
+        try:
+            self.fs.remove(leaf)
+        except (KeyboardInterrupt, SystemExit) as cleanup:
+            raise cleanup from exc
+        except BaseException as cleanup:
+            exc.add_note(f'leaf removal raised: {cleanup!r}')
 
     def adopt(self, name, kill_timeout=5.0):
         """Re-adopt a registered leaf after a restart: a handle that can kill it later.

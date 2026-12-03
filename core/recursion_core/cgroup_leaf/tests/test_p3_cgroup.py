@@ -5,9 +5,13 @@ cells use a fake filesystem; one cell also starts a real short-lived child.
 """
 import os
 from pathlib import Path
+import platform
 import signal
+import stat
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -268,72 +272,171 @@ class MkdirInterruptTests(unittest.TestCase):
         self.assertTrue((self.root_path / 'run-cancel').is_dir())
 
 
-class PipeFilesystem:
-    """Fake leaf used only to collect one real child and its PIPE streams."""
+def _kill_escapee(pidfile):
+    """End the session-escaped stand-in a test started, and nothing else."""
+    try:
+        pid = int(Path(pidfile).read_text().strip())
+        if b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes():
+            os.kill(pid, signal.SIGKILL)
+    except (OSError, ValueError):
+        pass
 
-    def __init__(self, mount, root):
-        self.mount = mount
-        self.root = root
 
-    def make_leaf(self, leaf):
-        leaf.mkdir()
-        (leaf / 'cgroup.procs').touch()
+# Syscall numbers, to see that a helper thread really waits inside read() or write() on a descriptor.
+SYSCALLS = {'x86_64': {'read': 0, 'write': 1}, 'aarch64': {'read': 63, 'write': 64}}
 
-    def open_procs(self, leaf):
-        return os.open(leaf / 'cgroup.procs', os.O_WRONLY)
 
-    def member(self, pid):
-        return self.root / 'run-pipes'
-
-    def kill(self, leaf):
-        text = (leaf / 'cgroup.procs').read_text()
-        if text.strip():
-            try:
-                os.killpg(int(text), signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-
-    def populated(self, leaf):
-        text = (leaf / 'cgroup.procs').read_text()
-        return bool(text.strip()) and _proc_state(int(text)) not in (None, 'Z', 'X')
-
-    def remove(self, leaf):
-        (leaf / 'cgroup.procs').unlink()
-        leaf.rmdir()
+def _pipe_identity(stream):
+    """The descriptor number of a stream and the pipe that number names."""
+    fd = stream.fileno()
+    info = os.fstat(fd)
+    return fd, stat.S_ISFIFO(info.st_mode), info.st_dev, info.st_ino
 
 
 @unittest.skipIf(NOT_LINUX, LINUX_ONLY)
-class LeafDescriptorTests(unittest.TestCase):
-    def test_F08_context_closes_captured_stdio_after_collecting_child(self):
-        temp = tempfile.TemporaryDirectory(prefix='p3-pipe-')
+class EndingARunLeavesCapturedStreamsTests(unittest.TestCase):
+    """Ending a run leaves each captured stream as the caller holds it: open, on the same descriptor number,
+    naming the same pipe. The caller shuts it, or it is shut when the stream object is freed.
+
+    Each end call runs on a helper thread and gets at most BOUND seconds, so an end call that waits on a
+    stream is a failed test. The cleanup ends the stand-in escapee, which lets any waiting thread go."""
+
+    BOUND = 5.0
+    PLAIN = 'exec /bin/sleep 30'
+    ESCAPE_INPUT = 'exec 3<&0; setsid /bin/sleep 30 <&3 3<&- & echo $! > {pidfile}; exec /bin/sleep 30 3<&-'
+    ESCAPE = 'setsid /bin/sleep 30 & echo $! > {pidfile}; exec /bin/sleep 30'
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='p3-end-')
         self.addCleanup(temp.cleanup)
         base = Path(temp.name).resolve()
         mount = base / 'cgroup'
-        root = mount / 'delegated'
-        root.mkdir(parents=True)
-        (root / 'cgroup.procs').touch()
-        (root / 'cgroup.kill').touch()
-        delegated = DelegatedRoot(root, PipeFilesystem(mount, root))
-        holder = {}
+        root_path = mount / 'delegated'
+        root_path.mkdir(parents=True)
+        for name in ('cgroup.procs', 'cgroup.kill'):
+            (root_path / name).touch()
+        self.root = DelegatedRoot(root_path, ProcessGroupFS(mount))
+        self.pidfile = base / 'escapee.pid'
+        self.threads = []
+        self.run = None
+        self.addCleanup(self._end_everything)
 
-        def reap():
-            run = holder.get('run')
-            if run is None or run.proc is None:
+    def _end_everything(self):
+        _kill_escapee(self.pidfile)
+        for thread in self.threads:
+            thread.join(self.BOUND)
+        if self.run is not None and self.run.proc is not None:
+            if self.run.proc.poll() is None:
+                self.run.proc.kill()
+                self.run.proc.wait(self.BOUND)
+            for stream in (self.run.proc.stdin, self.run.proc.stdout, self.run.proc.stderr):
+                try:
+                    if stream is not None:
+                        stream.close()  # the caller's part: ending the run left the streams open
+                except Exception:
+                    pass
+
+    def _launch(self, script, escapee=True, **streams):
+        self.run = self.root.launch('run-end', ['/bin/sh', '-c', script.format(pidfile=self.pidfile)],
+                                    kill_timeout=2.0, **streams)
+        if not escapee:
+            return
+        deadline = time.monotonic() + self.BOUND
+        while time.monotonic() < deadline:
+            if self.pidfile.exists() and self.pidfile.read_text().strip():
                 return
-            if run.proc.poll() is None:
-                run.proc.kill()
-                run.proc.wait(timeout=2)
-            for stream in (run.proc.stdin, run.proc.stdout, run.proc.stderr):
-                if stream is not None:
-                    stream.close()
+            time.sleep(0.01)
+        self.fail('the stand-in escapee never started')
 
-        self.addCleanup(reap)
-        with delegated.launch('run-pipes', ['/bin/sleep', '4'], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as run:
-            holder['run'] = run
-        streams = [run.proc.stdin, run.proc.stdout, run.proc.stderr]
-        self.assertIsNotNone(run.proc.returncode)
-        self.assertTrue(all(stream.closed for stream in streams))
+    def _start(self, target):
+        box = {}
+
+        def body():
+            try:
+                box['value'] = target()
+            except BaseException as exc:
+                box['error'] = exc
+
+        thread = threading.Thread(target=body, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+        return thread, box
+
+    def _wait_in_syscall(self, thread, name, fd):
+        numbers = SYSCALLS.get(platform.machine())
+        if numbers is None:
+            self.skipTest(f'no syscall number table for {platform.machine()}')
+        path = Path(f'/proc/self/task/{thread.native_id}/syscall')
+        deadline = time.monotonic() + self.BOUND
+        while time.monotonic() < deadline:
+            try:
+                fields = path.read_text().split()
+            except OSError:
+                fields = []
+            if len(fields) > 1 and fields[0] == str(numbers[name]) and int(fields[1], 16) == fd:
+                return
+            time.sleep(0.01)
+        self.fail(f'the helper thread never waited in {name}() on descriptor {fd}')
+
+    def _end_within_bound(self):
+        thread, box = self._start(self.run.close)
+        thread.join(self.BOUND)
+        self.assertFalse(thread.is_alive(), f'ending the run still waited on a stream after {self.BOUND} s')
+        self.assertNotIn('error', box)
+        return box['value']
+
+    def _assert_left_as_held(self, streams, before):
+        for stream, seen in zip(streams, before):
+            self.assertFalse(stream.closed, 'ending the run shut a captured stream')
+            self.assertEqual(_pipe_identity(stream), seen, 'the descriptor number no longer names its pipe')
+
+    def test_three_captured_pipes_stay_open_on_their_numbers_after_the_run_ends(self):
+        self._launch(self.PLAIN, escapee=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE)
+        proc = self.run.proc
+        streams = (proc.stdin, proc.stdout, proc.stderr)
+        before = [_pipe_identity(stream) for stream in streams]
+        self.assertTrue(all(seen[1] for seen in before))
+        outcome = self._end_within_bound()
+        self.assertEqual(outcome.state, 'leaf_empty')
+        self.assertIsNotNone(proc.returncode)
+        self._assert_left_as_held(streams, before)
+
+    def test_a_full_input_pipe_that_nobody_reads_does_not_hold_the_end(self):
+        self._launch(self.ESCAPE_INPUT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE)
+        proc = self.run.proc
+        streams = (proc.stdin, proc.stdout, proc.stderr)
+        before = [_pipe_identity(stream) for stream in streams]
+        writer, box = self._start(lambda: (proc.stdin.write(b'x' * 65536), proc.stdin.write(b'y' * 100)))
+        writer.join(self.BOUND)
+        self.assertFalse(writer.is_alive(), 'the stand-in pipe did not take 64 KiB')
+        self.assertNotIn('error', box)
+        outcome = self._end_within_bound()
+        self.assertEqual(outcome.state, 'leaf_empty')
+        self._assert_left_as_held(streams, before)
+
+    def test_a_thread_waiting_in_read_does_not_hold_the_end(self):
+        self._launch(self.ESCAPE, stdout=subprocess.PIPE)
+        stdout = self.run.proc.stdout
+        before = [_pipe_identity(stdout)]
+        reader, _ = self._start(stdout.read)
+        self._wait_in_syscall(reader, 'read', stdout.fileno())
+        outcome = self._end_within_bound()
+        self.assertEqual(outcome.state, 'leaf_empty')
+        self._assert_left_as_held((stdout,), before)
+        self._wait_in_syscall(reader, 'read', before[0][0])  # still waiting, on the same number
+
+    def test_a_thread_waiting_in_write_does_not_hold_the_end(self):
+        self._launch(self.ESCAPE_INPUT, stdin=subprocess.PIPE)
+        stdin = self.run.proc.stdin
+        before = [_pipe_identity(stdin)]
+        writer, _ = self._start(lambda: stdin.write(b'x' * 200000))
+        self._wait_in_syscall(writer, 'write', stdin.fileno())
+        outcome = self._end_within_bound()
+        self.assertEqual(outcome.state, 'leaf_empty')
+        self._assert_left_as_held((stdin,), before)
+        self._wait_in_syscall(writer, 'write', before[0][0])  # still waiting, on the same number
 
 
 if __name__ == '__main__':

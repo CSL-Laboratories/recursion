@@ -372,7 +372,6 @@ class LeafRun:
         with self.lock:
             if self.outcome is None or not self.removed:
                 self.outcome = self._terminate()
-            self._release_captured_stdio()
             return self.outcome
 
     def _terminate(self):
@@ -446,20 +445,6 @@ class LeafRun:
         if state not in ('leaf_empty', 'empty') or errors:
             log.error('leaf %s: %s', self.leaf, outcome)
         return outcome
-
-    def _release_captured_stdio(self):
-        """Shut pipes this launcher opened. Only PIPE is stored on the Popen; a caller's own file is not.
-        A failure here must not replace the outcome already booked by ``_terminate``."""
-        proc = self.proc
-        if proc is None:
-            return
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is None or stream.closed:
-                continue
-            try:
-                stream.close()
-            except Exception:
-                pass
 
     def _close_retrying(self):
         """close(), retried when an interrupt lands inside it (C2-10: finally can be

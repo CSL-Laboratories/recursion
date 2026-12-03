@@ -45,6 +45,7 @@ from types import MappingProxyType
 
 from .canonical import parse
 from .errors import Refused
+from .limits import MAX_MANIFEST_BYTES
 from .signing import key_id, parse_public_key, verify
 
 __all__ = [
@@ -143,9 +144,10 @@ _PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?")
 # The install schema's key_id (schemas/plugin/v1/install.v1.json): ed25519: and 32 lower-case hex.
 _KEY_ID = re.compile(r"ed25519:[0-9a-f]{32}")
-# The daemon reads a manifest only up to this many bytes, and a manifest the daemon will
-# not read is not parsed.
-MAX_MANIFEST_BYTES = 64 * 1024
+# MAX_MANIFEST_BYTES (imported above) is the ONE bound of a manifest, defined in limits.py:
+# the daemon reads a manifest only up to that many bytes, the plugin host channel holds a
+# load to it at both ends, and parse_manifest refuses longer bytes, so no two of them can
+# differ. A manifest the daemon will not read is not parsed.
 
 
 def developer_key_id_ok(value: object) -> bool:
@@ -255,7 +257,7 @@ def parse_manifest(raw: bytes) -> Manifest:
     with a leading zero, a label of 64 characters or more and a host of more than 253 are
     refused, as ``manifest_network_destinations``, where the earlier parser accepted them.
 
-    Bytes longer than ``MAX_MANIFEST_BYTES`` (64 KiB, the daemon's manifest bound) are
+    Bytes longer than ``MAX_MANIFEST_BYTES`` of ``limits.py`` (64 KiB, the daemon's one manifest bound) are
     refused ``plugin_file_too_large`` before they are parsed. Parsing ``files`` does not
     verify the package (``loader._verify_package`` does, on a signed load).
     """

@@ -3,6 +3,9 @@
 They live in this package so that the plugin host channel (``host_channel.py``) can derive the size of
 its largest ``load`` frame from them without importing the daemon: ``daemon/plugins.py`` imports these
 names from here and keeps them reachable under its own names. The values are the daemon's, unchanged.
+Each has this ONE definition: ``manifest.py`` (``parse_manifest``) and ``host_channel.py`` import
+``MAX_MANIFEST_BYTES`` from here too, so the bound the daemon reads, the bound the parser holds and the
+bound both ends of the channel hold are one value.
 """
 
 from __future__ import annotations

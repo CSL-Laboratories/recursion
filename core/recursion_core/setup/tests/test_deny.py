@@ -91,6 +91,12 @@ class DenySpellingTests(unittest.TestCase):
         self.assertTrue(self.denied(twin))
 
     def test_the_spellings_denied_before_stay_denied(self):
+        # The relative spelling is taken from a working folder beside the home: Windows has no
+        # relative path from a working folder on one drive to a file on another.
+        elsewhere = os.path.join(os.path.dirname(self.home), "elsewhere")
+        os.mkdir(elsewhere)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(elsewhere)
         bare = self.secret.lstrip("/")
         for path in ("///" + bare, self.secret + "/", self.folder + "/./.credentials.json",
                      self.folder + "/../.claude/.credentials.json", self.folder + "//.credentials.json",

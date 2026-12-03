@@ -859,6 +859,9 @@ class OrderTests(unittest.TestCase):
                 for message in self.later_messages(side):
                     with self.subTest(side=side, message=message):
                         answer = end.receive(message)
+                        if message == {"type": "refusal", "id": 0, "code": "call_unknown", "detail": ""}:
+                            self.assertIsNone(answer)  # a refusal after a bye is dropped: two ended ends fall silent
+                            continue
                         self.assertEqual((answer["type"], answer["code"]), ("refusal", "message_invalid"))
                         self.assertIn("ended with a bye", answer["detail"])
                         self.assertIn("open a new channel", answer["detail"])
@@ -1515,23 +1518,23 @@ class ArrivingRefusalTests(unittest.TestCase):
 
 
 class InsideTests(unittest.TestCase):
-    """``_inside`` is true only for the thread inside the end's section, and never waits."""
+    """``_is_inside`` is true only for the thread inside the end's section, and never waits."""
 
     def test_inside_only_for_the_thread_in_the_section(self):
         end = hc.HostEnd({})
-        self.assertFalse(end._inside())
+        self.assertFalse(end._is_inside())
         other = {}
-        with end._lock:
-            end._depth = 1
-            try:
-                self.assertTrue(end._inside())
-                worker = threading.Thread(target=lambda: other.setdefault("inside", end._inside()))
+        end._inside.on = sys._getframe()  # this thread's mark, set as a section sets it: before its lock
+        try:
+            with end._lock:
+                self.assertTrue(end._is_inside())
+                worker = threading.Thread(target=lambda: other.setdefault("inside", end._is_inside()))
                 worker.start()
                 worker.join(10)
                 self.assertFalse(worker.is_alive())
-            finally:
-                end._depth = 0
-            self.assertFalse(end._inside())
+        finally:
+            end._inside.on = None
+        self.assertFalse(end._is_inside())
         self.assertEqual(other, {"inside": False})
 
 

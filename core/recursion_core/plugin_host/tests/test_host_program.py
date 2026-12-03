@@ -1012,8 +1012,8 @@ class HostProgramTests(unittest.TestCase):
             """).encode()
         replies, _, _, _ = self.exchange(HELLO, load(source), call(7, "registry"), call(8, command={}),
                                          call(9, "surfaces"), BYE)
-        self.assert_refusal(replies[0], 7, "call_failed", "TypeError")
-        self.assert_refusal(replies[1], 8, "call_failed", "TypeError")
+        self.assertEqual(replies[0], result(7, [1, 2]))
+        self.assertEqual(replies[1], result(8, {"1": "integer key"}))
         self.assertEqual(replies[2:], [result(9, ["ok"])])
 
     def test_schema_names_the_optional_hello_field(self):

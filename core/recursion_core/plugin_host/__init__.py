@@ -449,7 +449,7 @@ class _Program:
                 raise hc.ChannelReentered(_NESTED)
             # Left set by plugin code that raised at the first or the last line of a wait: no wait runs below.
             self._core_pending = False
-        if self._end._inside():
+        if self._end._is_inside():
             raise hc.ChannelReentered()
         if self._closed:
             raise EOFError("plugin channel ended")

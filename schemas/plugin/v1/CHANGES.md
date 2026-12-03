@@ -40,6 +40,17 @@ profile function the plugin set may run then). The daemon by itself sends again 
 refused, `not_run` work included: the host refuses for the rest of its life, and a new host would load the
 plugin again.
 
+## `host.v1.json` is `1.0-draft.4` (2026-11-26)
+
+Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at
+the end that took it; after it the end answers each later message with one refusal, drops a refusal
+unanswered and sends nothing of its own, so two ended ends fall silent. A reader of the daemon's frames up to the load's size hands every body to the decoding that
+holds 1 MiB for every type but `load`. The host's side refuses a load whose decoded manifest or file is
+over its size with `load_too_large` and the daemon's words. `call_failed` also answers a value whose own
+code raised while it was written, a result that would not fit one frame and, at the daemon, a core
+answer that would not fit one frame. What it breaks: nothing of a message's form; a host that took an
+oversized load now refuses it; a peer that sends a refusal after a bye gets no answer to it.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-25)
 
 Two changes made side by side, each first written as `1.0-draft.3`, are one draft here: the

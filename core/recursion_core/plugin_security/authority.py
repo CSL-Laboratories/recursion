@@ -31,7 +31,7 @@ verify cache, edit or recreate the ledger). The
 tests record which of those mutants succeed. Containment needs a separate OS user or
 process for the anchor and ledger (F11, F21); F21 is not done.
 
-2026-11-11 same-uid fallback (O69, ``policy.SAME_UID_FALLBACK_POLICY``; Lucas,
+2026-11-11 same-uid fallback (O69, ``policy.SAME_UID_FALLBACK_POLICY``; the owner,
 2026-11-08, t1418u; not accepted text in CSL-Laboratories/csl-research
 contracts/PRODUCT.md 055cc7a5c793b7135e5d0565dc4198cf96230531, SHA-256
 e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf, receipt
@@ -48,13 +48,14 @@ so "paper only" is still what the installer signs, not a value ``charge`` refuse
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
 import sqlite3
 import threading
 from collections import OrderedDict
-from typing import Callable
+from typing import Callable, ContextManager
 
 from .approval import SCOPE_FIELDS
 from .breaker import ConnectionBreaker
@@ -212,8 +213,11 @@ class Authority:
         if type(caller_profile.get("actions")) is not list:
             raise Refused("profile_actions")
         actions = profile["actions"]
-        if (type(actions) is not list or not actions or actions != sorted(set(actions))
-                or any(type(a) is not str or not _KIND.fullmatch(a) for a in actions)):
+        # Every member's type is checked before the set and the sort, which raise TypeError for an
+        # unhashable member or one that does not order with a string (PS4).
+        if (type(actions) is not list or not actions
+                or any(type(a) is not str or not _KIND.fullmatch(a) for a in actions)
+                or actions != sorted(set(actions))):
             raise Refused("profile_actions")
         budgets = profile["budgets"]
         if (type(budgets) is not dict or set(budgets) != _BUDGETS
@@ -228,8 +232,26 @@ class Authority:
 
     def charge(self, envelope: object, *, plugin_id: str, artifact_sha256: str, scope: dict,
                kind: str, provider: str, model_version: str, currency: str, amount_minor: object,
-               idempotency_key: str) -> dict:
-        """Charge one effect against the profile. Refuses before writing anything if any check fails."""
+               idempotency_key: str, commit_guard: ContextManager[object] | None = None) -> dict:
+        """Charge one effect against the profile. Refuses before writing anything if any check fails.
+
+        ``commit_guard``, when given, is a context manager entered once the ledger's write
+        transaction has begun, after the signature and the shape checks, with the ledger reads
+        and the window re-read inside it, and held until that transaction has committed or
+        rolled back. It must not call ``charge`` on this Authority: the ledger lock is not
+        re-entrant, so that call would wait forever. Anything that is not a context manager
+        raises ``TypeError`` after the transaction has begun, and the transaction is rolled
+        back. If entering it raises, or anything raises before ``COMMIT``, the transaction rolls
+        back and nothing is written. Its exit runs after ``COMMIT`` or ``ROLLBACK``: if it raises after a ``COMMIT``,
+        the charge stands and the error reaches the caller, and a retry with the same idempotency
+        key is refused ``effect_replayed``, never charged twice. If its exit raises on the way out
+        of a refusal or an error, its error reaches the caller in their place, with the refusal or
+        error as its context, and nothing is written. If its exit swallows a refusal or an error,
+        ``charge`` raises it all the same: a guard can refuse a charge, never turn a refusal into a
+        success. The core passes its commit section with the halt recheck (R4-1), whose exit only
+        releases the fence; so signature verification never runs under it and a halt never waits
+        for one.
+        """
         profile, digest = self._check_profile(envelope)
         now = self._clock()
         if type(now) is not int:
@@ -254,9 +276,12 @@ class Authority:
             raise Refused("budget_max_effect_exceeded")
         if type(idempotency_key) is not str or not _ID.fullmatch(idempotency_key):
             raise Refused("idempotency_key_invalid")
-        with self._lock:
+        failure: BaseException | None = None
+        with self._lock, contextlib.ExitStack() as guarded:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                if commit_guard is not None:
+                    guarded.enter_context(commit_guard)
                 row = self._db.execute("SELECT digest FROM profiles WHERE profile_id=?",
                                        (profile["profile_id"],)).fetchone()
                 if row is None:
@@ -266,6 +291,21 @@ class Authority:
                 if self._db.execute("SELECT 1 FROM charges WHERE idempotency_key=?",
                                     (idempotency_key,)).fetchone():
                     raise Refused("effect_replayed")
+                # The signed window is read again here, under the ledger's lock, its write transaction
+                # and the commit guard, so a profile that expired (or a clock that moved) while the
+                # charge waited for any of them refuses and writes nothing. The read before the lock
+                # stays: it refuses early, before the lock is waited for (PS2). A clock that raises
+                # on this re-read is the same typed refusal as a clock that is not an int.
+                try:
+                    now = self._clock()
+                except Exception:
+                    raise Refused("clock_invalid") from None
+                if type(now) is not int:
+                    raise Refused("clock_invalid")
+                if now < profile["not_before"]:
+                    raise Refused("profile_not_yet_valid")
+                if now >= profile["expires_at"]:
+                    raise Refused("profile_expired")
                 spent = self._db.execute("SELECT COALESCE(SUM(amount_minor), 0) FROM charges"
                                          " WHERE profile_id=?", (profile["profile_id"],)).fetchone()[0]
                 if spent + amount_minor > profile["budgets"]["total_minor"]:
@@ -273,9 +313,12 @@ class Authority:
                 self._db.execute("INSERT INTO charges VALUES (?, ?, ?)",
                                  (idempotency_key, profile["profile_id"], amount_minor))
                 self._db.execute("COMMIT")
-            except BaseException:
+            except BaseException as error:
+                failure = error
                 self._db.execute("ROLLBACK")
                 raise
+        if failure is not None:  # only a guard whose exit swallowed it gets here: nothing was written
+            raise failure
         return {"profile_id": profile["profile_id"], "spent_minor": spent + amount_minor,
                 "remaining_minor": profile["budgets"]["total_minor"] - spent - amount_minor}
 

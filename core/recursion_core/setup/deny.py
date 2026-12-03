@@ -14,7 +14,9 @@ answered as not denied.
 
 A path is denied when one of its names is a denied entry or lies inside one, each name of the
 path against each name of the entry: the name made absolute, with a leading ``//`` read as ``/``
-(POSIX leaves exactly two leading slashes to the system; Linux reads them as one), and the
+(POSIX leaves exactly two leading slashes to the system; Linux reads them as one) and a
+Windows device prefix read off (the drive path and the share path that a ``?`` or ``.``
+device name spells), and the
 name with every link resolved (``os.path.realpath``, which reads links and opens no file).
 Where the path and a denied entry both exist, the path is also denied when it, or a folder on
 its resolved way, is the same file as a denied entry (``st_dev`` and ``st_ino`` from
@@ -104,6 +106,14 @@ def _fold(text: str) -> str:
     # abspath and realpath fold three or more leading slashes to one; exactly two they keep.
     if text.startswith("//") and not text.startswith("///"):
         return text[1:]
+    # Windows names C:\x also as \\?\C:\x or \\.\C:\x, and \\host\share\x as \\?\UNC\host\share\x;
+    # abspath keeps both prefixes and realpath keeps \\?\. An absolute POSIX name never starts so.
+    if text[:4] in ("\\\\?\\", "\\\\.\\"):
+        rest = text[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if rest[1:2] == ":" and rest[:1].isalpha():
+            return rest
     return text
 
 

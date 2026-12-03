@@ -248,5 +248,58 @@ class DenyWideFormTests(unittest.TestCase):
         self.assertTrue(deny.is_denied(secret, link))
 
 
+class DenyDevicePrefixTests(unittest.TestCase):
+    """Windows also names a path through a device prefix: \\\\?\\C:\\..., \\\\.\\C:\\... and \\\\?\\UNC\\host\\share\\...."""
+
+    def test_the_prefix_is_read_off_and_a_name_without_one_is_kept(self):
+        for given, plain in (("\\\\?\\C:\\Users\\a\\.claude\\.credentials.json", "C:\\Users\\a\\.claude\\.credentials.json"),
+                             ("\\\\.\\c:\\a", "c:\\a"), ("\\\\?\\UNC\\host\\share\\a", "\\\\host\\share\\a"),
+                             ("\\\\?\\unc\\host\\share\\a", "\\\\host\\share\\a"),
+                             ("\\\\?\\GLOBALROOT\\Device\\a", "\\\\?\\GLOBALROOT\\Device\\a"),
+                             ("\\\\host\\share\\a", "\\\\host\\share\\a"), ("C:\\a", "C:\\a"), ("/home/a", "/home/a")):
+            with self.subTest(given=given):
+                self.assertEqual(deny._fold(given), plain)
+
+
+@unittest.skipUnless(os.sep == "\\", "a device prefix is a Windows path")
+class DenyDeviceSpellingOnWindowsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = os.path.join(os.path.realpath(folder.name), "home")
+        os.mkdir(self.home, 0o700)
+        self.secret = os.path.join(self.home, ".claude", ".credentials.json")
+        self.notes = os.path.join(self.home, ".claude", "notes.txt")
+        os.mkdir(os.path.dirname(self.secret), 0o700)
+        for path in (self.secret, self.notes):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("made up for this test")
+
+    def device(self, path):
+        # A share path \\host\share\x is spelled \\?\UNC\host\share\x; a drive path C:\x as \\?\C:\x.
+        return "UNC" + path[1:] if path.startswith("\\\\") else path
+
+    def spellings(self, path):
+        tail = self.device(path)
+        return ("\\\\?\\" + tail, "//?/" + tail.replace("\\", "/"), "\\\\.\\" + tail, os.fsencode("\\\\?\\" + tail))
+
+    def test_a_device_spelling_is_denied_when_the_file_is_there_and_when_it_is_not(self):
+        for there in (True, False):
+            if not there:
+                os.remove(self.secret)
+            for path in self.spellings(self.secret):
+                with self.subTest(there=there, path=path):
+                    self.assertTrue(deny.is_denied(path, self.home))
+            for path in self.spellings(self.notes):
+                with self.subTest(there=there, path=path):
+                    self.assertFalse(deny.is_denied(path, self.home))
+
+    def test_a_home_given_by_a_device_spelling_names_the_same_entries(self):
+        home = "\\\\?\\" + self.device(self.home)
+        self.assertEqual(deny.denied_paths(home), deny.denied_paths(self.home))
+        os.remove(self.secret)
+        self.assertTrue(deny.is_denied(self.secret, home))
+
+
 if __name__ == "__main__":
     unittest.main()

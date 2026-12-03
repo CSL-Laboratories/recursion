@@ -609,7 +609,9 @@ def run_ipc_child(wall: bool) -> dict:
         return r
     try:
         shm_a, shm_b = make("shm", 4096, 0o600), make("shm", 4096, 0o600)
-        addr, _ = _sys("shmat", shm_a, 0, 0)
+        addr, err = _sys("shmat", shm_a, 0, 0)
+        if addr < 0:  # shmat answers -1 when it fails: never an address to write through
+            raise OSError(err, "shmat")
         ctypes.memmove(addr, b"stand-in", 8)
         _sys("shmdt", addr)
         sem_a, sem_b = make("sem", 2, 0o600), make("sem", 1, 0o600)
@@ -643,7 +645,9 @@ def run_ipc_child(wall: bool) -> dict:
                 ours.close()
                 theirs.close()
         seen = {}
-        addr, _ = _sys("shmat", shm_a, 0, 0)
+        addr, err = _sys("shmat", shm_a, 0, 0)
+        if addr < 0:  # shmat answers -1 when it fails: never an address to read through
+            raise OSError(err, "shmat")
         seen["shm_a"] = ctypes.string_at(addr, 8).rstrip(b"\0").decode()
         _sys("shmdt", addr)
         seen["sem_a"] = [_sys("semctl", sem_a, n, 12, 0)[0] for n in (0, 1)]   # GETVAL
@@ -1312,6 +1316,63 @@ class FilterProgramTests(unittest.TestCase):
                 self.assertEqual(_run_program(rows, NUM[arch]["read"], audit_arch=0x40000028, arch=arch), "eperm")
                 if arch == "x86_64":
                     self.assertEqual(_run_program(rows, 0x40000000 | NUM[arch]["getpid"], arch=arch), "eperm")
+
+
+FAILED_SHMAT_CHILD = r'''
+import errno, json, sys
+sys.path.insert(0, sys.argv[1])
+from recursion_core.plugin_host.tests import test_wall_linux_reach as reach
+fail_at, calls, made = int(sys.argv[2]), [], []
+real_sys = reach._sys
+def stand_in(name, *args):
+    if name == "shmat":
+        calls.append(1)
+        if len(calls) == fail_at:
+            return -1, errno.EACCES
+    result = real_sys(name, *args)
+    if name == "shmget" and result[0] >= 0:
+        made.append(result[0])
+    return result
+reach._sys = stand_in
+out = {"made": len(made)}
+try:
+    reach.run_ipc_child(wall=False)
+    out["raised"] = None
+except OSError as exc:
+    out["raised"], out["errno"] = "OSError", errno.errorcode.get(exc.errno, exc.errno)
+out["made"] = len(made)
+out["left"] = [i for i in made if real_sys("shmctl", i, 2, reach.ctypes_buffer())[0] >= 0]  # IPC_STAT
+print(json.dumps(out), flush=True)
+'''
+
+
+def ctypes_buffer() -> int:
+    """The address of a buffer large enough for struct shmid_ds, kept alive with the module."""
+    import ctypes
+    _KEPT.append(ctypes.create_string_buffer(256))
+    return ctypes.addressof(_KEPT[-1])
+
+
+_KEPT: list = []
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class AFailedShmatIsAnErrorNotAnAddressTests(unittest.TestCase):
+    """shmat answers -1 when it fails. The set-up of the IPC battery writes through the address it gives, and the
+    read afterwards reads through it: each raises OSError on -1, and the segments it made are removed. Each case runs
+    in ONE child with a hard timeout, since an unchecked -1 ends that process."""
+
+    def test_a_failed_shmat_at_either_place_raises_and_leaves_no_segment(self):
+        for fail_at, place in ((1, "the set-up's write"), (2, "the read after the battery")):
+            with self.subTest(place=place):
+                child = subprocess.run(_interpreter() + ["-c", FAILED_SHMAT_CHILD, str(CORE), str(fail_at)],
+                                       capture_output=True, text=True, timeout=CHILD_TIMEOUT_S * 3)
+                lines = child.stdout.strip().splitlines()
+                self.assertEqual(child.returncode, 0, f"the child ended {child.returncode}: {child.stderr[-800:]}")
+                result = json.loads(lines[-1])
+                self.assertEqual((result["raised"], result.get("errno")), ("OSError", "EACCES"))
+                self.assertEqual(result["made"], 2, "the set-up made its two segments")
+                self.assertEqual(result["left"], [], "every segment it made is removed")
 
 
 if __name__ == "__main__":

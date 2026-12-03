@@ -722,6 +722,38 @@ class RemovalReceiptTest(unittest.TestCase):
         self.assertNotEqual(got["reason"], "cgroup_populated", got)
         self.assertEqual(got["left"], 300, got)
 
+    def test_a_clear_held_leaf_under_a_swapped_slice_inside_ebusy_rmdir_is_stopped(self) -> None:
+        """Inside the rmdir call app.slice is renamed aside and a link to a clear decoy is put
+        in its place. The held leaf is clear and rmdir answers EBUSY.
+
+        The second look reads the leaf through the parent folder the removal held, so the
+        Stop is stopped with proof empty. The held leaf and the decoy both stay.
+        """
+        api, reg, run_id, holder = self._proved_unit("cg-clear-swap")
+        root, unit, directory = holder["root"], holder["unit"], holder["directory"]
+        (directory / "cgroup.procs").write_text("")
+        (directory / "cgroup.events").write_text("populated 0\n")
+        decoy = self.tmp / "decoy-clear-swap"
+        (decoy / unit).mkdir(parents=True)
+        state = {"done": False}
+
+        def swap(path: object, dir_fd: int | None = None) -> None:
+            if not state["done"]:
+                state["done"] = True
+                (root / "app.slice").rename(root / "app.slice.held")
+                (root / "app.slice").symlink_to(decoy, target_is_directory=True)
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        with mock.patch("recursion_core.control.api.os.rmdir", swap):
+            answer = api.call("run.stop", {"run_id": run_id})
+        stored = reg.get(run_id)
+        proof = (stored or {}).get("stop_attestation") or {}
+        self.assertTrue(state["done"])
+        self.assertEqual(answer["code"], "stopped", answer)
+        self.assertEqual(proof.get("proof"), "empty", proof)
+        self.assertTrue((root / "app.slice.held" / unit).is_dir())
+        self.assertTrue((decoy / unit).is_dir())
+
     def _sleeper(self) -> subprocess.Popen:
         """A ``sleep`` child this test starts and ends itself. Nothing else is signalled."""
         proc = subprocess.Popen(["sleep", "300"])

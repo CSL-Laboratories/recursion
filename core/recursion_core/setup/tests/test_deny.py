@@ -32,6 +32,11 @@ def _remember_open(event, args):
 
 sys.addaudithook(_remember_open)
 
+# Exactly two leading slashes read as one is a POSIX rule. On Windows a path begins with a drive,
+# so '/' before a drive path names no file; the Windows spellings with two leading separators are
+# the device prefixes tested below and share paths (\\host\share\...), which the check does not fold.
+_POSIX_ONLY = unittest.skipUnless(os.sep == "/", "a POSIX spelling: Windows paths begin with a drive")
+
 
 class DenySpellingTests(unittest.TestCase):
     def setUp(self):
@@ -49,14 +54,17 @@ class DenySpellingTests(unittest.TestCase):
     def denied(self, path):
         return deny.is_denied(path, self.home)
 
+    @_POSIX_ONLY
     def test_two_leading_slashes_as_text(self):
         path = "/" + self.secret
         self.assertTrue(path.startswith("//") and not path.startswith("///"))
         self.assertTrue(self.denied(path))
 
+    @_POSIX_ONLY
     def test_two_leading_slashes_as_bytes(self):
         self.assertTrue(self.denied(os.fsencode("/" + self.secret)))
 
+    @_POSIX_ONLY
     def test_a_home_with_two_leading_slashes_names_the_same_entries(self):
         entries = deny.denied_paths("/" + self.home)
         self.assertEqual(entries, deny.denied_paths(self.home))
@@ -102,6 +110,8 @@ class DenySpellingTests(unittest.TestCase):
                      self.folder + "/../.claude/.credentials.json", self.folder + "//.credentials.json",
                      os.path.relpath(self.secret), os.fsencode(self.secret), self.secret):
             with self.subTest(path=path):
+                if os.sep != "/" and path == "///" + bare:
+                    self.skipTest("a POSIX spelling: Windows paths begin with a drive")
                 self.assertTrue(self.denied(path))
 
     def test_a_file_that_is_not_denied_stays_not_denied(self):

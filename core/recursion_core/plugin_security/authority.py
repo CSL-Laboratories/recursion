@@ -31,7 +31,7 @@ verify cache, edit or recreate the ledger). The
 tests record which of those mutants succeed. Containment needs a separate OS user or
 process for the anchor and ledger (F11, F21); F21 is not done.
 
-2026-11-11 same-uid fallback (O69, ``policy.SAME_UID_FALLBACK_POLICY``; Lucas,
+2026-11-11 same-uid fallback (O69, ``policy.SAME_UID_FALLBACK_POLICY``; the owner,
 2026-11-08, t1418u; not accepted text in CSL-Laboratories/csl-research
 contracts/PRODUCT.md 055cc7a5c793b7135e5d0565dc4198cf96230531, SHA-256
 e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf, receipt
@@ -213,8 +213,11 @@ class Authority:
         if type(caller_profile.get("actions")) is not list:
             raise Refused("profile_actions")
         actions = profile["actions"]
-        if (type(actions) is not list or not actions or actions != sorted(set(actions))
-                or any(type(a) is not str or not _KIND.fullmatch(a) for a in actions)):
+        # Every member's type is checked before the set and the sort, which raise TypeError for an
+        # unhashable member or one that does not order with a string (PS4).
+        if (type(actions) is not list or not actions
+                or any(type(a) is not str or not _KIND.fullmatch(a) for a in actions)
+                or actions != sorted(set(actions))):
             raise Refused("profile_actions")
         budgets = profile["budgets"]
         if (type(budgets) is not dict or set(budgets) != _BUDGETS

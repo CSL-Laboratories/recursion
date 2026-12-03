@@ -403,7 +403,8 @@ class RefusedWriteTakesUpTheRowTests(unittest.TestCase):
             "network_destinations": [], "credential_refs": []}))
         grant = Grant("demo.plugin", manifest.artifact_sha256, None, ("read", "propose", "order"),
                       unsigned_order_acknowledged=True, order_after_revoked_key=KID,
-                      order_after_revocation_generation=cited)
+                      order_after_revocation_generation=cited,
+                      developer_key_id=key_id("33" * 32))
         perms, _ = effective_permissions(manifest, "unsigned", None, grant, KID, generation)
         return "order" in perms
 

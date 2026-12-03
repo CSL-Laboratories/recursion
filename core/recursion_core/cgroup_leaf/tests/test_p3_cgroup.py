@@ -550,5 +550,58 @@ class ConcurrentLaunchTests(unittest.TestCase):
         self.assertIsNone(out['launch-only'])
 
 
+@unittest.skipIf(NOT_LINUX, LINUX_ONLY)
+class RealMakeLeafTests(unittest.TestCase):
+    """The launch goes through Cgroup2's own make_leaf, on a stand-in directory, not through a double."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='p3-real-')
+        self.addCleanup(temp.cleanup)
+        mount = Path(temp.name).resolve() / 'cgroup'
+        self.root_path = mount / 'delegated'
+        self.root_path.mkdir(parents=True)
+        for name in ('cgroup.procs', 'cgroup.kill'):
+            (self.root_path / name).touch()
+        self.fs = Cgroup2(mount)  # the product's own class: nothing of it is replaced
+        self.root = DelegatedRoot(self.root_path, self.fs)
+
+    def test_an_interrupt_right_after_the_real_mkdir_drops_that_leaf(self):
+        leaf = self.root_path / 'run-real'
+        state = {'armed': False}
+        real_mkdir, real_lstat = os.mkdir, os.lstat
+
+        def mkdir(path, *args, **kwargs):
+            real_mkdir(path, *args, **kwargs)
+            if Path(path) == leaf:
+                state['armed'] = True
+
+        def lstat(path, *args, **kwargs):
+            if state['armed'] and Path(path) == leaf:
+                state['armed'] = False
+                raise KeyboardInterrupt('right after the real mkdir')
+            return real_lstat(path, *args, **kwargs)
+
+        with patch.object(os, 'mkdir', mkdir), patch.object(os, 'lstat', lstat):
+            with self.assertRaises(KeyboardInterrupt) as caught:
+                self.root.launch('run-real', ['/bin/true'])
+        self.assertIn('right after the real mkdir', str(caught.exception))
+        self.assertFalse(os.path.lexists(leaf))
+
+    def test_a_leaf_another_creator_made_stays_when_the_real_mkdir_is_interrupted(self):
+        leaf = self.root_path / 'run-real'
+        real_mkdir = os.mkdir
+
+        def mkdir(path, *args, **kwargs):
+            if Path(path) == leaf:
+                real_mkdir(path)  # another creator takes the name in the gap
+                raise KeyboardInterrupt('this call did not make the leaf')
+            return real_mkdir(path, *args, **kwargs)
+
+        with patch.object(os, 'mkdir', mkdir):
+            with self.assertRaises(KeyboardInterrupt):
+                self.root.launch('run-real', ['/bin/true'])
+        self.assertTrue(leaf.is_dir())
+
+
 if __name__ == '__main__':
     unittest.main()

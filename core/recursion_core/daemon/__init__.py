@@ -1492,15 +1492,14 @@ class SystemdUserManager:
     def _held_cgroup_live(self, parent_fd, name, info):
         """The re-read after a refused rmdir, through the held parent fd, never by a path.
 
-        The answers of ``_recorded_cgroup_live``: True when a listed pid is alive, False when
-        the leaf is gone from the held parent or its subtree reads clear, None when the read
-        cannot be made, a populated bit has no confirmed death, or a pid's read did not say.
+        True when a listed pid is alive, False when the leaf's subtree reads clear, None when
+        the leaf is gone from the held parent, the read cannot be made, a populated bit has no
+        confirmed death, or a pid's read did not say.
         """
         walked = read_held_cgroup(parent_fd, name, (info.st_dev, info.st_ino))
-        if walked == 'absent':
-            # The kernel removes a cgroup directory only once it holds no process.
-            return False
-        if walked is None:
+        if walked is None or walked == 'absent':
+            # A leaf gone under its name after a refused rmdir may have been renamed with a
+            # live process still in it, so its absence is doubt, never a clear read.
             return None
         pids, populated = walked
         unknown = False
@@ -1520,9 +1519,10 @@ class SystemdUserManager:
         ``removed`` only when this call's ``rmdir`` of the checked inode succeeded, the held
         parent no longer holds the leaf name, and the recorded path still names that parent.
         ``absent`` when the proved directory was already gone. This call did not remove it.
-        ``populated`` when a re-read shows a live process, the re-read could not be made, or
-        after the removal call the held parent still holds the leaf name or the recorded path
-        no longer names the held parent.
+        ``populated`` when a re-read shows a live process, the leaf is gone from the held
+        parent at the re-read, the re-read could not be made, or after the removal call the
+        held parent still holds the leaf name or the recorded path no longer names the held
+        parent.
         ``empty`` when the directory stays, including every doubt and a clear re-read after
         ``rmdir`` answers anything other than ``ENOENT``.
         The parent is opened with ``O_DIRECTORY|O_NOFOLLOW`` and the leaf name is removed

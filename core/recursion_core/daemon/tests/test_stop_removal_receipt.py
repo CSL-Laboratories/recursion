@@ -553,5 +553,118 @@ class ManagerRemovalReceiptTest(unittest.TestCase):
         self.assertTrue((decoytop / 'cg' / 'app.slice' / unit).is_dir())
 
 
+    def _clear_leaf(self):
+        """The recorded leaf, read clear: no pid listed and populated 0."""
+        unit = 'recursion-run-run-x.service'
+        leafdir = self.root / 'app.slice' / unit
+        leafdir.mkdir(parents=True)
+        (leafdir / 'cgroup.procs').write_text('')
+        (leafdir / 'cgroup.events').write_text('populated 0\n')
+        return unit, leafdir
+
+    def _stop_with_rmdir(self, rmdir):
+        api = self._api(self._forgotten())
+        with mock.patch('recursion_core.daemon.os.rmdir', rmdir), \
+                mock.patch('recursion_core.control.api.os.rmdir', rmdir):
+            answer = api.call('run.stop', {'run_id': 'run-x'})
+        return answer, api.call('run.status', {'run_id': 'run-x'})['run']
+
+    def test_a_leaf_renamed_inside_a_refused_rmdir_is_not_stopped(self):
+        """Inside the rmdir call the leaf gains a live pid and is renamed in its own parent, then
+        rmdir answers EBUSY. The held parent no longer holds the recorded name, but the renamed
+        leaf still lists the live pid, so absence under that name proves nothing: the Stop is
+        pending with no proof and the pid is not signalled.
+        """
+        unit, leafdir = self._clear_leaf()
+        renamed = leafdir.parent / 'renamed.scope'
+        child = self._sleeper()
+        swap, state = self._swap_in_rmdir(leafdir, child, lambda: leafdir.rename(renamed), busy=True)
+        answer, run = self._stop_with_rmdir(swap)
+        self.assertTrue(state['done'])
+        self.assertNotEqual(answer['code'], 'stopped', answer)
+        self.assertEqual((answer['code'], answer.get('reason')), ('pending', 'cgroup_populated'), answer)
+        self.assertIsNone(run.get('stop_attestation'), run)
+        self.assertFalse(leafdir.exists())
+        self.assertEqual((renamed / 'cgroup.procs').read_text().split(), [str(child.pid)])
+        self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
+    def test_a_refused_rmdir_of_a_leaf_still_there_with_a_live_pid_stays_pending(self):
+        """Inside the rmdir call the leaf gains a live pid and stays under its name; rmdir answers
+        EBUSY. The Stop is pending with no proof, the leaf stays and the pid is not signalled.
+        """
+        unit, leafdir = self._clear_leaf()
+        child = self._sleeper()
+        swap, state = self._swap_in_rmdir(leafdir, child, lambda: None, busy=True)
+        answer, run = self._stop_with_rmdir(swap)
+        self.assertTrue(state['done'])
+        self.assertEqual((answer['code'], answer.get('reason')), ('pending', 'cgroup_populated'), answer)
+        self.assertIsNone(run.get('stop_attestation'), run)
+        self.assertEqual((leafdir / 'cgroup.procs').read_text().split(), [str(child.pid)])
+        self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
+    def test_a_refused_rmdir_of_a_clear_leaf_still_there_is_stopped_proof_empty(self):
+        """rmdir answers EBUSY and the leaf is still under its name and reads clear: stopped with
+        proof empty, and the leaf stays.
+        """
+        unit, leafdir = self._clear_leaf()
+
+        def busy(path, dir_fd=None):
+            raise OSError(errno.EBUSY, 'Device or resource busy')
+
+        answer, run = self._stop_with_rmdir(busy)
+        self.assertEqual(answer['code'], 'stopped', answer)
+        self.assertEqual(run['stop_attestation']['proof'], 'empty', run)
+        self.assertTrue(leafdir.is_dir())
+
+    def test_a_done_rmdir_of_a_clear_leaf_is_stopped_proof_removed(self):
+        """rmdir of the clear leaf succeeds: stopped with proof removed, and the leaf is gone."""
+        unit, leafdir = self._clear_leaf()
+        for name in ('cgroup.procs', 'cgroup.events'):
+            (leafdir / name).unlink()  # a cgroup folder's files leave with it; a plain folder's do not
+        real_rmdir = os.rmdir
+        calls = []
+
+        def done(path, dir_fd=None):
+            calls.append(path)
+            return real_rmdir(path) if dir_fd is None else real_rmdir(path, dir_fd=dir_fd)
+
+        answer, run = self._stop_with_rmdir(done)
+        self.assertEqual(calls, [unit])
+        self.assertEqual(answer['code'], 'stopped', answer)
+        self.assertEqual(run['stop_attestation']['proof'], 'removed', run)
+        self.assertFalse(leafdir.exists())
+
+    def test_the_remover_answers_after_a_refused_or_done_rmdir(self):
+        """The manager's remover called directly: a leaf renamed inside a refused rmdir is
+        populated (unknown), a leaf still there with a live pid is populated, a clear leaf
+        still there is empty, and a done rmdir is removed.
+        """
+        def busy(path, dir_fd=None):
+            raise OSError(errno.EBUSY, 'Device or resource busy')
+
+        for case in ('renamed', 'live', 'clear', 'done'):
+            with self.subTest(case=case):
+                self.root = self.tmp / ('cg-' + case)
+                unit, leafdir = self._clear_leaf()
+                group = '/app.slice/' + unit
+                rmdir = busy
+                if case in ('renamed', 'live'):
+                    child = self._sleeper()
+                    move = (lambda: leafdir.rename(leafdir.parent / 'renamed.scope')) if case == 'renamed' \
+                        else (lambda: None)
+                    rmdir, state = self._swap_in_rmdir(leafdir, child, move, busy=True)
+                if case == 'done':
+                    for name in ('cgroup.procs', 'cgroup.events'):
+                        (leafdir / name).unlink()
+                    rmdir = os.rmdir
+                manager = self._forgotten()
+                with mock.patch('recursion_core.daemon.os.rmdir', rmdir):
+                    outcome = manager.remove_cleared_cgroup(unit, group, marker='cg-' + case)
+                expected = {'renamed': 'populated', 'live': 'populated', 'clear': 'empty', 'done': 'removed'}
+                self.assertEqual(outcome, expected[case])
+                if case in ('renamed', 'live'):
+                    self.assertTrue(state['done'])
+                    self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
 if __name__ == '__main__':
     unittest.main()

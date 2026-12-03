@@ -206,8 +206,12 @@ what = "The workspace lane, named by the hooks seam."
 
 [[package]]
 name = "approvals"
-section = "expected"
-what = "Approval records and verbs, named by the hooks seam."
+section = "core"
+what = "Approval records and verbs: one effect each, used once or let run out, and the queue that shows them."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-11-28" },
+  { kind = "section", ref = "4.3", contract = "pinned" },
+]
 
 [[package]]
 name = "launch_check"

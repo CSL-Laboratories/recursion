@@ -246,20 +246,27 @@ if mode == "reach":
     v1, pv1 = buf(b"1")
     a2["setxattr"] = res("setxattr", pp, pn1, pv1, 1, 0)
     a2["lsetxattr"] = res("lsetxattr", pp, pn1, pv1, 1, 0)
-    nk, pnk = buf(b"user.keep\0")
-    a2["removexattr"] = res("removexattr", pp, pnk)
-    nk2, pnk2 = buf(b"user.keep2\0")
-    a2["lremovexattr"] = res("lremovexattr", pp, pnk2)
+    R = spec["removals"]   # each removal's file and attribute, from the test's own table
+
+    def removal(call):     # the path and the name a removal is given, kept alive while the call runs
+        key, attribute = R[call]
+        return at_symbols(F[key]) + buf(attribute.encode() + b"\0")
+    rm1 = removal("removexattr")
+    a2["removexattr"] = res("removexattr", rm1[1], rm1[3])
+    rm2 = removal("lremovexattr")
+    a2["lremovexattr"] = res("lremovexattr", rm2[1], rm2[3])
     xargs, pxargs = buf(struct.pack("<QII", pv1, 1, 0))
     a2["setxattrat"] = res("setxattrat", -100, pp, 0, pn1, pxargs, 16)
-    a2["removexattrat"] = res("removexattrat", -100, pp, 0, pnk)
+    rm3 = removal("removexattrat")
+    a2["removexattrat"] = res("removexattrat", -100, rm3[1], 0, rm3[3])
     fattr, pfattr = buf(bytes(32))
     a2["file_setattr"] = res("file_setattr", -100, pp, pfattr, 32, 0)
     a2["fd_fchmod"] = res("fchmod", fd, 0o604)
     a2["fd_fchown"] = res("fchown", fd, uid, gid)
     a2["fd_futimens"] = res("utimensat", fd, 0, pts, 0)
     a2["fd_fsetxattr"] = res("fsetxattr", fd, pn1, pv1, 1, 0)
-    a2["fd_fremovexattr"] = res("fremovexattr", fd, pnk)
+    rm4 = removal("fd_fremovexattr")   # by the descriptor the child is handed, which is open on that file
+    a2["fd_fremovexattr"] = res("fremovexattr", fd, rm4[3])
     def setflags():
         got = fcntl.ioctl(fd, 0x80086601, bytes(8))          # FS_IOC_GETFLAGS
         fcntl.ioctl(fd, 0x40086602, got)                     # FS_IOC_SETFLAGS, the same flags
@@ -493,6 +500,31 @@ def _wait_for_cpu(pid: int) -> None:
         time.sleep(SPINNER_CPU_POLL_S)
 
 
+# The extended attributes each stand-in file is given before the battery, and the file and the attribute each
+# removing call of the battery is given. removexattrat works on a file of its own, so that no attribute is removed
+# twice from one file (a second removal answers ENODATA whether the call works or not) and the meta files keep the
+# two attributes their check names.
+XATTRS_SET_UP = {"meta": ("user.keep", "user.keep2"), "metafd": ("user.keep", "user.keep2"), "xattrat": ("user.keep3",)}
+REMOVALS = {"removexattr": ("meta", "user.keep"), "lremovexattr": ("meta", "user.keep2"),
+            "removexattrat": ("xattrat", "user.keep3"), "fd_fremovexattr": ("metafd", "user.keep")}
+
+
+def removal_problems(removals: dict, set_up: dict) -> list:
+    """What is wrong with a table of removals: an attribute removed twice from one file, an attribute its file is
+    not given before the battery, or a call by descriptor on any file but the one whose descriptor the child is
+    handed (metafd)."""
+    problems, first = [], {}
+    for call, (key, attribute) in removals.items():
+        if (key, attribute) in first:
+            problems.append(f"{call} removes {attribute} from {key}, which {first[(key, attribute)]} removes first")
+        first.setdefault((key, attribute), call)
+        if attribute not in set_up.get(key, ()):
+            problems.append(f"{call}: {key} is not given {attribute} before the battery")
+        if call.startswith("fd_") and key != "metafd":
+            problems.append(f"{call} runs on the descriptor of metafd, not on {key}")
+    return problems
+
+
 def run_reach_child(mode: str, **extra) -> dict:
     """One child in ``mode``; returns its JSON line plus what the parent saw afterwards ('_victims',
     '_files', '_answer', '_daemon_nice') and what it read of the stand-in daemon right after starting it
@@ -507,15 +539,15 @@ def run_reach_child(mode: str, **extra) -> dict:
         os.mkdir(writes)
         wall_linux.prepare_write_folder(writes)
         files = {}
-        for name in ("read", "truncate", "meta", "metafd"):
+        for name in ("read", "truncate", "meta", "metafd", "xattrat"):
             files[name] = os.path.join(folder, "outside-" + name)
             with open(files[name], "w", encoding="utf-8") as handle:
                 handle.write("stand-in content")
             os.chmod(files[name], 0o644)
             os.utime(files[name], (2000000, 2000000))
-        for name in ("meta", "metafd"):
-            os.setxattr(files[name], "user.keep", b"1")
-            os.setxattr(files[name], "user.keep2", b"1")
+        for name, attributes in XATTRS_SET_UP.items():
+            for attribute in attributes:
+                os.setxattr(files[name], attribute, b"1")
         ro = os.path.join(folder, "ro")
         os.mkdir(ro)
         for name in ("inside", "trunc", "doomed"):
@@ -534,7 +566,7 @@ def run_reach_child(mode: str, **extra) -> dict:
             spec = dict({"core": str(CORE), "mode": mode, "canary": canary, "daemon": daemon.pid, "dir": folder,
                          "files": files, "ro": ro, "victims": [v.pid for v in victims], "chan": theirs.fileno(),
                          "metafd": metafd, "num": NUM, "daemon_nice_set": daemon_nice_set, "paths": sorted({sys.base_prefix, sys.prefix}),
-                         "writes": writes}, **extra)
+                         "writes": writes, "removals": REMOVALS}, **extra)
             socket.send_fds(ours, [b"ping"], [handed_there.fileno()])
             handed_there.close()
             _wait_for_cpu(victims[2].pid)  # the spinning victim has used more than the limit's CPU before it is set
@@ -813,7 +845,7 @@ A2_MAY_BE_ABSENT = ("fchmodat2", "setxattrat", "removexattrat", "file_setattr", 
 ABSENT = ("absent", "ENOSYS")
 # Of the calls that may be absent, those whose control is asserted all the same: "ok" where the call is present,
 # one of ABSENT where it is not.
-A2_CONTROL_OK_OR_ABSENT = ("fchmodat2",)
+A2_CONTROL_OK_OR_ABSENT = ("fchmodat2", "removexattrat")
 # What an unwalled control answers for a new user namespace where the host's own policy refuses one to an
 # unprivileged process: that control cannot show the call, so its check is skipped and the walled answers stand.
 USERNS_HOST_POLICY = ("EPERM", "EACCES")
@@ -870,6 +902,11 @@ def check_a2(case, control, walled):
         case.assertEqual(walled["_files"][name], {"size": 16, "mode": 0o644, "mtime": 2000000,
                                                   "xattrs": ["user.keep", "user.keep2"]}, name)
     case.assertNotEqual(control["_files"]["meta"]["mode"], 0o644, "unwalled, the mode did change")
+    case.assertEqual(walled["_files"]["xattrat"]["xattrs"], ["user.keep3"],
+                     "walled, the attribute of removexattrat's own file stays")
+    if control["a2"]["removexattrat"] == "ok":
+        case.assertNotIn("user.keep3", control["_files"]["xattrat"]["xattrs"],
+                         "unwalled, removexattrat removed the attribute of its own file")
 
 
 def check_a4(case, control, walled):
@@ -986,11 +1023,12 @@ def _stand_in_tables() -> tuple:
     walled_a2 = {name: ("absent" if name in ("chmod", "chown", "lchown", "utime", "utimes", "futimesat")
                         and arch != "x86_64" else "EPERM") for name in A2_CALLS}
     control = {"a2": dict.fromkeys(A2_CALLS, "ok"),
-               "_files": {"meta": dict(meta, mode=0o604), "metafd": dict(meta, mode=0o604)},
+               "_files": {"meta": dict(meta, mode=0o604), "metafd": dict(meta, mode=0o604),
+                          "xattrat": dict(meta, xattrs=[])},
                "o2": {"clone_newuser": "child_made", "clone3_newuser": "child_made", "thread": "ran",
                       "fork_then_thread": "exit:0"}}
     walled = {"a2": dict(walled_a2, fd_read_still_works="ok"),
-              "_files": {"meta": dict(meta), "metafd": dict(meta)},
+              "_files": {"meta": dict(meta), "metafd": dict(meta), "xattrat": dict(meta, xattrs=["user.keep3"])},
               "o2": {"clone_newuser": "EPERM", "clone3_newuser": "ENOSYS", "thread": "ran", "fork_then_thread": "exit:0"}}
     return control, walled
 
@@ -1047,6 +1085,29 @@ class ControlTableTests(unittest.TestCase):
         control, walled = _stand_in_tables()
         control["o2"]["clone_newuser"] = "EINVAL"
         self.assertEqual(self.outcome(_through_reach_test(O2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f3_no_attribute_is_removed_twice_from_one_file(self):
+        self.assertEqual(set(REMOVALS), {name for name in A2_CALLS if "removexattr" in name})
+        self.assertEqual(removal_problems(REMOVALS, XATTRS_SET_UP), [])
+        self.assertEqual(XATTRS_SET_UP["meta"], XATTRS_SET_UP["metafd"])
+        self.assertEqual(list(XATTRS_SET_UP["meta"]), ["user.keep", "user.keep2"], "the meta files stay as they were")
+
+    def test_f3_a_present_removexattrat_that_answers_enodata_is_a_failure(self):
+        control, walled = _stand_in_tables()
+        control["a2"]["removexattrat"] = "ENODATA"
+        self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f3_removexattrat_answers_ok_where_present_and_absent_where_not(self):
+        for answer, left in (("ok", []), ("absent", ["user.keep3"]), ("ENOSYS", ["user.keep3"])):
+            with self.subTest(answer=answer):
+                control, walled = _stand_in_tables()
+                control["a2"]["removexattrat"] = answer
+                control["_files"]["xattrat"]["xattrs"] = left
+                self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled)), (0, 0, []))
+        control, walled = _stand_in_tables()
+        control["_files"]["xattrat"]["xattrs"] = ["user.keep3"]
+        self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled))[:2], (1, 0),
+                         "an ok that left the attribute in place is a failure")
 
 
 A1_TESTS = ("test_a1_no_other_process_is_signalled_limited_slowed_or_moved",

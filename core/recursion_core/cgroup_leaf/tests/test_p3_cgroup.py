@@ -15,7 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from recursion_core.cgroup_leaf import Cgroup2, DelegatedRoot
+from recursion_core.cgroup_leaf import Cgroup2, DelegatedRoot, _LEAF_MADE, _record_made
 from recursion_core.cgroup_leaf.b6_evidence import ATTACH_CALL, SCOPE_ARGV, evaluate
 
 NOT_LINUX = os.name == 'nt' or not hasattr(os, 'pidfd_open')
@@ -112,7 +112,7 @@ class ProcessGroupFS(Cgroup2):
         leaf.mkdir()
         for name in ('cgroup.procs', 'cgroup.kill', 'cgroup.events'):
             (leaf / name).touch()
-        self.created_leaf = leaf
+        _record_made(leaf)
 
     def kill(self, leaf):
         text = (leaf / 'cgroup.procs').read_text().strip()
@@ -221,7 +221,7 @@ class MkdirInterruptTests(unittest.TestCase):
         self.fs.make_leaf(leaf)
 
         def claim_then_interrupt(path):
-            self.fs.created_leaf = path
+            _record_made(path)
             raise KeyboardInterrupt('refused an existing leaf')
 
         with patch.object(self.fs, 'make_leaf', side_effect=claim_then_interrupt):
@@ -437,6 +437,117 @@ class EndingARunLeavesCapturedStreamsTests(unittest.TestCase):
         self.assertEqual(outcome.state, 'leaf_empty')
         self._assert_left_as_held((stdin,), before)
         self._wait_in_syscall(writer, 'write', before[0][0])  # still waiting, on the same number
+
+
+@unittest.skipIf(NOT_LINUX, LINUX_ONLY)
+class ConcurrentLaunchTests(unittest.TestCase):
+    """Two launches on one filesystem object at once: each reads only the record of its own make_leaf.
+
+    The two threads are ordered by events, not by sleeps; every wait is bounded by BOUND seconds."""
+
+    BOUND = 10.0
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix='p3-two-')
+        self.addCleanup(temp.cleanup)
+        mount = Path(temp.name).resolve() / 'cgroup'
+        self.root_path = mount / 'delegated'
+        self.root_path.mkdir(parents=True)
+        for name in ('cgroup.procs', 'cgroup.kill'):
+            (self.root_path / name).touch()
+        self.fs = ProcessGroupFS(mount)
+        self.root = DelegatedRoot(self.root_path, self.fs)
+        self.threads = []
+        self.addCleanup(lambda: [thread.join(self.BOUND) for thread in self.threads])
+
+    def _start(self, name, target, out):
+        def body():
+            try:
+                out[name] = target()
+            except BaseException as exc:
+                out[name] = exc
+
+        thread = threading.Thread(target=body, name=name, daemon=True)
+        self.threads.append(thread)
+        thread.start()
+        return thread
+
+    def _launch_and_end(self, name):
+        with self.root.launch(name, ['/bin/true']) as run:
+            run.wait(self.BOUND)
+        return 'launched'
+
+    def _interrupted_after_mkdir_while_another_launches(self, other):
+        leaf_a = self.root_path / 'run-a'
+        real = self.fs.make_leaf
+        paused, resume = threading.Event(), threading.Event()
+
+        def make_leaf(leaf):
+            real(leaf)
+            if threading.current_thread().name == 'launch-a':
+                paused.set()
+                if not resume.wait(self.BOUND):
+                    raise AssertionError('launch A was never resumed')
+                raise KeyboardInterrupt('launch A interrupted after its mkdir')
+
+        out = {}
+        with patch.object(self.fs, 'make_leaf', side_effect=make_leaf):
+            first = self._start('launch-a', lambda: self.root.launch('run-a', ['/bin/true']), out)
+            self.assertTrue(paused.wait(self.BOUND))
+            try:
+                out['launch-b'] = self._launch_and_end(other)
+            except BaseException as exc:
+                out['launch-b'] = exc
+            resume.set()
+            first.join(self.BOUND)
+        self.assertFalse(first.is_alive())
+        self.assertIsInstance(out['launch-a'], KeyboardInterrupt)
+        self.assertFalse(os.path.lexists(leaf_a), 'the interrupted launch kept the leaf it made')
+        return out['launch-b']
+
+    def test_a_launch_of_another_name_does_not_erase_the_record_of_an_interrupted_one(self):
+        self.assertEqual(self._interrupted_after_mkdir_while_another_launches('run-b'), 'launched')
+
+    def test_a_refused_launch_of_the_same_name_does_not_erase_the_record_of_an_interrupted_one(self):
+        self.assertIsInstance(self._interrupted_after_mkdir_while_another_launches('run-a'), FileExistsError)
+
+    def test_an_interrupt_before_mkdir_leaves_the_leaf_another_launch_made(self):
+        leaf = self.root_path / 'run-a'
+        real = self.fs.make_leaf
+        a_inside, b_made, b_go = threading.Event(), threading.Event(), threading.Event()
+
+        def make_leaf(path):
+            if threading.current_thread().name == 'launch-a':
+                a_inside.set()  # launch A has sampled that no leaf existed
+                if not b_made.wait(self.BOUND):
+                    raise AssertionError('launch B never made its leaf')
+                raise KeyboardInterrupt('launch A interrupted before its own mkdir')
+            real(path)
+            b_made.set()
+            if not b_go.wait(self.BOUND):
+                raise AssertionError('launch B was never let go')
+
+        out = {}
+        with patch.object(self.fs, 'make_leaf', side_effect=make_leaf):
+            first = self._start('launch-a', lambda: self.root.launch('run-a', ['/bin/true']), out)
+            self.assertTrue(a_inside.wait(self.BOUND))
+            second = self._start('launch-b', lambda: self._launch_and_end('run-a'), out)
+            first.join(self.BOUND)
+            left_after_a = os.path.lexists(leaf)
+            b_go.set()
+            second.join(self.BOUND)
+        self.assertFalse(first.is_alive() or second.is_alive())
+        self.assertIsInstance(out['launch-a'], KeyboardInterrupt)
+        self.assertTrue(left_after_a, 'launch A removed the leaf launch B made')
+        self.assertEqual(out['launch-b'], 'launched')
+
+    def test_a_launch_leaves_no_record_set_on_its_thread(self):
+        """A make_leaf called later on the same thread, outside any launch, writes into no launch's record."""
+        out = {}
+        thread = self._start('launch-only', lambda: (self._launch_and_end('run-c'), _LEAF_MADE.get(None))[1], out)
+        thread.join(self.BOUND)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(out['launch-only'])
 
 
 if __name__ == '__main__':

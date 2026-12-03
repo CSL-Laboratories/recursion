@@ -74,6 +74,13 @@ The tests check the committed files, then break, in a scratch copy of the four f
 that they name, and check that it is named; and they check that naming the contact, the edit of
 two files the comments below describe, leaves them green, also for a quoted contact and for values
 the tests use as ones to refuse.
+`release_problems(root)` adds what must hold before a release: a reporter can write to CONTACT. It
+must be one address that email.headerregistry reads back as written, on a domain of two or more
+labels that is not a bracketed literal, its last label and its last two not a name kept for examples
+and tests (RESERVED_DOMAINS), so a placeholder, a bare word or an example address is named. Run as
+`python -X utf8 -B tools/release/licence_checks.py --release`, it prints what it names and exits 1
+while it names anything. Whether GitHub's private vulnerability reporting is switched on for the
+repository, and whether the mailbox receives mail, no file shows, and this file does not check them.
 
 The file is named *_checks.py, not test_*.py: the frozen gate (tools/ci_gate.py) fails on a
 test-named file outside its globs, and tools/release/ is not among them, so hosted CI does not run
@@ -94,6 +101,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from email.errors import HeaderParseError
 from email.headerregistry import Address
 from pathlib import Path
 from unittest import mock
@@ -148,6 +156,9 @@ are not re-signed.
 # Naming the security contact is one edit of CONTACT and of SECURITY.md together; CONTACT may then
 # be the one address SECURITY.md holds.
 CONTACT = "<role mailbox address on the project's domain: to be filled in before the first release>"
+# Before a release a reporter must be able to write to CONTACT (see release_problems). A domain whose last
+# label, or last two labels, are one of these is kept for examples and tests (RFC 2606, RFC 6761).
+RESERVED_DOMAINS = frozenset({"example", "invalid", "localhost", "test", "example.com", "example.net", "example.org"})
 SECURITY_PARTS = ("> **Draft.**", "## Reporting a vulnerability\n", "## Supported versions\n", "## Scope\n",
                   "## What the code defends, and what it does not yet\n")
 PUBLIC_ISSUE = "Please do not report a suspected vulnerability in a public issue"
@@ -974,6 +985,29 @@ def problems(root: Path | str) -> list[str]:
             + holder_problems(root))
 
 
+def contact_problems() -> list[str]:
+    """CONTACT named when a reporter cannot write to it: when it is not one address that
+    email.headerregistry reads back as written, when its domain is a bracketed literal or has fewer than
+    two labels or an empty one, or when the domain is kept for examples and tests (RESERVED_DOMAINS)."""
+    try:
+        address = Address(addr_spec=CONTACT)
+        domain = address.domain.lower()
+        written = address.addr_spec == CONTACT and bool(address.username)
+    except (ValueError, TypeError, IndexError, HeaderParseError):
+        domain, written = "", False
+    labels = domain.split(".")
+    if (not written or domain.startswith("[") or len(labels) < 2 or not all(labels)
+            or labels[-1] in RESERVED_DOMAINS or ".".join(labels[-2:]) in RESERVED_DOMAINS):
+        return ["SECURITY.md's contact (CONTACT) is not an address a reporter can write to: it is a placeholder, "
+                "not one address, or on a domain kept for examples and tests; a release waits until it is named"]
+    return []
+
+
+def release_problems(root: Path | str) -> list[str]:
+    """What must hold before a release: every rule problems() names, and a contact a reporter can write to."""
+    return problems(root) + contact_problems()
+
+
 class LicenceTests(unittest.TestCase):
     """The committed files hold every rule."""
 
@@ -1026,6 +1060,14 @@ class BrokenRuleTests(unittest.TestCase):
             self.skipTest(f"missing or oversized in the repository, which LicenceTests names: {unusable}")
         for rel in FILES:
             (self.root / rel).write_bytes((ROOT / rel).read_bytes().replace(b"\r\n", b"\n"))
+
+    CONTACT_PROBLEM = "SECURITY.md's contact (CONTACT) is not an address a reporter can write to"
+
+    def released(self, root: Path | str | None = None) -> list[str]:
+        try:
+            return release_problems(root or self.root)  # noqa: F821 - named where it exists
+        except Exception as exc:  # noqa: BLE001 - reported through the assertion, not as an error
+            return [f"the checks crashed: {exc!r}"]
 
     def found(self, root: Path | str | None = None) -> list[str]:
         try:
@@ -2275,6 +2317,40 @@ class BrokenRuleTests(unittest.TestCase):
             with self.subTest(constant=constant):
                 self.name_and_rerun(constant, old, rel, new)
 
+    def test_the_release_check_refuses_a_contact_no_one_can_write_to(self) -> None:
+        """A placeholder, a value that is not one address, and an address on a domain kept for examples
+        and tests are each named before a release (the domain list emptied for the first kind, so that
+        each is refused for its own reason)."""
+        for value, reserved in (("<role mailbox address: to be filled in before the first release>", frozenset()),
+                                ("", frozenset()), ("security", frozenset()), ("security@", frozenset()),
+                                ("@example.invalid", frozenset()), ("security@invalid", frozenset()),
+                                ("security@example..invalid", frozenset()), ("security@.example.invalid", frozenset()),
+                                ("security@[192.0.2.1]", frozenset()), (" security@example.invalid", frozenset()),
+                                ("Security <security@example.invalid>", frozenset()),
+                                ("security@example.invalid, triage@example.invalid", frozenset()),
+                                ("security@example.invalid", None), ("security@mail.example.com", None),
+                                ("security@EXAMPLE.ORG", None), ("security@example.net", None),
+                                ("security@localhost", None), ("security@host.test", None), ("security@lab.example", None)):
+            patch = {"CONTACT": value} if reserved is None else {"CONTACT": value, "RESERVED_DOMAINS": reserved}
+            with self.subTest(contact=value), mock.patch.dict(globals(), patch):
+                named = self.released()
+                self.assertTrue(any(p.startswith(self.CONTACT_PROBLEM) for p in named), named)
+
+    def test_the_release_check_takes_a_named_contact_and_needs_its_sentence(self) -> None:
+        """A contact a reporter can write to, named in CONTACT and SECURITY.md, leaves the release checks
+        naming nothing (the domain list emptied, so that the tests name no real domain); without the
+        sentence that names it, SECURITY.md names no channel and the release checks say so."""
+        current = CONTACT
+        for named in ("security@example.invalid", '"audit desk"@example.invalid', "security@mail.example.invalid"):
+            with self.subTest(contact=named), mock.patch.dict(globals(), {"CONTACT": named,
+                                                                          "RESERVED_DOMAINS": frozenset()}):
+                saved = (self.root / "SECURITY.md").read_bytes()
+                self.edit("SECURITY.md", current, named)
+                self.assertEqual(self.released(), [])
+                self.edit("SECURITY.md", f"Report it privately to {named}.", "")
+                self.assertIn(f"SECURITY.md does not say {f'Report it privately to {named}.'!r}", self.released())
+                (self.root / "SECURITY.md").write_bytes(saved)
+
     def test_R3_quoted_contact_two_edits_keep_suite_green(self) -> None:
         """And a quoted contact (Astra's and Sol's), which Python spells with escapes or other quotes."""
         for new in ('"audit desk"@example.invalid', '"audit.release"@example.invalid', '"q\\\\r"@example.invalid'):
@@ -2283,4 +2359,8 @@ class BrokenRuleTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--release"]:
+        named = release_problems(ROOT)
+        print("\n".join(named) if named else "the release checks name nothing")
+        sys.exit(1 if named else 0)
     unittest.main()

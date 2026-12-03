@@ -715,6 +715,18 @@ class RoundSchemaTests(unittest.TestCase):
         self.assertNotEqual(_schema_errors(dict(h02, landlock_scopes=["signal"])), [])
         self.assertEqual(_schema_errors(dict(h02, landlock_abi=5, landlock_scopes=[])), [])
 
+    def test_below_abi_6_a_record_names_no_scope_and_what_the_wall_writes_validates(self):
+        h01 = _fixture("h01-a-proven-wall.json")
+        for abi in (5, 6):
+            with self.subTest(abi=abi):  # the scopes the wall itself asks at that ABI (a stand-in ABI: nothing is applied)
+                _, scopes = wall_linux._ruleset_attr(abi)
+                self.assertEqual(_schema_errors(dict(h01, landlock_abi=abi, landlock_scopes=scopes)), [])
+        for scopes in (["signal"], ["abstract_unix_socket", "signal"]):
+            with self.subTest(scopes=scopes):
+                self.assertNotEqual(_schema_errors(dict(h01, landlock_abi=5, landlock_scopes=scopes)), [])
+                self.assertNotEqual(_schema_errors(dict(h01, landlock_abi=5, landlock_scopes=scopes, proven=False,
+                                                        proven_over=None)), [], "proven or not")
+
     def test_a_proven_record_credits_only_truncation_to_the_filter(self):
         h01 = _fixture("h01-a-proven-wall.json")
         self.assertEqual(_schema_errors(dict(h01, writes=dict(h01["writes"], truncate="refused_by_filter"))), [])

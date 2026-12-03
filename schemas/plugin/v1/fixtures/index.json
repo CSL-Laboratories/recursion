@@ -2987,6 +2987,15 @@
         "keyword": "enum",
         "at": "/filter_program/algorithm"
       }
+    },
+    {
+      "file": "bad/wall.v1/b32-scopes-named-below-abi-6.json",
+      "schema": "wall.v1.json",
+      "rule": "Below Landlock ABI 6 the wall asks no scope, so a record names none.",
+      "expect": {
+        "keyword": "maxItems",
+        "at": "/landlock_scopes"
+      }
     }
   ]
 }

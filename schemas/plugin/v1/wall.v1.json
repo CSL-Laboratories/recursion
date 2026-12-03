@@ -861,6 +861,25 @@
           }
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "landlock_abi": {
+            "maximum": 5
+          }
+        },
+        "required": [
+          "landlock_abi"
+        ]
+      },
+      "then": {
+        "properties": {
+          "landlock_scopes": {
+            "maxItems": 0
+          }
+        }
+      }
     }
   ],
   "$defs": {

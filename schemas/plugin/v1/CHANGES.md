@@ -15,6 +15,8 @@ draft 13. The seven proven good fixtures (`h01`, `h02`, `h07`, `h09`, `h20`, `h2
 with the choice and the digest of the program `build_filter` gives for their own machine, Landlock ABI and list.
 The generated bad fixtures (`m-`, `u-`, `v-`, `f-`) are made again, each as one good fixture of the index with the
 one change its file name names, and nine new bad fixtures each break one rule this draft adds.
+A record whose `landlock_abi` is below 6 names no `landlock_scopes` (the wall asks none there), as a proven
+record at 6 or above names both: what it also breaks is a record below 6 that names a scope (`b32`).
 
 ## `wall.v1.json` stays `1.0-draft.12`: words only (Nov 25, 2026)
 

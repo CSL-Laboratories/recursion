@@ -4,6 +4,45 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `manifest.v1.json` is `1.0-draft.4` (2026-11-28)
+
+Names only; no field of a manifest changed: three record kinds join the held record kinds, appended in this
+order: `session.v1` (a session a plugin keeps for the runs it asks for), `routine.record.v1` (the person's
+routine record: what a routine may start) and `node.receipt.v1` (what one machine reported for one run's
+Stop). The five held before keep their words. No field declares record kinds yet, so a validator answers
+every manifest as before and nothing is refused for these names here; they are held so that no plugin
+claims one first. The permission `levers` joins the held permissions, after `computer`: to read and move
+settings for the model a person is working with, inside the tiers the person set. A manifest that asks
+for it is refused `permission_reserved` with the words 'levers is reserved; not available in this
+release' before its permissions are checked for an unknown name or for their order, and nothing grants
+it. What it breaks: a manifest that asked for `levers` was refused `manifest_unknown_permission` and is
+now refused `permission_reserved`; a validator refuses it at the same place as before ('enum' at
+'/permissions/N'). A consumer that holds this file to `1.0-draft.2` now reads `1.0-draft.4`. Nothing else a
+validator or the parser answers changes.
+
+## `host.v1.json` is `1.0-draft.9` (2026-11-28)
+
+Names only: no message, field or code changed. The reserved call names a
+plugin's host sends to the daemon grow, appended in this order: `run.input`, `unit.stop`, `event.append`,
+`engine.register`, `routine.propose`, `occurrence.report`, `process.start`, `process.run`. Each is refused
+`call_reserved` with the words 'reserved; not available in this release' before any other check of the name,
+and nothing is built for it: no handler, no record writer, and no permission, since a reservation grants
+nothing; `process.start` and `process.run` will need the existing permission `process` when they are built.
+A plugin's host whose functions offer a held call name is refused `call_reserved` with the same words before
+its end is made. A new list, `x-reserved.daemon_call_names`, holds the call names the daemon is to send a
+plugin's host, apart from `call_names`, whose names a host sends: `computer.snapshot` and `computer.perform`
+(the daemon to the computer and browser executor), `run.ended` (a run ended, with its usage) and
+`admission.check` (whether a run may start; the core's answer is the last). At the host each is refused
+`call_reserved` with the same words before any other check of the name; at the daemon each is a name it
+does not know. The seam of model control and a plugin's private preferences are held the same way: the
+names a host sends grow by `levers.read`, `levers.move`, `levers.propose`, `levers.propose_rule`,
+`prefs.put` and `prefs.get`, and the names the daemon sends by `run.brief` (a run's start brief). The
+names held for the core are one table in `README.md`. A new list, `x-reserved.event_types`, holds event
+types by name: `levers.changed`, model control's one change event; no message carries an event type yet,
+so it is held and not refused here. What it breaks: a host that sent one
+of these names got `call_unknown` and now gets `call_reserved`, and so does a daemon that sends a host one of
+the daemon's names; a plugin whose functions offer one is refused.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-26)
 
 Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at

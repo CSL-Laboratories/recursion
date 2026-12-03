@@ -47,8 +47,37 @@
         "stop_reserved_silent_ms": {
           "type": "integer",
           "default": 2000,
-          "description": "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1.",
-          "minimum": 1
+          "description": "Milliseconds every connection to the daemon has to send its whole first request; one that has not sent it in this long is closed. Until that request is read a connection holds no connection slot and no connection kept for Stop.",
+          "minimum": 1,
+          "maximum": 30000
+        },
+        "control_idle_ms": {
+          "type": "integer",
+          "default": 30000,
+          "description": "Milliseconds a connection may stay silent between an answer and its next whole request before it is closed.",
+          "minimum": 100,
+          "maximum": 600000
+        },
+        "control_reading_frame_bytes": {
+          "type": "integer",
+          "default": 65536,
+          "description": "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection whose first request is announced larger is read on an ordinary connection slot, or answered busy when none is free.",
+          "minimum": 4096,
+          "maximum": 1048576
+        },
+        "control_reading_max": {
+          "type": "integer",
+          "default": 512,
+          "description": "How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start.",
+          "minimum": 16,
+          "maximum": 65536
+        },
+        "control_listen_backlog": {
+          "type": "integer",
+          "default": 4096,
+          "description": "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the system's own limit (net.core.somaxconn on Linux) still applies.",
+          "minimum": 16,
+          "maximum": 65535
         }
       },
       "additionalProperties": true

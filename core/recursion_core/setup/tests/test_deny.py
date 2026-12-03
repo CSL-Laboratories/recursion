@@ -306,6 +306,21 @@ class DenyDeviceSpellingOnWindowsTests(unittest.TestCase):
         os.remove(self.secret)
         self.assertTrue(deny.is_denied(self.secret, home))
 
+    def test_a_hard_link_under_a_name_only_a_device_spelling_gives_is_denied(self):
+        # Windows reads a trailing dot or space off a name and takes nul for a device, except
+        # after \\?\: only that spelling makes these names, and only it removes them again.
+        folder = "\\\\?\\" + self.device(os.path.dirname(self.secret))
+        links = []
+        for name in ("twin.", "twin ", "nul"):
+            link = folder + "\\" + name
+            os.link(self.secret, link)
+            self.addCleanup(os.remove, link)
+            links.append(link)
+        for home in (self.home, "\\\\?\\" + self.device(self.home), "\\\\.\\" + self.device(self.home)):
+            for link in links:
+                with self.subTest(home=home, path=link):
+                    self.assertTrue(deny.is_denied(link, home))
+
 
 if __name__ == "__main__":
     unittest.main()

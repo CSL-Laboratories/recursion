@@ -75,7 +75,7 @@ def is_denied(path, home: str) -> bool:
     text = _decode(path)
     if type(home) is not str or not home:
         return False
-    names = _names(text)
+    names, given = _spellings(text)
     entries = denied_paths(home)
     for denied in entries:
         try:
@@ -86,13 +86,21 @@ def is_denied(path, home: str) -> bool:
             for name in names:
                 if _within(name, entry):
                     return True
-    return _same_file(names[-1], entries)
+    # Windows reads a trailing dot or space off a name and takes a name such as nul for a device,
+    # except after \\?\, so the folded name can be another file: the resolved name as given is
+    # probed too.
+    return _same_file(names[-1], entries) or (given != names[-1] and _same_file(given, entries))
 
 
 def _names(text: str) -> tuple[str, ...]:
+    return _spellings(text)[0]
+
+
+def _spellings(text: str) -> tuple[tuple[str, ...], str]:
     plain = _fold(os.path.abspath(text))
-    resolved = _fold(os.path.realpath(text))
-    return (plain,) if resolved == plain else (plain, resolved)
+    given = os.path.realpath(text)
+    resolved = _fold(given)
+    return ((plain,) if resolved == plain else (plain, resolved)), given
 
 
 def _within(name: str, denied: str) -> bool:

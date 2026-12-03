@@ -178,7 +178,7 @@ class DenyPathKindTests(unittest.TestCase):
             ("str", path),
             ("a str subclass", _Text(path)),
             ("bytes", raw),
-            ("a path object of str", pathlib.PurePath(path)),
+            ("a path object of str", pathlib.Path(path)),
             ("a path object of bytes", _GivesBytes(raw)),
             ("a folder entry of a str listing", self.entry(self.folder, leaf)),
             ("a folder entry of a bytes listing", self.entry(os.fsencode(self.folder), os.fsencode(leaf))),

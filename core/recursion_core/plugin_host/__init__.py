@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import sys
 import types
 from collections import deque
@@ -44,9 +45,16 @@ DEFAULT_GIL_CHECK = "on"
 # hide a starter's own LC_CTYPE, which the locale step may overwrite. So there an image counts as clean
 # only when this host made it itself (it carries RESTARTED) and os.environ then holds the marker alone;
 # the one name the interpreter itself may add to os.environ is LC_CTYPE, and it is set aside only with
-# a value that locale step writes.
+# a value that locale step writes. On macOS the platform itself writes one more name: CoreFoundation,
+# which the interpreter links there, writes __CF_USER_TEXT_ENCODING into the environment of a process
+# that lacks it, so the image the restart makes holds it although the restart passed the marker alone.
+# It is set aside on macOS only, and only with a value of the form CoreFoundation writes: three numbers
+# joined by colons, the first in hex (the user, the text encoding, the region). Any other name, or that
+# name with any other value or on any other system, still leaves the image not clean.
 RESTART_GUARD = "CSL_PLUGIN_HOST_CLEAN"
 _LOCALE_NAME, _LOCALE_VALUES = "LC_CTYPE", ("C.UTF-8", "C.utf8", "UTF-8")
+_MACOS_NAME = "__CF_USER_TEXT_ENCODING"
+_MACOS_VALUE = re.compile(r"0x[0-9A-Fa-f]{1,8}(?::(?:0x[0-9A-Fa-f]{1,8}|[0-9]{1,10})){2}")
 
 # How many restarts there are is decided by the mechanism, not by a figure: a restart appends this one
 # word to the command line, and an image that carries it never restarts again. A host whose block is
@@ -66,7 +74,8 @@ EXIT_ENVIRONMENT_NOT_CLEAN = 78
 def _environment_is_clean():
     """True when the environment block holds nothing, or exactly RESTART_GUARD=1 (see above).
 
-    Without the kernel's record it is true only for an image this host made by its own restart."""
+    Without the kernel's record it is true only for an image this host made by its own restart, and the
+    names the interpreter and, on macOS, the platform write there are set aside as said above."""
     try:
         with open("/proc/self/environ", "rb") as record:
             held = [item for item in record.read().split(b"\0") if item]
@@ -79,6 +88,8 @@ def _environment_is_clean():
     environment = dict(os.environ)
     if environment.get(_LOCALE_NAME) in _LOCALE_VALUES:
         del environment[_LOCALE_NAME]
+    if sys.platform == "darwin" and _MACOS_VALUE.fullmatch(environment.get(_MACOS_NAME, "")):
+        del environment[_MACOS_NAME]
     return environment in ({}, {RESTART_GUARD: "1"})
 
 

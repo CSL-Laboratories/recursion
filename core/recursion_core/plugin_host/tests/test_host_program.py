@@ -1259,6 +1259,19 @@ class HostProgramTests(unittest.TestCase):
         self.assert_refusal(replies[0], None, "host_start_refused", "environment_not_clean")
         self.assertEqual(self.starts, 2)
 
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_n1_on_macos_the_name_the_platform_writes_into_each_image_does_not_refuse_the_start(self):
+        # A Mac has no kernel record to read, and its platform writes __CF_USER_TEXT_ENCODING into the
+        # environment of every image, the restarted one too. Both are stood in for here, in each image.
+        prelude = "sys.platform = 'darwin'\nos.environ.setdefault('__CF_USER_TEXT_ENCODING', '0x1F5:0x0:0x0')\n"
+        plugin = b"import os\ndef registry():\n    return dict(os.environ)\n"
+        for environ in ({}, {MARKER: "1"}, {CANARY_NAME: CANARY}):
+            with self.subTest(environ=environ):
+                replies, _, _, _ = self.exchange(HELLO, load(plugin), call(7, "registry"), BYE, environ=environ,
+                                                 standin="norecord", prelude=prelude)
+                self.assertEqual(self.starts, 2)
+                self.assertEqual(replies, [result(7, {})])
+
 
 class _StandInChannel:
     """The host program's channel without a process: the real codec, and the frames sent kept in a list.
@@ -1616,6 +1629,46 @@ class EscapedNestingRefusalTests(unittest.TestCase):
             core(1, b"next"),
             result(8, {"next": "answer-1"}),
         ])
+
+
+class EnvironmentNamesThePlatformWritesTests(unittest.TestCase):
+    """Without the kernel's record, the name macOS itself writes into a restarted image is set aside there only, and
+    only with a value of the form it writes; anything else still leaves the image not clean."""
+
+    NAME, WRITTEN = "__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"
+
+    def clean(self, environ, platform="darwin", restarted=True):
+        from unittest import mock
+
+        from recursion_core import plugin_host
+
+        def no_record(name, *args, **kwargs):
+            raise OSError("no record of %s" % name)
+
+        argv = [sys.executable, "-m", "recursion_core.plugin_host"] + ([RESTARTED] if restarted else [])
+        with mock.patch.object(plugin_host, "open", no_record, create=True), \
+                mock.patch.object(sys, "orig_argv", argv), mock.patch.object(sys, "platform", platform), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            return plugin_host._environment_is_clean()
+
+    def test_on_macos_the_name_the_platform_writes_is_set_aside_with_its_own_form_only(self):
+        for value in (self.WRITTEN, "0x1F5:0:0", "0x0:0x8000100:0xE"):
+            with self.subTest(value=value):
+                self.assertTrue(self.clean({MARKER: "1", self.NAME: value}))
+                self.assertTrue(self.clean({self.NAME: value}))
+                self.assertTrue(self.clean({MARKER: "1", self.NAME: value, "LC_CTYPE": "UTF-8"}))
+        for value in ("", "stand-in", "0x1F5:0x0", "0x1F5:0x0:0x0:0x0", self.WRITTEN + "\n", " " + self.WRITTEN,
+                      "1F5:0:0", "0x1F5:0x0:0x0;" + CANARY):
+            with self.subTest(value=value):
+                self.assertFalse(self.clean({MARKER: "1", self.NAME: value}))
+        with self.subTest(platform="linux"):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN}, platform="linux"))
+        with self.subTest(restarted=False):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN}, restarted=False))
+        with self.subTest(another_name=True):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN, CANARY_NAME: CANARY}))
+        with self.subTest(another_marker=True):
+            self.assertFalse(self.clean({MARKER: "0", self.NAME: self.WRITTEN}))
 
 
 class HostEndsWithItsChannelTests(unittest.TestCase):

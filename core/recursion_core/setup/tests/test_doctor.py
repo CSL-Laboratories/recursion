@@ -228,13 +228,13 @@ class DoctorReportTests(unittest.TestCase):
 
         home = "/home/operator"
         paths = set(deny.denied_paths(home))
-        self.assertIn(os.path.join(home, ".claude", ".credentials.json"), paths)
+        self.assertIn(os.path.abspath(os.path.join(home, ".claude", ".credentials.json")), paths)
         for entry in ENGINE_STORE_ENTRIES:
             self.assertIn(os.path.abspath(os.path.join(home, entry)), paths, entry)
         for row in SIGNIN_STORES.values():
             store = row.get("store_path") or ""
             if store.startswith("~/"):
-                self.assertIn(os.path.join(home, store[2:]), paths, store)
+                self.assertIn(os.path.abspath(os.path.join(home, store[2:])), paths, store)
             elif store.startswith("unconfirmed"):
                 self.assertFalse(any(store in path for path in paths))
         self.assertTrue(deny.is_denied(os.path.join(home, ".pi", "agent", "auth.json"), home))

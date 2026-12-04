@@ -32,6 +32,11 @@ def _remember_open(event, args):
 
 sys.addaudithook(_remember_open)
 
+# Exactly two leading slashes read as one is a POSIX rule. On Windows a path begins with a drive,
+# so '/' before a drive path names no file; the Windows spellings with two leading separators are
+# the device prefixes tested below and share paths (\\host\share\...), which the check does not fold.
+_POSIX_ONLY = unittest.skipUnless(os.sep == "/", "a POSIX spelling: Windows paths begin with a drive")
+
 
 class DenySpellingTests(unittest.TestCase):
     def setUp(self):
@@ -49,14 +54,17 @@ class DenySpellingTests(unittest.TestCase):
     def denied(self, path):
         return deny.is_denied(path, self.home)
 
+    @_POSIX_ONLY
     def test_two_leading_slashes_as_text(self):
         path = "/" + self.secret
         self.assertTrue(path.startswith("//") and not path.startswith("///"))
         self.assertTrue(self.denied(path))
 
+    @_POSIX_ONLY
     def test_two_leading_slashes_as_bytes(self):
         self.assertTrue(self.denied(os.fsencode("/" + self.secret)))
 
+    @_POSIX_ONLY
     def test_a_home_with_two_leading_slashes_names_the_same_entries(self):
         entries = deny.denied_paths("/" + self.home)
         self.assertEqual(entries, deny.denied_paths(self.home))
@@ -91,11 +99,19 @@ class DenySpellingTests(unittest.TestCase):
         self.assertTrue(self.denied(twin))
 
     def test_the_spellings_denied_before_stay_denied(self):
+        # The relative spelling is taken from a working folder beside the home: Windows has no
+        # relative path from a working folder on one drive to a file on another.
+        elsewhere = os.path.join(os.path.dirname(self.home), "elsewhere")
+        os.mkdir(elsewhere)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(elsewhere)
         bare = self.secret.lstrip("/")
         for path in ("///" + bare, self.secret + "/", self.folder + "/./.credentials.json",
                      self.folder + "/../.claude/.credentials.json", self.folder + "//.credentials.json",
                      os.path.relpath(self.secret), os.fsencode(self.secret), self.secret):
             with self.subTest(path=path):
+                if os.sep != "/" and path == "///" + bare:
+                    self.skipTest("a POSIX spelling: Windows paths begin with a drive")
                 self.assertTrue(self.denied(path))
 
     def test_a_file_that_is_not_denied_stays_not_denied(self):
@@ -246,6 +262,74 @@ class DenyWideFormTests(unittest.TestCase):
         self.assertFalse(os.path.lexists(secret))
         self.assertIn(os.path.join(link, ".claude", ".credentials.json"), deny.denied_paths(link))
         self.assertTrue(deny.is_denied(secret, link))
+
+
+class DenyDevicePrefixTests(unittest.TestCase):
+    """Windows also names a path through a device prefix: \\\\?\\C:\\..., \\\\.\\C:\\... and \\\\?\\UNC\\host\\share\\...."""
+
+    def test_the_prefix_is_read_off_and_a_name_without_one_is_kept(self):
+        for given, plain in (("\\\\?\\C:\\Users\\a\\.claude\\.credentials.json", "C:\\Users\\a\\.claude\\.credentials.json"),
+                             ("\\\\.\\c:\\a", "c:\\a"), ("\\\\?\\UNC\\host\\share\\a", "\\\\host\\share\\a"),
+                             ("\\\\?\\unc\\host\\share\\a", "\\\\host\\share\\a"),
+                             ("\\\\?\\GLOBALROOT\\Device\\a", "\\\\?\\GLOBALROOT\\Device\\a"),
+                             ("\\\\host\\share\\a", "\\\\host\\share\\a"), ("C:\\a", "C:\\a"), ("/home/a", "/home/a")):
+            with self.subTest(given=given):
+                self.assertEqual(deny._fold(given), plain)
+
+
+@unittest.skipUnless(os.sep == "\\", "a device prefix is a Windows path")
+class DenyDeviceSpellingOnWindowsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = os.path.join(os.path.realpath(folder.name), "home")
+        os.mkdir(self.home, 0o700)
+        self.secret = os.path.join(self.home, ".claude", ".credentials.json")
+        self.notes = os.path.join(self.home, ".claude", "notes.txt")
+        os.mkdir(os.path.dirname(self.secret), 0o700)
+        for path in (self.secret, self.notes):
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("made up for this test")
+
+    def device(self, path):
+        # A share path \\host\share\x is spelled \\?\UNC\host\share\x; a drive path C:\x as \\?\C:\x.
+        return "UNC" + path[1:] if path.startswith("\\\\") else path
+
+    def spellings(self, path):
+        tail = self.device(path)
+        return ("\\\\?\\" + tail, "//?/" + tail.replace("\\", "/"), "\\\\.\\" + tail, os.fsencode("\\\\?\\" + tail))
+
+    def test_a_device_spelling_is_denied_when_the_file_is_there_and_when_it_is_not(self):
+        for there in (True, False):
+            if not there:
+                os.remove(self.secret)
+            for path in self.spellings(self.secret):
+                with self.subTest(there=there, path=path):
+                    self.assertTrue(deny.is_denied(path, self.home))
+            for path in self.spellings(self.notes):
+                with self.subTest(there=there, path=path):
+                    self.assertFalse(deny.is_denied(path, self.home))
+
+    def test_a_home_given_by_a_device_spelling_names_the_same_entries(self):
+        home = "\\\\?\\" + self.device(self.home)
+        self.assertEqual(deny.denied_paths(home), deny.denied_paths(self.home))
+        os.remove(self.secret)
+        self.assertTrue(deny.is_denied(self.secret, home))
+
+    def test_a_hard_link_under_a_name_only_a_device_spelling_gives_is_denied(self):
+        # Windows reads a trailing dot or space off a name and takes nul for a device, except
+        # after \\?\: only that spelling makes these names, and only it removes them again.
+        folder = "\\\\?\\" + self.device(os.path.dirname(self.secret))
+        links = []
+        for name in ("twin.", "twin ", "nul"):
+            link = folder + "\\" + name
+            os.link(self.secret, link)
+            self.addCleanup(os.remove, link)
+            links.append(link)
+        for home in (self.home, "\\\\?\\" + self.device(self.home), "\\\\.\\" + self.device(self.home)):
+            for link in links:
+                with self.subTest(home=home, path=link):
+                    self.assertTrue(deny.is_denied(link, home))
 
 
 if __name__ == "__main__":

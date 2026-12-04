@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -202,7 +203,7 @@ class ImportTests(unittest.TestCase):
         self.assertTrue(getattr(names["RenderTests"], "__unittest_skip__", False))
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class InstallTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="install-")
@@ -1578,7 +1579,7 @@ class InstallTests(unittest.TestCase):
             self.assertEqual(synced, ["dir", "dir", "file", "dir", "file", "dir", "dir"])
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class StoreTests(unittest.TestCase):
     """``install`` and ``upgrade`` make the breaker store and the revocation store before the unit."""
 
@@ -1739,7 +1740,7 @@ class StoreTests(unittest.TestCase):
                     self.assertLessEqual(set(os.listdir(self.store_dir)), {"breaker.sqlite3"})  # no temporary file
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class CustodyRootMadeTests(unittest.TestCase):
     """Review 1 of #410, Codex GPT-6.1 Sol R1 and GPT-6 Astra R1: the custody root ``install`` or ``upgrade``
     makes, or finds made meanwhile by another caller, is held to the custody rule before the unit is written

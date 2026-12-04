@@ -14,7 +14,9 @@ answered as not denied.
 
 A path is denied when one of its names is a denied entry or lies inside one, each name of the
 path against each name of the entry: the name made absolute, with a leading ``//`` read as ``/``
-(POSIX leaves exactly two leading slashes to the system; Linux reads them as one), and the
+(POSIX leaves exactly two leading slashes to the system; Linux reads them as one) and a
+Windows device prefix read off (the drive path and the share path that a ``?`` or ``.``
+device name spells), and the
 name with every link resolved (``os.path.realpath``, which reads links and opens no file).
 Where the path and a denied entry both exist, the path is also denied when it, or a folder on
 its resolved way, is the same file as a denied entry (``st_dev`` and ``st_ino`` from
@@ -73,7 +75,7 @@ def is_denied(path, home: str) -> bool:
     text = _decode(path)
     if type(home) is not str or not home:
         return False
-    names = _names(text)
+    names, given = _spellings(text)
     entries = denied_paths(home)
     for denied in entries:
         try:
@@ -84,13 +86,21 @@ def is_denied(path, home: str) -> bool:
             for name in names:
                 if _within(name, entry):
                     return True
-    return _same_file(names[-1], entries)
+    # Windows reads a trailing dot or space off a name and takes a name such as nul for a device,
+    # except after \\?\, so the folded name can be another file: the resolved name as given is
+    # probed too.
+    return _same_file(names[-1], entries) or (given != names[-1] and _same_file(given, entries))
 
 
 def _names(text: str) -> tuple[str, ...]:
+    return _spellings(text)[0]
+
+
+def _spellings(text: str) -> tuple[tuple[str, ...], str]:
     plain = _fold(os.path.abspath(text))
-    resolved = _fold(os.path.realpath(text))
-    return (plain,) if resolved == plain else (plain, resolved)
+    given = os.path.realpath(text)
+    resolved = _fold(given)
+    return ((plain,) if resolved == plain else (plain, resolved)), given
 
 
 def _within(name: str, denied: str) -> bool:
@@ -104,6 +114,14 @@ def _fold(text: str) -> str:
     # abspath and realpath fold three or more leading slashes to one; exactly two they keep.
     if text.startswith("//") and not text.startswith("///"):
         return text[1:]
+    # Windows names C:\x also as \\?\C:\x or \\.\C:\x, and \\host\share\x as \\?\UNC\host\share\x;
+    # abspath keeps both prefixes and realpath keeps \\?\. An absolute POSIX name never starts so.
+    if text[:4] in ("\\\\?\\", "\\\\.\\"):
+        rest = text[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if rest[1:2] == ":" and rest[:1].isalpha():
+            return rest
     return text
 
 

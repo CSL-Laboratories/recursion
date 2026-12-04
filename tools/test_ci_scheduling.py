@@ -327,7 +327,7 @@ class WorkflowShapeTests(unittest.TestCase):
         tests = job_block("linux-tests")
         self.assertIn("name: Linux tests\n", tests)
         self.assertIn("runs-on: ubuntu-24.04", tests)
-        self.assertIn("timeout-minutes: 15\n", tests)
+        self.assertIn("timeout-minutes: 25\n", tests)
         self.assertEqual(job_needs(tests), ["preflight", "settle"])
         for needle in ("fetch-depth: 0", "tools/ci_gate.py --force", "tools/perf_ci.py", "::warning::"):
             self.assertIn(needle, tests)

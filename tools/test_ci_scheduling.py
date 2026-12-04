@@ -339,7 +339,7 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 20\n", windows)
         self.assertIn("core.longpaths true", windows)
         self.assertIn("runs-on: macos-latest", macos)
-        self.assertIn("timeout-minutes: 15\n", macos)
+        self.assertIn("timeout-minutes: 25\n", macos)
         pip = 'python -P -m pip install --only-binary=:all: -r "$REQUIREMENTS_CI"'
         for block in (tests, windows, macos):
             self.assertIn("working-directory: ${{ runner.temp }}", block)

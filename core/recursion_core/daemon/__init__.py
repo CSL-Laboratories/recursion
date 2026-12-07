@@ -1592,8 +1592,11 @@ class SystemdUserManager:
     def remove_cleared_cgroup(self, unit, group, *, marker=None, identity=None):
         """Remove the recorded cgroup directory after a walk found it empty.
 
-        ``removed`` only when this call's ``rmdir`` of the checked inode succeeded, the held
-        parent no longer holds the leaf name, and the recorded path still names that parent.
+        ``removed`` only when this call's ``rmdir`` of the leaf name relative to the held
+        parent succeeded, the held parent no longer holds the leaf name, and the recorded path
+        still names that parent. The rmdir removes the name, not the checked inode: a leaf
+        renamed in its parent and replaced by an empty folder between the identity stat and
+        the rmdir is not told apart.
         ``absent`` when the proved directory was already gone. This call did not remove it.
         ``populated`` when a re-read shows a live process, the leaf is gone from the held
         parent at the re-read, the re-read could not be made, or after the removal call the

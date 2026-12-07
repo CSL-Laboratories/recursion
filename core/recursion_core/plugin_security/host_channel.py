@@ -367,7 +367,7 @@ def _check_fields(kind: str, message: dict) -> None:
     if kind == "hello":
         if type(message["channel"]) is not str or message["channel"] != CHANNEL:  # the type first: no value's code runs
             raise bad("channel")
-        if "gil_check" in message and message["gil_check"] not in ("on", "off"):
+        if "gil_check" in message and (type(message["gil_check"]) is not str or message["gil_check"] not in ("on", "off")):
             raise bad("gil_check")
     elif kind == "load":
         plugin_id = message["plugin_id"]

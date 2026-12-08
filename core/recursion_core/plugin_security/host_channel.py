@@ -7,13 +7,12 @@ below are the schema's, and a test holds them equal to it. Frames are those of
 ``control_transport/framing.py``, reused as they are: ``encode``/``decode`` here only wrap its
 ``encode_frame``/``decode_body``.
 
-What this module settles, and nothing more (the host program, its wall and the broker's handles are
-later work):
+What this module settles (the host program uses this channel; the wall and broker handles are later work):
 
 * ``check_message(message, receiver=...)``: a message is one object of a known type with exactly
-  its fields, sent by a side that may send it. Every field name is plain text (``str`` itself, as
-  ``decode`` makes it): a field name of any other kind, a subclass of ``str`` too, is refused
-  ``message_invalid`` before anything of the message is read. A field's value is compared with anything only
+  its required and permitted optional fields, sent by a side that may send it. Every field name is
+  plain text (``str`` itself, as ``decode`` makes it): a field name of any other kind, a subclass of
+  ``str`` too, is refused ``message_invalid`` before anything of the message is read. A field's value is compared with anything only
   once its type is held (an exact ``str`` before a text is compared), so no value's own code runs in a check
   and nothing it raises escapes ``receive``. A type the receiver does not know is refused
   ``message_unknown``; a reserved type ``message_reserved``; the channel stays up in both cases
@@ -72,6 +71,12 @@ later work):
   the next request on that thread is served. The end's lock such an exception may leave held (one raised on
   the line of ``with self._lock:``) is not let go by this: the thread that holds it still enters, any other
   thread waits.
+  A program above an end keeps the same rule for its own requests by asking the end first
+  (``_is_inside``): the host program's relay of a core request refuses such a request with
+  ``ChannelReentered`` before it sends anything.
+* A refusal that ARRIVES is read as a refusal whatever its code (``_read_refusal``): its code is kept as
+  it came and ``known`` says whether this release lists it; a refusal of ours is made only with a
+  listed code, and ``refusal`` never writes a read one whose code is not listed.
 * ``receive`` keeps the message it is handed, without a copy: the caller hands the message over and
   does not change it afterwards. ``decode`` makes a new object for every frame it reads.
 * Frame size: a ``load`` frame (daemon to host only) may be as large as the daemon's largest package
@@ -139,7 +144,7 @@ __all__ = [
 CHANNEL = "csl-plugin-host/1"
 RESERVED_TEXT = "reserved; not available in this release"
 
-# type -> (the sides that may send it, its exact fields). host.v1.json x-message-types.
+# type -> (the sides that may send it, its required fields). host.v1.json x-message-types.
 MESSAGE_TYPES: dict[str, tuple[frozenset, frozenset]] = {
     "hello": (frozenset({"daemon", "host"}), frozenset({"type", "channel"})),
     "load": (frozenset({"daemon"}), frozenset({"type", "plugin_id", "manifest_b64", "files"})),
@@ -149,6 +154,9 @@ MESSAGE_TYPES: dict[str, tuple[frozenset, frozenset]] = {
     "refusal": (frozenset({"daemon", "host"}), frozenset({"type", "id", "code", "detail"})),
     "bye": (frozenset({"daemon", "host"}), frozenset({"type", "reason"})),
 }
+# (message type, sender) -> fields that sender may add. host.v1.json x-message-types.optional_from.
+OPTIONAL_MESSAGE_FIELDS = {("hello", "daemon"): frozenset({"gil_check"})}
+
 # The ONE append-only list of call names, each with the arguments it takes, in order. host.v1.json
 # x-call-names. A later surface kind is a new name here, never a new message type.
 CALL_NAMES: dict[str, tuple[str, ...]] = {
@@ -185,7 +193,12 @@ INVENTORY: dict[str, tuple[str, str | None]] = {
 }
 REFUSAL_CODES = ("message_invalid", "message_unknown", "message_reserved", "message_wrong_side", "caller_forged",
                  "call_unknown", "call_reserved", "call_args_invalid", "call_not_offered", "call_failed",
-                 "load_too_large")
+                 "host_gil_enabled", "host_start_refused", "load_too_large")
+# The detail of a host_gil_enabled refusal: whether the load or call it answers ran in this host (host.v1.json
+# x-refusal-codes). "ran": it ran and the GIL was read as enabled after it, so its effects are not known to the host and
+# its result is withheld; the daemon never sends such work again by itself. "not_run": that load or call was refused
+# before the host entered the plugin's code for it; the daemon does not send it again by itself either.
+GIL_WORK_RAN, GIL_WORK_NOT_RUN = "ran", "not_run"
 
 SIDES = ("daemon", "host")
 MAX_ID = 2 ** 53 - 1
@@ -234,8 +247,11 @@ class ChannelRefusal(Exception):
     A refusal of ours is made only with a code on that list: any other code is a ``ValueError`` here, so
     no end sends a word the schema does not define. A refusal that ARRIVES with a code not on the list is
     still read as a refusal (``check_message`` holds only the code's form): a newer peer may know a newer
-    code, and the list is append-only.
+    code, and the list is append-only: ``_read_refusal`` makes that refusal, keeps its code and sets ``known``
+    to whether this release lists it. ``known`` is True for every refusal made here.
     """
+
+    known = True
 
     def __init__(self, code: str, detail: str = "") -> None:
         if type(code) is not str or code not in REFUSAL_CODES:
@@ -245,19 +261,33 @@ class ChannelRefusal(Exception):
         self.code, self.detail = code, detail
 
 
+def _read_refusal(message: dict) -> ChannelRefusal:
+    """The refusal an ARRIVING ``refusal`` message holds, already checked by ``check_message``, as a
+    ``ChannelRefusal``: its code kept as it came (only its form was checked), without the list check, and
+    ``known`` set to whether this release lists the code. Only for a message that arrived: a refusal of ours
+    is made with ``ChannelRefusal`` and its listed code."""
+    code, detail = message["code"], message["detail"]
+    exc = ChannelRefusal.__new__(ChannelRefusal)
+    Exception.__init__(exc, f"{code}: {detail}" if detail else code)
+    exc.code, exc.detail, exc.known = code, detail, code in REFUSAL_CODES
+    return exc
+
+
 class ChannelReentered(RuntimeError):
     """A request on an end from the thread that is inside that end already, refused at once (module header).
 
     ``code`` is ``end_reentered``. It is never a message on the channel and is not one of ``REFUSAL_CODES``:
     nothing is taken and nothing is sent, so the peer never learns of it; the request the end was busy with
-    goes on and gets its answer. It is raised by ``call``, ``load`` and ``receive`` alike.
+    goes on and gets its answer. It is raised by ``call``, ``load`` and ``receive`` alike, and by a program
+    above an end for a request of its own made from inside another on the same thread (the host program's
+    relay of a core request), with the words of that case.
     """
 
     code = "end_reentered"
 
-    def __init__(self) -> None:
-        super().__init__(f"{self.code}: {_REENTERED}")
-        self.detail = _REENTERED
+    def __init__(self, detail: str = _REENTERED) -> None:
+        super().__init__(f"{self.code}: {detail}")
+        self.detail = detail
 
 
 def frame_limit(sender: str) -> int:
@@ -347,6 +377,8 @@ def _check_fields(kind: str, message: dict) -> None:
     if kind == "hello":
         if type(message["channel"]) is not str or message["channel"] != CHANNEL:  # the type first: no value's code runs
             raise bad("channel")
+        if "gil_check" in message and (type(message["gil_check"]) is not str or message["gil_check"] not in ("on", "off")):
+            raise bad("gil_check")
     elif kind == "load":
         plugin_id = message["plugin_id"]
         if type(plugin_id) is not str or not _PLUGIN_ID.fullmatch(plugin_id) or plugin_id == HOST:
@@ -401,7 +433,7 @@ def check_message(message: object, *, receiver: str) -> dict:
     Order: an object whose field names are all plain text (``str`` itself) with a type; a reserved type (``message_reserved``); a type nobody defined
     (``message_unknown``); at the daemon, a call whose name is reserved (``call_reserved``, before any
     other check of that name), and at the host the same for a reserved name the daemon is to send; a type this receiver's peer never sends (``message_wrong_side``); then
-    exactly its fields, a core message that names a caller (``caller_forged``) first among them,
+    its required and permitted optional fields, a core message that names a caller (``caller_forged``) first among them,
     and their forms (``message_invalid``). The caller may answer every refusal with ``refusal``
     and keep the channel up.
     """
@@ -431,8 +463,12 @@ def check_message(message: object, *, receiver: str) -> dict:
         raise ChannelRefusal("message_wrong_side", f"{kind} is never sent by the {sender}")
     if kind == "core" and set(message) & _CALLER_FIELDS:
         raise ChannelRefusal("caller_forged", "the caller is set from the channel, never from a message")
-    if set(message) != fields:
-        raise ChannelRefusal("message_invalid", f"{kind}: fields must be {', '.join(sorted(fields))}")
+    optional = OPTIONAL_MESSAGE_FIELDS.get((kind, sender), frozenset())
+    if not fields <= message.keys() <= (fields | optional):
+        detail = f"{kind}: fields must be {', '.join(sorted(fields))}"
+        if optional:
+            detail += f" (optional: {', '.join(sorted(optional))})"
+        raise ChannelRefusal("message_invalid", detail)
     _check_fields(kind, message)
     return message
 
@@ -451,7 +487,14 @@ def _id_of(message: object) -> int | None:
 
 def refusal(message: object, exc: ChannelRefusal) -> dict:
     """The ``refusal`` message answering ``message``: its id when it had a readable one, else null. A message
-    refused for its field names has no readable id: nothing of it is read, and no caller's code runs here."""
+    refused for its field names has no readable id: nothing of it is read, and no caller's code runs here.
+
+    Only with a listed code: a refusal read from a peer whose code this release does not list
+    (``known`` False) is ``ValueError`` here, so no end sends on a word the schema does not define."""
+    if not exc.known:
+        raise ValueError(f"{exc.code!r} is not a refusal code of {CHANNEL}: a refusal read from the peer with "
+                         "a code this release does not list is not sent on; a refusal is made only with one of "
+                         "REFUSAL_CODES (host.v1.json x-refusal-codes)")
     return {"type": "refusal", "id": _id_of(message), "code": exc.code, "detail": exc.detail[:1000]}
 
 
@@ -517,8 +560,9 @@ def _plain_copy(value: object) -> tuple[str | None, object]:
     length of it (no ``list()`` of a plugin's object: that asks its ``__len__`` first); and, when the copy lets
     them go, the finalizer (``__del__``) of what ``items`` returned, of its iterator and of each pair, and the rest
     of the code (a ``finally``) of a generator ``items`` returned that the copy stops early, as when the writer let
-    them go; what ``items`` and the iteration of what it returns raise passes to the caller, which runs this inside
-    the handler's guard (module header). A value of another type is named by ``_type_name``; a container that holds
+    them go; what ``items`` and the iteration of what it returns raise passes to the caller (``answer_call`` runs
+    this inside the handler's guard, module header; a message an end sends lets it pass before anything of the end
+    is kept, ``_frame_of``). A value of another type is named by ``_type_name``; a container that holds
     itself is named so. The walk keeps its own stack, so a value nested deep is copied whole and left to the
     writer, which names its depth."""
     keep: list[object] = []  # every container met stays alive while its id is a key below
@@ -620,8 +664,8 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     and only the copy is written. Named here: a type JSON has no form for, a key that is not text, NaN, a value
     that holds itself, a value nested too deep, an int longer than the interpreter writes, a lone surrogate. Any
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
-    of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller, which runs this inside its
-    guard and names it by its type."""
+    of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
+    inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
     problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
@@ -636,6 +680,32 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
         return None, written.encode("utf-8")
     except UnicodeEncodeError:
         return "str (it holds a lone surrogate)", b""
+
+
+def _frame_of(message: dict) -> tuple[str | None, dict | None, bytes | None]:
+    """A message an end sends, written as its frame BEFORE anything of the end is kept: ``(None, its plain copy, its
+    frame)``, or ``(its field and what in it cannot be written, None, None)``. Each field's value is copied into plain
+    values and written as JSON first (``_as_json``), so what cannot be written (a lone surrogate, a type JSON has no
+    form for, NaN) is named with its field; the frame is then encoded from those plain copies, never from a value
+    the caller handed in. A frame over ``MAX_FRAME_BYTES`` is named so."""
+    plain = {}
+    for field, value in message.items():
+        problem, written = _as_json(value)
+        if problem is not None:
+            return f"{field}: {problem}", None, None
+        plain[field] = json.loads(written)
+    try:
+        return None, plain, encode(plain)
+    except FrameError as exc:
+        if str(exc) != "frame_too_large":
+            raise
+        return f"the message is larger than a frame holds ({MAX_FRAME_BYTES} bytes, MAX_FRAME_BYTES)", None, None
+
+
+def _unsendable(kind: str, problem: str) -> str:
+    return (f"{kind}: {problem}: it cannot be written as a frame, so nothing was sent and this end is as it was "
+            "before; send plain JSON (objects with text keys, lists, text without a lone surrogate, finite numbers, "
+            "true, false, null)")
 
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
@@ -738,6 +808,12 @@ class _Order:
         self._inside = threading.local()  # this end's mark for each thread: ``on`` names the section's own frame
         self._hello, self._ended = False, False
 
+    def _is_inside(self) -> bool:
+        """True when the calling thread is inside this end's section now, so that a request of its own on
+        this end would be refused ``ChannelReentered``. A program above the end asks first and refuses such a
+        request before it sends anything. Never waits: it reads only this thread's own mark (``_depth``)."""
+        return bool(self._depth)
+
     @property
     def _depth(self) -> int:
         """1 while this thread is inside this end (its mark names a section still running on its stack), else 0."""
@@ -747,17 +823,23 @@ class _Order:
         """The frame of this end's own ``bye``; the channel ends at this end as when it takes a bye: every later
         message is refused ``message_invalid`` and nothing more is sent. ``ValueError`` when the channel ended
         already (nothing is sent) or ``reason`` is not text of at most 200 characters (the channel stays up);
-        ``ChannelReentered`` from the thread inside this end already. The caller sends the frame."""
+        ``ValueError`` naming ``reason`` when it cannot be written as a frame (a lone surrogate): the frame is
+        written before the channel is ended, so nothing is sent and the channel stays up; ``ChannelReentered``
+        from the thread inside this end already. The caller sends the frame."""
         message = {"type": "bye", "reason": reason}
         try:
-            self._take(message)
+            return self._take(message, send=True)
         except ChannelRefusal as exc:
             raise ValueError(_ENDED_SEND if exc.detail == _ENDED else
                              "bye: a reason is text of at most 200 characters; nothing was sent") from None
-        return encode(message)
 
-    def _take(self, message: object, settle: Callable[[dict], bool] | None = None) -> dict | None:
+    def _take(self, message: object, settle: Callable[[dict], bool] | None = None,
+              send: bool = False) -> dict | bytes | None:
         """``message`` checked and taken in the channel's order, or ``ChannelRefusal``.
+
+        With ``send`` the message is this end's own (a ``bye``): it is written as its frame (``_frame_of``) after it
+        is checked and before the lock, and the frame is returned; one that cannot be written is a ``ValueError``
+        naming its field and changes nothing.
 
         ``None`` for a ``hello`` or a ``bye`` (nothing to answer). After a ``bye`` every message is refused,
         whatever its form, but a refusal of its own form, which is dropped (``None``). ``settle(kind, id_, checked)`` runs under the end's lock for every other message,
@@ -778,11 +860,14 @@ class _Order:
             # int or None, under field names that are exact str, so these reads run nothing of the caller's.
             kind = checked["type"] if checked is not None else None
             id_ = checked.get("id") if checked is not None else None
+            problem, frame = None, None
+            if send and checked is not None:
+                problem, _, frame = _frame_of(checked)
             stop, keep = 0, True
             with self._lock:
                 if self._ended:
                     stop = _STOP_ENDED
-                elif form is not None:
+                elif form is not None or problem is not None:  # out of form, or a frame that cannot be written
                     stop = _STOP_FORM
                 elif kind == "bye":
                     self._ended, keep = True, False
@@ -799,12 +884,16 @@ class _Order:
             if kind == "refusal":  # a refusal after a bye is dropped: two ended ends fall silent (module header)
                 return None
             raise ChannelRefusal("message_invalid", _ENDED)
+        if problem is not None:  # nothing of the end was kept for it
+            raise ValueError(_unsendable(kind, problem))
         if stop == _STOP_FORM:
             raise form
         if stop == _STOP_SECOND_HELLO:
             raise ChannelRefusal("message_invalid", _SECOND_HELLO)
         if stop == _STOP_SETTLE:
             raise ChannelRefusal("message_invalid", f"result: id {id_} answers no call this host sent")
+        if send:
+            return frame
         return checked if keep else None
 
 
@@ -917,19 +1006,24 @@ class HostEnd(_Order):
 
     def call(self, name: str, args: Mapping[str, Any] | None = None) -> dict:
         """One call the host sends, with the next id, kept open; ``ValueError`` after a ``bye`` or past
-        ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used)."""
+        ``MAX_ID``; ``ChannelReentered`` from the thread inside this end already (no id is used). The call is
+        written as its frame with the largest id (``_frame_of``) before an id is used: a ``name`` or ``args``
+        that cannot be written (a lone surrogate, a value JSON has no form for) or a frame over
+        ``MAX_FRAME_BYTES`` is a ``ValueError`` naming it, no id is used and no call is kept open. What is
+        returned holds that plain copy of ``name`` and ``args``, so its frame can be written."""
         inside = self._inside
         if _running(getattr(inside, "on", None)):
             raise ChannelReentered()
         stop, id_ = None, None
         inside.on = sys._getframe()
         try:
+            problem, plain, _ = _frame_of({"type": "call", "id": MAX_ID, "name": name, "args": dict(args or {})})
             with self._lock:
                 if self._ended:
                     stop = _ENDED_SEND
                 elif self._next_id > MAX_ID:
                     stop = _IDS_USED
-                else:
+                elif problem is None:  # only a call whose frame was written uses an id and is kept open
                     id_ = self._next_id
                     self._next_id = id_ + 1
                     self._open.add(id_)
@@ -937,7 +1031,9 @@ class HostEnd(_Order):
             inside.on = None
         if stop is not None:
             raise ValueError(stop)
-        return {"type": "call", "id": id_, "name": name, "args": dict(args or {})}
+        if problem is not None:
+            raise ValueError(_unsendable("call", problem))
+        return {"type": "call", "id": id_, "name": plain["name"], "args": plain["args"]}
 
     def _settle(self, kind: str, id_: int | None, checked: dict) -> bool:
         """Under the end's lock, with the message's type and id as plain values read before it: a result or a

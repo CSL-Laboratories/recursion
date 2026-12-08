@@ -8,6 +8,15 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | Setting | Type | Default | What it does |
 |---|---|---|---|
 | `plugin_host.gil_check` | boolean | `true` | Whether each plugin host makes its GIL check; on by default, and a person may turn it off. Read by no host yet. |
+| `daemon.stop_reserved_connections` | integer | `4` | Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. |
+| `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds every connection to the daemon has to send its whole first request; one that has not sent it in this long is closed. Until that request is read a connection holds no connection slot and no connection kept for Stop. Allowed: a whole number from 1 to 30000. |
+| `daemon.control_idle_ms` | integer | `30000` | Milliseconds a connection may stay silent between an answer and its next whole request before it is closed. Allowed: a whole number from 100 to 600000. |
+| `daemon.control_reading_frame_bytes` | integer | `65536` | The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection whose first request is announced larger is read on an ordinary connection slot, or answered busy when none is free. Allowed: a whole number from 4096 to 1048576. |
+| `daemon.control_reading_max` | integer | `512` | How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start. Allowed: a whole number from 16 to 65536. |
+| `daemon.control_listen_backlog` | integer | `4096` | How many connections may wait to be taken in by the daemon's control socket (its listen queue); the system's own limit (net.core.somaxconn on Linux) still applies. Allowed: a whole number from 16 to 65535. |
+| `tui.close_stop_wait_ms` | integer | `2000` | Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once. Allowed: a whole number, 0 or more. |
 
 ## What holds for the file
 
@@ -20,6 +29,11 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 - A key the reader does not know is skipped and reported (`settings_unknown_key`); the others are read.
 - A value of the wrong type or outside its range keeps the default (`settings_value_out_of_range`); a
   value is never clamped.
+- Rows that must hold together and do not keep their defaults, all of them, with a warning that names each
+  row, its value and the rule (`settings_values_do_not_fit`). The rule, in the words of that warning:
+  daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most
+  daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share both
+  fit.
 - On a system without an owner check (Windows) no file is read (`settings_not_read_on_this_system`).
 - `python -m recursion_core.settings` shows each setting, its value in force, its default and its source,
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.

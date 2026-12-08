@@ -994,6 +994,17 @@ class ThreadTests(unittest.TestCase):
         sys.setswitchinterval(1e-6)  # switch threads as often as the interpreter allows: a race shows sooner
         self.addCleanup(sys.setswitchinterval, interval)
 
+    def write_the_frame_once(self):
+        """Each call these threads make is written as its frame by the end's own writer once, here, and that very
+        answer is handed back for every later call of the same message. The writer reads and changes nothing of the
+        end and runs before the lock, so the calls still pass the mark, the lock, the next id and the table of open
+        calls exactly as before; a call costs that work, not a frame's. A message of another form is written by the
+        end's own writer as always."""
+        real, message = hc._frame_of, {"type": "call", "id": hc.MAX_ID, "name": "registry", "args": {}}
+        written = real(dict(message))
+        hc._frame_of = lambda sent: written if sent == message else real(sent)
+        self.addCleanup(setattr, hc, "_frame_of", real)
+
     def run_together(self, work, count=2):
         barrier, errors = threading.Barrier(count), []
 
@@ -1011,6 +1022,7 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_two_threads_calling_on_one_end_get_400000_distinct_ids_in_each_of_three_trials(self):
+        self.write_the_frame_once()
         for trial in range(self.TRIALS):
             with self.subTest(trial=trial):
                 host, got = hc.HostEnd({}), [[], []]
@@ -1026,6 +1038,7 @@ class ThreadTests(unittest.TestCase):
                 self.assertEqual(host._open, set(ids))
 
     def test_two_threads_answering_the_same_open_calls_take_each_answer_once(self):
+        self.write_the_frame_once()
         host = hc.HostEnd({})
         ids = [host.call("registry")["id"] for _ in range(self.CALLS // 2)]
         taken, refused = [0, 0], [0, 0]
@@ -1525,6 +1538,59 @@ class PlainFieldNameTests(unittest.TestCase):
         self.assertEqual([run for run in runs if run[0]], [], "a key's own code ran under the end's lock")
         self.assertEqual([run for run in runs if run[1] not in (None, "hash")], [], "a request outside it was refused")
         self.assertFalse(daemon._ended)
+
+
+
+class ArrivingRefusalTests(unittest.TestCase):
+    """A refusal that arrives is read as a refusal whatever its code; a refusal of ours keeps a listed code."""
+
+    LATER = {"type": "refusal", "id": 4, "code": "a_code_of_a_later_release", "detail": "newer words"}
+
+    def test_a_refusal_read_from_a_peer_keeps_a_code_this_release_does_not_list(self):
+        for receiver in ("daemon", "host"):
+            with self.subTest(receiver=receiver):
+                exc = hc._read_refusal(hc.check_message(dict(self.LATER), receiver=receiver))
+                self.assertIsInstance(exc, hc.ChannelRefusal)
+                self.assertEqual((exc.code, exc.detail, exc.known), ("a_code_of_a_later_release", "newer words", False))
+                self.assertNotIn(exc.code, hc.REFUSAL_CODES)
+
+    def test_a_refusal_read_with_a_listed_code_is_known(self):
+        exc = hc._read_refusal(hc.check_message(dict(self.LATER, code="call_failed"), receiver="host"))
+        self.assertEqual((exc.code, exc.known), ("call_failed", True))
+
+    def test_a_refusal_of_ours_is_made_only_with_a_listed_code(self):
+        with self.assertRaises(ValueError):
+            hc.ChannelRefusal("a_code_of_a_later_release")
+        self.assertTrue(hc.ChannelRefusal("call_failed").known)
+
+    def test_a_read_refusal_whose_code_is_not_listed_is_never_written_as_ours(self):
+        exc = hc._read_refusal(hc.check_message(dict(self.LATER), receiver="host"))
+        with self.assertRaises(ValueError) as caught:
+            hc.refusal(None, exc)
+        self.assertIn("a_code_of_a_later_release", str(caught.exception))
+        known = hc._read_refusal(hc.check_message(dict(self.LATER, code="call_failed"), receiver="host"))
+        self.assertEqual(hc.refusal(None, known)["code"], "call_failed")
+
+
+class InsideTests(unittest.TestCase):
+    """``_is_inside`` is true only for the thread inside the end's section, and never waits."""
+
+    def test_inside_only_for_the_thread_in_the_section(self):
+        end = hc.HostEnd({})
+        self.assertFalse(end._is_inside())
+        other = {}
+        end._inside.on = sys._getframe()  # this thread's mark, set as a section sets it: before its lock
+        try:
+            with end._lock:
+                self.assertTrue(end._is_inside())
+                worker = threading.Thread(target=lambda: other.setdefault("inside", end._is_inside()))
+                worker.start()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+        finally:
+            end._inside.on = None
+        self.assertFalse(end._is_inside())
+        self.assertEqual(other, {"inside": False})
 
 
 if __name__ == "__main__":

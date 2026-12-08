@@ -45,6 +45,7 @@ from types import MappingProxyType
 
 from .canonical import parse
 from .errors import Refused
+from .limits import MAX_MANIFEST_BYTES
 from .signing import key_id, parse_public_key, verify
 
 __all__ = [
@@ -94,7 +95,7 @@ _UNKNOWN_RUNTIME = ("unknown runtime; this release accepts python-sandboxed/1, a
                     "with the finding runtime_inprocess_retiring; write python-sandboxed/1 as the manifest's runtime")
 # Permission names reserved for a later release, refused permission_reserved in either form of manifest.
 # They are not in PERMISSIONS or PERMISSIONS_V1, and nothing grants them.
-_RESERVED_PERMISSIONS = frozenset({"schedule", "memory", "computer"})
+_RESERVED_PERMISSIONS = frozenset({"schedule", "memory", "computer", "levers"})
 _INTERFACES_V1 = frozenset({"csl-plugin-api/1"})
 # The file the loader runs; its digest is artifact_sha256 (daemon/plugins.py, ARTIFACT).
 ENTRY_FILE = "plugin.py"
@@ -143,9 +144,10 @@ _PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.-]*)
 _WINDOWS_DEVICE = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?")
 # The install schema's key_id (schemas/plugin/v1/install.v1.json): ed25519: and 32 lower-case hex.
 _KEY_ID = re.compile(r"ed25519:[0-9a-f]{32}")
-# The daemon reads a manifest only up to this many bytes, and a manifest the daemon will
-# not read is not parsed.
-MAX_MANIFEST_BYTES = 64 * 1024
+# MAX_MANIFEST_BYTES (imported above) is the ONE bound of a manifest, defined in limits.py:
+# the daemon reads a manifest only up to that many bytes, the plugin host channel holds a
+# load to it at both ends, and parse_manifest refuses longer bytes, so no two of them can
+# differ. A manifest the daemon will not read is not parsed.
 
 
 def developer_key_id_ok(value: object) -> bool:
@@ -255,7 +257,7 @@ def parse_manifest(raw: bytes) -> Manifest:
     with a leading zero, a label of 64 characters or more and a host of more than 253 are
     refused, as ``manifest_network_destinations``, where the earlier parser accepted them.
 
-    Bytes longer than ``MAX_MANIFEST_BYTES`` (64 KiB, the daemon's manifest bound) are
+    Bytes longer than ``MAX_MANIFEST_BYTES`` of ``limits.py`` (64 KiB, the daemon's one manifest bound) are
     refused ``plugin_file_too_large`` before they are parsed. Parsing ``files`` does not
     verify the package (``loader._verify_package`` does, on a signed load).
     """
@@ -433,7 +435,13 @@ class TrustStore:
         of the same key advances the generation again. The in-memory generation is
         updated even when the durable write fails or there is no store, and then
         ``revocation_not_durable`` is raised. A ``sqlite3`` error is that refusal; it
-        does not escape the method.
+        does not escape the method. After that refusal the handle answers at least one
+        past the row as it read the row just after the refusal, whenever that read
+        succeeds and gives an integer, as a written revoke would, so a grant citing that
+        row's generation does not apply. That read is one snapshot outside a
+        transaction: a revoke another handle commits after it is not seen, the same as
+        on the success path, and the handle may then answer that later revocation's
+        generation until its own next revoke reads the row again.
 
         The generation returned is one past the stored row, and never below this
         handle's own next number (a failed write leaves memory ahead of the row), so
@@ -453,11 +461,33 @@ class TrustStore:
             try:
                 stored = self._advance(kid, generation)
             except sqlite3.Error:
+                self._take_up_stored(kid)
                 raise Refused("revocation_not_durable", kid) from None
             if stored is None:
+                self._take_up_stored(kid)
                 raise Refused("revocation_not_durable", kid)
             self._remember(kid, stored)
             return stored
+
+    def _take_up_stored(self, kid: str) -> None:
+        """After a refused write, answer at least one past the row as read here.
+
+        The row is read once, after the refusal and outside a transaction: a revoke
+        another handle commits after that read is not seen (see ``revoke``).
+        Another handle on the same store may have moved the row past this handle's own
+        number; memory takes the larger of its own number and the row + 1, the way
+        ``_advance`` takes the next generation, and is never lowered. Best effort: a read
+        that fails, or a row that is not an integer, leaves memory as it was.
+        """
+        db = self._db
+        if db is None:
+            return
+        try:
+            row = db.execute("SELECT generation FROM revoked WHERE key_id = ?", (kid,)).fetchone()
+        except sqlite3.Error:
+            return
+        if row is not None and type(row[0]) is int and row[0] + 1 > self._generation.get(kid, 0):
+            self._remember(kid, row[0] + 1)
 
     def _remember(self, kid: str, generation: int) -> None:
         updated = dict(self._generation)

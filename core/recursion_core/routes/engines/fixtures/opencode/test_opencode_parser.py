@@ -645,6 +645,77 @@ class StreamTests(unittest.TestCase):
         self.assertEqual([d["type"] for d in p.feed(line("[" * 100000 + "]" * 100000))], ["engine.output"])
         self.assertEqual(p.anomalies, ["line 1: not_json"])
 
+    def test_deep_nesting_is_not_json_whatever_depth_the_json_reader_follows(self):
+        # A stand-in for a reader that follows any depth, as one free-threaded 3.14 build did with a line nested
+        # 100,000 deep: it builds the lists without recursion. The line is refused before it is read.
+        calls, real = [], json.loads
+
+        def follows_any_depth(text, **kwargs):
+            calls.append(len(text))
+            if text.strip("[]"):
+                return real(text, **kwargs)
+            value: list = []
+            for _ in range(text.count("[") - 1):
+                value = [value]
+            return value
+
+        p = parser()
+        with mock.patch.object(oc.json, "loads", follows_any_depth):
+            drafts = p.feed(line("[" * 100000 + "]" * 100000))
+        self.assertEqual([d["type"] for d in drafts], ["engine.output"])
+        self.assertEqual((p.anomalies, calls), (["line 1: not_json"], []))
+
+    def test_a_line_as_deep_as_the_bound_is_read_and_one_level_deeper_is_not_json(self):
+        depth = oc.MAX_LINE_DEPTH
+        p = parser()
+        p.feed(line("[" * depth + "]" * depth))
+        p.feed(line({"type": "text", "sessionID": "ses_x", "v": [[[]]], "w": "[" * depth + "]" * depth}))
+        p.feed(line("[" * (depth + 1) + "]" * (depth + 1)))
+        p.feed(line("{\"type\":\"text\",\"v\":" + "[" * depth + "]" * depth + "}"))
+        self.assertEqual(p.anomalies, ["line 1: not_an_event", "line 3: not_json", "line 4: not_json"])
+
+    def test_brackets_inside_a_string_are_text_not_nesting(self):
+        deep = "[{" * oc.MAX_LINE_DEPTH
+        p = parser()
+        p.feed(line({"type": "text", "sessionID": "ses_x", "part": {"type": "text", "text": deep}}))
+        p.feed(line("{\"type\":\"text\",\"v\":" + "[" * oc.MAX_LINE_DEPTH + "]" * oc.MAX_LINE_DEPTH + "}"))
+        self.assertEqual((p.text, p.anomalies), (deep, ["line 2: not_json"]))
+
+    def test_an_escaped_quote_does_not_end_a_string_and_an_escaped_backslash_does_not_hide_the_quote(self):
+        # the text holds a quote, then brackets: the quote is written escaped, so the brackets stay text
+        quoted = 'say "' + "[" * (oc.MAX_LINE_DEPTH + 1)
+        nested = "[" * (oc.MAX_LINE_DEPTH + 1) + "]" * (oc.MAX_LINE_DEPTH + 1)
+        p = parser()
+        p.feed(line({"type": "text", "sessionID": "ses_x", "part": {"type": "text", "text": quoted}}))
+        # a text that ends in a backslash: its quote still ends the string, so the nesting after it counts
+        p.feed(line('{"type":"text","note":"ends in \\\\","v":' + nested + "}"))
+        self.assertEqual((p.text, p.anomalies), (quoted, ["line 2: not_json"]))
+
+    def test_the_depth_bound_is_the_named_setting(self):
+        with mock.patch.object(oc, "MAX_LINE_DEPTH", 2):
+            p = parser()
+            p.feed(line("[[]]"))
+            p.feed(line("[[[]]]"))
+            p.feed(line({"type": "text", "sessionID": "ses_x", "v": "[[[[]]]]"}))
+        self.assertEqual(p.anomalies, ["line 1: not_an_event", "line 2: not_json"])
+
+    def test_a_long_string_of_escapes_is_counted_in_memory_that_does_not_grow_with_it(self):
+        # about 1 MB of one string made only of escapes; the count must not keep a mark for each escape
+        import tracemalloc
+        body = b'"' + b'\\\\\\"' * (1 << 18) + b'"'
+        started = not tracemalloc.is_tracing()
+        if started:
+            tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            base = tracemalloc.get_traced_memory()[0]
+            self.assertFalse(oc._deeper_than(body, oc.MAX_LINE_DEPTH))
+            peak = tracemalloc.get_traced_memory()[1] - base
+        finally:
+            if started:
+                tracemalloc.stop()
+        self.assertLess(peak, 2 * len(body))
+
     def test_the_first_session_id_stays(self):
         p = parser()
         p.feed(line({"type": "step_start", "sessionID": "ses_a"}))

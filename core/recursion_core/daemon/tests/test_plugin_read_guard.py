@@ -85,6 +85,9 @@ class PluginReadGuardTests(unittest.TestCase):
 
         def recorded_open(path, *args, **kwargs):
             name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else repr(path)
+            fd = kwargs.get('dir_fd')
+            if fd is not None and not name.startswith('/'):  # a name opened in a folder: placed by that folder
+                name = os.path.join(os.readlink('/proc/self/fd/%d' % fd), name)
             self.opened.append(name)
             if self.swap is not None and name == self.swap[0]:
                 target, action = self.swap

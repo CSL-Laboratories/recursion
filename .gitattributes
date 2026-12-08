@@ -19,3 +19,8 @@ scripts/engines/*.json text eol=lf
 
 # Dev-set task archives: their bytes are pinned by sha256 in eval/devset/suite.json, so no CRLF checkout.
 eval/**/*.txtar text eol=lf
+
+# The public release program compares these files with the source commit's own by their raw
+# bytes, so every checkout must write them as committed, with LF, also with core.autocrlf=true.
+tools/public_release.py text eol=lf
+tools/check_public_scope.py text eol=lf

@@ -143,6 +143,29 @@ def _canonical_parent(path: str | os.PathLike[str]) -> str:
     return os.path.join(os.path.realpath(parent), name)
 
 
+def _expected_restarted_argv0(
+    python_path: str | os.PathLike[str],
+    *,
+    platform: str | None = None,
+    orig_argv0: str | None = None,
+) -> set[str]:
+    """Return allowed canonical-parent argv[0] paths for a restarted host."""
+    active_platform = sys.platform if platform is None else platform
+    allowed = {_canonical_parent(python_path)}
+    if active_platform != "darwin":
+        return allowed
+    # On macOS Framework Python installers, venv/bin/python is a Mach-O launcher stub
+    # (__PYVENV_LAUNCHER__) that re-execs the Framework Python.app binary; sys.orig_argv[0]
+    # reports that binary while sys.executable and sys.prefix remain inside the venv.
+    active_orig = (sys.orig_argv[0] if sys.orig_argv else "") if orig_argv0 is None else orig_argv0
+    if active_orig and os.path.isabs(active_orig):
+        allowed.add(_canonical_parent(active_orig))
+        allowed.add(os.path.realpath(active_orig))
+    if os.path.isabs(os.fspath(python_path)):
+        allowed.add(os.path.realpath(python_path))
+    return allowed
+
+
 # child_env's simulated-Windows pass (child_env/tests/test_simulated_windows.py) runs this file on a POSIX host
 # with os.name "nt" and sys.platform "win32". A host child that HostProgramTests starts is still this host's own
 # interpreter there: venv lays out a Windows environment this host cannot run, and the Windows launch options
@@ -287,6 +310,104 @@ class HostTestHelperTests(unittest.TestCase):
                 with self.subTest(rejected=label):
                     with self.assertRaises(AssertionError):
                         run_with(bad_exec, bad_argv0)
+
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_restarted_argv0_allows_macos_framework_launcher_on_darwin_only(self):
+        class _NoSubTest:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            base = Path(os.path.realpath(raw_tmp))
+            real_env = base / "real" / "python"
+            real_bin = real_env / "bin"
+            real_bin.mkdir(parents=True)
+            real_python = real_bin / "python"
+            base_interpreter = os.path.realpath(sys.executable)
+            os.symlink(base_interpreter, real_python)
+            alias_root = base / "alias"
+            os.symlink(base / "real", alias_root)
+            alias_python = alias_root / "python" / "bin" / "python"
+            other_bin = base / "other" / "python" / "bin"
+            other_bin.mkdir(parents=True)
+            other_python = other_bin / "python"
+            os.symlink(base_interpreter, other_python)
+            framework_python = (
+                "/Library/Frameworks/Python.framework/Versions/3.12"
+                "/Resources/Python.app/Contents/MacOS/Python"
+            )
+            unrelated_python = "/usr/local/bin/unrelated-python"
+
+            # Direct helper contract: non-darwin stays strictly _canonical_parent(python_path).
+            non_darwin = _expected_restarted_argv0(
+                alias_python, platform="linux", orig_argv0=framework_python,
+            )
+            self.assertEqual(non_darwin, {str(real_python)})
+            self.assertNotIn(framework_python, non_darwin)
+
+            # Direct helper contract: darwin allows both venv python and Framework orig_argv0,
+            # while rejecting unrelated paths and bare names.
+            darwin_allowed = _expected_restarted_argv0(
+                alias_python, platform="darwin", orig_argv0=framework_python,
+            )
+            self.assertIn(str(real_python), darwin_allowed)
+            self.assertIn(framework_python, darwin_allowed)
+            self.assertNotIn(unrelated_python, darwin_allowed)
+            self.assertNotIn("python", darwin_allowed)
+            self.assertNotIn(str(other_python), darwin_allowed)
+
+            # Bare or relative orig_argv0 must never enter the allowed set even on darwin.
+            darwin_bare_orig = _expected_restarted_argv0(
+                alias_python, platform="darwin", orig_argv0="python",
+            )
+            self.assertNotIn("python", darwin_bare_orig)
+
+            def run_on(platform_name: str, reported_exec: str, reported_argv0: str) -> None:
+                case = HostProgramTests("test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment")
+
+                def fake_exchange(*messages, **kwargs):
+                    case.starts = 2
+                    if len(messages) == 2:
+                        return [], 0, 0, None
+                    value = {
+                        "prefix": str(real_env),
+                        "executable": reported_exec,
+                        "argv": [reported_argv0, "-X", "gil=0", "-I", "-m",
+                                 "recursion_core.plugin_host", RESTARTED],
+                        "proc": MARKER + "=1\0",
+                    }
+                    return [result(7, value)], 0, 1, None
+
+                with unittest.mock.patch.object(sys, "platform", platform_name), \
+                     unittest.mock.patch.object(sys, "orig_argv", [framework_python, "-m", "unittest"]), \
+                     unittest.mock.patch.object(case, "python", alias_python, create=True), \
+                     unittest.mock.patch.object(case, "exchange", fake_exchange), \
+                     unittest.mock.patch.object(case, "subTest", lambda **_: _NoSubTest()):
+                    case.test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment()
+
+            # (a) Non-darwin accepts only _canonical_parent(self.python) and rejects Framework Python.app.
+            run_on("linux", str(real_python), str(real_python))
+            run_on("linux", str(real_python), str(alias_python))
+            with self.assertRaises(AssertionError):
+                run_on("linux", str(real_python), framework_python)
+
+            # (b) Darwin accepts both venv python and Framework orig_argv0 while keeping executable
+            # strict and rejecting unrelated paths or bare names.
+            run_on("darwin", str(real_python), str(real_python))
+            run_on("darwin", str(real_python), str(alias_python))
+            run_on("darwin", str(real_python), framework_python)
+            for label, bad_exec, bad_argv0 in (
+                ("unrelated_argv0", str(real_python), unrelated_python),
+                ("bare_argv0", str(real_python), "python"),
+                ("relative_argv0", str(real_python), "bin/python"),
+                ("other_venv_argv0", str(real_python), str(other_python)),
+                ("framework_exec", framework_python, framework_python),
+            ):
+                with self.subTest(rejected=label):
+                    with self.assertRaises(AssertionError):
+                        run_on("darwin", bad_exec, bad_argv0)
 
     def test_under_the_simulated_pass_exactly_the_tests_that_start_a_host_child_are_skipped(self):
         names = {name for name in dir(HostProgramTests) if name.startswith("test_")}
@@ -1304,13 +1425,15 @@ class HostProgramTests(unittest.TestCase):
                 self.assertEqual(replies[0]["type"], "result", replies[0])
                 value = replies[0]["value"]
                 expected_executable = _canonical_parent(self.python)
+                allowed_argv0 = _expected_restarted_argv0(self.python)
                 self.assertEqual(os.path.realpath(value["prefix"]), expected)
                 self.assertTrue(os.path.isabs(value["executable"]), value["executable"])
                 self.assertEqual(_canonical_parent(value["executable"]), expected_executable)
                 self.assertTrue(value["argv"] and os.path.isabs(value["argv"][0]), value["argv"])
+                self.assertIn(_canonical_parent(value["argv"][0]), allowed_argv0)
                 self.assertEqual(
-                    [_canonical_parent(value["argv"][0]), *value["argv"][1:]],
-                    [expected_executable, "-X", "gil=0", "-I", "-m",
+                    value["argv"][1:],
+                    ["-X", "gil=0", "-I", "-m",
                      "recursion_core.plugin_host", RESTARTED],
                 )
                 if value["proc"] is not None:

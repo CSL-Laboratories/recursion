@@ -118,6 +118,7 @@ class ProvisionTests(unittest.TestCase):
         with mock.patch.object(entry, "_linux", return_value=True), \
                 mock.patch.object(setup, "default_roots", return_value=self.roots), \
                 mock.patch.object(setup, "probe_interpreter", _probe()), \
+                mock.patch.dict(os.environ, {}, clear=True), \
                 _guard_systemctl():
             code, out, err = _main(["provision"])
         self.assertNotEqual(code, 2, f"provision is still an unknown command\n{err}\n{out}")

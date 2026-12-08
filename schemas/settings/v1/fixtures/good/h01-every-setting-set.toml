@@ -12,6 +12,14 @@ stop_reserved_connections = 6
 stop_reserved_local = 3
 stop_reserved_per_peer = 2
 stop_reserved_silent_ms = 1500
+# A connection may wait twenty seconds between requests; a first request up to 32 KiB is read before it holds a
+# slot.
+control_idle_ms = 20000
+control_reading_frame_bytes = 32768
+# At most 256 connections that have not sent their first request are read at once.
+control_reading_max = 256
+# Up to 1024 connections may wait to be taken in.
+control_listen_backlog = 1024
 
 [tui]
 # Wait up to half a second on quit for an in-flight Stop answer before exiting.

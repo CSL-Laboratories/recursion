@@ -929,6 +929,91 @@ class ObserveTests(unittest.TestCase):
         self.assertIs(xdg_row["allow"]["user_name_present"], True)
         self.assertIs(xdg_row["allow"]["user_email_present"], True)
 
+    def test_a_symlinked_ancestor_above_home_writes_record_while_symlinks_below_refuse(self):
+        root = tempfile.TemporaryDirectory(prefix="observe-ancestor-")
+        self.addCleanup(root.cleanup)
+        real_parent = os.path.join(root.name, "var", "home")
+        os.makedirs(real_parent, mode=0o700)
+        link_parent = os.path.join(root.name, "home")
+        try:
+            os.symlink(real_parent, link_parent)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("creating a symlink requires privilege on Windows (WinError 1314)")
+        home = os.path.join(link_parent, "alice")
+        project = os.path.join(link_parent, "project")
+        os.mkdir(home, 0o700)
+        os.mkdir(project, 0o700)
+
+        # (1) Default state_home under home succeeds even when an ancestor above home is a symlink.
+        out = io.StringIO()
+        code = _observe().command(
+            out, home=home, project=project, state_home=None, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code, 0, out.getvalue())
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["code"], "ok")
+        record = os.path.join(home, ".local", "state", "recursion", "observe", "record.json")
+        self.assertEqual(report["record"], record)
+        self.assertTrue(os.path.isfile(record))
+
+        # (2) Explicit state_home beneath the symlinked ancestor also succeeds.
+        explicit_state = os.path.join(link_parent, "explicit-state")
+        os.mkdir(explicit_state, 0o700)
+        out2 = io.StringIO()
+        code2 = _observe().command(
+            out2, home=home, project=project, state_home=explicit_state, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code2, 0, out2.getvalue())
+        self.assertEqual(json.loads(out2.getvalue())["code"], "ok")
+
+        # (3) A symlink placed below home (.local) still refuses and writes nothing.
+        home2 = os.path.join(link_parent, "bob")
+        outside = os.path.join(root.name, "outside")
+        os.mkdir(home2, 0o700)
+        os.mkdir(outside, 0o700)
+        os.symlink(outside, os.path.join(home2, ".local"))
+        out3 = io.StringIO()
+        code3 = _observe().command(
+            out3, home=home2, project=project, state_home=None, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code3, 1)
+        self.assertEqual(json.loads(out3.getvalue())["code"], "filesystem_error")
+        self.assertFalse(os.path.exists(os.path.join(outside, "state")))
+
+        # (4) A symlink directly at explicit state_home still refuses and writes nothing.
+        linked_state = os.path.join(link_parent, "linked-state")
+        os.symlink(outside, linked_state)
+        out4 = io.StringIO()
+        code4 = _observe().command(
+            out4, home=home, project=project, state_home=linked_state, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code4, 1)
+        self.assertEqual(json.loads(out4.getvalue())["code"], "filesystem_error")
+        self.assertFalse(os.path.exists(os.path.join(outside, "recursion")))
+
+    def test_git_section_handles_escaped_quotes_and_backslashes_in_subsections(self):
+        observe = _observe()
+        self.assertEqual(observe._git_section('[remote "a\\"b"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\\\"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\\\]b"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\"b"] # trailing ]'), "remote")
+        self.assertIsNone(observe._git_section('[remote "unterminated\\"]'))
+
+        for header in ('[remote "a\\"b"]', '[remote "a\\\\"]'):
+            with self.subTest(header=header):
+                raw = (
+                    "[user]\n"
+                    "\temail = a@example.org\n"
+                    f"{header}\n"
+                    "\tname = remote-only\n"
+                ).encode("utf-8")
+                self.assertEqual(
+                    observe._allow_git(raw),
+                    {"user_email_present": True, "user_name_present": False},
+                )
+
 
 def _fake_key(prefix):
     # Built at run time from a credential prefix and the word FAKE: never a real key.

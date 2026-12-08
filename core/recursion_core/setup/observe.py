@@ -433,12 +433,23 @@ def _git_section(stripped: str) -> str | None:
     if not stripped.startswith("["):
         return None
     quoted = False
+    escaped = False
     end = None
     for index, char in enumerate(stripped):
-        if char == '"':
-            quoted = not quoted
+        if quoted:
+            if escaped:
+                escaped = False
+                continue
+            if char == "\\":
+                escaped = True
+                continue
+            if char == '"':
+                quoted = False
             continue
-        if char == "]" and not quoted:
+        if char == '"':
+            quoted = True
+            continue
+        if char == "]":
             end = index
             break
     if end is None:
@@ -449,7 +460,7 @@ def _git_section(stripped: str) -> str | None:
     header = stripped[1:end].strip().lower()
     if not header:
         return None
-    return header.split(" ", 1)[0].split(".", 1)[0]
+    return header.split(None, 1)[0].split(".", 1)[0]
 
 
 _PARSERS = {"json": _allow_json, "toml": _allow_toml, "git": _allow_git}
@@ -492,9 +503,12 @@ def _persist(state_home: str, home: str, report: dict) -> str:
     path = os.path.join(directory, _RECORD_NAME)
     if is_denied(path, home) or is_denied(directory, home):
         raise ObserveRefused("state_home_unknown", "the state folder is a sign-in path, so no record was written")
-    _ensure_dir(state_home, home=home, tighten=False)
-    _ensure_dir(os.path.join(state_home, "recursion"), home=home, tighten=False)
-    _ensure_dir(directory, home=home, tighten=True)
+    if os.path.islink(state_home):
+        raise OSError(errno.ELOOP, "link", state_home)
+    base = home if _text_under(state_home, home) else state_home
+    _ensure_dir(state_home, home=home, tighten=False, base=base)
+    _ensure_dir(os.path.join(state_home, "recursion"), home=home, tighten=False, base=base)
+    _ensure_dir(directory, home=home, tighten=True, base=base)
     body = {
         "code": "ok",
         "generated_at": report["generated_at"],
@@ -507,8 +521,8 @@ def _persist(state_home: str, home: str, report: dict) -> str:
     return _read_record(path)
 
 
-def _ensure_dir(path: str, *, home: str, tighten: bool) -> None:
-    _refuse_linked_component(path)
+def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None) -> None:
+    _refuse_linked_component(path, base=base)
     if os.path.islink(path):
         raise OSError(errno.ELOOP, "link", path)
     if os.path.isdir(path):
@@ -518,11 +532,16 @@ def _ensure_dir(path: str, *, home: str, tighten: bool) -> None:
     if os.path.lexists(path):
         raise NotADirectoryError(errno.ENOTDIR, "not a directory", path)
     parent = os.path.dirname(path)
-    if parent and parent != path and not _real_dir(parent):
+    parent_at_or_above_base = (
+        base is not None
+        and (os.path.normpath(parent) == os.path.normpath(base) or not _text_under(parent, base))
+    )
+    parent_ok = os.path.isdir(parent) if parent_at_or_above_base else _real_dir(parent)
+    if parent and parent != path and not parent_ok:
         # Missing parents are created only under the home, mode 0700.
         if not _text_under(parent, home):
             raise FileNotFoundError(errno.ENOENT, "missing parent", path)
-        _ensure_dir(parent, home=home, tighten=False)
+        _ensure_dir(parent, home=home, tighten=False, base=base)
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
@@ -536,13 +555,19 @@ def _real_dir(path: str) -> bool:
     return os.path.isdir(path) and not os.path.islink(path)
 
 
-def _refuse_linked_component(path: str) -> None:
-    """Refuse when any existing component of ``path`` is a symlink."""
+def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
+    """Refuse when any existing component of ``path`` below ``base`` is a symlink."""
 
-    current = os.sep
-    for part in os.path.abspath(path).split(os.sep):
-        if not part:
-            continue
+    norm_path = os.path.abspath(path)
+    if base is not None and _text_under(norm_path, os.path.abspath(base)):
+        norm_base = os.path.abspath(base)
+        current = os.path.realpath(norm_base)
+        rel = os.path.relpath(norm_path, norm_base)
+        parts = [] if rel == "." else [part for part in rel.split(os.sep) if part]
+    else:
+        current = os.sep
+        parts = [part for part in norm_path.split(os.sep) if part]
+    for part in parts:
         current = os.path.join(current, part)
         if os.path.islink(current):
             raise OSError(errno.ELOOP, "link", current)

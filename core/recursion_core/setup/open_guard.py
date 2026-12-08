@@ -45,8 +45,9 @@ def _walk_flags():
         return None
     if os.open not in os.supports_dir_fd:
         return None
-    base = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
-    return base | os.O_DIRECTORY, base | os.O_NONBLOCK
+    common = os.O_CLOEXEC | os.O_NOFOLLOW
+    dir_access = os.O_PATH if hasattr(os, "O_PATH") else os.O_RDONLY
+    return dir_access | common | os.O_DIRECTORY, os.O_RDONLY | common | os.O_NONBLOCK
 
 
 def _foreign(info) -> str | None:

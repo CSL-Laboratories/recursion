@@ -567,6 +567,57 @@ class CanarySetupTests(unittest.TestCase):
         self.assertEqual(out["aside_entries"], [], "probe entries in original folder were cleaned via pinned fd")
         self.assertFalse(out["canary_exists"])
 
+    def test_c4b_swapped_empty_write_folder_is_not_removed_and_triggers_canary_left(self):
+        out = self._run_subprocess(textwrap.dedent("""
+            from recursion_core.plugin_host import wall_linux
+            swapped = {}
+
+            def swap_on_apply(paths, **kwargs):
+                folders = [name for name in os.listdir(".")
+                           if name.startswith(plugin_host.CANARY_PREFIX)
+                           and name.endswith(plugin_host.WRITE_FOLDER_SUFFIX)]
+                assert len(folders) == 1, folders
+                folder = os.path.join(os.getcwd(), folders[0])
+                orig_st = os.lstat(folder)
+                aside = folder + ".aside"
+                os.rename(folder, aside)
+                os.mkdir(folder, 0o700)
+                new_st = os.lstat(folder)
+                swapped["folder"] = folder
+                swapped["aside"] = aside
+                swapped["orig_id"] = [orig_st.st_dev, orig_st.st_ino]
+                swapped["new_id"] = [new_st.st_dev, new_st.st_ino]
+
+            wall_linux.apply_wall = swap_on_apply
+            wall_linux.probe_wall = lambda canary, pid, **writes: None
+            _record, refused = plugin_host._wall()
+            folder = swapped["folder"]
+            aside = swapped["aside"]
+            folder_exists = os.path.isdir(folder)
+            after_st = os.lstat(folder) if folder_exists else None
+            canaries = [name for name in os.listdir(".")
+                        if name.startswith(plugin_host.CANARY_PREFIX)
+                        and not name.endswith(plugin_host.WRITE_FOLDER_SUFFIX)
+                        and not name.endswith(".aside")]
+            print(json.dumps({
+                "refused": refused,
+                "orig_id": swapped["orig_id"],
+                "new_id": swapped["new_id"],
+                "folder_exists": folder_exists,
+                "folder_entries": os.listdir(folder) if folder_exists else None,
+                "after_id": [after_st.st_dev, after_st.st_ino] if after_st else None,
+                "aside_entries": os.listdir(aside),
+                "canaries_remaining": canaries,
+            }))
+        """))
+        self.assertNotEqual(out["orig_id"], out["new_id"], out)
+        self.assertTrue(out["folder_exists"], "foreign empty replacement folder must not be rmdired")
+        self.assertEqual(out["folder_entries"], [], out)
+        self.assertEqual(out["after_id"], out["new_id"], out)
+        self.assertEqual(out["aside_entries"], [], "probe entries in original folder were cleaned via pinned fd")
+        self.assertEqual(out["canaries_remaining"], [], out)
+        self.assertIn(self.host.CANARY_LEFT, out["refused"], out)
+
     def test_c5_unexpected_file_in_write_folder_is_not_removed_and_triggers_canary_left(self):
         out = self._run_subprocess(textwrap.dedent("""
             path, folder, remove, helper, _we = plugin_host._canary()

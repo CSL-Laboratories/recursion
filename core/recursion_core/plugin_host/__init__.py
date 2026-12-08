@@ -956,31 +956,41 @@ class _Program:
 def _unproven_detail(record, missing):
     """The detail of a load refused for the wall: the sentences a person reads (wall_linux.WORDS), as many as
     fit, then the names of what is missing, which always fit and come last."""
+    prefixes = (UNREADABLE_DESCRIPTOR + ".", SIGNAL_DESCRIPTOR + ".")
+    parts = [part for item in missing for part in item.split(", ") if part]
+    descriptor_parts = [part for part in parts if part.startswith(prefixes)]
+    ordered_missing = descriptor_parts + [part for part in parts if not part.startswith(prefixes)]
     if type(record) is not dict:  # no record at all (no Linux, or a probe that could not run): the short form
         return ("the wall around this host is not proven, so it loads nothing and runs no plugin code; "
-                "missing: " + ", ".join(missing))
+                "missing: " + ", ".join(ordered_missing))
     words = wall_linux.why_not_proven(record) or [wall_linux.WORDS["not_loaded"]]
-    if CANARY_LEFT in ", ".join(missing):
+    if CANARY_LEFT in parts:
         words.insert(1, wall_linux.WORDS["canary_left"])
+    descriptor_words = []
     for code, text in ((UNREADABLE_DESCRIPTOR, _UNREADABLE_TEXT), (SIGNAL_DESCRIPTOR, _SIGNAL_TEXT)):
-        named = [name.split(".", 1)[1] for name in ", ".join(missing).split(", ") if name.startswith(code + ".")]
+        named = [name.split(".", 1)[1] for name in descriptor_parts if name.startswith(code + ".")]
         if named:
-            words.insert(1, text.format(descriptors=", ".join(named)))
+            descriptor_words.append(text.format(descriptors=", ".join(named)))
     writes = record.get("writes") if isinstance(record.get("writes"), dict) else {}
     filtered = [kind for kind in wall_linux.WRITE_KINDS
-                if "writes." + kind in missing and writes.get(kind) == "refused_by_filter"]
+                if "writes." + kind in parts and writes.get(kind) == "refused_by_filter"]
     if filtered:
         what = (wall_linux.WORDS[filtered[0]] if len(filtered) == 1
                 else "%d kinds of write, each named at the end" % len(filtered))
         words.insert(1, _FILTER_ONLY_TEXT.format(what=what, abi=record.get("landlock_abi")))
-    tail = " Missing: " + ", ".join(missing)
+    if descriptor_words:
+        words = descriptor_words + words
+    tail = " Missing: " + ", ".join(ordered_missing)
     room = _DETAIL_MAX - len(tail)
     kept = []
     for i, line in enumerate(words):
         rest = len(words) - i - 1
         cost = len(" ".join(kept + [line]))
         if cost + (len(" " + wall_linux.WORDS["more"]) if rest else 0) > room:
-            kept.append(wall_linux.WORDS["more"])
+            if not kept and cost <= room:
+                kept.append(line)
+            else:
+                kept.append(wall_linux.WORDS["more"])
             break
         kept.append(line)
     text = " ".join(kept)

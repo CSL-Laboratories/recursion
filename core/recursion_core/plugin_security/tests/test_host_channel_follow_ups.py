@@ -606,6 +606,25 @@ def _raising_dict(exc):
     return Raising(a=1)
 
 
+def _nested_past_the_writer(depth=100_000, most=1_600_000):
+    """A list nested deeper than the JSON writer follows in this thread: ``depth`` levels, and twice as many
+    each time the writer still writes it, up to ``most``. How deep the writer follows is bound by the thread's own
+    stack where the interpreter measures it (3.14), so no one depth is past it on every machine. The host end
+    writes the value from deeper in the same thread, so it has no more room than this."""
+    nested, levels = [], 0
+    while True:
+        for _ in range(depth - levels):
+            nested = [nested]
+        levels = depth
+        try:
+            json.dumps(nested)
+        except RecursionError:
+            return nested
+        if depth >= most:
+            raise AssertionError(f"the JSON writer follows a list nested {depth} deep in this thread")
+        depth *= 2
+
+
 class ValueOwnExceptionTests(unittest.TestCase):
     """A value's own exception is call_failed naming its own type, never a guess at a fault of the value."""
 
@@ -631,9 +650,7 @@ class ValueOwnExceptionTests(unittest.TestCase):
     def test_an_int_too_long_to_write_is_named_an_int_and_the_encoders_own_faults_keep_their_names(self):
         detail = self.answer(10 ** (sys.get_int_max_str_digits() + 700))
         self.assertTrue(detail.startswith(f"int (more than {sys.get_int_max_str_digits()} digits"), detail)
-        nested = []
-        for _ in range(100_000):
-            nested = [nested]
+        nested = _nested_past_the_writer()
         circular = []
         circular.append(circular)
         for value, named in (({1, 2}, "set"), ({(1, 2): 3}, "dict (a key that is not text"),

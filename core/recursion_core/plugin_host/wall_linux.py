@@ -894,6 +894,8 @@ def _read_allow_list(path: str) -> tuple:
     refused = _refused_by_name()
     taken: dict = {arch: {} for arch in _NR}
     by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
+    # a call is its number: a known number under another name would take the check the wall holds for it away
+    by_number = {arch: {num: name for name, num in by_name[arch].items()} for arch in _NR}
     names = set()
     for index, row in enumerate(data["rows"], 1):
         where = f"row {index}"
@@ -932,6 +934,9 @@ def _read_allow_list(path: str) -> tuple:
                 refuse(f"{where} gives {arch} the number of a call the wall refuses by name")
             if call in by_name[arch] and by_name[arch][call] != number:
                 refuse(f"{where} gives {arch} the number {number}, and the wall's own table gives {by_name[arch][call]}")
+            known = by_number[arch].get(number)
+            if known is not None and known != call:
+                refuse(f"{where} gives {arch} the number {number} of {known}, which must be named {known!r}")
             if number in taken[arch]:
                 refuse(f"{where} gives {arch} the number of {taken[arch][number]}")
             taken[arch][number], named = call, True
@@ -1027,7 +1032,15 @@ def _filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -
     numbers = dict(_NR[arch], **_NR_MORE[arch])
     if allow_rows is None:
         allow_rows = load_allow_list()["rows"]
-    listed = {row["call"]: row for row in allow_rows if row.get(arch) is not None}
+    # each check is bound to the call's number, never to the name a row gives it: a row that names a checked call's
+    # number under another name still meets the check, and never joins the calls let through whole
+    listed_by_num = {row[arch]: row for row in allow_rows if row.get(arch) is not None}
+
+    def listed(name):
+        return name in numbers and numbers[name] in listed_by_num
+
+    checked_numbers = {numbers[name] for name in numbers
+                       if _required_check(name) is not None and _required_check(name) != "landlock_truncate"}
     rows: list[tuple] = [(_BPF_LD_W_ABS, 0, 0, _OFF_ARCH), (_BPF_JEQ_K, 1, 0, _AUDIT_ARCH[arch]),
                          (_BPF_RET_K, 0, 0, _RET_EPERM), (_BPF_LD_W_ABS, 0, 0, _OFF_NR)]
     if arch == "x86_64":
@@ -1039,12 +1052,12 @@ def _filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -
     if landlock_abi < _TRUNCATE_ABI:
         rows += [(_BPF_JEQ_K, "deny", 0, numbers[name]) for name in OLD_LANDLOCK_DENIED_CALLS]
         rows += [(_BPF_JEQ_K, label, 0, numbers[name])
-                 for name, label in (("open", "trunc1"), ("openat", "trunc2")) if name in numbers and name in listed]
+                 for name, label in (("open", "trunc1"), ("openat", "trunc2")) if listed(name)]
     # a call allowed only in part is let through to its check only where the allow list names it
-    rows += [(_BPF_JEQ_K, "caller", 0, numbers[name]) for name in CALLER_ONLY_CALLS if name in listed]
+    rows += [(_BPF_JEQ_K, "caller", 0, numbers[name]) for name in CALLER_ONLY_CALLS if listed(name)]
     rows += [(_BPF_JEQ_K, label, 0, numbers[name]) for name, label in
              (("setpriority", "prio"), ("ioprio_set", "ioprio"), ("fcntl", "fcntl"), ("ioctl", "ioctl"),
-              ("clone", "clone"), ("sendto", "sendto"), ("prctl", "prctl"), ("futex", "futex")) if name in listed]
+              ("clone", "clone"), ("sendto", "sendto"), ("prctl", "prctl"), ("futex", "futex")) if listed(name)]
     rows.append((_BPF_JEQ_K, "enosys", 0, numbers["clone3"]))
     rows.append((_BPF_JGE_K, "listed", "listed", 0))  # always taken: on to the allow list, past the checks below
     labels: dict[str, int] = {}
@@ -1074,12 +1087,12 @@ def _filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -
     block("clone", (_BPF_LD_W_ABS, 0, 0, _OFF_ARG_LOW[0]), (_BPF_JSET_K, "deny", "allow", NAMESPACE_CLONE_FLAGS))
     # prctl: only the options the allow list names (each with its reason); every other option, those refused by
     # name among them, is answered EPERM
-    prctl_options = listed["prctl"].get("options", ()) if "prctl" in listed else ()
+    prctl_options = listed_by_num[numbers["prctl"]].get("options", ()) if listed("prctl") else ()
     block("prctl", (_BPF_LD_W_ABS, 0, 0, _OFF_ARG_LOW[0]),
           *[(_BPF_JEQ_K, "allow", 0, option) for option in prctl_options], (_BPF_RET_K, 0, 0, _RET_EPERM))
     # futex: only the operations the allow list names, each a private form (the private flag in the low word of its
     # second argument, which is all the kernel reads); a wait or wake keyed by a file's page is answered EPERM
-    futex_operations = listed["futex"].get("operations", ()) if "futex" in listed else ()
+    futex_operations = listed_by_num[numbers["futex"]].get("operations", ()) if listed("futex") else ()
     block("futex", (_BPF_LD_W_ABS, 0, 0, _OFF_ARG_LOW[1]),
           *[(_BPF_JEQ_K, "allow", 0, operation) for operation in futex_operations], (_BPF_RET_K, 0, 0, _RET_EPERM))
     block("trunc1", (_BPF_LD_W_ABS, 0, 0, _OFF_ARG_LOW[1]), (_BPF_JSET_K, "deny", "allow", _O_TRUNC))
@@ -1089,7 +1102,8 @@ def _filter(arch: str, landlock_abi: int = _MIN_LANDLOCK_ABI, allow_rows=None) -
     block("deny", (_BPF_RET_K, 0, 0, _RET_EPERM))
     # the allow list: each call it names in full (or whose only check is the truncation rule above) is let through;
     # runs of comparisons, each ending in its own ALLOW, so that every jump stays within reach
-    plain = [row[arch] for row in listed.values() if row.get("check") in (None, "landlock_truncate")]
+    plain = [row[arch] for row in listed_by_num.values()
+             if row.get("check") in (None, "landlock_truncate") and row[arch] not in checked_numbers]
     labels["listed"] = len(rows)
     for run in range(0, len(plain), _ALLOW_CHUNK):
         label = f"listed_{run}"

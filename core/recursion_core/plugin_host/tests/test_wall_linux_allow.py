@@ -245,6 +245,87 @@ class TheProgramIsTheListTests(unittest.TestCase):
                 self.assertEqual(_run_program(wall_linux._filter(arch, 3), PLANTED[arch], arch=arch), "eperm")
 
 
+# Each call whose arguments the wall checks, with arguments its check refuses (x86_64 and aarch64 alike): a row that
+# renames the call keeps the number, and the number alone must bring the check.
+CHECKED = {
+    "prctl": (wall_linux.DENIED_PRCTL_OPTIONS["PR_SET_DUMPABLE"], 1, 0),
+    "futex": (0, 1, 1),                                      # FUTEX_WAKE without the private flag: a shared wake
+    "fcntl": (0, wall_linux.DENIED_FCNTL_COMMANDS["F_SETOWN"], 1),
+    "clone": (wall_linux.NAMESPACE_CLONE_FLAGS, 0, 0),
+    "prlimit64": (4242, 7, 0),                               # another process's limits
+    "setpriority": (0, 4242, 0),                             # another process's priority
+    "ioctl": (0, wall_linux.DENIED_IOCTL_COMMANDS["FIOASYNC"], 0),
+    "sendto": (3, 0, 0, 0, 4096),                            # a datagram to an address of its choosing
+    "openat": (-100, 0, wall_linux._O_TRUNC | 1),            # truncation where Landlock cannot refuse it
+}
+# The shipped program for both arches, below and from Landlock ABI 3: (digest, instructions).
+SHIPPED_PROGRAM = {
+    ("x86_64", 1): ("sha256:63fdcab104b699b399df00900d0c02a27a351e1bc6a24622a4d78a64028706f1", 410),
+    ("x86_64", 3): ("sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4", 405),
+    ("aarch64", 1): ("sha256:ef572f87c94fa015f786c1f3a7e18c51d9e2b1c30917193db95c2f76dded755a", 373),
+    ("aarch64", 3): ("sha256:af5c61a489f3d6c782e4a91d83a719ca34486e5b0300fec0134cbf2e2e79582e", 369),
+}
+
+
+def _renamed(rows, call, **change) -> list:
+    """``rows`` with ``call``'s row renamed ``unchecked_<call>`` and its check taken away (its numbers kept)."""
+    return [dict(row, call=f"unchecked_{call}", check=None, **change) if row["call"] == call else row for row in rows]
+
+
+class TheNumberIsTheCallTests(unittest.TestCase):
+    """A call is its number: a row cannot rename a call the wall checks and so take the check away."""
+
+    def test_renamed_checked_syscall_is_refused_in_allow_list(self):
+        rows = _shipped()["rows"]
+        by = {row["call"]: row for row in rows}
+        cases = {f"{call} renamed": (call, _renamed(rows, call))
+                 for call in ("prctl", "futex", "fcntl", "clone", "openat")}
+        cases["prctl renamed with its x86_64 number only"] = ("prctl", _renamed(rows, "prctl", aarch64=None))
+        cases["prctl renamed with its aarch64 number only"] = ("prctl", _renamed(rows, "prctl", x86_64=None))
+        planted = dict(PLANTED, call="planted_by_the_test", x86_64=by["prctl"]["x86_64"], aarch64=None)
+        cases["the number of prctl on a row of another name"] = (
+            "prctl", [row for row in rows if row["call"] != "prctl"] + [planted])
+        with tempfile.TemporaryDirectory() as top:
+            for name, (call, changed) in cases.items():
+                path = os.path.join(top, name.replace(" ", "-") + ".json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(dict(_shipped(), rows=changed), handle)
+                with self.subTest(case=name):
+                    with self.assertRaises(wall_linux.WallRefused) as caught:
+                        wall_linux.load_allow_list(path)
+                    self.assertEqual(caught.exception.code, "wall_allow_list_refused")
+                    self.assertIn(f"which must be named {call!r}", caught.exception.detail)
+                    self.assertIn(path, caught.exception.detail)
+
+    def test_filter_enforces_checks_by_number_even_for_renamed_synthetic_rows(self):
+        rows = _shipped()["rows"]
+        for call, args in CHECKED.items():
+            renamed = _renamed(rows, call)
+            for arch in ("x86_64", "aarch64"):
+                number = dict(wall_linux._NR[arch], **wall_linux._NR_MORE[arch])[call]
+                for abi in (1, 3):
+                    with self.subTest(call=call, arch=arch, abi=abi):
+                        program = wall_linux._filter(arch, abi, renamed)
+                        # the renamed row compiles to the very program of the row under its own name: the check is
+                        # bound by number and the number never joins the calls let through whole
+                        self.assertEqual(program, wall_linux._filter(arch, abi, rows))
+                        if call != "openat" or abi < wall_linux._TRUNCATE_ABI:
+                            self.assertEqual(_run_program(program, number, args=args, arch=arch), "eperm")
+
+    def test_shipped_allow_list_filter_unchanged(self):
+        self.assertTrue(wall_linux.load_allow_list()["shipped"])
+        for (arch, abi), (digest, instructions) in SHIPPED_PROGRAM.items():
+            with self.subTest(arch=arch, abi=abi):
+                record = wall_linux.build_filter(arch, abi)["filter_program"]
+                self.assertEqual((record["digest"], record["instructions"]), (digest, instructions))
+                program = wall_linux._filter(arch, abi)
+                numbers = dict(wall_linux._NR[arch], **wall_linux._NR_MORE[arch])
+                self.assertEqual(_run_program(program, numbers["prctl"], args=CHECKED["prctl"], arch=arch), "eperm")
+                self.assertEqual(_run_program(program, numbers["futex"], args=CHECKED["futex"], arch=arch), "eperm")
+                self.assertEqual(_run_program(program, numbers["prctl"], args=(1, 0, 0), arch=arch), "allow")
+                self.assertEqual(_run_program(program, numbers["futex"], args=(0, 129, 1), arch=arch), "allow")
+
+
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
 class TheAllowListBehindTheWallTests(unittest.TestCase):
 

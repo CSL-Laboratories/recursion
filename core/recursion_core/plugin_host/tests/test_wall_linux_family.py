@@ -6,6 +6,7 @@ daemon is a sleeping process of the test's own, ended when the test ends.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -549,10 +550,15 @@ class TheFilterRefusesWhatItDoesNotNameTests(unittest.TestCase):
         control, _ = run_child(FILTER_CHILD, "control")
         if not control["namespace"]:
             self.skipTest("this kernel gives this user no namespace of its own")
-        self.assertEqual((control["fsopen"], control["open_tree"]), (0, 0), "let through with no wall (the control)")
         result, _ = run_child(FILTER_CHILD, "walled")
         self.assertTrue(result["namespace"])
         self.assertEqual({name: result[name] for name in MOUNT_CALLS}, dict.fromkeys(MOUNT_CALLS, 1), result)
+        # the control: open_tree is let through with no wall; a host policy (AppArmor on Ubuntu 24.04 confines the
+        # user namespaces of an unprivileged user) may answer fsopen EPERM before any wall, which the program's own
+        # refusal of fsopen on both arches (below) does not rest on
+        self.assertEqual(control["open_tree"], 0, f"let through with no wall (the control): {control}")
+        self.assertIn(control["fsopen"], (0, errno.EPERM),
+                      f"let through with no wall, or refused by host policy: {control}")
 
     def test_a_call_the_tables_do_not_know_is_refused(self):
         control, _ = run_child(FILTER_CHILD, "control")

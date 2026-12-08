@@ -16,6 +16,7 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | `daemon.control_reading_frame_bytes` | integer | `65536` | The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection whose first request is announced larger is read on an ordinary connection slot, or answered busy when none is free. Allowed: a whole number from 4096 to 1048576. |
 | `daemon.control_reading_max` | integer | `512` | How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start. Allowed: a whole number from 16 to 65536. |
 | `daemon.control_listen_backlog` | integer | `4096` | How many connections may wait to be taken in by the daemon's control socket (its listen queue); the system's own limit (net.core.somaxconn on Linux) still applies. Allowed: a whole number from 16 to 65535. |
+| `tui.close_stop_wait_ms` | integer | `2000` | Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once. Allowed: a whole number, 0 or more. |
 
 ## What holds for the file
 

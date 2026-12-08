@@ -27,6 +27,9 @@ The rules this module keeps:
   (``"plugin_host.gil_check" = ...``): it is never a second spelling of a setting. A value of the wrong type
   or outside its floor and ceiling keeps that setting's default, never a clamped value
   (``settings_value_out_of_range``). Each note names the key, the value found and what is allowed.
+  Rows that must hold together (``TOGETHER``, declared beside the rows with the rule in a person's words) and
+  do not keep their defaults, all of them (``settings_values_do_not_fit``, a warning that names each row, its
+  value and the rule in those words).
 * SHOWN. ``python -m recursion_core.settings`` prints the file path and the values a daemon started
   from this environment would take, with their defaults, sources and any notes. It takes no argument
   and writes nothing. The daemon that holds the one-daemon lock records the path and its values in its
@@ -58,8 +61,27 @@ UNREADABLE = "settings_unreadable"
 UNKNOWN_KEY = "settings_unknown_key"
 OUT_OF_RANGE = "settings_value_out_of_range"
 NOT_READ_HERE = "settings_not_read_on_this_system"
+DO_NOT_FIT = "settings_values_do_not_fit"
 WARNED = "warning: "  # what begins the line of a note that warns, in the start log and in the command
 EXIT_WARNED = 1      # the command's end when a note warns: a key, a table or the whole file skipped (2: usage)
+
+
+@dataclass(frozen=True)
+class Together:
+    """Rows bound by one rule: the parts may add up to at most the whole. ``says`` is the rule in the words a
+    person reads in the note when values in the file break it; it names every row it binds."""
+
+    whole: str
+    parts: tuple[str, ...]
+    says: str
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return (self.whole, *self.parts)
+
+    def holds(self, values) -> bool:
+        """Whether ``values`` (each bound row's name to its value) keep the rule."""
+        return sum(values[name] for name in self.parts) <= values[self.whole]
 
 
 @dataclass(frozen=True)
@@ -81,8 +103,62 @@ class Setting:
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
             "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+    Setting("daemon.stop_reserved_connections", int, 4,
+            "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with "
+            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0),
+    Setting("daemon.stop_reserved_local", int, 2,
+            "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it "
+            "may be at most daemon.stop_reserved_connections.", floor=0),
+    Setting("daemon.stop_reserved_per_peer", int, 1,
+            "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
+            "them.", floor=0),
+    Setting("daemon.stop_reserved_silent_ms", int, 2000,
+            "Milliseconds every connection to the daemon has to send its whole first request; one that has not "
+            "sent it in this long is closed. Until that request is read a connection holds no connection slot "
+            "and no connection kept for Stop.", floor=1, ceiling=30000),
+    Setting("daemon.control_idle_ms", int, 30000,
+            "Milliseconds a connection may stay silent between an answer and its next whole request before it is "
+            "closed.", floor=100, ceiling=600000),
+    Setting("daemon.control_reading_frame_bytes", int, 65536,
+            "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection "
+            "whose first request is announced larger is read on an ordinary connection slot, or answered busy when "
+            "none is free.", floor=4096, ceiling=1048576),
+    Setting("daemon.control_reading_max", int, 512,
+            "How many connections that have not yet sent their whole first request the daemon reads at once; "
+            "when one more comes, the oldest such connection of the process that holds the most of them is "
+            "closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open "
+            "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536),
+    Setting("daemon.control_listen_backlog", int, 4096,
+            "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the "
+            "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535),
+    Setting("tui.close_stop_wait_ms", int, 2000,
+            "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
+            floor=0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
+
+
+def _naming_declared_rows(rules: tuple[Together, ...], declared) -> tuple[Together, ...]:
+    """``rules`` as they are when each names only rows of ``declared``. A rule that names a row the registry does
+    not declare (a misspelled name, a row taken out) stops the import here with that row's name: it is never
+    skipped in silence."""
+    for rule in rules:
+        missing = [name for name in rule.names if name not in declared]
+        if missing:
+            raise ValueError(f"settings.TOGETHER: the rule {rule.says!r} names {', '.join(missing)}, which no row of "
+                             "settings.SETTINGS declares; declare that row or name a declared one")
+    return tuple(rules)
+
+
+# Rows whose values must hold together, each rule declared once here, in data, with its words. Values that break a
+# rule are not used: each row it binds keeps its default, and the note says the rule in these words. The README's
+# section 'What holds for the file' and the schema's description give each rule in the same words.
+TOGETHER: tuple[Together, ...] = _naming_declared_rows((
+    Together("daemon.stop_reserved_connections", ("daemon.stop_reserved_local", "daemon.stop_reserved_per_peer"),
+             "daemon.stop_reserved_local plus daemon.stop_reserved_per_peer may be at most "
+             "daemon.stop_reserved_connections, so that the share kept for this machine and one paired key's share "
+             "both fit"),
+), DECLARED)
 
 
 @dataclass(frozen=True)
@@ -271,6 +347,21 @@ def load(environ) -> Loaded:
                                             f"the default {_shown(row.default)} stays in force"))
         else:
             values[name] = Value(name, found, row.default, SOURCE_FILE)
+    for rule in TOGETHER:
+        names = rule.names
+        # Every rule names declared rows (checked at import); a registry a test sets in place of SETTINGS may lack them.
+        if not all(name in values for name in names) or all(values[n].source == SOURCE_DEFAULT for n in names):
+            continue
+        found = [values[n].value for n in names]
+        if rule.holds(dict(zip(names, found))):
+            continue
+        shown = ", ".join(f"{n} = {_shown(v)}" for n, v in zip(names, found))
+        defaults = [_shown(DECLARED[n].default) for n in names]
+        notes.append(Note(DO_NOT_FIT, f"{shown} do not fit together: {rule.says}; the defaults "
+                                      f"{', '.join(defaults[:-1])} and {defaults[-1]} stay in force; change the "
+                                      "file so that they fit", warns=True))
+        for n in names:
+            values[n] = Value(n, DECLARED[n].default, DECLARED[n].default, SOURCE_DEFAULT)
     return Loaded(str(path), MappingProxyType(values), tuple(notes))
 
 

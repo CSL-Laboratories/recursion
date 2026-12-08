@@ -12,6 +12,7 @@ import contextlib
 import functools
 import inspect
 import io
+import itertools
 import json
 import logging
 import math
@@ -33,6 +34,8 @@ CORE = Path(__file__).resolve().parents[3]
 REPO = CORE.parent
 SCHEMA_DIR = REPO / "schemas" / "settings" / "v1"
 POSIX_ONLY = "the owner check needs a uid; a system without one is the WindowsNoOwnerCheck class"
+LAUNCHER_ONLY = ("the route file, the breaker store and the plugin host need the engine launcher, which refuses "
+                 "where its Linux calls are missing (macOS has no pidfd_open); there the refusal itself is tested")
 OFF = "version = 1\n\n[plugin_host]\ngil_check = false\n"
 DIGITS, HEX = "9" * 5000, "0x" + "f" * 4000
 # Each makes the parser raise a plain ValueError or a RecursionError, not a TOMLDecodeError.
@@ -276,6 +279,8 @@ class OwnerOnlyAndWrongFiles(_Folder):
         self.assertIn("changed while it was opened", result[0].notes[0].detail)
 
     def test_load_routes_makes_the_one_owner_check(self) -> None:
+        if not _the_engine_launcher_is_there():
+            self.skipTest(LAUNCHER_ONLY)
         from recursion_core.daemon import control_adapter
         routes = self.put('{"routes": {}}', self.tmp / "routes.json")
         self.assertEqual({}, control_adapter.load_routes(routes))
@@ -286,6 +291,26 @@ class OwnerOnlyAndWrongFiles(_Folder):
                 control_adapter.load_routes(routes)
         finally:
             check.__code__ = kept
+
+    def test_where_the_engine_launcher_is_missing_the_route_file_the_store_and_the_host_refuse_before_any_file(
+            self) -> None:
+        if _the_engine_launcher_is_there():
+            self.skipTest("the engine launcher is there; what needs it is tested in full")
+        from recursion_core.daemon import PlatformUnsupported, control_adapter, plugins
+        from recursion_core.daemon import breaker as daemon_breaker
+        routes = self.put('{"routes": {}}', self.tmp / "routes.json")
+        state = self.tmp / "state"
+        for name, call in (("load_routes", lambda: control_adapter.load_routes(routes)),
+                           ("open_breaker_store", lambda: daemon_breaker.open_breaker_store(state, clock=lambda: 0.0)),
+                           ("PluginHost", lambda: plugins.PluginHost(self.config / "recursion", state))):
+            with self.subTest(refuses=name):
+                with self.assertRaisesRegex(PlatformUnsupported, "platform_unsupported"):
+                    call()
+        self.assertFalse(os.path.lexists(state), "a state directory was made before the refusal")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the engine launcher is Linux only")
+    def test_on_linux_the_engine_launcher_is_there_so_no_test_of_this_file_stands_aside_for_it(self) -> None:
+        self.assertTrue(_the_engine_launcher_is_there())
 
     def test_a_file_that_cannot_be_used_leaves_every_default_with_the_reason(self) -> None:
         cases = {
@@ -809,6 +834,8 @@ class WhatAPluginIsHanded(_Folder):
     The search is ``_held_of_settings``: its docstring says what a green result proves and what it cannot."""
 
     def hosted(self, host_class=None, leak=False):
+        if not _the_engine_launcher_is_there():
+            self.skipTest(LAUNCHER_ONLY)
         from recursion_core.daemon import breaker as daemon_breaker
         from recursion_core.daemon import plugins
         from recursion_core.daemon.tests import plugin_fixture as fx
@@ -1115,6 +1142,31 @@ def _past(row: settings.Setting, edge: int | float, way: int) -> int | float:
     return math.nextafter(float(edge), way * math.inf)
 
 
+def _rules_of(name: str) -> list:
+    """The declared rules between rows (``settings.TOGETHER``) that bind the row ``name``; empty for most rows."""
+    return [rule for rule in settings.TOGETHER if name in rule.names]
+
+
+def _fitting(row: settings.Setting, value: object) -> dict:
+    """Values for the other rows bound to ``row`` by a declared rule, so that ``row`` at ``value`` fits with them.
+    Empty where every rule holds with the others at their defaults, and always for a row that no rule binds."""
+    chosen: dict = {}
+    for rule in _rules_of(row.name):
+        others = [settings.DECLARED[name] for name in rule.names if name != row.name]
+        tries = [[other.default, *(edge for edge in (other.floor, other.ceiling) if edge is not None)]
+                 for other in others]
+        for values in itertools.product(*tries):  # the defaults first, so a rule that holds as it is adds nothing
+            found = {**{n: settings.DECLARED[n].default for n in rule.names}, **chosen,
+                     **{other.name: v for other, v in zip(others, values)}, row.name: value}
+            if rule.holds(found):
+                chosen.update({other.name: v for other, v in zip(others, values) if v != other.default})
+                break
+        else:
+            raise AssertionError(f"no values of {', '.join(o.name for o in others)} let {row.name} = "
+                                 f"{settings._shown(value)} fit the rule {rule.says!r}; give the rule values that fit")
+    return chosen
+
+
 def _row_faults(row: settings.Setting, names: list) -> list[str]:
     """What ``row`` lacks, in words that name the row, what it lacks and what to give it; empty for a whole row.
     ``names`` are the names of every row of the registry it belongs to."""
@@ -1186,7 +1238,8 @@ def _registry(case: unittest.TestCase, rows) -> None:
 
 @unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
 class EveryRowOfTheRegistry(_Folder):
-    """The cases for each row of ``settings.SETTINGS``, each made from the row itself."""
+    """The cases for each row of ``settings.SETTINGS``, each made from the row itself, and one more for each row
+    that a declared rule binds to other rows (``settings.TOGETHER``)."""
 
     def read(self, text: str):
         self.put(text)
@@ -1277,13 +1330,43 @@ class EveryRowOfTheRegistry(_Folder):
                 edges += [(row.ceiling, True), (_past(row, row.ceiling, 1), False)]
             for value, taken in edges:
                 with self.subTest(row=row.name, value=value):
-                    loaded = self.read(f"version = 1\n{row.name} = {_toml(value)}\n")
+                    # A row bound to others by a declared rule is tried at its edge with them at values that fit.
+                    bound = "".join(f"{n} = {_toml(v)}\n" for n, v in _fitting(row, value).items()) if taken else ""
+                    loaded = self.read(f"version = 1\n{row.name} = {_toml(value)}\n{bound}")
                     found = (self.codes(loaded), loaded[row.name], loaded.values[row.name].source)
                     if taken:
                         self.assertEqual(([], value, settings.SOURCE_FILE), found)
                     else:
                         self.assertEqual(([settings.OUT_OF_RANGE], row.default, settings.SOURCE_DEFAULT), found)
                         self.assertIn(f"; allowed: {_allowed_words(row)}; ", loaded.notes[0].detail)
+
+    def test_every_row_bound_by_a_rule_is_refused_at_its_edge_alone_with_the_rules_words(self) -> None:
+        names = [row.name for row in settings.SETTINGS]
+        for rule in settings.TOGETHER:
+            with self.subTest(rule=rule.names):
+                self.assertEqual([], [n for n in rule.names if n not in names], "a rule names a row that is not "
+                                 "declared; name only rows of the registry")
+                self.assertEqual([], [n for n in rule.names if n not in rule.says], "the rule's words do not name "
+                                 "each row it binds; name them")
+            refused = 0
+            for name in rule.names:
+                row = settings.DECLARED[name]
+                for value in (row.floor, row.ceiling, _another_value(row)):
+                    found = {**{n: settings.DECLARED[n].default for n in rule.names}, name: value}
+                    if value is None or value == row.default or rule.holds(found):
+                        continue  # alone it fits: the edge case takes it
+                    refused += 1
+                    with self.subTest(row=name, value=value):
+                        loaded = self.read(f"version = 1\n{name} = {_toml(value)}\n")
+                        self.assertEqual([settings.DO_NOT_FIT], self.codes(loaded))
+                        self.assertEqual([(settings.DECLARED[n].default, settings.SOURCE_DEFAULT) for n in rule.names],
+                                         [(loaded[n], loaded.values[n].source) for n in rule.names])
+                        note = loaded.notes[0]
+                        self.assertTrue(note.warns)
+                        self.assertIn(f"{name} = {settings._shown(value)}", note.detail)
+                        self.assertIn(rule.says, note.detail)
+            self.assertTrue(refused, f"no edge of a row the rule {rule.says!r} binds breaks it alone, so no case "
+                                     "shows the rule refusing; give the rule a row whose edge breaks it")
 
     def test_every_rows_undeclared_neighbour_is_skipped_and_never_applied(self) -> None:
         for row in settings.SETTINGS:
@@ -1400,6 +1483,68 @@ class ThePublishedPlacesHoldEachRow(_Folder):
                 self.assertTrue(says.startswith(row.says), f"the README's words for {row.name} do not begin with "
                                                           "the row's description")
 
+    def test_each_rule_between_rows_stands_in_its_declared_words_in_the_readme_and_the_schema(self) -> None:
+        readme = (SCHEMA_DIR / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(1, readme.count("\n## What holds for the file\n"), "the README has no one section "
+                                                                            "'What holds for the file'")
+        section = " ".join(readme.split("\n## What holds for the file\n", 1)[1].split("\n## ", 1)[0].split())
+        schema = " ".join(_published_schema()["description"].split())
+        for rule in settings.TOGETHER:
+            with self.subTest(rule=rule.names):
+                self.assertEqual(1, section.count(rule.says), "the README's section 'What holds for the file' does "
+                                 f"not give the rule once in its declared words {rule.says!r} (settings.TOGETHER); "
+                                 "write those words there")
+                self.assertEqual(1, schema.count(rule.says), "the schema's description does not give the rule once "
+                                 f"in its declared words {rule.says!r} (settings.TOGETHER); write those words there")
+
+
+RULE_WORDS_TEST = "test_each_rule_between_rows_stands_in_its_declared_words_in_the_readme_and_the_schema"
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class ARuleNamesOnlyDeclaredRows(_Folder):
+    """A rule between rows that names a row the registry does not declare stops the import of the settings module
+    with that row's name; it is never skipped in silence."""
+
+    def test_a_registry_of_its_own_with_a_rule_naming_an_undeclared_row_is_refused_with_the_rows_name(self) -> None:
+        rows = (settings.Setting("test_only.total", int, 4, "How many in all; a row of this test only.", 0),
+                settings.Setting("test_only.part", int, 1, "How many of those; a row of this test only.", 0))
+        declared = MappingProxyType({row.name: row for row in rows})
+        fits = settings.Together("test_only.total", ("test_only.part",), "test_only.part may be at most test_only.total")
+        self.assertEqual((fits,), settings._naming_declared_rows((fits,), declared))
+        for wrong in (settings.Together("test_only.total", ("test_only.parts",), "test_only.parts within"),
+                      settings.Together("test_only.whole", ("test_only.part",), "test_only.part within")):
+            with self.subTest(rule=wrong.names):
+                with self.assertRaises(ValueError) as caught:
+                    settings._naming_declared_rows((fits, wrong), declared)
+                missing = [name for name in wrong.names if name not in declared]
+                self.assertEqual(1, len(missing))
+                self.assertIn(missing[0], str(caught.exception))
+
+    def import_with(self, rule: str) -> types.ModuleType:
+        """The settings module's own text, imported apart under another name, with ``rule`` declared first."""
+        source = Path(settings.__file__).read_text(encoding="utf-8")
+        at = source.index("TOGETHER: tuple[Together, ...] = ")
+        at = source.index("Together(", at + len("TOGETHER: tuple[Together, ...] = "))
+        name = "recursion_core._settings_import_probe"
+        module = types.ModuleType(name)
+        module.__file__ = settings.__file__
+        with mock.patch.dict(sys.modules, {name: module}):
+            exec(compile(source[:at] + rule + ",\n    " + source[at:], settings.__file__, "exec"), module.__dict__)
+        return module
+
+    def test_the_import_stops_on_a_rule_that_names_an_undeclared_row_and_names_it(self) -> None:
+        probe = self.import_with('Together("daemon.stop_reserved_connections", ("daemon.stop_reserved_local",), '
+                                 '"daemon.stop_reserved_local within daemon.stop_reserved_connections")')
+        self.assertEqual(len(settings.TOGETHER) + 1, len(probe.TOGETHER))
+        for rule in ('Together("daemon.stop_reserved_connections", ("daemon.stop_reserved_locall",), "misspelled")',
+                     'Together("test_only.whole", ("daemon.stop_reserved_local",), "a whole not declared")'):
+            with self.subTest(rule=rule):
+                with self.assertRaises(ValueError) as caught:
+                    self.import_with(rule)
+                self.assertIn("daemon.stop_reserved_locall" if "locall" in rule else "test_only.whole",
+                              str(caught.exception))
+
 
 README_TABLE_TEST = "test_the_readme_table_holds_each_row_with_its_type_default_and_description_and_no_other"
 SCHEMA_TESTS = {"test_the_schema_declares_exactly_the_table", "test_the_schema_describes_the_readers_version_type"}
@@ -1437,6 +1582,17 @@ LACKING_ROWS = (
     (settings.Setting("plugin_host.gil_check", bool, False, "A second row of the same name; a row of this test only."),
      "shares its name"),
 )
+
+
+def _the_engine_launcher_is_there() -> bool:
+    """The daemon's own answer, so that what these tests need and what the product refuses cannot drift apart."""
+    from recursion_core.daemon import PlatformUnsupported
+    from recursion_core.daemon.launcher import require_launcher_platform
+    try:
+        require_launcher_platform()
+    except PlatformUnsupported:
+        return False
+    return True
 
 
 def _each_test(suite):
@@ -1509,6 +1665,30 @@ class ANewRowNeedsNoTestEdit(_Folder):
     def test_copies_of_the_real_readme_and_schema_pass_the_tests_that_read_them(self) -> None:
         folder = self.a_copy_of_the_published_places(lambda name, text: text)
         self.assertEqual({}, self.run_against(folder, {README_TABLE_TEST} | SCHEMA_TESTS))
+
+    def test_a_rule_said_in_other_words_in_the_readme_or_the_schema_is_red(self) -> None:
+        def gone() -> None:
+            for name in ("README.md", "settings.v1.json"):
+                (self.tmp / "published" / name).unlink()
+            (self.tmp / "published").rmdir()
+
+        self.assertEqual({}, self.run_against(self.a_copy_of_the_published_places(lambda name, text: text),
+                                              {RULE_WORDS_TEST}))
+        gone()
+        self.assertTrue(settings.TOGETHER)
+        for rule in settings.TOGETHER:
+            self.assertIn(" plus ", rule.says)
+        for place in ("README.md", "settings.v1.json"):
+            with self.subTest(place=place):
+                def otherwise(name: str, text: str, place=place) -> str:
+                    return text.replace(" plus ", " and ") if name == place else text
+
+                failed = self.run_against(self.a_copy_of_the_published_places(otherwise), {RULE_WORDS_TEST})
+                self.assertEqual({RULE_WORDS_TEST}, set(failed))
+                said = ("the README's section", "the schema's description")
+                self.assertEqual([place == "README.md", place != "README.md"],
+                                 [words in failed[RULE_WORDS_TEST] for words in said])
+                gone()
 
     def test_a_line_of_the_readme_table_written_twice_is_red_and_the_row_is_named_with_its_count(self) -> None:
         def twice(name: str, text: str) -> str:

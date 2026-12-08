@@ -2,7 +2,9 @@
 """Unit tests for tools/ci_gate.py path classification, run_full and the lightweight checks."""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import subprocess
@@ -516,6 +518,286 @@ class TestInventoryTests(unittest.TestCase):
                 ci_gate.run_test_file("tools/test_async.py", root=repo)
         finally:
             shutil.rmtree(repo, ignore_errors=True)
+
+
+class KeepGoingTests(unittest.TestCase):
+    """CSL-923: a red step does not end the run; every red step is listed and the run ends red."""
+
+    PASS_LINE = "CI_GATE_PASS provider_calls=0 scientific_admission=false"
+    M1 = [("schemas/control-plane/v3/planning/materialize.py", "--check"), ("m1/a.test.py",)]
+    EXTRAS = [("extra/test_b.py",), ("extra/test_c.py",), ("extra/test_d.py",)]
+
+    def run_suite(self, red=(), raises=None, env=None, inventory=None, floor=None):
+        """Run ci_gate.run_suite with stand-in steps; return (calls, out, err, both, exit)."""
+        raises = dict(raises or {})
+        calls: list[str] = []
+        out, err, both = io.StringIO(), io.StringIO(), io.StringIO()
+
+        class Tee:
+            def __init__(self, own):
+                self.own = own
+
+            def write(self, text):
+                self.own.write(text)
+                both.write(text)
+                return len(text)
+
+            def flush(self):
+                pass
+
+        def step(name):
+            calls.append(name)
+            print(f"RUN {name}", flush=True)
+            if name in raises:
+                raise raises[name]
+            if name in red:
+                raise SystemExit(f"gate failed: {name} (exit 1)")
+
+        def whitespace():
+            step("git diff --check")
+
+        def program(args):
+            step(" ".join(args))
+
+        def test_file(rel):
+            step(f"unittest {rel}")
+
+        def compile_all():
+            step("compileall")
+
+        def suite_files():
+            if inventory is not None:
+                raise inventory
+            return ["tools/test_ci_gate.py"]
+
+        def contract(tests):
+            if floor is not None:
+                raise floor
+            return list(self.M1)
+
+        values = {name: os.environ[name] for name in os.environ if name.startswith("CI_GATE_")}
+        environ = {k: v for k, v in os.environ.items() if not k.startswith("CI_GATE_")}
+        environ.update(env or {})
+        code = "no exit"
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            ci_gate, "whitespace_check", whitespace
+        ), mock.patch.object(ci_gate, "run_program", program), mock.patch.object(
+            ci_gate, "run_test_file", test_file
+        ), mock.patch.object(ci_gate, "byte_compile", compile_all), mock.patch.object(
+            ci_gate, "suite_test_files", suite_files
+        ), mock.patch.object(ci_gate, "contract_programs", contract), mock.patch.object(
+            ci_gate, "extra_suite_programs", lambda tests: list(self.EXTRAS)
+        ), contextlib.redirect_stdout(Tee(out)), contextlib.redirect_stderr(Tee(err)):
+            try:
+                ci_gate.run_suite()
+            except SystemExit as exc:
+                code = exc.code
+        self.assertEqual({k: v for k, v in os.environ.items() if k.startswith("CI_GATE_")}, values)
+        return calls, out.getvalue(), err.getvalue(), both.getvalue(), code
+
+    ALL = [
+        "git diff --check",
+        "tools/check_public_scope.py",
+        "compileall",
+        "unittest tools/test_ci_gate.py",
+        "schemas/control-plane/v3/planning/materialize.py --check",
+        "unittest m1/a.test.py",
+        "unittest extra/test_b.py",
+        "unittest extra/test_c.py",
+        "unittest extra/test_d.py",
+    ]
+
+    def assertEndsRed(self, code, count):
+        self.assertIsInstance(code, str)
+        self.assertTrue(code.startswith(f"CI_GATE_FAIL: {count} red step(s)"), code)
+
+    def red_lines(self, out):
+        return [line for line in out.splitlines() if line.startswith("CI_GATE_RED")]
+
+    def test_two_red_steps_are_both_listed_and_the_run_ends_red(self) -> None:
+        red = {"unittest m1/a.test.py", "unittest extra/test_c.py"}
+        calls, out, err, both, code = self.run_suite(red=red)
+        self.assertEqual(calls, self.ALL)
+        self.assertEndsRed(code, 2)
+        self.assertNotIn(self.PASS_LINE, out)
+        self.assertEqual(
+            err.splitlines(),
+            ["gate failed: unittest m1/a.test.py (exit 1)", "gate failed: unittest extra/test_c.py (exit 1)"],
+        )
+        self.assertEqual(
+            self.red_lines(out),
+            [
+                "CI_GATE_RED count=2 (red steps in run order)",
+                "CI_GATE_RED 1/2 gate failed: unittest m1/a.test.py (exit 1)",
+                "CI_GATE_RED 2/2 gate failed: unittest extra/test_c.py (exit 1)",
+            ],
+        )
+        # Each red step is printed when it happens, before the next step runs.
+        self.assertLess(
+            both.index("gate failed: unittest m1/a.test.py"), both.index("RUN unittest extra/test_b.py")
+        )
+
+    def test_pass_line_is_absent_when_any_step_was_red(self) -> None:
+        for name in self.ALL:
+            with self.subTest(red=name):
+                calls, out, err, both, code = self.run_suite(red={name})
+                self.assertEqual(calls, self.ALL)
+                self.assertEndsRed(code, 1)
+                self.assertNotIn("CI_GATE_PASS", both)
+
+    def test_green_run_prints_what_it_printed_before(self) -> None:
+        calls, out, err, both, code = self.run_suite()
+        self.assertEqual(code, "no exit")
+        self.assertEqual(calls, self.ALL)
+        self.assertEqual(out, "".join(f"RUN {name}\n" for name in self.ALL) + self.PASS_LINE + "\n")
+        self.assertEqual(err, "")
+
+    def test_bound_stops_going_on_after_the_set_count_and_ends_red(self) -> None:
+        red = {"git diff --check", "compileall", "unittest m1/a.test.py", "unittest extra/test_d.py"}
+        calls, out, err, both, code = self.run_suite(red=red, env={"CI_GATE_MAX_RED": "2"})
+        self.assertEqual(calls, self.ALL[:3])
+        self.assertEndsRed(code, 2)
+        self.assertNotIn(self.PASS_LINE, out)
+        lines = self.red_lines(out)
+        self.assertIn("CI_GATE_MAX_RED=2", lines[0])
+        self.assertEqual(lines[1:], [
+            "CI_GATE_RED count=2 (red steps in run order)",
+            "CI_GATE_RED 1/2 gate failed: git diff --check (exit 1)",
+            "CI_GATE_RED 2/2 gate failed: compileall (exit 1)",
+        ])
+        # A long red list stops at the bound too, and the default is a named setting.
+        many = set(self.ALL)
+        calls, out, err, both, code = self.run_suite(red=many, env={"CI_GATE_MAX_RED": "3"})
+        self.assertEqual(calls, self.ALL[:3])
+        self.assertEndsRed(code, 3)
+        self.assertGreaterEqual(ci_gate.MAX_RED_DEFAULT, 1)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CI_GATE_MAX_RED", None)
+            self.assertEqual(ci_gate.max_red_setting(), ci_gate.MAX_RED_DEFAULT)
+
+    def test_switch_gives_back_stop_at_first(self) -> None:
+        red = {"unittest tools/test_ci_gate.py", "unittest extra/test_b.py"}
+        calls, out, err, both, code = self.run_suite(red=red)
+        self.assertEqual(calls, self.ALL)
+        self.assertEndsRed(code, 2)
+        for word in ("0", "false", "no", "off", " OFF "):
+            with self.subTest(word=word):
+                calls, out, err, both, code = self.run_suite(red=red, env={"CI_GATE_KEEP_GOING": word})
+                self.assertEqual(calls, self.ALL[:4])
+                self.assertEqual(code, "gate failed: unittest tools/test_ci_gate.py (exit 1)")
+                self.assertEqual(err, "")
+                self.assertEqual(self.red_lines(out), [])
+                self.assertNotIn("CI_GATE_PASS", both)
+
+    def test_unknown_settings_end_red_before_the_first_step(self) -> None:
+        for env in (
+            {"CI_GATE_KEEP_GOING": "maybe"},
+            {"CI_GATE_MAX_RED": "0"},
+            {"CI_GATE_MAX_RED": "-3"},
+            {"CI_GATE_MAX_RED": "many"},
+        ):
+            with self.subTest(env=env):
+                calls, out, err, both, code = self.run_suite(env=env)
+                self.assertEqual(calls, [])
+                self.assertIsInstance(code, str)
+                self.assertIn(next(iter(env)), code)
+                self.assertNotIn("CI_GATE_PASS", both)
+
+    def test_unexpected_exception_timeout_and_zero_exit_are_red(self) -> None:
+        raises = {
+            "compileall": RuntimeError("boom"),
+            "unittest m1/a.test.py": subprocess.TimeoutExpired(["python", "m1/a.test.py"], 180),
+            "unittest extra/test_b.py": SystemExit(0),
+            "unittest extra/test_c.py": SystemExit(None),
+        }
+        calls, out, err, both, code = self.run_suite(raises=raises)
+        self.assertEqual(calls, self.ALL)
+        self.assertEndsRed(code, 4)
+        self.assertNotIn(self.PASS_LINE, out)
+        self.assertIn("RuntimeError: boom", err)
+        self.assertIn("CI_GATE_FAIL: Command '['python', 'm1/a.test.py']' timed out after 180 seconds", err)
+        lines = self.red_lines(out)
+        self.assertEqual(lines[0], "CI_GATE_RED count=4 (red steps in run order)")
+        self.assertIn("RuntimeError: boom", lines[1])
+        self.assertIn("timed out", lines[2])
+        self.assertIn("exit code 0", lines[3])
+        self.assertIn("exit code None", lines[4])
+
+    def test_interrupt_or_inventory_stop_after_a_red_step_still_ends_red(self) -> None:
+        cases = (
+            ("interrupt", {"raises": {"unittest m1/a.test.py": KeyboardInterrupt()}}, self.ALL[:6]),
+            ("inventory", {"inventory": SystemExit("test inventory: neither run nor excluded")}, self.ALL[:3]),
+            ("inventory exit 0", {"inventory": SystemExit(0)}, self.ALL[:3]),
+            ("floor", {"floor": SystemExit("M1 check inventory shrank")}, self.ALL[:4]),
+            ("floor error", {"floor": OSError("disk")}, self.ALL[:4]),
+        )
+        for label, kwargs, ran in cases:
+            with self.subTest(case=label):
+                calls, out, err, both, code = self.run_suite(red={"git diff --check"}, **kwargs)
+                self.assertEqual(calls, ran)
+                self.assertEndsRed(code, 2)
+                self.assertNotIn("CI_GATE_PASS", both)
+                lines = self.red_lines(out)
+                self.assertEqual(lines[2], "CI_GATE_RED 1/2 gate failed: git diff --check (exit 1)")
+                self.assertTrue(lines[3].startswith("CI_GATE_RED 2/2 "), lines[3])
+
+    def test_inventory_stop_with_nothing_red_is_unchanged(self) -> None:
+        calls, out, err, both, code = self.run_suite(inventory=SystemExit("test inventory: x"))
+        self.assertEqual(calls, self.ALL[:3])
+        self.assertEqual(code, "test inventory: x")
+        self.assertEqual(self.red_lines(out), [])
+        self.assertEqual(err, "")
+
+    def test_a_red_run_exits_nonzero_as_a_process(self) -> None:
+        child = (
+            "import importlib.util, sys\n"
+            "spec = importlib.util.spec_from_file_location('ci_gate', sys.argv[1])\n"
+            "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n"
+            "red = {'tools/test_ci_gate.py', 'extra/test_c.py'}\n"
+            "def tf(rel):\n"
+            "    print('RUN unittest ' + rel, flush=True)\n"
+            "    if rel in red:\n"
+            "        raise SystemExit('gate failed: unittest ' + rel + ' (exit 1)')\n"
+            "g.whitespace_check = lambda: None\n"
+            "g.run_program = lambda args: None\n"
+            "g.byte_compile = lambda: None\n"
+            "g.suite_test_files = lambda: []\n"
+            "g.contract_programs = lambda tests: [('m1/a.test.py',)]\n"
+            "g.extra_suite_programs = lambda tests: [('extra/test_c.py',), ('extra/test_d.py',)]\n"
+            "g.run_test_file = tf\n"
+            "g.run_suite()\n"
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CI_GATE_")}
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", "-c", child, str(HERE / "ci_gate.py")],
+            capture_output=True, text=True, timeout=120, env=env, check=False,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn("CI_GATE_PASS", result.stdout)
+        self.assertIn("RUN unittest extra/test_d.py", result.stdout)
+        self.assertIn("CI_GATE_RED count=2", result.stdout)
+        self.assertIn("gate failed: unittest tools/test_ci_gate.py (exit 1)", result.stderr)
+        self.assertIn("gate failed: unittest extra/test_c.py (exit 1)", result.stderr)
+        self.assertTrue(result.stderr.rstrip().splitlines()[-1].startswith("CI_GATE_FAIL: 2 red step(s)"))
+
+    def test_settings_are_named_and_documented(self) -> None:
+        self.assertEqual(ci_gate.KEEP_GOING_ENV, "CI_GATE_KEEP_GOING")
+        self.assertEqual(ci_gate.MAX_RED_ENV, "CI_GATE_MAX_RED")
+        self.assertIs(ci_gate.KEEP_GOING_DEFAULT, True)
+        self.assertIsInstance(ci_gate.MAX_RED_DEFAULT, int)
+        for name in ("CI_GATE_KEEP_GOING", "CI_GATE_MAX_RED", f"default {ci_gate.MAX_RED_DEFAULT}"):
+            self.assertIn(name, ci_gate.__doc__)
+
+    def test_preflight_run_lightweight_stops_at_its_first_red_step(self) -> None:
+        text = "whitespace check failed (git diff --check)"
+        environ = {k: v for k, v in os.environ.items() if not k.startswith("CI_GATE_")}
+        with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
+            ci_gate, "whitespace_check", side_effect=SystemExit(text)
+        ), mock.patch.object(ci_gate, "run_program") as run_program:
+            with self.assertRaises(SystemExit) as caught:
+                ci_gate.run_lightweight()
+        self.assertEqual(caught.exception.code, text)
+        run_program.assert_not_called()
 
 
 if __name__ == "__main__":

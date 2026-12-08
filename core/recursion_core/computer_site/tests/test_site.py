@@ -440,6 +440,34 @@ class StartFailureTests(unittest.TestCase):
             self.assertFalse(server.log_path.exists())
 
 
+class BindFailureTests(unittest.TestCase):
+    def test_a_server_that_cannot_bind_leaves_no_log_file_open(self):
+        """When ThreadingHTTPServer raises in SiteServer.__init__, the log opened just before it is
+        released and the error reaches the caller."""
+        import errno
+        import tempfile
+        opened = []
+        real_open = open
+
+        def recording_open(*args, **kwargs):
+            handle = real_open(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        def no_bind(*args, **kwargs):
+            raise OSError(errno.EADDRINUSE, 'Address already in use')
+
+        with tempfile.TemporaryDirectory() as folder:
+            log_path = pathlib.Path(folder) / 'first.log'
+            with mock.patch.object(site_server, 'open', recording_open, create=True), \
+                    mock.patch.object(site_server, 'ThreadingHTTPServer', no_bind):
+                with self.assertRaises(OSError) as caught:
+                    SiteServer('first', log_path, {})
+            self.assertEqual(caught.exception.errno, errno.EADDRINUSE)
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(opened[0].closed, 'the log file was left open')
+
+
 class SealedTests(unittest.TestCase):
     def test_closing_stops_both_servers_and_removes_their_logs(self):
         site = ComputerSite()

@@ -102,7 +102,12 @@ class SiteServer:
         self._closed = False
         self._log = open(self.log_path, 'ab', buffering=0)
         handler = type('Handler', (_Handler,), {'timeout': io_timeout_s})
-        self.httpd = ThreadingHTTPServer((LOOPBACK, 0), handler)
+        try:
+            self.httpd = ThreadingHTTPServer((LOOPBACK, 0), handler)
+        except BaseException:
+            # A server that cannot bind keeps no log file open behind it.
+            self._log.close()
+            raise
         self.httpd.daemon_threads = True
         self.httpd.owner = self
         self.address = self.httpd.server_address

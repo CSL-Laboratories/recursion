@@ -139,7 +139,7 @@ name = "computer_site"
 section = "for_owner"
 what = "Test ground for the browser front: a sealed local site of two loopback servers with request logs of their own."
 builds_it = [
-  { kind = "lane", ref = "G5", contract = "pinned" },
+  { kind = "lane", ref = "G1", contract = "pinned" },
 ]
 
 [[package]]

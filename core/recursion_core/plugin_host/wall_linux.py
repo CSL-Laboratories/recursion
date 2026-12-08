@@ -289,6 +289,11 @@ SHARED_WAIT_REFUSE_MEASURED = {
 _INTERPRETER_NAMES = {"cpython-3.12": "CPython 3.12", "cpython-3.14t": "free-threaded CPython 3.14"}
 _ALLOW_OPTIONS: dict = {}  # the prctl options of each list read, by its path
 _ALLOW_DIGESTS: dict = {}  # the digest of each row of each list read (see _row_digest), by its path and the row's call
+# lists already checked whole, by (SHA-256 of their exact bytes, their length, the digest of the wall's tables they
+# were checked against): their prctl options, futex operations and row digests, never a row a caller can hold. The
+# file is read afresh on every call; bytes changed in any place are another key and are checked whole again.
+_ALLOW_SEEN: dict = {}
+_ALLOW_SEEN_MAX = 8
 _ALLOW_CHUNK = 250  # allow rows per run of comparisons: a classic BPF jump reaches 255 rows forward at most
 _RESOLVE_NO_SYMLINKS = 0x04  # struct open_how's resolve flag (include/uapi/linux/openat2.h)
 # clone with any of these flags (a new mount, cgroup, uts, ipc, user, pid or network namespace) is refused.
@@ -875,8 +880,22 @@ def _refused_by_name() -> set:
     return set(DENIED_CALLS + DENIED_METADATA_CALLS + DENIED_SIGNAL_CALLS + DENIED_IPC_CALLS) | {"clone3"}
 
 
+def _allow_tables_digest(refused: set, by_name: dict) -> str:
+    """The digest of everything of the wall a list is checked against (its form, the calls it refuses by name, its
+    call tables, the checks it holds, the prctl options and futex forms it refuses, and the functions that check): a
+    list checked against other tables is checked again."""
+    text = repr((_ALLOW_FORMAT, _ALLOW_ROW_KEYS, _ALLOW_OPTION_KEYS, _ALLOW_FUTEX_KEYS, sorted(refused),
+                 sorted((arch, sorted(table.items())) for arch, table in by_name.items()), CALLER_ONLY_CALLS,
+                 CALLER_ONLY_PRIORITY_CALLS, OLD_LANDLOCK_DENIED_CALLS, sorted(DENIED_PRCTL_OPTIONS.items()),
+                 _FUTEX_PRIVATE_FLAG, _FUTEX_CLOCK_REALTIME, _FUTEX_WAITS, _required_check, _refused_by_name,
+                 _newest_call, _row_digest))
+    return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()
+
+
 def _read_allow_list(path: str) -> tuple:
-    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault."""
+    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault.
+    The file is read on every call; bytes already checked whole against the same tables (``_ALLOW_SEEN``) are not
+    checked again, and their rows are parsed afresh from the bytes just read, so no caller holds a row of another."""
     def refuse(problem):
         raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(path=path, problem=problem))
     try:
@@ -884,6 +903,14 @@ def _read_allow_list(path: str) -> tuple:
             raw = handle.read()
     except OSError as exc:
         refuse(f"it cannot be read ({errno.errorcode.get(exc.errno or 0, exc.errno)})")
+    refused = _refused_by_name()
+    by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
+    seen_key = (hashlib.sha256(raw).hexdigest(), len(raw), _allow_tables_digest(refused, by_name))
+    seen = _ALLOW_SEEN.get(seen_key)
+    if seen is not None:
+        data = json.loads(raw.decode("utf-8"))
+        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = seen[0], seen[1], dict(seen[2])
+        return tuple(data["rows"])
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -891,11 +918,12 @@ def _read_allow_list(path: str) -> tuple:
     if not isinstance(data, dict) or data.get("format") != _ALLOW_FORMAT or not isinstance(data.get("rows"), list) \
             or not data["rows"]:
         refuse(f"it is not a list of the wall's form (an object with format {_ALLOW_FORMAT!r} and a list of rows)")
-    refused = _refused_by_name()
     taken: dict = {arch: {} for arch in _NR}
-    by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
     # a call is its number: a known number under another name would take the check the wall holds for it away
     by_number = {arch: {num: name for name, num in by_name[arch].items()} for arch in _NR}
+    # the same for every row: read once per list, never once per row and arch
+    top_by_arch = {arch: _newest_call(arch) for arch in _NR}
+    refused_by_arch = {arch: {by_name[arch][name] for name in refused if name in by_name[arch]} for arch in _NR}
     names = set()
     for index, row in enumerate(data["rows"], 1):
         where = f"row {index}"
@@ -924,13 +952,13 @@ def _read_allow_list(path: str) -> tuple:
         for arch in _NR:
             if arch not in row:
                 refuse(f"{where} gives no number for {arch} (null where the arch has no such call)")
-            number, top = row[arch], _newest_call(arch)
+            number, top = row[arch], top_by_arch[arch]
             if number is None:
                 continue
             if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number <= top:
                 refuse(f"{where} gives {arch} the number {number!r}, which the wall's tables do not reach (0 to {top}: "
                        "a call above them stays refused until the wall names it)")
-            if number in {by_name[arch][name] for name in refused if name in by_name[arch]}:
+            if number in refused_by_arch[arch]:
                 refuse(f"{where} gives {arch} the number of a call the wall refuses by name")
             if call in by_name[arch] and by_name[arch][call] != number:
                 refuse(f"{where} gives {arch} the number {number}, and the wall's own table gives {by_name[arch][call]}")
@@ -985,6 +1013,12 @@ def _read_allow_list(path: str) -> tuple:
     _ALLOW_OPTIONS[path] = tuple(entry["option"] for entry in options)
     _ALLOW_FUTEX[path] = tuple(entry["operation"] for entry in operations)
     _ALLOW_DIGESTS[path] = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
+    while len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX:  # the oldest first; another thread taking one too is no fault
+        try:
+            del _ALLOW_SEEN[next(iter(_ALLOW_SEEN))]
+        except (StopIteration, KeyError, RuntimeError):
+            break
+    _ALLOW_SEEN[seen_key] = (_ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], tuple(_ALLOW_DIGESTS[path].items()))
     return tuple(data["rows"])
 
 

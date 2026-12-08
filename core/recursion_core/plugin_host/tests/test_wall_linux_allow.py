@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from recursion_core.plugin_host import wall_linux
 from recursion_core.plugin_host.tests.test_wall_linux import CORE, _interpreter, _why_not_here
@@ -362,6 +363,151 @@ class TheAllowListBehindTheWallTests(unittest.TestCase):
         self.assertEqual(walled["planted"], 0, "the planted call is let through by its row")
         self.assertEqual(walled["ten"]["personality"], 1)
         self.assertEqual((walled["allow_list"]["shipped"], walled["allow_list"]["added"]), (False, ["kcmp"]))
+
+
+def _refusal(path) -> tuple:
+    """(code, detail) of the refusal of the list at ``path``, read with no list checked before it."""
+    with mock.patch.dict(wall_linux._ALLOW_SEEN, clear=True):
+        try:
+            wall_linux.load_allow_list(path)
+        except wall_linux.WallRefused as exc:
+            return exc.code, exc.detail
+    raise AssertionError(f"{path} was not refused")
+
+
+def _state(file) -> tuple:
+    """What a read of the list at ``file`` leaves beside the rows: its prctl options, futex operations, row digests."""
+    return wall_linux._ALLOW_OPTIONS[file], wall_linux._ALLOW_FUTEX[file], dict(wall_linux._ALLOW_DIGESTS[file])
+
+
+class TheListIsReadAfreshTests(unittest.TestCase):
+    """A list checked once is not checked again in full while its bytes and the wall's tables are the same, and that
+    changes nothing a caller can see: the file is read on every call, a caller holds rows no other call returns, and a
+    list changed on disk in any byte is checked whole again and refused in the same words."""
+
+    def setUp(self):
+        patcher = mock.patch.dict(wall_linux._ALLOW_SEEN, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_repeated_reads_give_the_same_list_and_digests(self):
+        first = wall_linux.load_allow_list()
+        first_state = _state(wall_linux.ALLOW_LIST_FILE)
+        self.assertEqual(len(wall_linux._ALLOW_SEEN), 1, "the shipped list is checked once and kept by its bytes")
+        for _ in range(3):
+            again = wall_linux.load_allow_list()
+            self.assertEqual(again, first)
+            self.assertEqual(_state(wall_linux.ALLOW_LIST_FILE), first_state)
+            self.assertEqual((again["shipped"], again["added"], again["removed"], len(again["rows"])), (True, [], [], 187))
+            self.assertEqual(json.dumps(again["rows"], sort_keys=True), json.dumps(first["rows"], sort_keys=True))
+            self.assertTrue(all(a is not b for a, b in zip(again["rows"], first["rows"])), "no row is shared")
+        self.assertEqual(len(wall_linux._ALLOW_SEEN), 1)
+        for (arch, abi), (digest, instructions) in SHIPPED_PROGRAM.items():
+            with self.subTest(arch=arch, abi=abi):
+                record = wall_linux.build_filter(arch, abi)["filter_program"]
+                self.assertEqual((record["digest"], record["instructions"]), (digest, instructions))
+
+    def test_a_list_given_by_path_reads_the_same_as_the_list_beside_the_wall(self):
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "allow.json")
+            with open(wall_linux.ALLOW_LIST_FILE, "rb") as source, open(path, "wb") as copy:
+                copy.write(source.read())
+            beside, given = wall_linux.load_allow_list(), wall_linux.load_allow_list(path)
+            self.assertEqual(len(wall_linux._ALLOW_SEEN), 1, "the same bytes are one list, wherever they lie")
+            self.assertEqual({k: v for k, v in given.items() if k != "file"},
+                             {k: v for k, v in beside.items() if k != "file"})
+            self.assertEqual((given["file"], _state(path)), (path, _state(wall_linux.ALLOW_LIST_FILE)))
+
+    def test_a_caller_changing_what_it_was_given_changes_no_later_read(self):
+        fresh = wall_linux.load_allow_list()
+        expected = json.loads(json.dumps(fresh))
+        for _ in range(2):
+            given = wall_linux.load_allow_list()
+            for row in given["rows"]:
+                row["call"], row["reason"] = "changed_by_the_caller", ""
+                row.pop("check", None)
+                if isinstance(row.get("options"), tuple):
+                    row["options"] = ()
+                if isinstance(row.get("operations"), tuple):
+                    row["operations"] = ()
+            given["added"].append("changed_by_the_caller")
+            given["removed"].append("read")
+            for row in wall_linux._read_allow_list(wall_linux.ALLOW_LIST_FILE):
+                row.clear()
+            wall_linux._ALLOW_DIGESTS[wall_linux.ALLOW_LIST_FILE]["read"] = "changed by the caller"
+            wall_linux._ALLOW_DIGESTS[wall_linux.ALLOW_LIST_FILE].pop("write")
+            again = wall_linux.load_allow_list()
+            self.assertEqual(json.loads(json.dumps(again)), expected)
+            self.assertEqual((again["shipped"], again["added"], again["removed"]), (True, [], []))
+            self.assertEqual(again["digest"], fresh["digest"])
+
+    def test_a_list_changed_on_disk_is_checked_again_and_refused_in_the_same_words(self):
+        shipped = _shipped()
+        rows = shipped["rows"]
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "allow.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(shipped, handle)
+            self.assertTrue(wall_linux.load_allow_list(path)["shipped"])
+            with open(path, "rb") as handle:
+                good = handle.read()
+            # a reason changed by one letter is still a usable list, and no longer the shipped one
+            widened = good.replace(b'"reason": "', b'"reason": "X', 1)
+            self.assertNotEqual(widened, good)
+            with open(path, "wb") as handle:
+                handle.write(widened)
+            changed = wall_linux.load_allow_list(path)
+            self.assertFalse(changed["shipped"])
+            self.assertEqual(len(changed["added"]), 1)
+            tampered = {
+                "cut short": good[: len(good) // 2],
+                "one byte not UTF-8": good[:-2] + b"\xff" + good[-1:],
+                "emptied": json.dumps(dict(shipped, rows=[])).encode(),
+                "a call refused by name": json.dumps(dict(shipped, rows=rows + [
+                    dict(PLANTED, call="socket", x86_64=41, aarch64=198)])).encode(),
+                "the number of a call refused by name": json.dumps(dict(shipped, rows=rows + [
+                    dict(PLANTED, x86_64=41)])).encode(),
+                "a number above the tables": json.dumps(dict(shipped, rows=rows + [dict(PLANTED, x86_64=470)])).encode(),
+                "a check dropped": json.dumps(dict(shipped, rows=[
+                    dict(r, check=None) if r["call"] == "clone" else r for r in rows])).encode(),
+                "renamed prctl": json.dumps(dict(shipped, rows=_renamed(rows, "prctl"))).encode(),
+            }
+            for name, text in tampered.items():
+                with self.subTest(case=name):
+                    with open(path, "wb") as handle:
+                        handle.write(good)
+                    self.assertTrue(wall_linux.load_allow_list(path)["shipped"], "the good bytes, checked before")
+                    with open(path, "wb") as handle:
+                        handle.write(text)
+                    expected = _refusal(path)
+                    self.assertEqual(expected[0], "wall_allow_list_refused")
+                    for _ in range(2):
+                        with self.assertRaises(wall_linux.WallRefused) as caught:
+                            wall_linux.load_allow_list(path)
+                        self.assertEqual((caught.exception.code, caught.exception.detail), expected)
+            os.remove(path)
+            with self.assertRaises(wall_linux.WallRefused) as caught:
+                wall_linux.load_allow_list(path)
+            self.assertIn("it cannot be read", caught.exception.detail)
+
+    def test_a_list_checked_against_other_tables_is_checked_again(self):
+        self.assertTrue(wall_linux.load_allow_list()["shipped"])
+        with mock.patch.object(wall_linux, "DENIED_CALLS", wall_linux.DENIED_CALLS + ("read",)):
+            with self.assertRaises(wall_linux.WallRefused) as caught:
+                wall_linux.load_allow_list()
+        self.assertIn("names a call the wall refuses by name", caught.exception.detail)
+        self.assertTrue(wall_linux.load_allow_list()["shipped"])
+
+    def test_the_lists_kept_are_bounded(self):
+        with tempfile.TemporaryDirectory() as top:
+            for number in range(wall_linux._ALLOW_SEEN_MAX + 5):
+                path = os.path.join(top, f"allow-{number}.json")
+                with open(path, "w", encoding="utf-8") as handle:
+                    json.dump(dict(_shipped(), rows=_shipped()["rows"] + [dict(PLANTED, reason=f"planted {number}")]),
+                              handle)
+                self.assertEqual(wall_linux.load_allow_list(path)["added"], ["kcmp"])
+                self.assertLessEqual(len(wall_linux._ALLOW_SEEN), wall_linux._ALLOW_SEEN_MAX)
+        self.assertEqual(len(wall_linux._ALLOW_SEEN), wall_linux._ALLOW_SEEN_MAX)
 
 
 if __name__ == "__main__":

@@ -134,6 +134,15 @@ def venv_python(env: Path) -> Path:
     return windows if windows.is_file() else env / "bin/python"
 
 
+def _canonical_parent(path: str | os.PathLike[str]) -> str:
+    """Canonicalize symlinks in the parent folder without following the leaf filename."""
+    text = os.fspath(path)
+    parent, name = os.path.split(text)
+    if not parent:
+        return text
+    return os.path.join(os.path.realpath(parent), name)
+
+
 # child_env's simulated-Windows pass (child_env/tests/test_simulated_windows.py) runs this file on a POSIX host
 # with os.name "nt" and sys.platform "win32". A host child that HostProgramTests starts is still this host's own
 # interpreter there: venv lays out a Windows environment this host cannot run, and the Windows launch options
@@ -207,6 +216,77 @@ class HostTestHelperTests(unittest.TestCase):
                 chosen_windows = venv_python(windows_env)
             self.assertEqual(chosen_windows, windows_python)
             self.assertTrue(chosen_windows.is_file())
+
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_canonical_parent_matches_across_symlinked_parent_folder(self):
+        # Stand in for macOS /var -> /private/var where tempfile paths cross a symlinked ancestor
+        # folder while the venv interpreter itself remains a symlink to the base interpreter.
+        class _NoSubTest:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            base = Path(os.path.realpath(raw_tmp))
+            real_env = base / "real" / "python"
+            real_bin = real_env / "bin"
+            real_bin.mkdir(parents=True)
+            real_python = real_bin / "python"
+            base_interpreter = os.path.realpath(sys.executable)
+            os.symlink(base_interpreter, real_python)
+            alias_root = base / "alias"
+            os.symlink(base / "real", alias_root)
+            alias_python = alias_root / "python" / "bin" / "python"
+            other_bin = base / "other" / "python" / "bin"
+            other_bin.mkdir(parents=True)
+            other_python = other_bin / "python"
+            os.symlink(base_interpreter, other_python)
+
+            # Parent symlink canonicalizes identically without following the venv leaf symlink.
+            self.assertEqual(_canonical_parent(alias_python), str(real_python))
+            self.assertEqual(_canonical_parent(real_python), str(real_python))
+            self.assertNotEqual(_canonical_parent(alias_python), os.path.realpath(alias_python))
+            self.assertNotEqual(_canonical_parent(alias_root / "python" / "bin" / "python3"), str(real_python))
+            self.assertNotEqual(_canonical_parent(other_python), str(real_python))
+            self.assertEqual(_canonical_parent("python"), "python")
+
+            def run_with(reported_exec: str, reported_argv0: str) -> None:
+                case = HostProgramTests("test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment")
+
+                def fake_exchange(*messages, **kwargs):
+                    case.starts = 2
+                    if len(messages) == 2:
+                        return [], 0, 0, None
+                    value = {
+                        "prefix": str(real_env),
+                        "executable": reported_exec,
+                        "argv": [reported_argv0, "-X", "gil=0", "-I", "-m",
+                                 "recursion_core.plugin_host", RESTARTED],
+                        "proc": MARKER + "=1\0",
+                    }
+                    return [result(7, value)], 0, 1, None
+
+                with unittest.mock.patch.object(case, "python", alias_python, create=True), \
+                     unittest.mock.patch.object(case, "exchange", fake_exchange), \
+                     unittest.mock.patch.object(case, "subTest", lambda **_: _NoSubTest()):
+                    case.test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment()
+
+            # Both canonical and alias argv[0] pass when the canonical parent folder and leaf match.
+            run_with(str(real_python), str(real_python))
+            run_with(str(real_python), str(alias_python))
+
+            # Following the venv leaf symlink to the base interpreter, bare names, another venv,
+            # or another basename must still fail the restart contract.
+            for label, bad_exec, bad_argv0 in (
+                ("system_interpreter", base_interpreter, str(real_python)),
+                ("bare_argv0", str(real_python), "python"),
+                ("other_venv", str(other_python), str(other_python)),
+                ("other_basename", str(real_bin / "python3"), str(real_python)),
+            ):
+                with self.subTest(rejected=label):
+                    with self.assertRaises(AssertionError):
+                        run_with(bad_exec, bad_argv0)
 
     def test_under_the_simulated_pass_exactly_the_tests_that_start_a_host_child_are_skipped(self):
         names = {name for name in dir(HostProgramTests) if name.startswith("test_")}
@@ -1223,10 +1303,16 @@ class HostProgramTests(unittest.TestCase):
                 self.assertEqual(len(replies), 1, replies)
                 self.assertEqual(replies[0]["type"], "result", replies[0])
                 value = replies[0]["value"]
+                expected_executable = _canonical_parent(self.python)
                 self.assertEqual(os.path.realpath(value["prefix"]), expected)
-                self.assertEqual(value["executable"], str(self.python))
-                self.assertEqual(value["argv"], [str(self.python), "-X", "gil=0", "-I", "-m",
-                                                 "recursion_core.plugin_host", RESTARTED])
+                self.assertTrue(os.path.isabs(value["executable"]), value["executable"])
+                self.assertEqual(_canonical_parent(value["executable"]), expected_executable)
+                self.assertTrue(value["argv"] and os.path.isabs(value["argv"][0]), value["argv"])
+                self.assertEqual(
+                    [_canonical_parent(value["argv"][0]), *value["argv"][1:]],
+                    [expected_executable, "-X", "gil=0", "-I", "-m",
+                     "recursion_core.plugin_host", RESTARTED],
+                )
                 if value["proc"] is not None:
                     self.assertEqual(value["proc"], MARKER + "=1\0")
 

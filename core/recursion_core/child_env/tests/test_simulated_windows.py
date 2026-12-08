@@ -22,6 +22,11 @@ module, and a run of every other core test file (the hosted windows job stops at
 file, so it never reached them). ``HOST_LIMITED`` names the few cases this host cannot run as
 Windows would.
 
+The run of every other core test file is split over ``SHARES`` files beside this one,
+``test_simulated_windows_share_<k>.py``, so that no one file nears the gate's limit per file. A
+suite's share comes from its path alone (``share_of``); this file checks that the shares together
+run every other core test file, each once.
+
 Limits: path syntax, file modes, links, sockets, signals and process handling stay POSIX. This
 checks what the code decides from ``os.name``, the ``os`` names present and the importable modules;
 it is not a Windows run. Every value is fake; no engine, provider or network is used.
@@ -37,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -69,6 +75,11 @@ HOST_LIMITED = {
     },
 }
 _FRAME = re.compile(r'^\s*File "(?P<file>[^"]+)", line (?P<line>\d+), in (?P<func>\S+)', re.MULTILINE)
+# The other core suites run in SHARES files, test_simulated_windows_share_0.py and on, one share each. Not a setting:
+# it must equal the share files on disk, which test_the_shares_run_every_other_core_suite_once checks. When one
+# share file nears a third of the gate's 180 s, copy a share file to the next number and raise SHARES by one.
+SHARES = 6
+SHARE_FILE = re.compile(r"test_simulated_windows_share_(\d+)\.py")
 
 
 def _apply() -> None:
@@ -173,6 +184,20 @@ def _core_test_files(root) -> list:
     return sorted(path for path in Path(root).glob("recursion_core/**/tests/test_*.py") if path.parent.name == "tests")
 
 
+def share_of(suite: str) -> int:
+    """The one share that runs a suite, from its path under core/ alone (CRC-32: the same on every host and run)."""
+
+    return zlib.crc32(suite.encode("utf-8")) % SHARES
+
+
+def share_suites(index: int) -> list:
+    """The other core test files that share ``index`` runs: outside this folder, not a refusal file."""
+
+    return [path for path in _core_test_files(CORE)
+            if path.parent != HERE and path.name != "test_windows_refusal.py"
+            and share_of(path.relative_to(CORE).as_posix()) == index]
+
+
 def _windows_refusal_files(root) -> list:
     """Each gated area's ``test_windows_refusal.py`` and every other one the collector finds, at any depth.
 
@@ -230,8 +255,7 @@ def simulate(*args: str) -> dict:
     return json.loads(line[len(_MARK):])
 
 
-@unittest.skipIf(os.name == "nt", "simulation for POSIX hosts; a Windows host runs the suites themselves")
-class SimulatedWindowsTests(unittest.TestCase):
+class _SimulatedChecks:
     maxDiff = None
 
     def _assert_clean(self, result: dict) -> None:
@@ -241,6 +265,38 @@ class SimulatedWindowsTests(unittest.TestCase):
                    f"{result['skipped']} skipped of {result['run']} run")
         self.assertEqual([], bad, summary)
 
+
+def share_case(share_file: str) -> type:
+    """The test case of one share file; its number comes from the file's name."""
+
+    index = int(SHARE_FILE.fullmatch(Path(share_file).name).group(1))
+
+    @unittest.skipIf(os.name == "nt", "simulation for POSIX hosts; a Windows host runs the suites themselves")
+    class SimulatedWindowsShareTests(_SimulatedChecks, unittest.TestCase):
+        SHARE = index
+        SUITES = share_suites(index)
+
+        def test_the_other_core_suites_have_no_error_or_failure_on_simulated_windows(self) -> None:
+            # The gate gives each file 180 s. Each child costs about 0.9 s of interpreter start, so the children
+            # run four at a time; each has its own scratch folder, and each is still checked in its own subTest below.
+            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+                futures = {path: pool.submit(simulate, str(path)) for path in self.SUITES}
+            for path in self.SUITES:
+                suite = path.relative_to(CORE).as_posix()
+                with self.subTest(suite=suite):
+                    result = futures[path].result()
+                    for kind in ("errors", "failures"):
+                        result[kind] = [row for row in result[kind] if row["test"] not in HOST_LIMITED.get(suite, {})]
+                    self._assert_clean(result)
+
+    # A red line names the share file and its number.
+    SimulatedWindowsShareTests.__module__ = Path(share_file).stem
+    SimulatedWindowsShareTests.__name__ = SimulatedWindowsShareTests.__qualname__ = f"SimulatedWindowsShare{index}Tests"
+    return SimulatedWindowsShareTests
+
+
+@unittest.skipIf(os.name == "nt", "simulation for POSIX hosts; a Windows host runs the suites themselves")
+class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
     def test_the_simulation_is_in_force(self) -> None:
         self.assertEqual(
             {"os.name": "nt", "sys.platform": "win32", "geteuid": False, "getuid": False, "fcntl": "ImportError",
@@ -268,22 +324,22 @@ class SimulatedWindowsTests(unittest.TestCase):
                 self.assertGreater(result["run"], 0)
                 self.assertEqual([], result["skipped_tests"])
 
-    def test_the_other_core_suites_have_no_error_or_failure_on_simulated_windows(self) -> None:
+    def test_the_shares_run_every_other_core_suite_once(self) -> None:
+        # The other suites run in the share files (share_case); this is the set they ran in one test before.
         others = sorted(path for path in _core_test_files(CORE)
                         if path.parent != HERE and path.name != "test_windows_refusal.py")
         self.assertGreater(len(others), len(REFUSAL_AREAS))
         self.assertLessEqual(set(HOST_LIMITED), {path.relative_to(CORE).as_posix() for path in others})
-        # The gate gives this whole file 180 s. Each child costs about 0.8 s of interpreter start, so the children
-        # run four at a time; each has its own scratch folder, and each is still checked in its own subTest below.
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-            futures = {path: pool.submit(simulate, str(path)) for path in others}
-        for path in others:
-            suite = path.relative_to(CORE).as_posix()
-            with self.subTest(suite=suite):
-                result = futures[path].result()
-                for kind in ("errors", "failures"):
-                    result[kind] = [row for row in result[kind] if row["test"] not in HOST_LIMITED.get(suite, {})]
-                self._assert_clean(result)
+        files = sorted(path for path in HERE.iterdir() if SHARE_FILE.fullmatch(path.name))
+        self.assertEqual(sorted(HERE / f"test_simulated_windows_share_{k}.py" for k in range(SHARES)), files)
+        run = []
+        for path in files:
+            case = _load(str(path), f"simulated_windows_{path.stem}").SimulatedWindowsShareTests
+            self.assertEqual(int(SHARE_FILE.fullmatch(path.name).group(1)), case.SHARE)
+            run.extend(case.SUITES)
+        self.assertEqual(len(run), len(set(run)), "a suite is in two shares")
+        self.assertEqual(others, sorted(run))
+        self.assertLessEqual(set(HOST_LIMITED), {path.relative_to(CORE).as_posix() for path in run})
 
     def test_every_gated_area_has_a_windows_refusal_file(self) -> None:
         found = sorted(path.parents[1].name for path in CORE.glob("recursion_core/*/tests/test_windows_refusal.py"))

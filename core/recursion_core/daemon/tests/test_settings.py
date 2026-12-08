@@ -34,6 +34,8 @@ CORE = Path(__file__).resolve().parents[3]
 REPO = CORE.parent
 SCHEMA_DIR = REPO / "schemas" / "settings" / "v1"
 POSIX_ONLY = "the owner check needs a uid; a system without one is the WindowsNoOwnerCheck class"
+LAUNCHER_ONLY = ("the route file, the breaker store and the plugin host need the engine launcher, which refuses "
+                 "where its Linux calls are missing (macOS has no pidfd_open); there the refusal itself is tested")
 OFF = "version = 1\n\n[plugin_host]\ngil_check = false\n"
 DIGITS, HEX = "9" * 5000, "0x" + "f" * 4000
 # Each makes the parser raise a plain ValueError or a RecursionError, not a TOMLDecodeError.
@@ -277,6 +279,8 @@ class OwnerOnlyAndWrongFiles(_Folder):
         self.assertIn("changed while it was opened", result[0].notes[0].detail)
 
     def test_load_routes_makes_the_one_owner_check(self) -> None:
+        if not _the_engine_launcher_is_there():
+            self.skipTest(LAUNCHER_ONLY)
         from recursion_core.daemon import control_adapter
         routes = self.put('{"routes": {}}', self.tmp / "routes.json")
         self.assertEqual({}, control_adapter.load_routes(routes))
@@ -287,6 +291,26 @@ class OwnerOnlyAndWrongFiles(_Folder):
                 control_adapter.load_routes(routes)
         finally:
             check.__code__ = kept
+
+    def test_where_the_engine_launcher_is_missing_the_route_file_the_store_and_the_host_refuse_before_any_file(
+            self) -> None:
+        if _the_engine_launcher_is_there():
+            self.skipTest("the engine launcher is there; what needs it is tested in full")
+        from recursion_core.daemon import PlatformUnsupported, control_adapter, plugins
+        from recursion_core.daemon import breaker as daemon_breaker
+        routes = self.put('{"routes": {}}', self.tmp / "routes.json")
+        state = self.tmp / "state"
+        for name, call in (("load_routes", lambda: control_adapter.load_routes(routes)),
+                           ("open_breaker_store", lambda: daemon_breaker.open_breaker_store(state, clock=lambda: 0.0)),
+                           ("PluginHost", lambda: plugins.PluginHost(self.config / "recursion", state))):
+            with self.subTest(refuses=name):
+                with self.assertRaisesRegex(PlatformUnsupported, "platform_unsupported"):
+                    call()
+        self.assertFalse(os.path.lexists(state), "a state directory was made before the refusal")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the engine launcher is Linux only")
+    def test_on_linux_the_engine_launcher_is_there_so_no_test_of_this_file_stands_aside_for_it(self) -> None:
+        self.assertTrue(_the_engine_launcher_is_there())
 
     def test_a_file_that_cannot_be_used_leaves_every_default_with_the_reason(self) -> None:
         cases = {
@@ -810,6 +834,8 @@ class WhatAPluginIsHanded(_Folder):
     The search is ``_held_of_settings``: its docstring says what a green result proves and what it cannot."""
 
     def hosted(self, host_class=None, leak=False):
+        if not _the_engine_launcher_is_there():
+            self.skipTest(LAUNCHER_ONLY)
         from recursion_core.daemon import breaker as daemon_breaker
         from recursion_core.daemon import plugins
         from recursion_core.daemon.tests import plugin_fixture as fx
@@ -1556,6 +1582,17 @@ LACKING_ROWS = (
     (settings.Setting("plugin_host.gil_check", bool, False, "A second row of the same name; a row of this test only."),
      "shares its name"),
 )
+
+
+def _the_engine_launcher_is_there() -> bool:
+    """The daemon's own answer, so that what these tests need and what the product refuses cannot drift apart."""
+    from recursion_core.daemon import PlatformUnsupported
+    from recursion_core.daemon.launcher import require_launcher_platform
+    try:
+        require_launcher_platform()
+    except PlatformUnsupported:
+        return False
+    return True
 
 
 def _each_test(suite):

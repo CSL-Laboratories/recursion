@@ -41,7 +41,7 @@ def _refusing_probe(interpreter):
     raise AssertionError("uninstall must not start the interpreter")
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="setup-cmd-")

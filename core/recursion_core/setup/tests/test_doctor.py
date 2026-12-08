@@ -493,6 +493,11 @@ class InterpreterCheckTests(unittest.TestCase):
 
 _STATE = object()  # in ``StoreGroundTests._live(mounts=...)``: the run's own state folder
 _BASE = object()  # in ``StoreGroundTests._live(mounts=...)``: the directory the run made
+# The tests that read a Linux mountinfo table, a WSL automount root or POSIX path resolution. On another
+# system a real folder is no mountinfo mount point (a Windows path starts with a drive letter, not a
+# slash), so they run on Linux only; the SQLite rows, an unreadable mountinfo and a raised probe run
+# everywhere.
+_LINUX_ONLY = unittest.skipUnless(sys.platform.startswith("linux"), "mountinfo filesystem checks are Linux-only")
 
 
 def _mount_line(number, point, kind):
@@ -502,6 +507,13 @@ def _mount_line(number, point, kind):
     return f"{number} 1 0:{number} / {shown} rw,relatime shared:{number} - {kind} source{number} rw\n"
 
 
+def _mount_bytes(number, point, kind):
+    """The same line as bytes, with ``point`` (bytes) written as given: escaped by the caller or raw."""
+
+    return b"%d 1 0:%d / %s rw,relatime shared:%d - %s source%d rw\n" % (
+        number, number, point, number, kind.encode("ascii"), number)
+
+
 class StoreGroundTests(unittest.TestCase):
     """``store.sqlite`` and ``store.filesystem``: the event store's ground. They report and refuse nothing.
 
@@ -509,13 +521,16 @@ class StoreGroundTests(unittest.TestCase):
     account probes take that home as their root.
     """
 
-    def _live(self, mounts=(), sqlite_version="3.51.3", mountinfo=None, automount=None):
+    def _live(self, mounts=(), sqlite_version="3.51.3", mountinfo=None, automount=None, mount_id=None):
         """``(report, state_folder, opened)`` from ``doctor.run(None, root=home)`` in a directory this test made.
 
-        ``mounts`` is a list of ``(mount point, type)`` written after a ``/`` on ext4; a mount point
-        may be ``_STATE`` (the run's state folder) or ``_BASE`` (the directory the run made).
-        ``mountinfo`` replaces the path of the written file. ``automount`` is the WSL automount
-        root the doctor reads (``_BASE`` allowed); by default a folder in the run's directory.
+        ``mounts`` is a list of ``(mount point, type)`` written after a ``/`` on ext4 (mount ID 21);
+        the mounts take IDs 22, 23 and so on in their turn. A mount point may be ``_STATE`` (the
+        run's state folder) or ``_BASE`` (the directory the run made). ``mountinfo`` replaces the
+        path of the written file. ``automount`` is the WSL automount root the doctor reads
+        (``_BASE`` allowed); by default a folder in the run's directory. ``mount_id`` is the
+        kernel mount ID the doctor is given for the state folder; None (no ID) leaves the longest
+        mount point to decide, since the real ID of a folder is never in the written file.
         """
 
         import recursion_core.setup.doctor as doctor
@@ -558,6 +573,7 @@ class StoreGroundTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env), mock.patch.object(tempfile, "tempdir", scratch), \
                 mock.patch.object(doctor, "_MOUNTINFO", mountinfo or written, create=True), \
                 mock.patch.object(doctor, "_WSL_AUTOMOUNT", automount, create=True), \
+                mock.patch.object(doctor, "_mount_id", lambda path: mount_id, create=True), \
                 mock.patch("sqlite3.sqlite_version", sqlite_version), account_untouched(asked):
             report = doctor.run(None, root=home)
         self.assertEqual(asked, [])
@@ -675,6 +691,7 @@ class StoreGroundTests(unittest.TestCase):
         self.assertEqual(
             row["fix"], "run recursiond on an interpreter built with SQLite 3.51.3 or later, or with 3.50.7 or 3.44.6")
 
+    @_LINUX_ONLY
     def test_a_9p_or_overlay_mount_under_the_state_folder_is_fail(self):
         for point, kind in ((_STATE, "9p"), (_STATE, "overlay"), (_BASE, "9p"), (_BASE, "overlay")):
             with self.subTest(kind=kind, at="state folder" if point is _STATE else "its parent"):
@@ -684,6 +701,7 @@ class StoreGroundTests(unittest.TestCase):
                 self.assertIn(kind, row["detail"])
                 self.assertIn(state_folder, row["detail"])
 
+    @_LINUX_ONLY
     def test_the_longest_mount_point_decides(self):
         # "/" and the run's directory are overlay; the state folder itself is mounted ext4: it is ok.
         report, state_folder, _opened = self._live(mounts=[("/", "overlay"), (_BASE, "overlay"), (_STATE, "ext4")])
@@ -698,6 +716,7 @@ class StoreGroundTests(unittest.TestCase):
         self.assertEqual(row["state"], "unknown")
         self.assertNotEqual(row["state"], "ok")
 
+    @_LINUX_ONLY
     def test_a_state_folder_under_the_wsl_automount_root_is_fail(self):
         report, state_folder, _opened = self._live(automount=_BASE)
         row = _check(report, "store.filesystem")
@@ -720,6 +739,146 @@ class StoreGroundTests(unittest.TestCase):
         self.assertNotIn("store.sqlite", ids)
         self.assertNotIn("store.filesystem", ids)
         self.assertEqual(len(ids), len(_fake()) + 1)  # engine.binary gives two rows
+
+    # ---- the visible mount, mountinfo as bytes, strict path resolution, the way out ----
+
+    _WAY_OUT = ("set XDG_STATE_HOME to a folder on a local Linux file system such as ext4 and run recursiond "
+                "install (or upgrade)")
+
+    def _tree(self):
+        """A directory this test made, links resolved."""
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return os.path.realpath(folder.name)
+
+    def _ground(self, store_dir, table, mount_id=None):
+        """The ``store.filesystem`` body for the store folder ``store_dir``, against the mountinfo bytes ``table``."""
+
+        import recursion_core.setup.doctor as doctor
+
+        scratch = self._tree()
+        written = os.path.join(scratch, "mountinfo")
+        with open(written, "wb") as handle:
+            handle.write(table)
+        with mock.patch.object(doctor, "_state_store_dir", lambda: store_dir), \
+                mock.patch.object(doctor, "_MOUNTINFO", written, create=True), \
+                mock.patch.object(doctor, "_WSL_AUTOMOUNT", os.path.join(scratch, "automount") + "/", create=True), \
+                mock.patch.object(doctor, "_mount_id", lambda path: mount_id, create=True):
+            return doctor._probe_filesystem()
+
+    @_LINUX_ONLY
+    def test_a_mount_hidden_under_a_later_mount_on_its_parent_is_judged_by_the_visible_one(self):
+        # Red on the base: the longest mount point decides, so the hidden mount's type is reported.
+        # ext4 on the state folder (22), then overlay on its parent (23) on top: the folder shows overlay.
+        report, state_folder, _opened = self._live(mounts=[(_STATE, "ext4"), (_BASE, "overlay")], mount_id=23)
+        row = _check(report, "store.filesystem")
+        self.assertEqual(row["state"], "fail", row["detail"])
+        self.assertEqual(row["detail"], f"{state_folder} is on overlay")
+        # overlay on the state folder (22), then ext4 on its parent (23) on top: the folder shows ext4.
+        report, state_folder, _opened = self._live(mounts=[(_STATE, "overlay"), (_BASE, "ext4")], mount_id=23)
+        row = _check(report, "store.filesystem")
+        self.assertEqual(row["state"], "ok", row["detail"])
+        self.assertEqual(row["detail"], f"{state_folder} is on ext4")
+
+    @_LINUX_ONLY
+    def test_a_mount_id_that_mountinfo_does_not_name_is_unknown_and_never_the_parents_type(self):
+        report, state_folder, _opened = self._live(mounts=[(_BASE, "ext4")], mount_id=999999)
+        row = _check(report, "store.filesystem")
+        self.assertEqual(row["state"], "unknown", row["detail"])
+        self.assertNotEqual(row["state"], "ok")
+        self.assertIn(state_folder, row["detail"])
+        report, _state, _opened = self._live(mountinfo=_BASE, mount_id=21)
+        self.assertEqual(_check(report, "store.filesystem")["state"], "unknown")
+
+    @_LINUX_ONLY
+    def test_the_real_mount_id_of_a_folder_is_named_in_the_real_mountinfo(self):
+        # No stand-in: the kernel's mount ID of a real folder, then its line in the real mountinfo.
+        import recursion_core.setup.doctor as doctor
+
+        self.assertEqual(doctor._MOUNTINFO, "/proc/self/mountinfo")
+        base = self._tree()
+        descriptors = Path("/proc/self/fd")
+        before = len(os.listdir(descriptors))
+        found = doctor._mount_id(base)
+        self.assertIsInstance(found, int)
+        self.assertEqual(len(os.listdir(descriptors)), before, "a descriptor was left open")
+        # A missing leaf is judged by the nearest folder that exists.
+        self.assertEqual(doctor._mount_id(os.path.join(base, "missing", "leaf")), found)
+        self.assertIsNotNone(doctor._mount_type(base, found))
+        # A sign-in path is never opened for its mount ID: there is none, and the longest mount point decides.
+        with mock.patch.object(doctor, "_denied", lambda path: True), \
+                mock.patch.object(doctor.os, "open", side_effect=AssertionError("a denied path was opened")):
+            self.assertIsNone(doctor._mount_id(base))
+
+    @_LINUX_ONLY
+    def test_mountinfo_is_read_as_bytes_split_only_on_lf_with_octal_escapes_as_bytes(self):
+        # Red on the base: text decoding replaced the byte 0xe9, and splitlines broke the line at the CR.
+        base = self._tree()
+        raw = os.fsencode(base)
+        self.assertFalse(set(raw) & set(b" \t\n\\"), base)
+        table = (_mount_bytes(21, b"/", "ext4") + _mount_bytes(22, raw + b"/donn\xe9es", "nfs4")
+                 + _mount_bytes(23, raw + b"/a\rb", "nfs4") + _mount_bytes(24, raw + b"/with\\040space", "9p")
+                 + _mount_bytes(25, raw + b"/octal\\351", "cifs"))
+        for leaf, kind in (("donn\udce9es", "nfs4"), ("a\rb", "nfs4"), ("with space", "9p"), ("octal\udce9", "cifs")):
+            folder = os.path.join(base, leaf, "recursion")
+            with self.subTest(leaf=leaf):
+                row = self._ground(os.path.join(folder, "plugin-security"), table)
+                self.assertEqual(row["state"], "fail", row["detail"])
+                self.assertEqual(row["detail"], f"{folder} is on {kind}")
+                self.assertEqual(row["fix"], self._WAY_OUT)
+        # A name that only looks alike is not under those mount points.
+        row = self._ground(os.path.join(base, "donnees", "recursion", "plugin-security"), table)
+        self.assertEqual(row["state"], "ok", row["detail"])
+
+    @_LINUX_ONLY
+    def test_a_missing_state_folder_is_judged_by_the_mount_that_would_hold_it(self):
+        base = self._tree()
+        os.mkdir(os.path.join(base, "home"))
+        folder = os.path.join(base, "home", "missing", "recursion")
+        store = os.path.join(folder, "plugin-security")
+        row = self._ground(store, _mount_bytes(21, b"/", "ext4"))
+        self.assertEqual((row["state"], row["detail"]), ("ok", f"{folder} is on ext4"))
+        row = self._ground(store, _mount_bytes(21, b"/", "ext4") + _mount_bytes(22, os.fsencode(base), "9p"))
+        self.assertEqual((row["state"], row["detail"]), ("fail", f"{folder} is on 9p"))
+
+    @_LINUX_ONLY
+    def test_a_state_folder_path_that_cannot_be_resolved_is_unknown_and_never_ok(self):
+        # Red on the base: a lenient resolution walked past each of these and the "/" mount said ok.
+        base = self._tree()
+        locked = os.path.join(base, "locked")
+        os.makedirs(os.path.join(locked, "state"))
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)   # before the folder's own cleanup
+        os.symlink(os.path.join(base, "b"), os.path.join(base, "a"))
+        os.symlink(os.path.join(base, "a"), os.path.join(base, "b"))
+        with open(os.path.join(base, "file"), "w", encoding="utf-8"):
+            pass
+        root = getattr(os, "geteuid", lambda: -1)() == 0
+        for case, parent, error in (("unsearchable", os.path.join(locked, "state"), "PermissionError"),
+                                    ("link loop", os.path.join(base, "a"), "OSError"),
+                                    ("file as folder", os.path.join(base, "file"), "NotADirectoryError")):
+            with self.subTest(case=case):
+                if case == "unsearchable" and root:
+                    self.skipTest("the superuser searches any folder")
+                row = self._ground(os.path.join(parent, "recursion", "plugin-security"), _mount_bytes(21, b"/", "ext4"))
+                self.assertEqual(row["state"], "unknown", row["detail"])
+                self.assertEqual(row["detail"], f"the state folder path could not be resolved: {error}")
+
+    def test_without_allow_missing_the_path_is_not_resolved_and_the_row_is_unknown(self):
+        base = self._tree()
+        with mock.patch.object(os.path, "ALLOW_MISSING", None, create=True):
+            row = self._ground(os.path.join(base, "recursion", "plugin-security"), _mount_bytes(21, b"/", "ext4"))
+        self.assertEqual(row["state"], "unknown", row["detail"])
+        self.assertEqual(row["detail"], "path resolution cannot distinguish missing folders from permission or link "
+                                        "errors on this Python build")
+
+    @_LINUX_ONLY
+    def test_the_way_out_names_xdg_state_home_and_install_or_upgrade(self):
+        report, _state, _opened = self._live(mounts=[(_STATE, "9p")])
+        self.assertEqual(_check(report, "store.filesystem")["fix"], self._WAY_OUT)
+        report, _state, _opened = self._live(automount=_BASE)
+        self.assertEqual(_check(report, "store.filesystem")["fix"], self._WAY_OUT)
 
 
 if __name__ == "__main__":

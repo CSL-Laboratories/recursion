@@ -11,6 +11,8 @@ import contextlib
 import errno
 import io
 import os
+import select
+import sys
 import threading
 import unittest
 from unittest import mock
@@ -34,6 +36,25 @@ def bare_tty(fd: int) -> term.Tty:
     return tty
 
 
+def _comparable_termios(
+    attrs: list,
+    *,
+    platform: str | None = None,
+    pendin: int | None = None,
+) -> list:
+    """Copy termios attributes, clearing macOS XNU's transient PENDIN bit on darwin only.
+
+    Restoring ICANON with TCSADRAIN sets the non-POSIX kernel state bit termios.PENDIN
+    (0x20000000) in c_lflag (slot 3) on darwin even when no unread bytes are queued.
+    Non-darwin platforms compare every slot and every bit unchanged.
+    """
+    out = list(attrs)
+    if (sys.platform if platform is None else platform) == "darwin":
+        mask = getattr(termios, "PENDIN", 0) if pendin is None else pendin
+        out[3] &= ~mask
+    return out
+
+
 @unittest.skipIf(pty is None, "needs POSIX terminals")
 class RawModeTest(unittest.TestCase):
     def test_raw_input_mode_and_the_saved_mode_back(self) -> None:
@@ -47,7 +68,23 @@ class RawModeTest(unittest.TestCase):
                 for flag in (termios.IXON, termios.ICRNL):
                     self.assertFalse(now[0] & flag, flag)
                 self.assertEqual(now[1], before[1], "output processing is left as it was")
-            self.assertEqual(termios.tcgetattr(slave), before)
+            self.assertEqual(_comparable_termios(termios.tcgetattr(slave)), _comparable_termios(before))
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_cbreak_restore_keeps_unread_typeahead_on_exit(self) -> None:
+        master, slave = pty.openpty()
+        try:
+            before = termios.tcgetattr(slave)
+            with bare_tty(slave).cbreak():
+                os.write(master, b"xy\n")
+                ready, _, _ = select.select([slave], [], [], 1.0)
+                self.assertEqual(ready, [slave])
+            self.assertEqual(_comparable_termios(termios.tcgetattr(slave)), _comparable_termios(before))
+            ready, _, _ = select.select([slave], [], [], 0.2)
+            self.assertEqual(ready, [slave], "cbreak restore must keep unread typeahead")
+            self.assertEqual(os.read(slave, 16), b"xy\n")
         finally:
             os.close(master)
             os.close(slave)
@@ -341,6 +378,73 @@ class ShutdownFenceTest(unittest.TestCase):
         self.assertEqual(len(app.log), count)
         self.assertEqual(list(app.log)[-1].event_type, "close")
         self.assertEqual(app.shown, shown, "the conditions said stay as they were at the end")
+
+
+class ComparableTermiosTest(unittest.TestCase):
+    def test_comparable_termios_masks_only_pendin_on_darwin(self) -> None:
+        darwin_pendin = 0x20000000
+        saved = [0x0500, 0x0005, 0x00BF, 0x05CB, 38400, 38400, [b"\x03", b"\x04"]]
+        restored = list(saved)
+        restored[3] |= darwin_pendin
+        snapshot = list(restored)
+
+        masked = _comparable_termios(restored, platform="darwin", pendin=darwin_pendin)
+        self.assertEqual(masked, _comparable_termios(saved, platform="darwin", pendin=darwin_pendin))
+        self.assertEqual(masked, saved)
+        self.assertEqual(restored, snapshot, "helper must not mutate caller list")
+
+        for bit in range(32):
+            flag = 1 << bit
+            if flag == darwin_pendin:
+                continue
+            mutated = list(saved)
+            mutated[3] ^= flag
+            self.assertNotEqual(
+                _comparable_termios(mutated, platform="darwin", pendin=darwin_pendin),
+                _comparable_termios(saved, platform="darwin", pendin=darwin_pendin),
+                f"bit {bit} ({hex(flag)}) must stay strict on darwin",
+            )
+
+        for slot, alt in ((0, 0x0501), (1, 0x0004), (2, 0x00BE), (4, 9600), (5, 9600), (6, [b"\x03", b"\x00"])):
+            mutated = list(saved)
+            mutated[slot] = alt
+            self.assertNotEqual(
+                _comparable_termios(mutated, platform="darwin", pendin=darwin_pendin),
+                _comparable_termios(saved, platform="darwin", pendin=darwin_pendin),
+                f"slot {slot} must stay strict on darwin",
+            )
+
+        if termios is not None:
+            for name in ("ICANON", "ECHO", "ISIG"):
+                flag = getattr(termios, name)
+                mutated = list(saved)
+                mutated[3] ^= flag
+                self.assertNotEqual(
+                    _comparable_termios(mutated, platform="darwin", pendin=darwin_pendin),
+                    _comparable_termios(saved, platform="darwin", pendin=darwin_pendin),
+                    f"{name} must stay strict on darwin",
+                )
+            with (
+                mock.patch.object(sys, "platform", "darwin"),
+                mock.patch.object(termios, "PENDIN", darwin_pendin, create=True),
+            ):
+                self.assertEqual(_comparable_termios(restored), _comparable_termios(saved))
+
+    def test_comparable_termios_is_strict_noop_outside_darwin(self) -> None:
+        darwin_pendin = 0x20000000
+        linux_pendin = getattr(termios, "PENDIN", 0x4000)
+        saved = [0x0500, 0x0005, 0x00BF, 0x05CB, 38400, 38400, [b"\x03", b"\x04"]]
+
+        for plat in ("linux", "win32", "freebsd"):
+            for bit in (darwin_pendin, linux_pendin):
+                if not bit:
+                    continue
+                mutated = list(saved)
+                mutated[3] ^= bit
+                got = _comparable_termios(mutated, platform=plat, pendin=bit)
+                self.assertEqual(got, mutated, f"{plat} must leave {hex(bit)} untouched")
+                self.assertNotEqual(got, _comparable_termios(saved, platform=plat, pendin=bit))
+                self.assertIsNot(got, mutated)
 
 
 if __name__ == "__main__":

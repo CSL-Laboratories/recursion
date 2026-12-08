@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import http.client
 import io
 import json
 import os
+import select
 import signal
 import socket
 import stat
@@ -1197,6 +1199,242 @@ def _file_id(path: Path) -> tuple[int, int]:
     info = path.lstat()
     return info.st_dev, info.st_ino
 
+
+
+class EarlyErrorResponseTests(unittest.TestCase):
+    """RFC 9112 section 9.6 early HTTP error responses while a request body is in flight."""
+
+    def _start_early_reply_server(
+        self,
+        response_bytes: bytes | None,
+        *,
+        drain: bool = False,
+    ) -> tuple[socket.socket, int, threading.Event]:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        port = listener.getsockname()[1]
+        handled = threading.Event()
+
+        def serve() -> None:
+            try:
+                listener.settimeout(5.0)
+                conn, _ = listener.accept()
+                try:
+                    conn.settimeout(5.0)
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf and len(buf) < 16384:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    if response_bytes is not None:
+                        conn.sendall(response_bytes)
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    if drain:
+                        # RFC 9112 section 9.6: half-close write side, then drain unread peer bytes
+                        # for up to 0.5 s before closing so TCP avoids RST on teardown.
+                        deadline = time.monotonic() + 0.5
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            conn.settimeout(remaining)
+                            try:
+                                if not conn.recv(65536):
+                                    break
+                            except (TimeoutError, OSError):
+                                break
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                handled.set()
+                listener.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        return listener, port, handled
+
+    def test_client_reads_early_413_response_after_peer_reset_during_body_write(self) -> None:
+        payload = b'{"error":"body_too_large"}'
+        reply = (
+            b"HTTP/1.1 413 Request Entity Too Large\r\n"
+            b"Content-Type: application/json\r\n"
+            + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+            + b"Connection: close\r\n\r\n"
+            + payload
+        )
+
+        # Deterministic check for ConnectionResetError, BrokenPipeError, and ConnectionAbortedError
+        # raised while sending the request body after headers were flushed.
+        for exc_cls, err_no in (
+            (ConnectionResetError, errno.ECONNRESET),
+            (BrokenPipeError, errno.EPIPE),
+            (ConnectionAbortedError, errno.ECONNABORTED),
+        ):
+            with self.subTest(exc=exc_cls.__name__):
+                _, port, handled = self._start_early_reply_server(reply)
+                real_send = http.client.HTTPConnection.send
+                send_calls = 0
+
+                def fail_on_body_send(conn: http.client.HTTPConnection, data: Any) -> None:
+                    nonlocal send_calls
+                    send_calls += 1
+                    if send_calls == 1:
+                        real_send(conn, data)
+                        return
+                    self.assertTrue(handled.wait(2.0))
+                    raise exc_cls(err_no, "simulated write reset after early 413")
+
+                client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
+                with mock.patch.object(http.client.HTTPConnection, "send", fail_on_body_send):
+                    with self.assertRaises(ControlRpcError) as raised:
+                        client.call(
+                            "session.run",
+                            {"engine": "claude", "session": "s-one", "prompt": "p" * (65 * 1024)},
+                        )
+                self.assertEqual(err.TOO_LARGE, raised.exception.code)
+                self.assertEqual("body_too_large", raised.exception.message)
+                self.assertGreaterEqual(send_calls, 2)
+
+        # Cross-platform real socket end-to-end check with a 4 MiB body against a peer
+        # that half-closes and drains unread bytes per RFC 9112 section 9.6.
+        _, port, handled = self._start_early_reply_server(reply, drain=True)
+        client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
+        status, _, body = client.request("POST", "/v1/rpc", b"x" * (4 * 1024 * 1024))
+        self.assertTrue(handled.wait(2.0))
+        self.assertEqual(413, status)
+        self.assertEqual(payload, body)
+
+        # Zero-drain abrupt-reset raw-socket check: Winsock discards unread client
+        # receive-buffer bytes on a zero-drain peer RST, whereas POSIX preserves
+        # buffered response bytes for getresponse().
+        if os.name != "nt":
+            _, port, handled = self._start_early_reply_server(reply, drain=False)
+            client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
+            status, _, body = client.request("POST", "/v1/rpc", b"x" * (4 * 1024 * 1024))
+            self.assertTrue(handled.wait(2.0))
+            self.assertEqual(413, status)
+            self.assertEqual(payload, body)
+
+    def test_client_reraises_write_error_when_peer_sends_no_or_truncated_response(self) -> None:
+        truncated = (
+            b"HTTP/1.1 413 Request Entity Too Large\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: 100\r\n"
+            b"Connection: close\r\n\r\n"
+            b'{"error":'
+        )
+        for label, reply in (("empty_close", None), ("truncated_body", truncated)):
+            with self.subTest(case=label):
+                _, port, handled = self._start_early_reply_server(reply)
+                real_send = http.client.HTTPConnection.send
+                send_calls = 0
+
+                def fail_on_body_send(conn: http.client.HTTPConnection, data: Any) -> None:
+                    nonlocal send_calls
+                    send_calls += 1
+                    if send_calls == 1:
+                        real_send(conn, data)
+                        return
+                    self.assertTrue(handled.wait(2.0))
+                    raise ConnectionResetError(errno.ECONNRESET, "peer reset without valid response")
+
+                client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
+                with mock.patch.object(http.client.HTTPConnection, "send", fail_on_body_send):
+                    with self.assertRaises(ConnectionResetError) as raised:
+                        client.request("POST", "/v1/rpc", b"x" * (65 * 1024))
+                self.assertEqual(errno.ECONNRESET, raised.exception.errno)
+
+    def test_server_413_sends_connection_close_and_drains_oversized_body_cleanly(self) -> None:
+        live = Live()
+        self.addCleanup(live.close)
+        raw = socket.create_connection(("127.0.0.1", live.server.port), timeout=5)
+        self.addCleanup(raw.close)
+        body = b"x" * (70 * 1024)
+        header = (
+            f"POST /v1/rpc HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{live.server.port}\r\n"
+            f"Authorization: Bearer {live.control}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n"
+        ).encode("ascii")
+        raw.sendall(header)
+        readable, _, _ = select.select([raw], [], [], 2.0)
+        self.assertTrue(readable, "server did not emit early 413 after oversized Content-Length")
+        chunk_size = 16 * 1024
+        for offset in range(0, len(body), chunk_size):
+            try:
+                raw.sendall(body[offset : offset + chunk_size])
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+                self.fail(f"server reset socket during oversized body write before drain: {exc}")
+        try:
+            raw.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        chunks: list[bytes] = []
+        while True:
+            try:
+                piece = raw.recv(4096)
+            except ConnectionResetError as exc:
+                self.fail(f"server reset socket before client read 413 response: {exc}")
+            if not piece:
+                break
+            chunks.append(piece)
+        observed = b"".join(chunks)
+        self.assertIn(b"HTTP/1.1 413", observed)
+        self.assertIn(b"connection: close", observed.lower())
+        self.assertIn(b"body_too_large", observed)
+
+    def test_server_early_close_drain_is_bounded_against_slow_or_huge_peer(self) -> None:
+        stack = build_fake_stack()
+        server = ControlHTTPServer(stack.service, max_connections=2).start()
+        self.addCleanup(server.stop)
+        token = stack.issue("op-a", "tenant-a", {SCOPE_CONTROL, SCOPE_OBSERVE})
+
+        slow = socket.create_connection(("127.0.0.1", server.port), timeout=5)
+        self.addCleanup(slow.close)
+        slow.sendall(
+            (
+                f"POST /v1/rpc HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{server.port}\r\n"
+                f"Authorization: Bearer {token}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {10 * 1024 * 1024}\r\n\r\n"
+            ).encode("ascii")
+        )
+        readable, _, _ = select.select([slow], [], [], 2.0)
+        self.assertTrue(readable)
+        first = slow.recv(4096)
+        self.assertIn(b"HTTP/1.1 413", first)
+        self.assertIn(b"connection: close", first.lower())
+
+        started = time.monotonic()
+        saw_close = False
+        while time.monotonic() - started < 2.5:
+            time.sleep(0.05)
+            try:
+                slow.sendall(b"X" * 1024)
+            except OSError:
+                saw_close = True
+                break
+        self.assertTrue(saw_close, "server did not bound early-close drain against slowloris peer")
+        self.assertLess(time.monotonic() - started, 2.0)
+
+        client = ControlClient(server.url, token)
+        with self.assertRaises(ControlRpcError) as raised:
+            client.call(
+                "session.run",
+                {"engine": "claude", "session": "s-one", "prompt": "p" * (512 * 1024)},
+            )
+        self.assertEqual(err.TOO_LARGE, raised.exception.code)
+        self.assertEqual("body_too_large", raised.exception.message)
+        self.assertEqual("tenant-a", client.call("service.info")["tenant"])
 
 if __name__ == "__main__":
     unittest.main()

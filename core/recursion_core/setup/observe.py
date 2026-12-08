@@ -43,6 +43,7 @@ import os
 import shutil
 import stat
 import subprocess
+import time
 import tomllib
 
 from recursion_core.setup import value_rule
@@ -669,6 +670,39 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
     return stat.S_ISLNK(info.st_mode)
 
 
+_NT_SHARE_RETRIES = 25
+_NT_SHARE_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+
+
+def _retry_nt_sharing(action, *, before=None):
+    """Run ``action``; on Windows retry briefly while another caller holds the file.
+
+    NTFS refuses a replace, chmod or open of a file another handle has open with
+    ``PermissionError`` and winerror 5 or 32. Only that error is retried, only when
+    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts. On Windows ``before``
+    runs ahead of every attempt, so a symlink put in place meanwhile is refused, never
+    followed. Any other error is raised on the first attempt. Elsewhere ``action`` runs
+    once, with no check added, no retry and no sleep.
+    """
+
+    if os.name != "nt":
+        return action()
+    attempt = 0
+    while True:
+        if before is not None:
+            before()
+        try:
+            return action()
+        except PermissionError as exc:
+            if (
+                getattr(exc, "winerror", None) not in _NT_SHARE_WINERRORS
+                or attempt + 1 >= _NT_SHARE_RETRIES
+            ):
+                raise
+        time.sleep(min(0.002 * (attempt + 1), 0.02))
+        attempt += 1
+
+
 def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
     try:
         info = (
@@ -724,6 +758,11 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
             continue
     if fd is None or tmp_ref is None:
         raise OSError(errno.EEXIST, "temp name", path)
+
+    def check_not_link() -> None:
+        if _is_link(target_ref, dir_fd=None):
+            raise OSError(errno.ELOOP, "link", path)
+
     try:
         try:
             view = memoryview(blob)
@@ -742,7 +781,7 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
         if _is_link(target_ref, dir_fd=dir_fd):
             raise OSError(errno.ELOOP, "link", path)
         if dir_fd is None:
-            os.replace(tmp_ref, target_ref)
+            _retry_nt_sharing(lambda: os.replace(tmp_ref, target_ref), before=check_not_link)
         else:
             os.replace(tmp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             os.fsync(dir_fd)
@@ -750,7 +789,7 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
         _unlink_regular(tmp_ref, dir_fd=dir_fd)
         raise
     if dir_fd is None and not os.path.islink(path):
-        os.chmod(path, 0o600)
+        _retry_nt_sharing(lambda: os.chmod(path, 0o600), before=check_not_link)
 
 
 def _read_flags() -> int:
@@ -770,7 +809,15 @@ def _read_record(path: str, *, dir_fd: int | None = None) -> str:
     if _is_link(target_ref, dir_fd=dir_fd):
         raise OSError(errno.ELOOP, "link", path)
     flags = _read_flags()
-    fd = os.open(target_ref, flags) if dir_fd is None else os.open(target_ref, flags, dir_fd=dir_fd)
+    if dir_fd is None:
+
+        def check_not_link() -> None:
+            if _is_link(target_ref, dir_fd=None):
+                raise OSError(errno.ELOOP, "link", path)
+
+        fd = _retry_nt_sharing(lambda: os.open(target_ref, flags), before=check_not_link)
+    else:
+        fd = os.open(target_ref, flags, dir_fd=dir_fd)
     try:
         chunks = []
         total = 0

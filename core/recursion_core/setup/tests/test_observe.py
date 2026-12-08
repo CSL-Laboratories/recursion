@@ -19,6 +19,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -1501,6 +1502,152 @@ class ObserveWriteSafetyTests(unittest.TestCase):
                         getattr(case, method_name)()
                     finally:
                         case.doCleanups()
+
+
+def _sharing_error(message, path, winerror):
+    """A PermissionError as Windows raises it; ``winerror`` is set by hand off Windows."""
+
+    exc = PermissionError(errno.EACCES, message, path)
+    if winerror is not None:
+        exc.winerror = winerror
+    return exc
+
+
+class NtSharingRetryTests(unittest.TestCase):
+    """Replace, chmod and read of the record retry only a Windows sharing refusal."""
+
+    def _folder(self):
+        holder = tempfile.TemporaryDirectory(prefix="observe-nt-share-")
+        self.addCleanup(holder.cleanup)
+        return holder.name
+
+    def test_write_and_read_retry_transient_windows_sharing_errors(self):
+        observe = _observe()
+        folder = self._folder()
+        path = os.path.join(folder, "record.json")
+        blob = b'{"code": "ok"}\n'
+        real_replace, real_open, real_chmod = os.replace, os.open, os.chmod
+        refusals = {
+            "replace": [
+                _sharing_error("sharing", path, 32),
+                _sharing_error("sharing", path, 32),
+                _sharing_error("denied", path, 5),
+            ],
+            "open": [_sharing_error("sharing", path, 32), _sharing_error("sharing", path, 32)],
+            "chmod": [_sharing_error("sharing", path, 32)],
+        }
+        calls = {"replace": 0, "open": 0, "chmod": 0}
+
+        def flaky_replace(src, dst, *args, **kwargs):
+            if dst == path:
+                calls["replace"] += 1
+                if refusals["replace"]:
+                    raise refusals["replace"].pop(0)
+            return real_replace(src, dst, *args, **kwargs)
+
+        def flaky_open(target, flags, *args, **kwargs):
+            if target == path:
+                calls["open"] += 1
+                if refusals["open"]:
+                    raise refusals["open"].pop(0)
+            return real_open(target, flags, *args, **kwargs)
+
+        def flaky_chmod(target, mode, *args, **kwargs):
+            if target == path:
+                calls["chmod"] += 1
+                if refusals["chmod"]:
+                    raise refusals["chmod"].pop(0)
+            return real_chmod(target, mode, *args, **kwargs)
+
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(os, "replace", side_effect=flaky_replace),
+            mock.patch.object(os, "open", side_effect=flaky_open),
+            mock.patch.object(os, "chmod", side_effect=flaky_chmod),
+            mock.patch.object(time, "sleep") as slept,
+        ):
+            observe._write_bytes(path, blob, dir_fd=None)
+            text = observe._read_record(path, dir_fd=None)
+        self.assertEqual(calls, {"replace": 4, "open": 3, "chmod": 2})
+        self.assertEqual(slept.call_count, 6)
+        self.assertEqual(text, blob.decode("ascii"))
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), blob)
+        self.assertEqual(sorted(os.listdir(folder)), ["record.json"])
+
+        if not hasattr(os, "symlink"):
+            return
+        with self.subTest("a link put in place during the retry is refused, not followed"):
+            decoy = os.path.join(folder, "decoy.json")
+            with open(decoy, "wb") as handle:
+                handle.write(b"decoy\n")
+            os.unlink(path)
+            swapped = []
+
+            def swap_then_refuse(src, dst, *args, **kwargs):
+                if dst == path and not swapped:
+                    swapped.append(dst)
+                    os.symlink(decoy, path)
+                    raise _sharing_error("sharing", path, 32)
+                return real_replace(src, dst, *args, **kwargs)
+
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(os, "replace", side_effect=swap_then_refuse),
+                mock.patch.object(time, "sleep"),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    observe._write_bytes(path, blob, dir_fd=None)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+            self.assertTrue(os.path.islink(path))
+            with open(decoy, "rb") as handle:
+                self.assertEqual(handle.read(), b"decoy\n")
+            self.assertEqual(sorted(os.listdir(folder)), ["decoy.json", "record.json"])
+
+    def test_non_sharing_permission_error_is_not_retried(self):
+        observe = _observe()
+        real_replace, real_open = os.replace, os.open
+        for name, winerror in (("posix", None), ("nt", None), ("nt", 19)):
+            with self.subTest(os_name=name, winerror=winerror):
+                folder = self._folder()
+                path = os.path.join(folder, "record.json")
+                calls = {"replace": 0, "open": 0}
+
+                def refuse_replace(src, dst, *args, **kwargs):
+                    if dst == path:
+                        calls["replace"] += 1
+                        raise _sharing_error("denied", path, winerror)
+                    return real_replace(src, dst, *args, **kwargs)
+
+                with (
+                    mock.patch.object(os, "name", name),
+                    mock.patch.object(os, "replace", side_effect=refuse_replace),
+                    mock.patch.object(time, "sleep") as slept,
+                ):
+                    with self.assertRaises(PermissionError):
+                        observe._write_bytes(path, b"x\n", dir_fd=None)
+                self.assertEqual(calls["replace"], 1)
+                self.assertEqual(slept.call_count, 0)
+                self.assertEqual(os.listdir(folder), [])
+
+                with open(path, "wb") as handle:
+                    handle.write(b"x\n")
+
+                def refuse_open(target, flags, *args, **kwargs):
+                    if target == path:
+                        calls["open"] += 1
+                        raise _sharing_error("denied", path, winerror)
+                    return real_open(target, flags, *args, **kwargs)
+
+                with (
+                    mock.patch.object(os, "name", name),
+                    mock.patch.object(os, "open", side_effect=refuse_open),
+                    mock.patch.object(time, "sleep") as slept,
+                ):
+                    with self.assertRaises(PermissionError):
+                        observe._read_record(path, dir_fd=None)
+                self.assertEqual(calls["open"], 1)
+                self.assertEqual(slept.call_count, 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,15 @@
+{
+  "description": "Claude Code stdout fixtures for routes/claude_code.py. Each .jsonl file is what `claude -p --input-format stream-json --output-format stream-json --verbose --model <m>` printed for one run, one envelope per line, in the order printed.",
+  "fixtures": [
+    {
+      "file": "captured-2.1.326-not-signed-in.jsonl",
+      "synthetic": false,
+      "claude_code_version": "2.1.326",
+      "signed_in": false,
+      "exit_code": 1,
+      "stderr": "",
+      "note": "Recorded from one real run of Claude Code 2.1.326 (stream-json, the route's own arguments plus no tools, no MCP and no session file). Every figure and every identifier is a stand-in; the field names, their nesting, their JSON types and their order are exact. The engine was NOT signed in, so this is the report of a REFUSED run: an assistant envelope with error authentication_failed, then a result with is_error true and subtype success. What the report of a successful run holds is not recorded here.",
+      "shows": "system init, the assistant envelope of the refusal, and the result envelope with its usage and total_cost_usd"
+    }
+  ]
+}

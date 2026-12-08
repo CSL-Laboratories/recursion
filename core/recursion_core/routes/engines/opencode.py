@@ -133,6 +133,10 @@ MAX_TOOL_ID = 128     # event.v1 tool.call / tool.result call_id
 MAX_TOOL_NAME = 256   # event.v1 tool.call name
 MAX_SESSION_ID = 256  # driver.v2 engine_session_id
 MAX_EXACT = 2 ** 53 - 1
+# How deep a line may nest (arrays and objects inside one another) before it is read: a deeper line is
+# ``not_json``. It is measured before ``json.loads`` sees the line, so the answer does not hang on how deep the
+# interpreter's own reader follows, which differs by build and by the thread's stack (free-threaded 3.14).
+MAX_LINE_DEPTH = 512
 _LAST_EPOCH = 253402300798.0   # 9999-12-31T23:59:58Z: rounded up, still in the year 9999
 _FIRST_EPOCH = -62135596800.0  # 0001-01-01T00:00:00Z
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -161,6 +165,10 @@ _JS_SPACE = ("[" + "".join(map(chr, (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0
                                      0x205F, 0x3000, 0xFEFF))) + chr(0x2000) + "-" + chr(0x200A) + "]")
 _JS_FLOAT = re.compile(_JS_SPACE + r"*([+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?))")
 _LINE_BREAK = re.compile(r"[\r\n]")
+# One token of nesting: a JSON string, skipped whole (an escape is taken with the character after it, and a
+# string left open runs to the end of the line, so no match starts inside one), an opening bracket or brace,
+# or a closing one.
+_NESTING = re.compile(rb'(")(?:[^"\\]++|\\.?)*+(?:"|\Z)|([\[{])|[\]}]', re.DOTALL)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -306,6 +314,9 @@ class Parser:
     def _load(self, raw: bytes) -> dict | None:
         body = raw.strip()
         if not body:
+            return None
+        if _deeper_than(body, MAX_LINE_DEPTH):
+            self._anomaly("not_json")
             return None
         try:
             event = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_no_constant)
@@ -614,6 +625,22 @@ def _one_line(value: object, limit: int) -> bool:
     """An id event.v1 can carry: 1 to ``limit`` characters, one line, and writable as UTF-8."""
     return isinstance(value, str) and 1 <= len(value) <= limit and not _LINE_BREAK.search(value) \
         and not _SURROGATE.search(value)
+
+
+def _deeper_than(body: bytes, limit: int) -> bool:
+    """Whether ``body`` opens more than ``limit`` arrays and objects inside one another. One pass over the line,
+    no recursion and no JSON read; brackets inside a string are text. A line that is not JSON may be counted
+    oddly here, and is ``not_json`` either way."""
+    depth = 0
+    for token in _NESTING.finditer(body):
+        kind = token.lastindex
+        if kind == 2:
+            depth += 1
+            if depth > limit:
+                return True
+        elif kind is None:
+            depth -= 1
+    return False
 
 
 def _unique_keys(pairs: list) -> dict:

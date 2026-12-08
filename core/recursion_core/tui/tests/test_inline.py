@@ -14,6 +14,7 @@ import os
 import re
 import time
 import unittest
+from collections.abc import Callable
 
 from recursion_core.tui import term
 from recursion_core.tui.app import TuiApp
@@ -23,13 +24,19 @@ from recursion_core.tui.view import InlinePainter
 
 ALT_SCREEN = "\x1b[?1049h"
 CURSOR_HOME = "\x1b[H"
+ANSWER_WAIT_S = 10.0  # the most the scripted last key waits for what the test asks to see first
+ANSWER_POLL_S = 0.01
 
 
 class FakeTerminal:
-    """Scripted keys, one per read, with a short pause so the loop thread handles each in turn."""
+    """Scripted keys, one per read, with a short pause so the loop thread handles each in turn.
 
-    def __init__(self, keys: list[str], columns: int = 100, lines: int = 30) -> None:
+    When ``before_last`` is given, the last key waits until it holds, for at most ``ANSWER_WAIT_S``."""
+
+    def __init__(self, keys: list[str], columns: int = 100, lines: int = 30,
+                 before_last: Callable[[], bool] | None = None) -> None:
         self.keys, self.columns, self.lines = list(keys), columns, lines
+        self.before_last = before_last
         self.raw = False
 
     def size(self) -> os.terminal_size:
@@ -45,6 +52,10 @@ class FakeTerminal:
 
     def read_key(self, timeout: float) -> str | None:
         time.sleep(0.03)
+        if len(self.keys) == 1 and self.before_last is not None:
+            deadline = time.monotonic() + ANSWER_WAIT_S
+            while not self.before_last() and time.monotonic() < deadline:
+                time.sleep(ANSWER_POLL_S)
         return self.keys.pop(0) if self.keys else None
 
 
@@ -63,9 +74,21 @@ def typed(command: str) -> list[str]:
     return [":", *command, "enter"]
 
 
-def run_tui(argv: list[str], keys: list[str], driver: FakeDriver) -> tuple[str, TuiApp]:
+def stop_answered(app: TuiApp, run_id: str) -> bool:
+    """True once the loop has taken an answer to a Stop sent for ``run_id``, whatever its status."""
+
+    try:
+        lines = speech_lines(app.log)
+    except RuntimeError:  # the loop thread appended while this read the log: asked again on the next poll
+        return False
+    return any(x.startswith("answer run.stop ") and f" run_id={run_id} " in f"{x} " for x in lines)
+
+
+def run_tui(argv: list[str], keys: list[str], driver: FakeDriver,
+            before_quit: Callable[[TuiApp], bool] | None = None) -> tuple[str, TuiApp]:
     out, apps = TtyOut(), []
-    terminal = FakeTerminal(keys + ["q"])
+    ready = None if before_quit is None else (lambda: bool(apps) and before_quit(apps[0]))
+    terminal = FakeTerminal(keys + ["q"], before_last=ready)
     original = term.interactive
 
     def capture(*args, **kwargs):
@@ -88,7 +111,9 @@ class InlineModeTest(unittest.TestCase):
         self.keys = typed("status run-1") + typed("stop nope") + typed("conditions") + ["s", "y"]
 
     def test_no_alt_screen_and_each_finished_line_written_once(self) -> None:
-        out, app = run_tui(["--no-alt-screen"], self.keys, self.driver)
+        # q waits for the Stop answer: after q the app takes no answer, so one still on its way is not logged
+        out, app = run_tui(["--no-alt-screen"], self.keys, self.driver,
+                           before_quit=lambda app: stop_answered(app, self.run_id))
         self.assertNotIn(ALT_SCREEN, out)
         self.assertNotIn(CURSOR_HOME, out, "the full-screen painter is not used in the normal buffer")
         finished = speech_lines(app.log)

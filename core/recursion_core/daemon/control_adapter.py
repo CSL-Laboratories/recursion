@@ -13,6 +13,15 @@
   in ``DaemonControl.call``, so there is one Stop path (PRODUCT.md d84cdd26, CSLR-D-012,
   section 3.4 S6 line 888: Stop is the same on every surface).
 
+The socket keeps connections for ``run.stop`` when every ordinary one is taken, as three rows of the person's
+settings file (``STOP_RESERVE_ROWS``): how many in all, how many of those only a Stop from this machine may
+use, and how many one paired key may hold at once. A request a relay forwards for a paired key names that key
+in the member ``relayed_for``; a request without it is this machine's. So one paired key's Stops cannot take
+every such connection, and a Stop made on this machine finds one while paired keys flood. It may still be
+answered busy in the instant when every such connection has been accepted and its request is not yet read,
+and while local connections that send nothing hold them, each until it is cut: how long such a connection
+may stay silent is the row ``STOP_SILENT_ROW``.
+
 What a surface reads is the stored record plus what the daemon last observed of the unit
 (``observed``); ``run.status`` also carries the tail of the engine's stdout file (``output``) and
 the route result once there is one (``result``). The control record's vocabulary has no word for a run that ended on its own
@@ -25,7 +34,8 @@ surface is a client of the same control API); a list that fits is answered as it
 Reads beyond the run records: ``route.list`` is the route inventory (the engines this daemon
 has adapters for, with what ``routes.json`` configured, the breaker's view of each connection,
 the surfaces it serves and the plugin rows), and ``plugin.list`` is the plugin registry as
-``plugins.PluginHost`` loaded it. The GUI's ``GET /v1/routes`` and ``POST /v1/operator`` are
+``plugins.PluginHost`` loaded it. ``plugin.status`` is one row of that registry, including the
+registry label the install recorded for that manifest. The GUI's ``GET /v1/routes`` and ``POST /v1/operator`` are
 those reads and the loaded operator plugin's O7 reads. A read with no source answers
 ``unavailable: <reason>``, never an empty or invented answer.
 
@@ -39,11 +49,14 @@ BETA), scopes on the socket beyond the uid check, and the Control MCP transport.
 """
 from __future__ import annotations
 
+import errno
 import hmac
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 import secrets
 import sqlite3
 import stat
@@ -54,12 +67,15 @@ import uuid
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
+from recursion_core import settings as settings_file
 from recursion_core.control_transport import UnixControlServer, with_ping_health
+from recursion_core.control_transport.unix import UNNAMED_PEER
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.gui.client import ControlClient
 from recursion_core.plugin_security import Refused
 from recursion_core.routes import ClaudeCodeAdapter, CodexAdapter, ConnectionBreaker, RouteService
 from recursion_core.routes import contract as route_contract
+from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
@@ -80,17 +96,325 @@ NO_BAR_EVIDENCE = 'no bar evidence is recorded by the daemon'
 # reconcile() asks again for a Stop whose request never got through only after a wait that doubles
 # from the base to the cap (ADV1-6).
 STOP_RETRY_BASE_S, STOP_RETRY_MAX_S = 30.0, 600.0
-# Socket connections kept for run.stop when every ordinary one is taken (ADV1-4).
-STOP_RESERVED_CONNECTIONS = 4
+# The settings rows of the socket connections kept for run.stop when every ordinary one is taken (ADV1-4): how
+# many in all, how many of those only a Stop from this machine may use, how many one paired key may hold at once.
+STOP_RESERVE_ROWS = ('daemon.stop_reserved_connections', 'daemon.stop_reserved_local',
+                     'daemon.stop_reserved_per_peer')
+# The settings row of how long, in milliseconds, every connection has to send its whole first request; until it is
+# read the connection holds no slot, ordinary or kept for run.stop.
+STOP_SILENT_ROW = 'daemon.stop_reserved_silent_ms'
+# The settings rows of how long, in milliseconds, a connection may stay silent between requests, and of the largest
+# first request, in bytes, the socket reads before a connection holds a slot.
+CONTROL_IDLE_ROW = 'daemon.control_idle_ms'
+READING_FRAME_ROW = 'daemon.control_reading_frame_bytes'
+# The settings row of how many connections whose first request is not read yet the socket reads at once.
+READING_MAX_ROW = 'daemon.control_reading_max'
+# The settings row of how many connections may wait in the socket's listen queue.
+LISTEN_BACKLOG_ROW = 'daemon.control_listen_backlog'
+# Open descriptors kept for the daemon's own files above the socket's reading stage: the row above may be at most
+# the soft descriptor limit less this (a named figure, to become a row of its own).
+DESCRIPTOR_MARGIN = 64
+# The member of a control request by which a relay names the paired key it forwards the request for. A request
+# without it is this machine's. Its value has the shape of the relay's key names (device-<id>, label-<label>):
+# a letter or digit, then letters, digits, dots, underscores or hyphens, 128 in all at most (part of the request's
+# form, not a setting).
+RELAYED_FOR = 'relayed_for'
+_RELAYED_FOR_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+# What a request is counted under when it carries relayed_for but not a key id: a paired key, never this machine.
+RELAYED_FOR_UNREADABLE = UNNAMED_PEER
 # The most bytes a run.list answer may take: the socket's frame, less room for the reply envelope
 # ({"ok":true,"result":...} and next_after). The request's own "id" is counted per call (ADV1-5).
 LIST_ENVELOPE_BYTES = 4096
 LIST_REPLY_BYTES = MAX_FRAME_BYTES - LIST_ENVELOPE_BYTES
+# The most bytes the route result of a run.status answer may take. The output tail and the run record share
+# the frame with it, so a result past this is shortened until the answer fits (E18). Every member that can
+# be large is shortened, not only text: a large detail alone used to fail the whole answer.
+RESULT_STATUS_BYTES = MAX_FRAME_BYTES // 4
+# Members of the status branch of run.view.v1 ``result``. A cut keeps these and adds none: the record
+# has no mark for a shortened result, and an added member matches no branch of that schema.
+_STATUS_RESULT_KEYS = ('contract', 'request_id', 'status', 'code', 'text', 'limit', 'events', 'detail',
+                       'retry_at', 'breaker_effect', 'limit_notice')
+_LIST_RESULT_KEYS = ('status', 'code', 'detail')
 
 
 def _wire_size(value):
-    """Bytes ``value`` takes in a control frame (``framing.encode_frame``'s JSON settings)."""
-    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode('utf-8'))
+    """Bytes ``value`` takes with the control frame's JSON separators.
+
+    ``surrogatepass`` counts a lone surrogate instead of raising, and a non-finite float is
+    counted as its dump text. ``framing.encode_frame`` refuses both, so a route result is
+    rewritten with ``_frame_scalar`` before an answer carries it. Other text keeps the same
+    length as a strict UTF-8 encode.
+    """
+    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
+        'utf-8', 'surrogatepass'))
+
+
+def _frame_scalar(value):
+    """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
+
+    A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
+    A list, a tuple or an object is walked. When nothing needs that, ``value`` is returned
+    as it stands, so a clean result stays the same object.
+
+    Two object keys can frame to one text (two keys that differ only in lone surrogates, or
+    a lone surrogate and a key that already holds U+FFFD). Every member stays on the answer: a key
+    that was not rewritten keeps its name, and a rewritten key that meets a name already
+    taken gets a counted mark, ``~2``, then ``~3``, until the name is free.
+
+    The walk is an explicit stack. A call per nesting level raised ``RecursionError``
+    out of ``run.list`` on a result the frame encoder can send.
+    """
+    def frame_text(text):
+        if any('\ud800' <= char <= '\udfff' for char in text):
+            return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
+        return text
+
+    if isinstance(value, str):
+        return frame_text(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if not isinstance(value, (dict, list, tuple)):
+        return value
+
+    # ``pending`` stops a cyclic object from walking forever. A repeated object is left as it is.
+    framed = {}
+    pending = set()
+    stack = [('visit', value)]
+    while stack:
+        kind, node = stack.pop()
+        if kind == 'visit':
+            if id(node) in framed:
+                continue
+            if isinstance(node, str):
+                framed[id(node)] = frame_text(node)
+            elif isinstance(node, float):
+                framed[id(node)] = node if math.isfinite(node) else None
+            elif isinstance(node, dict):
+                if id(node) in pending:
+                    framed[id(node)] = node
+                    continue
+                pending.add(id(node))
+                stack.append(('dict', node))
+                for key, item in node.items():
+                    stack.append(('visit', item))
+                    if isinstance(key, str):
+                        stack.append(('visit', key))
+            elif isinstance(node, (list, tuple)):
+                if id(node) in pending:
+                    framed[id(node)] = node
+                    continue
+                pending.add(id(node))
+                stack.append(('seq', node))
+                for item in node:
+                    stack.append(('visit', item))
+            else:
+                framed[id(node)] = node
+        elif kind == 'dict':
+            pending.discard(id(node))
+            changed = False
+            for key, item in node.items():
+                new_key = framed[id(key)] if isinstance(key, str) else key
+                new_item = framed[id(item)]
+                if new_key is not key or new_item is not item:
+                    changed = True
+                    break
+            if not changed:
+                framed[id(node)] = node
+                continue
+            out = {}
+            kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
+            for key, item in node.items():
+                new_key = framed[id(key)] if isinstance(key, str) else key
+                if new_key is not key:
+                    base, count = new_key, 1
+                    while new_key in out or new_key in kept:
+                        count += 1
+                        new_key = f'{base}~{count}'
+                out[new_key] = framed[id(item)]
+            framed[id(node)] = out
+        else:
+            pending.discard(id(node))
+            changed = False
+            built = []
+            for item in node:
+                new_item = framed[id(item)]
+                if new_item is not item:
+                    changed = True
+                built.append(new_item)
+            framed[id(node)] = node if not changed else type(node)(built)
+    return framed[id(value)]
+
+
+def _fit_chars(short, key, *, force=False):
+    """Shorten ``short[key]`` to the longest head that lets ``short`` fit the status budget.
+
+    Without ``force``, a member that is still over budget even when empty is left unchanged: some
+    other member is what does not fit, and emptying this one would only throw away a short value.
+    """
+    text = short.get(key)
+    if not isinstance(text, str) or _wire_size(short) <= RESULT_STATUS_BYTES:
+        return
+    if not force:
+        short[key] = ''
+        if _wire_size(short) > RESULT_STATUS_BYTES:
+            short[key] = text
+            return
+    lo, hi, best = 0, len(text), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        short[key] = text[:mid]
+        if _wire_size(short) <= RESULT_STATUS_BYTES:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    short[key] = text[:best]
+
+
+def _fit_items(short, key, *, force=False):
+    """Keep the longest prefix of ``short[key]`` that lets ``short`` fit the status budget."""
+    items = short.get(key)
+    if not isinstance(items, list) or _wire_size(short) <= RESULT_STATUS_BYTES:
+        return
+    if not force:
+        short[key] = []
+        if _wire_size(short) > RESULT_STATUS_BYTES:
+            short[key] = items
+            return
+    lo, hi, best = 0, len(items), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        short[key] = items[:mid]
+        if _wire_size(short) <= RESULT_STATUS_BYTES:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    short[key] = items[:best]
+
+
+def _drop_if_that_fits(short, key):
+    """Replace a bulky object with ``None`` when that is what brings ``short`` under the budget."""
+    if key not in short or short[key] is None or _wire_size(short) <= RESULT_STATUS_BYTES:
+        return
+    saved = short[key]
+    short[key] = None
+    if _wire_size(short) > RESULT_STATUS_BYTES:
+        short[key] = saved
+
+
+def _status_result(result):
+    """The route result as ``run.status`` carries it: whole while it fits ``RESULT_STATUS_BYTES``.
+
+    A larger one keeps the members the public record already names. When the result has the status
+    branch (``run.view.v1``), those members stay and nothing is added; otherwise only status, code
+    and detail stay. Text is shortened first, then the events list, then a limit object is dropped,
+    and detail is shortened only once the rest cannot make room. The whole result stays in the run's
+    ``result.json`` when that write succeeded. A result kept only in memory is one whose write failed.
+    """
+    if not isinstance(result, dict) or _wire_size(result) <= RESULT_STATUS_BYTES:
+        return result
+    keys = _STATUS_RESULT_KEYS if all(key in result for key in _STATUS_RESULT_KEYS) else _LIST_RESULT_KEYS
+    short = {key: result[key] for key in keys if key in result}
+    # Shorten one member at a time, and only when that member is what does not fit, so a short text
+    # survives a large detail and a short detail survives a large text.
+    _fit_chars(short, 'text')
+    _fit_items(short, 'events')
+    _drop_if_that_fits(short, 'limit_notice')
+    _drop_if_that_fits(short, 'limit')
+    _fit_chars(short, 'detail')
+    if _wire_size(short) > RESULT_STATUS_BYTES:
+        # More than one member is large, so each non-force cut restored the member
+        # it tried. Take the detail from the original first, then the limit when
+        # that still fits, then a text head. The event list is shortened last and
+        # keeps whatever budget remains. The head is at most an eighth of the
+        # status budget: the rest stays an event prefix, not more text.
+        saved_detail = result.get('detail') if isinstance(result.get('detail'), str) else ''
+        saved_text = result.get('text') if isinstance(result.get('text'), str) else ''
+        saved_limit = result.get('limit')
+        saved_events = result.get('events') if isinstance(result.get('events'), list) else []
+        if 'limit_notice' in short:
+            short['limit_notice'] = None
+        short['detail'] = ''
+        short['text'] = ''
+        short['events'] = []
+        if 'limit' in short:
+            short['limit'] = None
+        if saved_detail:
+            short['detail'] = saved_detail
+            if _wire_size(short) > RESULT_STATUS_BYTES:
+                _fit_chars(short, 'detail', force=True)
+        if 'limit' in short:
+            short['limit'] = saved_limit
+            if _wire_size(short) > RESULT_STATUS_BYTES:
+                short['limit'] = None
+        if saved_text:
+            head = RESULT_STATUS_BYTES // 8
+            short['text'] = saved_text if len(saved_text) <= head else saved_text[:head]
+            if _wire_size(short) > RESULT_STATUS_BYTES:
+                _fit_chars(short, 'text', force=True)
+        if saved_events:
+            short['events'] = saved_events
+            if _wire_size(short) > RESULT_STATUS_BYTES:
+                _fit_items(short, 'events', force=True)
+    return short
+
+
+def _open_regular(path):
+    """``path`` open for reading, or ``OSError`` when it is not a regular file.
+
+    Opened ``O_NONBLOCK``: the open of a FIFO that has no writer waits for one, and a status or list
+    call waited with it (E19). ``O_NOFOLLOW`` refuses a symlink, including one whose target is a
+    regular file.
+    """
+    # A host that lacks a flag (the simulated Windows run of the suites) opens without it.
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, 'not a regular file')
+        return os.fdopen(fd, 'rb')
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _clear_result_temp(tmp):
+    """Remove a stale or planted ``result.json.tmp`` so the result can be written beside it.
+
+    A file, a FIFO or a symlink is unlinked. An empty directory is removed too: this name is never
+    a directory the daemon created, and ``unlink`` refuses one. A directory that still has entries
+    is left in place, and the caller keeps the result in memory. The result is durable only when
+    the write that follows this succeeds.
+    """
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        return
+    except OSError:
+        info = os.lstat(tmp)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise
+        os.rmdir(tmp)
+
+
+def _discard_opened_result_temp(tmp):
+    """Remove a result temp this write opened, after that write failed.
+
+    A regular file or a symlink is unlinked. A directory is left in place, so a
+    planted directory and its entries stay. The result stays in memory either way.
+    A failure to remove the temp does not replace that in-memory result.
+    """
+    try:
+        info = os.lstat(tmp)
+    except OSError:
+        return
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+        return
+    try:
+        os.unlink(tmp)
+    except OSError:
+        return
 
 
 # -- registry ------------------------------------------------------------------------------------
@@ -141,13 +465,23 @@ class RoutesUnreadable(Exception):
     pass
 
 
+def _json_object(pairs):
+    """One JSON object. A key that appears twice is refused, at whatever depth it sits."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise RoutesUnreadable('routes file has a repeated member')
+        obj[key] = value
+    return obj
+
+
 def load_routes(path):
     """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
 
     Each entry is the route part of a ``recursion.route/v0`` request (model, connection, and the
     engine's own fields) plus ``deadline_s`` and an optional absolute ``binary``. Nothing is
-    defaulted: an engine with no entry cannot be started. The file must be a regular file of
-    ours that no one else can write.
+    defaulted: an engine with no entry cannot be started. A repeated key in any object is refused.
+    The file must be a regular file of ours that no one else can write.
     """
     require_launcher_platform()  # the owner check below needs a uid
     path = Path(path)
@@ -155,11 +489,11 @@ def load_routes(path):
         info = os.lstat(path)
     except FileNotFoundError:
         return {}
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+    if not owner_only_file(info):
         raise RoutesUnreadable('routes file must be an operator-owned regular file, not group/other writable')
     try:
-        data = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
+        data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
+    except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
     routes = data.get('routes') if isinstance(data, dict) else None
     if not isinstance(routes, dict):
@@ -171,12 +505,18 @@ def load_routes(path):
         deadline = entry.get('deadline_s')
         if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
             raise RoutesUnreadable(f'route {engine}: deadline_s')
+        try:
+            seconds = float(deadline)
+        except OverflowError:
+            raise RoutesUnreadable(f'route {engine}: deadline_s') from None
+        if not math.isfinite(seconds):  # json.loads reads NaN and Infinity; neither is a deadline
+            raise RoutesUnreadable(f'route {engine}: deadline_s')
         binary = entry.get('binary')
         if binary is not None and not (isinstance(binary, str) and os.path.isabs(binary)):
             raise RoutesUnreadable(f'route {engine}: binary must be an absolute path')
         route = {k: v for k, v in entry.items() if k not in ('deadline_s', 'binary')}
         route['engine'] = engine
-        out[engine] = {'route': route, 'deadline_s': float(deadline), 'binary': binary}
+        out[engine] = {'route': route, 'deadline_s': seconds, 'binary': binary}
     return out
 
 
@@ -340,8 +680,21 @@ class RouteStarter:
             # not reentrant. Refusing inside the block left this thread waiting on itself, and every
             # later start, every worker's cleanup and ``active()`` waiting behind it.
             raise self._refuse(run_id, 'start_in_flight', '')
-        threading.Thread(target=self._drive, args=(ctx, request), name=f'recursion-run-{run_id}',
-                         daemon=True).start()
+        try:
+            threading.Thread(target=self._drive, args=(ctx, request), name=f'recursion-run-{run_id}',
+                             daemon=True).start()
+        except BaseException as exc:
+            # No worker will ever run: nothing else would take the run out of ``_active``, and every retry
+            # would answer ``start_in_flight`` until the daemon restarted (E04). The refusal is recorded
+            # in the same lock that gives the run up. Recording it afterwards let a second start take the
+            # id and then wear this attempt's error.
+            with self._lock:
+                self._active.pop(run_id, None)
+                if isinstance(exc, Exception):
+                    self.failures[run_id] = {'code': 'worker_start_failed', 'detail': type(exc).__name__}
+            if isinstance(exc, Exception):
+                raise StartRefused('worker_start_failed', type(exc).__name__) from None
+            raise
         if ctx.wait_started(self._start_timeout_s):
             return {'cgroup': ctx.cgroup}
         result = ctx.result
@@ -357,60 +710,134 @@ class RouteStarter:
         return StartRefused(code, detail)
 
     def _drive(self, ctx, request):
+        interrupt = None
+        result = None
         try:
-            with bound_run(ctx):
-                try:
-                    result = self._service.handle(request)
-                except Exception as exc:  # noqa: BLE001 - a route bug must not leave the start waiting
-                    log.exception('route request for %s failed', ctx.run_id)
+            try:
+                with bound_run(ctx):
+                    try:
+                        result = self._service.handle(request)
+                    except Exception as exc:  # noqa: BLE001 - a route bug must not leave the start waiting
+                        log.error('route request for %s failed (%s)', ctx.run_id, type(exc).__name__)
+                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
+                                                       detail=f'route failure: {type(exc).__name__}')
+                    except BaseException as exc:  # an interrupt or SystemExit from the callback (E34)
+                        # The published child must not outlive the worker that drove it: end it and release the
+                        # start below as for any route failure, then let the interrupt go on.
+                        log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
+                        interrupt = exc
+                        result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
+                                                       detail=f'route failure: {type(exc).__name__}')
+                self._after_route(ctx, result, interrupt)
+            except BaseException as exc:
+                # An interrupt in the result write, in finished, or in the settle is outside the callback
+                # handler. The published child was left running, with both descriptors open. Do the same
+                # release one step further out, on a best-effort basis, then let the interrupt go on.
+                if interrupt is None:
+                    log.error('route request for %s was ended by %s', ctx.run_id, type(exc).__name__)
+                    interrupt = exc
+                if result is None:
                     result = route_contract.result(ctx.run_id, route_contract.ENGINE_ERROR,
                                                    detail=f'route failure: {type(exc).__name__}')
-            closing = getattr(self._daemon, 'closed', False)  # shutdown: the run is left to the next daemon
-            if ctx.process is not None and not closing:
-                self._record_result(ctx.run_id, result)
-                if self._breaker is not None and result.get('code') is not None:
-                    self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
-            ctx.finished(result)
-            if ctx.process is not None:
-                if closing:
-                    ctx.process.close()
-                else:
-                    self._settle(ctx)
+                self._after_interrupt(ctx, result)
         finally:
             with self._lock:
                 self._active.pop(ctx.run_id, None)
+        if interrupt is not None:
+            raise interrupt
+
+    def _after_route(self, ctx, result, interrupt):
+        closing = getattr(self._daemon, 'closed', False)  # shutdown: the run is left to the next daemon
+        if ctx.process is not None and not closing:
+            self._record_result(ctx.run_id, result)
+            if self._breaker is not None and result.get('code') is not None:
+                self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
+        ctx.finished(result)
+        if ctx.process is None:
+            return
+        if closing:
+            ctx.process.close()
+        elif interrupt is not None:
+            self._settle(ctx, grace_s=0.0, reason='route_interrupted')
+        else:
+            self._settle(ctx)
+
+    def _after_interrupt(self, ctx, result):
+        """Record, release and fence after an interrupt that landed past the route callback."""
+        closing = getattr(self._daemon, 'closed', False)
+        if ctx.process is not None and not closing:
+            try:
+                self._record_result(ctx.run_id, result)
+            except BaseException:
+                log.error('route result for %s was not written after an interrupt', ctx.run_id)
+                with self._lock:
+                    self.results.setdefault(ctx.run_id, result)
+        if ctx.result is None:
+            try:
+                ctx.finished(result)
+            except BaseException:
+                log.error('route result for %s was not published after an interrupt', ctx.run_id)
+        process = ctx.process
+        if process is None:
+            return
+        try:
+            # `fence` records its reason before `stop` returns, so a non-empty `fenced` is not
+            # proof the child was stopped. An interrupt inside `stop` leaves that list set and
+            # the child running; only a fence call that returned is done.
+            if closing or getattr(process, '_stop_returned', False):
+                process.close()
+            else:
+                self._settle(ctx, grace_s=0.0, reason='route_interrupted')
+        except BaseException:
+            try:
+                process.close()
+            except BaseException:
+                log.error('handles for %s stayed open after an interrupt', ctx.run_id)
 
     def _record_result(self, run_id, result):
+        tmp = None
+        opened = False
         try:
             path = self._state / 'runs' / run_id / 'result.json'
             tmp = path.with_name('result.json.tmp')
-            fd = os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            # A stale or planted file is replaced: opening a FIFO here would wait for a reader.
+            # An empty planted directory is removed too. The result is durable only when this write
+            # succeeds; otherwise it is kept in memory. A temp this write opened is removed on that
+            # failure when it is a regular file or a symlink. A directory at that name is left.
+            _clear_result_temp(tmp)
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            opened = True
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(result, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
-        except (OSError, TypeError, ValueError):
-            log.exception('route result for %s was not written', run_id)
+        except (OSError, TypeError, ValueError) as exc:
+            log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
+            if opened:
+                _discard_opened_result_temp(tmp)
             with self._lock:
                 self.results[run_id] = result
 
-    def _settle(self, ctx):
+    def _settle(self, ctx, *, grace_s=None, reason='result_recorded'):
         """After the route result: give the engine a moment to exit, then end what is left of its tree."""
         process = ctx.process
         try:
-            deadline = time.monotonic() + self._exit_grace_s
+            deadline = time.monotonic() + (self._exit_grace_s if grace_s is None else grace_s)
             while time.monotonic() < deadline:
                 if getattr(self._daemon, 'closed', False):
                     return  # the daemon is shutting down; it never stops a run on its way out
                 try:
                     if self._daemon.reconcile(ctx.run_id).state in TERMINAL:
                         return
-                except Exception:  # noqa: BLE001
-                    log.exception('observing %s after its result failed', ctx.run_id)
+                except Exception as exc:  # noqa: BLE001
+                    log.error('observing %s after its result failed (%s)', ctx.run_id, type(exc).__name__)
                     break
                 time.sleep(0.2)
-            process.fence('result_recorded')
+            process.fence(reason)
+            # Set only after `fence` returns. `stop` raising BaseException skips this, and the
+            # recovery above asks for the stop again.
+            process._stop_returned = True
         finally:
             process.close()
 
@@ -443,6 +870,11 @@ class DaemonControl:
             if self.plugins is None:
                 return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
             return {'code': 'ok', **self.plugins.inventory()}
+        if method == 'plugin.status':
+            if self.plugins is None:
+                return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
+            body = params if isinstance(params, dict) else {}
+            return self.plugins.status(body.get('plugin_id'))
         if method != 'run.start':
             answer = self.api.call(method, dict(params or {}))
         else:
@@ -548,8 +980,8 @@ class DaemonControl:
             return self.daemon.registry.get(run_id)
         except KeyError:
             return None
-        except Exception:  # noqa: BLE001 - an unreadable registry is reported, never guessed around
-            log.exception('daemon registry read for %s failed', run_id)
+        except Exception as exc:  # noqa: BLE001 - an unreadable registry is reported, never guessed around
+            log.error('daemon registry read for %s failed (%s)', run_id, type(exc).__name__)
             return False
 
     def _observe(self, run, *, full):
@@ -569,7 +1001,10 @@ class DaemonControl:
                 run['state'] = {'terminated': ENDED, 'lost_reboot': LOST_REBOOT}.get(row.state, 'unknown')
         result = self._result(run_id) if isinstance(run_id, str) else None
         if result is not None:
-            run['result'] = result if full else {k: result.get(k) for k in ('status', 'code', 'detail')}
+            # Counted surrogates still sit in the answer. The frame encode refuses them, and a
+            # non-finite float, and the socket worker does not turn that into an error reply.
+            result = _frame_scalar(result)
+            run['result'] = _status_result(result) if full else {k: result.get(k) for k in ('status', 'code', 'detail')}
         if full and isinstance(run_id, str):
             # run.status carries the tail of the engine's stdout, so every surface that can read a
             # status can watch output arrive without a second method (the CLI and TUI share one
@@ -585,7 +1020,8 @@ class DaemonControl:
         if not RUN_ID.fullmatch(run_id):
             return None
         try:
-            data = json.loads((self._state / 'runs' / run_id / 'result.json').read_text(encoding='utf-8'))
+            with _open_regular(self._state / 'runs' / run_id / 'result.json') as handle:
+                data = json.loads(handle.read().decode('utf-8'))
         except (OSError, ValueError):
             return None
         return data if isinstance(data, dict) else None
@@ -595,16 +1031,21 @@ class DaemonControl:
         if not RUN_ID.fullmatch(run_id):
             return None
         try:
-            with open(self._state / 'runs' / run_id / 'stdout.jsonl', 'rb') as handle:
+            with _open_regular(self._state / 'runs' / run_id / 'stdout.jsonl') as handle:
                 size = os.fstat(handle.fileno()).st_size
                 start = max(0, size - OUTPUT_TAIL_BYTES)
+                # A nonzero start is mid-line unless the byte just before the window is a newline.
+                aligned = not start
+                if start:
+                    handle.seek(start - 1)
+                    aligned = handle.read(1) == b'\n'
                 handle.seek(start)
                 data = handle.read(OUTPUT_TAIL_BYTES)
         except FileNotFoundError:
             return None  # the run never reached a launch
         except OSError as exc:
             return {'unavailable': type(exc).__name__}
-        if start:  # the window opens mid-line: drop the partial first line
+        if start and not aligned:  # mid-line: drop the partial first line; a line start is kept
             data = data[data.find(b'\n') + 1:] if b'\n' in data else b''
         cut = data.rfind(b'\n')
         whole = data if not live else data[:cut + 1]  # a last line with no newline is complete once the engine is gone
@@ -680,12 +1121,20 @@ class DaemonControl:
 
     # -- socket --------------------------------------------------------------------------------
     def handle(self, message, conn):
-        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``."""
+        """``{"op": "control", "method", "params"}`` -> ``{"ok": true, "result": <control answer>}``.
+
+        A request a relay forwards also carries ``relayed_for``, the id of the paired key it was sent for; one whose
+        ``relayed_for`` is not a key id is refused ``request_invalid`` and not carried out."""
         if message.get('op') != 'control':
             return {'ok': False, 'error': {'code': 'unknown_op', 'op': message.get('op')}}
         method, params = message.get('method'), message.get('params')
         if not isinstance(method, str) or not isinstance(params, (dict, type(None))):
             return {'ok': False, 'error': {'code': 'request_invalid'}}
+        if relayed_for(message) == RELAYED_FOR_UNREADABLE:
+            return {'ok': False, 'error': {'code': 'request_invalid', 'detail': (
+                'relayed_for must be the id of a paired key: a letter or digit, then letters, digits, dots, '
+                'underscores or hyphens, 128 in all at most; the request was not carried out; the relay that sent '
+                'it names the key, so update the relay')}}
         if peer_is_engine(conn.peer.pid):
             # The uid check passes for every engine child too (control_transport.handlers). Until
             # scopes exist (D3), a peer inside a run unit, or one whose cgroup cannot be read, gets
@@ -730,6 +1179,62 @@ def admit_peer(cred):
 
 def is_stop_request(message):
     return message.get('op') == 'control' and message.get('method') == 'run.stop'
+
+
+def relayed_for(message):
+    """The paired key a request was forwarded for (its ``relayed_for``), or None for a request of this machine (no
+    such member). A member that is there but is not a key id gives ``RELAYED_FOR_UNREADABLE``: never this machine."""
+    if RELAYED_FOR not in message:
+        return None
+    value = message[RELAYED_FOR]
+    if type(value) is str and _RELAYED_FOR_SHAPE.fullmatch(value):
+        return value
+    return RELAYED_FOR_UNREADABLE
+
+
+def control_server(directory, handler, loaded):
+    """The owner-only control socket as the daemon serves it, its Stop connections set by the settings in force
+    (``loaded``, from ``settings.load``): ``STOP_RESERVE_ROWS`` in all, of those some only for this machine's Stop,
+    and at most so many at once for one paired key, named by ``relayed_for``. No connection holds a slot before
+    its whole first request is read: it must be whole within ``STOP_SILENT_ROW``, a first request larger than
+    ``READING_FRAME_ROW`` is read on an ordinary slot, and between requests a connection may wait
+    ``CONTROL_IDLE_ROW``. The reading stage holds at most ``READING_MAX_ROW`` connections; a value above the soft
+    descriptor limit less ``DESCRIPTOR_MARGIN`` is refused here, with words naming the row and the limit."""
+    reading_max = _in_force(loaded, READING_MAX_ROW)
+    soft = _soft_descriptor_limit()
+    if soft is not None and reading_max > soft - DESCRIPTOR_MARGIN:
+        raise ValueError(f"{READING_MAX_ROW} = {reading_max} is more than this daemon may hold open: its soft limit of "
+                         f"open descriptors is {soft}, and {DESCRIPTOR_MARGIN} of them are kept for its own files; "
+                         f"set {READING_MAX_ROW} to {max(soft - DESCRIPTOR_MARGIN, 0)} or less in the settings file, "
+                         f"or raise the limit (ulimit -n) before the daemon starts; the daemon does not start")
+    total, local, per_peer = (loaded[name] for name in STOP_RESERVE_ROWS)
+    return UnixControlServer(directory, handler, admit=admit_peer, priority=is_stop_request, peer_of=relayed_for,
+                             reserved_connections=total, reserved_local=local, reserved_per_peer=per_peer,
+                             reserved_names=STOP_RESERVE_ROWS, reserved_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
+                             first_request_timeout_s=loaded[STOP_SILENT_ROW] / 1000,
+                             idle_timeout_s=_in_force(loaded, CONTROL_IDLE_ROW) / 1000,
+                             reading_frame_bytes=_in_force(loaded, READING_FRAME_ROW),
+                             reading_max=reading_max, reading_max_name=READING_MAX_ROW,
+                             listen_backlog=_in_force(loaded, LISTEN_BACKLOG_ROW))
+
+
+def _soft_descriptor_limit():
+    """This process's soft limit of open descriptors, or None where it has none or it cannot be read."""
+    try:
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, OSError, ValueError):
+        return None
+    return None if soft == resource.RLIM_INFINITY or soft < 0 else soft
+
+
+def _in_force(loaded, name):
+    """The value in force of the row ``name``; a mapping handed past the settings reader without it gets the row's
+    shipped first value."""
+    try:
+        return loaded[name]
+    except KeyError:
+        return settings_file.DECLARED[name].default
 
 
 def peer_is_engine(pid):
@@ -939,7 +1444,7 @@ class Composition:
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -956,6 +1461,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     loaded through ``plugins.PluginHost``; one that is refused is kept in the inventory with its
     finding and the daemon runs without it. ``plugin_options`` are ``PluginHost`` keyword
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
+    ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
+    ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1011,8 +1518,11 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
                             else f'unavailable: {breaker_unavailable}')
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
-    server = UnixControlServer(directory, with_ping_health(control.handle), admit=admit_peer,
-                               priority=is_stop_request, reserved_connections=STOP_RESERVED_CONNECTIONS)
+    if loaded_settings is None:
+        loaded_settings = settings_file.load(environ)
+    server = control_server(directory, with_ping_health(control.handle), loaded_settings)
+    log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
+                                                         for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
     def release():
         door.close()  # removes only a token file this door wrote
         for item in (plugins, breaker):

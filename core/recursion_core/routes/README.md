@@ -63,7 +63,7 @@ engine), 11.2 (breaker, plan limits), Q12 (Claude subscription only inside Claud
   the profile names, and refuses (`launch_refused`) when custody holds no key for it. The full
   child-env rules (B1, CSL-785, #320) are a separate module.
 
-## Claude Code driver (Lucas's correction, Nov 7 ~6:34pm PST)
+## Claude Code driver (the owner's correction, Nov 7 ~6:34pm PST)
 
 This replaces the Nov 8 briefing sentence "Refuse --bare. Clear apiKeyHelper, CLAUDE_CODE_OAUTH_TOKEN and
 CLAUDE_CODE_SIMPLE from the engine environment." Each run uses the route the user picked, and only that
@@ -114,6 +114,28 @@ Every attempt shares the request's one deadline. Nothing picks a route by itself
 Lesson: [CSL-608](https://linear.app/csl-laboratories/issue/CSL-608) (Done research) found master's breaker
 keyed by engine, shared by every tenant and never reset. This module does not claim to have measured
 anything; no real limit capture has gone through it.
+
+## Usage (`usage.py`)
+
+An engine's usage report becomes ONE route event of kind `usage` whose `data` holds the figures keyed by span,
+`{"spans": {<span>: <event.v1 usage payload>}}`; each payload's own `span` is its key, and no count stands at
+the top of `data`, so a `turn` figure and a `session_total` figure are never under one key. A `session_total`
+replaces the one before it and is never summed. A figure not known is `unknown`, never 0; an event whose
+figures are not read says why in `data["not_read"]` (`no_report`, `no_recorded_fixture`).
+
+| engine | what is read | from | what stays `unknown` |
+|---|---|---|---|
+| Codex | each `thread/tokenUsage/updated`: `turn` from `tokenUsage.last`, `session_total` from `.total`; input, cached input, cache writes, reasoning (`known` when positive, a written 0 a `lower_bound`), output as a `lower_bound` | the recorded schema `engines/fixtures/codex/app-server-0.160.0.json` | the cost (none reported); a count that is not a whole number; cache writes when absent; a turn with no update |
+| Claude Code | the `result` envelope, span `session_total`: `usage.input_tokens`, `.cache_read_input_tokens`, `.cache_creation_input_tokens`, `.output_tokens_details.thinking_tokens` (`known` when positive, a written 0 a `lower_bound`), `.output_tokens` as a `lower_bound`, and `total_cost_usd` (the engine's own estimate, `modelled`) | the recorded fixture `engines/fixtures/claude_code/captured-2.1.326-not-signed-in.jsonl` (a REFUSED run: not signed in; figures and identifiers stand-ins, shape exact) | a field that is absent or not a count; `modelUsage`; a run that ends before its result (`not_read` `no_report`); what a successful run's report holds beyond these names is not verified |
+| OpenCode | each `step_finish`, span `call` (unchanged) | `engines/opencode.py` | as that module says |
+
+Claude Code's not-signed-in run, as the same recorded fixture shows it (an `assistant` envelope with `error`
+`authentication_failed` and `is_api_error_message` true, then an error `result` that the result alone files as
+`engine_error`), is `auth_failed` on the subscription route, its detail `claude_code.NOT_SIGNED_IN`: the person
+signs Claude Code in and starts the run again. On another route the same envelope leaves the result as it was.
+
+Codex's stop and steer calls are the schema's own (`turn/interrupt`, `turn/steer`); their params are built by
+`codex.interrupt_params` and `codex.steer_params` and sent on no road yet.
 
 ## Candidate and unwired
 

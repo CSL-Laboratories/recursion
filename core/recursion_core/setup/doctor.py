@@ -583,17 +583,21 @@ def _revocation():
     ``revocation_store_legacy`` or ``revocation_store_invalid``). ``absent`` means the
     store is confirmed not there yet: the directory, or the file in a directory that
     could be searched, is not there and no side file of it is. ``unknown`` means the
-    store could not be inspected: a denied or relative ``XDG_STATE_HOME``, a directory
-    that cannot be searched, or an unexpected error while checking it. An uninspectable
-    store is never taken as an empty one. The doctor does not create a store and does
-    not migrate one.
+    store could not be inspected: a denied or relative ``XDG_STATE_HOME``, a denied store
+    file or side file of it (``_REVOCATION_SIDES``, a hard link to a sign-in file among
+    them), a directory that cannot be searched, or an unexpected error while checking it.
+    An uninspectable store is never taken as an empty one. The doctor does not create a
+    store and does not migrate one.
     """
 
     folder = _state_store_dir()
     if folder is None:
         return None, "unknown", "XDG_STATE_HOME is not an absolute path", None
     path = os.path.join(folder, _REVOCATION_FILE)
-    if _denied(folder) or _denied(path):
+    # The side files are checked before any lstat, check_store or snapshot open: a read-only
+    # snapshot copies them, so a denied one is never opened through the store.
+    sides = tuple(path + suffix for suffix in _REVOCATION_SIDES)
+    if _denied(folder) or _denied(path) or any(_denied(side) for side in sides):
         return None, "unknown", "the revocation store is not read", None
     try:
         info = os.lstat(folder)

@@ -1569,5 +1569,52 @@ class PluginDoctorTests(unittest.TestCase):
                     self.assertEqual(row["state"], "unknown", row)
                     self.assertEqual(row["detail"], "a plugin file is not read", row)
 
+    def test_hard_linked_denied_revocation_side_files_are_never_opened(self):
+        # A SQLite side file of the revocation store that is a hard link to a sign-in file is
+        # denied like the store itself: the doctor reports the store unknown and opens nothing of it.
+        if _WINDOWS_HOST or not hasattr(os, "geteuid"):
+            self.skipTest(_LINUX_ONLY)
+        from recursion_core.setup import deny
+        from recursion_core.setup.tests import test_doctor
+
+        cred = self._write_credentials()
+        self.assertTrue(deny.is_denied(cred, self.home))
+        revoked_kid, backend = self.revoked_profile()
+        store_dir, live_db = self.revoked_store_at(self.state_home, revoked_kid)
+        test_doctor._watch_opens()
+
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(side=suffix):
+                side = live_db + suffix
+                for other in ("-wal", "-shm", "-journal"):
+                    if os.path.lexists(live_db + other):
+                        os.unlink(live_db + other)
+                os.link(cred, side)
+                try:
+                    self.assertTrue(deny.is_denied(side, self.home))
+                    before = len(test_doctor._OPENED)
+                    report = self.doctor_with_backend(self.env(), backend)
+                    opened = list(test_doctor._OPENED[before:])
+
+                    # Checked while the link is still there, so a hard-linked open is seen by its inode.
+                    self._assert_no_denied_open(opened, cred, (store_dir,))
+                    self.assertNotIn(side, [os.fsdecode(raw) for raw in opened if not isinstance(raw, int)])
+                    revocation = _rows(report, "plugin.revocation")[0]
+                    self.assertEqual(revocation["state"], "unknown", revocation)
+                    self.assertEqual(revocation["detail"], "the revocation store is not read", revocation)
+                    self.assert_trust_unknown(report, "the revocation store is not read")
+                    self.assertNotIn("CANARY-CRED-HARDLINK-9f3a2c1b", json.dumps(report))
+                finally:
+                    os.unlink(side)
+
+        # Control: with no side file linked, the same store is read and the signer shows revoked.
+        control = self.doctor_with_backend(self.env(), backend)
+        self.assertEqual(_rows(control, "plugin.revocation")[0]["state"], "ok")
+        shown = _rows(control, "plugin.installed")[0]
+        self.assertNotIn("trust unknown", shown["detail"])
+        if backend:
+            self.assertIn("signer_key_revoked", shown["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

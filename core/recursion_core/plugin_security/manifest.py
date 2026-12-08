@@ -99,7 +99,7 @@ _UNKNOWN_RUNTIME = ("unknown runtime; this release accepts python-sandboxed/1, a
                     "with the finding runtime_inprocess_retiring; write python-sandboxed/1 as the manifest's runtime")
 # Permission names reserved for a later release, refused permission_reserved in either form of manifest.
 # They are not in PERMISSIONS or PERMISSIONS_V1, and nothing grants them.
-_RESERVED_PERMISSIONS = frozenset({"schedule", "memory", "computer"})
+_RESERVED_PERMISSIONS = frozenset({"schedule", "memory", "computer", "levers"})
 _INTERFACES_V1 = frozenset({"csl-plugin-api/1"})
 # The file the loader runs; its digest is artifact_sha256 (daemon/plugins.py, ARTIFACT).
 ENTRY_FILE = "plugin.py"

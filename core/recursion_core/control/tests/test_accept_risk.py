@@ -1201,6 +1201,171 @@ class ALiveRowIsConfirmedUnderTheLock(_Folder):
         self.put(json.dumps({"version": 1, "rows": {FLAG.name: {"refused_at": "not a time"}}}), self.refusals_file())
         self.assertFalse(self.in_force(FLAG.name))   # a refusal whose time cannot be read holds
 
+    ON_FILE = 'version = 1\n[accept_risk]\nstand_in_flag = true\n'
+
+    def clear_refusals(self) -> None:
+        if os.path.lexists(self.refusals_file()):
+            self.refusals_file().unlink()
+
+    def confirmed(self) -> bytes:
+        """The settings file sets the stand-in on and a record confirms it; with no refusals file it is in force."""
+        self.put(self.ON_FILE)
+        self.forge({FLAG.name: self.matching(FLAG, True)})
+        return self.store().read_bytes()
+
+    def held_off(self, case: str) -> list[str]:
+        """The confirmed stand-in is off by every reader, and no reader raises; returns the start lines."""
+        loaded = settings.load(self.environ)
+        self.assertFalse(self.in_force(FLAG.name), case)
+        found = {s.name: s for s in accept_risk.states(loaded, self.environ, policy=self.none, now=T0)}
+        self.assertFalse(found[FLAG.name].in_force, case)
+        lines = self.start_lines()
+        self.assertFalse([line for line in lines if line.startswith("Risks you accepted")], lines)
+        self.assertNotIn("Risks you accepted: 1 on", "\n".join(lines))
+        shown = accept_risk.risks_lines(loaded, self.environ, policy=self.none, now=T0)
+        self.assertIn("confirmation: none in force", "\n".join(shown))
+        self.assertNotIn("kept, in force", "\n".join(shown))
+        return lines
+
+    def refused_accept(self, case: str, before: bytes | None) -> str:
+        """--accept says no, exits 1, prints no On now and leaves the confirmations file as it was."""
+        code, out, err = self.at(T0, "--accept", "stand_in_flag")
+        self.assertEqual((1, ""), (code, out), case)
+        self.assertNotIn("On now", out + err)
+        self.assertIn("Nothing changed.", err)
+        if before is None:
+            self.assertFalse(self.store().exists(), case)
+        else:
+            self.assertEqual(before, self.store().read_bytes(), case)
+        return err
+
+    def unusable_refusals(self):
+        """Each refusals file that cannot be used, by name, as a function that makes it."""
+        folder = self.refusals_file().parent
+        valid = json.dumps({"version": 1, "rows": {}})
+
+        def corrupt():
+            self.put("{not valid json", self.refusals_file())
+
+        def twice():
+            self.put('{"version": 1, "rows": {}, "rows": {}}', self.refusals_file())
+
+        def link():
+            target = self.put(valid, self.tmp / "elsewhere-refusals.json")
+            os.symlink(target, self.refusals_file())
+
+        def group_writable():
+            self.put(valid, self.refusals_file(), mode=0o660)
+
+        def make(build):
+            def run():
+                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(folder, 0o700)
+                self.clear_refusals()
+                build()
+            return run
+
+        return (("corrupt_json", make(corrupt), "it cannot be read (JSONDecodeError)"),
+                ("duplicate_key", make(twice), "it cannot be read (a key is written twice)"),
+                ("symlink", make(link), "it is a link"),
+                ("group_writable_0o660", make(group_writable),
+                 "another account owns it or its folder, or can write either"))
+
+    def test_a_refusals_file_that_cannot_be_used_keeps_a_confirmed_row_off_and_accept_writes_nothing(self) -> None:
+        self.confirmed()
+        self.assertTrue(self.in_force(FLAG.name))   # the confirmed stand-in, with no refusals file
+        for case, make, why in self.unusable_refusals():
+            with self.subTest(case=case):
+                if self.store().exists():
+                    self.store().unlink()
+                self.put(self.ON_FILE)
+                make()
+                self.refused_accept(case, None)   # no record is written beside a refusals file that is not used
+                before = self.confirmed()
+                lines = self.held_off(case)
+                warned = (f"warning: {self.refusals_file()} is not used: {why}; every row stays off")
+                self.assertIn(warned, lines)
+                self.assertIn(f"warning: {FLAG.name}: set in your settings file, not in force: "
+                              f"{self.refusals_file()} is not used: {why}; every row stays off", lines)
+                self.assertIn(f"{self.refusals_file()} is not used", self.words(FLAG.name))
+                err = self.refused_accept(case, before)
+                self.assertIn(f"{self.refusals_file()} is not used: {why}", err)
+                self.assertTrue(os.path.lexists(self.refusals_file()))   # never mended, never deleted
+        self.clear_refusals()
+        self.assertTrue(self.in_force(FLAG.name))
+
+    def test_a_refusal_that_keeps_the_row_off_makes_accept_refuse_and_write_nothing(self) -> None:
+        for case, refused_at in (("unparseable", "not a time"), ("future", (T0 + dt.timedelta(hours=1)).isoformat()),
+                                 ("now", T0.isoformat())):
+            with self.subTest(case=case):
+                if self.store().exists():
+                    self.store().unlink()
+                self.put(self.ON_FILE)
+                self.put(json.dumps({"version": 1, "rows": {FLAG.name: {"refused_at": refused_at}}}),
+                         self.refusals_file())
+                err = self.refused_accept(case, None)
+                self.assertIn(f"{self.refusals_file()} holds a refusal of stand_in_flag", err)
+                before = self.confirmed()
+                self.held_off(case)
+                self.refused_accept(case, before)
+        # A refusal older than the moment of --accept is withdrawn by it, as before.
+        self.put(json.dumps({"version": 1, "rows": {FLAG.name: {"refused_at": (T0 - dt.timedelta(hours=3))
+                                                                  .isoformat()}}}), self.refusals_file())
+        code, out, err = self.at(T0, "--accept", "stand_in_flag")
+        self.assertEqual((0, ""), (code, err))
+        self.assertIn("On now: stand_in_flag", out)
+        self.assertTrue(self.in_force(FLAG.name))
+
+    def test_a_malformed_refusal_of_a_confirmed_row_keeps_it_off(self) -> None:
+        for case, record in (("missing_refused_at", {}), ("non_dict", "2026-11-28T11:30:00+00:00"),
+                             ("null", None), ("list", ["2026-11-28T11:30:00+00:00"]),
+                             ("refused_at_not_text", {"refused_at": 5})):
+            with self.subTest(case=case):
+                before = self.confirmed()
+                self.put(json.dumps({"version": 1, "rows": {FLAG.name: record}}), self.refusals_file())
+                kept, why = accept_risk.refusals(self.environ)
+                self.assertIsNone(why)
+                self.assertIn(FLAG.name, kept)   # every row the file names reaches the check of a refusal
+                lines = self.held_off(case)
+                self.assertEqual([f"warning: {FLAG.name}: set in your settings file, not in force: a refusal is as "
+                                  f"recent as its confirmation; {COMMAND} --accept stand_in_flag confirms it"], lines)
+                shown = "\n".join(accept_risk.risks_lines(settings.load(self.environ), self.environ,
+                                                          policy=self.none, now=T0))
+                self.assertIn("; refused", shown)
+                code, out, err = self.command("--risks")
+                self.assertEqual((0, ""), (code, err))
+                self.assertNotIn(": on", out)
+                self.refused_accept(case, before)
+        self.clear_refusals()
+        self.assertTrue(self.in_force(FLAG.name))
+
+    def test_a_refusals_file_that_cannot_be_used_is_never_written_over(self) -> None:
+        for case, make, why in self.unusable_refusals():
+            with self.subTest(case=case):
+                make()
+                before = Path(self.refusals_file()).read_bytes() if not os.path.islink(self.refusals_file()) else None
+                with self.assertRaises(PermissionError) as caught:
+                    accept_risk.change_state(self.environ, lambda kept: {})
+                self.assertIn("nothing was written", str(caught.exception))
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(1, accept_risk.refuse("stand_in_flag", self.environ, out=out, err=err, now=T0))
+                self.assertEqual("", out.getvalue())
+                self.assertIn("could not be kept", err.getvalue())
+                self.assertIn(why, err.getvalue())
+                if before is None:
+                    self.assertTrue(os.path.islink(self.refusals_file()))
+                else:
+                    self.assertEqual(before, self.refusals_file().read_bytes())
+                self.assertFalse(self.in_force(FLAG.name))
+        # A malformed refusal is a refusal: a later write of the family's state keeps it.
+        self.clear_refusals()
+        self.put(json.dumps({"version": 1, "rows": {FLAG.name: {}, PLUGINS.name: "x"}}), self.refusals_file())
+        kept = accept_risk.change_state(self.environ, lambda kept: {})
+        self.assertEqual({FLAG.name, PLUGINS.name}, set(kept))
+        self.assertEqual(0, accept_risk.refuse("stand_in_flag", self.environ, out=io.StringIO(), err=io.StringIO(),
+                                               now=T0))
+        self.assertEqual({"refused_at": T0.isoformat()}, accept_risk.refusals(self.environ)[0][FLAG.name])
+
 
 if __name__ == "__main__":
     unittest.main()

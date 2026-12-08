@@ -420,11 +420,13 @@ def confirmations_note(loaded, environ, *, now: _dt.datetime | None = None,
 
 def refusals(environ) -> tuple[dict, str | None]:
     """The refusals kept by row name, and why the file could not be used (None when it is fine or absent). A
-    refusal only takes away: what cannot be read here leaves every row off as before."""
+    refusal only takes away: what cannot be read here leaves every row off as before. Every row the file names is
+    kept as refused; a record that is not a table is kept as an empty one, so it reaches ``_refused_since`` as a
+    refusal whose time cannot be read, and holds."""
     found, why = _json_rows(str(_folder(environ) / REFUSALS), owner=_uid())
     if found is None:
         return {}, (f"{_folder(environ) / REFUSALS} is not used: {why}; every row stays off" if why else None)
-    return {k: v for k, v in found.items() if isinstance(k, str) and isinstance(v, dict) and "refused_at" in v}, None
+    return {k: (v if isinstance(v, dict) else {}) for k, v in found.items() if isinstance(k, str)}, None
 
 
 def _owner_only_dir(info) -> bool:
@@ -480,15 +482,17 @@ def _locked(environ):
 def change_state(environ, change) -> dict:
     """The ONE way the refusals are written: under the one lock it reads the refusals, applies ``change`` (a
     function of a copy of them) and replaces the file. No change ever undoes a refusal: every row refused before
-    stays refused, so a refusal wins any tie. Returns what was written."""
+    stays refused, so a refusal wins any tie. A refusals file that cannot be used is left as it is and nothing is
+    written. Returns what was written."""
     with _locked(environ) as folder:
-        before, _ = refusals(environ)
+        before, why = refusals(environ)
+        if why is not None:
+            raise PermissionError(f"{why}; nothing was written")
         after = change(dict(before))
         after = dict(after) if isinstance(after, dict) else {}
-        for name, record in before.items():   # a refusal always holds
-            if not (isinstance(after.get(name), dict) and "refused_at" in after[name]):
-                after[name] = record
         kept = {k: v for k, v in after.items() if isinstance(k, str) and isinstance(v, dict) and "refused_at" in v}
+        for name, record in before.items():   # a refusal always holds, a record whose time cannot be read too
+            kept.setdefault(name, record)
         _write_rows(folder, kept)
         return kept
 
@@ -587,12 +591,13 @@ def _off(row, value) -> bool:
 
 
 def state(loaded, row, *, policy: Policy, now: _dt.datetime, refused=frozenset(), confirmed=None,
-          refusal_records=None) -> RowState:
+          refusal_records=None, refusals_why: str | None = None) -> RowState:
     """The state of ``row`` at ``now``. A row not in ``LIVE_ROWS`` is never in force: nothing can accept it, and no
     file is read for its confirmation. A row of ``LIVE_ROWS`` is in force only when the file sets it on, the
-    policy does not lock it, its bound has not passed, ``confirmed`` (the confirmations by row) holds a record
-    that confirms it now and no refusal is as recent as that record (a refusal whose time cannot be read, or a
-    refused row whose record is not given, holds)."""
+    policy does not lock it, its bound has not passed, the refusals file could be used (``refusals_why``, why it
+    could not, is None), ``confirmed`` (the confirmations by row) holds a record that confirms it now and no
+    refusal is as recent as that record (a refusal whose time cannot be read, or a refused row whose record is not
+    given, holds)."""
     found = as_written(loaded, row.name)
     until = getattr(found, "until", None)
     locked = row.name in policy.locked
@@ -604,6 +609,8 @@ def state(loaded, row, *, policy: Policy, now: _dt.datetime, refused=frozenset()
         words = f"locked off by the policy file {policy.path}; only its administrator can change that"
     elif ended:
         words = f"set in your settings file, its bound passed at {_utc(until)}; not in force"
+    elif row.name in LIVE_ROWS and refusals_why is not None:
+        words = f"set in your settings file, not in force: {refusals_why}"
     elif row.name in LIVE_ROWS:
         record = (confirmed or {}).get(row.name)
         why = ("it has no confirmation" if record is None
@@ -635,10 +642,10 @@ def now_utc() -> _dt.datetime:
 def states(loaded, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> tuple:
     policy = read_policy() if policy is None else policy
     now = now_utc() if now is None else now
-    kept = refusals(environ)[0]
+    kept, why = refusals(environ)
     confirmed = confirmations(environ)[0] if LIVE_ROWS else {}
     return tuple(state(loaded, row, policy=policy, now=now, refused=frozenset(kept), confirmed=confirmed,
-                       refusal_records=kept) for row in rows())
+                       refusal_records=kept, refusals_why=why) for row in rows())
 
 
 def in_force(loaded, name: str, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> bool:
@@ -651,9 +658,9 @@ def in_force(loaded, name: str, environ, *, policy: Policy | None = None, now: _
     now = now_utc() if now is None else now
     if row.name not in LIVE_ROWS:
         return state(loaded, row, policy=policy, now=now).in_force
-    kept = refusals(environ)[0]
+    kept, why = refusals(environ)
     return state(loaded, row, policy=policy, now=now, refused=frozenset(kept), confirmed=confirmations(environ)[0],
-                 refusal_records=kept).in_force
+                 refusal_records=kept, refusals_why=why).in_force
 
 
 # ---- the words a person reads -------------------------------------------------------------------------------
@@ -727,7 +734,9 @@ def risks_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datet
     out = []
     for s in states(loaded, environ, policy=policy, now=now):
         row = settings.DECLARED[s.name]
-        refusal = f"; refused {kept[s.name].get('refused_at', '')}".rstrip() if s.refused else ""
+        when = (kept.get(s.name) or {}).get("refused_at")
+        refusal = ("" if not s.refused else f"; refused {when}" if isinstance(when, str) and when
+                   else "; refused, at a time that cannot be read")
         if s.name in LIVE_ROWS:
             confirmation = "kept, in force" if s.in_force else "none in force"
         else:
@@ -779,8 +788,9 @@ def accept(name: str, environ, *, out=None, err=None, now=None) -> int:
 
 
 def _accept_live(row, environ, *, out, err, now=None) -> int:
-    """Confirm a row of ``LIVE_ROWS``: only when the settings file sets it on, the policy file does not lock it and
-    its bound has not passed. The record (row, value, bound, time) is written under the one lock, and the lines
+    """Confirm a row of ``LIVE_ROWS``: only when the settings file sets it on, the policy file does not lock it, its
+    bound has not passed, the refusals file can be used and no refusal in it would hold against a confirmation made
+    now. The record (row, value, bound, time) is written under the one lock, and the lines
     printed name the row, what it allows, the file that keeps the record, the bound and the way to refuse it."""
     moment = now_utc() if now is None else now
     who = short(row.name)
@@ -800,7 +810,16 @@ def _accept_live(row, environ, *, out, err, now=None) -> int:
         print(f"Not turned on: the bound your settings file gives {who} passed at {_utc(until)}. Nothing changed.",
               file=err)
         return 1
-    record = {"sha256": _digest(row.name, found.value, until), "confirmed_at": moment.isoformat()}
+    kept, why = refusals(environ)
+    if why is not None:
+        print(f"Not turned on: {why}, so {who} stays off. Nothing changed.", file=err)
+        return 1
+    if _refused_since(kept.get(row.name), moment):
+        print(f"Not turned on: {_folder(environ) / REFUSALS} holds a refusal of {who} dated now or later, or at a "
+              f"time that cannot be read, so it stays off. {COMMAND} --refuse {who} dates the refusal now, and a "
+              f"later {COMMAND} --accept {who} confirms it. Nothing changed.", file=err)
+        return 1
+    record ={"sha256": _digest(row.name, found.value, until), "confirmed_at": moment.isoformat()}
     try:
         path = _keep_confirmation(environ, row.name, record)
     except OSError as exc:

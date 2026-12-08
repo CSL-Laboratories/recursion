@@ -7,6 +7,7 @@ Stand-in user managers only: no unit is started and no process but this test's t
 from __future__ import annotations
 
 import logging
+import os
 import random
 import socket
 import subprocess
@@ -698,6 +699,132 @@ class AStartInsideTheMakingOfItsUnitIsSeenByTheStop(_Folder):
 
     def test_a_start_still_making_its_unit_when_a_plugins_stop_bound_ends_is_named_and_ends_its_host(self):
         self.assert_named_then_ended(lambda units: units.stop('stand.in'))
+
+    def test_idle_stop_and_start_cycles_release_ended_sockets_without_close(self):
+        class ClosingFakeSystem(FakeSystem):
+            def __init__(self, test, **options):
+                super().__init__(test, **options)
+                self.threads = []
+
+            def start_piped(self, unit, argv, channel, **options):
+                assert len(self.started) < self.limit, f'too many hosts started: {self.started}'
+                self.started.append(unit)
+                end = channel.dup()
+                self.ends.append((unit, end))
+
+                def host():
+                    try:
+                        if self.hello:
+                            end.sendall(hc.encode(hs.HELLO))
+                        while end.recv(1 << 16):
+                            pass
+                    except OSError:
+                        pass
+                    finally:
+                        end.close()
+
+                thread = threading.Thread(target=host, daemon=True)
+                self.threads.append(thread)
+                thread.start()
+                return hs.StandInProcess()
+
+        system = ClosingFakeSystem(self, limit=6)
+        units = self.units(system)
+        stopped_hosts = []
+        baseline_fds = None
+        for cycle in range(5):
+            host = units.start('stand.in', *hs.package(hs.POLITE))
+            self.assertEqual(units.stop('stand.in'), [])
+            system.threads[-1].join(hs.JOIN_S)
+            self.assertFalse(system.threads[-1].is_alive())
+            stopped_hosts.append(host)
+            if cycle == 0:
+                baseline_fds = len(os.listdir('/proc/self/fd'))
+        self.assertEqual(len(units._ended), 0)
+        self.assertTrue(all(h._sock.fileno() == -1 for h in stopped_hosts))
+        self.assertEqual(len(os.listdir('/proc/self/fd')), baseline_fds)
+
+    def test_failed_launch_and_unsafe_state_path_leave_no_token_directories(self):
+        class FailingLaunchSystem(FakeSystem):
+            def start_piped(self, unit, argv, channel, **options):
+                raise OSError('launch failed')
+
+        units = self.units(FailingLaunchSystem(self))
+        with self.assertRaisesRegex(OSError, 'launch failed'):
+            units.start('stand.in', *hs.package(hs.POLITE))
+        hosts_dir = self.state / 'plugin-hosts'
+        self.assertEqual(sorted(hosts_dir.iterdir()) if hosts_dir.exists() else [], [])
+
+        unsafe_state = self.tmp / 'unsafe state'
+        unsafe_state.mkdir(mode=0o700)
+        unsafe_units = host_units.PluginHostUnits(
+            FakeSystem(self), unsafe_state, hs.StandInCore(), python='/stand-in/python',
+            call_deadline_s=5, start_deadline_s=5, stop_confirm_s=SHORT, stop_confirm_poll_s=POLL)
+        self.addCleanup(unsafe_units.close)
+        with self.assertRaises(host_units.HostUnavailable) as caught:
+            unsafe_units.start('stand.in', *hs.package(hs.POLITE))
+        self.assertEqual((caught.exception.reason, caught.exception.detail),
+                         ('not_started', 'state_path_not_unit_safe'))
+        unsafe_hosts_dir = unsafe_state / 'plugin-hosts'
+        self.assertFalse(unsafe_hosts_dir.exists())
+
+    def test_stop_and_close_confirm_or_report_unconfirmed_for_host_already_ending(self):
+        class PausedFirstConfirmSystem(FakeSystem):
+            def __init__(self, test, **options):
+                super().__init__(test, **options)
+                self.in_confirm = threading.Event()
+                self.release_confirm = threading.Event()
+                self._paused_once = False
+                self._gate_lock = threading.Lock()
+                test.addCleanup(self.release_confirm.set)
+
+            def unit_states(self, units, timeout_s):
+                pause = False
+                with self._gate_lock:
+                    if not self._paused_once:
+                        self._paused_once = True
+                        pause = True
+                if pause:
+                    self.in_confirm.set()
+                    self.release_confirm.wait(hs.CHILD_LIMIT_S)
+                return super().unit_states(units, timeout_s)
+
+        for action_name, action in (('close', lambda u: u.close()), ('stop', lambda u: u.stop('stand.in'))):
+            for mode, after_kill, after_stop, expected_life in (
+                ('ended', GONE, GONE, 'ended'),
+                ('unconfirmed', RESTARTING, RESTARTING, 'unconfirmed'),
+            ):
+                with self.subTest(action=action_name, mode=mode):
+                    system = PausedFirstConfirmSystem(self, after_kill=after_kill, after_stop=after_stop)
+                    units = host_units.PluginHostUnits(
+                        system, self.state, hs.StandInCore(), python='/stand-in/python',
+                        call_deadline_s=0.05, start_deadline_s=5, stop_confirm_s=SHORT, stop_confirm_poll_s=POLL)
+                    self.addCleanup(units.close)
+                    host = units.start('stand.in', *hs.package(hs.POLITE))
+                    thread, box = hs.in_thread(lambda u=units: u.call('stand.in', 'operator', {'command': 'x'}))
+                    self.assertTrue(system.in_confirm.wait(hs.CHILD_LIMIT_S))
+                    self.assertIsNone(units.unit_of('stand.in'))
+                    self.assertEqual(host.life, 'ending')
+                    if mode == 'unconfirmed':
+                        with self.assertLogs(host_units.log, logging.ERROR):
+                            named = action(units)
+                    else:
+                        named = action(units)
+                    self.assertEqual(named, [])
+                    shown = units.status()
+                    self.assertEqual(shown['plugins']['stand.in']['life'], expected_life)
+                    if mode == 'unconfirmed':
+                        self.assertIn(host.unit, units.unconfirmed)
+                        self.assertEqual(units.stops_unconfirmed.get('stand.in'), 1)
+                    else:
+                        self.assertEqual(units.unconfirmed, {})
+                    system.release_confirm.set()
+                    thread.join(hs.CHILD_LIMIT_S)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(box['error'].reason, 'timed_out')
+                    self.assertEqual(units.status()['plugins']['stand.in']['life'], expected_life)
+                    if mode == 'unconfirmed':
+                        self.assertEqual(units.stops_unconfirmed.get('stand.in'), 1)
 
 
 if __name__ == '__main__':

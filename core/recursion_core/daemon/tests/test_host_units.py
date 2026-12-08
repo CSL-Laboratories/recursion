@@ -184,8 +184,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             self.assertLess(time.monotonic() - began, 1.0)
             self.assertEqual((root / group.lstrip('/') / 'cgroup.kill').read_bytes(), b'1')
             host_end.setblocking(False)
-            with self.assertRaises(BlockingIOError):
-                host_end.recv(1)  # not a byte was written to the host: Stop is never a message
+            self.assertEqual(host_end.recv(1), b'')  # not a byte was written to the host: Stop is never a message
             process.kill.assert_not_called()
             with self.assertRaises(host_units.HostUnavailable) as caught:
                 units.call('stand.in', 'operator', {'command': 'ok'})

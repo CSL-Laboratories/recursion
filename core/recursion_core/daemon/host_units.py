@@ -298,49 +298,67 @@ class HostUnit:
         self._sock, self._process = sock, process
         self._buffer = b''
         self._at_end = False  # the end of the channel was read by a read that did not wait
+        self._io_lock = threading.Lock()
+        self._io_users = 0
+        self._close_wanted = False
 
     def send(self, message, deadline=None):
         self.send_frame(hc.encode(hc.check_message(message, receiver='host')), deadline)
 
     def send_frame(self, frame, deadline=None):
         """Write one frame. With no deadline, wait as long as the host takes to read it."""
-        if deadline is None:
-            self._sock.sendall(frame)
-            return
-        view = memoryview(frame)
-        while view:
-            if not _ready(self._sock, True, deadline):
-                raise TimeoutError('the host did not read its channel')
-            try:
-                view = view[self._sock.send(view, socket.MSG_DONTWAIT):]
-            except BlockingIOError:
-                continue
+        with self._io_lock:
+            if self._close_wanted:
+                raise BrokenPipeError('host channel closed')
+            self._io_users += 1
+        try:
+            if deadline is None:
+                self._sock.sendall(frame)
+                return
+            view = memoryview(frame)
+            while view:
+                if not _ready(self._sock, True, deadline):
+                    raise TimeoutError('the host did not read its channel')
+                try:
+                    view = view[self._sock.send(view, socket.MSG_DONTWAIT):]
+                except BlockingIOError:
+                    continue
+        finally:
+            self._io_done()
 
     def receive(self, deadline=None):
         """The next message from the host, or None at the end of the channel; TimeoutError past ``deadline``.
 
         Before it says the deadline has passed it reads, without waiting, what the host had already written: a
         frame that was on the channel in time is taken, never lost to the timeout."""
-        while True:
-            if len(self._buffer) >= HEADER.size:
-                (length,) = HEADER.unpack_from(self._buffer)
-                if length > hc.frame_limit('host'):
-                    raise hc.ChannelRefusal('message_invalid', 'frame_too_large')
-                if len(self._buffer) >= HEADER.size + length:
-                    body = self._buffer[HEADER.size:HEADER.size + length]
-                    self._buffer = self._buffer[HEADER.size + length:]
-                    return hc.decode(body, sender='host')
-            if self._at_end:
-                return self._end_of_channel()
-            if deadline is not None and not _ready(self._sock, False, deadline):
-                if not self._read_written():
-                    raise TimeoutError('the host did not answer')
-                continue
-            chunk = self._sock.recv(1 << 16)
-            if not chunk:
+        with self._io_lock:
+            if self._close_wanted:
                 self._at_end = True
                 return self._end_of_channel()
-            self._buffer += chunk
+            self._io_users += 1
+        try:
+            while True:
+                if len(self._buffer) >= HEADER.size:
+                    (length,) = HEADER.unpack_from(self._buffer)
+                    if length > hc.frame_limit('host'):
+                        raise hc.ChannelRefusal('message_invalid', 'frame_too_large')
+                    if len(self._buffer) >= HEADER.size + length:
+                        body = self._buffer[HEADER.size:HEADER.size + length]
+                        self._buffer = self._buffer[HEADER.size + length:]
+                        return hc.decode(body, sender='host')
+                if self._at_end:
+                    return self._end_of_channel()
+                if deadline is not None and not _ready(self._sock, False, deadline):
+                    if not self._read_written():
+                        raise TimeoutError('the host did not answer')
+                    continue
+                chunk = self._sock.recv(1 << 16)
+                if not chunk:
+                    self._at_end = True
+                    return self._end_of_channel()
+                self._buffer += chunk
+        finally:
+            self._io_done()
 
     def _end_of_channel(self):
         """None at the end of the channel; a frame cut short there is refused as ``frame_truncated``."""
@@ -398,11 +416,29 @@ class HostUnit:
         except OSError:
             pass
 
-    def close(self):
+    def _io_done(self):
+        close_now = False
+        with self._io_lock:
+            self._io_users -= 1
+            if self._io_users == 0 and self._close_wanted:
+                close_now = True
+        if close_now:
+            self._close_sock()
+
+    def _close_sock(self):
         try:
             self._sock.close()
         except OSError:
             pass
+
+    def close(self):
+        close_now = False
+        with self._io_lock:
+            self._close_wanted = True
+            if self._io_users == 0:
+                close_now = True
+        if close_now:
+            self._close_sock()
         if self._process.poll() is None:
             log.info('systemd-run for %s is still running after its unit was ended', self.unit)
 
@@ -442,6 +478,7 @@ class PluginHostUnits:
         self._waiting_starts = {}  # plugin id -> starts entered and not yet holding the turn: a call starts no host
         self._restarts = {}    # plugin id -> when each host a call started since the plugin's last start began
         self._ended = []       # HostUnits ended and not yet closed
+        self._ending = {}      # unit -> HostUnit whose teardown is in progress until confirmed
         self._ids = itertools.count(1)
         self._closed = False
         self.degraded = {}     # plugin id -> calls that ended with no answer since the last answer
@@ -574,8 +611,22 @@ class PluginHostUnits:
             self._stopped.add(plugin_id)
             host = self._units.pop(plugin_id, None)
             starting = self._starting.get(plugin_id)
+            ending = [item for item in self._ending.values() if item.plugin_id == plugin_id]
             making = self._watch(lambda making_id: making_id == plugin_id)
-        return self._end_all([host] if host is not None else [], [starting] if starting is not None else [], making)
+        named = self._end_all([host] if host is not None else [], [starting] if starting is not None else [],
+                              making, ending)
+        with self._lock:
+            turn = self._turns.get(plugin_id)
+        if turn is None or turn.acquire(blocking=False):
+            try:
+                with self._lock:
+                    to_close = [item for item in self._ended if item.plugin_id == plugin_id]
+                for item in to_close:
+                    self._discard(item)
+            finally:
+                if turn is not None:
+                    turn.release()
+        return named
 
     def close(self):
         """The daemon's own Stop: every host is ended by the system's kill, then proven ended as ``stop`` does. Each
@@ -593,8 +644,9 @@ class PluginHostUnits:
             hosts = list(self._units.values())
             self._units.clear()
             starting = list(self._starting.values())
+            ending = list(self._ending.values())
             making = self._watch(lambda making_id: True)
-        named = self._end_all(hosts, starting, making)
+        named = self._end_all(hosts, starting, making, ending)
         with self._lock:
             ended, self._ended = self._ended, []
         for host in ended:
@@ -625,6 +677,7 @@ class PluginHostUnits:
                 with self._lock:
                     host.life, host.stop_words = LIFE_ENDED, ''
                     self.unconfirmed.pop(host.unit, None)
+                    self._ending.pop(host.unit, None)
         with self._lock:
             plugins = {}
             for plugin_id in set(self._lives) | set(self.degraded) | set(self.stops_unconfirmed):
@@ -696,19 +749,33 @@ class PluginHostUnits:
                 raise HostUnavailable(plugin_id, STOPPED, 'the daemon is closing')
             self._making[making] = plugin_id  # from here a Stop that begins waits for this start, within its bound
         try:
-            folder = private_dir(self._state / 'plugin-hosts' / token)  # the host's empty working folder
-            if not _unit_path_ok(folder):
+            target = self._state / 'plugin-hosts' / token
+            if not _unit_path_ok(target):
                 raise HostUnavailable(plugin_id, NOT_STARTED, 'state_path_not_unit_safe')
-            ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            folder = private_dir(target)  # the host's empty working folder
+            if not _unit_path_ok(folder):
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
+                raise HostUnavailable(plugin_id, NOT_STARTED, 'state_path_not_unit_safe')
             try:
-                process = self._manager.start_piped(unit, host_argv(self._python, self._core_folder), theirs,
-                                                    properties=self._properties, working_directory=folder)
+                ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    process = self._manager.start_piped(unit, host_argv(self._python, self._core_folder), theirs,
+                                                        properties=self._properties, working_directory=folder)
+                except BaseException:
+                    ours.close()
+                    raise
+                finally:
+                    theirs.close()  # the daemon keeps no copy of the host's end
+                host = HostUnit(plugin_id, unit, ours, process, end)
             except BaseException:
-                ours.close()
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
                 raise
-            finally:
-                theirs.close()  # the daemon keeps no copy of the host's end
-            host = HostUnit(plugin_id, unit, ours, process, end)
         except BaseException:
             with self._lock:
                 del self._making[making]  # no host recorded: a name a Stop gave it stays, as nothing was proven
@@ -891,7 +958,7 @@ class PluginHostUnits:
             self._watched.setdefault(token, None)
         return tokens
 
-    def _end_all(self, hosts, starting, making=()):
+    def _end_all(self, hosts, starting, making=(), ending=()):
         """``stop`` and ``close``: kill every host first, then prove them ended together (``_confirm_all``). The
         control groups of the hosts still starting that the system had not yet shown are read in ONE read, after the
         running hosts are killed and within the same bound as the proof. Then the starts of ``making`` (inside the
@@ -928,6 +995,11 @@ class PluginHostUnits:
             for words in named:
                 log.error('%s', words)
             self._kill_starting(made, deadline, killed, proven_here=True)
+        seen = {host.unit for host in killed}
+        for host in ending:
+            if host.unit not in seen:
+                killed.append(host)
+                seen.add(host.unit)
         if killed:
             self._confirm_all(killed, deadline)
         return named
@@ -998,14 +1070,16 @@ class PluginHostUnits:
         ended."""
         if deadline is None:
             deadline = time.monotonic() + self._stop_confirm_s
-        pending, shown = list(hosts), {}
+        pending, shown = list({host.unit: host for host in hosts}.values()), {}
         while pending:
             states = self._unit_states([host.unit for host in pending], deadline)
             for host in list(pending):
                 state = shown[host.unit] = states[host.unit]
                 if unit_shows_ended(state):
                     with self._lock:
-                        host.life = LIFE_ENDED  # said only from what the system shows
+                        host.life, host.stop_words = LIFE_ENDED, ''  # said only from what the system shows
+                        self._ending.pop(host.unit, None)
+                        self.unconfirmed.pop(host.unit, None)
                     pending.remove(host)
             left = deadline - time.monotonic()
             if not pending or left <= 0:
@@ -1022,9 +1096,13 @@ class PluginHostUnits:
                      f'the system showed {_shown(shown[host.unit])}. The daemon then {did} ({host.unit}), and the system '
                      f'now shows {_shown(after)}. Do not trust this host until the status shows it ended')
             with self._lock:
+                if host.life == LIFE_ENDED:
+                    self._ending.pop(host.unit, None)
+                    continue
                 once = host.unit not in self.unconfirmed  # a Stop and the host's own start may both prove it
                 host.life, host.stop_words = UNCONFIRMED, words
                 self.unconfirmed[host.unit] = host
+                self._ending.pop(host.unit, None)
                 if once:
                     self.stops_unconfirmed[host.plugin_id] = self.stops_unconfirmed.get(host.plugin_id, 0) + 1
             log.error('plugin %s: %s', host.plugin_id, words)
@@ -1040,6 +1118,7 @@ class PluginHostUnits:
                 del self._units[host.plugin_id]
             if first:
                 self._ended.append(host)
+                self._ending[host.unit] = host
                 host.life = ENDING
         if not first:
             return False

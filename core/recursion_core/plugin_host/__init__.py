@@ -20,7 +20,7 @@ import os
 import re
 import sys
 import types
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from itertools import count
 from threading import get_ident
@@ -118,10 +118,14 @@ START_CODE = "\n".join((
     "folder = sys.argv[1] if len(sys.argv) > 1 else ''",
     "start = None",
     "failed = ''",
-    "if os.path.isabs(folder) and os.path.isdir(os.path.join(folder, 'recursion_core')):",
+    "if os.path.isabs(folder) and os.path.isfile(os.path.join(folder, 'recursion_core', '__init__.py')):",
     "    sys.path.insert(0, folder)",
     "    try:",
-    "        from recursion_core.plugin_host import start",
+    "        import recursion_core.plugin_host as _ph",
+    "        _pkg = os.path.realpath(os.path.join(folder, 'recursion_core')) + os.sep",
+    "        _mod = os.path.realpath(getattr(_ph, '__file__', '') or '')",
+    "        if _mod.startswith(_pkg):",
+    "            start = _ph.start",
     "    except BaseException as exc:",
     "        start = None",
     "        if not (isinstance(exc, ModuleNotFoundError) and exc.name in %r):"
@@ -196,12 +200,18 @@ def _found_after_restart():
     loses is every variable, and the variable that adds folders to the import path is PYTHONPATH (isolated
     mode reads none). So its import path is this one without PYTHONPATH's folders, the handed folder kept,
     and each finder on sys.meta_path is asked with that path, as the restarted image would ask it."""
-    taken = set()
+    taken = Counter()
     if not (sys.flags.isolated or sys.flags.ignore_environment):
-        taken = {os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry}
+        taken = Counter(os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry)
     if _handed_folder is not None:
-        taken.discard(os.path.abspath(_handed_folder))
-    path = [entry for entry in sys.path if os.path.abspath(entry) not in taken]
+        taken.pop(os.path.abspath(_handed_folder), None)
+    path = []
+    for entry in sys.path:
+        key = os.path.abspath(entry)
+        if taken[key] > 0:
+            taken[key] -= 1
+            continue
+        path.append(entry)
     own = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     saved = sys.path[:]
     sys.path[:] = path

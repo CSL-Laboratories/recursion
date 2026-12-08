@@ -16,7 +16,10 @@ import json
 import logging
 import os
 from pathlib import Path
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import shutil
 import socket
 import subprocess
@@ -438,6 +441,60 @@ class TheHostsOwnRestart(_Folder):
         self.assertEqual(status, plugin_host.EXIT_FOLDER_REFUSED, errors)
         self.assertTrue(frames[1]['detail'].startswith('core_folder_not_usable: '), frames)
         self.assertTrue(frames[1]['detail'].endswith(repr(str(folder))), frames)
+
+    def test_module_run_from_core_with_pythonpath_dot_restarts_cleanly(self):
+        done = subprocess.run(
+            [sys.executable, '-B', '-m', 'recursion_core.plugin_host'],
+            input=hc.encode(HELLO) + hc.encode(BYE),
+            capture_output=True,
+            cwd=self.core_folder,
+            env={'PYTHONPATH': '.'},
+            timeout=CHILD_LIMIT_S,
+        )
+        frames = read_frames(done.stdout)
+        self.assertEqual(done.returncode, 0, (frames, done.stderr))
+        self.assertEqual(frames, [HELLO], (frames, done.stderr))
+        self.assertEqual(done.stderr, b'')
+
+        # A genuinely PYTHONPATH-only directory outside cwd still refuses before restart.
+        status, ref_frames, ref_err = self.child(
+            [sys.executable, '-B', '-m', 'recursion_core.plugin_host'],
+            env={'PYTHONPATH': str(self.core_folder)},
+            stdin=hc.encode(HELLO) + hc.encode(BYE),
+        )
+        self.assertEqual(status, plugin_host.EXIT_RESTART_FAILED, ref_err)
+        self.assertEqual(ref_frames[1]['code'], 'host_start_refused')
+        self.assertTrue(ref_frames[1]['detail'].startswith('restart_failed: '), ref_frames)
+
+    def test_empty_or_redirected_recursion_core_folder_does_not_fall_back_to_sys_path(self):
+        ns_folder = self.tmp / 'ns_only'
+        (ns_folder / 'recursion_core').mkdir(parents=True)
+        redir_folder = self.tmp / 'redirected'
+        (redir_folder / 'recursion_core').mkdir(parents=True)
+        (redir_folder / 'recursion_core' / '__init__.py').write_text(
+            f'__path__ = [{str(self.core_folder / "recursion_core")!r}]\n'
+        )
+        harness = (
+            'import sys\n'
+            'fallback = sys.argv.pop(2)\n'
+            'code = sys.argv.pop(2)\n'
+            'sys.path.append(fallback)\n'
+            'exec(compile(code, "<start>", "exec"), {})\n'
+        )
+        for label, bad_folder in (('namespace_dir', ns_folder), ('redirected_pkg', redir_folder)):
+            with self.subTest(case=label):
+                status, frames, errors = self.child(
+                    [sys.executable, '-I', '-B', '-c', harness, str(bad_folder),
+                     str(self.core_folder), plugin_host.START_CODE],
+                    env={},
+                    stdin=hc.encode(HELLO) + hc.encode(BYE),
+                )
+                self.assertEqual(status, plugin_host.EXIT_FOLDER_REFUSED, (label, frames, errors))
+                self.assertEqual(len(frames), 2, (label, frames, errors))
+                self.assertEqual(frames[0], HELLO)
+                self.assertEqual(frames[1]['code'], 'host_start_refused')
+                self.assertTrue(frames[1]['detail'].startswith('core_folder_not_usable: '), frames)
+                self.assertTrue(frames[1]['detail'].endswith(repr(str(bad_folder))), frames)
 
     def test_a_channel_left_close_on_exec_survives_the_restart(self):
         # The starter leaves descriptors 0 and 1 close-on-exec; the environment is not clean, so the host restarts.

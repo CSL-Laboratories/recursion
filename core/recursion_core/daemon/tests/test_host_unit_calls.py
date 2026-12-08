@@ -302,8 +302,8 @@ class ACallTheChannelRefusesFailsAlone(_Units):
         answer = units.call('stand.in', 'operator', {'command': 'x'})
         self.assertEqual((answer['type'], answer['value']), ('result', 1))
         refusals = [m for m in hosts.seen[0] if m['type'] == 'refusal']
-        self.assertEqual([(m['id'], m['code']) for m in refusals], [(1, 'message_invalid')])
-        self.assertIn('frame_too_large', refusals[0]['detail'])
+        self.assertEqual([(m['id'], m['code']) for m in refusals], [(1, 'call_failed')])
+        self.assertIn('MAX_FRAME_BYTES', refusals[0]['detail'])
         self.assertEqual(units.degraded, {})
         self.assertEqual(len(hosts.started), 1)
 

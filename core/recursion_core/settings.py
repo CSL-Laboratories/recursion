@@ -113,9 +113,27 @@ SETTINGS: tuple[Setting, ...] = (
             "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
             "them.", floor=0),
     Setting("daemon.stop_reserved_silent_ms", int, 2000,
-            "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent "
-            "its whole Stop in this long is closed, so connections that send nothing hold one only this long; "
-            "at least 1.", floor=1),
+            "Milliseconds every connection to the daemon has to send its whole first request; one that has not "
+            "sent it in this long is closed. Until that request is read a connection holds no connection slot "
+            "and no connection kept for Stop.", floor=1, ceiling=30000),
+    Setting("daemon.control_idle_ms", int, 30000,
+            "Milliseconds a connection may stay silent between an answer and its next whole request before it is "
+            "closed.", floor=100, ceiling=600000),
+    Setting("daemon.control_reading_frame_bytes", int, 65536,
+            "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection "
+            "whose first request is announced larger is read on an ordinary connection slot, or answered busy when "
+            "none is free.", floor=4096, ceiling=1048576),
+    Setting("daemon.control_reading_max", int, 512,
+            "How many connections that have not yet sent their whole first request the daemon reads at once; "
+            "when one more comes, the oldest such connection of the process that holds the most of them is "
+            "closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open "
+            "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536),
+    Setting("daemon.control_listen_backlog", int, 4096,
+            "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the "
+            "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535),
+    Setting("tui.close_stop_wait_ms", int, 2000,
+            "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
+            floor=0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

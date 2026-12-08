@@ -527,9 +527,9 @@ SILENT_ROUNDS = 60                      # the most times one silent connection c
 
 
 class SilentConnectionsHoldAStopConnectionOnlyAsLongAsTheRowSays(_Socket):
-    """Local connections that send nothing take every connection kept for Stop; the socket cuts each after
-    ``daemon.stop_reserved_silent_ms`` and they come back. A local Stop sent again while it is answered busy is
-    served within ``SILENT_BOUND_S`` of its first try, while they still come and go."""
+    """Local connections that send nothing hold no connection kept for Stop; the socket cuts each after
+    ``daemon.stop_reserved_silent_ms`` and they come back. A local Stop is served on its first try, within
+    ``SILENT_BOUND_S``, while they still come and go."""
 
     def test_the_row_is_read_with_its_default(self):
         loaded = self.rows()
@@ -584,7 +584,7 @@ class SilentConnectionsHoldAStopConnectionOnlyAsLongAsTheRowSays(_Socket):
                 first = first or exc
                 time.sleep(TRY_EVERY_S)
         took = time.monotonic() - began
-        self.assertIsNotNone(first, "the silent connections did not hold every connection kept for Stop")
+        self.assertIsNone(first, "a silent connection held a connection kept for Stop")
         self.assertEqual({"ok": True, "result": {"code": "stopped"}, "id": "qlocal"}, reply)
         self.assertLess(took, SILENT_BOUND_S, f"the local Stop was served after {took:.2f} s")
         deadline = time.monotonic() + SETTLE_S

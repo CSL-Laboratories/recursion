@@ -651,11 +651,37 @@ def _unknown_rows(names, text, step):
     return [_body("unknown", text, step, name) for name in names]
 
 
+_PLUGIN_ENVELOPE_FILES = ("manifest.json", "plugin.py", "manifest.sig")
+
+
+def _contains_denied_file(source):
+    """True when ``source`` or any item inside it is denied (including hard links).
+
+    Does not follow symlinks and opens no files.
+    """
+
+    if _denied(source):
+        return True
+    for name in _PLUGIN_ENVELOPE_FILES:
+        if _denied(os.path.join(source, name)):
+            return True
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        for item in dirnames:
+            if _denied(os.path.join(dirpath, item)):
+                return True
+        for item in filenames:
+            if _denied(os.path.join(dirpath, item)):
+                return True
+    return False
+
+
 def _peek_plugin(source, plugins, parse_manifest, refused):
     """Plugin id and version from the manifest bytes, or the directory name. No code runs."""
 
     name = os.path.basename(source)
     try:
+        if _denied(source) or _denied(os.path.join(source, "manifest.json")):
+            return name, "unknown"
         if plugins.plugin_directory_verdict(source) is not None:
             return name, "unknown"
         raw = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)
@@ -674,11 +700,19 @@ def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id, labels
             raise refusal
         if _denied(source):
             return _body("unknown", "the plugin directory is not read", None, name)
+        if _contains_denied_file(source):
+            return _body("unknown", "a plugin file is not read", None, name)
         directory = plugins._read_owned(Path(source), plugins.OPEN_DIRECTORY)
+        if _denied(os.path.join(source, "manifest.json")):
+            return _body("unknown", "a plugin file is not read", None, name)
         manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES, within=directory)
+        if _denied(os.path.join(source, "plugin.py")):
+            return _body("unknown", "a plugin file is not read", None, name)
         artifact = plugins._read_owned(
             Path(source) / "plugin.py", plugins.MAX_ARTIFACT_BYTES, missing_ok=True, within=directory,
         )
+        if _denied(os.path.join(source, "manifest.sig")):
+            return _body("unknown", "a plugin file is not read", None, name)
         signature = plugins._read_owned(Path(source) / "manifest.sig", 4096, missing_ok=True, within=directory)
         signature = None if signature is None else signature.decode("ascii", "replace").strip()
         registry_label = labels.get(hashlib.sha256(manifest).hexdigest())
@@ -793,6 +827,8 @@ def _probe_plugins():
                 plugin_id,
             ))
         return rows
+    if _denied(os.path.join(folder, "install.json")):
+        return _unknown_rows(names, "the install configuration is not read", None)
     try:
         install = plugins.read_install(folder)
     except plugins.PluginRefused as exc:

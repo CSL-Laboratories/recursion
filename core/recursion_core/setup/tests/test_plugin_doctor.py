@@ -1423,5 +1423,151 @@ class PluginDoctorTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(live_db))
 
 
+    def _write_credentials(self):
+        claude_dir = os.path.join(self.home, ".claude")
+        if not os.path.isdir(claude_dir):
+            _mkdir(claude_dir)
+        cred = os.path.join(claude_dir, ".credentials.json")
+        with open(cred, "wb") as handle:
+            handle.write(b'{"token": "CANARY-CRED-HARDLINK-9f3a2c1b"}\n')
+        os.chmod(cred, 0o600)
+        return cred
+
+    def _assert_no_denied_open(self, opened, cred_path, base_dirs):
+        from recursion_core.setup import deny
+
+        cred_st = os.stat(cred_path)
+        cred_id = (cred_st.st_dev, cred_st.st_ino)
+        for raw in opened:
+            if isinstance(raw, int):
+                continue
+            self.assertFalse(deny.is_denied(raw, self.home), f"opened denied path directly: {raw!r}")
+            try:
+                text = os.fsdecode(raw)
+            except (TypeError, ValueError):
+                continue
+            candidates = [text] if os.path.isabs(text) else [os.path.join(base, text) for base in base_dirs]
+            for cand in candidates:
+                try:
+                    st = os.stat(cand)
+                except OSError:
+                    continue
+                if (st.st_dev, st.st_ino) == cred_id:
+                    self.fail(f"opened hard-linked denied file via {raw!r} (resolved {cand!r})")
+
+    def _fresh_single_plugin(self, *, v1_helper_bytes=None):
+        import shutil
+        from recursion_core.plugin_security import canonical
+        from recursion_core.plugin_security.manifest import ENTRY_FILE, MANIFEST_SCHEMA_V1
+
+        config = Path(self.config_home) / "recursion"
+        if config.exists():
+            shutil.rmtree(config)
+        key = None
+        if backend_available():
+            from recursion_core.plugin_security.tests.support import Key
+
+            key = Key()
+        trusted = {"dev": key.public} if key is not None else {}
+        grants = [fx.grant_for(self.source, key=key, plugin_id="fixture.hardlink", permissions=("read",))]
+        plugins_dir = fx.write_install(config, trusted=trusted, grants=grants)
+        plugin_dir = plugins_dir / "fixture.hardlink"
+        if v1_helper_bytes is not None:
+            dev_key = key.public if key is not None else fx.FAKE_DEVELOPER_KEY
+            manifest = canonical({
+                "schema": MANIFEST_SCHEMA_V1,
+                "plugin_id": "fixture.hardlink",
+                "version": "1.0.0",
+                "artifact_sha256": hashlib.sha256(self.source).hexdigest(),
+                "dependency_lock_sha256": None,
+                "install_scripts": [],
+                "developer_key": dev_key,
+                "permissions": ["read"],
+                "network_destinations": [],
+                "credential_refs": [],
+                "runtime": "python-inprocess/1",
+                "interface": "csl-plugin-api/1",
+                "files": {
+                    ENTRY_FILE: hashlib.sha256(self.source).hexdigest(),
+                    "helper.py": hashlib.sha256(v1_helper_bytes).hexdigest(),
+                },
+            })
+            sig = key.sign(manifest) if key is not None else ("ab" * 64)
+            fx.write_plugin(plugin_dir, self.source, manifest=manifest, signature=sig)
+            helper = plugin_dir / "helper.py"
+            helper.write_bytes(v1_helper_bytes)
+            os.chmod(helper, 0o600)
+        else:
+            sig = "from key" if key is not None else ("ab" * 64)
+            fx.write_plugin(plugin_dir, self.source, key=key, plugin_id="fixture.hardlink",
+                            permissions=("read",), signature=sig)
+        return plugins_dir, plugin_dir, key
+
+    def test_hard_linked_denied_plugin_files_are_never_opened(self):
+        if _WINDOWS_HOST or not hasattr(os, "geteuid"):
+            self.skipTest(_LINUX_ONLY)
+        import recursion_core.plugin_security.manifest as manifest_mod
+        import recursion_core.plugin_security.signing as signing_mod
+        from recursion_core.setup import deny
+        from recursion_core.setup.tests import test_doctor
+
+        cred = self._write_credentials()
+        cred_bytes = Path(cred).read_bytes()
+        self.assertTrue(deny.is_denied(cred, self.home))
+        test_doctor._watch_opens()
+
+        cases = [
+            ("manifest.json (normal)", "manifest.json", False, False),
+            ("manifest.json (peek without backend)", "manifest.json", True, False),
+            ("plugin.py", "plugin.py", False, False),
+            ("manifest.sig", "manifest.sig", False, False),
+            ("helper.py (listed package file)", "helper.py", False, True),
+            ("install.json", "install.json", False, False),
+        ]
+        for label, rel, peek_mode, is_v1_helper in cases:
+            with self.subTest(label):
+                plugins_dir, plugin_dir, key = self._fresh_single_plugin(
+                    v1_helper_bytes=cred_bytes if is_v1_helper else None,
+                )
+                target = (plugins_dir / rel) if rel == "install.json" else (plugin_dir / rel)
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.link(cred, target)
+                self.assertTrue(deny.is_denied(str(target), self.home))
+
+                before = len(test_doctor._OPENED)
+                with contextlib.ExitStack() as stack:
+                    if peek_mode:
+                        stack.enter_context(mock.patch.object(signing_mod, "backend_available", return_value=False))
+                    elif key is None:
+                        stack.enter_context(mock.patch.object(signing_mod, "backend_available", return_value=True))
+                        if is_v1_helper:
+                            stack.enter_context(mock.patch.object(
+                                manifest_mod.TrustStore,
+                                "classify",
+                                return_value=("signed", "ed25519:" + "0" * 32, "signature_valid_trusted_key"),
+                            ))
+                    report = _doctor_json(self.env())
+                opened = list(test_doctor._OPENED[before:])
+
+                self._assert_no_denied_open(opened, cred, (str(plugin_dir), str(plugins_dir)))
+                self.assertNotIn("CANARY-CRED-HARDLINK-9f3a2c1b", json.dumps(report))
+                self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+                installed = _rows(report, "plugin.installed")
+                self.assertEqual(len(installed), 1, installed)
+                row = installed[0]
+                self.assertNotEqual(row["state"], "ok", row)
+                if peek_mode:
+                    self.assertEqual(row["state"], "fail", row)
+                    self.assertEqual(row["subject"], "fixture.hardlink", row)
+                    self.assertIn("version unknown", row["detail"])
+                elif rel == "install.json":
+                    self.assertEqual(row["state"], "unknown", row)
+                    self.assertEqual(row["detail"], "the install configuration is not read", row)
+                else:
+                    self.assertEqual(row["state"], "unknown", row)
+                    self.assertEqual(row["detail"], "a plugin file is not read", row)
+
 if __name__ == "__main__":
     unittest.main()

@@ -230,7 +230,7 @@ def _model_blocked(parsed: dict, model: str) -> bool:
     """
 
     others = value_rule.model_others(parsed, model)
-    return value_rule.model_value(model, others) == value_rule.WITHHELD
+    return not value_rule.model_allowed(model, others)
 
 
 def _tainted(text: str, secrets: set) -> bool:

@@ -33,6 +33,7 @@ _CANARIES = (
     _CANARY_AUTH, _CANARY_CRED, _CANARY_ENV, _CANARY_HDR, _CANARY_CMD, _CANARY_HOOK, _CANARY_SEALED,
 )
 _OPENED: list = []
+_LISTED: list = []
 _HOOKED = False
 
 
@@ -40,6 +41,11 @@ def _remember_open(event, args):
     if event == "open" and args:
         try:
             _OPENED.append(args[0])
+        except Exception:
+            return
+    elif event in ("os.listdir", "os.scandir"):
+        try:
+            _LISTED.append((event, args[0] if args else None))
         except Exception:
             return
 
@@ -200,9 +206,74 @@ def _under_home(opened, home: str) -> list:
     return rows
 
 
-def _off_posix() -> bool:
-    # The simulated-Windows step takes O_NOFOLLOW away (and says win32): the gate and the entry point refuse.
-    return not hasattr(os, "O_NOFOLLOW")
+def _off_linux() -> bool:
+    # Off Linux (macOS or Windows, including simulated Windows), the entry point refuses platform_unsupported.
+    return not sys.platform.startswith("linux") or not hasattr(os, "O_NOFOLLOW")
+
+
+def _no_gate() -> bool:
+    # Where POSIX open_guard flags are absent (Windows / simulated Windows), the shared gate refuses.
+    return (
+        not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_DIRECTORY")
+        or not hasattr(os, "O_NONBLOCK")
+        or not hasattr(os, "geteuid")
+        or os.open not in os.supports_dir_fd
+    )
+
+
+def _path_components(path: str) -> list[str]:
+    real = os.path.realpath(path)
+    parts = []
+    cur = real
+    while True:
+        head, tail = os.path.split(cur)
+        if tail:
+            parts.append(tail)
+        if head == cur:
+            if head:
+                parts.append(head)
+            break
+        cur = head
+    parts.reverse()
+    return parts
+
+
+def _import_roots(exclude_root: str) -> tuple[str, ...]:
+    real_exclude = os.path.realpath(exclude_root)
+    roots = []
+    candidates = list(sys.path) + [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]
+    for candidate in candidates:
+        if not candidate:
+            continue
+        resolved = os.path.realpath(candidate)
+        if resolved == os.sep or resolved == real_exclude:
+            continue
+        if real_exclude.startswith(resolved + os.sep):
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_import_path(raw, import_roots: tuple[str, ...], root: str) -> bool:
+    if isinstance(raw, bytes):
+        try:
+            shown = os.fsdecode(raw)
+        except Exception:
+            return False
+    elif isinstance(raw, str):
+        shown = raw
+    else:
+        return False
+    if not os.path.isabs(shown) or shown == os.sep:
+        return False
+    real_root = os.path.realpath(root)
+    if shown == root or shown.startswith(root + os.sep):
+        return False
+    if shown == real_root or shown.startswith(real_root + os.sep):
+        return False
+    return any(shown == base or shown.startswith(base + os.sep) for base in import_roots)
 
 
 def _leaves(opened) -> list:
@@ -251,12 +322,14 @@ class ImportDryRunTests(unittest.TestCase):
     def _cli(self, argv):
         _watch_opens()
         before = len(_OPENED)
+        before_listed = len(_LISTED)
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.dict(os.environ, self._environ(), clear=False), \
                 mock.patch("subprocess.run", side_effect=AssertionError("import starts no child")), \
                 mock.patch("os.execv", side_effect=AssertionError("import starts no child")):
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = entry.main(list(argv))
+        self._last_listed = _LISTED[before_listed:]
         return code, out.getvalue(), err.getvalue(), _OPENED[before:]
 
     def _assert_silent(self, before_hash, out, err, opened):
@@ -286,7 +359,7 @@ class ImportDryRunTests(unittest.TestCase):
                         self.assertNotIn(canary, text, path)
 
     def test_dry_run_prints_a_proposal_and_writes_nothing(self):
-        if _off_posix():
+        if _off_linux():
             # Simulated Windows: the entry point refuses before any read.
             for source in ("codex", "claude", "cursor"):
                 with self.subTest(source=source):
@@ -329,10 +402,30 @@ class ImportDryRunTests(unittest.TestCase):
                 else:
                     self.assertEqual(proposal["folders"], [{"path": folder, "trust": "user_choice"}])
                 home_opens = _under_home(opened, self.home)
-                # The shared gate (merged from #533) walks to the file by directory descriptors and
-                # opens it by its leaf name: no absolute path under the home, the leaf once.
+                # The shared gate walks to the file by directory descriptors and opens it by its
+                # leaf name: no absolute path under the home, only components of the selected
+                # settings file's real path, the leaf once, and zero directory listings outside
+                # module imports.
                 self.assertEqual(home_opens, [], home_opens)
-                self.assertEqual(_leaves(opened).count(os.path.basename(settings_path)), 1)
+                allowed = _path_components(settings_path)
+                leaf = allowed[-1]
+                allowed_set = set(allowed)
+                import_roots = _import_roots(self.root)
+                relevant_opens = [
+                    os.fsdecode(raw) if isinstance(raw, bytes) else raw
+                    for raw in opened
+                    if not _is_import_path(raw, import_roots, self.root)
+                ]
+                for item in relevant_opens:
+                    self.assertIsInstance(item, str, relevant_opens)
+                    self.assertIn(item, allowed_set, relevant_opens)
+                self.assertEqual(relevant_opens.count(leaf), 1, relevant_opens)
+                relevant_listed = [
+                    (ev, os.fsdecode(raw) if isinstance(raw, bytes) else raw)
+                    for ev, raw in self._last_listed
+                    if not _is_import_path(raw, import_roots, self.root)
+                ]
+                self.assertEqual(relevant_listed, [], relevant_listed)
                 self._assert_silent(before, out, err, opened)
                 self.assertFalse(os.path.exists(os.path.join(self.config, "recursion", "routing.json")))
                 self.assertFalse(os.path.exists(os.path.join(self.state, "recursion")))
@@ -352,7 +445,7 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertEqual(first["proposal"]["folder_trust"], "user_choice")
 
     def test_without_dry_run_and_with_apply_write_nothing(self):
-        if _off_posix():
+        if _off_linux():
             self._assert_cli_refused(["import", "--from", "codex"])
             self._assert_cli_refused(["import", "--from", "codex", "--apply"])
             return
@@ -372,7 +465,7 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.config, "recursion", "routing.json")))
 
     def test_a_bad_source_or_a_relative_home_writes_nothing(self):
-        if _off_posix():
+        if _off_linux():
             self._assert_cli_refused(["import", "--from", "git", "--dry-run"])
             return
         before = _tree_hash(self.root)
@@ -427,6 +520,7 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.assertEqual(_tree_hash(self.root), before)
 
+    @unittest.skipUnless(not _off_linux(), "symlink link-guard tests require Linux")
     def test_a_symlink_or_hard_link_to_a_sign_in_store_is_not_opened(self):
         module = _proposal_module()
         auth = os.path.join(self.home, ".codex", "auth.json")
@@ -460,7 +554,7 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertEqual(_tree_hash(self.root), before)
 
     def test_a_mode_000_settings_file_is_not_opened(self):
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(os.path.join(self.home, ".codex", "config.toml"))
             return
         module = _proposal_module()
@@ -554,6 +648,7 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertFalse(any(path.endswith("cred.json") for path in shown), "denied file was opened")
         self.assertEqual(_tree_hash(self.root), before)
 
+    @unittest.skipUnless(not _off_linux(), "symlink link-guard tests require Linux")
     def test_a_hard_link_into_a_denied_directory_behind_a_symlink_is_not_opened(self):
         # Witness import-hardlink-denied-dir with the denied directory itself a symlink.
         store = os.path.join(self.root, "store")
@@ -656,7 +751,7 @@ class ImportDryRunTests(unittest.TestCase):
         self._assert_model_dropped(text)
 
     def test_a_value_shorter_than_four_characters_does_not_drop_the_model(self):
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(os.path.join(self.home, ".claude", "settings.json"))
             return
         self._replace_settings({"model": "abc-tool", "note": "abc"})
@@ -702,6 +797,9 @@ class ImportDryRunTests(unittest.TestCase):
         return json.loads(text)["proposal"], text, _OPENED[mark:]
 
     def test_a_model_with_a_credential_prefix_is_dropped(self):
+        if _no_gate():
+            self._assert_gate_refused(os.path.join(self.home, ".claude", "settings.json"))
+            return
         from recursion_core.setup import value_rule
 
         for prefix in value_rule.CREDENTIAL_PREFIXES:
@@ -714,6 +812,9 @@ class ImportDryRunTests(unittest.TestCase):
                 self.assertIs(marker in text, False, "a key-shaped model was copied")
 
     def test_a_model_holding_a_random_run_is_dropped(self):
+        if _no_gate():
+            self._assert_gate_refused(os.path.join(self.home, ".claude", "settings.json"))
+            return
         marker = _key_shape("") + "-" + _random_run(24)
         self._replace_settings({"model": marker})
         code, text, _opened = self._claude()
@@ -722,6 +823,9 @@ class ImportDryRunTests(unittest.TestCase):
         self.assertIs(marker in text, False, "a random-run model was copied")
 
     def test_a_model_with_a_key_inside_a_url_path_is_dropped(self):
+        if _no_gate():
+            self._assert_gate_refused(os.path.join(self.home, ".claude", "settings.json"))
+            return
         marker = "https://models.example/v1/" + _key_shape("sk-") + "keyinsidetheurlpath"
         self._replace_settings({"model": marker})
         code, text, _opened = self._claude()
@@ -731,7 +835,7 @@ class ImportDryRunTests(unittest.TestCase):
 
     def test_harmless_models_are_still_shown(self):
         path = os.path.join(self.home, ".claude", "settings.json")
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(path)
             return
         for model in ("gpt-5-codex", "claude-sonnet-4-5-20250929", "o3-mini",
@@ -741,10 +845,23 @@ class ImportDryRunTests(unittest.TestCase):
                 proposal, _text, _opened = self._proposal("claude")
                 self.assertEqual(proposal.get("model"), model)
 
+    def test_a_literal_withheld_model_name_is_kept_when_not_shared_and_dropped_when_shared(self):
+        path = self._replace_settings({"model": "withheld"})
+        if _no_gate():
+            self._assert_gate_refused(path)
+            return
+        proposal, _text, _opened = self._proposal("claude")
+        self.assertEqual(proposal.get("model"), "withheld")
+
+        self._replace_settings({"model": "withheld", "env": {"TOKEN": "withheld"}})
+        code, text, _opened = self._claude()
+        self.assertEqual(code, 0)
+        self._assert_model_dropped(text)
+
     def test_a_codex_profile_that_repeats_the_model_still_shows_it(self):
         path = os.path.join(self.home, ".codex", "config.toml")
         _write(path, 'model = "gpt-5-codex"\n\n[profiles.fast]\nmodel = "gpt-5-codex"\n', 0o600)
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(path)
             return
         proposal, _text, _opened = self._proposal("codex")
@@ -755,7 +872,7 @@ class ImportDryRunTests(unittest.TestCase):
         random_path = "/work/" + _random_run(24)
         plain = "/work/plain-app"
         path = self._replace_settings({"projects": {prefixed: {}, random_path: {}, plain: {}}})
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(path)
             return
         proposal, text, _opened = self._proposal("claude")
@@ -772,7 +889,7 @@ class ImportDryRunTests(unittest.TestCase):
 
     def test_a_foreign_owned_settings_file_proposes_nothing(self):
         path = os.path.join(self.home, ".codex", "config.toml")
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(path)
             return
         uid = os.geteuid()
@@ -782,7 +899,7 @@ class ImportDryRunTests(unittest.TestCase):
     def test_a_group_or_world_writable_settings_file_proposes_nothing(self):
         path = os.path.join(self.home, ".codex", "config.toml")
         self.addCleanup(os.chmod, path, 0o600)
-        if _off_posix():
+        if _no_gate():
             self._assert_gate_refused(path)
             return
         for mode in (0o620, 0o602, 0o660, 0o666):

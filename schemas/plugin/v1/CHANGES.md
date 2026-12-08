@@ -4,6 +4,17 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `host.v1.json` is `1.0-draft.4` (2026-11-26)
+
+Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at
+the end that took it; after it the end answers each later message with one refusal, drops a refusal
+unanswered and sends nothing of its own, so two ended ends fall silent. A reader of the daemon's frames up to the load's size hands every body to the decoding that
+holds 1 MiB for every type but `load`. The host's side refuses a load whose decoded manifest or file is
+over its size with `load_too_large` and the daemon's words. `call_failed` also answers a value whose own
+code raised while it was written, a result that would not fit one frame and, at the daemon, a core
+answer that would not fit one frame. What it breaks: nothing of a message's form; a host that took an
+oversized load now refuses it; a peer that sends a refusal after a bye gets no answer to it.
+
 ## `host.v1.json` is `1.0-draft.3` (2026-11-24)
 
 The root of the file now applies its seven message forms (`oneOf` over `$defs`): before, an outside
@@ -61,6 +72,34 @@ not a developer key ID binds nothing and is refused where a grant is read. A sig
 is refused `package_file_missing` when a file listed in the manifest is absent. The refusal names
 the first missing path in manifest path order. When the package folder itself is missing, is a
 symbolic link or is not a folder, the refusal says that instead.
+
+On a signed version 1 load from a package folder, every listed file is then read before any plugin
+code runs. A listed file, or a folder on its path, that is not the daemon user's alone is refused
+`package_file_untrusted`; a listed file whose SHA-256 is not the manifest's is refused
+`package_file_digest_mismatch`; any other name in the package folder or in a folder on a listed
+path, except `manifest.json` and `manifest.sig` at the top, is refused `package_file_unlisted`. Each
+refusal names the path. A missing file is still named first. What it breaks: a signed version 1
+package with a changed or an extra file (a `__pycache__` folder included), or with a file a group or
+other users can write, loaded before as signed and is refused now. No schema changed, and an
+unsigned package is held to nothing new.
+
+Such a load is also refused `package_compiled_file_prefix` when, at the moment of the check, the
+interpreter keeps its compiled files outside the package (`PYTHONPYCACHEPREFIX`, `-X pycache_prefix`
+or a value set in the process, read from `sys.pycache_prefix` once per load, after the package
+checks), because Python would import a compiled file from that prefix in place of a checked listed
+file. The refusal names the prefix and says to start the daemon without it. What it breaks: a
+daemon started with such a prefix loads no signed package from a folder until it is started without
+it.
+
+What the checks do not cover (`README.md`): a listed file changed after the check, which only a
+writer with the daemon user's own rights can do; a module of the same name that Python finds before
+the listed file (one the daemon's process already holds, one built into or frozen in the
+interpreter, or one earlier on the import path than the package folder); and code already running
+in the daemon's process (the daemon's own start, a site file of the interpreter, or a plugin loaded
+earlier, signed or not and with no grant), which can install a finder or import hook, or set a
+compiled-file prefix after the loader has looked at it, so that Python hands the plugin other code
+for a listed module's name. That code runs under the plugin's signed name and grants, and the
+plugin's record still says every listed file was checked.
 
 ## `manifest.v1.json` is `1.0-draft.2` (2026-11-18)
 

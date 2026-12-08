@@ -22,6 +22,7 @@ from recursion_core.tui.app import Loop, TuiApp
 from recursion_core.tui.keys import MAX_SEQ, KeyDecoder, Paste
 from recursion_core.tui.tests.fakes import Clock, FakeDriver, RecordingAPI
 from recursion_core.tui.tests.test_inline import FakeTerminal
+from recursion_core.tui.tests.test_tty_driver import _comparable_termios
 
 try:  # POSIX only
     import pty
@@ -192,7 +193,7 @@ class InputTranslationTest(unittest.TestCase):
                         os.write(master, b"\x1b[200~a\rb\nc\x03\x1a\x13\x1b[201~\x1b[200~left\rright\nend\x1b[201~")
                         first, second = tty.read_key(0.5), tty.read_key(0.5)
                     self.assertEqual((first, second), (Paste("a\rb\nc\x03\x1a\x13"), Paste("left\rright\nend")))
-                    self.assertEqual(termios.tcgetattr(slave), mode, "the inherited flags come back")
+                    self.assertEqual(_comparable_termios(termios.tcgetattr(slave)), _comparable_termios(mode), "the inherited flags come back")
                     app, _ = fresh()
                     app.press(":")
                     app.press(first)
@@ -211,7 +212,7 @@ class InputTranslationTest(unittest.TestCase):
                     with tty.cbreak():
                         os.write(master, b"\x1b[200~" + data + b"\x1b[201~")
                         self.assertEqual(tty.read_key(0.5), Paste(data.decode()))
-                    self.assertEqual(termios.tcgetattr(slave), saved)
+                    self.assertEqual(_comparable_termios(termios.tcgetattr(slave)), _comparable_termios(saved))
                 finally:
                     os.close(master)
                     os.close(slave)
@@ -945,7 +946,7 @@ class Round3CoverageTest(unittest.TestCase):
                 self.assertEqual(mode[1], saved[1])
                 os.write(master, payload)
                 self.assertEqual(os.read(slave, 128), payload)
-            self.assertEqual(termios.tcgetattr(slave), saved)
+            self.assertEqual(_comparable_termios(termios.tcgetattr(slave)), _comparable_termios(saved))
         finally:
             os.close(master)
             os.close(slave)

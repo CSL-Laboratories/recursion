@@ -544,5 +544,58 @@ class CommandFamilyShapeTests(unittest.TestCase):
                 roots.assert_not_called()
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
+class FilesystemErrorNotesTests(unittest.TestCase):
+    """The sentences an error carries as notes (``add_note``: what a failed step could not remove, and why) are in
+    the JSON detail the command prints, after the error and its folder, on the same line."""
+
+    NOTE = ("This run could not remove what it made at /x/state: remove it once nothing uses it, then run the command "
+            "again.")
+
+    def test_the_detail_holds_the_notes_of_the_error(self):
+        exc = OSError(errno.ENOSPC, "No space left on device")
+        exc.add_note(self.NOTE)
+        detail = setup._filesystem_detail(exc, Roots(home="/nonexistent-home-of-the-test"))
+        self.assertEqual(detail, "OSError: [Errno 28] No space left on device (in "
+                                 f"{os.path.realpath('/nonexistent-home-of-the-test')}/.config/systemd/user) {self.NOTE}")
+        named = PermissionError(errno.EACCES, "Permission denied", "/x")
+        named.add_note(self.NOTE)
+        named.add_note("A second sentence.")
+        self.assertEqual(setup._filesystem_detail(named, Roots(home="/h")),
+                         f"PermissionError: [Errno 13] Permission denied: '/x' {self.NOTE} A second sentence.")
+
+    def test_an_error_without_notes_reads_as_before(self):
+        exc = PermissionError(errno.EACCES, "Permission denied", "/x")
+        self.assertEqual(setup._filesystem_detail(exc, Roots(home="/h")), "PermissionError: [Errno 13] Permission denied: '/x'")
+
+    def test_a_failed_install_prints_the_paths_it_could_not_remove(self):
+        import importlib
+        from recursion_core.daemon_install import owned_paths
+
+        install_module = importlib.import_module("recursion_core.daemon_install.install")
+        with tempfile.TemporaryDirectory(prefix="setup-notes-") as tmp:
+            home = os.path.join(os.path.realpath(tmp), "home")
+            os.mkdir(home, 0o700)
+            paths = owned_paths(Roots(home=home))
+            real = install_module.write_exclusive
+
+            def failing(path, *args, **kwargs):
+                if path == paths.unit:
+                    open(os.path.join(paths.store_dir, "kept.txt"), "w").close()  # another's file: kept
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real(path, *args, **kwargs)
+
+            out = io.StringIO()
+            with mock.patch.object(install_module, "write_exclusive", failing):
+                code = setup.run("install", out=out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                 probe=_probe(), environ={})
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            answer = json.loads(lines[0])
+            self.assertEqual((code, answer["code"], answer["action"]), (1, "filesystem_error", "install"))
+            self.assertTrue(answer["detail"].startswith("OSError: [Errno 28] No space left on device (in "), answer)
+            self.assertIn(f" This run could not remove what it made at {paths.store_dir}", answer["detail"])
+            self.assertIn("then run the command again.", answer["detail"])
+
 if __name__ == "__main__":
     unittest.main()

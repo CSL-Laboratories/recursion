@@ -73,7 +73,11 @@ Losing it means making new permissions; it is not recoverable." The key is never
 answered, and no copy is made anywhere. The line is printed only at the end of a step that ended made,
 so it is said only for a key that is kept. A step (`install` or `upgrade`) that fails after it began to make
 the stores removes what it made, newest first: the stores, the folders made for them, the custody root, and
-a key made now together with the ledger made for it. Each file is removed through the folder it was made in,
+a key made now together with the ledger made for it. A step that fails after the unit was put at its name (its
+temporary name not removed, or the unit's folder not synced) removes nothing it made, since the unit names a
+daemon that refuses to start without its stores, key and ledger: one more sentence says the unit was put in
+place and what was kept, and a key made now is said to be kept with the line below, as at the end of a step that
+ended made. Each file is removed through the folder it was made in,
 and only while its name holds the very file made: it is renamed to a fresh name of the run in that folder,
 compared with the identity recorded when it was linked, and only then unlinked (another program's file found
 so is put back at its name and kept), wherever the folder's path leads by then. The key's folder is opened,
@@ -115,7 +119,11 @@ followed, and so is a folder there that another user owns or that group or world
 (`folder_untrusted`: another user could put a unit in it or take ours away; `chmod go-w` it). A
 link above the home (`/home` -> `/var/home`) is resolved. Every write goes to a fresh
 temporary name, is fsynced, and is linked (new file) or renamed (replacement) into place; the
-folder is fsynced after it. The unit is read with a non-blocking open of at most 1 MiB, so a FIFO
+folder is fsynced after it. A new store is built by `plugin_security.stores` in a private folder (0700) of the
+run, removed after: in the environment's temporary folder (`TMPDIR`) when the stores' own rule for the folders
+above a store accepts it there, and otherwise (a `TMPDIR` under a folder others can write without the sticky
+bit) inside the store's own folder, the one whose disk was read, so such a `TMPDIR` never refuses a store. The
+stores' own checks of every folder above the store are kept either way. The unit is read with a non-blocking open of at most 1 MiB, so a FIFO
 or a device in its place is refused (`not_regular`) instead of holding the command, and so is a socket. A
 file-system error on the way (a folder the user cannot write, a full disk, a unit that cannot be
 opened for want of a descriptor or for an I/O error) is the command's refusal
@@ -149,7 +157,14 @@ state folder the one resolver names, chosen or default) from `/proc/self/mountin
 before a `..` after it is taken), to its nearest folder that is there, and the type is read for the name
 the kernel gives that opened folder, never for the text written. The mount points are normalised once (an
 empty point holds nothing, a point of only slashes is `/`, a trailing or doubled slash and a `.` are
-dropped) and the longest that holds the folder decides, so every spelling of one place gives one answer. On `9p`, `v9fs`, `drvfs`, `overlay`,
+dropped). On Linux the line of the mount the kernel itself resolved for the opened folder decides: its mount id,
+read from `/proc/self/fdinfo` for the folder's descriptor, with the folder's device (a btrfs line by its id
+alone, since btrfs gives each subvolume a device of its own), so a mount hidden under another mount over a
+folder above it, whose line the table keeps, is never read for the folder. With no such line (no id read, or a
+table that names none), the longest point that holds the folder decides, as before; either way every spelling
+of one place gives one answer. The table is read as bytes and split only at a newline byte and a space byte, so
+no other character in a folder's name (a carriage return, a no-break space, a line separator) makes a line or a
+field of its own. On `9p`, `v9fs`, `drvfs`, `overlay`,
 `nfs`, `nfs4`, `cifs` or `smb3` (`install.REFUSED_FILESYSTEMS`, append-only) they refuse
 `store_filesystem_unsupported` and make nothing, with this one line, `<folder>` the folder whose type was
 read and `<kind>` the type: "Recursion does not create its stores in <folder>: it is on <kind>, where

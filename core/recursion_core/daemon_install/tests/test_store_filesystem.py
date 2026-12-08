@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import importlib
 import os
 import random
@@ -17,6 +18,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -27,12 +29,15 @@ import recursion_core
 from recursion_core.daemon_install import InstallRefused, Roots, install, owned_paths, upgrade
 from recursion_core.daemon_install.tests import mount_stub
 from recursion_core.daemon_install.tests.test_daemon_install import EXEC, POSIX_PATHS
+from recursion_core.daemon_install.tests.test_daemon_install import EXEC_NEXT
+from recursion_core.daemon_install.unit import render_unit
 from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.plugin_security import stores
 from recursion_core.plugin_security.signing import backend_available
 
 LINUX = os.name == "posix" and POSIX_PATHS
 INSTALL = importlib.import_module("recursion_core.daemon_install.install")
+LAYOUT = importlib.import_module("recursion_core.daemon_install.layout")
 CLAUSE = "or run it with XDG_STATE_HOME set to an absolute folder on a local disk"
 COMMAND = "Check a folder with: "
 # The test modules that run install, upgrade or the setup command in this process: each takes setUpModule and
@@ -1228,6 +1233,36 @@ class EveryAdvisedStepOpensNothingToOthersTests(unittest.TestCase):
         self.assertEqual(self.done_as_written(detail, other), 0o100)
         self.finishes(roots)
 
+    def test_your_own_search_only_store_folder_done_as_written_lets_the_install_finish(self):
+        paths = owned_paths(Roots(home=self.home))
+        os.makedirs(paths.store_dir, 0o700)
+        self.mode(paths.store_dir, 0o100)  # search only: the stores cannot be made in it
+        detail = self.refused(install, Roots(home=self.home), EXEC)
+        self.assertIn(f"{paths.store_dir} cannot be read (EACCES): the stores are made in it or below it, so the "
+                      "install needs read, write and search permission on it, and only search permission on the "
+                      "folders above it", detail)
+        self.assertIn(f"with: chmod u+rwx {paths.store_dir}. ", detail)
+        self.assertEqual(self.done_as_written(detail, paths.store_dir), 0o700)
+        self.finishes(Roots(home=self.home))
+
+    def test_a_search_only_folder_the_store_folders_are_made_below_is_given_write_too(self):
+        state = os.path.join(self.home, ".local", "state")
+        os.makedirs(state, 0o700)
+        self.mode(state, 0o100)  # the last folder there: the folders of the stores are made in it
+        detail = self.refused(install, Roots(home=self.home), EXEC)
+        self.assertIn(f"with: chmod u+rwx {state}. ", detail)
+        self.assertEqual(self.done_as_written(detail, state), 0o700)
+        self.finishes(Roots(home=self.home))
+
+    def test_a_search_only_folder_above_needs_no_more_than_it_has(self):
+        paths = owned_paths(Roots(home=self.home))
+        os.makedirs(paths.store_dir, 0o700)
+        self.mode(self.parent, 0o100)  # above the stores: search is all the walk needs, and all it has
+        self.finishes(Roots(home=self.home))
+        self.mode(self.parent, 0o000)
+        detail = self.refused(INSTALL.store_ground, paths.store_dir)
+        self.assertIn(f"give your user search permission on it with: chmod u+x {self.parent}. ", detail)
+
 
 @unittest.skipUnless(LINUX, "the installer is Linux-only")
 class TheReadmeSaysWhatTheInstallerDoesTests(unittest.TestCase):
@@ -1322,6 +1357,329 @@ class OneReadingOfTheGroundTests(unittest.TestCase):
                     found.append(os.path.relpath(path, root))
         self.assertEqual(found, [])
 
+
+def _kernel_mount(path):
+    """(mount id, "major:minor") of the mount the kernel resolves for the folder ``path``, read by the test itself
+    from ``/proc/self/fdinfo`` and ``fstat``."""
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii") as info:
+            mount_id = int(next(line.split(":", 1)[1] for line in info if line.startswith("mnt_id:")))
+        device = os.fstat(fd).st_dev
+    finally:
+        os.close(fd)
+    return mount_id, f"{os.major(device)}:{os.minor(device)}"
+
+
+FDINFO = sys.platform.startswith("linux") and os.path.isdir("/proc/self/fdinfo")
+
+
+@unittest.skipUnless(LINUX and FDINFO, "the kernel's mount id of a descriptor is read on Linux only")
+class HiddenMountTests(unittest.TestCase):
+    """A mount hidden under another mount over a folder above it keeps its line in the kernel's table, and its
+    mount point can be the longest that holds the store folder; the type read is the type of the mount the kernel
+    resolves for the opened folder (its mount id), never the hidden mount's. The table is a stand-in written by the
+    test; the id and device in it for the resolved mount are the ones the kernel gives the test's own folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="store-ground-hidden-")
+        self.addCleanup(tmp.cleanup)
+        self.case = os.path.realpath(tmp.name)
+        os.chmod(self.case, 0o700)
+        self.home = os.path.join(self.case, "home")
+        os.mkdir(self.home, 0o700)
+        self.table = os.path.join(self.case, "mountinfo")
+        self.write([f"1 0 0:9001 / / rw,relatime shared:1 - ext4 root rw"])
+        patcher = mock.patch.object(INSTALL, "_MOUNTINFO", self.table, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.mount_id, self.device = _kernel_mount(self.home)
+        self.other = self.mount_id + 100000  # ids no mount of this kernel holds
+
+    def write(self, lines):
+        with open(self.table, "wb") as out:
+            out.write(("\n".join(lines) + "\n").encode("utf-8", "surrogateescape"))
+
+    def hiding(self, top, hidden):
+        """The table of a mount over the folder above the case folder (``top``, the one the kernel resolves) laid
+        over an older mount there whose child at the case folder (``hidden``) keeps its line, longer than the top's."""
+
+        above, other = os.path.dirname(self.case), self.other
+        self.write([
+            f"{other + 1} 0 0:9001 / / rw,relatime shared:1 - ext4 root rw",
+            f"{other + 2} {other + 1} 0:9002 / {_escape(above)} rw,relatime shared:2 - xfs older rw",
+            f"{other + 3} {other + 2} 0:9003 / {_escape(self.case)} rw,relatime shared:3 - {hidden} hidden rw",
+            f"{self.mount_id} {other + 2} {self.device} / {_escape(above)} rw,relatime shared:4 - {top} top rw",
+        ])
+
+    def refused(self, call, *args, **kwargs):
+        with self.assertRaises(InstallRefused) as caught:
+            call(*args, **kwargs)
+        self.assertEqual(caught.exception.kind, "store_filesystem_unsupported", caught.exception.detail)
+        return caught.exception.detail
+
+    def test_a_local_disk_hidden_under_a_network_mount_is_refused_as_the_network_mount(self):
+        self.hiding("nfs4", "ext4")
+        self.assertEqual(INSTALL.filesystem_type(self.home), "nfs4")
+        before = _tree(self.case)
+        self.assertEqual(self.refused(install, Roots(home=self.home), EXEC), _message(self.home, "nfs4"))
+        self.assertEqual(_tree(self.case), before)
+
+    def test_a_network_disk_hidden_under_a_local_mount_does_not_block_the_local_one(self):
+        self.hiding("ext4", "nfs4")
+        self.assertEqual(INSTALL.filesystem_type(self.home), "ext4")
+        plan = install(Roots(home=self.home), EXEC)
+        self.assertEqual(plan.filesystem, ())
+        self.assertTrue(os.path.isfile(owned_paths(Roots(home=self.home)).breaker_store))
+
+    def test_upgrade_reads_the_mount_the_kernel_resolves_in_both_directions(self):
+        install(Roots(home=self.home), EXEC)
+        store_dir = owned_paths(Roots(home=self.home)).store_dir
+        self.hiding("nfs", "ext4")
+        before = _tree(self.home)
+        self.assertEqual(self.refused(upgrade, Roots(home=self.home), EXEC), _message(store_dir, "nfs"))
+        self.assertEqual(_tree(self.home), before)
+        self.hiding("ext4", "nfs")
+        self.assertEqual(upgrade(Roots(home=self.home), EXEC).filesystem, ())
+
+    def test_a_line_of_the_resolved_id_on_another_device_is_not_the_resolved_mount_unless_btrfs(self):
+        above, other = os.path.dirname(self.case), self.other
+        major, minor = (int(part) for part in self.device.split(":"))
+        elsewhere = f"{major}:{minor + 1}"
+        lines = [f"{other + 1} 0 0:9001 / / rw,relatime shared:1 - ext4 root rw",
+                 f"{other + 3} {other + 1} 0:9003 / {_escape(self.case)} rw,relatime shared:3 - ext4 longest rw"]
+        # a stand-in whose ids are not this kernel's: the longest mount point decides, as before
+        self.write(lines + [f"{self.mount_id} {other + 1} {elsewhere} / {_escape(above)} rw - nfs4 not-it rw"])
+        self.assertEqual(INSTALL.filesystem_type(self.home), "ext4")
+        # btrfs gives each subvolume a device of its own: its line is taken on the id alone
+        self.write(lines + [f"{self.mount_id} {other + 1} {elsewhere} / {_escape(above)} rw - btrfs subvolume rw"])
+        self.assertEqual(INSTALL.filesystem_type(self.home), "btrfs")
+
+    def test_no_character_in_a_mount_point_makes_a_line_or_a_field_of_its_own(self):
+        # A folder's name may hold any character but a slash and NUL; the kernel escapes only space, tab, newline
+        # and backslash. Each name below holds, after a character a text reader could take for the end of a line,
+        # a whole forged line for the resolved id, its fields parted by no-break spaces: a reader that splits
+        # lines or fields anywhere but at a newline byte or a space byte reads ext4 for the store folder.
+        forged = "\u00a0".join([str(self.mount_id), "1", self.device, "/", self.case, "rw", "-", "ext4", "forged",
+                                "rw"])
+        for brk in ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\u00a0"):
+            with self.subTest(brk=ascii(brk)):
+                hostile = os.path.join(self.case, "h" + brk + forged)
+                self.write([f"{self.other + 1} 0 0:9001 / / rw,relatime shared:1 - ext4 root rw",
+                            f"{self.mount_id} {self.other + 1} {self.device} / {_escape(self.case)} rw - 9p real rw",
+                            f"{self.other + 5} {self.other + 1} 0:9005 / {_escape(hostile)} rw - ext4 hostile rw"])
+                self.assertEqual(INSTALL.filesystem_type(self.home), "9p")
+                self.assertEqual(self.refused(INSTALL.check_store_ground, (self.home,)), _message(self.home, "9p"))
+
+    def test_the_mount_id_is_read_from_the_kernels_record_of_the_descriptor(self):
+        fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertEqual(INSTALL._mount_id(fd), self.mount_id)
+        finally:
+            os.close(fd)
+        with mock.patch.object(INSTALL.sys, "platform", "win32"):
+            self.assertIsNone(INSTALL._mount_id(0))
+        self.assertIsNone(INSTALL._mount_id(10 ** 6))  # no such descriptor: no id, the longest point decides
+        os.remove(self.table)
+        self.assertIsNone(INSTALL.filesystem_type(self.home))  # no table: the type was not read, as before
+
+
+@unittest.skipUnless(LINUX, "the installer is Linux-only")
+class PublishedUnitKeepsItsStoresTests(unittest.TestCase):
+    """Once the unit is at its name, a failure after it (the unit folder not synced) leaves the stores, the key and
+    the ledger this run made in place with it: the daemon the unit starts refuses to start without them."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="store-ground-published-")
+        self.addCleanup(tmp.cleanup)
+        self.case = os.path.realpath(tmp.name)
+        os.chmod(self.case, 0o700)
+        self.home = os.path.join(self.case, "home")
+        os.mkdir(self.home, 0o700)
+        self.table = mount_stub.write_table(self.case)
+        patcher = mock.patch.object(INSTALL, "_MOUNTINFO", self.table, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.paths = owned_paths(Roots(home=self.home))
+
+    def unit_folder_not_synced(self):
+        """``layout._fsync_dir`` fails once for the unit's folder: after the unit is linked or replaced there."""
+
+        real, failed = LAYOUT._fsync_dir, []
+
+        def fsync_dir(path):
+            if os.path.realpath(path) == os.path.realpath(self.paths.unit_dir) and not failed:
+                failed.append(path)
+                self.assertTrue(os.path.isfile(self.paths.unit), "the unit is at its name before its folder's sync")
+                raise OSError(errno.EIO, "Input/output error (injected)")
+            return real(path)
+
+        return mock.patch.object(LAYOUT, "_fsync_dir", fsync_dir), failed
+
+    def unit_bytes(self):
+        with open(self.paths.unit, "rb") as handle:
+            return handle.read()
+
+    def test_install_keeps_the_stores_the_published_unit_needs(self):
+        patcher, failed = self.unit_folder_not_synced()
+        with patcher, self.assertRaises(OSError) as caught:
+            install(Roots(home=self.home), EXEC)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(self.unit_bytes(), render_unit(EXEC).encode())
+        for path in (self.paths.breaker_store, self.paths.revocation_store):
+            self.assertTrue(os.path.isfile(path), path)
+        self.assertTrue(os.path.isdir(self.paths.homes))
+        note = " ".join(getattr(caught.exception, "__notes__", ()))
+        self.assertIn(f"The unit at {self.paths.unit} was put in place before this failure", note)
+        self.assertEqual(len(note.splitlines()), 1)
+        plan = install(Roots(home=self.home), EXEC)  # run again: all found in place, nothing made
+        self.assertFalse(plan.changed)
+
+    @unittest.skipUnless(backend_available(), "the authority key needs the cryptography package")
+    def test_install_with_the_key_keeps_the_key_and_ledger_the_published_unit_needs(self):
+        told = []
+        patcher, failed = self.unit_folder_not_synced()
+        with patcher, self.assertRaises(OSError):
+            install(Roots(home=self.home), EXEC, make_anchor=True, on_anchor_made=told.append)
+        self.assertEqual(len(failed), 1)
+        for path in (self.paths.breaker_store, self.paths.revocation_store, self.paths.ledger, self.paths.anchor_key):
+            self.assertTrue(os.path.isfile(path), path)
+        self.assertEqual(told, [self.paths.anchor_key])  # the key made now is kept, and said to be kept
+        self.assertFalse(install(Roots(home=self.home), EXEC, make_anchor=True).changed)
+
+    def test_upgrade_keeps_a_store_it_made_once_the_new_unit_replaced_the_old(self):
+        install(Roots(home=self.home), EXEC)
+        os.remove(self.paths.revocation_store)  # a store the upgrade makes
+        patcher, failed = self.unit_folder_not_synced()
+        with patcher, self.assertRaises(OSError) as caught:
+            upgrade(Roots(home=self.home), EXEC_NEXT)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(self.unit_bytes(), render_unit(EXEC_NEXT).encode())  # the new unit, in place
+        self.assertTrue(os.path.isfile(self.paths.revocation_store))
+        self.assertIn(f"The unit at {self.paths.unit} was put in place before this failure",
+                      " ".join(getattr(caught.exception, "__notes__", ())))
+        self.assertFalse(upgrade(Roots(home=self.home), EXEC_NEXT).changed)
+
+    @unittest.skipUnless(backend_available(), "the authority key needs the cryptography package")
+    def test_upgrade_of_a_profile_without_a_ledger_keeps_the_key_and_ledger_once_the_unit_is_replaced(self):
+        install(Roots(home=self.home), EXEC)  # a profile from before the key: no key, no ledger
+        self.assertFalse(os.path.lexists(self.paths.ledger))
+        patcher, failed = self.unit_folder_not_synced()
+        with patcher, self.assertRaises(OSError):
+            upgrade(Roots(home=self.home), EXEC_NEXT, make_anchor=True)
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(self.unit_bytes(), render_unit(EXEC_NEXT).encode())
+        self.assertTrue(os.path.isfile(self.paths.anchor_key))
+        self.assertTrue(os.path.isfile(self.paths.ledger))
+        self.assertFalse(upgrade(Roots(home=self.home), EXEC_NEXT, make_anchor=True).changed)
+
+    def test_a_failure_before_the_unit_is_at_its_name_still_removes_what_the_run_made(self):
+        real = LAYOUT._write_temp
+
+        def no_space(path, *args, **kwargs):
+            if os.path.realpath(os.path.dirname(path)) == os.path.realpath(self.paths.unit_dir):
+                raise OSError(errno.ENOSPC, "No space left on device (injected)")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(LAYOUT, "_write_temp", no_space), self.assertRaises(OSError):
+            install(Roots(home=self.home), EXEC)
+        self.assertFalse(os.path.lexists(self.paths.unit))
+        self.assertFalse(os.path.lexists(self.paths.breaker_store))
+        self.assertFalse(os.path.lexists(self.paths.revocation_store))
+
+
+@unittest.skipUnless(LINUX, "the installer is Linux-only")
+class StoresBuiltOnTheirOwnDiskTests(unittest.TestCase):
+    """A new store is built in a private folder of the run in the environment's temporary folder (``TMPDIR``) when
+    the stores' own rule accepts the folders above it, and otherwise (a ``TMPDIR`` under a folder others can write
+    without the sticky bit) inside the store's own judged folder: such a ``TMPDIR`` never refuses the install."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="store-ground-scratch-")
+        self.addCleanup(tmp.cleanup)
+        self.case = os.path.realpath(tmp.name)
+        os.chmod(self.case, 0o700)
+        self.home = os.path.join(self.case, "home")
+        os.mkdir(self.home, 0o700)
+        self.table = mount_stub.write_table(self.case)
+        patcher = mock.patch.object(INSTALL, "_MOUNTINFO", self.table, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        team = os.path.join(self.case, "scratch", "team")
+        os.makedirs(team, 0o700)
+        os.chmod(team, 0o770)  # group-writable, no sticky bit
+        self.scratch = os.path.join(team, "alex")
+        os.mkdir(self.scratch, 0o700)
+        self.addCleanup(os.chmod, team, 0o700)
+        for patcher in (mock.patch.dict(os.environ, {"TMPDIR": self.scratch}),
+                        mock.patch.object(tempfile, "tempdir", self.scratch)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_install_and_upgrade_with_a_tmpdir_under_a_shared_folder_make_the_stores(self):
+        self.assertEqual(tempfile.gettempdir(), self.scratch)
+        paths = owned_paths(Roots(home=self.home))
+        for _ in range(2):  # the same environment again finds them
+            plan = install(Roots(home=self.home), EXEC)
+            for kind, path, _made in plan.stores:
+                self.assertTrue(os.path.isfile(path), kind)
+        os.remove(paths.breaker_store)
+        self.assertTrue(upgrade(Roots(home=self.home), EXEC).changed)
+        self.assertTrue(os.path.isfile(paths.breaker_store))
+        self.assertEqual(os.listdir(self.scratch), [])  # nothing was built in TMPDIR
+        self.assertEqual(sorted(os.listdir(paths.store_dir)), ["breaker.sqlite3", "revoked.sqlite3"])
+
+    @unittest.skipUnless(backend_available(), "the authority key needs the cryptography package")
+    def test_the_ledger_is_built_on_its_own_disk_too(self):
+        install(Roots(home=self.home), EXEC, make_anchor=True)
+        paths = owned_paths(Roots(home=self.home))
+        self.assertTrue(os.path.isfile(paths.ledger))
+        self.assertEqual(os.listdir(self.scratch), [])
+
+    def built_in(self, scratch):
+        """The folders the new stores were built in, by an install with ``scratch`` as the temporary folder."""
+
+        seen, real = [], (stores.create_breaker_store, stores.create_revocation_store)
+
+        def spy(create):
+            def build(path):
+                seen.append(os.path.dirname(os.path.dirname(path)))
+                return create(path)
+            return build
+
+        with mock.patch.object(tempfile, "tempdir", scratch), \
+                mock.patch.object(stores, "create_breaker_store", spy(real[0])), \
+                mock.patch.object(stores, "create_revocation_store", spy(real[1])):
+            install(Roots(home=self.home), EXEC)
+        return seen
+
+    def test_a_trusted_tmpdir_is_still_where_the_stores_are_built(self):
+        trusted = os.path.join(self.case, "trusted")
+        os.mkdir(trusted, 0o700)
+        self.assertEqual(self.built_in(trusted), [trusted, trusted])
+        self.assertEqual(os.listdir(trusted), [])
+
+    def test_a_tmpdir_the_stores_rule_refuses_is_replaced_by_the_stores_own_folder(self):
+        store_dir = owned_paths(Roots(home=self.home)).store_dir
+        self.assertEqual(self.built_in(self.scratch), [store_dir, store_dir])
+        self.assertEqual(os.listdir(self.scratch), [])
+        self.assertEqual(sorted(os.listdir(store_dir)), ["breaker.sqlite3", "revoked.sqlite3"])
+
+    def test_a_build_that_fails_leaves_no_private_folder_beside_the_stores(self):
+        paths = owned_paths(Roots(home=self.home))
+        real = stores.create_revocation_store
+
+        def fails(path):
+            real(path)
+            raise OSError(errno.EIO, "Input/output error (injected)", path)
+
+        with mock.patch.object(stores, "create_revocation_store", fails), self.assertRaises(InstallRefused) as caught:
+            install(Roots(home=self.home), EXEC)
+        self.assertEqual(caught.exception.kind, "store_not_created")
+        leftovers = [name for name in os.listdir(paths.store_dir)] if os.path.isdir(paths.store_dir) else []
+        self.assertEqual([name for name in leftovers if name.endswith(".build")], [])
+        self.assertEqual(os.listdir(self.scratch), [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,7 @@ import shlex
 import shutil
 import sqlite3
 import stat
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -67,6 +68,8 @@ ANCHOR_MADE = ("Made this install's own authority key (owner-only, {path}); it s
 REFUSED_FILESYSTEMS = ("9p", "v9fs", "drvfs", "overlay", "nfs", "nfs4", "cifs", "smb3")
 # The kernel's mount table the type is read from.
 _MOUNTINFO = "/proc/self/mountinfo"
+# The kernel's record of each open descriptor of this process, which names the mount the descriptor is on.
+_FDINFO = "/proc/self/fdinfo"
 # The values ``check_store_ground`` takes for a refused kind: refuse (the default) or go on, the risk accepted.
 _FILESYSTEM_UNSAFE = ("refuse", "accept_risk")
 # The whole detail of ``store_filesystem_unsupported``. {folder} is the folder whose type was read (the store
@@ -92,6 +95,11 @@ _UNSEARCHABLE = ("{folder} cannot be searched ({code}): the install needs search
 _UNREADABLE = ("{folder} cannot be read ({code}): the stores are made in it or below it, so the install needs read "
                "and search permission on it, and only search permission on the folders above it; give your user "
                "that permission with: {how}")
+# The same where the person cannot write the folder either: the stores, or the folders below it that hold them, are
+# made in it, so the command gives the owner write permission too (``chmod u+rwx``).
+_UNREADABLE_UNWRITABLE = ("{folder} cannot be read ({code}): the stores are made in it or below it, so the install "
+                          "needs read, write and search permission on it, and only search permission on the folders "
+                          "above it; give your user that permission with: {how}")
 # The whole details of ``store_ground_undecided`` for a folder of ANOTHER user that the walk cannot search (a
 # folder above the store folder) or read (the last folder it reaches). No mode change is advised for a folder that
 # is not the person's: opening it to every user would open the way to the stores, and the install would still make
@@ -219,6 +227,16 @@ def _mine(fd: int) -> bool:
         return False
 
 
+def _owner_writes(fd: int) -> bool:
+    """True when the owner's write bit is set on the folder ``fd`` (or its mode cannot be read: the command then
+    asks for no more than before)."""
+
+    try:
+        return bool(os.fstat(fd).st_mode & stat.S_IWUSR)
+    except OSError:
+        return True
+
+
 def _how(path: str, bits: str) -> str:
     """The command that gives the person ``bits`` on their OWN folder ``path``: their own bits only (``u+``), so no
     other user gains anything by it. Never asked for a folder of another user (``_mine``)."""
@@ -240,7 +258,9 @@ def _for_reading(fd: int, path: str, folder: str) -> int:
     """The last folder the walk reached, which the stores are made in (or under), opened for reading through the
     walk's own descriptor (``.``), never by its name again: the very folder held, now one that can be synced,
     listed and locked. The descriptor itself where the walk opens folders for reading (no O_PATH). ``fd`` stays
-    the caller's."""
+    the caller's. A folder of the person's own that cannot be read is named with the command that gives the owner
+    read and search permission on it, and write permission too where the owner lacks it: the stores, or the folders
+    that hold them, are made in it."""
 
     if _WALK_OPEN == _FOLDER_OPEN:
         return fd
@@ -251,7 +271,10 @@ def _for_reading(fd: int, path: str, folder: str) -> int:
         if not _mine(fd):
             raise InstallRefused("store_ground_undecided", _NOT_YOURS_UNREADABLE.format(
                 folder=_shown(path), code=code)) from None
-        raise _undecided(folder, _UNREADABLE.format(folder=_shown(path), code=code, how=_how(path, "rx"))) from None
+        if _owner_writes(fd):
+            raise _undecided(folder, _UNREADABLE.format(folder=_shown(path), code=code, how=_how(path, "rx"))) from None
+        raise _undecided(folder, _UNREADABLE_UNWRITABLE.format(folder=_shown(path), code=code,
+                                                               how=_how(path, "rwx"))) from None
 
 
 def _walk(folder: str) -> tuple[int, str, tuple[str, ...], str, str]:
@@ -354,20 +377,48 @@ def _point(field: str) -> str | None:
     return os.path.normpath("/" + point.lstrip("/"))
 
 
-def _mount_type(where: str) -> str | None:
-    """The type of the LONGEST normalised mount point that holds ``where`` (of two equal ones the later line: a
-    mount over a mount), or None when the table cannot be read or names no mount for it. Only ``store_ground``
-    calls this: ``where`` is always the kernel's name of a folder it opened."""
+def _mount_id(fd: int) -> int | None:
+    """The kernel's id of the mount the opened folder ``fd`` is on (``mnt_id`` in ``/proc/self/fdinfo/<fd>``), the
+    mount the kernel itself resolved for it; None off Linux or when it cannot be read. Read as bytes: only a line of
+    the kernel's own form counts."""
 
+    if not sys.platform.startswith("linux"):
+        return None
     try:
-        # As the kernel writes it: only a newline ends a line; a carriage return is part of a field (newline="").
-        with open(_MOUNTINFO, encoding="utf-8", errors="surrogateescape", newline="") as table:
-            lines = table.read().split("\n")
+        with open(f"{_FDINFO}/{fd}", "rb") as info:
+            lines = info.read().split(b"\n")
     except (OSError, ValueError):
         return None
-    best, kind = -1, None
     for line in lines:
-        fields = line.split(" ")
+        name, colon, value = line.partition(b":")
+        if colon and name == b"mnt_id":
+            value = value.strip(b"\t ")
+            return int(value) if value.isdigit() else None
+    return None
+
+
+def _mount_type(where: str, mount_id: int | None = None, device: int | None = None) -> str | None:
+    """The type of the mount the kernel resolved for the opened folder, or None when the table cannot be read or
+    names no mount for it. Only ``store_ground`` calls this: ``where`` is always the kernel's name of a folder it
+    opened, ``mount_id`` its mount's id (``_mount_id``) and ``device`` its device.
+
+    The line whose mount id is ``mount_id`` decides, when its mount point holds ``where`` and its device is
+    ``device`` (btrfs gives each subvolume a device of its own, so a btrfs line is taken on its id alone): a mount
+    hidden under another mount over a folder above it keeps its line in the table, and only the id tells it from
+    the mount the kernel reaches. With no such line (no id read: not Linux; a table that is not this process's
+    own), the LONGEST normalised mount point that holds ``where`` decides (of two equal ones the later line: a
+    mount over a mount). The table is read as bytes and split only where the kernel splits it: a line ends at a
+    newline byte alone and a field at a space byte alone, so no other character in a folder's name (a carriage
+    return, a no-break space, a line separator) can make a line or a field of its own."""
+
+    try:
+        with open(_MOUNTINFO, "rb") as table:
+            lines = table.read().split(b"\n")
+    except (OSError, ValueError):
+        return None
+    best, kind, resolved = -1, None, None
+    for line in lines:
+        fields = [field.decode("utf-8", "surrogateescape") for field in line.split(b" ")]
         try:
             dash = fields.index("-", 6)
             point, fstype = _point(fields[4]), fields[dash + 1]
@@ -376,9 +427,14 @@ def _mount_type(where: str) -> str | None:
         if point is None:
             continue
         holds = point == "/" or where == point or where.startswith(point + "/")
-        if holds and len(point) >= best:
+        if not holds:
+            continue
+        if mount_id is not None and fields[0] == str(mount_id) and (
+                fstype == "btrfs" or device is None or fields[2] == f"{os.major(device)}:{os.minor(device)}"):
+            resolved = fstype
+        if len(point) >= best:
             best, kind = len(point), fstype
-    return kind
+    return kind if resolved is None else resolved
 
 
 def store_ground(folder: str, held: contextlib.ExitStack | None = None) -> Ground:
@@ -396,8 +452,8 @@ def store_ground(folder: str, held: contextlib.ExitStack | None = None) -> Groun
     try:
         info = os.fstat(fd)
         where = _kernel_name(fd, path, folder)
-        ground = Ground(folder, where, below, _mount_type(where), link, target, info.st_dev, info.st_ino,
-                        fd if held is not None else -1)
+        ground = Ground(folder, where, below, _mount_type(where, _mount_id(fd), info.st_dev), link, target,
+                        info.st_dev, info.st_ino, fd if held is not None else -1)
     except BaseException:
         os.close(fd)
         raise
@@ -592,6 +648,11 @@ _mkdir = os.mkdir
 # The sentence added to a failure after which this step could not remove all it made.
 _NOT_CLEANED = (" This run could not remove what it made at {paths}: remove {it} once nothing uses {it}, then run "
                 "the command again.")
+# The sentence added to a failure after the unit was put at its name (its folder not synced, its temporary name not
+# removed): the unit stays, and so does every store, key and ledger this step made, which the daemon it starts needs.
+_PUBLISHED = (" The unit at {unit} was put in place before this failure, so this run removes nothing it made: the "
+              "daemon the unit starts needs its stores, and its authority key and ledger where this run made them. "
+              "Run the command again: it finds the unit and the stores in place.")
 # The sentence added to a failure when the key this step made is no longer at its name, so it was not removed.
 _KEY_MOVED = (" The authority key this run made at {path} was moved or replaced while the command ran, so this run "
               "could not remove it: what is at {path} now is left as it is, and the key moved away is not bound to a "
@@ -663,33 +724,100 @@ def _open_store(path: str, magic: str, *, check_only: bool = False) -> None:
         raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
 
 
-def _built(path: str, create) -> bytes:
-    """A new store's bytes: ``create`` (``plugin_security.stores``' own create, which builds, checks and links it)
-    run in a private temporary folder of this process, read back, and that folder removed."""
+def _scratch_trusted(build: str) -> bool:
+    """Whether the stores' own rule for the folders above a store's folder, and for that folder itself
+    (``plugin_security.stores``: root's or this user's, and one that group or world can write only with the sticky
+    bit), accepts the private folder ``build`` made in the environment's temporary folder."""
 
-    from recursion_core.plugin_security import Refused
+    from recursion_core.plugin_security import Refused, stores
 
-    build = os.path.join(tempfile.gettempdir(), f".recursion-store-{secrets.token_hex(8)}")
+    try:
+        stores._check_ancestors(build, "store")
+        stores._check_entry(build, "store", folder=True, required=True)
+    except Refused:
+        return False
+    return True
+
+
+def _private_folder(path: str, fd: int) -> tuple[str, str]:
+    """A private folder (0700) of this run made in the store's own folder (``fd``, opened when its disk was read
+    and judged), for a build the environment's temporary folder cannot take: (its path, its name in ``fd``). The
+    folder made by path must be the one in the folder judged, ours and private, or nothing is built in it."""
+
+    folder, name = os.path.dirname(path), f".{os.path.basename(path)}.{secrets.token_hex(8)}.build"
+    build = os.path.join(folder, name)
     try:
         _mkdir(build, 0o700)
     except OSError as exc:
         raise InstallRefused("store_not_created", f"{path}: no private folder to build it in: {type(exc).__name__}: "
                              f"{exc}") from None
+    if not _still_here(fd, name, build):
+        with contextlib.suppress(OSError):
+            os.rmdir(build)  # only while it is the empty folder just made
+        raise InstallRefused("store_ground_changed", _CHANGED_BEFORE.format(where=_shown(folder)))
+    return build, name
+
+
+def _still_here(fd: int, name: str, build: str) -> bool:
+    """The private folder ``name`` of the opened folder ``fd`` is the folder its path ``build`` names, ours and
+    private."""
+
+    try:
+        here, there = os.stat(name, dir_fd=fd, follow_symlinks=False), os.stat(build, follow_symlinks=False)
+    except OSError:
+        return False
+    return ((here.st_dev, here.st_ino) == (there.st_dev, there.st_ino) and stat.S_ISDIR(here.st_mode)
+            and (os.name != "posix" or (here.st_uid == os.geteuid() and not here.st_mode & 0o077)))
+
+
+def _built(path: str, create, fd: int) -> bytes:
+    """A new store's bytes: ``create`` (``plugin_security.stores``' own create, which builds, checks and links it)
+    run in a private temporary folder of this process, read back, and that folder removed.
+
+    The folder is made in the environment's temporary folder (``tempfile.gettempdir``, which ``TMPDIR`` can name)
+    when the stores' own rule for the folders above a store accepts it there (``_scratch_trusted``); where it does
+    not (a ``TMPDIR`` under a folder others can write without the sticky bit), it is made in the store's own folder
+    instead, on the disk already judged (``_private_folder``), so the install is not refused for a scratch folder
+    that is not the store's. The stores' own checks of every folder above the store are kept whole either way."""
+
+    from recursion_core.plugin_security import Refused
+
+    build, name = os.path.join(tempfile.gettempdir(), f".recursion-store-{secrets.token_hex(8)}"), ""
+    try:
+        _mkdir(build, 0o700)
+    except OSError as exc:
+        raise InstallRefused("store_not_created", f"{path}: no private folder to build it in: {type(exc).__name__}: "
+                             f"{exc}") from None
+    if not _scratch_trusted(build):
+        with contextlib.suppress(OSError):
+            os.rmdir(build)  # only while it is the empty folder just made
+        build, name = _private_folder(path, fd)
     try:
         built = os.path.join(build, os.path.basename(path))
         try:
             create(built)
         except Refused as refusal:
+            if name and not _still_here(fd, name, build):  # the store's folder moved while it was built
+                raise InstallRefused("store_ground_changed", _CHANGED_BEFORE.format(
+                    where=_shown(os.path.dirname(path)))) from None
             if refusal.code.endswith("_invalid"):
                 # The helper's refusal of a new store it could not build or put in place: a store not made.
                 raise InstallRefused("store_not_created", f"{path}: {refusal.code}: {refusal.detail}") from None
             raise InstallRefused(refusal.code, f"{path}: {refusal.detail}") from None
         except (OSError, sqlite3.Error) as exc:
+            if name and not _still_here(fd, name, build):
+                raise InstallRefused("store_ground_changed", _CHANGED_BEFORE.format(
+                    where=_shown(os.path.dirname(path)))) from None
             raise InstallRefused("store_not_created", f"{path}: {type(exc).__name__}: {exc}") from None
         with open(built, "rb") as source:
             return source.read()
     finally:
-        shutil.rmtree(build, ignore_errors=True)
+        if not name:
+            shutil.rmtree(build, ignore_errors=True)
+        elif shutil.rmtree.avoids_symlink_attacks:
+            shutil.rmtree(name, dir_fd=fd, ignore_errors=True)  # through the folder judged, never by its path
+        else:
+            shutil.rmtree(build, ignore_errors=True)
 
 
 def _checked_way(paths: Owned) -> None:
@@ -708,7 +836,7 @@ class _Run:
 
     A folder below a judged folder is opened from the judged folder's descriptor, one name at a time and never
     through a link, and made there (0700) when it is not there. A new store is built by ``plugin_security.stores``
-    in a private temporary folder (``_built``); its bytes are written through the opened store folder under a
+    in a private temporary folder, inside its own judged folder where ``TMPDIR`` cannot take it (``_built``); its bytes are written through the opened store folder under a
     temporary name (``O_EXCL``, ``O_NOFOLLOW``, held open until the answer) and linked to the store's name
     exclusively, so a store already at that name is never taken for the one just made. Every store, made or found,
     is held to the opened folder by the kernel's identity of the file (``proven``). ``undo`` removes what the step
@@ -801,7 +929,7 @@ class _Run:
             except FileNotFoundError:
                 continue
             raise InstallRefused(f"{prefix}_exists", f"{path}: {name}{suffix}")
-        data = _built(path, create)
+        data = _built(path, create, fd)
         part = f".{name}.{secrets.token_hex(8)}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         try:
@@ -985,6 +1113,18 @@ class _Run:
         if hasattr(exc, "add_note"):
             exc.add_note(words.strip())
         return exc
+
+
+def _kept_with_unit(exc: BaseException, paths: Owned) -> BaseException:
+    """``exc`` raised after the unit was put at its name: nothing this step made is removed (a unit left naming a
+    daemon whose stores, key or ledger were taken away would keep it from starting), and one sentence says so."""
+
+    words = _PUBLISHED.format(unit=_shown(paths.unit))
+    if isinstance(exc, InstallRefused):
+        return InstallRefused(exc.kind, exc.detail + words)
+    if hasattr(exc, "add_note"):
+        exc.add_note(words.strip())
+    return exc
 
 
 @contextlib.contextmanager
@@ -1427,6 +1567,7 @@ def install(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
         found = _found(paths, anchor_public_key, make_anchor)  # before anything is made
         _still_on_ground(grounds)  # the folders read still name the folders opened: nothing swapped since
         run = _Run(grounds, held)  # the stores made through the folders opened, and undone on a failure
+        published: list[str] = []  # the unit's path once the new unit is at its name: nothing made is undone then
         token = _RUN.set(run)
         try:
             made = ensure_stores(paths)  # first: a unit is never left naming a daemon whose stores are missing
@@ -1441,8 +1582,14 @@ def install(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
                 still_names(paths.unit, info)  # last: the path still names the file that was read
             else:
                 ensure_dir(paths.home, paths.unit_dir, mode=_DIR_MODE)
-                write_exclusive(paths.unit, unit, _UNIT_MODE)
+                write_exclusive(paths.unit, unit, _UNIT_MODE, published=published.append)
         except BaseException as exc:
+            if published:  # the unit is at its name: what it needs stays with it
+                _kept(paths, anchor, on_anchor_made)
+                refusal = _kept_with_unit(exc, paths)
+                if refusal is exc:
+                    raise
+                raise refusal from None
             refusal = run.undone(exc)  # nothing this run made is left; what could not be removed is named
             if refusal is exc:
                 raise
@@ -1492,6 +1639,7 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
         found = _found(paths, anchor_public_key, make_anchor)  # before anything is made
         _still_on_ground(grounds)  # the folders read still name the folders opened: nothing swapped since
         run = _Run(grounds, held)  # the stores made through the folders opened, and undone on a failure
+        published: list[str] = []  # the unit's path once the new unit replaced the old: nothing made is undone then
         token = _RUN.set(run)
         try:
             made = ensure_stores(paths)
@@ -1505,8 +1653,14 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
                 still_holds(paths.unit, read)  # the bytes read, first: an in-place rewrite shows here
                 still_names(paths.unit, info)  # last: the path still names the file that was read
             else:
-                replace_regular(paths.unit, unit, _UNIT_MODE)
+                replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append)
         except BaseException as exc:
+            if published:  # the new unit replaced the old: what it needs stays with it
+                _kept(paths, anchor, on_anchor_made)
+                refusal = _kept_with_unit(exc, paths)
+                if refusal is exc:
+                    raise
+                raise refusal from None
             refusal = run.undone(exc)  # nothing this run made is left; what could not be removed is named
             if refusal is exc:
                 raise

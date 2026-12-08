@@ -233,6 +233,10 @@ STRICT_AREAS: tuple[StrictArea, ...] = (
             "core/recursion_core/daemon/tests/test_stop_crash.py",
             "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
         ),
+        (
+            ("win32", "daemon stop and crash proofs need Linux signals and /proc: its tests skip here"),
+            ("darwin", "daemon stop and restart proofs need Linux and /proc: whole-area skip is excused off Linux"),
+        ),
     ),
     StrictArea(
         "the start path and the launch guards",
@@ -430,10 +434,41 @@ UNITTEST_FILE_RUNNER = (
     "if suite.countTestCases() == 0:\n"
     "    write_counts(0)\n"
     "    raise SystemExit('no unittest tests collected')\n"
+    "class CountingResult(unittest.TextTestResult):\n"
+    "    # Known edge case: a test method that runs plain assertions outside subTest and then\n"
+    "    # skips every subTest without any non-skipped subTest is counted as skipped_run=1\n"
+    "    # (fail-closed, never cancelling other passing methods in the same file).\n"
+    "    def __init__(self, *args, **kwargs):\n"
+    "        super().__init__(*args, **kwargs)\n"
+    "        self._started = set()\n"
+    "        self._whole_skipped = set()\n"
+    "        self._subtest_skipped = set()\n"
+    "        self._subtest_ran = set()\n"
+    "        self._keep = []  # prevent TestSuite._removeTestAtIndex from letting id(test) be reused\n"
+    "    def startTest(self, test):\n"
+    "        self._keep.append(test)\n"
+    "        self._started.add(id(test))\n"
+    "        super().startTest(test)\n"
+    "    def addSkip(self, test, reason):\n"
+    "        super().addSkip(test, reason)\n"
+    "        kind = type(test).__name__\n"
+    "        if kind == '_ErrorHolder':\n"
+    "            return\n"
+    "        if kind == '_SubTest':\n"
+    "            parent = getattr(test, 'test_case', None)\n"
+    "            if parent is not None:\n"
+    "                self._subtest_skipped.add(id(parent))\n"
+    "        else:\n"
+    "            self._whole_skipped.add(id(test))\n"
+    "    def addSubTest(self, test, subtest, err):\n"
+    "        super().addSubTest(test, subtest, err)\n"
+    "        self._subtest_ran.add(id(test))\n"
+    "    def skipped_run_count(self):\n"
+    "        skipped_only_subtests = self._subtest_skipped - self._subtest_ran\n"
+    "        return len(self._started & (self._whole_skipped | skipped_only_subtests))\n"
     "collected = suite.countTestCases()\n"
-    "result = unittest.TextTestRunner(verbosity=2).run(suite)\n"
-    "skipped_run = [test for test, _ in result.skipped if type(test).__name__ != '_ErrorHolder']\n"
-    "write_counts(collected, result.testsRun, len(result.skipped), len(skipped_run),\n"
+    "result = unittest.TextTestRunner(verbosity=2, resultclass=CountingResult).run(suite)\n"
+    "write_counts(collected, result.testsRun, len(result.skipped), result.skipped_run_count(),\n"
     "             len(result.expectedFailures), str(result.skipped[0][1]) if result.skipped else '')\n"
     "raise SystemExit(0 if result.wasSuccessful() else 1)\n"
 )
@@ -445,7 +480,9 @@ class FileCounts(NamedTuple):
     collected: int = 0
     run: int = 0
     skipped: int = 0
-    skipped_run: int = 0  # skips of tests that started; a class or module skip has none
+    # Test methods that started and skipped: skipped whole, or every subtest skipped and none
+    # ran. A class or module skip starts none; a method counts once however many subtests skip.
+    skipped_run: int = 0
     expected_failures: int = 0
     first_skip_reason: str = ""
     error: str = ""

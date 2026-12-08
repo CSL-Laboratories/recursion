@@ -965,7 +965,7 @@ class StrictAreaTests(unittest.TestCase):
         counts = ci_gate.run_test_file(subtests_file, root=self.repo, count=True)
         self.assertEqual(
             (counts.collected, counts.run, counts.skipped, counts.skipped_run, counts.executed),
-            (1, 1, 3, 3, 0),
+            (1, 1, 3, 1, 0),
         )
 
     # Seconds the counted road is handed for a file that never ends, in the time-limit test.
@@ -1567,7 +1567,7 @@ class StrictAreaTests(unittest.TestCase):
                 "core/recursion_core/daemon/tests/test_stop_crash.py",
                 "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
             ),
-            (),
+            ("win32", "darwin"),
         ),
         "the start path and the launch guards": (
             (
@@ -1683,6 +1683,176 @@ class StrictAreaTests(unittest.TestCase):
         self.assertTrue(report[0].startswith("STRICT area 'area 892' skipped whole on win32"), report[0])
         self.assertEqual(len(failures), 1, failures)
         self.assertTrue(failures[0].startswith("STRICT area 'area 893' ran no test on win32"), failures[0])
+
+    # A method that passes and a method whose three subtests each skip, in one file.
+    PASSING_AND_SKIPPED_SUBTESTS = (
+        "import unittest\n"
+        "class Cases(unittest.TestCase):\n"
+        "    def test_passes(self):\n"
+        "        pass\n"
+        "    def test_three_skipped_subtests(self):\n"
+        "        for case in range(3):\n"
+        "            with self.subTest(case=case):\n"
+        "                self.skipTest('no service manager')\n"
+    )
+    ONLY_SKIPPED_SUBTESTS = (
+        "import unittest\n"
+        "class Cases(unittest.TestCase):\n"
+        "    def test_three_skipped_subtests(self):\n"
+        "        for case in range(3):\n"
+        "            with self.subTest(case=case):\n"
+        "                self.skipTest('no service manager')\n"
+    )
+
+    def counts_tuple(self, counts) -> tuple[int, int, int, int, int]:
+        self.assertEqual(counts.error, "")
+        return (counts.collected, counts.run, counts.skipped, counts.skipped_run, counts.executed)
+
+    def test_skipped_subtests_in_one_method_do_not_cancel_passing_methods_in_the_same_file(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        files = {self.AREA_FILE: self.PASSING_AND_SKIPPED_SUBTESTS}
+        printed = self.run_gate(files, areas)
+        self.assertIn("STRICT area 'area 892': 1 of 2 tests ran (3 skipped) in 1 file(s)", printed)
+        self.assertIn("CI_GATE_PASS", printed)
+        counts = ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+        self.assertEqual(self.counts_tuple(counts), (2, 2, 3, 1, 1))
+
+    def test_a_method_with_only_skipped_subtests_still_fails_the_strict_area(self) -> None:
+        areas = (self.area("core/area_892/tests/"),)
+        with self.assertRaises(SystemExit) as raised:
+            self.run_gate({self.AREA_FILE: self.ONLY_SKIPPED_SUBTESTS}, areas)
+        words = str(raised.exception)
+        self.assertIn("STRICT area 'area 892' ran no test", words)
+        self.assertNotIn("CI_GATE_PASS", words)
+        counts = ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+        self.assertEqual(self.counts_tuple(counts), (1, 1, 3, 1, 0))
+
+    def test_mixed_passing_and_skipped_subtests_in_one_method_count_as_executed(self) -> None:
+        text = (
+            "import unittest\n"
+            "class Cases(unittest.TestCase):\n"
+            "    def test_mixed(self):\n"
+            "        for case in range(3):\n"
+            "            with self.subTest(case=case):\n"
+            "                if case:\n"
+            "                    self.skipTest('no device')\n"
+        )
+        write(self.repo / self.AREA_FILE, text)
+        counts = ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+        self.assertEqual(self.counts_tuple(counts), (1, 1, 2, 0, 1))
+
+    def test_duplicate_same_named_test_instances_are_counted_by_identity(self) -> None:
+        # Two instances of one test method compare equal (same class, same method name);
+        # the runner keys each by its identity, so each is judged on its own.
+        def module(second_skips: str) -> str:
+            return (
+                "import unittest\n"
+                "class Dup(unittest.TestCase):\n"
+                "    skip_me = False\n"
+                "    def test_same(self):\n"
+                "        if self.skip_me:\n"
+                "            self.skipTest('this instance skips')\n"
+                "def load_tests(loader, tests, pattern):\n"
+                "    first, second = Dup('test_same'), Dup('test_same')\n"
+                f"    first.skip_me = {second_skips}\n"
+                "    second.skip_me = True\n"
+                "    assert first == second\n"
+                "    return unittest.TestSuite([first, second])\n"
+            )
+
+        cases = {"False": (2, 2, 1, 1, 1), "True": (2, 2, 2, 2, 0)}
+        for first_skips, expected in cases.items():
+            with self.subTest(first_skips=first_skips):
+                write(self.repo / self.AREA_FILE, module(first_skips))
+                counts = ci_gate.run_test_file(self.AREA_FILE, root=self.repo, count=True)
+                self.assertEqual(self.counts_tuple(counts), expected)
+
+    DAEMON_STOP = "Stop on the daemon's side"
+    DAEMON_STOP_FILES = (
+        "core/recursion_core/daemon/tests/test_stop_crash.py",
+        "core/recursion_core/daemon/tests/test_adv1_stop_restart.py",
+    )
+
+    def test_stop_on_the_daemons_side_is_excused_off_linux_and_judged_on_linux(self) -> None:
+        area = next(area for area in ci_gate.STRICT_AREAS if area.name == self.DAEMON_STOP)
+        self.assertEqual(tuple(platform for platform, _ in area.expected_skip), ("win32", "darwin"))
+        counts = {
+            path: ci_gate.FileCounts(
+                collected=3, run=3, skipped=3, skipped_run=3, first_skip_reason="needs Linux and /proc"
+            )
+            for path in self.DAEMON_STOP_FILES
+        }
+        tests = list(self.DAEMON_STOP_FILES)
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform=platform):
+                failures, report = ci_gate.check_strict_areas(tests, counts, platform=platform, areas=(area,))
+                self.assertEqual(failures, [])
+                self.assertEqual(len(report), 1, report)
+                self.assertTrue(
+                    report[0].startswith(
+                        f"STRICT area '{self.DAEMON_STOP}' skipped whole on {platform}, as STRICT_AREAS "
+                        "expects there: daemon stop"
+                    ),
+                    report[0],
+                )
+        failures, report = ci_gate.check_strict_areas(tests, counts, platform="linux", areas=(area,))
+        self.assertEqual(report, [])
+        self.assertEqual(len(failures), 1, failures)
+        self.assertTrue(failures[0].startswith(f"STRICT area '{self.DAEMON_STOP}' ran no test on linux"), failures[0])
+
+    KEEP_GOING_CHILD = (
+        "import importlib.util, sys\n"
+        "from pathlib import Path\n"
+        "spec = importlib.util.spec_from_file_location('ci_gate', sys.argv[1])\n"
+        "g = importlib.util.module_from_spec(spec); spec.loader.exec_module(g)\n"
+        "tests = sys.argv[3].split(',')\n"
+        "g.ROOT = Path(sys.argv[2])\n"
+        "g.STRICT_AREAS = (g.StrictArea('area 892', ('core/area_892/tests/',)),)\n"
+        "g.run_lightweight = lambda gate=None: None\n"
+        "g.byte_compile = lambda: None\n"
+        "g.suite_test_files = lambda: tests\n"
+        "g.contract_programs = lambda tests: []\n"
+        "g.run_suite()\n"
+    )
+
+    def test_all_skipped_strict_area_exits_nonzero_under_keep_going_mode(self) -> None:
+        red_file = "core/aa_red/tests/test_red.py"
+        failing = (
+            "import unittest\n"
+            "class Red(unittest.TestCase):\n"
+            "    def test_fails(self):\n"
+            "        self.fail('red on purpose')\n"
+        )
+        cases = (
+            ("only an all-skipped STRICT area", {}, 1),
+            ("a red file before an all-skipped STRICT area", {red_file: failing}, 2),
+        )
+        env = {k: v for k, v in os.environ.items() if not k.startswith("CI_GATE_")}
+        env["CI_GATE_KEEP_GOING"] = "1"
+        for name, extra, red in cases:
+            with self.subTest(case=name):
+                scratch = tempfile.TemporaryDirectory(prefix="ci-gate-keep-going-")
+                self.addCleanup(scratch.cleanup)
+                repo = Path(scratch.name)
+                files = {"tools/test_ci_gate.py": self.PASSING_GATE_TEST, self.AREA_FILE: self.ALL_SKIPPED, **extra}
+                for rel, text in files.items():
+                    write(repo / rel, text)
+                result = subprocess.run(
+                    [
+                        sys.executable, "-X", "utf8", "-B", "-c", self.KEEP_GOING_CHILD,
+                        str(HERE / "ci_gate.py"), str(repo), ",".join(sorted(files)),
+                    ],
+                    capture_output=True, text=True, timeout=300, env=env, check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertNotIn("CI_GATE_PASS", result.stdout)
+                self.assertIn(f"CI_GATE_RED count={red}", result.stdout)
+                self.assertIn("STRICT area 'area 892' ran no test", result.stdout + result.stderr)
+                if extra:
+                    self.assertIn(f"gate failed: unittest {red_file} (exit 1)", result.stderr)
+                self.assertTrue(
+                    result.stderr.rstrip().splitlines()[-1].startswith("CI_GATE_FAIL:"), result.stderr
+                )
 
 
 def ci_gate_area(name, prefixes, expected_skip):

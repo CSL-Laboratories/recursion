@@ -35,6 +35,7 @@ from recursion_core.tui.view import Row, color_enabled
 
 Dispatch = Callable[[str, dict, Callable[[str, dict, dict], None]], None]
 OUTPUT_LINES = 2000  # per run; older engine lines leave the view (the run's own record is elsewhere)
+DEFAULT_CLOSE_STOP_WAIT_MS = 2000  # matches settings.SETTINGS["tui.close_stop_wait_ms"] default
 PARTIAL_CAP = 8192  # unfinished line with no newline; older cells are marked, not stored
 RUN_ROWS = 5
 HELP_ROWS = 3  # entries the open keys show at least; they take rows from the run list for them
@@ -163,8 +164,12 @@ class TuiApp:
     def __init__(self, api, *, clock: Callable[[], float], environ: Mapping[str, str] | None = None,
                  width: int = 100, height: int = 30, stale_after_s: float = 10.0,
                  dispatch: Dispatch | None = None, output_lines: int = OUTPUT_LINES,
-                 log_cap: int = LOG_CAP, keymap: Keymap | None = None) -> None:
+                 log_cap: int = LOG_CAP, keymap: Keymap | None = None,
+                 close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> None:
+        if isinstance(close_stop_wait_ms, bool) or not isinstance(close_stop_wait_ms, int) or close_stop_wait_ms < 0:
+            raise ValueError("close_stop_wait_ms must be a non-negative integer")
         self._api, self._clock = api, clock
+        self.close_stop_wait_ms = close_stop_wait_ms
         self.keymap = (keymap or Keymap.default()).for_client()  # its own pending sequence (review 1 of #404)
         self.dispatch: Dispatch = dispatch or self._inline
         self.color = color_enabled(environ or {})
@@ -206,6 +211,9 @@ class TuiApp:
         self._stop_keys: tuple[str, ...] = ("s",)  # the sequence that armed the Stop, for its notice
         self.notice = ""
         self.closed = False
+        self.closing = False  # True while quit waits up to close_stop_wait_ms for in-flight Stop answers
+        self._close_deadline: float | None = None
+        self._in_flight_stops: list[object] = []  # run_ids of run.stop requests awaiting an answer
         # Held while the app's state changes, by frame() (review 2 of #404, DeepSeek L5) and by close(); never
         # while reading a caller's answer or logging engine output, so close() cannot wait on a stalled thread
         # (reviews of a1f16a20, C4).
@@ -279,13 +287,84 @@ class TuiApp:
         if self.attached:
             self.request("run.status", {"run_id": self.attached})
 
+    @property
+    def pending_stops(self) -> tuple[str, ...]:
+        """Unique run ids of ``run.stop`` requests sent and not yet answered, in send order."""
+
+        with self._lock:
+            return tuple(dict.fromkeys(str(r) for r in self._in_flight_stops))
+
+    def _pending_stop_label(self) -> str:
+        pending = tuple(dict.fromkeys(self._in_flight_stops))
+        return ", ".join(f"run={field(r)}" for r in pending)
+
+    def _clear_in_flight_stop(self, run_id) -> None:
+        try:
+            self._in_flight_stops.remove(run_id)
+        except ValueError:
+            if self._in_flight_stops:
+                self._in_flight_stops.pop(0)
+
     def close(self) -> None:
         """Closing sends nothing. After it the app takes no key, answer or output: nothing is logged,
-        sent or changed, so a thread that is still busy cannot add to the log or send a request."""
+        sent or changed, so a thread that is still busy cannot add to the log or send a request. If
+        any ``run.stop`` request is still in flight, the close line names it honestly as unconfirmed."""
 
         with self._lock:  # a state change already under way finishes first; none starts after this
+            if self.closed:
+                return
             self.closed = True  # a second call changes nothing: the sealed log refuses its event
-            self._emit("close", "operator", "closed: no request sent; runs keep going and can be reattached")
+            self.closing = False
+            self._close_deadline = None
+            if self._in_flight_stops:
+                text = (f"closed: stop unconfirmed (still in flight for {self._pending_stop_label()}); "
+                        f"closing sent nothing; check status to verify")
+            else:
+                text = "closed: no request sent; runs keep going and can be reattached"
+            self._emit("close", "operator", text)
+
+    def request_close(self, *, now: float | None = None) -> None:
+        """Handle an operator quit (``q``, ``quit``, ``app.quit``).
+
+        When no ``run.stop`` is in flight, when ``close_stop_wait_ms == 0``, or on a second quit while
+        already waiting, closes immediately. Otherwise waits up to ``close_stop_wait_ms`` for in-flight
+        Stop answers to arrive before sealing ``close()``.
+        """
+
+        with self._lock:
+            if self.closed:
+                return
+            if not self._in_flight_stops or self.close_stop_wait_ms == 0 or self.closing:
+                self.close()
+                return
+            self.closing = True
+            self.mode, self.stop_target, self.line, self.cursor = "keys", None, "", 0
+            self.keymap.pending = ()
+            base = time.monotonic() if now is None else now
+            self._close_deadline = base + self.close_stop_wait_ms / 1000.0
+            self._notice(f"closing: waiting up to {self.close_stop_wait_ms}ms for stop answer "
+                         f"({self._pending_stop_label()}); press q or Ctrl+C again to exit now")
+
+    def finish_close_if_due(self, *, now: float | None = None) -> bool:
+        """Seal ``close()`` once a deferred quit has settled all Stops or reached its deadline."""
+
+        with self._lock:
+            if self.closed or not self.closing:
+                return self.closed
+            current = time.monotonic() if now is None else now
+            if not self._in_flight_stops or (self._close_deadline is not None and current >= self._close_deadline):
+                self.close()
+                return True
+            return False
+
+    def close_wait_remaining(self, *, now: float | None = None) -> float | None:
+        """Seconds remaining before a deferred quit deadline, or None when not waiting."""
+
+        with self._lock:
+            if self.closed or not self.closing or self._close_deadline is None:
+                return None
+            current = time.monotonic() if now is None else now
+            return max(0.0, self._close_deadline - current)
 
     # -- requests -------------------------------------------------------------------------------
     def request(self, method: str, params: dict) -> None:
@@ -293,12 +372,14 @@ class TuiApp:
         if method not in p.ALLOWED_METHODS and method not in s.SESSION_METHODS:
             raise ValueError(method)
         with self._lock:
-            if self.closed:
+            if self.closed or self.closing:
                 return
             if method == "run.start" and self.watch_only:
                 self._error(f"refused locally: start while watch_only ({self._stale_text()}); refresh first")
                 return
             self.in_flight[method] += 1
+            if method == "run.stop":
+                self._in_flight_stops.append(params.get("run_id"))
             self._emit("request", "operator", f"request {method} {_fmt(params)}".rstrip())
             self.dispatch(method, params, self.on_answer)
 
@@ -326,9 +407,13 @@ class TuiApp:
                 # A Loop runs this on its only thread, and raw mode turns Ctrl-C into a key: a raise here would
                 # leave a terminal no key can reach (review 1 of #405, DeepSeek H1). Said, and not taken.
                 self._error(f"the answer to {method} could not be read ({type(exc).__name__}); it was not taken")
+            if self.closing and not self._in_flight_stops:
+                self.close()
 
     def _apply_answer(self, method: str, params: dict, answer: dict, code, kept: dict | None = None) -> None:
         self.in_flight[method] = max(0, self.in_flight[method] - 1)
+        if method == "run.stop":
+            self._clear_in_flight_stop(params.get("run_id"))
         self.last, self.last_method = dict(answer) if kept is None else kept, method  # a plain copy (on_answer's)
         # A Stop answer confirms only the run it was sent for (ADV2-11): one that names another run,
         # or none, changes no run and is shown as a mismatch, never as this run's Stop.
@@ -618,6 +703,21 @@ class TuiApp:
         if key == "ctrl+c":  # the terminal sends Ctrl-C as a key (raw mode); it closes, from any mode
             self.close()
             return
+        if self.closing:
+            if self.mode == "command":
+                self._edit(key, burst)
+                return
+            if key == "q":
+                self.close()
+                return
+            if key in (":", "/"):
+                self.mode, self.line, self.cursor, self._line_burst = "command", "", 0, burst
+                self.line_kind = "/" if key == "/" else ":"
+                return
+            if isinstance(key, str):
+                if self.keymap.feed(key, self.focus) == "app.quit":
+                    self.close()
+            return
         if self.mode == "confirm_stop":
             target, self.mode, self.stop_target = self.stop_target, "keys", None
             armed_by_burst, self._stop_burst = self._stop_burst, False
@@ -697,7 +797,7 @@ class TuiApp:
         of the keys that chose the action: a line or a Stop they open keeps it."""
 
         if action == "app.quit":
-            self.close()
+            self.request_close()
         elif action == "help.show":
             self.show_help()
         elif action == "line.command":
@@ -888,7 +988,7 @@ class TuiApp:
             self.show_help()
             return
         if word in ("quit", "q") and not rest.strip():
-            self.close()
+            self.request_close()
             return
         if word == "sessions":
             if rest.strip():
@@ -1263,6 +1363,8 @@ class TuiApp:
         return rows
 
     def prompt(self) -> str:
+        if self.closing and self.mode != "command":
+            return f"recursion: waiting for stop answer ({self._pending_stop_label()}); press q or Ctrl+C to exit now"
         if self.mode == "confirm_stop":
             return f"recursion: stop run {field(self.stop_target)}? y sends run.stop, any other key cancels"
         km = self.keymap
@@ -1356,6 +1458,7 @@ class Loop:
         self._paint_lock = threading.Lock()  # a paint and shutdown() never overlap; none starts after it
         self.join_timeout_s = 5.0
         self._lanes = {"stop": queue.SimpleQueue(), "other": queue.SimpleQueue()}
+        self._lane_threads: dict[str, threading.Thread] = {}
         self._threads: list[threading.Thread] = []
         self.frame: list[Row] = []
         self.frames = 0
@@ -1390,9 +1493,10 @@ class Loop:
             self._wake.set()
 
     def start(self) -> None:
-        for lane in self._lanes.values():
+        for name, lane in self._lanes.items():
             t = threading.Thread(target=self._lane, args=(lane,), daemon=True)
             t.start()
+            self._lane_threads[name] = t
             self._threads.append(t)
         t = threading.Thread(target=self.run, daemon=True)
         t.start()
@@ -1407,31 +1511,46 @@ class Loop:
         self._wake.set()
         for lane in self._lanes.values():
             lane.put(None)
+        stop_thread = self._lane_threads.get("stop")
         for t in self._threads:
-            t.join(timeout=self.join_timeout_s)
+            # If quit already ended with an unconfirmed Stop, do not block join_timeout_s on the stuck Stop lane.
+            timeout = 0.0 if (t is stop_thread and self.app.pending_stops) else self.join_timeout_s
+            t.join(timeout=timeout)
         return not any(t.is_alive() for t in self._threads)
 
-    def run(self) -> None:
-        self.app.open()
-        while not self._halt.is_set() and not self.app.closed:
-            self._wake.wait(self.tick_s)
-            self._wake.clear()
-            self.tick()
-
-    def tick(self) -> None:
-        app = self.app
-        while True:  # 1. keys first: Stop never waits behind output
-            try:
-                key, burst = self._keys.get_nowait()
-            except queue.Empty:
-                break
-            app.press(key, burst=burst)
-        while True:  # 2. API answers
+    def _drain_answers(self) -> None:
+        while True:
             try:
                 done, method, params, answer = self._answers.get_nowait()
             except queue.Empty:
                 break
             done(method, params, answer)
+
+    def run(self) -> None:
+        self.app.open()
+        while not self._halt.is_set() and not self.app.closed:
+            wait_s = self.tick_s
+            remaining = self.app.close_wait_remaining()
+            if remaining is not None:
+                wait_s = min(wait_s, remaining)
+            self._wake.wait(wait_s)
+            self._wake.clear()
+            self.tick()
+
+    def tick(self) -> None:
+        app = self.app
+        self._drain_answers()  # 1. ready answers first: a same-tick Stop answer lands before quit
+        while True:  # 2. keys before output: Stop never waits behind output
+            try:
+                key, burst = self._keys.get_nowait()
+            except queue.Empty:
+                break
+            self._drain_answers()
+            app.press(key, burst=burst)
+            if app.closed:
+                break
+        self._drain_answers()
+        app.finish_close_if_due()
         deadline = time.monotonic() + self.drain_budget_s  # 3. engine output, time-sliced
         while time.monotonic() < deadline:
             with self._events_lock:

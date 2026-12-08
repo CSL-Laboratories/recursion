@@ -116,6 +116,9 @@ SETTINGS: tuple[Setting, ...] = (
             "Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent "
             "its whole Stop in this long is closed, so connections that send nothing hold one only this long; "
             "at least 1.", floor=1),
+    Setting("tui.close_stop_wait_ms", int, 2000,
+            "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
+            floor=0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

@@ -12,6 +12,7 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | `daemon.stop_reserved_local` | integer | `2` | Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it may be at most daemon.stop_reserved_connections. Allowed: a whole number, 0 or more. |
 | `daemon.stop_reserved_per_peer` | integer | `1` | Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off them. Allowed: a whole number, 0 or more. |
 | `daemon.stop_reserved_silent_ms` | integer | `2000` | Milliseconds a connection kept for Stop may stay silent before it is cut: one that has not sent its whole Stop in this long is closed, so connections that send nothing hold one only this long; at least 1. Allowed: a whole number, 1 or more. |
+| `tui.close_stop_wait_ms` | integer | `2000` | Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once. Allowed: a whole number, 0 or more. |
 
 ## What holds for the file
 

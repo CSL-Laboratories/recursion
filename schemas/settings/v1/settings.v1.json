@@ -52,6 +52,18 @@
         }
       },
       "additionalProperties": true
+    },
+    "tui": {
+      "type": "object",
+      "properties": {
+        "close_stop_wait_ms": {
+          "type": "integer",
+          "default": 2000,
+          "description": "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": true
     }
   },
   "additionalProperties": true

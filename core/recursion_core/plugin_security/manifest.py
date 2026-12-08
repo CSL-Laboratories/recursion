@@ -39,6 +39,8 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -365,8 +367,10 @@ class TrustStore:
     ``revocation_not_durable`` (the SQLite error does not escape). The same-uid limit
     in ``authority.py`` applies: in-process plugin code can rewrite this file (B17).
 
-    ``read_only`` is the doctor's open. It does not create a file and it does not
-    run ``ALTER TABLE``. The default is false, which is the daemon's open.
+    ``read_only`` is the doctor's open. It reads a private snapshot of the store
+    and any existing regular side files inside a temporary directory, so it does
+    not create files, checkpoint a WAL, or run ``ALTER TABLE`` in the live store
+    directory. The default is false, which is the daemon's open.
     """
 
     def __init__(self, trusted_keys: dict[str, str], revoked_key_ids: frozenset = frozenset(),
@@ -377,18 +381,24 @@ class TrustStore:
         self._keys = MappingProxyType(keys)
         self._lock = threading.Lock()
         self._store_path = revocation_store
-        self._db = None if revocation_store is None else self._open_store(
-            revocation_store, read_only=read_only)
         generations = {}
-        if self._db is not None:
+        if revocation_store is None:
+            self._db = None
+        elif read_only:
+            self._db = None
+            generations = self._read_store_readonly(revocation_store)
+        else:
+            self._db = self._open_store(revocation_store)
             try:
                 rows = self._db.execute("SELECT key_id, generation FROM revoked").fetchall()
             except sqlite3.DatabaseError:
                 self._db.close()
+                self._db = None
                 raise Refused("revocation_store_invalid") from None
             for kid, generation in rows:
                 if type(generation) is not int or generation < 1:
                     self._db.close()
+                    self._db = None
                     raise Refused("revocation_store_invalid")
                 generations[kid] = generation
         for kid in revoked_key_ids:
@@ -397,11 +407,9 @@ class TrustStore:
         self._revoked = frozenset(generations)
 
     @staticmethod
-    def _open_store(path: str, *, read_only: bool = False) -> sqlite3.Connection:
+    def _open_store(path: str) -> sqlite3.Connection:
         if not os.path.isfile(path):
             raise Refused("revocation_store_missing")
-        if read_only:
-            return TrustStore._open_store_readonly(path)
         db = None
         try:
             db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
@@ -427,41 +435,110 @@ class TrustStore:
         return db
 
     @staticmethod
-    def _open_store_readonly(path: str) -> sqlite3.Connection:
-        """Open an existing store without creating a file and without writing.
-
-        ``mode=rw`` is the URI ``stores.open_store`` already uses: a file that is
-        gone after the ``isfile`` check is an error, not a new empty database.
-        ``mode=ro`` of a WAL store creates ``-wal`` and ``-shm`` on this SQLite,
-        so this path does not use it. ``query_only`` refuses ``ALTER TABLE`` and
-        every other write. A legacy store (magic ``csl-revocation-store/v0``,
-        table ``revoked(key_id)`` only) is ``revocation_store_legacy``.
-        """
-        from pathlib import Path
-
-        uri = Path(path).as_uri() + "?mode=rw"
-        db = None
-        try:
-            db = sqlite3.connect(uri, uri=True, isolation_level=None, check_same_thread=False, timeout=30)
-            db.execute("PRAGMA query_only=ON")
-            meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
-            columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
-        except sqlite3.Error:
-            if db is not None:
-                db.close()
-            if not os.path.lexists(path):
+    def _copy_regular_file(src: str, dst: str, *, missing_ok: bool) -> bool:
+        read_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOINHERIT", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        if not hasattr(os, "O_NOFOLLOW"):
+            try:
+                info = os.lstat(src)
+            except FileNotFoundError:
+                if missing_ok:
+                    return False
                 raise Refused("revocation_store_missing") from None
+            except OSError:
+                raise Refused("revocation_store_invalid") from None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise Refused("revocation_store_invalid")
+        try:
+            src_fd = os.open(src, read_flags)
+        except FileNotFoundError:
+            if missing_ok:
+                return False
+            raise Refused("revocation_store_missing") from None
+        except OSError:
             raise Refused("revocation_store_invalid") from None
-        if meta.get("magic") != _REVOCATION_MAGIC:
-            db.close()
-            raise Refused("revocation_store_invalid")
-        if columns == ["key_id"]:
-            db.close()
-            raise Refused("revocation_store_legacy", "revoked has key_id only")
-        if "generation" not in columns:
-            db.close()
-            raise Refused("revocation_store_invalid")
-        return db
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise Refused("revocation_store_invalid")
+            write_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_EXCL
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOINHERIT", 0)
+                | getattr(os, "O_BINARY", 0)
+            )
+            dst_fd = os.open(dst, write_flags, 0o600)
+            try:
+                while True:
+                    chunk = os.read(src_fd, 65536)
+                    if not chunk:
+                        break
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(dst_fd, view)
+                        view = view[written:]
+            finally:
+                os.close(dst_fd)
+        finally:
+            os.close(src_fd)
+        return True
+
+    @staticmethod
+    def _read_store_readonly(path: str) -> dict[str, int]:
+        """Read an existing store from a private snapshot without touching the live directory.
+
+        Snapshots ``path`` and any existing regular side files (``-wal``, ``-shm``,
+        ``-journal``) into a private ``0700`` temporary directory so SQLite can
+        replay committed WAL transactions without creating side files or running
+        automatic WAL checkpointing in the live store directory. A legacy store
+        (magic ``csl-revocation-store/v0``, table ``revoked(key_id)`` only)
+        raises ``revocation_store_legacy``.
+        """
+        if not os.path.isfile(path):
+            raise Refused("revocation_store_missing")
+        with tempfile.TemporaryDirectory(prefix="csl-ro-store-") as tmpdir:
+            if hasattr(os, "geteuid"):
+                os.chmod(tmpdir, 0o700)
+            snap_base = os.path.join(tmpdir, "revoked.sqlite3")
+            TrustStore._copy_regular_file(path, snap_base, missing_ok=False)
+            for suffix in ("-wal", "-shm", "-journal"):
+                TrustStore._copy_regular_file(
+                    path + suffix, snap_base + suffix, missing_ok=True
+                )
+            db = None
+            try:
+                db = sqlite3.connect(
+                    snap_base, isolation_level=None, check_same_thread=False, timeout=30
+                )
+                db.execute("PRAGMA query_only=ON")
+                meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
+                columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
+                if meta.get("magic") != _REVOCATION_MAGIC:
+                    raise Refused("revocation_store_invalid")
+                if columns == ["key_id"]:
+                    raise Refused("revocation_store_legacy", "revoked has key_id only")
+                if "generation" not in columns:
+                    raise Refused("revocation_store_invalid")
+                rows = db.execute("SELECT key_id, generation FROM revoked").fetchall()
+            except sqlite3.Error:
+                raise Refused("revocation_store_invalid") from None
+            finally:
+                if db is not None:
+                    db.close()
+        generations = {}
+        for kid, generation in rows:
+            if type(generation) is not int or generation < 1:
+                raise Refused("revocation_store_invalid")
+            generations[kid] = generation
+        return generations
 
     @property
     def revoked(self) -> frozenset:

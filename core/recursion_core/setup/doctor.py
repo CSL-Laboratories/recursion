@@ -537,11 +537,13 @@ def _revocation_side_present(folder) -> bool:
     return False
 
 
-def _legacy_refusal(path):
-    """The legacy refusal, or None when this open is not that case.
+def _store_refusal(path):
+    """Any typed refusal from a read-only open of the revocation store, or None.
 
-    Read-only. A store that is merely unreadable is left to the plugin rows,
-    which already report that refusal. This never migrates and never creates.
+    Read-only snapshot validation. Propagates ``revocation_store_legacy``,
+    ``revocation_store_invalid``, ``revocation_store_missing``, and any other
+    ``Refused`` error. This never migrates, never creates, and never writes to
+    the live store directory.
     """
 
     from recursion_core.plugin_security.errors import Refused
@@ -550,9 +552,7 @@ def _legacy_refusal(path):
     try:
         trust = TrustStore({}, revocation_store=path, read_only=True)
     except Refused as exc:
-        if exc.code == "revocation_store_legacy":
-            return exc
-        return None
+        return exc
     trust.close()
     return None
 
@@ -562,9 +562,10 @@ def _revocation():
 
     ``path`` is set only when the store can be classified. ``fail`` means every
     installed plugin is reported refused: the directory is a symlink, a side file
-    shows the revocation file is gone, the store is legacy, or ``check_store``
-    refused it. ``unknown`` means the revocation file was never there. The doctor
-    does not create a store and does not migrate one.
+    shows the revocation file is gone, ``check_store`` refused it, or a read-only
+    snapshot open refused it (such as ``revocation_store_legacy`` or
+    ``revocation_store_invalid``). ``unknown`` means the revocation file was
+    never there. The doctor does not create a store and does not migrate one.
     """
 
     folder = _state_store_dir()
@@ -594,14 +595,14 @@ def _revocation():
 
     try:
         check_store(path, REVOCATION_MAGIC)
+        refusal = _store_refusal(path)
     except Refused as exc:
         detail = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return None, "fail", detail, _STORE_STEP
     except Exception as exc:
         return None, "unknown", f"{type(exc).__name__}: {exc}", None
-    legacy = _legacy_refusal(path)
-    if legacy is not None:
-        detail = legacy.code if not legacy.detail else f"{legacy.code}: {legacy.detail}"
+    if refusal is not None:
+        detail = refusal.code if not refusal.detail else f"{refusal.code}: {refusal.detail}"
         return None, "fail", detail, _STORE_STEP
     return path, "ok", path, None
 

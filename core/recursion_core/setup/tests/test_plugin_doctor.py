@@ -688,6 +688,176 @@ class PluginDoctorTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertIn("label verified;", rows[0]["detail"])
 
+    def test_wal_uncheckpointed_revocation_is_visible_and_live_store_is_unchanged(self):
+        import shutil
+        from recursion_core.plugin_security import TrustStore, stores
+
+        staging = os.path.join(self.tmp, "wal-staging")
+        _mkdir(staging)
+        stage_db = os.path.join(staging, "revoked.sqlite3")
+        try:
+            stores.create_revocation_store(stage_db)
+        except AttributeError as exc:
+            self.assertFalse(hasattr(os, "O_DIRECTORY"))
+            self.assertIn("O_DIRECTORY", str(exc))
+            self.assertTrue(os.path.isfile(stage_db))
+
+        from recursion_core.plugin_security.signing import key_id
+
+        key = None
+        if backend_available():
+            from recursion_core.plugin_security.tests.support import Key
+
+            key = Key()
+            revoked_kid = key_id(key.public)
+        else:
+            revoked_kid = key_id("ab" * 32)
+
+        writer = sqlite3.connect(stage_db, isolation_level=None)
+        try:
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO revoked (key_id, generation) VALUES (?, ?)",
+                (revoked_kid, 2),
+            )
+            self.assertTrue(os.path.isfile(stage_db + "-wal"))
+            self.assertGreater(os.path.getsize(stage_db + "-wal"), 0)
+
+            parent = os.path.join(self.state_home, "recursion")
+            _mkdir(parent)
+            store_dir = os.path.join(parent, "plugin-security")
+            _mkdir(store_dir)
+            live_db = os.path.join(store_dir, "revoked.sqlite3")
+            for suffix in ("", "-wal", "-shm"):
+                src = stage_db + suffix
+                if os.path.exists(src):
+                    shutil.copyfile(src, live_db + suffix)
+                    os.chmod(live_db + suffix, 0o600)
+        finally:
+            writer.close()
+
+        self.assertTrue(os.path.isfile(live_db + "-wal"))
+        self.assertTrue(os.path.isfile(live_db + "-shm"))
+        db_sha_before = hashlib.sha256(Path(live_db).read_bytes()).hexdigest()
+        wal_bytes_before = Path(live_db + "-wal").read_bytes()
+        self.assertGreater(len(wal_bytes_before), 0)
+        names_before = sorted(os.listdir(store_dir))
+
+        if key is not None:
+            config = os.path.join(self.config_home, "recursion")
+            grants = [fx.grant_for(self.source, key=key, plugin_id="fixture.revoked", permissions=("read",))]
+            plugins = fx.write_install(config, trusted={"dev": key.public}, grants=grants)
+            fx.write_plugin(
+                plugins / "fixture.revoked", self.source, key=key,
+                plugin_id="fixture.revoked", permissions=("read",),
+            )
+
+        trust = TrustStore({}, revocation_store=live_db, read_only=True)
+        try:
+            self.assertIn(revoked_kid, trust.revoked)
+            self.assertEqual(trust.generation(revoked_kid), 2)
+        finally:
+            trust.close()
+
+        report = _doctor_json(self.env())
+        revocation = _rows(report, "plugin.revocation")[0]
+        self.assertEqual(revocation["state"], "ok", revocation)
+        if key is not None and os.name == "posix" and hasattr(os, "geteuid") and not _WINDOWS_HOST:
+            installed = _rows(report, "plugin.installed")
+            self.assertEqual(len(installed), 1, installed)
+            self.assertIn("signer_key_revoked", installed[0]["detail"])
+            self.assertIn("trust unsigned", installed[0]["detail"])
+
+        self.assertEqual(hashlib.sha256(Path(live_db).read_bytes()).hexdigest(), db_sha_before)
+        self.assertTrue(os.path.isfile(live_db + "-wal"))
+        self.assertEqual(Path(live_db + "-wal").read_bytes(), wal_bytes_before)
+        self.assertTrue(os.path.isfile(live_db + "-shm"))
+        self.assertEqual(sorted(os.listdir(store_dir)), names_before)
+
+    def test_clean_wal_revocation_store_creates_no_side_files_during_doctor(self):
+        from recursion_core.plugin_security import Refused, TrustStore, stores
+
+        parent = os.path.join(self.state_home, "recursion")
+        _mkdir(parent)
+        store_dir = os.path.join(parent, "plugin-security")
+        _mkdir(store_dir)
+        live_db = os.path.join(store_dir, "revoked.sqlite3")
+        try:
+            stores.create_revocation_store(live_db)
+        except AttributeError as exc:
+            self.assertFalse(hasattr(os, "O_DIRECTORY"))
+            self.assertIn("O_DIRECTORY", str(exc))
+            self.assertTrue(os.path.isfile(live_db))
+
+        self.assertEqual(sorted(os.listdir(store_dir)), ["revoked.sqlite3"])
+        db_sha_before = hashlib.sha256(Path(live_db).read_bytes()).hexdigest()
+
+        trust = TrustStore({}, revocation_store=live_db, read_only=True)
+        try:
+            self.assertEqual(sorted(os.listdir(store_dir)), ["revoked.sqlite3"])
+            from recursion_core.plugin_security.signing import key_id
+
+            with self.assertRaises(Refused) as caught:
+                trust.revoke(key_id("11" * 32))
+            self.assertEqual(caught.exception.code, "revocation_not_durable")
+        finally:
+            trust.close()
+        self.assertEqual(sorted(os.listdir(store_dir)), ["revoked.sqlite3"])
+
+        read_only_dir = os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0 and not _WINDOWS_HOST
+        if read_only_dir:
+            os.chmod(store_dir, 0o500)
+            self.addCleanup(os.chmod, store_dir, 0o700)
+        try:
+            report = _doctor_json(self.env())
+        finally:
+            if read_only_dir:
+                os.chmod(store_dir, 0o700)
+
+        revocation = _rows(report, "plugin.revocation")[0]
+        self.assertEqual(revocation["state"], "ok", revocation)
+        self.assertEqual(sorted(os.listdir(store_dir)), ["revoked.sqlite3"])
+        self.assertEqual(hashlib.sha256(Path(live_db).read_bytes()).hexdigest(), db_sha_before)
+
+    def test_corrupt_owner_only_revocation_store_fails_doctor_with_zero_plugins(self):
+        parent = os.path.join(self.state_home, "recursion")
+        _mkdir(parent)
+        store_dir = os.path.join(parent, "plugin-security")
+        _mkdir(store_dir)
+        live_db = os.path.join(store_dir, "revoked.sqlite3")
+        Path(live_db).write_bytes(b"not sqlite")
+        os.chmod(live_db, 0o600)
+
+        report = _doctor_json(self.env())
+        self.assertEqual(_rows(report, "plugin.installed"), [])
+        revocation = _rows(report, "plugin.revocation")[0]
+        self.assertEqual(revocation["state"], "fail", revocation)
+        self.assertIn("revocation_store_invalid", revocation["detail"])
+        self.assertIsNotNone(revocation["fix"])
+        self.assertEqual(Path(live_db).read_bytes(), b"not sqlite")
+
+        # Also verify a SQLite database with invalid generation row fails doctor with zero plugins.
+        os.unlink(live_db)
+        db = sqlite3.connect(live_db, isolation_level=None)
+        try:
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            db.execute("CREATE TABLE revoked (key_id TEXT PRIMARY KEY, generation INTEGER NOT NULL)")
+            db.execute("INSERT INTO meta VALUES ('magic', 'csl-revocation-store/v0')")
+            from recursion_core.plugin_security.signing import key_id
+
+            db.execute("INSERT INTO revoked VALUES (?, 0)", (key_id("22" * 32),))
+        finally:
+            db.close()
+        os.chmod(live_db, 0o600)
+
+        bad_gen = _doctor_json(self.env())
+        self.assertEqual(_rows(bad_gen, "plugin.installed"), [])
+        revocation2 = _rows(bad_gen, "plugin.revocation")[0]
+        self.assertEqual(revocation2["state"], "fail", revocation2)
+        self.assertIn("revocation_store_invalid", revocation2["detail"])
+        self.assertIsNotNone(revocation2["fix"])
+
 
 if __name__ == "__main__":
     unittest.main()

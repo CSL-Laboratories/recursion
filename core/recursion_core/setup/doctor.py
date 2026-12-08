@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import contextvars
 import datetime as dt
+import hashlib
 import os
 import shutil
 import stat
@@ -625,23 +626,31 @@ def _peek_plugin(source, plugins, parse_manifest, refused):
     return parsed.plugin_id, parsed.version
 
 
-def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id):
+def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id, labels):
     name = os.path.basename(source)
+    directory = None
     try:
         refusal = plugins.plugin_directory_verdict(source)
         if refusal is not None:
             raise refusal
         if _denied(source):
             return _body("unknown", "the plugin directory is not read", None, name)
-        manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)
-        artifact = plugins._read_owned(Path(source) / "plugin.py", plugins.MAX_ARTIFACT_BYTES)
-        signature = plugins._read_owned(Path(source) / "manifest.sig", 4096, missing_ok=True)
+        directory = plugins._read_owned(Path(source), plugins.OPEN_DIRECTORY)
+        manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES, within=directory)
+        artifact = plugins._read_owned(
+            Path(source) / "plugin.py", plugins.MAX_ARTIFACT_BYTES, missing_ok=True, within=directory,
+        )
+        signature = plugins._read_owned(Path(source) / "manifest.sig", 4096, missing_ok=True, within=directory)
+        signature = None if signature is None else signature.decode("ascii", "replace").strip()
+        registry_label = labels.get(hashlib.sha256(manifest).hexdigest())
+        findings = loader.doctor(manifest, signature, artifact, registry_label, package_dir=directory.fd)
     except plugins.PluginRefused as exc:
         step = _FOLDER_STEP if exc.code == "plugin_directory_untrusted" else _FILE_STEP
         detail = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _body("fail", f"refused: {detail}", step, name)
-    signature = None if signature is None else signature.decode("ascii", "replace").strip()
-    findings = loader.doctor(manifest, signature, artifact, None)
+    finally:
+        if directory is not None:
+            directory.close()
     version = "unknown"
     plugin_id = name
     developer_key = None
@@ -751,12 +760,13 @@ def _probe_plugins():
     except Refused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _refused_rows(names, f"refused: {shown}", _STORE_STEP)
+    labels = install["registry_labels"]
     loader = PluginLoader(trust, install["grants"], install["reserved"], CoreHealth())
     try:
         rows = []
         for source in sources:
             try:
-                rows.append(_one_plugin(loader, source, plugins, parse_manifest, Refused, key_id))
+                rows.append(_one_plugin(loader, source, plugins, parse_manifest, Refused, key_id, labels))
             except Exception as exc:
                 rows.append(_body("unknown", f"{type(exc).__name__}: {exc}", None, os.path.basename(source)))
         return rows

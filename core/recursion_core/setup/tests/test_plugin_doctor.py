@@ -466,5 +466,228 @@ class PluginDoctorTests(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
 
 
+
+    def _v1_manifest(self, key, files, *, plugin_id="fixture.v1.multi", runtime="python-sandboxed/1"):
+        from recursion_core.plugin_security import canonical
+
+        return canonical({
+            "schema": "csl-plugin-manifest/1",
+            "plugin_id": plugin_id,
+            "version": "1.0.0",
+            "artifact_sha256": hashlib.sha256(self.source).hexdigest(),
+            "dependency_lock_sha256": "0" * 64,
+            "install_scripts": [],
+            "developer_key": key.public,
+            "permissions": ["read"],
+            "network_destinations": [],
+            "credential_refs": [],
+            "runtime": runtime,
+            "interface": "csl-plugin-api/1",
+            "files": files,
+        })
+
+    def test_signed_v1_multifile_package_passes_and_detects_missing_tampered_or_unlisted_files(self):
+        if _WINDOWS_HOST or not hasattr(os, "geteuid"):
+            self.skipTest(_LINUX_ONLY)
+        if not backend_available():
+            self.skipTest("cryptography signing backend is unavailable")
+        from recursion_core.plugin_security.tests.support import Key
+
+        key = Key()
+        helper_bytes = b"VALUE = 42\n"
+        config = os.path.join(self.config_home, "recursion")
+        multi_manifest = self._v1_manifest(
+            key,
+            {
+                "plugin.py": hashlib.sha256(self.source).hexdigest(),
+                "helper.py": hashlib.sha256(helper_bytes).hexdigest(),
+            },
+            plugin_id="fixture.v1.multi",
+        )
+        entry_only_manifest = self._v1_manifest(
+            key,
+            {"plugin.py": hashlib.sha256(self.source).hexdigest()},
+            plugin_id="fixture.v1.entry",
+        )
+        grants = [
+            fx.grant_for(self.source, key=key, plugin_id="fixture.v1.multi", permissions=("read",)),
+            fx.grant_for(self.source, key=key, plugin_id="fixture.v1.entry", permissions=("read",)),
+        ]
+        plugins = fx.write_install(config, trusted={"dev": key.public}, grants=grants)
+        multi_dir = plugins / "fixture.v1.multi"
+        fx.write_plugin(multi_dir, self.source, key=key, manifest=multi_manifest)
+        helper_path = multi_dir / "helper.py"
+        helper_path.write_bytes(helper_bytes)
+        os.chmod(helper_path, 0o600)
+
+        entry_dir = plugins / "fixture.v1.entry"
+        fx.write_plugin(entry_dir, self.source, key=key, manifest=entry_only_manifest)
+
+        # (1) Complete signed multi-file package and clean entry-only package pass without refusal.
+        report = _doctor_json(self.env())
+        by_subject = {row["subject"]: row for row in _rows(report, "plugin.installed")}
+        self.assertEqual(sorted(by_subject), ["fixture.v1.entry", "fixture.v1.multi"])
+        for pid in ("fixture.v1.multi", "fixture.v1.entry"):
+            row = by_subject[pid]
+            self.assertNotEqual(row["state"], "fail", row)
+            self.assertNotIn("refused:", row["detail"])
+            self.assertNotIn("package_file_missing", row["detail"])
+            self.assertIn("trust signed", row["detail"])
+            self.assertIn("signature_valid_trusted_key", row["detail"])
+            self.assertIsNone(row["fix"])
+        self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+        # (2) Tampering a listed sibling file is caught as package_file_digest_mismatch.
+        helper_path.write_bytes(b"VALUE = 999\n")
+        os.chmod(helper_path, 0o600)
+        tampered = _doctor_json(self.env())
+        tampered_row = {row["subject"]: row for row in _rows(tampered, "plugin.installed")}["fixture.v1.multi"]
+        self.assertEqual(tampered_row["state"], "fail", tampered_row)
+        self.assertIn("refused: package_file_digest_mismatch", tampered_row["detail"])
+        self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+        # (3) Removing a listed sibling file is caught as package_file_missing.
+        os.unlink(helper_path)
+        missing = _doctor_json(self.env())
+        missing_row = {row["subject"]: row for row in _rows(missing, "plugin.installed")}["fixture.v1.multi"]
+        self.assertEqual(missing_row["state"], "fail", missing_row)
+        self.assertIn("refused: package_file_missing", missing_row["detail"])
+        self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+        # (4) Adding an unlisted sibling file into an entry-only v1 package is caught as package_file_unlisted.
+        rogue_path = entry_dir / "unlisted.py"
+        rogue_path.write_bytes(b"X = 1\n")
+        os.chmod(rogue_path, 0o600)
+        unlisted = _doctor_json(self.env())
+        unlisted_row = {row["subject"]: row for row in _rows(unlisted, "plugin.installed")}["fixture.v1.entry"]
+        self.assertEqual(unlisted_row["state"], "fail", unlisted_row)
+        self.assertIn("refused: package_file_unlisted", unlisted_row["detail"])
+        self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+    def test_install_registry_labels_reported_in_json_and_text_output(self):
+        if _WINDOWS_HOST or not hasattr(os, "geteuid"):
+            self.skipTest(_LINUX_ONLY)
+        if not backend_available():
+            self.skipTest("cryptography signing backend is unavailable")
+        import sys
+        import recursion_core.setup.doctor as doctor
+        from recursion_core.plugin_security.tests.support import Key
+
+        key = Key()
+        config = os.path.join(self.config_home, "recursion")
+        plugins = Path(config) / "plugins"
+        signed_manifest = fx.write_plugin(
+            plugins / "fixture.verified", self.source, key=key,
+            plugin_id="fixture.verified", permissions=("read",),
+        )
+        non_verified_manifest = fx.write_plugin(
+            plugins / "fixture.nonverified", self.source,
+            plugin_id="fixture.nonverified", permissions=("read",),
+        )
+        fx.write_plugin(
+            plugins / "fixture.unlisted", self.source,
+            plugin_id="fixture.unlisted", permissions=("read",),
+        )
+        grants = [
+            fx.grant_for(self.source, key=key, plugin_id="fixture.verified", permissions=("read",)),
+            fx.grant_for(self.source, plugin_id="fixture.nonverified", permissions=("read",)),
+            fx.grant_for(self.source, plugin_id="fixture.unlisted", permissions=("read",)),
+        ]
+        registry_labels = {
+            hashlib.sha256(signed_manifest).hexdigest(): "verified",
+            hashlib.sha256(non_verified_manifest).hexdigest(): "non_verified",
+        }
+        fx.write_install(
+            config,
+            trusted={"dev": key.public},
+            grants=grants,
+            registry_labels=registry_labels,
+        )
+
+        report = _doctor_json(self.env())
+        by_subject = {row["subject"]: row for row in _rows(report, "plugin.installed")}
+        self.assertEqual(sorted(by_subject), ["fixture.nonverified", "fixture.unlisted", "fixture.verified"])
+        self.assertEqual(by_subject["fixture.verified"]["state"], "ok")
+        self.assertIn("label verified;", by_subject["fixture.verified"]["detail"])
+        self.assertNotIn("label unlisted", by_subject["fixture.verified"]["detail"])
+        self.assertIn("label non_verified;", by_subject["fixture.nonverified"]["detail"])
+        self.assertNotIn("label unlisted", by_subject["fixture.nonverified"]["detail"])
+        self.assertIn("label unlisted;", by_subject["fixture.unlisted"]["detail"])
+
+        rendered = doctor.text(report)
+        lines = {line.split(":", 1)[0]: line for line in rendered.splitlines() if line.startswith("plugin.installed ")}
+        self.assertIn("label verified;", lines["plugin.installed (fixture.verified)"])
+        self.assertNotIn("label unlisted", lines["plugin.installed (fixture.verified)"])
+        self.assertIn("label non_verified;", lines["plugin.installed (fixture.nonverified)"])
+        self.assertNotIn("label unlisted", lines["plugin.installed (fixture.nonverified)"])
+        self.assertIn("label unlisted;", lines["plugin.installed (fixture.unlisted)"])
+
+        if sys.platform.startswith("linux"):
+            out, err = io.StringIO(), io.StringIO()
+            real_run = doctor.run
+            with mock.patch.dict(os.environ, self.env(), clear=False),                     mock.patch.object(tempfile, "tempdir", self.scratch),                     mock.patch.object(doctor, "run", lambda probes=None: real_run(probes, root=self.home)),                     contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                entry.main(["doctor"])
+            self.assertEqual(err.getvalue(), "")
+            cli_lines = {
+                line.split(":", 1)[0]: line
+                for line in out.getvalue().splitlines()
+                if line.startswith("plugin.installed ")
+            }
+            self.assertIn("label verified;", cli_lines["plugin.installed (fixture.verified)"])
+            self.assertIn("label non_verified;", cli_lines["plugin.installed (fixture.nonverified)"])
+            self.assertIn("label unlisted;", cli_lines["plugin.installed (fixture.unlisted)"])
+        self.assertFalse(os.path.exists(self.marker), "plugin code ran")
+
+    def test_probe_plugins_passes_open_package_dir_fd_and_registry_label_and_closes_fd(self):
+        if _WINDOWS_HOST or not hasattr(os, "geteuid"):
+            self.skipTest(_LINUX_ONLY)
+        import recursion_core.plugin_security as plugin_security
+        import recursion_core.plugin_security.signing as signing_mod
+        import recursion_core.setup.doctor as doctor
+
+        config = os.path.join(self.config_home, "recursion")
+        plugin_dir = Path(config) / "plugins" / "fixture.stub"
+        manifest_bytes = fx.write_plugin(
+            plugin_dir, self.source, plugin_id="fixture.stub", permissions=("read",),
+        )
+        expected_stat = os.stat(plugin_dir)
+        fx.write_install(
+            config,
+            grants=[fx.grant_for(self.source, plugin_id="fixture.stub", permissions=("read",))],
+            registry_labels={hashlib.sha256(manifest_bytes).hexdigest(): "verified"},
+        )
+
+        seen = []
+
+        class RecordingLoader:
+            def __init__(self, trust, grants, reserved, health):
+                pass
+
+            def doctor(self, manifest, signature, artifact, registry_label=None, *, package_dir=None):
+                fd_stat = os.fstat(package_dir) if isinstance(package_dir, int) else None
+                seen.append((registry_label, package_dir, fd_stat))
+                label_text = registry_label if registry_label in ("verified", "non_verified") else "unlisted"
+                return [
+                    {"stage": "verify", "code": "manifest_ok", "severity": "info", "detail": "fixture.stub"},
+                    {"stage": "verify", "code": "signer_not_on_trusted_list", "severity": "warn", "detail": "unsigned"},
+                    {"stage": "verify", "code": "registry_label", "severity": "info",
+                     "detail": f"{label_text} (a label, not a gate)"},
+                ]
+
+        with mock.patch.dict(os.environ, self.env(), clear=False),                 mock.patch.object(tempfile, "tempdir", self.scratch),                 mock.patch.object(signing_mod, "backend_available", return_value=True),                 mock.patch.object(plugin_security, "PluginLoader", RecordingLoader):
+            rows = doctor._probe_plugins()
+
+        self.assertEqual(len(seen), 1)
+        got_label, got_fd, got_stat = seen[0]
+        self.assertEqual(got_label, "verified")
+        self.assertIsInstance(got_fd, int)
+        self.assertIsNotNone(got_stat)
+        self.assertEqual((got_stat.st_dev, got_stat.st_ino), (expected_stat.st_dev, expected_stat.st_ino))
+        with self.assertRaises(OSError):
+            os.fstat(got_fd)
+        self.assertEqual(len(rows), 1)
+        self.assertIn("label verified;", rows[0]["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

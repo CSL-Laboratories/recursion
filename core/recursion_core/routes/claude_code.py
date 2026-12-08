@@ -22,17 +22,43 @@ epoch seconds and is translated onto the breaker clock (``vendor_reset``) before
 connection scope. Assistant and user message content is model payload and is
 never inspected, so JSON or limit wording inside it cannot trip the breaker. Free text on an error
 ``result`` that only sounds like a quota is a SHORT_FAULT (grill Q23). Stderr is not read.
+
+Usage (``routes/usage.py``): read from the ``result`` envelope only, by the names of the recorded fixture
+``routes/engines/fixtures/claude_code/captured-2.1.326-not-signed-in.jsonl``: one real run of 2.1.326 that the
+engine refused because it was not signed in; its figures and identifiers are stand-ins and its shape is exact.
+The names read are ``usage.input_tokens``, ``usage.output_tokens``, ``usage.cache_read_input_tokens``,
+``usage.cache_creation_input_tokens``, ``usage.output_tokens_details.thinking_tokens`` and ``total_cost_usd``.
+Every run whose message was sent ends with ONE route event of kind ``usage``, span ``session_total`` (the route
+sends one message per run and the result is its last report). Each count is ``observed``: a positive whole count
+is ``known``, a written 0 a ``lower_bound`` of 0; ``output_tokens`` is a ``lower_bound``, the larger of
+``output_tokens`` and ``thinking_tokens``, because the recording does not say whether one holds the other. The
+cost is the engine's own estimate, ``modelled``: ``known`` when above 0, a ``lower_bound`` of 0 when 0. A field
+that is absent, or is not a whole count (for the cost: not a finite JSON number of 0 or more), is ``unknown``,
+never 0. When no figure at all is read (the run ended before its ``result``, or the result carries none of these
+fields), every figure is ``unknown`` and ``not_read`` is ``no_report``. ``modelUsage`` (empty in the recording, so
+the shape of its members is not seen), the usage of ``assistant`` envelopes and every other field are not read.
+What the report of a successful run holds beyond these names is not verified.
+
+Not signed in: on the subscription route, an ``assistant`` envelope whose own ``error`` is
+``authentication_failed`` and whose ``is_api_error_message`` is true, followed by an error ``result`` that the
+result alone files as ``engine_error``, is read as the run of an engine that is not signed in: the case the same
+recorded fixture shows. That run is ``auth_failed`` and its detail is ``NOT_SIGNED_IN``, words that name the one
+thing to do and hold no address and no code. Only those two fields of the envelope are read, not its message. On
+any other route the same envelope leaves the result as it was (no such run is recorded), and every other result
+is classified as before.
 """
 
 from __future__ import annotations
 
 import json
+import math
 
 from recursion_core.routes import contract as c
+from recursion_core.routes import usage as u
 from recursion_core.routes.base import RouteAdapter, scalar
 from recursion_core.routes.launch import child_env
 
-# Lucas, Nov 7 ~6:34pm PST (correction to the Nov 8 briefing; replaces "refuse --bare, clear apiKeyHelper,
+# The owner, Nov 7 ~6:34pm PST (correction to the Nov 8 briefing; replaces "refuse --bare, clear apiKeyHelper,
 # CLAUDE_CODE_OAUTH_TOKEN and CLAUDE_CODE_SIMPLE"): launch the unmodified ``claude`` binary; each run uses
 # the route the user picked and only that run's environment changes; nothing removes a sign-in method
 # from every run. Recursion never edits the user's Claude Code settings or credential files, never sets
@@ -98,6 +124,20 @@ _SWITCH_ON = ("1", "true", "yes", "on")
 # anthropics/claude-code#50518. Retrieved 2026-11-09. The two family windows are per model family;
 # every other listed type, and any type not listed, is the login's window.
 _MODEL_FAMILY = {"seven_day_opus": "opus", "seven_day_sonnet": "sonnet"}
+USAGE_SOURCE = "claude.result"  # the envelope whose usage is read (see the module text)
+# The result envelope's usage fields, by the recorded fixture's own names (engines/fixtures/claude_code; each
+# is pinned against that file by routes/tests/test_usage_claude_code_recorded.py).
+RESULT_USAGE = "usage"
+RESULT_COST = "total_cost_usd"
+RESULT_COUNTS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read_input_tokens",
+                 "cache_write_tokens": "cache_creation_input_tokens"}
+RESULT_OUTPUT = "output_tokens"
+RESULT_REASONING = ("output_tokens_details", "thinking_tokens")
+# The not-signed-in run, by the same recorded fixture's own fields (the assistant envelope's ``error`` and
+# ``is_api_error_message``; pinned by routes/tests/test_claude_code_not_signed_in.py).
+NOT_SIGNED_IN_ERROR = "authentication_failed"
+NOT_SIGNED_IN = ("Claude Code is not signed in on this machine. Sign in to Claude Code yourself, "
+                 "then start the run again.")
 
 
 def _method_var_missing(name: str, value: str | None) -> bool:
@@ -197,6 +237,20 @@ class ClaudeCodeAdapter(RouteAdapter):
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
         process.close_stdin()
+        conn = c.connection_key(request["route"])
+        unread = result_usage_event(None, conn, model)
+        seen: dict = {"subscription": request["route"]["connection"]["kind"] == "subscription"}
+        try:
+            res = self._until_result(process, rid, model, deadline_at, events, seen)
+        except BaseException:
+            events.append(unread)  # a deadline or a protocol error: its result reads ``events``
+            raise
+        if res["code"] == c.ENGINE_ERROR and seen.get("not_signed_in"):
+            res = c.result(rid, c.AUTH_FAILED, events=res["events"], detail=NOT_SIGNED_IN)
+        res["events"].append(result_usage_event(seen.get("result"), conn, model))
+        return res
+
+    def _until_result(self, process, rid, model, deadline_at, events, seen):
         limit = None
         while True:
             msg = self.read_message(process, deadline_at)
@@ -205,6 +259,8 @@ class ClaudeCodeAdapter(RouteAdapter):
                     return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="exit after limit")
                 return c.result(rid, c.ENGINE_EXITED, events=events, detail="stdout closed before result")
             kind, sub = msg.get("type"), msg.get("subtype")
+            if kind == "assistant" and seen["subscription"] and _not_signed_in(msg):
+                seen["not_signed_in"] = True  # see the module text, "Not signed in"
             if kind == "system" and sub == "api_retry":
                 events.append(c.event("retry", "claude.system.api_retry", {
                     k: scalar(msg.get(k)) for k in ("attempt", "max_retries", "retry_delay_ms", "error_status", "error")}))
@@ -215,8 +271,55 @@ class ClaudeCodeAdapter(RouteAdapter):
                 events.append(c.event("usage", "claude.rate_limit_event", _info_fields(info)))
                 limit = _rejected(info, "claude.rate_limit_event", self.vendor_reset) or limit
             elif kind == "result":
+                seen["result"] = msg
                 return _classify_result(rid, msg, limit, events, model, self.vendor_reset)
             # assistant / user / other system envelopes: model payload or progress, never classified
+
+
+def result_usage_event(envelope: object, connection_id: str, model: str | None) -> dict:
+    """The run's ONE usage event, span ``session_total``, read from its ``result`` envelope (``None`` when the
+    run ended before one came); see the module text for what each figure means."""
+
+    envelope = envelope if isinstance(envelope, dict) else {}
+    usage = envelope.get(RESULT_USAGE)
+    usage = usage if isinstance(usage, dict) else {}
+    details = usage.get(RESULT_REASONING[0])
+    reasoning = u.whole(details.get(RESULT_REASONING[1])) if isinstance(details, dict) else None
+    parts = [n for n in (u.whole(usage.get(RESULT_OUTPUT)), reasoning) if n is not None]
+    counts = {name: _count(usage.get(field)) for name, field in RESULT_COUNTS.items()}
+    counts["output_tokens"] = u.measure(max(parts), "lower_bound", "observed") if parts else u.unknown()
+    counts["reasoning_tokens"] = _count(reasoning)
+    p = u.payload(connection_id, model, "session_total", counts, _cost(envelope.get(RESULT_COST)))
+    if all(p[name] == u.unknown() for name in (*u.COUNTS, "cost_usd")):
+        return u.unread(USAGE_SOURCE, connection_id, model, "session_total", "no_report")
+    return u.event(USAGE_SOURCE, {"session_total": p})
+
+
+def _count(value: object) -> dict:
+    number = u.whole(value)
+    if number is None:
+        return u.unknown()
+    return u.measure(number, "known" if number > 0 else "lower_bound", "observed")
+
+
+def _cost(value: object) -> dict:
+    """``total_cost_usd``, the engine's own estimate: a finite JSON number of 0 or more, else ``unknown``."""
+
+    if type(value) is int:
+        number = u.whole(value)
+    elif type(value) is float and math.isfinite(value) and value >= 0:
+        number = value
+    else:
+        number = None
+    if number is None:
+        return u.unknown()
+    return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
+
+
+def _not_signed_in(msg: dict) -> bool:
+    """Only the envelope's own ``error`` and ``is_api_error_message`` are read, not its message."""
+
+    return msg.get("error") == NOT_SIGNED_IN_ERROR and msg.get("is_api_error_message") is True
 
 
 def _info_fields(info: object) -> dict:

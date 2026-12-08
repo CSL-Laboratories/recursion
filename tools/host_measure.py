@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Measure one child host's ready time and idle memory; print three JSON rows."""
+"""Measure one child host's ready time and idle memory; print three JSON rows.
+
+Live measurement requires Linux (/proc/<pid>/status for the memory and pollable pipes for the
+ready line). Off Linux the tool still judges every figure, then returns clean unavailable rows
+that name the platform, without looking at /proc or starting a child process.
+"""
 from __future__ import annotations
 
 import argparse
@@ -28,8 +33,7 @@ READER_JOIN_S = 0.5
 READER_WAIT_S = 0.05
 # The least reader_wait_s the check takes (a first value, a guess): a wait of 0 returns at once,
 # so the reader would look at the pipe without pause while the host is quiet and keep a
-# processor busy; on Linux poll waits at least one millisecond for any wait above 0, and a
-# platform that waits with select may not.
+# processor busy; on Linux poll waits at least one millisecond for any wait above 0.
 READER_WAIT_FLOOR_S = 0.001
 # The most bytes the reader keeps before the ready line is seen, its newline included (a first
 # value, a guess, not a measured budget: one default read of the host's output, far above the 6
@@ -41,6 +45,21 @@ READER_WAIT_FLOOR_S = 0.001
 READY_LINE_MAX_BYTES = 65536
 READY_LINE_MAX_FLOOR_BYTES = 1
 READY_LINE_MAX_CEILING_BYTES = 1024 * 1024
+
+
+def platform_supported(platform_name: str | None = None) -> bool:
+    """True only on Linux, where /proc/<pid>/status and pollable pipes exist."""
+    name = sys.platform if platform_name is None else platform_name
+    return name.startswith("linux")
+
+
+def unsupported_platform_reason(platform_name: str | None = None) -> str:
+    """One-line reason returned in unavailable rows off Linux."""
+    name = sys.platform if platform_name is None else platform_name
+    return (
+        f"unsupported platform {name!r}: tools/host_measure.py requires Linux "
+        "(/proc and pollable pipes)"
+    )
 
 
 def builtin_command() -> list[str]:
@@ -127,24 +146,23 @@ class PipeOutput:
     then reads what is there without blocking. It returns b"" at the end of the output or
     once the stop mark is set. It never closes the pipe, and it holds the pipe's file object,
     so the descriptor cannot be released and its number reused while a reader still uses it.
+    It waits with poll only: off Linux, or where select has no poll, it refuses with OSError
+    before it touches the stream (select.select takes only sockets on some platforms).
     """
 
     def __init__(self, stream, wait_s: float, stop: threading.Event) -> None:
+        if not platform_supported() or not hasattr(select, "poll"):
+            raise OSError(unsupported_platform_reason())
         self.stream = stream
         fd = self.fd = stream.fileno()
         self.wait_s = wait_s
         self.stop = stop
         os.set_blocking(fd, False)
-        if hasattr(select, "poll"):
-            self.poller = select.poll()
-            self.poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
-        else:
-            self.poller = None
+        self.poller = select.poll()
+        self.poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
 
     def readable(self) -> bool:
-        if self.poller is not None:
-            return bool(self.poller.poll(self.wait_s * 1000.0))
-        return bool(select.select([self.fd], [], [], self.wait_s)[0])
+        return bool(self.poller.poll(self.wait_s * 1000.0))
 
     def read1(self, size: int) -> bytes:
         while not self.stop.is_set():
@@ -426,11 +444,15 @@ def measure_once(
     # on the two waits are the plain floats the check hands back and the other figures are
     # exact floats or ints as given. command and proc_root are the caller's own values and are
     # used as given; proc_root is first judged by check_proc_root, before anything is started.
+    # Off Linux the figures are still judged, then the run is unavailable: /proc is not looked
+    # at and no child is started.
     reader_join_s, reader_wait_s = check_figures(
         idle_s=idle_s, ready_timeout_s=ready_timeout_s, drain_chunk_bytes=drain_chunk_bytes,
         reader_join_s=reader_join_s, reader_wait_s=reader_wait_s,
         ready_line_max_bytes=ready_line_max_bytes,
     )
+    if not platform_supported():
+        return None, None, None, unsupported_platform_reason()
     proc_root = check_proc_root(proc_root)
     started = time.monotonic()
     try:
@@ -550,13 +572,14 @@ def measure_runs(
     drain_chunk_bytes: int = DRAIN_CHUNK_BYTES, reader_join_s: float = READER_JOIN_S,
     reader_wait_s: float = READER_WAIT_S, ready_line_max_bytes: int = READY_LINE_MAX_BYTES,
 ) -> list[tuple[float | None, int | None, int | None, str | None]]:
-    """Measure sequential child processes."""
+    """Measure sequential child processes (each run is unavailable off Linux)."""
     reader_join_s, reader_wait_s = check_figures(
         runs=runs, idle_s=idle_s, ready_timeout_s=ready_timeout_s,
         drain_chunk_bytes=drain_chunk_bytes, reader_join_s=reader_join_s,
         reader_wait_s=reader_wait_s, ready_line_max_bytes=ready_line_max_bytes,
     )
-    proc_root = check_proc_root(proc_root)
+    if platform_supported():
+        proc_root = check_proc_root(proc_root)
     return [
         measure_once(
             command, idle_s=idle_s, proc_root=proc_root, ready_timeout_s=ready_timeout_s,

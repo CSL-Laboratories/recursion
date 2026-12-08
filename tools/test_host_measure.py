@@ -32,6 +32,34 @@ SPEC.loader.exec_module(host_measure)
 ROW_NAMES = {"host_start_ms", "host_idle_rss_kib", "host_peak_rss_kib"}
 ROW_KEYS = {"name", "status", "detail"}
 
+# Live measurement needs Linux: /proc/<pid>/status for the memory and pollable pipes for the
+# ready line. The tests that start a real host are guarded by these; the rest run everywhere.
+LINUX_PROC = sys.platform.startswith("linux") and Path("/proc").is_dir()
+LINUX_REASON = "tools/host_measure.py live measurements require Linux with /proc"
+
+
+def _linux_pipe_capacity() -> int | None:
+    """The capacity of a fresh pipe as Linux reports it (F_GETPIPE_SZ), or None elsewhere."""
+    if not LINUX_PROC:
+        return None
+    try:
+        import fcntl
+        r_fd, w_fd = os.pipe()
+    except (ImportError, OSError):
+        return None
+    try:
+        size = fcntl.fcntl(w_fd, getattr(fcntl, "F_GETPIPE_SZ", 1032))
+        return size if isinstance(size, int) and size > 0 else None
+    except OSError:
+        return None
+    finally:
+        os.close(r_fd)
+        os.close(w_fd)
+
+
+HAS_LINUX_PIPE_SIZE = _linux_pipe_capacity() is not None
+PIPE_SIZE_REASON = "requires Linux /proc and F_GETPIPE_SZ pipe capacity (no fallback size)"
+
 
 class HostMeasureTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -64,6 +92,7 @@ class HostMeasureTests(unittest.TestCase):
                     self.assertIn(host_measure.platform.release(), row["detail"])
                     self.assertIn("measured, one host, not a budget", row["detail"])
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_child_without_ready_line_is_unavailable_and_ended(self) -> None:
         command = [
             sys.executable, "-I", "-X", "utf8", "-B", "-c",
@@ -93,6 +122,7 @@ class HostMeasureTests(unittest.TestCase):
         self.assertTrue(all(row["status"] == "unavailable" for row in rows))
         self.assertTrue(all("no ready line within" in row["detail"] for row in rows))
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_missing_status_file_makes_only_memory_rows_unavailable(self) -> None:
         command = host_measure.builtin_command()
         results = host_measure.measure_runs(
@@ -126,7 +156,8 @@ class HostMeasureTests(unittest.TestCase):
 
 
 class FollowUpTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("sh"), "requires a POSIX shell")
+    @unittest.skipUnless(LINUX_PROC and shutil.which("sh"),
+                         LINUX_REASON + " and a POSIX shell")
     def test_bound_holds_when_a_grandchild_keeps_the_pipe_open(self) -> None:
         command = ["sh", "-c", "sleep 6 & sleep 6"]
         began = time.monotonic()
@@ -136,6 +167,7 @@ class FollowUpTests(unittest.TestCase):
         self.assertLess(elapsed, 3)
         self.assertTrue(all(row["status"] == "unavailable" for row in rows))
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_the_bound_number_is_the_one_given(self) -> None:
         command = [sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"]
         results = host_measure.measure_runs(command, runs=1, idle_s=0, ready_timeout_s=0.25)
@@ -179,21 +211,27 @@ class FollowUpTests(unittest.TestCase):
         self.assertEqual(line.strip(), b"ready")
 
 
-PIPE_SIZE_LINES = (
-    "import fcntl, os, sys, time\n"
-    "try:\n"
-    "    size = fcntl.fcntl(1, getattr(fcntl, 'F_GETPIPE_SZ', 1032))\n"
-    "except Exception:\n"
-    "    size = 1048576\n"
+_PUT_LINES = (
     "def put(count):\n"
     "    block = b'x' * 65536\n"
     "    while count > 0:\n"
     "        count -= os.write(1, block[:min(count, 65536)])\n"
 )
+# The stand-in host's helpers. PUT_HELPER writes counted bytes and needs nothing of the
+# platform. PIPE_SIZE_HELPER also reads the real capacity of its output pipe with
+# F_GETPIPE_SZ and has no fallback figure: a host that cannot read it fails at once, and the
+# tests that need it are guarded by HAS_LINUX_PIPE_SIZE.
+PUT_HELPER = "import os, sys, time\n" + _PUT_LINES
+PIPE_SIZE_HELPER = (
+    "import fcntl, os, sys, time\n"
+    "size = fcntl.fcntl(1, getattr(fcntl, 'F_GETPIPE_SZ', 1032))\n"
+    + _PUT_LINES
+)
 
 
-def host_program(body: str) -> list[str]:
-    return [sys.executable, "-I", "-B", "-c", PIPE_SIZE_LINES + body]
+def host_program(body: str, *, need_pipe_size: bool = False) -> list[str]:
+    helper = PIPE_SIZE_HELPER if need_pipe_size else PUT_HELPER
+    return [sys.executable, "-I", "-B", "-c", helper + body]
 
 
 class DrainTests(unittest.TestCase):
@@ -202,6 +240,7 @@ class DrainTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.tmp = Path(temporary.name)
 
+    @unittest.skipUnless(HAS_LINUX_PIPE_SIZE, PIPE_SIZE_REASON)
     def test_t1_a_host_that_fills_the_pipe_is_not_measured_while_blocked(self) -> None:
         marker = self.tmp / "written"
         body = (
@@ -212,13 +251,14 @@ class DrainTests(unittest.TestCase):
             "time.sleep(60)\n"
         )
         start, rss, peak, error = host_measure.measure_once(
-            host_program(body), idle_s=1.5, ready_timeout_s=10,
+            host_program(body, need_pipe_size=True), idle_s=1.5, ready_timeout_s=10,
         )
         self.assertIsNone(error)
         self.assertTrue(marker.exists())
         self.assertGreaterEqual(rss, 32 * 1024)
         self.assertGreaterEqual(peak, rss)
 
+    @unittest.skipUnless(HAS_LINUX_PIPE_SIZE, PIPE_SIZE_REASON)
     def test_t2_the_drain_counts_the_bytes_and_keeps_none(self) -> None:
         marker = self.tmp / "written"
         body = (
@@ -236,7 +276,9 @@ class DrainTests(unittest.TestCase):
             return total
 
         with mock.patch.object(host_measure, "drain_output", counting):
-            result = host_measure.measure_once(host_program(body), idle_s=1.5, ready_timeout_s=10)
+            result = host_measure.measure_once(
+                host_program(body, need_pipe_size=True), idle_s=1.5, ready_timeout_s=10,
+            )
         self.assertIsNone(result[3])
         self.assertTrue(marker.exists())
         self.assertEqual(len(counts), 1)
@@ -283,6 +325,7 @@ class DrainTests(unittest.TestCase):
 
         self.assertEqual(host_measure.drain_output(Broken(), 10), 0)
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_t3_a_fragment_then_end_of_output_is_a_failed_start(self) -> None:
         command = host_program("os.write(1, b'rea')\n")
         result = host_measure.measure_once(command, idle_s=0, ready_timeout_s=10)
@@ -296,6 +339,7 @@ class DrainTests(unittest.TestCase):
         for row in counted:
             self.assertIn("successful_runs=1/2", row["detail"])
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_t4_a_line_with_a_newline_is_counted(self) -> None:
         command = host_program("os.write(1, b'ready\\n')\ntime.sleep(60)\n")
         result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
@@ -303,11 +347,13 @@ class DrainTests(unittest.TestCase):
         self.assertIsNotNone(result[0])
         self.assertIsNotNone(result[1])
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_t5_a_fragment_while_the_host_keeps_running_times_out(self) -> None:
         command = host_program("os.write(1, b'rea')\ntime.sleep(60)\n")
         result = host_measure.measure_once(command, idle_s=0, ready_timeout_s=0.5)
         self.assertEqual(result, (None, None, None, "no ready line within 0.5 seconds"))
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_a_slow_line_counts_once_it_is_complete(self) -> None:
         command = host_program(
             "os.write(1, b'rea')\ntime.sleep(0.6)\nos.write(1, b'dy\\n')\ntime.sleep(60)\n"
@@ -316,11 +362,13 @@ class DrainTests(unittest.TestCase):
         self.assertIsNone(result[3])
         self.assertGreaterEqual(result[0], 600)
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_a_lone_newline_is_a_ready_line(self) -> None:
         command = host_program("os.write(1, b'\\n')\ntime.sleep(60)\n")
         result = host_measure.measure_once(command, idle_s=0.2, ready_timeout_s=10)
         self.assertIsNone(result[3])
 
+    @unittest.skipUnless(HAS_LINUX_PIPE_SIZE, PIPE_SIZE_REASON)
     def test_the_ready_time_is_the_readline_return_not_a_drained_chunk(self) -> None:
         body = (
             "os.write(1, b'ready\\n')\n"
@@ -328,11 +376,14 @@ class DrainTests(unittest.TestCase):
             "put(2 * size)\n"
             "time.sleep(60)\n"
         )
-        result = host_measure.measure_once(host_program(body), idle_s=1.5, ready_timeout_s=10)
+        result = host_measure.measure_once(
+            host_program(body, need_pipe_size=True), idle_s=1.5, ready_timeout_s=10,
+        )
         self.assertIsNone(result[3])
         self.assertLess(result[0], 900)
 
-    @unittest.skipUnless(shutil.which("sh"), "requires a POSIX shell")
+    @unittest.skipUnless(LINUX_PROC and shutil.which("sh"),
+                         LINUX_REASON + " and a POSIX shell")
     def test_bound_holds_with_a_grandchild_and_a_host_that_writes_after_ready(self) -> None:
         command = [
             sys.executable, "-I", "-B", "-c",
@@ -363,6 +414,7 @@ class DrainPromiseTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.tmp = Path(temporary.name)
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_k1_the_tools_own_peak_memory_does_not_grow_with_what_the_host_writes(self) -> None:
         # Measured with tracemalloc in this process: it traces every allocation of the reader
         # thread, a list of chunks and one growing buffer of bytes alike, so a drain that keeps
@@ -1429,6 +1481,7 @@ class ReadyLineBoundTests(unittest.TestCase):
         # figure, so the peak below is judged against the bound the setting ships with.
         return getattr(host_measure, "READY_LINE_MAX_BYTES", 65536)
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_the_peak_before_a_newline_stays_under_a_figure_of_the_bound(self) -> None:
         # Measured with tracemalloc in this process, as the drain's peak test does: every byte
         # the reader keeps in any form raises the traced peak. The host writes WRITTEN_BYTES
@@ -1451,6 +1504,7 @@ class ReadyLineBoundTests(unittest.TestCase):
         self.assertIn("start line is longer than the bound", result[3])
         self.assertIn(f"of {bound} bytes (ready_line_max_bytes)", result[3])
 
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_the_bound_still_tells_nothing_a_fragment_and_a_first_line_apart(self) -> None:
         cases = (
             # (bound, what the host writes, then ends (True) or keeps running, words or None)
@@ -1506,7 +1560,7 @@ class ReadyLineBoundTests(unittest.TestCase):
                 reader_wait_s=0.05, ready_line_max_bytes=value,
             ), (0.5, 0.05))
 
-    def test_the_command_line_takes_the_setting_and_refuses_it_out_of_range(self) -> None:
+    def test_the_command_line_refuses_ready_line_max_bytes_out_of_range(self) -> None:
         for value in ("0", "1048577"):
             with self.subTest(value=value):
                 words = io.StringIO()
@@ -1514,6 +1568,9 @@ class ReadyLineBoundTests(unittest.TestCase):
                     host_measure.main(["--runs", "1", "--ready-line-max-bytes", value])
                 self.assertEqual(caught.exception.code, 2)
                 self.assertIn("--ready-line-max-bytes must be from 1 to 1048576", words.getvalue())
+
+    @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
+    def test_the_command_line_enforces_ready_line_max_bytes_on_a_child(self) -> None:
         printed = io.StringIO()
         host = host_program("os.write(1, b'ready\\n')\ntime.sleep(60)\n")
         with contextlib.redirect_stdout(printed):
@@ -1530,6 +1587,84 @@ class ReadyLineBoundTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         return temporary.name
+
+
+class PlatformSupportTests(unittest.TestCase):
+    """Off Linux the tool measures nothing, starts nothing and says why; these run on every OS."""
+
+    PLATFORMS = ("win32", "darwin")
+
+    def assert_unavailable_rows(self, printed: str) -> None:
+        rows = [json.loads(line) for line in printed.splitlines()]
+        self.assertEqual(len(rows), len(ROW_NAMES))
+        self.assertEqual({row["name"] for row in rows}, ROW_NAMES)
+        for row in rows:
+            self.assertEqual(set(row), ROW_KEYS)
+            self.assertEqual(row["status"], "unavailable")
+            self.assertIn("unsupported platform", row["detail"])
+            self.assertIn("Linux", row["detail"])
+            self.assertIn("measured, one host, not a budget", row["detail"])
+
+    def test_unsupported_platform_returns_unavailable_rows_without_starting_a_child(self) -> None:
+        for plat in self.PLATFORMS:
+            with self.subTest(platform=plat):
+                never = mock.Mock(side_effect=AssertionError("must not start"))
+                with mock.patch.object(host_measure.sys, "platform", plat), \
+                        mock.patch.object(host_measure, "start_host", never):
+                    self.assertFalse(host_measure.platform_supported())
+                    once = host_measure.measure_once([sys.executable], idle_s=0)
+                    self.assertEqual(once[:3], (None, None, None))
+                    self.assertIn("unsupported platform", once[3])
+                    self.assertIn(repr(plat), once[3])
+                    self.assertIn("Linux", once[3])
+                    self.assertEqual(
+                        host_measure.measure_runs([sys.executable], runs=2, idle_s=0),
+                        [once, once],
+                    )
+                    printed = io.StringIO()
+                    with contextlib.redirect_stdout(printed):
+                        code = host_measure.main(["--runs", "1", "--idle-s", "0"])
+                    self.assertEqual(code, 0)
+                    self.assert_unavailable_rows(printed.getvalue())
+                    for entry in (host_measure.measure_once, host_measure.measure_runs):
+                        with self.assertRaises(ValueError) as caught:
+                            entry([sys.executable], idle_s=-1)
+                        self.assertIn("Nothing was started.", str(caught.exception))
+                never.assert_not_called()
+        self.assertTrue(host_measure.platform_supported("linux"))
+        self.assertFalse(host_measure.platform_supported("win32"))
+        self.assertFalse(host_measure.platform_supported("darwin"))
+
+    def test_pipe_output_refuses_unsupported_platform(self) -> None:
+        class NoFileno:
+            def fileno(self) -> int:
+                raise AssertionError("fileno must not be called")
+
+        no_blocking = mock.Mock(side_effect=AssertionError("set_blocking must not be called"))
+        no_select = mock.Mock(side_effect=AssertionError("select must not be called"))
+        with mock.patch.object(host_measure.sys, "platform", "win32"), \
+                mock.patch.object(host_measure.os, "set_blocking", no_blocking), \
+                mock.patch.object(host_measure.select, "select", no_select):
+            with self.assertRaises(OSError) as caught:
+                host_measure.PipeOutput(NoFileno(), 0.05, threading.Event())
+        self.assertIn("unsupported platform", str(caught.exception))
+        # A Linux whose select module has no poll is refused the same way, never sent to select.
+        pollless = types.SimpleNamespace(select=no_select)
+        with mock.patch.object(host_measure.sys, "platform", "linux"), \
+                mock.patch.object(host_measure, "select", pollless), \
+                mock.patch.object(host_measure.os, "set_blocking", no_blocking):
+            with self.assertRaises(OSError):
+                host_measure.PipeOutput(NoFileno(), 0.05, threading.Event())
+        no_blocking.assert_not_called()
+        no_select.assert_not_called()
+
+    @unittest.skipIf(LINUX_PROC, "runs unpatched only off Linux")
+    def test_unpatched_cli_on_non_linux_host_emits_clean_unavailable_rows(self) -> None:
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code = host_measure.main(["--runs", "1", "--idle-s", "0"])
+        self.assertEqual(code, 0)
+        self.assert_unavailable_rows(printed.getvalue())
 
 
 if __name__ == "__main__":

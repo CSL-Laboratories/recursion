@@ -213,7 +213,22 @@ class ControlClient:
             if body is not None:
                 sent["Content-Type"] = "application/json"
             sent.update(headers or {})
-            connection.request(method, path, body=body, headers=sent)
+            try:
+                connection.request(method, path, body=body, headers=sent)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # RFC 9112 section 9.6: a peer rejecting a request before
+                # reading the body (such as 413 body_too_large) may write its
+                # error response and close while the body write is still in
+                # flight. Read a complete early response if one arrived;
+                # otherwise re-raise the original write error.
+                if connection.sock is None:
+                    raise
+                try:
+                    response = connection.getresponse()
+                    return response.status, dict(response.getheaders()), response.read()
+                except (http.client.HTTPException, OSError):
+                    pass
+                raise
             response = connection.getresponse()
             return response.status, dict(response.getheaders()), response.read()
         finally:

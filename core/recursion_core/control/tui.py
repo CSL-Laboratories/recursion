@@ -14,8 +14,10 @@ sends nothing and stops no run.
 
 from __future__ import annotations
 
+import os
 import sys
 
+from recursion_core import settings as settings_file
 from recursion_core.control.client import SocketAPI
 from recursion_core.tui import term
 
@@ -23,6 +25,9 @@ from recursion_core.tui import term
 def main(argv: list[str] | None = None, **streams) -> int:
     """``streams`` are ``tui.term.main``'s own keyword arguments (tests pass stdin and stdout)."""
 
+    if "close_stop_wait_ms" not in streams:
+        env = os.environ if streams.get("environ") is None else streams["environ"]
+        streams["close_stop_wait_ms"] = settings_file.load(env)["tui.close_stop_wait_ms"]
     return term.main(sys.argv[1:] if argv is None else argv, SocketAPI, **streams)
 
 

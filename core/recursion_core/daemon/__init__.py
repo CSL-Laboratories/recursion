@@ -63,6 +63,26 @@ STOP_RESEND_MAX_S = 600.0
 # record that should name the cgroup carries none.
 CGROUP_UNREAD = 'unit gone; the recorded cgroup could not be read'
 CGROUP_UNRECORDED = 'unit gone; the control record carries no cgroup to walk'
+# The record of how a run ended, kept in the run's own directory: <state>/runs/<run_id>/end.json.
+END_RECORD = 'end.json'
+
+
+def end_words(end):
+    """What a person reads of a run's end beside ``terminated``: '' for a plain end.
+
+    A run in whose cgroup the kernel counted a memory kill is never a plain end: the words name the kill
+    and the run's own exit. Where the count could not be read the words say so, and why; the end is then
+    what the unit's Result says.
+    """
+    result = end.get('unit_result') or 'unknown'
+    kills = end.get('memory_kills')
+    if isinstance(kills, int) and kills > 0:
+        return (f'a process of this run was ended by the system for lack of memory ({kills} processes); '
+                f"the run's own exit was {end.get('exit') or 'unknown'} (systemd's result: {result})")
+    if kills is None:
+        return (f"the run ended (systemd's result: {result}); the memory kill count could not be read: "
+                f"{end.get('memory_kills_unknown') or 'no reason was given'}")
+    return ''
 
 
 def require_free_threaded():
@@ -910,7 +930,7 @@ class Daemon:
         try:
             if boot is None:
                 raise OSError('boot_id unreadable')
-            stopped = not_loaded = False
+            stopped = not_loaded = ended_itself = False
             if run.stop_requested and (send_stop or self._stop_send_due(run.run_id)):
                 try:
                     self.manager.stop(run.unit)
@@ -925,6 +945,7 @@ class Daemon:
                 # The last request failed and its wait is not over: only look, and keep saying why.
                 detail = detail or run.detail
             observation = self.manager.observe(run.unit)
+            ended_itself = observation == 'empty'  # the unit's own end, not one a Stop brought about
             # A gone (not-found) unit is terminated only with a recorded Stop and either
             # this reconcile's stop returning (systemctl stop waits for inactive, then
             # systemd garbage-collects the unit) or systemd answering that stop with "not
@@ -958,10 +979,65 @@ class Daemon:
         if state == 'terminated' and not self._termination_attested(run.unit):
             state = 'stopping' if run.stop_requested else 'unknown'
             detail = detail or 'process still alive; termination not attested'
+        if state == 'terminated' and ended_itself:
+            detail = self._read_end(run, detail)
         # An observation that changes nothing is not written: every write is a full publish
         # of the registry file (ADV1-6).
         if (state, detail[:500]) != (run.state, run.detail):
             self.registry.state(run.run_id, state, detail)
+
+    def _read_end(self, run, detail):
+        """The end of ``run`` as its manager reads it: said in the row's detail, kept in ``END_RECORD``.
+
+        Called once, when the run is first recorded ``terminated`` because its unit was seen ended on its
+        own. A run ended through a Stop reads as stopped, never as a plain end, and keeps its end as before.
+        A manager that reads no end (a stand-in) changes nothing. An end that cannot be read is said as a
+        count that could not be read, never taken as a plain end.
+        """
+        read = getattr(self.manager, 'read_end', None)
+        if not callable(read):
+            return detail
+        try:
+            end = dict(read(run.unit))
+        except Exception as exc:  # noqa: BLE001
+            log.exception('reading the end of %s failed', run.run_id)
+            end = {'unit_result': None, 'exit': None, 'memory_kills': None,
+                   'memory_kills_unknown': f'the end could not be read ({type(exc).__name__})'}
+        kills = end.get('memory_kills')
+        end['end_cause'] = 'memory_kill' if isinstance(kills, int) and kills > 0 else 'ended'
+        self._write_end_record(run.run_id, end)
+        said = end_words(end)
+        return f'{said}; {detail}' if said and detail else (said or detail)
+
+    def _write_end_record(self, run_id, end):
+        """Write ``END_RECORD`` into the run's own directory where the launcher made one.
+
+        A run with no directory of its own keeps its end in the row's detail only. A link is never
+        followed, and a write that fails is logged, never raised.
+        """
+        if not RUN_ID.fullmatch(run_id):
+            return
+        run_dir = Path(self.registry.directory) / 'runs' / run_id
+        try:
+            info = os.lstat(run_dir)
+        except OSError:
+            return
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return
+        tmp = run_dir / (END_RECORD + '.tmp')
+        try:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                json.dump(end, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, run_dir / END_RECORD)
+        except (OSError, TypeError, ValueError) as exc:
+            log.error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
 
     def _recorded_cgroup_clear(self, run, cgroup=None):
         """``(clear, why)``. ``clear`` is True when every cgroup known for ``run`` is absent or
@@ -1083,10 +1159,16 @@ def read_held_cgroup(parent_fd, name, identity):
     The leaf ``name`` is opened relative to ``parent_fd``. Its ``cgroup.procs``, its
     ``cgroup.events`` and each child directory are opened relative to their own directory's
     descriptor, each with ``O_NOFOLLOW``, so a path changed after the parent was opened is
-    not read. Returns ``(pids, populated)`` for the leaf and its descendants, ``'absent'``
-    when the held parent no longer holds ``name``, or None when the read cannot be made: a
-    link, a leaf that is not ``identity`` ``(st_dev, st_ino)``, a read error, a cycle, or a
-    tree past the walk bounds.
+    not read. The walk is depth first and opens a child directory only when it descends
+    into it. Each level it stands in keeps one descriptor and the names it has not visited
+    yet, so at most ``CGROUP_WALK_MAX_DEPTH + 1`` of its directory descriptors are open at
+    once, however many child directories a level holds, and one more only while a level's
+    file is read. Both walk bounds are checked before a child is opened, and every
+    descriptor the walk opened is shut before it answers.
+    Returns ``(pids, populated)`` for the leaf and its descendants, ``'absent'`` when the
+    held parent no longer holds ``name``, or None when the read cannot be made: a link, a
+    leaf that is not ``identity`` ``(st_dev, st_ino)``, a read error, a cycle, or a tree
+    past the walk bounds.
     """
     nofollow = getattr(os, 'O_NOFOLLOW', 0)
     directory_flag = getattr(os, 'O_DIRECTORY', 0)
@@ -1094,58 +1176,72 @@ def read_held_cgroup(parent_fd, name, identity):
         return None
     flags = os.O_RDONLY | directory_flag | nofollow | getattr(os, 'O_CLOEXEC', 0)
     try:
-        leaf = os.open(name, flags, dir_fd=parent_fd)
+        entered = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         return 'absent' if exc.errno == errno.ENOENT else None
     except (ValueError, TypeError, NotImplementedError):
         return None
-    stack = [(leaf, 0)]
+    # One frame per level the walk stands in: its descriptor, its depth, and the names of
+    # the level not visited yet. ``entered`` is a directory opened but not yet read.
+    frames = []
+    depth = 0
     seen = set()
     nodes = 0
     pids = []
     populated = False
     try:
-        info = os.fstat(leaf)
+        info = os.fstat(entered)
         if (info.st_dev, info.st_ino) != identity:
             return None
-        while stack:
-            fd, depth = stack.pop()
-            try:
+        while True:
+            if entered is not None:
                 nodes += 1
                 if depth > CGROUP_WALK_MAX_DEPTH or nodes > CGROUP_WALK_MAX_NODES:
                     return None
-                current = os.fstat(fd)
+                current = os.fstat(entered)
                 ident = (current.st_dev, current.st_ino)
                 if not stat.S_ISDIR(current.st_mode) or ident in seen:
                     return None
                 seen.add(ident)
-                for token in _read_held_file(fd, 'cgroup.procs').split():
+                for token in _read_held_file(entered, 'cgroup.procs').split():
                     if not token.isdigit():
                         return None
                     pids.append(int(token))
-                events = _read_held_file(fd, 'cgroup.events')
+                events = _read_held_file(entered, 'cgroup.events')
                 fields = dict(line.split() for line in events.splitlines() if line.strip())
                 if fields.get('populated') not in (None, '0', '1'):
                     return None
                 populated = populated or fields.get('populated') == '1'
-                for entry in os.listdir(fd):
-                    try:
-                        child = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-                    except OSError as exc:
-                        if exc.errno in (errno.ENOENT, errno.ESRCH):
-                            continue
-                        return None
-                    if stat.S_ISLNK(child.st_mode):
-                        return None
-                    if stat.S_ISDIR(child.st_mode):
-                        stack.append((os.open(entry, flags, dir_fd=fd), depth + 1))
-            finally:
+                frames.append((entered, depth, os.listdir(entered)))
+                entered = None
+            if not frames:
+                return pids, populated
+            fd, level, names = frames[-1]
+            if not names:
+                frames.pop()
                 os.close(fd)
-        return pids, populated
+                continue
+            entry = names.pop()
+            try:
+                child = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ESRCH):
+                    continue
+                return None
+            if stat.S_ISLNK(child.st_mode):
+                return None
+            if not stat.S_ISDIR(child.st_mode):
+                continue
+            if level + 1 > CGROUP_WALK_MAX_DEPTH or nodes + 1 > CGROUP_WALK_MAX_NODES:
+                return None
+            depth = level + 1
+            entered = os.open(entry, flags, dir_fd=fd)
     except (OSError, ValueError, TypeError, NotImplementedError):
         return None
     finally:
-        for fd, _ in stack:
+        if entered is not None:
+            os.close(entered)
+        for fd, _, _ in frames:
             os.close(fd)
 
 
@@ -1511,16 +1607,14 @@ class SystemdUserManager:
     def _held_cgroup_live(self, parent_fd, name, info):
         """The re-read after a refused rmdir, through the held parent fd, never by a path.
 
-        The answers of ``_recorded_cgroup_live``: True when a listed pid is alive, False when
-        the leaf is gone from the held parent or its subtree reads clear, None when the read
-        cannot be made, a populated bit has no confirmed death, or a pid's read did not say.
+        True when a listed pid is alive, False when the leaf's subtree reads clear, None when
+        the leaf is gone from the held parent, the read cannot be made, a populated bit has no
+        confirmed death, or a pid's read did not say.
         """
         walked = read_held_cgroup(parent_fd, name, (info.st_dev, info.st_ino))
-        if walked == 'absent':
-            # The kernel removes a cgroup directory only once it holds no process, and only
-            # on a cgroup2 mount. Elsewhere the leaf may have been moved away while in use.
-            return False if held_cgroup2_mount(parent_fd) else None
-        if walked is None:
+        if walked is None or walked == 'absent':
+            # A leaf gone under its name after a refused rmdir may have been renamed with a
+            # live process still in it, so its absence is doubt, never a clear read.
             return None
         pids, populated = walked
         unknown = False
@@ -1537,14 +1631,18 @@ class SystemdUserManager:
     def remove_cleared_cgroup(self, unit, group, *, marker=None, identity=None):
         """Remove the recorded cgroup directory after a walk found it empty.
 
-        ``removed`` only when this call's ``rmdir`` of the checked inode succeeded, the held
-        parent no longer holds the leaf name, and the recorded path still names that parent.
+        ``removed`` only when this call's ``rmdir`` of the leaf name relative to the held
+        parent succeeded, the held parent no longer holds the leaf name, and the recorded path
+        still names that parent. The rmdir removes the name, not the checked inode: a leaf
+        renamed in its parent and replaced by an empty folder between the identity stat and
+        the rmdir is not told apart.
         ``absent`` when the proved directory was already gone. This call did not remove it.
-        ``populated`` when a re-read shows a live process, the re-read could not be made, or
-        after the removal call the held parent still holds the leaf name or the recorded path
-        no longer names the held parent. Also when the leaf is gone from the held parent or was
-        removed but the held parent is not shown to lie on a cgroup2 mount: only that kernel
-        keeps a cgroup from being moved out of its parent, so without it nothing is proved.
+        ``populated`` when a re-read shows a live process, the leaf is gone from the held
+        parent at the re-read, the re-read could not be made, or after the removal call the
+        held parent still holds the leaf name or the recorded path no longer names the held
+        parent. Also when the leaf is gone at the removal call or was removed but the held
+        parent is not shown to lie on a cgroup2 mount: only that kernel keeps a cgroup from
+        being moved out of its parent, so without it nothing is proved.
         ``empty`` when the directory stays, including every doubt and a clear re-read after
         ``rmdir`` answers anything other than ``ENOENT``.
         The parent is opened with ``O_DIRECTORY|O_NOFOLLOW`` and the leaf name is removed

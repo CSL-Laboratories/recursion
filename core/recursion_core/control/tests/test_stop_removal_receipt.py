@@ -57,6 +57,77 @@ def _starter(cgroup: str):
 
     return start
 
+# A child process this module starts for the wide tree. It refuses to run unless its
+# parent test set RC_WIDE_CHILD_DEPTH to 1, and it starts no process of its own.
+_WIDE_CHILD = '''
+import errno, json, os, resource, sys
+from pathlib import Path
+from unittest import mock
+
+if os.environ.get("RC_WIDE_CHILD_DEPTH") != "1":
+    sys.exit(3)
+os.environ["RC_WIDE_CHILD_DEPTH"] = "2"
+
+from recursion_core.control.registry import EMPTY
+from recursion_core.control.tests.fakes import FakeKillTree, make_api
+
+root, width, soft = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+root.mkdir()
+holder = {}
+
+
+def starter(params):
+    unit = "recursion-run-" + params["run_id"] + ".service"
+    directory = root / "app.slice" / unit
+    directory.mkdir(parents=True)
+    holder["directory"] = directory
+    return {"cgroup": "/app.slice/" + unit}
+
+
+kill = FakeKillTree([EMPTY])
+kill.cgroup_root = root
+api, reg, _, _ = make_api(kill, starter=starter)
+run_id = api.call("run.start", {"tenant": "t", "engine": "e", "prompt": "p"})["run"]["run_id"]
+directory = holder["directory"]
+children = [directory / ("c%d" % index) for index in range(width)]
+for level in [directory] + children:
+    level.mkdir(exist_ok=True)
+    (level / "cgroup.procs").write_text("")
+    (level / "cgroup.events").write_text("populated 0\\n")
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, hard), hard))
+
+
+def busy(path, dir_fd=None):
+    raise OSError(errno.EBUSY, "Device or resource busy")
+
+
+with mock.patch("recursion_core.control.api.os.rmdir", busy):
+    answer = api.call("run.stop", {"run_id": run_id})
+stored = reg.get(run_id) or {}
+print(json.dumps({"code": answer.get("code"), "reason": answer.get("reason"),
+                  "state": stored.get("state"),
+                  "proof": (stored.get("stop_attestation") or {}).get("proof"),
+                  "soft": resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+                  "left": sum(child.is_dir() for child in children)}))
+'''
+
+
+def _run_wide_child(code: str, folder: Path, width: int, soft: int) -> tuple[int, str, dict | None]:
+    """Run ``code`` in a child interpreter with the same ``-X`` options. Its last line is JSON."""
+    import recursion_core
+
+    if os.environ.get("RC_WIDE_CHILD_DEPTH"):
+        raise RuntimeError("the wide-tree child does not start another child")
+    env = dict(os.environ, RC_WIDE_CHILD_DEPTH="1")
+    package_root = str(Path(recursion_core.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (package_root, env.get("PYTHONPATH", "")) if p)
+    options = [f"-X{key}" if value is True else f"-X{key}={value}" for key, value in sys._xoptions.items()]
+    done = subprocess.run([sys.executable, *options, "-c", code, str(folder), str(width), str(soft)],
+                          env=env, capture_output=True, text=True, timeout=120)
+    lines = done.stdout.strip().splitlines()
+    return done.returncode, done.stderr[-2000:], json.loads(lines[-1]) if lines else None
+
 
 @unittest.skipUnless(LINUX, "the daemon is Linux only")
 class RemovalReceiptTest(unittest.TestCase):
@@ -666,6 +737,53 @@ class RemovalReceiptTest(unittest.TestCase):
         self.assertEqual((answer["code"], answer.get("reason")), ("pending", "cgroup_populated"), answer)
         self.assertNotEqual((stored or {}).get("state"), "stopped")
         self.assertIsNone((stored or {}).get("stop_attestation"))
+
+    def test_a_clear_ebusy_level_wider_than_the_descriptor_limit_is_stopped(self) -> None:
+        """300 empty child cgroups at one level, with the soft descriptor limit lowered to 256
+        in a child process this test starts. rmdir answers EBUSY.
+
+        The second look keeps one open descriptor per level it stands in, so the width of a
+        level does not run it out of descriptors: the Stop is stopped with proof empty and
+        every child folder stays.
+        """
+        code, err, got = _run_wide_child(_WIDE_CHILD, self.tmp / "wide", 300, 256)
+        self.assertEqual(code, 0, err)
+        self.assertLess(got["soft"], 300, got)
+        self.assertEqual((got["code"], got["state"], got["proof"]), ("stopped", "stopped", "empty"), got)
+        self.assertNotEqual(got["reason"], "cgroup_populated", got)
+        self.assertEqual(got["left"], 300, got)
+
+    def test_a_clear_held_leaf_under_a_swapped_slice_inside_ebusy_rmdir_is_stopped(self) -> None:
+        """Inside the rmdir call app.slice is renamed aside and a link to a clear decoy is put
+        in its place. The held leaf is clear and rmdir answers EBUSY.
+
+        The second look reads the leaf through the parent folder the removal held, so the
+        Stop is stopped with proof empty. The held leaf and the decoy both stay.
+        """
+        api, reg, run_id, holder = self._proved_unit("cg-clear-swap")
+        root, unit, directory = holder["root"], holder["unit"], holder["directory"]
+        (directory / "cgroup.procs").write_text("")
+        (directory / "cgroup.events").write_text("populated 0\n")
+        decoy = self.tmp / "decoy-clear-swap"
+        (decoy / unit).mkdir(parents=True)
+        state = {"done": False}
+
+        def swap(path: object, dir_fd: int | None = None) -> None:
+            if not state["done"]:
+                state["done"] = True
+                (root / "app.slice").rename(root / "app.slice.held")
+                (root / "app.slice").symlink_to(decoy, target_is_directory=True)
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        with mock.patch("recursion_core.control.api.os.rmdir", swap):
+            answer = api.call("run.stop", {"run_id": run_id})
+        stored = reg.get(run_id)
+        proof = (stored or {}).get("stop_attestation") or {}
+        self.assertTrue(state["done"])
+        self.assertEqual(answer["code"], "stopped", answer)
+        self.assertEqual(proof.get("proof"), "empty", proof)
+        self.assertTrue((root / "app.slice.held" / unit).is_dir())
+        self.assertTrue((decoy / unit).is_dir())
 
     def _sleeper(self) -> subprocess.Popen:
         """A ``sleep`` child this test starts and ends itself. Nothing else is signalled."""

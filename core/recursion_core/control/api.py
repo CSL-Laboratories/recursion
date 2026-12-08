@@ -641,8 +641,11 @@ class ControlAPI:
     def _remove_recorded_cgroup(self, rec: dict) -> str:
         """Remove this run's cgroup directory only when the path is proved.
 
-        ``removed``: this call's ``rmdir`` of the checked inode succeeded, the held parent no
-        longer holds the leaf name, and the recorded path still names that parent.
+        ``removed``: this call's ``rmdir`` of the leaf name relative to the held parent
+        succeeded, the held parent no longer holds the leaf name, and the recorded path still
+        names that parent. The rmdir removes the name, not the checked inode: a leaf renamed
+        in its parent and replaced by an empty folder between the identity stat and the rmdir
+        is not told apart.
         ``absent``: the proved directory was already gone. This call did not remove it.
         ``populated``: a re-read shows a process, the re-read could not be made, or after the
         removal call the held parent still holds the leaf name or the recorded path no longer

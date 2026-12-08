@@ -25,6 +25,81 @@ from recursion_core.daemon.tests.test_adv1_stop_restart import GROUP, LINUX, Scr
 
 BOOT = 'boot-removal'
 
+# A child process this module starts for the wide tree. It refuses to run unless its
+# parent test set RC_WIDE_CHILD_DEPTH to 1, and it starts no process of its own.
+_WIDE_CHILD = '''
+import errno, json, os, resource, sys, time
+from pathlib import Path
+from unittest import mock
+
+if os.environ.get('RC_WIDE_CHILD_DEPTH') != '1':
+    sys.exit(3)
+os.environ['RC_WIDE_CHILD_DEPTH'] = '2'
+
+from recursion_core.control.api import ControlAPI
+from recursion_core.daemon import Daemon, Registry
+from recursion_core.daemon import control_adapter as adapter
+from recursion_core.daemon import launcher
+from recursion_core.daemon.tests.test_adv1_stop_restart import GROUP, ScriptedManager, show
+
+tmp, width, soft = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+tmp.mkdir()
+root = tmp / 'cg'
+unit = 'recursion-run-run-x.service'
+directory = root / 'app.slice' / unit
+children = [directory / ('c%d' % index) for index in range(width)]
+directory.mkdir(parents=True)
+for level in [directory] + children:
+    level.mkdir(exist_ok=True)
+    (level / 'cgroup.procs').write_text('')
+    (level / 'cgroup.events').write_text('populated 0\\n')
+manager = ScriptedManager(root, show(LoadState='not-found', ActiveState='inactive', SubState='dead',
+                                     ControlGroup='', InvocationID='', MainPID='0',
+                                     ExecMainStartTimestampMonotonic='0'), stop='not_loaded')
+daemon = Daemon(Registry(tmp / 'state'), manager, boot_id=lambda: 'boot-wide')
+daemon.registry.add('run-x', 'boot-wide')
+registry = adapter.DurableRunRegistry(daemon.registry, processes=adapter.pid_alive(manager))
+registry.put({'run_id': 'run-x', 'tenant': 't', 'engine': 'claude_code', 'state': 'running',
+              'cgroup': GROUP, 'started_at': 1.0, 'stop': None, 'start_key': None})
+api = ControlAPI(registry, launcher.UnitKillTree(daemon, poll_s=0.01), lambda p: {}, time.time,
+                 confirm_timeout_s=0.3)
+hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
+resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, hard), hard))
+
+
+def busy(path, dir_fd=None):
+    raise OSError(errno.EBUSY, 'Device or resource busy')
+
+
+with mock.patch('recursion_core.daemon.os.rmdir', busy):
+    answer = api.call('run.stop', {'run_id': 'run-x'})
+    direct = manager.remove_cleared_cgroup(unit, GROUP, marker='cg-wide')
+run = api.call('run.status', {'run_id': 'run-x'})['run']
+daemon.close()
+print(json.dumps({'code': answer.get('code'), 'reason': answer.get('reason'), 'state': run.get('state'),
+                  'proof': (run.get('stop_attestation') or {}).get('proof'), 'direct': direct,
+                  'soft': resource.getrlimit(resource.RLIMIT_NOFILE)[0],
+                  'left': sum(child.is_dir() for child in children)}))
+'''
+
+
+def _run_wide_child(code, folder, width, soft):
+    """Run ``code`` in a child interpreter with the same ``-X`` options. Its last line is JSON."""
+    import sys
+
+    import recursion_core
+
+    if os.environ.get('RC_WIDE_CHILD_DEPTH'):
+        raise RuntimeError('the wide-tree child does not start another child')
+    env = dict(os.environ, RC_WIDE_CHILD_DEPTH='1')
+    package_root = str(Path(recursion_core.__file__).resolve().parents[1])
+    env['PYTHONPATH'] = os.pathsep.join(p for p in (package_root, env.get('PYTHONPATH', '')) if p)
+    options = [f'-X{key}' if value is True else f'-X{key}={value}' for key, value in sys._xoptions.items()]
+    done = subprocess.run([sys.executable, *options, '-c', code, str(folder), str(width), str(soft)],
+                          env=env, capture_output=True, text=True, timeout=120)
+    lines = done.stdout.strip().splitlines()
+    return done.returncode, done.stderr[-2000:], json.loads(lines[-1]) if lines else None
+
 
 def proven_on(folder):
     """The stand-in for the mount check: a held folder on ``folder``'s file system is proven.
@@ -288,6 +363,118 @@ class ManagerRemovalReceiptTest(unittest.TestCase):
         self.assertNotIn("get('proof') == 'empty'", source)
         self.assertIn("in ('empty', 'removed')", source)
 
+    def test_a_clear_ebusy_level_wider_than_the_descriptor_limit_is_stopped(self):
+        """300 empty child cgroups at one level, with the soft descriptor limit lowered to 256
+        in a child process this test starts. rmdir answers EBUSY.
+
+        The daemon remover's second look keeps one open descriptor per level it stands in,
+        so the Stop is stopped with proof empty, the remover itself answers empty, and every
+        child folder stays.
+        """
+        code, err, got = _run_wide_child(_WIDE_CHILD, self.tmp / 'wide', 300, 256)
+        self.assertEqual(code, 0, err)
+        self.assertLess(got['soft'], 300, got)
+        self.assertEqual((got['code'], got['state'], got['proof']), ('stopped', 'stopped', 'empty'), got)
+        self.assertNotEqual(got['reason'], 'cgroup_populated', got)
+        self.assertEqual(got['direct'], 'empty', got)
+        self.assertEqual(got['left'], 300, got)
+
+    def _level(self, directory, procs=''):
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / 'cgroup.procs').write_text(procs)
+        (directory / 'cgroup.events').write_text('populated 0\n')
+
+    def _wide_leaf(self, name, procs_in_last=''):
+        """A leaf with six child folders, each with one grandchild folder."""
+        leaf = self.tmp / 'walk' / name / 'leaf'
+        self._level(leaf)
+        for index in range(6):
+            self._level(leaf / f'c{index}', procs_in_last if index == 5 else '')
+            self._level(leaf / f'c{index}' / 'g')
+        return leaf
+
+    def _held_walk(self, leaf, identity=None):
+        """``read_held_cgroup`` on ``leaf``: its answer, the most directory descriptors and
+        the most descriptors of any kind it held open at once, and the count it left open."""
+        from recursion_core.daemon import read_held_cgroup
+
+        def open_now():
+            names = os.listdir('/proc/self/fd')
+            return len(names), sum(os.path.isdir(f'/proc/self/fd/{n}') for n in names)
+
+        real_open = os.open
+        parent_fd = real_open(leaf.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if identity is None:
+                info = os.stat(leaf)
+                identity = (info.st_dev, info.st_ino)
+            base = open_now()
+            peak = [0, 0]
+
+            def counting_open(*args, **kwargs):
+                fd = real_open(*args, **kwargs)
+                now = open_now()
+                peak[0] = max(peak[0], now[1] - base[1])
+                peak[1] = max(peak[1], now[0] - base[0])
+                return fd
+
+            with mock.patch('recursion_core.daemon.os.open', counting_open):
+                answer = read_held_cgroup(parent_fd, leaf.name, identity)
+            left = open_now()[0] - base[0]
+        finally:
+            os.close(parent_fd)
+        return answer, tuple(peak), left
+
+    def test_the_held_walk_holds_one_descriptor_per_level_on_every_answer(self):
+        """With the depth bound set to 2, the second look never holds more than three
+        directory descriptors open at once, however wide a level is, and one more only while
+        it reads a level's file. It leaves none open.
+
+        A clear tree and a tree with a pid are read. Each refusal answers None: a leaf name
+        that is a link to the identified folder, a leaf that is not the identified one, a
+        folder that reads as one already visited, a tree past the node bound, and a tree
+        past the depth bound.
+        """
+        import stat as stat_module
+
+        bound = 3
+        with mock.patch('recursion_core.daemon.CGROUP_WALK_MAX_DEPTH', 2):
+            results = {}
+            results['clear'] = (self._held_walk(self._wide_leaf('clear')), ([], False))
+            pid = os.getpid()
+            results['pid'] = (self._held_walk(self._wide_leaf('pid', f'{pid}\n')), ([pid], False))
+            real = self._wide_leaf('link')
+            real = real.rename(real.parent / 'real')
+            (real.parent / 'leaf').symlink_to(real, target_is_directory=True)
+            info = os.stat(real)
+            results['link leaf'] = (self._held_walk(real.parent / 'leaf', (info.st_dev, info.st_ino)), None)
+            leaf = self._wide_leaf('identity')
+            info = os.stat(leaf)
+            results['identity'] = (self._held_walk(leaf, (info.st_dev, info.st_ino + 1)), None)
+            leaf = self._wide_leaf('cycle')
+            leaf_info = os.stat(leaf)
+            real_fstat = os.fstat
+
+            def same_folder(fd):
+                found = real_fstat(fd)
+                return leaf_info if stat_module.S_ISDIR(found.st_mode) else found
+
+            with mock.patch('recursion_core.daemon.os.fstat', same_folder):
+                results['cycle'] = (self._held_walk(leaf), None)
+            with mock.patch('recursion_core.daemon.CGROUP_WALK_MAX_NODES', 5):
+                results['nodes'] = (self._held_walk(self._wide_leaf('nodes')), None)
+            leaf = self._wide_leaf('depth')
+            self._level(leaf / 'c0' / 'g' / 'd')
+            results['depth'] = (self._held_walk(leaf), None)
+        for case, ((answer, (directories, every), left), expected) in results.items():
+            with self.subTest(case=case):
+                if isinstance(answer, tuple):
+                    answer = (sorted(answer[0]), answer[1])
+                self.assertEqual(answer, expected)
+                self.assertLessEqual(directories, bound)
+                self.assertLessEqual(every, bound + 1)
+                self.assertEqual(left, 0)
+
     def _sleeper(self):
         """A ``sleep`` child this test starts and ends itself. Nothing else is signalled."""
         proc = subprocess.Popen(['sleep', '300'])
@@ -397,6 +584,120 @@ class ManagerRemovalReceiptTest(unittest.TestCase):
         self.assertTrue((decoytop / 'cg' / 'app.slice' / unit).is_dir())
 
 
+    def _clear_leaf(self):
+        """The recorded leaf, read clear: no pid listed and populated 0."""
+        unit = 'recursion-run-run-x.service'
+        leafdir = self.root / 'app.slice' / unit
+        leafdir.mkdir(parents=True)
+        (leafdir / 'cgroup.procs').write_text('')
+        (leafdir / 'cgroup.events').write_text('populated 0\n')
+        return unit, leafdir
+
+    def _stop_with_rmdir(self, rmdir):
+        api = self._api(self._forgotten())
+        with mock.patch('recursion_core.daemon.os.rmdir', rmdir), \
+                mock.patch('recursion_core.control.api.os.rmdir', rmdir):
+            answer = api.call('run.stop', {'run_id': 'run-x'})
+        return answer, api.call('run.status', {'run_id': 'run-x'})['run']
+
+    def test_a_leaf_renamed_inside_a_refused_rmdir_is_not_stopped(self):
+        """Inside the rmdir call the leaf gains a live pid and is renamed in its own parent, then
+        rmdir answers EBUSY. The held parent no longer holds the recorded name, but the renamed
+        leaf still lists the live pid, so absence under that name proves nothing: the Stop is
+        pending with no proof and the pid is not signalled.
+        """
+        unit, leafdir = self._clear_leaf()
+        renamed = leafdir.parent / 'renamed.scope'
+        child = self._sleeper()
+        swap, state = self._swap_in_rmdir(leafdir, child, lambda: leafdir.rename(renamed), busy=True)
+        answer, run = self._stop_with_rmdir(swap)
+        self.assertTrue(state['done'])
+        self.assertNotEqual(answer['code'], 'stopped', answer)
+        self.assertEqual((answer['code'], answer.get('reason')), ('pending', 'cgroup_populated'), answer)
+        self.assertIsNone(run.get('stop_attestation'), run)
+        self.assertFalse(leafdir.exists())
+        self.assertEqual((renamed / 'cgroup.procs').read_text().split(), [str(child.pid)])
+        self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
+    def test_a_refused_rmdir_of_a_leaf_still_there_with_a_live_pid_stays_pending(self):
+        """Inside the rmdir call the leaf gains a live pid and stays under its name; rmdir answers
+        EBUSY. The Stop is pending with no proof, the leaf stays and the pid is not signalled.
+        """
+        unit, leafdir = self._clear_leaf()
+        child = self._sleeper()
+        swap, state = self._swap_in_rmdir(leafdir, child, lambda: None, busy=True)
+        answer, run = self._stop_with_rmdir(swap)
+        self.assertTrue(state['done'])
+        self.assertEqual((answer['code'], answer.get('reason')), ('pending', 'cgroup_populated'), answer)
+        self.assertIsNone(run.get('stop_attestation'), run)
+        self.assertEqual((leafdir / 'cgroup.procs').read_text().split(), [str(child.pid)])
+        self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
+    def test_a_refused_rmdir_of_a_clear_leaf_still_there_is_stopped_proof_empty(self):
+        """rmdir answers EBUSY and the leaf is still under its name and reads clear: stopped with
+        proof empty, and the leaf stays.
+        """
+        unit, leafdir = self._clear_leaf()
+
+        def busy(path, dir_fd=None):
+            raise OSError(errno.EBUSY, 'Device or resource busy')
+
+        answer, run = self._stop_with_rmdir(busy)
+        self.assertEqual(answer['code'], 'stopped', answer)
+        self.assertEqual(run['stop_attestation']['proof'], 'empty', run)
+        self.assertTrue(leafdir.is_dir())
+
+    def test_a_done_rmdir_of_a_clear_leaf_is_stopped_proof_removed(self):
+        """rmdir of the clear leaf succeeds: stopped with proof removed, and the leaf is gone."""
+        unit, leafdir = self._clear_leaf()
+        for name in ('cgroup.procs', 'cgroup.events'):
+            (leafdir / name).unlink()  # a cgroup folder's files leave with it; a plain folder's do not
+        real_rmdir = os.rmdir
+        calls = []
+
+        def done(path, dir_fd=None):
+            calls.append(path)
+            return real_rmdir(path) if dir_fd is None else real_rmdir(path, dir_fd=dir_fd)
+
+        answer, run = self._stop_with_rmdir(done)
+        self.assertEqual(calls, [unit])
+        self.assertEqual(answer['code'], 'stopped', answer)
+        self.assertEqual(run['stop_attestation']['proof'], 'removed', run)
+        self.assertFalse(leafdir.exists())
+
+    def test_the_remover_answers_after_a_refused_or_done_rmdir(self):
+        """The manager's remover called directly: a leaf renamed inside a refused rmdir is
+        populated (unknown), a leaf still there with a live pid is populated, a clear leaf
+        still there is empty, and a done rmdir is removed.
+        """
+        def busy(path, dir_fd=None):
+            raise OSError(errno.EBUSY, 'Device or resource busy')
+
+        for case in ('renamed', 'live', 'clear', 'done'):
+            with self.subTest(case=case):
+                self.root = self.tmp / ('cg-' + case)
+                unit, leafdir = self._clear_leaf()
+                group = '/app.slice/' + unit
+                rmdir = busy
+                if case in ('renamed', 'live'):
+                    child = self._sleeper()
+                    move = (lambda: leafdir.rename(leafdir.parent / 'renamed.scope')) if case == 'renamed' \
+                        else (lambda: None)
+                    rmdir, state = self._swap_in_rmdir(leafdir, child, move, busy=True)
+                if case == 'done':
+                    for name in ('cgroup.procs', 'cgroup.events'):
+                        (leafdir / name).unlink()
+                    rmdir = os.rmdir
+                manager = self._forgotten()
+                with mock.patch('recursion_core.daemon.os.rmdir', rmdir):
+                    outcome = manager.remove_cleared_cgroup(unit, group, marker='cg-' + case)
+                expected = {'renamed': 'populated', 'live': 'populated', 'clear': 'empty', 'done': 'removed'}
+                self.assertEqual(outcome, expected[case])
+                if case in ('renamed', 'live'):
+                    self.assertTrue(state['done'])
+                    self.assertIsNone(child.poll(), 'the sleep child was signalled')
+
+
 @unittest.skipUnless(LINUX, 'the daemon is Linux only')
 class ManagerMountCheckTest(unittest.TestCase):
     """A Stop reads stopped only when the remover's held parent lies on a cgroup2 mount.
@@ -492,7 +793,6 @@ class ManagerMountCheckTest(unittest.TestCase):
         fd = os.open('/sys/fs/cgroup', os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
         self.assertTrue(held_cgroup2_mount(fd))
-
 
 if __name__ == '__main__':
     unittest.main()

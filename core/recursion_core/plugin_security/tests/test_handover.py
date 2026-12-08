@@ -9,6 +9,7 @@ shows gone. Every file lives in a temporary folder the test made.
 from __future__ import annotations
 
 import array
+import errno
 import inspect
 import json
 import os
@@ -22,6 +23,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -756,6 +758,124 @@ class ChannelTimeoutTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 handover._sender(channel)
         self.assertEqual(before, fd_count(), "sender leaked when settimeout(0.0) failed")
+
+    def _assert_cut_and_released(self, table, x, y, host_end, before) -> None:
+        self.assertEqual(-1, x.fileno(), "offered socket was left open")
+        self.assertEqual(before - 1, fd_count(), "a descriptor leaked")
+        self.assertEqual((), table.handed("host-1"))
+        _data, got = receive_handover(host_end, 65536, timeout=2.0)
+        self.assertIsNotNone(got, "the descriptor went with the first byte")
+        self.addCleanup(got.close)
+        self.assertEqual(b"", got.recv(16))  # the connection the host received is already cut
+        y.settimeout(2.0)
+        self.assertEqual(b"", y.recv(1))  # and its peer saw it end
+
+    def _trickle_pair(self, step):
+        """A channel whose sendmsg takes one byte and the descriptor, and whose every send takes one byte.
+
+        Each send moves a fake clock on by ``step`` seconds and never raises BlockingIOError, as when
+        the host drains the channel as fast as the core writes. ``sends`` counts the send calls.
+        """
+        clock = [0.0]
+        sends = []
+
+        class Trickle(socket.socket):
+            def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+                return super().sendmsg([bytes(buffers[0][:1])], ancdata, flags)
+
+            def send(self, data, flags=0):
+                sends.append(len(data))
+                clock[0] += step
+                return super().send(bytes(data[:1]), flags)
+
+        raw, host_end = socket.socketpair()
+        channel = Trickle(fileno=raw.detach())
+        self.addCleanup(channel.close)
+        self.addCleanup(host_end.close)
+        self.enterContext(mock.patch.object(handover, "time", types.SimpleNamespace(monotonic=lambda: clock[0])))
+        return channel, host_end, sends
+
+    def test_partial_sends_that_never_block_stop_at_the_cap_and_cut_the_connection(self) -> None:
+        channel, host_end, sends = self._trickle_pair(0.25)
+        x, y = socket.socketpair()
+        self.addCleanup(x.close)
+        self.addCleanup(y.close)
+        table = HandoverTable()
+        self.addCleanup(table.cut_host, "host-1")
+        payload = b"m" * 64
+        pidfd = pidfd_of(self)
+        before = fd_count()
+        with self.assertRaises(Refused) as caught:
+            table.hand_over("host-1", channel, x, payload, host_pidfd=pidfd, send_timeout_s=1.0)
+        self.assertEqual((REFUSED_CODE, "channel_broken"), (caught.exception.code, caught.exception.detail))
+        # The cap is 1 s and every send takes 0.25 s: four sends, then the cap has passed.
+        self.assertEqual(4, len(sends), "the send went on past the cap")
+        self._assert_cut_and_released(table, x, y, host_end, before)
+
+    def test_a_send_that_writes_nothing_cuts_the_connection_at_once(self) -> None:
+        sends = []
+
+        class Stuck(socket.socket):
+            def sendmsg(self, buffers, ancdata=(), flags=0, address=None):
+                return super().sendmsg([bytes(buffers[0][:1])], ancdata, flags)
+
+            def send(self, data, flags=0):
+                sends.append(len(data))
+                if len(sends) > 50:  # bounds the loop the cut must prevent
+                    raise RuntimeError("the send was repeated after it wrote nothing")
+                return 0
+
+        raw, host_end = socket.socketpair()
+        channel = Stuck(fileno=raw.detach())
+        self.addCleanup(channel.close)
+        self.addCleanup(host_end.close)
+        x, y = socket.socketpair()
+        self.addCleanup(x.close)
+        self.addCleanup(y.close)
+        table = HandoverTable()
+        self.addCleanup(table.cut_host, "host-1")
+        pidfd = pidfd_of(self)
+        before = fd_count()
+        with self.assertRaises(Refused) as caught:
+            table.hand_over("host-1", channel, x, PAYLOAD, host_pidfd=pidfd, send_timeout_s=1.0)
+        self.assertEqual((REFUSED_CODE, "channel_broken"), (caught.exception.code, caught.exception.detail))
+        self.assertEqual(1, len(sends))
+        self._assert_cut_and_released(table, x, y, host_end, before)
+
+    def test_the_offered_socket_is_closed_even_when_the_cut_after_a_send_raises(self) -> None:
+        channel, host_end = socket.socketpair()
+        self.addCleanup(channel.close)
+        self.addCleanup(host_end.close)
+        channel.settimeout(2.0)  # the send goes through a duplicate, closed after the send
+
+        class CloseRaises(socket.socket):
+            def close(self):
+                super().close()
+                raise RuntimeError("close of the duplicate failed")
+
+        def sender(chan):
+            dup = CloseRaises(fileno=os.dup(chan.fileno()))
+            dup.settimeout(0.0)
+            return dup
+
+        real_cut = handover._cut_fd
+
+        def cut_then_raise(fd):
+            real_cut(fd)
+            raise OSError(errno.EIO, "shutdown failed")
+
+        x, y = socket.socketpair()
+        self.addCleanup(x.close)
+        self.addCleanup(y.close)
+        table = HandoverTable()
+        self.addCleanup(table.cut_host, "host-1")
+        pidfd = pidfd_of(self)
+        before = fd_count()
+        with mock.patch.object(handover, "_sender", sender), mock.patch.object(handover, "_cut_fd", cut_then_raise):
+            with self.assertRaises(OSError) as caught:
+                table.hand_over("host-1", channel, x, PAYLOAD, host_pidfd=pidfd)
+        self.assertEqual(errno.EIO, caught.exception.errno)
+        self._assert_cut_and_released(table, x, y, host_end, before)
 
 
 _RACE_UNAVAILABLE_RC = 77

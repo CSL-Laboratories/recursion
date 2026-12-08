@@ -30,6 +30,9 @@ What this module keeps, each with its own test in ``tests/test_handover.py``:
 - Once the descriptor has gone with the first bytes, any error in sending the rest of
   the message, whatever its type, cuts the connection (``shutdown``, not only
   ``close``) before the error reaches the caller: nothing usable is left at the host.
+  The rest is held to the same cap as the first send: a rest not sent in full by then
+  (even through sends that each take part of it without blocking), or a send that
+  takes none of it, cuts the connection the same way, refused ``channel_broken``.
 - Every hand-over, ``cut`` and ``cut_host`` of a host holds that host's lock: a
   hand-over takes it before the host is checked, so a ``cut_host`` waits for a
   hand-over in progress, and for a ``cut`` still shutting a connection down. The
@@ -300,13 +303,15 @@ class HandoverTable:
             return HandoverResult(HANDED, handle)
         except BaseException:  # every refusal and every other error after _hold releases held and sock
             if not registered:
-                if sent:
-                    fd = held.detach()
-                    if fd >= 0:
-                        _cut_fd(fd)
-                else:
-                    held.close()
-                sock.close()
+                try:
+                    if sent:
+                        fd = held.detach()
+                        if fd >= 0:
+                            _cut_fd(fd)
+                    else:
+                        held.close()
+                finally:  # sock is closed even when the cut raises
+                    sock.close()
             raise
         finally:
             if sender is not None and sender is not channel:
@@ -332,8 +337,15 @@ class HandoverTable:
         rest = payload[sent:]
         try:
             while rest:  # the descriptor went with the first byte; the rest of the message must follow
+                if time.monotonic() >= deadline:  # sends that never block still end at the cap
+                    _cut_fd(sock.detach())
+                    raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
                 try:
-                    rest = rest[sender.send(rest, flags):]
+                    wrote = sender.send(rest, flags)
+                    if wrote <= 0:  # nothing written: the rest can never follow
+                        _cut_fd(sock.detach())
+                        raise Refused(REFUSED_CODE, CHANNEL_BROKEN) from None
+                    rest = rest[wrote:]
                 except BlockingIOError:
                     left = deadline - time.monotonic()
                     if left <= 0:

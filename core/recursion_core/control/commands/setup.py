@@ -9,29 +9,33 @@ Each command prints one JSON object on stdout. Success is ``"code": "ok"`` (exit
 ``changed`` (whether a file was written or removed), ``unit`` (its path) and ``next`` (the
 ``systemctl --user`` commands that apply the change; none is run here); ``install`` and
 ``upgrade`` add ``stores``, one ``{"kind", "path", "created"}`` for the breaker store and one for
-the revocation store. A refusal is ``"code": <kind>`` with ``detail`` (exit 1). A file-system error
+the revocation store, and ``ledger`` (``kind``, ``path``, ``created``, ``detail``). With no anchor
+key, ``detail`` is ``needs the anchor key, which recursiond install makes`` and the ledger file is not created. A refusal
+is ``"code": <kind>`` with ``detail`` (exit 1). A file-system error
 on the way (a folder the user cannot write, a full disk) is the refusal ``filesystem_error``, its
 detail naming the error and the path; files written before it stay written, so the answer does not
 say that nothing changed. ``XDG_CONFIG_HOME`` naming another folder than ``~/.config`` is refused
 ``config_home_elsewhere``, before anything is read: a user manager started with it reads its units
-from there, not from ``~/.config/systemd/user`` where these commands write. ``XDG_STATE_HOME``
-naming another folder than ``~/.local/state`` is refused ``state_home_elsewhere`` by ``install`` and
-``upgrade``: a daemon started with it keeps its state there, and the unit puts it in
-``~/.local/state/recursion`` (the S6 sweep's F2 and F1 on #410). Both are read from this command's
-own environment, the nearest this package gets to the user manager's (it starts no process to ask
-it); each refusal says how to run the command without the variable. Off Linux the family refuses
+from there, not from ``~/.config/systemd/user`` where these commands write. ``XDG_STATE_HOME`` is the
+person's choice of the state folder: ``install`` and ``upgrade`` make the stores in
+``$XDG_STATE_HOME/recursion`` and write a unit that sets the daemon's ``XDG_STATE_HOME`` to that same
+absolute place (``daemon_install.layout.state_home`` names it; unset or empty is ``~/.local/state``,
+the standard's default). A relative value is refused ``state_home_relative``. With a chosen place the
+answer adds ``state`` (the state folder in use) and, when the default's plugin-security folder holds a
+store, ``stores_left``: one sentence saying those stores are left where they are and not used; the
+product never moves or removes a store. Both variables are read from this command's own environment,
+the nearest this package gets to the user manager's (it starts no process to ask it); the refusal of
+``XDG_CONFIG_HOME`` says how to run the command without it. Off Linux the family refuses
 ``platform_unsupported`` before it reads
 anything (``recursiond`` refuses there first; this holds the same once the family is registered in
 the control CLI).
 
 ``XDG_CONFIG_HOME`` naming another folder than ``~/.config`` is refused ``config_home_elsewhere``,
 before anything is read: a user manager started with it reads its units from there, not from
-``~/.config/systemd/user`` where these commands write. ``XDG_STATE_HOME`` naming another folder than
-``~/.local/state`` is refused ``state_home_elsewhere`` by ``install`` and ``upgrade``: a daemon started
-with it keeps its state there, and the unit leaves it in ``~/.local/state/recursion`` (the S6 sweep's F2
-and F1 on #410, reachable here too). Both are read from this command's own environment, the nearest
-this package gets to the user manager's (it starts no process to ask it); each refusal says how to
-run the command without the variable. A password database that gives no entry for this user (none,
+``~/.config/systemd/user`` where these commands write. ``XDG_STATE_HOME`` chooses the state folder, as
+above; a relative value is refused ``state_home_relative`` by ``install`` and ``upgrade`` before anything
+is read. ``uninstall`` touches no state and does not read it. A password database that gives no entry
+for this user (none,
 or a failed lookup: CPython raises ``KeyError`` for both) is ``home_unknown``, before anything is read.
 
 ``install`` and ``upgrade`` point the unit at the interpreter running this command, and first ask
@@ -55,6 +59,7 @@ import sys
 
 from recursion_core.daemon_install import (InstallRefused, Roots, daemon_exec_args, install, owned_paths, uninstall,
                                            upgrade)
+from recursion_core.daemon_install.layout import chosen_state_home
 
 NAMES = ("install", "upgrade", "uninstall")
 EXIT_OK, EXIT_REFUSED = 0, 1
@@ -127,7 +132,8 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
         elif action in ("install", "upgrade"):
             require_daemon_interpreter(probe(interpreter), interpreter, package)
             step = install if action == "install" else upgrade
-            plan = step(roots, daemon_exec_args(interpreter))
+            chosen = Roots(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
+            plan = step(chosen, daemon_exec_args(interpreter))
         else:
             raise InstallRefused("action", repr(action))
     except InstallRefused as exc:
@@ -141,17 +147,29 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
     if action != "uninstall":
         answer["interpreter"] = interpreter
         answer["stores"] = [{"kind": kind, "path": path, "created": created} for kind, path, created in plan.stores]
+        if plan.ledger is not None:
+            path, created, detail = plan.ledger
+            answer["ledger"] = {"kind": "ledger", "path": path, "created": created, "detail": detail}
+        if plan.state:  # a chosen place: the folder in use, and what is left in the default one
+            answer["state"] = plan.state
+            if plan.left:
+                answer["stores_left"] = plan.left
     _print(out, answer)
     return EXIT_OK
 
 
 def refuse_elsewhere(action: str, environ, roots: Roots) -> None:
-    """Refuse an ``XDG_CONFIG_HOME`` (every command) or ``XDG_STATE_HOME`` (``install``, ``upgrade``,
-    ``provision``) that names another folder than the default under the home. Unset or empty is the
-    default; a relative value names no folder for sure, so it is refused too."""
+    """Refuse an ``XDG_CONFIG_HOME`` (every command) that names another folder than the default under the
+    home, an ``XDG_STATE_HOME`` (``install``, ``upgrade``) that is relative (``state_home_relative``,
+    from the one resolver), or an ``XDG_STATE_HOME`` (``provision``) that names another folder than the
+    default under the home (``state_home_elsewhere``). Unset or empty is the default; a relative
+    ``XDG_CONFIG_HOME`` names no folder for sure, so it is refused too."""
 
+    if action in ("install", "upgrade"):
+        home = roots.home if type(roots) is Roots and type(roots.home) is str else ""
+        chosen_state_home(home, environ.get("XDG_STATE_HOME") or None)
     checks = [("XDG_CONFIG_HOME", ".config", "config_home_elsewhere")]
-    if action in ("install", "upgrade", "provision"):
+    if action == "provision":
         checks.append(("XDG_STATE_HOME", ".local/state", "state_home_elsewhere"))
     for name, default, code in checks:
         value = environ.get(name) or ""

@@ -711,31 +711,107 @@ class ChannelTimeoutTests(unittest.TestCase):
         self.assertEqual(2.0, channel.gettimeout())  # the channel's own timeout and mode are untouched
         self.assertEqual(blocking, os.get_blocking(channel.fileno()))
 
+    def test_closed_timed_channel_releases_held_and_offered_socket_without_leaking_fd(self) -> None:
+        channel, host_end = socket.socketpair()
+        channel.settimeout(2.0)
+        channel.close()
+        host_end.close()
+        x, y = socket.socketpair()
+        self.addCleanup(x.close)
+        self.addCleanup(y.close)
+        y.settimeout(2.0)  # never hang if held duplicate was leaked
+        table = HandoverTable()
+        pidfd = pidfd_of(self)  # open before taking fd_count snapshot
+        before = fd_count()
+        with self.assertRaises(OSError):
+            table.hand_over("host-1", channel, x, PAYLOAD, host_pidfd=pidfd)
+        self.assertEqual(-1, x.fileno(), "offered socket was left open after timed channel failure")
+        try:
+            eof = y.recv(1)
+        except TimeoutError:
+            self.fail("peer did not see EOF within 2s: held duplicate descriptor leaked")
+        self.assertEqual(b"", eof)
+        self.assertEqual(before - 1, fd_count(), "held duplicate descriptor leaked on timed channel failure")
+        self.assertEqual((), table.handed("host-1"))
 
+    def test_sender_releases_duplicate_descriptor_when_setup_raises(self) -> None:
+        channel, host_end = socket.socketpair()
+        self.addCleanup(channel.close)
+        self.addCleanup(host_end.close)
+        channel.settimeout(2.0)
+        before = fd_count()
+        with mock.patch.object(handover.socket, "socket", side_effect=RuntimeError("socket ctor failed")):
+            with self.assertRaises(RuntimeError):
+                handover._sender(channel)
+        self.assertEqual(before, fd_count(), "dup_fd leaked when socket.socket(fileno=dup_fd) failed")
+
+        real_socket = handover.socket.socket
+
+        class FailingTimeoutSocket(real_socket):
+            def settimeout(self, value):
+                raise RuntimeError("settimeout failed")
+
+        before = fd_count()
+        with mock.patch.object(handover.socket, "socket", FailingTimeoutSocket):
+            with self.assertRaises(RuntimeError):
+                handover._sender(channel)
+        self.assertEqual(before, fd_count(), "sender leaked when settimeout(0.0) failed")
+
+
+_RACE_UNAVAILABLE_RC = 77
 RACE_SCRIPT = textwrap.dedent('''\
-    import os, socket, subprocess, sys
+    import errno, os, socket, subprocess, sys
     sys.path.insert(0, sys.argv[1])
     from recursion_core.plugin_security import Refused
     from recursion_core.plugin_security.handover import HandoverTable
-    HOST = chr(10).join(["import os, sys", "if os.fork():", " os._exit(0)", "os.unshare(os.CLONE_NEWUSER)",
-                         "os.write(1, b'g')", "sys.stdin.buffer.read()", ""])
+    HOST = chr(10).join([
+        "import os, sys",
+        "if os.fork():",
+        " os._exit(0)",
+        "try:",
+        " os.unshare(os.CLONE_NEWUSER)",
+        "except OSError as exc:",
+        " os.write(1, f'u:{type(exc).__name__}:{exc}'.encode())",
+        " os._exit(0)",
+        "os.write(1, b'g')",
+        "sys.stdin.buffer.read()",
+        "",
+    ])
     a, b = socket.socketpair()
     host = subprocess.Popen([sys.executable, "-B", "-c", HOST], stdin=b.fileno(), stdout=b.fileno())
-    host_pidfd = os.pidfd_open(host.pid)
+    try:
+        host_pidfd = os.pidfd_open(host.pid)
+    except OSError as exc:
+        b.close()
+        a.close()
+        host.kill()
+        host.wait()
+        if exc.errno in (errno.ENOSYS, errno.EPERM):
+            print("setup: pidfd_open unavailable:", exc)
+            sys.exit(77)
+        raise
     b.close()
     number = host.pid
     host.wait()
     a.settimeout(10)
-    if a.recv(1) != b"g":
-        print("setup: the host's child did not move")
-        sys.exit(0)
+    reply = a.recv(256)
+    if reply != b"g":
+        print("setup: the host's child did not move:", reply.decode("utf-8", "replace"))
+        sys.exit(77)
     a.settimeout(None)
-    with open("/proc/sys/kernel/ns_last_pid", "w") as handle:
-        handle.write(str(number - 1))
+    try:
+        with open("/proc/sys/kernel/ns_last_pid", "w") as handle:
+            handle.write(str(number - 1))
+    except OSError as exc:
+        a.close()
+        print("setup: cannot write ns_last_pid:", exc)
+        sys.exit(77)
     innocent = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
     if innocent.pid != number:
         print("setup: the number went to another process", innocent.pid, number)
+        rc = 77
     else:
+        rc = 0
         x, y = socket.socketpair()
         try:
             print("answer", HandoverTable().hand_over("host-x", a, x, b"m", host_pidfd=host_pidfd).outcome)
@@ -751,6 +827,7 @@ RACE_SCRIPT = textwrap.dedent('''\
             os.wait()
         except ChildProcessError:
             break
+    sys.exit(rc)
 ''')
 
 
@@ -763,15 +840,57 @@ class ProcessDescriptorTests(unittest.TestCase):
         # every process of it ends with the namespace.
         if shutil.which("unshare") is None:
             self.skipTest("no unshare here")
-        run = subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc",
-                              sys.executable, "-B", "-c", RACE_SCRIPT, CORE],
-                             capture_output=True, text=True, timeout=120)
+        try:
+            probe = subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc", "true"],
+                                   capture_output=True, text=True, timeout=30)
+        except FileNotFoundError:
+            self.skipTest("no unshare here")
+        if probe.returncode != 0:
+            self.skipTest("a namespace of the test's own may not be made here: " + probe.stderr.strip()[-200:])
+        try:
+            run = subprocess.run(["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc",
+                                  sys.executable, "-B", "-c", RACE_SCRIPT, CORE],
+                                 capture_output=True, text=True, timeout=120)
+        except FileNotFoundError:
+            self.skipTest("no unshare here")
         out = run.stdout.strip()
-        if run.returncode != 0 and not out:
-            self.skipTest("a namespace of the test's own may not be made here: " + run.stderr.strip()[-200:])
+        if run.returncode == _RACE_UNAVAILABLE_RC:
+            self.skipTest(out or ("a namespace of the test's own may not be made here: " + run.stderr.strip()[-200:]))
+        self.assertEqual(0, run.returncode, f"RACE_SCRIPT exited {run.returncode}: {run.stderr[-400:]}")
         if out.startswith("setup:"):
             self.skipTest(out)
         self.assertEqual("answer host_gone", out, run.stderr[-400:])
+
+    def test_race_script_crash_fails_instead_of_skipping(self) -> None:
+        def fake_run(cmd, **_kw):
+            if "true" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "Traceback (most recent call last):\nImportError: broken\n")
+
+        with mock.patch.object(shutil, "which", return_value="/usr/bin/unshare"):
+            with mock.patch.object(subprocess, "run", side_effect=fake_run):
+                try:
+                    self.test_an_ended_hosts_number_given_to_another_process_is_host_gone()
+                except unittest.SkipTest as exc:
+                    self.fail(f"RACE_SCRIPT crash was silently converted to skipTest: {exc}")
+                except AssertionError:
+                    pass
+                else:
+                    self.fail("RACE_SCRIPT crash unexpectedly passed")
+
+        # Dedicated unavailable status (77), failed unshare probe, or missing unshare still skip cleanly.
+        for label, side_effect in (
+            ("probe_denied", lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "unshare: operation not permitted")),
+            ("script_unavailable_77", lambda cmd, **_kw: (
+                subprocess.CompletedProcess(cmd, 0, "", "") if "true" in cmd
+                else subprocess.CompletedProcess(cmd, 77, "setup: cannot write ns_last_pid", ""))),
+            ("missing_unshare_exec", FileNotFoundError("unshare")),
+        ):
+            with self.subTest(case=label):
+                with mock.patch.object(shutil, "which", return_value="/usr/bin/unshare"):
+                    with mock.patch.object(subprocess, "run", side_effect=side_effect):
+                        with self.assertRaises(unittest.SkipTest):
+                            self.test_an_ended_hosts_number_given_to_another_process_is_host_gone()
 
     def test_a_host_that_has_ended_and_is_not_yet_reaped_is_refused(self) -> None:
         child = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -1352,10 +1471,20 @@ class CutOrderTests(unittest.TestCase):
         self.assertIs(False, out["open_when_cut_host_returned"])
         self.assertFalse(still_open(far))
 
+    _deadlock_join_s = 5.0
+    _cleanup_timeout_s = 2.0
+
+    @staticmethod
+    def _bounded_cut_host(table: HandoverTable, host_id: str, timeout_s: float = 2.0) -> bool:
+        cleaner = threading.Thread(target=table.cut_host, args=(host_id,), daemon=True)
+        cleaner.start()
+        cleaner.join(timeout_s)
+        return not cleaner.is_alive()
+
     def test_cut_cut_host_and_a_hand_over_of_one_host_run_together_without_a_deadlock(self) -> None:
         own = pidfd_of(self)
         table = HandoverTable()
-        self.addCleanup(table.cut_host, "host-1")
+        self.addCleanup(self._bounded_cut_host, table, "host-1", self._cleanup_timeout_s)
         for _ in range(60):
             channel, host_end = socket.socketpair()
             x1, far1 = socket.socketpair()
@@ -1373,7 +1502,7 @@ class CutOrderTests(unittest.TestCase):
                 for thread in threads:
                     thread.start()
                 for thread in threads:
-                    thread.join(5)
+                    thread.join(self._deadlock_join_s)
                 self.assertFalse(any(thread.is_alive() for thread in threads), "cut, cut_host and hand_over locked up")
                 self.assertEqual(HANDED, out["hand"].outcome)
                 table.cut_host("host-1")
@@ -1383,6 +1512,96 @@ class CutOrderTests(unittest.TestCase):
             finally:
                 for s in (channel, host_end, x1, far1, x2, far2):
                     s.close()
+
+    def test_deadlock_test_cleanup_does_not_hang_when_host_lock_is_stuck(self) -> None:
+        real_table_cls = HandoverTable
+        this_mod = sys.modules[__name__]
+
+        # Subtest 1: early exception before worker threads start while host lock is held.
+        with self.subTest("early_exception_with_stuck_host_lock"):
+            table = real_table_cls()
+            locked, release = threading.Event(), threading.Event()
+            self.addCleanup(release.set)
+
+            def holder():
+                with table._host_lock("host-1"):
+                    locked.set()
+                    release.wait(30)
+
+            holder_thread = threading.Thread(target=holder, daemon=True)
+            holder_thread.start()
+            self.assertTrue(locked.wait(5.0))
+            table.hand_over = mock.Mock(side_effect=RuntimeError("early boom"))
+
+            inner = CutOrderTests("test_cut_cut_host_and_a_hand_over_of_one_host_run_together_without_a_deadlock")
+            inner._cleanup_timeout_s = 0.15
+            result = unittest.TestResult()
+
+            def run_inner():
+                with mock.patch.object(this_mod, "HandoverTable", return_value=table):
+                    inner.run(result)
+
+            runner = threading.Thread(target=run_inner, daemon=True)
+            runner.start()
+            runner.join(2.0)
+            stuck = runner.is_alive()
+            release.set()
+            holder_thread.join(5.0)
+            if stuck:
+                runner.join(5.0)
+                self.fail("deadlock test cleanup hung on table.cut_host after early exception")
+            self.assertEqual(len(result.errors), 1, (result.errors, result.failures))
+
+        # Subtest 2: worker threads deadlock on stuck host lock after initial hand_over succeeds.
+        with self.subTest("worker_deadlock_with_stuck_host_lock"):
+            table = real_table_cls()
+            real_hand_over = table.hand_over
+            locked, release = threading.Event(), threading.Event()
+            self.addCleanup(release.set)
+            holder_box = []
+            calls = [0]
+
+            def hand_over_then_lock(*args, **kwargs):
+                calls[0] += 1
+                res = real_hand_over(*args, **kwargs)
+                if calls[0] == 1:
+                    def hold_after_first():
+                        with table._host_lock("host-1"):
+                            locked.set()
+                            release.wait(30)
+
+                    t = threading.Thread(target=hold_after_first, daemon=True)
+                    t.start()
+                    holder_box.append(t)
+                    locked.wait(5.0)
+                return res
+
+            table.hand_over = hand_over_then_lock
+            inner = CutOrderTests("test_cut_cut_host_and_a_hand_over_of_one_host_run_together_without_a_deadlock")
+            inner._deadlock_join_s = 0.05
+            inner._cleanup_timeout_s = 0.15
+            result = unittest.TestResult()
+
+            def run_inner():
+                with mock.patch.object(this_mod, "HandoverTable", return_value=table):
+                    inner.run(result)
+
+            runner = threading.Thread(target=run_inner, daemon=True)
+            runner.start()
+            # On unrepaired code inner ignores _deadlock_join_s (3*5s=15s) and hangs in cleanup;
+            # on repaired code inner completes in ~0.35s.
+            budget = 2.5 if hasattr(CutOrderTests, "_bounded_cut_host") else 17.0
+            runner.join(budget)
+            stuck = runner.is_alive()
+            release.set()
+            for t in holder_box:
+                t.join(5.0)
+            if stuck:
+                runner.join(5.0)
+                self.fail("deadlock test cleanup hung on table.cut_host after worker deadlock")
+            self.assertEqual(len(result.failures), 1, (result.errors, result.failures))
+            self.assertIn("locked up", result.failures[0][1])
+            self.assertEqual(len(result.errors), 0, result.errors)
 
 
 if __name__ == "__main__":

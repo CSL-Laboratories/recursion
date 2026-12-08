@@ -276,35 +276,41 @@ class HandoverTable:
         except OSError:
             raise ValueError("host_pidfd is not an open descriptor") from None
         held = _hold(sock)
-        with self._host_lock(host_id):  # before the check: a cut_host waits for this hand-over
-            try:
+        sender = None
+        sent = False
+        registered = False
+        try:
+            with self._host_lock(host_id):  # before the check: a cut_host waits for this hand-over
                 _check_host(host_pidfd)
-            except Refused:
-                held.close()
-                sock.close()
-                raise
-            except BaseException:
-                held.close()
-                raise
-            sender = _sender(channel)
-            try:
+                sender = _sender(channel)
                 outcome = self._send(channel, sender, held, payload, send_timeout_s)
-            except BaseException:  # every refusal and every other error of the channel releases the connection
-                held.close()
-                sock.close()
-                raise
-            finally:
-                if sender is not channel:
-                    sender.close()
-            if outcome == HOST_SLOW:
-                held.close()
-                return HandoverResult(HOST_SLOW)
-            with self._lock:
-                handle = self._next
-                self._next += 1
-                self._hosts.setdefault(host_id, {})[handle] = held.detach()
+                if outcome == HOST_SLOW:
+                    held.close()
+                    return HandoverResult(HOST_SLOW)
+                sent = True
+                if sender is not None and sender is not channel:
+                    to_close, sender = sender, None
+                    to_close.close()
+                with self._lock:
+                    handle = self._next
+                    self._next += 1
+                    self._hosts.setdefault(host_id, {})[handle] = held.detach()
+                    registered = True
             sock.close()
             return HandoverResult(HANDED, handle)
+        except BaseException:  # every refusal and every other error after _hold releases held and sock
+            if not registered:
+                if sent:
+                    fd = held.detach()
+                    if fd >= 0:
+                        _cut_fd(fd)
+                else:
+                    held.close()
+                sock.close()
+            raise
+        finally:
+            if sender is not None and sender is not channel:
+                sender.close()
 
     def _send(self, channel: socket.socket, sender: socket.socket, sock: socket.socket, payload: bytes,
               send_timeout_s: float) -> str:
@@ -372,8 +378,17 @@ def _sender(channel: socket.socket) -> socket.socket:
     """
     if not channel.gettimeout():
         return channel
-    sender = socket.socket(fileno=os.dup(channel.fileno()))
-    sender.settimeout(0.0)
+    dup_fd = os.dup(channel.fileno())
+    try:
+        sender = socket.socket(fileno=dup_fd)
+    except BaseException:
+        os.close(dup_fd)
+        raise
+    try:
+        sender.settimeout(0.0)
+    except BaseException:
+        sender.close()
+        raise
     return sender
 
 

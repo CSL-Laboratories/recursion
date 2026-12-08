@@ -157,8 +157,10 @@ class RunRegistry(Protocol):
 
 class KillTree(Protocol):
     """cgroup + pidfd cleanup. ``request_stop`` runs the #916 procedure (SIGINT to the run, drain, SIGKILL
-    whatever is left after the grace period, via ``cgroup.kill`` and pidfds); ``confirm`` reports whether
-    the run's cgroup is empty, or whether this Stop removed it. Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
+    whatever is left after the grace period, via ``cgroup.kill`` and pidfds); ``confirm`` is not a
+    read-only check: it may end what is still in the run's cgroup before it answers (the daemon's
+    ``UnitKillTree`` does so through ``cgroup_clear``), with ``timeout_s`` as its deadline, and then
+    answers whether the cgroup is empty, or whether this Stop removed it. Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
 
     def request_stop(self, cgroup: str) -> None: ...
 

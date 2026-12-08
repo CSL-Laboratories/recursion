@@ -4,6 +4,42 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `host.v1.json` is `1.0-draft.8`: what a `host_gil_enabled` refusal says (2026-11-28)
+
+A `host_gil_enabled` refusal now says in its `detail` whether the load or call it answers ran in this host:
+`ran` (it ran and the host read its GIL as enabled after it: its effects are not known to the host and its
+result is withheld) or `not_run` (the host refused it before it ran: every load and call after the first
+such refusal, and work the channel's own checks refused before any plugin code ran). The daemon never sends
+work answered `ran` again by itself. No field is added and the `detail`'s form is not narrowed: a refusal of
+this code with another detail still validates and is still read, since a newer peer may say more. The
+fixtures `h10-host-gil-enabled.json` (`ran`) and `h12-host-gil-enabled-work-not-run.json` (`not_run`) show
+both words. The texts of `x-refusal-codes` are the only change to the file; by the rule above any change
+bumps `N`, so the file is now `1.0-draft.8` (`1.0-draft.5` and `1.0-draft.6` stand on other branches, and `1.0-draft.7` was this entry's number before its last change). What it breaks: a reader that took every
+`host_gil_enabled` refusal for work that never ran reads one whose detail is `ran` wrongly.
+
+`call_failed` now means that the work it answers ran: plugin code ran and failed. At a load before any plugin
+code ran in this host (the first, or one retried after artifacts that did not compile), a load whose artifact
+does not compile ran no plugin code, and is refused `message_invalid` with the detail
+`load: the artifact does not compile` (before, it was `call_failed` naming `SyntaxError`); the host stays up
+and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
+What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
+This holds whatever `compile` raises as an `Exception` (a `SyntaxError`, a `ValueError` for a null byte, a
+`RecursionError` or a `MemoryError` for an artifact nested too deep). A `KeyboardInterrupt` or `SystemExit`
+raised inside `compile` at such a load is the host's own end: no plugin code has run in the host yet; the host
+sends nothing for that load and its process ends with that exception. Once plugin code has run in this host
+(a load whose module raised at its top level, or whose `bind_core` raised, may be retried), plugin code it left
+behind (a trace or profile function, say) may run inside a later load's `compile` and raise there; the host
+cannot tell it from the compiler, so whatever `compile` raises then, an interrupt or an exit too, is answered as
+every other failure of plugin code: `call_failed` (with the lock found on, `host_gil_enabled` with `ran`), and
+the host stays up. What it breaks: a reader that took a compile failure at a retried load for a load that ran
+no plugin code; nothing in the product retries a load today.
+
+`not_run` is said of that load or call only: the host did not enter the plugin's code for it. It does not
+say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or
+profile function the plugin set may run then). The daemon by itself sends again no load or call the host
+refused, `not_run` work included: the host refuses for the rest of its life, and a new host would load the
+plugin again.
+
 ## `host.v1.json` is `1.0-draft.4` (2026-11-26)
 
 Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at
@@ -15,7 +51,23 @@ code raised while it was written, a result that would not fit one frame and, at 
 answer that would not fit one frame. What it breaks: nothing of a message's form; a host that took an
 oversized load now refuses it; a peer that sends a refusal after a bye gets no answer to it.
 
-## `host.v1.json` is `1.0-draft.3` (2026-11-24)
+## `host.v1.json` is `1.0-draft.4` (2026-11-25)
+
+Two changes made side by side, each first written as `1.0-draft.3`, are one draft here: the
+`gil_check` field of the daemon's `hello` with the codes `host_gil_enabled` and `host_start_refused`,
+and the root's seven message forms with the channel's order and the wider `call_failed` and
+`load_too_large`. Each is described below as it was written.
+
+The daemon's first `hello` may carry `gil_check` (`on` or `off`). The host defaults to `on`
+and its own `hello` carries only the channel version. With checking on, a host that reads its GIL
+as enabled after a load or call refuses that work and every later load or call with
+`host_gil_enabled`. A host that cannot start with a clean environment sends one `host_start_refused`
+refusal (detail `restart_failed` or `environment_not_clean`) after its `hello` and ends. Existing hello
+messages still validate.
+
+Plugin code shares the host's process, so it can read and write the channel's two descriptors itself:
+every frame on the channel is the plugin's voice, and the daemon must check each request against that
+plugin's grant and take no result on trust.
 
 The root of the file now applies its seven message forms (`oneOf` over `$defs`): before, an outside
 validator pointed at the file accepted any value at all. The texts say what is true at this head: the

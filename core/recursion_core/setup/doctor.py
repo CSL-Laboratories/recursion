@@ -33,7 +33,10 @@ or world can write, reports every plugin refused. A revocation store is reported
 only when a side file of ``revoked.sqlite3`` remains; the breaker directory alone is
 not that signal, and this report does not create a replacement store. A legacy
 revocation store is reported ``revocation_store_legacy`` and is not rewritten. A
-symlinked ``plugin-security`` directory is refused. The report adds no key to
+symlinked ``plugin-security`` directory, or one that is not a directory, is refused. A
+revocation store that cannot be inspected (a denied or relative ``XDG_STATE_HOME``, a
+directory that cannot be searched, an unexpected error while checking it) is not taken
+as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
 
 Recursion installs no engine. A missing engine binary is unknown, not ok.
@@ -43,6 +46,7 @@ from __future__ import annotations
 
 import contextvars
 import datetime as dt
+import hashlib
 import os
 import shutil
 import stat
@@ -118,6 +122,11 @@ _TRUST_CODES = frozenset({
 _FOLDER_STEP = "run `chmod go-w` on the plugin config folder"
 _FILE_STEP = "the plugin file must be this user's regular file and not writable by group or world"
 _STORE_STEP = "restore the revocation store; a missing store after install refuses every plugin"
+_STORE_BUSY_STEP = "retry `recursiond doctor`; the revocation store changed while reading"
+
+
+def _store_step(code: str) -> str:
+    return _STORE_BUSY_STEP if code == "revocation_store_busy" else _STORE_STEP
 _VERIFY_STEP = "install the signature backend named in plugin_security/README.md"
 
 
@@ -262,13 +271,23 @@ def _probe_linux():
 
 
 def _probe_interpreter():
-    free = (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
-            and bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
-    gil = "GIL off" if free else "with the GIL"
-    shown = f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]} {gil}"
-    if free:
-        return _body("ok", shown)
-    return _body("fail", shown, "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    # The three questions daemon.require_free_threaded asks, in its order: the build, whether the
+    # running interpreter can say its GIL state, and that state. A free-threaded build started with
+    # PYTHON_GIL=1 or -X gil=1 is refused by the daemon, so it is a fail here, never "GIL off".
+    build = (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
+             and bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+    shown = f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]}"
+    if not build:
+        return _body("fail", f"{shown} with the GIL",
+                     "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    check = getattr(sys, "_is_gil_enabled", None)
+    if check is None:
+        return _body("fail", f"{shown} free-threaded build that cannot say whether its GIL is on",
+                     "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    if check():
+        return _body("fail", f"{shown} free-threaded build, GIL on at run time",
+                     "start it with `-X gil=0` or `PYTHON_GIL=0`")
+    return _body("ok", f"{shown} GIL off")
 
 
 def _probe_user_manager():
@@ -653,22 +672,32 @@ _REVOCATION_FILE = "revoked.sqlite3"
 _REVOCATION_SIDES = ("-wal", "-shm", "-journal")
 
 
-def _revocation_side_present(folder) -> bool:
+def _revocation_side_status(folder):
+    """``("present", None)``, ``("absent", None)`` or ``("unknown", detail)`` for the side files.
+
+    ``os.lstat`` and not ``os.path.lexists``: only ``FileNotFoundError`` is absent. Any other
+    error leaves the side file unread, which is not the same as no side file.
+    """
+
     for suffix in _REVOCATION_SIDES:
         side = os.path.join(folder, _REVOCATION_FILE + suffix)
         try:
-            if os.path.lexists(side):
-                return True
-        except OSError:
+            os.lstat(side)
+        except FileNotFoundError:
             continue
-    return False
+        except OSError as exc:
+            return "unknown", f"{type(exc).__name__}: {exc}"
+        return "present", None
+    return "absent", None
 
 
-def _legacy_refusal(path):
-    """The legacy refusal, or None when this open is not that case.
+def _store_refusal(path):
+    """Any typed refusal from a read-only open of the revocation store, or None.
 
-    Read-only. A store that is merely unreadable is left to the plugin rows,
-    which already report that refusal. This never migrates and never creates.
+    Read-only snapshot validation. Propagates ``revocation_store_legacy``,
+    ``revocation_store_invalid``, ``revocation_store_missing``, and any other
+    ``Refused`` error. This never migrates, never creates, and never writes to
+    the live store directory.
     """
 
     from recursion_core.plugin_security.errors import Refused
@@ -677,59 +706,78 @@ def _legacy_refusal(path):
     try:
         trust = TrustStore({}, revocation_store=path, read_only=True)
     except Refused as exc:
-        if exc.code == "revocation_store_legacy":
-            return exc
-        return None
+        return exc
     trust.close()
     return None
 
 
 def _revocation():
-    """``(path or None, state, detail, step)`` for the revocation store.
+    """``(path or None, kind, detail, step)`` for the revocation store.
 
-    ``path`` is set only when the store can be classified. ``fail`` means every
-    installed plugin is reported refused: the directory is a symlink, a side file
-    shows the revocation file is gone, the store is legacy, or ``check_store``
-    refused it. ``unknown`` means the revocation file was never there. The doctor
-    does not create a store and does not migrate one.
+    ``kind`` is ``ok``, ``absent``, ``unknown`` or ``fail``. ``path`` is set only for
+    ``ok``. ``fail`` means every installed plugin is reported refused: the directory is
+    a symlink or not a directory, a side file shows the revocation file is gone,
+    ``check_store`` refused it, or a read-only snapshot open refused it (such as
+    ``revocation_store_legacy`` or ``revocation_store_invalid``). ``absent`` means the
+    store is confirmed not there yet: the directory, or the file in a directory that
+    could be searched, is not there and no side file of it is. ``unknown`` means the
+    store could not be inspected: a denied or relative ``XDG_STATE_HOME``, a denied store
+    file or side file of it (``_REVOCATION_SIDES``, a hard link to a sign-in file among
+    them), a directory that cannot be searched, or an unexpected error while checking it.
+    An uninspectable store is never taken as an empty one. The doctor does not create a
+    store and does not migrate one.
     """
 
     folder = _state_store_dir()
     if folder is None:
         return None, "unknown", "XDG_STATE_HOME is not an absolute path", None
     path = os.path.join(folder, _REVOCATION_FILE)
-    if _denied(folder) or _denied(path):
+    # The side files are checked before any lstat, check_store or snapshot open: a read-only
+    # snapshot copies them, so a denied one is never opened through the store.
+    sides = tuple(path + suffix for suffix in _REVOCATION_SIDES)
+    if _denied(folder) or _denied(path) or any(_denied(side) for side in sides):
         return None, "unknown", "the revocation store is not read", None
-    if not os.path.lexists(path):
-        try:
-            info = os.lstat(folder)
-        except FileNotFoundError:
-            return None, "unknown", "revocation store is not there yet", None
-        except OSError as exc:
-            return None, "unknown", f"{type(exc).__name__}: {exc}", None
-        if stat.S_ISLNK(info.st_mode):
-            return (None, "fail",
-                    "revocation_store_untrusted: plugin-security is a symlink",
-                    _STORE_STEP)
-        if stat.S_ISDIR(info.st_mode) and _revocation_side_present(folder):
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return None, "absent", "revocation store is not there yet", None
+    except OSError as exc:
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
+    if stat.S_ISLNK(info.st_mode):
+        return (None, "fail",
+                "revocation_store_untrusted: plugin-security is a symlink",
+                _STORE_STEP)
+    if not stat.S_ISDIR(info.st_mode):
+        return (None, "fail",
+                "revocation_store_untrusted: plugin-security is not a folder",
+                _STORE_STEP)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        side, side_detail = _revocation_side_status(folder)
+        if side == "present":
             return (None, "fail",
                     "revocation_store_missing: revoked.sqlite3 is gone and a side file of it remains",
                     _STORE_STEP)
-        return None, "unknown", "revocation store is not there yet", None
+        if side == "unknown":
+            return None, "unknown", side_detail, None
+        return None, "absent", "revocation store is not there yet", None
+    except OSError as exc:
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
     from recursion_core.plugin_security.errors import Refused
     from recursion_core.plugin_security.stores import REVOCATION_MAGIC, check_store
 
     try:
         check_store(path, REVOCATION_MAGIC)
+        refusal = _store_refusal(path)
     except Refused as exc:
         detail = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
-        return None, "fail", detail, _STORE_STEP
+        return None, "fail", detail, _store_step(exc.code)
     except Exception as exc:
         return None, "unknown", f"{type(exc).__name__}: {exc}", None
-    legacy = _legacy_refusal(path)
-    if legacy is not None:
-        detail = legacy.code if not legacy.detail else f"{legacy.code}: {legacy.detail}"
-        return None, "fail", detail, _STORE_STEP
+    if refusal is not None:
+        detail = refusal.code if not refusal.detail else f"{refusal.code}: {refusal.detail}"
+        return None, "fail", detail, _store_step(refusal.code)
     return path, "ok", path, None
 
 
@@ -739,12 +787,44 @@ def _refused_rows(names, text, step):
     return [_body("fail", text, step, name) for name in names]
 
 
+def _unknown_rows(names, text, step):
+    if not names:
+        return [_body("unknown", text, step, None)]
+    return [_body("unknown", text, step, name) for name in names]
+
+
+_PLUGIN_ENVELOPE_FILES = ("manifest.json", "plugin.py", "manifest.sig")
+
+
+def _contains_denied_file(source):
+    """True when ``source`` or any item inside it is denied (including hard links).
+
+    Does not follow symlinks and opens no files.
+    """
+
+    if _denied(source):
+        return True
+    for name in _PLUGIN_ENVELOPE_FILES:
+        if _denied(os.path.join(source, name)):
+            return True
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        for item in dirnames:
+            if _denied(os.path.join(dirpath, item)):
+                return True
+        for item in filenames:
+            if _denied(os.path.join(dirpath, item)):
+                return True
+    return False
+
+
 def _peek_plugin(source, plugins, parse_manifest, refused):
     """Plugin id and version from the manifest bytes, or the directory name. No code runs."""
 
     name = os.path.basename(source)
     try:
-        if not plugins._owned_directory(source):
+        if _denied(source) or _denied(os.path.join(source, "manifest.json")):
+            return name, "unknown"
+        if plugins.plugin_directory_verdict(source) is not None:
             return name, "unknown"
         raw = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)
         parsed = parse_manifest(raw)
@@ -753,24 +833,39 @@ def _peek_plugin(source, plugins, parse_manifest, refused):
     return parsed.plugin_id, parsed.version
 
 
-def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id):
+def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id, labels):
     name = os.path.basename(source)
+    directory = None
     try:
-        if not plugins._owned_directory(source):
-            raise plugins.PluginRefused(
-                "plugin_directory_untrusted",
-                "must be an operator-owned directory, not group or world writable")
+        refusal = plugins.plugin_directory_verdict(source)
+        if refusal is not None:
+            raise refusal
         if _denied(source):
             return _body("unknown", "the plugin directory is not read", None, name)
-        manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)
-        artifact = plugins._read_owned(Path(source) / "plugin.py", plugins.MAX_ARTIFACT_BYTES)
-        signature = plugins._read_owned(Path(source) / "manifest.sig", 4096, missing_ok=True)
+        if _contains_denied_file(source):
+            return _body("unknown", "a plugin file is not read", None, name)
+        directory = plugins._read_owned(Path(source), plugins.OPEN_DIRECTORY)
+        if _denied(os.path.join(source, "manifest.json")):
+            return _body("unknown", "a plugin file is not read", None, name)
+        manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES, within=directory)
+        if _denied(os.path.join(source, "plugin.py")):
+            return _body("unknown", "a plugin file is not read", None, name)
+        artifact = plugins._read_owned(
+            Path(source) / "plugin.py", plugins.MAX_ARTIFACT_BYTES, missing_ok=True, within=directory,
+        )
+        if _denied(os.path.join(source, "manifest.sig")):
+            return _body("unknown", "a plugin file is not read", None, name)
+        signature = plugins._read_owned(Path(source) / "manifest.sig", 4096, missing_ok=True, within=directory)
+        signature = None if signature is None else signature.decode("ascii", "replace").strip()
+        registry_label = labels.get(hashlib.sha256(manifest).hexdigest())
+        findings = loader.doctor(manifest, signature, artifact, registry_label, package_dir=directory.fd)
     except plugins.PluginRefused as exc:
         step = _FOLDER_STEP if exc.code == "plugin_directory_untrusted" else _FILE_STEP
         detail = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _body("fail", f"refused: {detail}", step, name)
-    signature = None if signature is None else signature.decode("ascii", "replace").strip()
-    findings = loader.doctor(manifest, signature, artifact, None)
+    finally:
+        if directory is not None:
+            directory.close()
     version = "unknown"
     plugin_id = name
     developer_key = None
@@ -831,7 +926,9 @@ def _probe_plugin_config():
 
 
 def _probe_revocation():
-    _path, state, detail, step = _revocation()
+    _path, kind, detail, step = _revocation()
+    # A store confirmed not there yet is reported unknown, as before.
+    state = "unknown" if kind == "absent" else kind
     return _body(state, detail, step)
 
 
@@ -839,8 +936,10 @@ def _probe_plugins():
     """One row per installed plugin. Reads manifests and calls ``PluginLoader.doctor``.
 
     Plugin code is not run. An untrusted config folder, or a revocation store that does
-    not pass, reports every plugin refused and does not read the plugin files. The
-    revocation store is opened read-only.
+    not pass, reports every plugin refused and does not read the plugin files. A
+    revocation store that cannot be inspected reports every plugin's trust unknown: no
+    plugin is classified against an empty revoked set unless the store is confirmed not
+    there yet. The revocation store is opened read-only.
     """
 
     kind, folder, detail, step, names = _folder_status()
@@ -854,8 +953,8 @@ def _probe_plugins():
     from recursion_core.plugin_security import CoreHealth, PluginLoader, Refused, TrustStore, parse_manifest
     from recursion_core.plugin_security.signing import backend_available, key_id
 
-    rev_path, rev_state, rev_detail, rev_step = _revocation()
-    if rev_state == "fail":
+    rev_path, rev_kind, rev_detail, rev_step = _revocation()
+    if rev_kind == "fail":
         return _refused_rows(names, f"refused: {rev_detail}", rev_step)
     sources = [os.path.join(folder, name) for name in names]
     if not backend_available():
@@ -870,22 +969,27 @@ def _probe_plugins():
                 plugin_id,
             ))
         return rows
+    if _denied(os.path.join(folder, "install.json")):
+        return _unknown_rows(names, "the install configuration is not read", None)
     try:
         install = plugins.read_install(folder)
     except plugins.PluginRefused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _refused_rows(names, f"refused: {shown}", _FILE_STEP)
+    if rev_kind not in ("ok", "absent") or (rev_kind == "ok" and rev_path is None):
+        return _unknown_rows(names, _one_line(f"trust unknown: {rev_detail}", 500), rev_step)
     try:
         trust = TrustStore(install["trusted_keys"], revocation_store=rev_path, read_only=True)
     except Refused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
-        return _refused_rows(names, f"refused: {shown}", _STORE_STEP)
+        return _refused_rows(names, f"refused: {shown}", _store_step(exc.code))
+    labels = install["registry_labels"]
     loader = PluginLoader(trust, install["grants"], install["reserved"], CoreHealth())
     try:
         rows = []
         for source in sources:
             try:
-                rows.append(_one_plugin(loader, source, plugins, parse_manifest, Refused, key_id))
+                rows.append(_one_plugin(loader, source, plugins, parse_manifest, Refused, key_id, labels))
             except Exception as exc:
                 rows.append(_body("unknown", f"{type(exc).__name__}: {exc}", None, os.path.basename(source)))
         return rows

@@ -1178,10 +1178,12 @@ class ConnectionBoundTests(_TmpCase):
             return real_close(sock)
 
         with mock.patch.object(socket.socket, "close", close):
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
-                idle.settimeout(30.0)   # a fail-safe only
-                idle.connect(srv.path)
-                self.assertEqual(idle.recv(1), b"")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stopper:
+                stopper.settimeout(30.0)   # a fail-safe only
+                stopper.connect(srv.path)
+                stopper.sendall(framing.encode_frame({"op": "stop", "run_id": "r1"}))
+                self.assertTrue(framing.read_frame(stopper)["ok"])
+                self.assertEqual(stopper.recv(1), b"")
             self.assertTrue(released.wait(30.0))   # a fail-safe only
         self.assertEqual(events, ["release", "close"])
 

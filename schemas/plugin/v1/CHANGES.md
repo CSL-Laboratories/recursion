@@ -4,7 +4,133 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
-## `host.v1.json` is `1.0-draft.3` (2026-11-24)
+## Plugin row checked files and bounded package walk (2026-11-28)
+
+The row of a loaded plugin now says which files were checked (every listed file, or `plugin.py`
+only, and why) and names the modules the plugin imported that no check covered (`README.md`). A
+checked listed file that the plugin imports itself gets the finding `plugin_imported_listed_files`
+in place of `plugin_imported_unverified_modules`. A listed file that the loader cannot open as a
+regular file while it checks it (its mode, or the mode of a folder on its path, does not let the
+daemon's user read it; it is gone since the presence check; or a folder stands in its place) is
+refused `package_file_missing`, naming the path; an input or output error while the opened file is
+read for its SHA-256 is refused `package_file_unreadable`, naming the path. What it breaks: nothing
+that loads.
+A reader that matched a loaded row word for word finds more words before its registry label; a load
+whose only imports were checked listed files no longer carries `plugin_imported_unverified_modules`;
+and a read error on one listed file, which stopped the daemon from listing any plugin, now refuses
+that plugin alone. No schema changed.
+
+The walk that reads a signed package no longer keeps every folder it visited open until it ends. A
+valid package with many listed folders (601 listed files in 1,200 folders, under a limit of 1,024
+open files) was refused `package_file_missing` and loads now; the walk holds at most the tree's depth
+plus two descriptors (the package folder, each folder on the path in use, and the file it reads), where
+the depth is the number of folders on the longest listed path. A folder replaced between two visits of the walk is refused
+`package_folder_changed`, and running out of open files is refused `package_open_files_exhausted`.
+What it breaks: nothing that loaded before. No schema changed.
+
+## `manifest.v1.json` is `1.0-draft.4` (2026-11-28)
+
+Names only; no field of a manifest changed: three record kinds join the held record kinds, appended in this
+order: `session.v1` (a session a plugin keeps for the runs it asks for), `routine.record.v1` (the person's
+routine record: what a routine may start) and `node.receipt.v1` (what one machine reported for one run's
+Stop). The five held before keep their words. No field declares record kinds yet, so a validator answers
+every manifest as before and nothing is refused for these names here; they are held so that no plugin
+claims one first. The permission `levers` joins the held permissions, after `computer`: to read and move
+settings for the model a person is working with, inside the tiers the person set. A manifest that asks
+for it is refused `permission_reserved` with the words 'levers is reserved; not available in this
+release' before its permissions are checked for an unknown name or for their order, and nothing grants
+it. What it breaks: a manifest that asked for `levers` was refused `manifest_unknown_permission` and is
+now refused `permission_reserved`; a validator refuses it at the same place as before ('enum' at
+'/permissions/N'). A consumer that holds this file to `1.0-draft.2` now reads `1.0-draft.4`. Nothing else a
+validator or the parser answers changes.
+
+## `host.v1.json` is `1.0-draft.9` (2026-11-28)
+
+Names only: no message, field or code changed. The reserved call names a
+plugin's host sends to the daemon grow, appended in this order: `run.input`, `unit.stop`, `event.append`,
+`engine.register`, `routine.propose`, `occurrence.report`, `process.start`, `process.run`. Each is refused
+`call_reserved` with the words 'reserved; not available in this release' before any other check of the name,
+and nothing is built for it: no handler, no record writer, and no permission, since a reservation grants
+nothing; `process.start` and `process.run` will need the existing permission `process` when they are built.
+A plugin's host whose functions offer a held call name is refused `call_reserved` with the same words before
+its end is made. A new list, `x-reserved.daemon_call_names`, holds the call names the daemon is to send a
+plugin's host, apart from `call_names`, whose names a host sends: `computer.snapshot` and `computer.perform`
+(the daemon to the computer and browser executor), `run.ended` (a run ended, with its usage) and
+`admission.check` (whether a run may start; the core's answer is the last). At the host each is refused
+`call_reserved` with the same words before any other check of the name; at the daemon each is a name it
+does not know. The seam of model control and a plugin's private preferences are held the same way: the
+names a host sends grow by `levers.read`, `levers.move`, `levers.propose`, `levers.propose_rule`,
+`prefs.put` and `prefs.get`, and the names the daemon sends by `run.brief` (a run's start brief). The
+names held for the core are one table in `README.md`. A new list, `x-reserved.event_types`, holds event
+types by name: `levers.changed`, model control's one change event; no message carries an event type yet,
+so it is held and not refused here. What it breaks: a host that sent one
+of these names got `call_unknown` and now gets `call_reserved`, and so does a daemon that sends a host one of
+the daemon's names; a plugin whose functions offer one is refused.
+
+## `host.v1.json` is `1.0-draft.8`: what a `host_gil_enabled` refusal says (2026-11-28)
+
+A `host_gil_enabled` refusal now says in its `detail` whether the load or call it answers ran in this host:
+`ran` (it ran and the host read its GIL as enabled after it: its effects are not known to the host and its
+result is withheld) or `not_run` (the host refused it before it ran: every load and call after the first
+such refusal, and work the channel's own checks refused before any plugin code ran). The daemon never sends
+work answered `ran` again by itself. No field is added and the `detail`'s form is not narrowed: a refusal of
+this code with another detail still validates and is still read, since a newer peer may say more. The
+fixtures `h10-host-gil-enabled.json` (`ran`) and `h12-host-gil-enabled-work-not-run.json` (`not_run`) show
+both words. The texts of `x-refusal-codes` are the only change to the file; by the rule above any change
+bumps `N`, so the file is now `1.0-draft.8` (`1.0-draft.5` and `1.0-draft.6` stand on other branches, and `1.0-draft.7` was this entry's number before its last change). What it breaks: a reader that took every
+`host_gil_enabled` refusal for work that never ran reads one whose detail is `ran` wrongly.
+
+`call_failed` now means that the work it answers ran: plugin code ran and failed. At a load before any plugin
+code ran in this host (the first, or one retried after artifacts that did not compile), a load whose artifact
+does not compile ran no plugin code, and is refused `message_invalid` with the detail
+`load: the artifact does not compile` (before, it was `call_failed` naming `SyntaxError`); the host stays up
+and a load that compiles may follow. The daemon never sends work answered `call_failed` again by itself.
+What it breaks: a reader that took `call_failed` with `SyntaxError` for a load that does not compile.
+This holds whatever `compile` raises as an `Exception` (a `SyntaxError`, a `ValueError` for a null byte, a
+`RecursionError` or a `MemoryError` for an artifact nested too deep). A `KeyboardInterrupt` or `SystemExit`
+raised inside `compile` at such a load is the host's own end: no plugin code has run in the host yet; the host
+sends nothing for that load and its process ends with that exception. Once plugin code has run in this host
+(a load whose module raised at its top level, or whose `bind_core` raised, may be retried), plugin code it left
+behind (a trace or profile function, say) may run inside a later load's `compile` and raise there; the host
+cannot tell it from the compiler, so whatever `compile` raises then, an interrupt or an exit too, is answered as
+every other failure of plugin code: `call_failed` (with the lock found on, `host_gil_enabled` with `ran`), and
+the host stays up. What it breaks: a reader that took a compile failure at a retried load for a load that ran
+no plugin code; nothing in the product retries a load today.
+
+`not_run` is said of that load or call only: the host did not enter the plugin's code for it. It does not
+say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or
+profile function the plugin set may run then). The daemon by itself sends again no load or call the host
+refused, `not_run` work included: the host refuses for the rest of its life, and a new host would load the
+plugin again.
+
+## `host.v1.json` is `1.0-draft.4` (2026-11-26)
+
+Words only: no message, field or code changed. A `bye` ends the channel at the end that sent it as at
+the end that took it; after it the end answers each later message with one refusal, drops a refusal
+unanswered and sends nothing of its own, so two ended ends fall silent. A reader of the daemon's frames up to the load's size hands every body to the decoding that
+holds 1 MiB for every type but `load`. The host's side refuses a load whose decoded manifest or file is
+over its size with `load_too_large` and the daemon's words. `call_failed` also answers a value whose own
+code raised while it was written, a result that would not fit one frame and, at the daemon, a core
+answer that would not fit one frame. What it breaks: nothing of a message's form; a host that took an
+oversized load now refuses it; a peer that sends a refusal after a bye gets no answer to it.
+
+## `host.v1.json` is `1.0-draft.4` (2026-11-25)
+
+Two changes made side by side, each first written as `1.0-draft.3`, are one draft here: the
+`gil_check` field of the daemon's `hello` with the codes `host_gil_enabled` and `host_start_refused`,
+and the root's seven message forms with the channel's order and the wider `call_failed` and
+`load_too_large`. Each is described below as it was written.
+
+The daemon's first `hello` may carry `gil_check` (`on` or `off`). The host defaults to `on`
+and its own `hello` carries only the channel version. With checking on, a host that reads its GIL
+as enabled after a load or call refuses that work and every later load or call with
+`host_gil_enabled`. A host that cannot start with a clean environment sends one `host_start_refused`
+refusal (detail `restart_failed` or `environment_not_clean`) after its `hello` and ends. Existing hello
+messages still validate.
+
+Plugin code shares the host's process, so it can read and write the channel's two descriptors itself:
+every frame on the channel is the plugin's voice, and the daemon must check each request against that
+plugin's grant and take no result on trust.
 
 The root of the file now applies its seven message forms (`oneOf` over `$defs`): before, an outside
 validator pointed at the file accepted any value at all. The texts say what is true at this head: the
@@ -89,28 +215,6 @@ earlier, signed or not and with no grant), which can install a finder or import 
 compiled-file prefix after the loader has looked at it, so that Python hands the plugin other code
 for a listed module's name. That code runs under the plugin's signed name and grants, and the
 plugin's record still says every listed file was checked.
-
-The row of a loaded plugin now says which files were checked (every listed file, or `plugin.py`
-only, and why) and names the modules the plugin imported that no check covered (`README.md`). A
-checked listed file that the plugin imports itself gets the finding `plugin_imported_listed_files`
-in place of `plugin_imported_unverified_modules`. A listed file that the loader cannot open as a
-regular file while it checks it (its mode, or the mode of a folder on its path, does not let the
-daemon's user read it; it is gone since the presence check; or a folder stands in its place) is
-refused `package_file_missing`, naming the path; an input or output error while the opened file is
-read for its SHA-256 is refused `package_file_unreadable`, naming the path. What it breaks: nothing
-that loads.
-A reader that matched a loaded row word for word finds more words before its registry label; a load
-whose only imports were checked listed files no longer carries `plugin_imported_unverified_modules`;
-and a read error on one listed file, which stopped the daemon from listing any plugin, now refuses
-that plugin alone. No schema changed.
-
-The walk that reads a signed package no longer keeps every folder it visited open until it ends. A
-valid package with many listed folders (601 listed files in 1,200 folders, under a limit of 1,024
-open files) was refused `package_file_missing` and loads now; the walk holds at most the tree's depth
-plus two descriptors (the package folder, each folder on the path in use, and the file it reads), where
-the depth is the number of folders on the longest listed path. A folder replaced between two visits of the walk is refused
-`package_folder_changed`, and running out of open files is refused `package_open_files_exhausted`.
-What it breaks: nothing that loaded before. No schema changed.
 
 ## `manifest.v1.json` is `1.0-draft.2` (2026-11-18)
 

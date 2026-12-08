@@ -733,7 +733,7 @@ class RulesTest(unittest.TestCase):
                 found = self.read(token)
                 self.assertEqual((found, type(found)), (wanted, type(wanted)))
         hosts = {"one digit": decimal.Context(prec=1), "a small exponent range": decimal.Context(prec=5, Emax=9, Emin=-9),
-                 "every trap set": decimal.Context(traps=list(decimal.Context().flags)),
+                 "every trap set": decimal.Context(traps=list(decimal.DefaultContext.flags)),
                  "no trap set": decimal.Context(traps=[])}
         for name, context in hosts.items():
             with decimal.localcontext(context):

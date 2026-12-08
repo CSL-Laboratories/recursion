@@ -118,6 +118,67 @@ folders the first visit saw. If the daemon runs out of open files during the wal
 the load is refused `package_open_files_exhausted`, whose words say to raise the daemon's limit of
 open files, and never as a missing file; the daemon goes on with the other plugins.
 
+## Names held for the core
+
+Each name below is held so that no plugin takes it first, and nothing behind it is built here. A held name
+used where it belongs is refused with its code and the words 'reserved; not available in this release' (a
+held runtime with its own words); a plugin that declares or offers one is refused at load the same way. A
+held record kind has no field that declares it yet, so it is only held; a manifest field named here
+belongs to a later step and is listed only, never refused on the channel. The tests hold this table equal to the
+schemas and the code, row by row and by count. Every list is only appended to, and reserved is not frozen: a
+held name may be corrected until the first build that answers it.
+
+| Name | Kind | Held in |
+|---|---|---|
+| `run.request` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.open` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.act` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.observe` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.close` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `net.request` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `net.connect` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `run.input` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `unit.stop` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `event.append` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `engine.register` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `routine.propose` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `occurrence.report` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `process.start` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `process.run` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.read` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.move` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.propose` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `levers.propose_rule` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `prefs.put` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `prefs.get` | call a plugin's host sends the daemon | `host.v1.json`, `x-reserved.call_names` |
+| `computer.snapshot` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `computer.perform` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `run.ended` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `admission.check` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `run.brief` | call the daemon sends a plugin's host | `host.v1.json`, `x-reserved.daemon_call_names` |
+| `event` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `guard` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `surface.update` | message type | `host.v1.json`, `x-reserved.message_types` |
+| `trigger` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `agent` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `packet` | run origin | `host.v1.json`, `x-reserved.run_origin` |
+| `levers.changed` | event type | `host.v1.json`, `x-reserved.event_types` |
+| `schedule` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `memory` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `computer` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `levers` | permission | `manifest.v1.json`, `$defs/reserved/$defs/permission` |
+| `wasm-component/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
+| `data/1` | runtime | `manifest.v1.json`, `$defs/reserved/$defs/runtime` |
+| `trigger.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `agent.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `memory.lesson.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `work.packet.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `node.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `session.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `routine.record.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `node.receipt.v1` | record kind | `manifest.v1.json`, `$defs/reserved/$defs/record_kind` |
+| `tuning_rules` | manifest field, listed only | `manifest.v1.json`, no field yet: a later step of model control |
+
 ## What is not decided
 
 - **Recommended, not decided:** that the plugin contract is frozen as version 1 now (as a draft
@@ -132,7 +193,7 @@ open files, and never as a missing file; the daemon goes on with the other plugi
   `python-inprocess/1` retires: every 1.0.x release accepts it and runs it the same way as
   `python-sandboxed/1`, with the finding `runtime_inprocess_retiring`, and from 1.1.0 on it is
   refused `runtime_retired`. Runtimes are only ever appended. Names held for a later release (two
-  runtimes, three permissions, five record kinds) are listed under `$defs/reserved` in
+  runtimes, four permissions, eight record kinds) are listed under `$defs/reserved` in
   `manifest.v1.json`; each is refused with its own text, and reserved is not frozen.
 - **Not decided:** what an install does with a revoked-key list that has expired or cannot be
   fetched. Until that is answered, the last accepted list stays in force, and the absence of a list

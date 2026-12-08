@@ -147,7 +147,7 @@ def _refuse_out_of_files(exc: OSError) -> None:
 def _package_folder_present(directory: Path) -> bool:
     """True when the package folder itself is a folder, not a symbolic link."""
     try:
-        return stat.S_ISDIR(directory.lstat().st_mode)
+        return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
     except OSError:
         return False
 
@@ -163,7 +163,7 @@ def _package_file_present(directory: Path, path: str) -> bool:
     that is not group or other writable).
     """
     *parents, name = path.split("/")
-    if _WALK_BY_FD:
+    if _WALK_BY_FD or isinstance(directory, int):  # a held folder: by descriptor
         return _package_file_present_by_fd(directory, parents, name)
     if not _package_folder_present(directory):
         return False
@@ -182,7 +182,7 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
              | getattr(os, "O_NONBLOCK", 0))
     opened: list[int] = []
     try:
-        opened.append(os.open(directory, flags))
+        opened.append(os.dup(directory) if isinstance(directory, int) else os.open(directory, flags))  # held: a copy
         for part in parents:
             opened.append(os.open(part, flags, dir_fd=opened[-1]))
         return stat.S_ISREG(os.stat(name, dir_fd=opened[-1], follow_symlinks=False).st_mode)
@@ -233,11 +233,14 @@ def _named(rel: str) -> str:
 class _FolderTree:
     """The package folder read one held folder at a time, following no link (see ``_package_file_present``).
 
+    ``root`` is the folder's path, or the descriptor of the folder already opened (then a copy of it is held
+    and the folder is never looked up by its path again).
+
     Only the folder in use and the folders above it are held open, so the walk holds at most the tree's depth
     plus two descriptors (the package folder, each folder on the path in use, and the file it reads), however
-    many folders the package has. A folder opened again is compared with the
-    one first opened at that path (device and inode): one replaced in between is refused ``package_folder_changed``,
-    so every step still reads the folders the first visit saw.
+    many folders the package has. A folder opened again is compared with the one first opened at that path
+    (device and inode): one replaced in between is refused ``package_folder_changed``, so every step still
+    reads the folders the first visit saw.
     """
 
     def __init__(self, root: Path) -> None:
@@ -253,7 +256,7 @@ class _FolderTree:
                 if rel:
                     fd = os.open(name, _DIR_FLAGS, dir_fd=self.folder(parent))
                 else:
-                    fd = os.open(self._root, _DIR_FLAGS)
+                    fd = os.dup(self._root) if isinstance(self._root, int) else os.open(self._root, _DIR_FLAGS)
             except OSError as exc:
                 _refuse_out_of_files(exc)
                 raise
@@ -348,7 +351,7 @@ def _verify_package(directory: Path, files: tuple) -> None:
     """
     listed = dict(files)
     folders = {"/".join(path.split("/")[:depth]) for path in listed for depth in range(1, path.count("/") + 1)}
-    tree = _FolderTree(directory) if _LIST_BY_FD else _PathTree(directory)
+    tree = _FolderTree(directory) if _LIST_BY_FD or isinstance(directory, int) else _PathTree(directory)
     try:
         for path, digest in files:
             parts = path.split("/")
@@ -557,7 +560,9 @@ class PluginLoader:
         """Load an entry artifact and check signed manifests' listed files in package_dir.
 
         Entry bytes supply the entry file when no directory is given. package_dir itself must be
-        a folder, not a symbolic link, and no link inside it is followed. For a signed version 1
+        a folder, not a symbolic link, and no link inside it is followed. package_dir may be the open
+        descriptor of the folder (an int, the caller's to close): the presence check and the verification
+        then read through copies of it and never look the folder up by a path. For a signed version 1
         manifest every listed file must be there, unchanged and the operator's alone, and nothing
         unlisted may stand in the folder (``_verify_package``), and the interpreter may keep no compiled
         files outside it (``_compiled_file_prefix``). With a package folder the

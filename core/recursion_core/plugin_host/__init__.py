@@ -638,10 +638,13 @@ def start(folder):
     """The entry of START_CODE: run the host with Recursion's own code taken from ``folder``.
 
     ``folder`` is on the import path already. ``main`` is read here, at the call, so a stand-in for it
-    is the one that runs."""
+    is the one that runs. Once ``main`` returns (the channel has ended), this entry point ends the process
+    with ``os._exit(0)``, as ``__main__.py`` does, so a plugin's non-daemon thread or ``atexit`` hook cannot
+    outlive the channel; exceptions raised by ``main`` still unwind normally."""
     global _handed_folder
     _handed_folder = folder
-    return main()
+    main()
+    os._exit(0)
 
 
 def main(*, gil_probe: GilProbe | None = None) -> dict:

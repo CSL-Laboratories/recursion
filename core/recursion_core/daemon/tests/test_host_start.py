@@ -12,6 +12,7 @@ the hosts it may start and a time each child may run, and ends every child it st
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import os
@@ -57,6 +58,15 @@ def operator(command):
     return {"core": sys.modules["recursion_core"].__file__, "argv_tail": sys.orig_argv[-2:], "path0": sys.path[0]}
 '''
 LAST_WORD = b'import sys\n\ndef operator(command):\n    return sys.orig_argv[-1]\n'
+THREAD_SOURCE = b'''
+import threading
+
+_never = threading.Event()
+threading.Thread(target=_never.wait, name="left-by-the-plugin").start()
+
+def operator(command):
+    return {"threads": threading.active_count()}
+'''
 
 
 def b64(data):
@@ -528,6 +538,31 @@ class TheHostsOwnRestart(_Folder):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {'alive': False})
 
+    def test_restarted_start_code_host_ends_on_eof_with_non_daemon_thread(self):
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        stdin = b''.join(hc.encode(message) for message in (
+            dict(HELLO, gil_check='off'),
+            load_message(THREAD_SOURCE),
+            {'type': 'call', 'id': 7, 'name': 'operator', 'args': {'command': 'x'}},
+        ))
+        process = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', plugin_host.START_CODE, str(self.core_folder)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+            env={'CSL_HOST_TEST_NOT_CLEAN': '1'},
+        )
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            self.fail('restarted START_CODE host stayed alive after channel EOF with a non-daemon thread')
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stderr, b'')
+        self.assertEqual(read_frames(stdout), [HELLO, {'type': 'result', 'id': 7, 'value': {'threads': 2}}])
+
 
 @unittest.skipUnless(LINUX, 'plugin host units are Linux only')
 class TheDaemonsSideOfAHostWithNoAnswer(_Folder):
@@ -683,6 +718,104 @@ class ARealExtensionInAHostStartedAsTheDaemonStartsIt(_Folder):
             answer = units.call('stand.in', 'operator', {'command': 'x'})
             self.assertEqual((answer['type'], answer['code']), ('refusal', 'host_gil_enabled'), answer)
 
+
+
+class StartEntryEndsWithItsChannelTests(_Folder):
+    """START_CODE's start(folder) entry ends with os._exit(0) after main() returns, matching __main__.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.core_folder = copy_core(self.tmp / 'lib')
+        self.clean_env = {'SYSTEMROOT': os.environ['SYSTEMROOT']} if os.name == 'nt' and 'SYSTEMROOT' in os.environ else {}
+
+    def _run_start_code(self, source, *, call_id, ending):
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        messages = [
+            dict(HELLO, gil_check='off'),
+            load_message(source),
+            {'type': 'call', 'id': call_id, 'name': 'operator', 'args': {'command': 'x'}},
+        ]
+        if ending == 'bye':
+            messages.append(BYE)
+        stdin = b''.join(hc.encode(message) for message in messages)
+        process = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', plugin_host.START_CODE, str(self.core_folder)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+            env=self.clean_env,
+        )
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            self.fail(f'START_CODE host did not exit within 5s after {ending}')
+        return process.returncode, read_frames(stdout), stderr
+
+    def test_start_code_ends_after_bye_and_eof_when_plugin_leaves_a_non_daemon_thread(self):
+        for ending in ('bye', 'eof'):
+            with self.subTest(ending=ending):
+                status, frames, stderr = self._run_start_code(THREAD_SOURCE, call_id=7, ending=ending)
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(stderr, b'')
+                self.assertEqual(frames, [HELLO, {'type': 'result', 'id': 7, 'value': {'threads': 2}}])
+
+    def test_start_code_skips_plugin_atexit_hooks_on_bye_and_eof(self):
+        for ending in ('bye', 'eof'):
+            with self.subTest(ending=ending):
+                marker = self.tmp / f'atexit-{ending}.mark'
+                source = (
+                    'import atexit\n'
+                    f'atexit.register(lambda: open({str(marker)!r}, "w").write("ran"))\n'
+                    'def operator(command):\n'
+                    '    return {"ok": True}\n'
+                ).encode('utf-8')
+                status, frames, stderr = self._run_start_code(source, call_id=9, ending=ending)
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(stderr, b'')
+                self.assertEqual(frames, [HELLO, {'type': 'result', 'id': 9, 'value': {'ok': True}}])
+                self.assertFalse(marker.exists(), f'plugin atexit hook ran after {ending}')
+
+    def test_start_preserves_main_exceptions_and_in_process_main_return(self):
+        code = (
+            'import sys\n'
+            f'sys.path.insert(0, {str(self.core_folder)!r})\n'
+            'from recursion_core import plugin_host\n'
+            'def boom():\n'
+            '    raise SystemExit(plugin_host.EXIT_RESTART_FAILED)\n'
+            'plugin_host.main = boom\n'
+            f'plugin_host.start({str(self.core_folder)!r})\n'
+        )
+        done = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', code],
+            capture_output=True,
+            cwd=self.tmp,
+            env=self.clean_env,
+            timeout=CHILD_LIMIT_S,
+        )
+        self.assertEqual(done.returncode, plugin_host.EXIT_RESTART_FAILED, done.stderr)
+
+        previous = plugin_host._handed_folder
+        self.addCleanup(setattr, plugin_host, '_handed_folder', previous)
+        order = []
+
+        def stand_in_main():
+            order.append('main')
+            return {'status': 'ok'}
+
+        def stand_in_exit(code):
+            order.append(('exit', code))
+
+        with unittest.mock.patch.object(plugin_host, 'main', side_effect=stand_in_main) as mock_main:
+            with unittest.mock.patch.object(plugin_host.os, '_exit', side_effect=stand_in_exit) as mock_exit:
+                plugin_host.start(str(self.core_folder))
+        self.assertEqual(plugin_host._handed_folder, str(self.core_folder))
+        mock_main.assert_called_once_with()
+        mock_exit.assert_called_once_with(0)
+        self.assertEqual(order, ['main', ('exit', 0)])
+        self.assertNotIn('_exit', inspect.getsource(plugin_host.main))
 
 if __name__ == '__main__':
     unittest.main()

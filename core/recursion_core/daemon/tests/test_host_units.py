@@ -119,6 +119,28 @@ def socket_inodes():
 class StartAndStopWithoutAManagerTest(unittest.TestCase):
     """What the launcher asks of systemd-run, and what Stop does, read without starting anything."""
 
+    @staticmethod
+    def _manager_without_systemd(root, unit, group):
+        from recursion_core.daemon import launcher
+
+        kill_file = root / group.lstrip('/') / 'cgroup.kill'
+        kill_file.parent.mkdir(parents=True)
+        kill_file.write_bytes(b'')
+        manager = launcher.EngineUnitManager(cgroup_root=root)
+
+        def state(name, timeout_s):
+            if name == unit and kill_file.read_bytes() == b'1':
+                return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'Job': ''}
+            return {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'Job': ''}
+
+        manager.unit_state = state
+        manager.unit_states = lambda names, timeout_s: {
+            name: {**state(name, timeout_s), 'ControlGroup': '' if kill_file.read_bytes() == b'1' else group}
+            for name in names
+        }
+        manager.stop_units = unittest.mock.Mock(side_effect=AssertionError('stop_units called for an ended unit'))
+        return manager
+
     def test_a_host_unit_is_the_launchers_unit_path_with_pipe_and_no_remain_after_exit(self):
         from recursion_core.daemon import launcher
 
@@ -168,9 +190,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             root = Path(scratch)
             unit = 'recursion-host-0123456789abcdef.service'
             group = '/user.slice/app.slice/' + unit
-            (root / group.lstrip('/')).mkdir(parents=True)
-            (root / group.lstrip('/') / 'cgroup.kill').write_bytes(b'')
-            manager = launcher.EngineUnitManager(cgroup_root=root)
+            manager = self._manager_without_systemd(root, unit, group)
             units = host_units.PluginHostUnits(manager, root / 'state', StandInCore())
             daemon_end, host_end = socket.socketpair()
             self.addCleanup(host_end.close)
@@ -243,9 +263,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             root = Path(scratch)
             unit = 'recursion-host-0123456789abcdef.service'
             group = '/user.slice/app.slice/' + unit
-            (root / group.lstrip('/')).mkdir(parents=True)
-            (root / group.lstrip('/') / 'cgroup.kill').write_bytes(b'')
-            manager = launcher.EngineUnitManager(cgroup_root=root)
+            manager = self._manager_without_systemd(root, unit, group)
             real, kills = manager.kill_cgroup, []
 
             def timed(*args):
@@ -284,6 +302,18 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
                     (folder / 'cgroup.kill').write_bytes(b'')
                     self.assertFalse(manager.kill_cgroup(group, unit))
                     self.assertEqual((folder / 'cgroup.kill').read_bytes(), b'')
+
+    def test_managerless_stop_tests_do_not_invoke_systemctl(self):
+        from recursion_core.daemon import launcher
+
+        with unittest.mock.patch.object(
+            launcher.subprocess,
+            'run',
+            side_effect=FileNotFoundError('systemctl unavailable'),
+        ) as run:
+            self.test_stop_is_the_cgroup_kill_of_the_unit_and_sends_the_host_nothing()
+            self.test_stop_delivers_the_kill_at_once_and_waits_on_nothing_after_it()
+        run.assert_not_called()
 
 
 @unittest.skipUnless(manager_ready(), 'needs a running systemd --user manager with systemd-run 254 or later')

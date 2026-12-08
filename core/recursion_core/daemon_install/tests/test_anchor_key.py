@@ -12,6 +12,7 @@ Linux-only: on Windows install and upgrade refuse ``platform_unsupported`` befor
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib
 import io
 import json
@@ -19,7 +20,9 @@ import logging
 import os
 import sqlite3
 import stat
+import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -55,7 +58,7 @@ def _other_public_key() -> str:
 
 
 @unittest.skipUnless(POSIX_PATHS, "the unit's interpreter path is not absolute on this host")
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only; on Windows install and upgrade refuse "
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only; on Windows install and upgrade refuse "
                      "platform_unsupported, tested in test_unit_surrogate.py")
 class AnchorKeyTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -634,6 +637,146 @@ class AnchorKeyTests(unittest.TestCase):
                     install_function(roots, daemon_exec_args(PY), anchor_public_key="11" * 32, make_anchor=True)
                 self.assertEqual(caught.exception.kind, "anchor_public_key")
 
+
+    def test_fifo_install_json_is_refused_without_blocking(self):
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo is not available on this platform")
+        for _root, home, environ in self.profiles():
+            with self.subTest(environ=environ):
+                paths = self.paths(home, environ)
+                plugins_dir = os.path.join(paths.config, "plugins")
+                for folder in (os.path.join(home, ".config"), paths.config, plugins_dir):
+                    os.makedirs(folder, 0o700, exist_ok=True)
+                    os.chmod(folder, 0o700)
+                fifo_path = os.path.join(plugins_dir, "install.json")
+                os.mkfifo(fifo_path, 0o600)
+                box = {}
+
+                def run_lookup():
+                    try:
+                        box["value"] = install_module._configured_anchor(paths)
+                    except BaseException as exc:
+                        box["exc"] = exc
+
+                thread = threading.Thread(target=run_lookup, daemon=True)
+                thread.start()
+                thread.join(5.0)
+                if thread.is_alive():
+                    try:
+                        fd = os.open(fifo_path, os.O_WRONLY | os.O_NONBLOCK)
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    self.fail("_configured_anchor blocked on FIFO install.json")
+                exc = box.get("exc")
+                self.assertIsInstance(exc, install_module.InstallRefused, box)
+                self.assertEqual(exc.kind, "plugin_file_untrusted", exc.detail)
+                self.assertIn("FIFO", exc.detail)
+
+    @needs_crypto
+    def test_failing_or_missing_stderr_never_aborts_setup_or_pollutes_stdout(self):
+        class BrokenErr:
+            def __init__(self, exc):
+                self._exc = exc
+
+            def write(self, _text):
+                raise self._exc
+
+            def flush(self):
+                pass
+
+        closed_err = io.StringIO()
+        closed_err.close()
+
+        cases = (
+            ("broken_pipe", BrokenErr(BrokenPipeError(errno.EPIPE, "broken pipe")), False),
+            ("closed_stream", closed_err, False),
+            ("unicode_encode", BrokenErr(UnicodeEncodeError("ascii", "\udcff", 0, 1, "surrogates not allowed")), False),
+            ("none_stderr", None, True),
+        )
+        for label, err_stream, patch_sys_stderr_none in cases:
+            for _root, home, environ in self.profiles():
+                with self.subTest(case=label, environ=environ):
+                    paths = self.paths(home, environ)
+                    out = io.StringIO()
+                    fake_stdout = io.StringIO()
+                    with contextlib.ExitStack() as stack:
+                        stack.enter_context(mock.patch.object(sys, "stdout", fake_stdout))
+                        if patch_sys_stderr_none:
+                            stack.enter_context(mock.patch.object(sys, "stderr", None))
+                        code = setup.run(
+                            "install",
+                            out=out,
+                            err=err_stream,
+                            roots=Roots(home=home),
+                            interpreter=PY,
+                            package=PACKAGE,
+                            probe=_probe,
+                            environ=environ,
+                        )
+                    lines = out.getvalue().splitlines()
+                    self.assertEqual(len(lines), 1, lines)
+                    answer = json.loads(lines[0])
+                    self.assertEqual((code, answer["code"]), (0, "ok"), answer)
+                    self.assertTrue(os.path.isfile(paths.unit), "unit was not written")
+                    self.assertTrue(os.path.isfile(paths.anchor_key), "anchor key was not written")
+                    self.assertTrue(os.path.isfile(paths.ledger), "ledger was not written")
+                    self.assertEqual(fake_stdout.getvalue(), "", "anchor notice leaked to sys.stdout")
+
+    def test_emit_anchor_made_handles_errors_and_none_without_polluting_stdout(self):
+        class BrokenErr:
+            def __init__(self, exc):
+                self._exc = exc
+
+            def write(self, _text):
+                raise self._exc
+
+            def flush(self):
+                pass
+
+        closed_err = io.StringIO()
+        closed_err.close()
+        fake_stdout = io.StringIO()
+        with mock.patch.object(sys, "stdout", fake_stdout):
+            setup._emit_anchor_made(None, "/tmp/anchor.key")
+            setup._emit_anchor_made(BrokenErr(BrokenPipeError(errno.EPIPE, "broken pipe")), "/tmp/anchor.key")
+            setup._emit_anchor_made(closed_err, "/tmp/anchor.key")
+            setup._emit_anchor_made(
+                BrokenErr(UnicodeEncodeError("ascii", "\udcff", 0, 1, "surrogates not allowed")),
+                "/tmp/anchor.key",
+            )
+        self.assertEqual(fake_stdout.getvalue(), "")
+
+    @needs_crypto
+    def test_retry_after_sync_parents_failure_still_syncs_parent_directories(self):
+        if not hasattr(os, "O_DIRECTORY"):
+            self.skipTest("no directory sync on this platform")
+        real_fsync_dir = install_module._fsync_dir
+        for _root, home, environ in self.profiles():
+            with self.subTest(environ=environ):
+                paths = self.paths(home, environ)
+                target_parent = os.path.realpath(os.path.dirname(paths.authority_dir))
+                failed_once = [False]
+                synced_on_retry = []
+
+                def failing_once(path):
+                    if not failed_once[0] and os.path.realpath(path) == target_parent:
+                        failed_once[0] = True
+                        raise OSError(errno.EIO, "simulated parent sync failure")
+                    if failed_once[0]:
+                        synced_on_retry.append(os.path.realpath(path))
+                    return real_fsync_dir(path)
+
+                with mock.patch.object(install_module, "_fsync_dir", side_effect=failing_once):
+                    code1, ans1, _err1 = self.run_action(home, environ)
+                    self.assertEqual((code1, ans1["code"]), (1, "filesystem_error"), ans1)
+                    self.assertTrue(os.path.isdir(paths.authority_dir))
+                    self.assertFalse(os.path.lexists(paths.anchor_key))
+                    code2, ans2, _err2 = self.run_action(home, environ)
+                self.assertEqual((code2, ans2["code"]), (0, "ok"), ans2)
+                self.assertTrue(os.path.isfile(paths.anchor_key))
+                self.assertIn(target_parent, synced_on_retry,
+                              "retry skipped _sync_parents because authority_dir already existed")
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,7 +143,7 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
             chosen = Roots(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
             # The key made now is told as soon as it is kept, before a later step can fail: one line, its path only.
             plan = step(chosen, daemon_exec_args(interpreter), make_anchor=True,
-                        on_anchor_made=lambda path: print(ANCHOR_MADE.format(path=path), file=err))
+                        on_anchor_made=lambda path: _emit_anchor_made(err, path))
         else:
             raise InstallRefused("action", repr(action))
     except InstallRefused as exc:
@@ -201,6 +201,17 @@ def refuse_elsewhere(action: str, environ, roots: Roots) -> None:
                       "~/.local/state/recursion. Stop that daemon and move the folder there first; if no daemon "
                       f"ran with it, run `env -u XDG_STATE_HOME recursiond {action}`")
         raise InstallRefused(code, detail)
+
+
+def _emit_anchor_made(err, path: str) -> None:
+    """Print the informational anchor notice to ``err``; never abort setup or pollute stdout."""
+
+    if err is None:
+        return
+    try:
+        print(ANCHOR_MADE.format(path=path), file=err)
+    except (OSError, ValueError):
+        pass
 
 
 def _filesystem_detail(exc: OSError, roots: Roots) -> str:

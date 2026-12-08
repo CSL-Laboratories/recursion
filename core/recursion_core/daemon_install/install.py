@@ -267,8 +267,8 @@ def _make_key(paths: Owned, found: _Found) -> tuple[str, bytes]:
     if found.public is not None:
         raise InstallRefused("anchor_key", "the key is there already")
     private_class, serialization = found.backend
-    if ensure_dir(paths.home, paths.authority_dir, mode=_DIR_MODE):
-        _sync_parents(paths.home, paths.authority_dir)
+    ensure_dir(paths.home, paths.authority_dir, mode=_DIR_MODE)
+    _sync_parents(paths.home, paths.authority_dir)
     _check_key_dir(paths.authority_dir)
     key = private_class.generate()
     pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
@@ -578,8 +578,9 @@ def _elsewhere_detail(paths: Owned, data: bytes, why: str) -> str:
     ``recursiond upgrade`` again with ``XDG_STATE_HOME`` naming that folder (unset where the unit names
     the default) to keep the state where it is; for indeterminate directives (``EnvironmentFile``,
     ``PassEnvironment``, unreadable or unexpanded entries), make the effective ``XDG_STATE_HOME`` explicit
-    in the unit first. To start in the folder this command would use instead, disable and stop an enabled
-    unit before ``recursiond uninstall``, move the state folder the unit names (with the ledger in it) to
+    in the unit first. To start in the folder this command would use instead, finish or stop active runs,
+    disable and stop an enabled unit before ``recursiond uninstall``, move the state folder the unit names
+    (with the ledger in it) to
     the folder this command would use, then run ``recursiond install``: the ledger moves with the stores,
     since a key with no ledger is refused (``find_anchor``). A unit placed by hand, while the default
     applies, is still told to move the state folder and take its line out: that unit has no chosen place
@@ -601,9 +602,10 @@ def _elsewhere_detail(paths: Owned, data: bytes, why: str) -> str:
             "`recursiond upgrade` again with XDG_STATE_HOME set to that folder. "
         )
     now = f"set to {paths.state_home}" if paths.chosen else "unset"
-    start = (f"run `systemctl --user disable --now {UNIT_NAME}` (if enabled), then `recursiond uninstall`"
+    start = (f"finish or stop active runs, run `systemctl --user disable --now {UNIT_NAME}` (if enabled), "
+             "stop the daemon, run `recursiond uninstall`"
              if ours else
-             f"stop the daemon, remove {paths.unit}, which `recursiond install` did not write")
+             f"finish or stop active runs, stop the daemon, remove {paths.unit}, which `recursiond install` did not write")
     return said + (f"{keep_sentence}"
                    f"To start in {paths.state} instead, {start}, move the state folder that unit "
                    f"names (with the ledger in it) to {paths.state}, where nothing may be yet, then "

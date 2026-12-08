@@ -329,8 +329,9 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertNotIn("take the line out", detail)
         self.assertNotIn("move that state folder", detail)
         self.assertIn("To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME unset", detail)
-        self.assertIn(f"To start in {self.state} instead, run `systemctl --user disable --now {UNIT_NAME}` "
-                      "(if enabled), then `recursiond uninstall`, move the state folder that "
+        self.assertIn(f"To start in {self.state} instead, finish or stop active runs, run "
+                      f"`systemctl --user disable --now {UNIT_NAME}` (if enabled), stop the daemon, run "
+                      "`recursiond uninstall`, move the state folder that "
                       f"unit names (with the ledger in it) to {self.state}, where nothing may be yet, then run "
                       f"`recursiond install` with XDG_STATE_HOME set to {self.chosen}", detail)
         # The first way, as printed: the state stays where it is.
@@ -361,8 +362,9 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertIn(f"sets XDG_STATE_HOME={self.chosen}", detail)
         self.assertIn("To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME set to the "
                       "folder that unit names", detail)
-        self.assertIn(f"To start in {self.default_state} instead, run `systemctl --user disable --now {UNIT_NAME}` "
-                      "(if enabled), then `recursiond uninstall`, move the state folder "
+        self.assertIn(f"To start in {self.default_state} instead, finish or stop active runs, run "
+                      f"`systemctl --user disable --now {UNIT_NAME}` (if enabled), stop the daemon, run "
+                      "`recursiond uninstall`, move the state folder "
                       f"that unit names (with the ledger in it) to {self.default_state}, where nothing may be yet, then "
                       "run `recursiond install` with XDG_STATE_HOME unset", detail)
         code, answer = self.run_action("upgrade", {"XDG_STATE_HOME": self.chosen})  # the first way, as printed
@@ -576,6 +578,21 @@ class ChosenStateHomeTests(unittest.TestCase):
                 plan = uninstall(Roots(home=self.home, state_home=bad_state))
                 self.assertTrue(plan.changed)
                 self.assertFalse(os.path.lexists(self.unit))
+
+    def test_elsewhere_detail_and_readme_name_active_runs_and_disable_step(self):
+        code, answer = self.run_action("install", {})
+        self.assertEqual((code, answer["code"]), (0, "ok"), answer)
+        code, answer = self.run_action("upgrade", {"XDG_STATE_HOME": self.chosen})
+        self.assertEqual((code, answer["code"]), (1, "unit_state_elsewhere"), answer)
+        detail = answer["detail"]
+        self.assertIn("finish or stop active runs", detail)
+        disable_cmd = f"systemctl --user disable --now {UNIT_NAME}"
+        self.assertIn(disable_cmd, detail)
+        self.assertLess(detail.index("finish or stop active runs"), detail.index(disable_cmd))
+        self.assertLess(detail.index(disable_cmd), detail.index("recursiond uninstall"))
+        readme = " ".join((Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8").split())
+        self.assertIn("finish or stop active runs", readme)
+        self.assertIn(disable_cmd, readme)
 
 if __name__ == "__main__":
     unittest.main()

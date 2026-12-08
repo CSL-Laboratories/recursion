@@ -37,9 +37,10 @@ takes it from the same resolver) is the one install made the stores in, whatever
 environment says. A unit `upgrade` would replace whose daemon may keep its state in another folder than
 the chosen one (or the default) is refused `unit_state_elsewhere`, its text naming the folder in use and,
 with a chosen place or a unit the installer wrote, the two ways out that work (run the command again with
-`XDG_STATE_HOME` naming the unit's folder, or unset where it names the default; or the daemon stopped,
-`recursiond uninstall`, the state folder the unit names moved to the new place, then `recursiond install` there: the ledger moves
-with the stores, since the install's key with no ledger beside it is refused); a
+`XDG_STATE_HOME` naming the unit's folder, or unset where it names the default; or finish or stop active runs, run `systemctl --user disable --now recursion-daemon.service` (if enabled), stop the daemon, run
+`recursiond uninstall`, move the state folder the unit names (with the ledger in it) to the new place, then
+run `recursiond install` there: the ledger moves with the stores, since the install's key with no ledger
+beside it is refused); a
 value only in the user manager's own environment (`environment.d`, `systemctl --user set-environment`) is
 not seen, since this package starts no process to ask it. With a chosen place the answer adds `state`
 (the folder in use) and, when the default's `plugin-security` folder holds a store, `stores_left`: one

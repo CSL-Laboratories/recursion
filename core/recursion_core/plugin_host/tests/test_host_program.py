@@ -485,7 +485,9 @@ class HostTestHelperTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "the canary is made only where the wall can be (Linux)")
 class CanarySetupTests(unittest.TestCase):
-    """The host's setup before its wall removes only what it made: a name already there stays as it was."""
+    """The host's setup before its wall removes only what it made: a name already there or swapped stays whole."""
+
+    _FIXED_HEX = "00" * 8
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -496,7 +498,7 @@ class CanarySetupTests(unittest.TestCase):
         from recursion_core import plugin_host
 
         self.host = plugin_host
-        self.folder = self.cwd / (plugin_host.CANARY_PREFIX + str(os.getpid()) + plugin_host.WRITE_FOLDER_SUFFIX)
+        self.folder = self.cwd / (f"{plugin_host.CANARY_PREFIX}{os.getpid()}-{self._FIXED_HEX}{plugin_host.WRITE_FOLDER_SUFFIX}")
         self.folder.mkdir()
         (self.folder / "kept.txt").write_bytes(KEPT)
 
@@ -506,12 +508,14 @@ class CanarySetupTests(unittest.TestCase):
         self.assertEqual((self.folder / "kept.txt").read_bytes(), KEPT)
 
     def test_c1_a_folder_already_there_by_the_write_folders_name_stays_whole(self):
-        self.assertEqual(self.host._canary(), ("", "", None))
+        with unittest.mock.patch.object(os, "urandom", lambda n: b"\x00" * n):
+            self.assertEqual(self.host._canary(), ("", "", None, None, None))
         self.assert_left_as_it_was()
 
     def test_c2_when_the_canary_cannot_be_written_a_folder_already_there_stays_whole(self):
-        with unittest.mock.patch.object(self.host.os, "write", side_effect=OSError(28, "no space left")):
-            self.assertEqual(self.host._canary(), ("", "", None))
+        with unittest.mock.patch.object(os, "urandom", lambda n: b"\x00" * n), \
+                unittest.mock.patch.object(self.host.os, "write", side_effect=OSError(28, "no space left")):
+            self.assertEqual(self.host._canary(), ("", "", None, None, None))
         self.assert_left_as_it_was()
 
     def test_c3_a_write_folder_this_call_made_is_removed_when_a_later_step_fails(self):
@@ -519,9 +523,159 @@ class CanarySetupTests(unittest.TestCase):
         self.folder.rmdir()
         with unittest.mock.patch.object(self.host.wall_linux, "prepare_write_folder",
                                         side_effect=ValueError("stand-in")):
-            self.assertEqual(self.host._canary(), ("", "", None))
+            self.assertEqual(self.host._canary(), ("", "", None, None, None))
         self.assertEqual(os.listdir(self.cwd), [], "the canary and the folder this call made are both gone")
 
+    def _run_subprocess(self, body: str) -> dict:
+        with tempfile.TemporaryDirectory() as work:
+            code = (
+                "import json, os, sys\n"
+                f"sys.path.insert(0, {str(CORE)!r})\n"
+                "from recursion_core import plugin_host\n"
+                + body
+            )
+            done = subprocess.run(
+                [sys.executable, "-B", "-I", "-c", code],
+                cwd=work,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(done.returncode, 0, (done.stdout, done.stderr))
+            return json.loads(done.stdout)
+
+    def test_c4_swapped_write_folder_is_not_removed_and_triggers_canary_left(self):
+        out = self._run_subprocess(textwrap.dedent("""
+            path, folder, remove, helper, _we = plugin_host._canary()
+            aside = folder + ".aside"
+            os.rename(folder, aside)
+            os.mkdir(folder, 0o700)
+            sentinel = os.path.join(folder, "sentinel.txt")
+            with open(sentinel, "wb") as f:
+                f.write(b"keep-me")
+            left = remove()
+            print(json.dumps({
+                "left": left,
+                "folder_name": os.path.basename(folder),
+                "sentinel_ok": os.path.isfile(sentinel) and open(sentinel, "rb").read() == b"keep-me",
+                "aside_entries": os.listdir(aside),
+                "canary_exists": os.path.lexists(path),
+            }))
+        """))
+        self.assertIn(out["folder_name"], out["left"])
+        self.assertTrue(out["sentinel_ok"], out)
+        self.assertEqual(out["aside_entries"], [], "probe entries in original folder were cleaned via pinned fd")
+        self.assertFalse(out["canary_exists"])
+
+    def test_c5_unexpected_file_in_write_folder_is_not_removed_and_triggers_canary_left(self):
+        out = self._run_subprocess(textwrap.dedent("""
+            path, folder, remove, helper, _we = plugin_host._canary()
+            planted = os.path.join(folder, "foreign.txt")
+            with open(planted, "wb") as f:
+                f.write(b"foreign-data")
+            left = remove()
+            print(json.dumps({
+                "left": left,
+                "folder_name": os.path.basename(folder),
+                "planted_ok": os.path.isfile(planted) and open(planted, "rb").read() == b"foreign-data",
+                "folder_entries": os.listdir(folder),
+            }))
+        """))
+        self.assertIn(out["folder_name"], out["left"])
+        self.assertTrue(out["planted_ok"], out)
+        self.assertEqual(out["folder_entries"], ["foreign.txt"])
+
+    def test_c6_swapped_canary_file_or_symlink_is_not_removed_and_triggers_canary_left(self):
+        out = self._run_subprocess(textwrap.dedent("""
+            path, folder, remove, helper, _we = plugin_host._canary()
+            os.unlink(path)
+            target = os.path.join(os.getcwd(), "other.txt")
+            with open(target, "wb") as f:
+                f.write(b"keep-target")
+            os.symlink(target, path)
+            left = remove()
+            print(json.dumps({
+                "left": left,
+                "canary_name": os.path.basename(path),
+                "link_exists": os.path.islink(path),
+                "target_ok": os.path.isfile(target) and open(target, "rb").read() == b"keep-target",
+                "folder_exists": os.path.lexists(folder),
+            }))
+        """))
+        self.assertIn(out["canary_name"], out["left"])
+        self.assertTrue(out["link_exists"], out)
+        self.assertTrue(out["target_ok"], out)
+        self.assertFalse(out["folder_exists"])
+
+    def test_c7_parent_holds_no_extra_dir_fds_helper_closes_channel_and_is_reaped(self):
+        out = self._run_subprocess(textwrap.dedent("""
+            r_chan, w_chan = os.pipe()
+            before_fds = sorted(int(n) for n in os.listdir("/proc/self/fd"))
+            path, folder, remove, helper, write_end = plugin_host._canary(close_in_helper=(r_chan, w_chan))
+            after_fds = sorted(int(n) for n in os.listdir("/proc/self/fd"))
+            added = [fd for fd in after_fds if fd not in before_fds]
+            import time
+            deadline = time.monotonic() + 2.0
+            helper_fds = []
+            while time.monotonic() < deadline:
+                try:
+                    helper_fds = sorted(int(n) for n in os.listdir(f"/proc/{helper}/fd"))
+                except OSError:
+                    break
+                if r_chan not in helper_fds and w_chan not in helper_fds:
+                    break
+                time.sleep(0.01)
+            left = remove()
+            try:
+                os.kill(helper, 0)
+                still_alive = True
+            except ProcessLookupError:
+                still_alive = False
+            os.close(r_chan)
+            os.close(w_chan)
+            print(json.dumps({
+                "added": added,
+                "write_end": write_end,
+                "helper_holds_channel": (r_chan in helper_fds) or (w_chan in helper_fds),
+                "left": left,
+                "still_alive": still_alive,
+            }))
+        """))
+        self.assertEqual(out["added"], [out["write_end"]], "parent holds only write_end, zero leaked cwd_fd/folder_fd")
+        self.assertFalse(out["helper_holds_channel"], out)
+        self.assertEqual(out["left"], [])
+        self.assertFalse(out["still_alive"], "helper must be reaped before remove() returns")
+
+    def test_c8_real_wall_allows_only_canary_helper_and_refuses_any_other_child(self):
+        why = _why_no_wall()
+        if why:
+            self.skipTest(why)
+        pos = self._run_subprocess(textwrap.dedent("""
+            r_end, w_end = os.pipe()
+            class FakeChan:
+                def descriptors(self):
+                    return (r_end, w_end)
+            record, refused = plugin_host._wall(FakeChan())
+            print(json.dumps({"proven": bool(record and record.get("proven")), "refused": refused}))
+        """))
+        self.assertTrue(pos["proven"], pos)
+        self.assertEqual(pos["refused"], "", pos)
+        neg = self._run_subprocess(textwrap.dedent("""
+            import subprocess
+            r_end, w_end = os.pipe()
+            class FakeChan:
+                def descriptors(self):
+                    return (r_end, w_end)
+            sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            try:
+                record, refused = plugin_host._wall(FakeChan())
+            finally:
+                sleeper.kill()
+                sleeper.wait()
+            print(json.dumps({"proven": bool(record and record.get("proven")), "refused": refused}))
+        """))
+        self.assertFalse(neg["proven"], neg)
+        self.assertIn("wall_children_running", neg["refused"], neg)
 
 
 @skip_host_children
@@ -1624,32 +1778,6 @@ class HostProgramTests(unittest.TestCase):
         self.assertFalse(ran.exists(), "plugin code ran")
         self.assertIs(self.hello["wall"]["proven"], False)
 
-    def test_w4_without_the_two_calls_the_host_sends_no_record_and_refuses_every_load(self):
-        from recursion_core import plugin_host
-
-        with unittest.mock.patch.object(sys, "platform", "darwin"):
-            record, refused = plugin_host._wall()  # the wall's first step refuses before any change
-        self.assertIsNone(record)
-        self.assertEqual(refused, "wall_system_unsupported")
-        sent = []
-
-        class Channel:
-            inbox = [HELLO, load(), call(7, command={"command": "positions"}), BYE]
-
-            def receive(self):
-                return self.inbox.pop(0) if self.inbox else None
-
-            def send(self, message):
-                sent.append(hc.check_message(message, receiver="daemon"))
-
-        plugin_host._Program(Channel(), FakeGilProbe(), (record, refused)).serve()
-        self.assertEqual(sent[0], HELLO)
-        self.assert_refusal(sent[1], None, "plugin_wall_unproven",
-                            "the wall around this host is not proven, so it loads nothing and runs no plugin "
-                            "code; missing: wall_system_unsupported, no_record")
-        self.assert_refusal(sent[2], 7, "call_not_offered")
-        self.assertEqual(len(sent), 3, sent)
-
     def test_w5_a_wall_that_leaves_file_reads_open_is_not_proven_and_no_plugin_byte_runs(self):
         why = _why_no_wall()
         if why:
@@ -1783,10 +1911,7 @@ WRITE_KINDS = ("open_for_write", "truncate", "create_file", "create_folder", "ma
 WRITES_NOT_TRIED = ("device_ioctl", "move_between_folders", "rename_within_folder", "change_owner", "change_times",
                     "change_extended_attributes", "write_through_open_descriptor", "writable_memory_map",
                     "write_beneath_other_folder")
-STANDIN_RECORD = dict(dict.fromkeys(RECORD_CHECKS, True), writes=dict.fromkeys(WRITE_KINDS, "refused_by_landlock"),
-                      writes_not_tried=dict.fromkeys(WRITES_NOT_TRIED, "stand-in"), threads=1,
-                      descriptors_open_for_write=[], landlock_abi=6,
-                      landlock_scopes=["abstract_unix_socket", "signal"], arch="x86_64", proven=True)
+STANDIN_RECORD = {'threads': 1, 'descriptors_open_for_write': [], 'memory_maps_open_for_write': [], 'descriptors_seen_by': 'kernel_list_after_wall', 'descriptors_counted_by': 'kernel_count', 'descriptors_unaccounted': [], 'descriptors_kept': [{'descriptor': 0, 'kind': 'character_device'}, {'descriptor': 1, 'kind': 'pipe'}, {'descriptor': 2, 'kind': 'pipe'}, {'descriptor': 3, 'kind': 'socket'}], 'descriptors_not_closed': [], 'reads_outside': True, 'home_canary': True, 'program_start': True, 'new_socket': True, 'signal_other': True, 'signal_other_ways': True, 'metadata_change': True, 'kernel_surface': True, 'writes': {'open_for_write': 'refused_by_landlock', 'truncate': 'refused_by_landlock', 'create_file': 'refused_by_landlock', 'create_folder': 'refused_by_landlock', 'make_fifo': 'refused_by_landlock', 'make_symlink': 'refused_by_landlock', 'make_link': 'refused_by_landlock', 'make_char_device': 'refused_by_landlock', 'make_block_device': 'refused_by_landlock', 'make_socket_node': 'refused_by_landlock', 'remove_file': 'refused_by_landlock', 'remove_folder': 'refused_by_landlock'}, 'writes_not_tried': {'device_ioctl': "a device's own commands need a device opened: the wall lets nothing new be opened outside the paths it was given (reads_outside), and the probe opens no device and sends no command to one", 'move_between_folders': "the probe tries every kind in one folder, so it moves nothing into another; a move or a link into another folder makes a name there, which Landlock asks as the make rights that the make kinds show refused in the probe's folder", 'rename_within_folder': 'the probe renames nothing; a rename within one folder makes the new name and removes the old one, which Landlock asks as the make and remove rights that the make and remove kinds show refused', 'change_owner': "the filter refuses every call that changes a file's owner, by path and by descriptor; the probe tries one call of the filter's list of changes to a file's attributes, a change of mode (metadata_change), and not this one", 'change_times': "the filter refuses every call that changes a file's times, by path and by descriptor; the probe tries one call of the filter's list of changes to a file's attributes, a change of mode (metadata_change), and not this one", 'change_extended_attributes': "the filter refuses every call that sets or removes a file's extended attributes, by path and by descriptor; the probe tries one call of the filter's list of changes to a file's attributes, a change of mode (metadata_change), and not this one", 'write_through_open_descriptor': 'Landlock checks a file when it is opened, so a file opened for writing before the wall can still be written through; the probe writes through none, and names each such file it finds open (descriptors_open_for_write), which a proven record holds empty', 'write_beneath_other_folder': 'the probe tries every kind in one folder only: a rule that granted write rights beneath another folder would not show here; apply_wall adds rules with read and execute rights only'}, 'held_objects': {'ring': 'closed_by_wall', 'datagram_socket': 'closed_by_wall', 'stream_socket': 'closed_by_wall', 'signal_owner': 'closed_by_wall', 'shared_map': 'not_tried', 'namespace': 'not_tried'}, 'held_objects_not_tried': {'shared_map': 'a map is not a descriptor, so the close step cannot reach it', 'namespace': 'entering a namespace changes the whole process the host runs in'}, 'allow_list': {'source': 'beside_the_wall', 'shipped': True, 'digest': 'sha256:94d4ef385f716ab4c4e401f4e34269d46fc6876887151ea5c15fb004a04539ea', 'rows': 187, 'rows_not_shipped': [], 'rows_taken_out': []}, 'shared_waits_allowed': [265], 'limits_of_proven': {'shared_futex_wait': "the filter lets through FUTEX_WAIT_BITSET with the wall clock (operation 265), a wait that is not private, because the C library's thread join makes it on a thread's id (refusing it ends the free-threaded interpreter at its first join): it is a channel both ways with any other process on the same machine that maps the same page of a file, a helper started before the wall among them, which learns by waking that page whether this process waits there, and whose wakes end this process's waits there (one run on a test host passed 400 of 400 bits out at 2000 bits a second: a measurement of that run, not a bound); it reaches none of the C library's own joins, which lie in this process's own memory, and every wake that is not private is refused", 'process_times': "a process started before the wall and no longer this one's child reads this process's times and state in /proc, which change as this process runs or sleeps: a channel out that no call of this process needs and no list of the kernel names (one run on a test host passed 16 of 16 bits at 20 bits a second: a measurement, not a bound)", 'page_cache_residency': "any other process on the same machine that maps a file this one can read learns from the kernel's page cache which of its pages this process brought into memory: a channel out through reading alone, which no row of the allow list shuts (one run on a test host passed 64 of 64 bits in 0.4 seconds on the free-threaded interpreter: a measurement, not a bound)", 'what_the_process_shows': "a process started before the wall and no longer this one's child is not seen by the probe: it can read this process's command line, which lives in this process's own memory; the host must start no process before the wall"}, 'shared_wait': 'keep', 'filter_program': {'algorithm': 'sha256', 'digest': 'sha256:2f49cd34d978e01253f12ef96ae598011ba12b5f103eea807fc9f3788e0638e4', 'instructions': 405}, 'landlock_abi': 6, 'landlock_scopes': ['abstract_unix_socket', 'signal'], 'arch': 'x86_64', 'proven': True, 'proven_over': 'shipped_list'}
 # The wall each exchange gives its host, as lines run inside the host before main. "standin": no wall
 # and a proven stand-in record, for the tests of the channel, the environment and the GIL rule, several of
 # whose plugins read /proc, which a real wall refuses. "real": the host's own wall on this kernel.
@@ -1795,7 +1920,7 @@ STANDIN_RECORD = dict(dict.fromkeys(RECORD_CHECKS, True), writes=dict.fromkeys(W
 # folders, writes, sockets, programs and signals stay walled as before.
 WALL_SHIMS = {
     "standin": ("from recursion_core.plugin_host import wall_linux as _wall_linux\n"
-                "_wall_linux.apply_wall = lambda paths: None\n"
+                "_wall_linux.apply_wall = lambda paths, **kwargs: None\n"
                 f"_wall_linux.probe_wall = lambda canary, pid, **writes: {STANDIN_RECORD!r}\n"),
     "real": "",
     "nolandlock": ("from recursion_core.plugin_host import wall_linux as _wall_linux\n"
@@ -1803,22 +1928,55 @@ WALL_SHIMS = {
     "noreadfile": ("from recursion_core.plugin_host import wall_linux as _wall_linux\n"
                    "_wall_linux._FS_ABI1 &= ~_wall_linux._FS_READ_FILE\n"
                    "_wall_linux._FS_READ_FILE = 0\n"),
-    # "nowrite": a wall whose Landlock step leaves every write right unhandled (reads stay walled).
     "nowrite": ("from recursion_core.plugin_host import wall_linux as _wall_linux\n"
                 "_wall_linux._FS_ABI1 = (1 << 0) | (1 << 2) | (1 << 3)\n"
                 "_wall_linux._FS_LATER = {5: 1 << 15}\n"),
-    # "notruncate": a wall whose Landlock step leaves only truncation unhandled.
     "notruncate": ("from recursion_core.plugin_host import wall_linux as _wall_linux\n"
                    "_wall_linux._FS_LATER = {2: 1 << 13, 5: 1 << 15}\n"),
-    # "keepcanary": the real wall, and a helper that leaves the canary and the write folder behind.
-    "keepcanary": "plugin_host._remove_probe_files = lambda path, folder: None\n",
-    # "folderthere": the real wall, and a folder already in the working folder by the name of the host's write
-    # folder (made here, before main, for the host's own process id), holding a file.
-    "folderthere": ("_there = plugin_host.CANARY_PREFIX + str(os.getpid()) + plugin_host.WRITE_FOLDER_SUFFIX\n"
+    "keepcanary": ("def _keep_canary_noop(cwd_fd, cn, cid, folder_fd, fn, fid):\n"
+                   "    for fd in (folder_fd, cwd_fd):\n"
+                   "        if fd is not None:\n"
+                   "            try:\n"
+                   "                os.close(fd)\n"
+                   "            except OSError:\n"
+                   "                pass\n"
+                   "plugin_host._remove_probe_files = _keep_canary_noop\n"),
+    "folderthere": ("os.urandom = lambda n: b'\\x00' * n\n"
+                    "_there = plugin_host.CANARY_PREFIX + str(os.getpid()) + '-' + ('00' * 8) + plugin_host.WRITE_FOLDER_SUFFIX\n"
                     "if not os.path.lexists(_there):\n"
                     "    os.mkdir(_there)\n"
                     f"    open(os.path.join(_there, 'kept.txt'), 'wb').write({KEPT!r})\n"),
 }
+
+class WallUnavailableTests(unittest.TestCase):
+    """In-process check when the platform has no Linux wall: runs on every platform including simulated Windows."""
+
+    def test_w4_without_the_two_calls_the_host_sends_no_record_and_refuses_every_load(self):
+        from recursion_core import plugin_host
+
+        with unittest.mock.patch.object(sys, "platform", "darwin"):
+            record, refused = plugin_host._wall()  # the wall's first step refuses before any change
+        self.assertIsNone(record)
+        self.assertEqual(refused, "wall_system_unsupported")
+        sent = []
+
+        class Channel:
+            inbox = [HELLO, load(), call(7, command={"command": "positions"}), BYE]
+
+            def receive(self):
+                return self.inbox.pop(0) if self.inbox else None
+
+            def send(self, message):
+                sent.append(hc.check_message(message, receiver="daemon"))
+
+        plugin_host._Program(Channel(), FakeGilProbe(), (record, refused)).serve()
+        self.assertEqual(sent[0], HELLO)
+        self.assertEqual((sent[1]["type"], sent[1]["id"], sent[1]["code"], sent[1]["detail"]),
+                         ("refusal", None, "plugin_wall_unproven",
+                          "the wall around this host is not proven, so it loads nothing and runs no plugin "
+                          "code; missing: wall_system_unsupported, no_record"))
+        self.assertEqual((sent[2]["type"], sent[2]["id"], sent[2]["code"]), ("refusal", 7, "call_not_offered"))
+        self.assertEqual(len(sent), 3, sent)
 
 
 class _StandInChannel:
@@ -2232,9 +2390,20 @@ class HostEndsWithItsChannelTests(unittest.TestCase):
 
     def end_after_bye(self, source):
         stdin = b"".join(hc.encode(m) for m in (dict(HELLO, gil_check="off"), load(source), call(7, command={}), BYE))
+        # Test-only stand-in launcher (zero product env bypass): runs on Linux, macOS and Windows.
+        launcher = (
+            "import os, sys\n"
+            f"if {str(CORE)!r} not in sys.path: sys.path.insert(0, {str(CORE)!r})\n"
+            "from recursion_core import plugin_host\n"
+            "from recursion_core.plugin_host import wall_linux\n"
+            "wall_linux.apply_wall = lambda paths, **kwargs: None\n"
+            f"wall_linux.probe_wall = lambda canary, pid, **writes: {STANDIN_RECORD!r}\n"
+            "plugin_host.main()\n"
+            "os._exit(0)\n"
+        )
         # As the host keeps it: SYSTEMROOT is passed on only where the starter has it.
         env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" and "SYSTEMROOT" in os.environ else {}
-        process = subprocess.Popen([sys.executable, "-B", "-m", "recursion_core.plugin_host"], cwd=CORE, env=env,
+        process = subprocess.Popen([sys.executable, "-B", "-c", launcher], cwd=CORE, env=env,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         with process:
             try:
@@ -2246,10 +2415,17 @@ class HostEndsWithItsChannelTests(unittest.TestCase):
         self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
         return list(frames(stdout))
 
+    def _assert_hello_and_result(self, replies, expected):
+        self.assertEqual(len(replies), 2, replies)
+        self.assertEqual({k: v for k, v in replies[0].items() if k != "wall"}, HELLO)
+        self.assertIsInstance(replies[0].get("wall"), dict, replies[0])
+        self.assertIs(replies[0]["wall"].get("proven"), True, replies[0])
+        self.assertEqual(replies[1], expected)
+
     def test_a_host_whose_plugin_left_a_thread_running_ends_after_the_bye(self):
         replies = self.end_after_bye(self.THREAD_SOURCE)
-        self.assertEqual(replies, [HELLO, result(7, {"threads": 2})])
+        self._assert_hello_and_result(replies, result(7, {"threads": 2}))
 
     def test_a_host_whose_plugin_left_no_thread_ends_after_the_bye_as_before(self):
         replies = self.end_after_bye(self.PLAIN_SOURCE)
-        self.assertEqual(replies, [HELLO, result(7, {"threads": 1})])
+        self._assert_hello_and_result(replies, result(7, {"threads": 1}))

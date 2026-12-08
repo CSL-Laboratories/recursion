@@ -34,7 +34,6 @@ import base64
 import io
 import os
 import re
-import shutil
 import sys
 import types
 from collections import Counter, deque
@@ -180,8 +179,8 @@ WALL_UNPROVEN = "plugin_wall_unproven"
 
 def _install_paths():
     """The Python install this host runs from: the only paths its wall lets it read (the environment's
-    own folder and the install it was made from; one folder when they are the same)."""
-    return sorted({sys.prefix, sys.base_prefix})
+    own folder and the install it was made from, real paths resolved; one folder when they are the same)."""
+    return sorted({os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)})
 
 
 # The probe's canary: a regular file this host writes in its own working folder just before the wall, named
@@ -193,72 +192,137 @@ CANARY_PREFIX = ".csl-plugin-host-canary-"
 WRITE_FOLDER_SUFFIX = ".d"
 
 
-def _canary():
-    """(the canary's path, the write folder's path, a call that removes both), or ('', '', None) when they
-    cannot be made, which proves nothing.
+def _canary(close_in_helper=()):
+    """(canary path, write folder path, remove call, helper pid, write pipe fd), or ('', '', None, None, None).
 
-    A walled host can remove no file, so a helper process, forked before the wall and holding only its end
-    of a pipe, removes the canary and the write folder (with whatever a weak wall let the probe make in it)
-    when the host shuts that pipe after the probe (or when the host ends), and the host waits for it. The
-    call then answers the names still there (allowed behind the wall: it only looks), so a host whose helper
-    was killed or could not remove them knows it: a plugin must find its working folder as it was."""
+    Uses a random-suffixed name, keeps pinned directory descriptors in the cleanup helper (closed in the parent
+    before the wall), removes only known flat probe entries via dir_fd with device/inode verification (zero
+    recursion, zero shutil.rmtree), shuts inherited channel descriptors in the helper, and exits the helper
+    via os._exit inside try/finally."""
+    cwd_fd = folder_fd = None
+    canary_name = folder_name = ""
+    canary_id = folder_id = None
     try:
-        path = os.path.join(os.getcwd(), CANARY_PREFIX + str(os.getpid()))
-        made = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        cwd = os.getcwd()
+        cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        canary_name = f"{CANARY_PREFIX}{os.getpid()}-{os.urandom(8).hex()}"
+        folder_name = canary_name + WRITE_FOLDER_SUFFIX
+        made = os.open(
+            canary_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=cwd_fd,
+        )
     except OSError:
-        return "", "", None
-    folder = path + WRITE_FOLDER_SUFFIX
-    folder_made = False
+        if cwd_fd is not None:
+            os.close(cwd_fd)
+        return "", "", None, None, None
+    path = os.path.join(cwd, canary_name)
+    folder = os.path.join(cwd, folder_name)
     try:
         try:
+            st = os.fstat(made)
+            canary_id = (st.st_dev, st.st_ino)
             os.write(made, b"canary\n")
         finally:
             os.close(made)
-        os.mkdir(folder, 0o700)
-        folder_made = True
+        os.mkdir(folder_name, 0o700, dir_fd=cwd_fd)
+        folder_fd = os.open(
+            folder_name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=cwd_fd,
+        )
+        fst = os.fstat(folder_fd)
+        folder_id = (fst.st_dev, fst.st_ino)
+        lst = os.lstat(folder_name, dir_fd=cwd_fd)
+        if (lst.st_dev, lst.st_ino) != folder_id:
+            raise OSError("write folder changed during setup")
         wall_linux.prepare_write_folder(folder)
         read_end, write_end = os.pipe()
     except (OSError, ValueError):
-        # A name already there by the write folder's name (a folder with what it holds, a file or a link) is not
-        # this call's: it stays as it was, and only what this call made is removed.
-        _remove_probe_files(path, folder if folder_made else None)
-        return "", "", None
+        _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+        return "", "", None, None, None
     try:
         helper = os.fork()
     except OSError:
         os.close(read_end)
         os.close(write_end)
-        _remove_probe_files(path, folder)
-        return "", "", None
+        _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+        return "", "", None, None, None
     if helper == 0:
+        exit_code = 1
         try:
             os.close(write_end)
-            os.read(read_end, 1)  # the host shuts its end after the probe, or ends
-            _remove_probe_files(path, folder)
+            for fd in close_in_helper:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            os.read(read_end, 1)
+            os.close(read_end)
+            _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+            exit_code = 0
+        except BaseException:
+            exit_code = 1
         finally:
-            os._exit(0)
+            os._exit(exit_code)
     os.close(read_end)
+    os.close(folder_fd)
+    os.close(cwd_fd)
 
     def remove():
         os.close(write_end)
-        os.waitpid(helper, 0)
-        return [os.path.basename(name) for name in (path, folder) if os.path.lexists(name)]
-    return path, folder, remove
+        _, status = os.waitpid(helper, 0)
+        left = [os.path.basename(name) for name in (path, folder) if os.path.lexists(name)]
+        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+            left.append("helper")
+        return left
+
+    return path, folder, remove, helper, write_end
 
 
-def _remove_probe_files(path, folder):
-    """The canary and the write folder with all it holds (no folder when ``folder`` is None); run by the helper,
-    which the wall does not reach, and before the wall when a step of the setup fails."""
-    _remove_quietly(path)
-    if folder is not None:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
-def _remove_quietly(path):
+def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id):
+    """Remove only the known probe entries through the pinned directory descriptors (no recursion, no rmtree),
+    checking device and inode identity before unlinking the canary or removing the empty write folder."""
     try:
-        os.unlink(path)
-    except OSError:
-        pass
+        if folder_fd is not None:
+            for name in wall_linux.PROBE_FILES:
+                try:
+                    os.unlink(name, dir_fd=folder_fd)
+                except OSError:
+                    pass
+            for name in wall_linux.PROBE_DIRS:
+                try:
+                    os.rmdir(name, dir_fd=folder_fd)
+                except OSError:
+                    pass
+            os.close(folder_fd)
+            folder_fd = None
+        if cwd_fd is not None and canary_name and canary_id is not None:
+            try:
+                st = os.lstat(canary_name, dir_fd=cwd_fd)
+                if (st.st_dev, st.st_ino) == canary_id:
+                    os.unlink(canary_name, dir_fd=cwd_fd)
+            except OSError:
+                pass
+        if cwd_fd is not None and folder_name and folder_id is not None:
+            try:
+                st = os.lstat(folder_name, dir_fd=cwd_fd)
+                if (st.st_dev, st.st_ino) == folder_id:
+                    os.rmdir(folder_name, dir_fd=cwd_fd)
+            except OSError:
+                pass
+    finally:
+        if folder_fd is not None:
+            try:
+                os.close(folder_fd)
+            except OSError:
+                pass
+        if cwd_fd is not None:
+            try:
+                os.close(cwd_fd)
+            except OSError:
+                pass
 
 
 # The fcntl command that reads a descriptor's owner for signals together with its kind (struct f_owner_ex: the
@@ -303,25 +367,24 @@ def _signal_descriptors(unreadable=None):
     return found
 
 
-def _wall():
+def _wall(channel=None):
     """Wall this process in, then probe the wall from inside: (the wall.v1 record or None, the refusal).
 
-    Runs once, before the host reads any message. The refusal is the code of ``apply_wall``'s refusal, or
-    the name of what it raised, or '' when the wall applied. The probe runs either way: its checks are
-    harmless where they are allowed, and a record that shows them allowed is not proven. Where the probe
-    cannot run at all (not Linux), the record is None. The canary is made only where the wall can be (on
-    Linux; elsewhere the wall refuses before any change) and is removed once the probe has run. A descriptor
-    held at the wall with an owner for signals or the asynchronous flag set is named in the refusal
-    (``descriptor_signals.<number>``), so the host loads nothing: through it a plugin could make the kernel
-    signal another process. A descriptor whose owner or flags cannot be read is named as well
-    (``descriptor_unreadable.<number>``): the start is refused, never taken on trust."""
-    canary, folder, remove = _canary() if sys.platform.startswith("linux") else ("", "", None)
+    Runs once, before the host reads any message. Keeps standard null descriptors, channel descriptors, and the
+    canary helper pipe across apply_wall, allows only the single canary cleanup helper pid in _children, and
+    closes the helper pipe and reaps the helper in finally before returning."""
+    channel_fds = channel.descriptors() if channel is not None else ()
+    if sys.platform.startswith("linux"):
+        canary, folder, remove, helper, write_end = _canary(close_in_helper=channel_fds)
+    else:
+        canary, folder, remove, helper, write_end = "", "", None, None, None
     refused, left = "", []
     unreadable = []
     signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
+    keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
     try:
         try:
-            wall_linux.apply_wall(_install_paths())
+            wall_linux.apply_wall(_install_paths(), keep_descriptors=keep, _canary_helper_pid=helper)
         except wall_linux.WallRefused as exc:
             refused = exc.code
         except Exception as exc:  # a path that cannot be opened, or any other failure: no wall is in place
@@ -375,7 +438,7 @@ _FILTER_ONLY_TEXT = (
 
 def _wall_missing(record, refused):
     """What keeps the wall from being proven: the refusal, then each check of the record that the kernel
-    did not refuse, then 'proven' when the record still does not say so. Empty only for a proven wall."""
+    did not refuse, then any write or scope attribution mismatch, then 'proven'. Empty only for a proven wall."""
     missing = [refused] if refused else []
     if type(record) is not dict:
         return missing + ["no_record"]
@@ -384,25 +447,16 @@ def _wall_missing(record, refused):
     abi = record.get("landlock_abi")
     missing += ["writes." + kind for kind in wall_linux.WRITE_KINDS
                 if writes.get(kind) not in _refused_by_wall(kind, abi)]
+    if not wall_linux.scopes_ok(record.get("landlock_scopes"), abi):
+        missing.append("landlock_scopes")
     if record.get("proven") is not True:
         missing.append("proven")
     return missing
 
 
 def _refused_by_wall(kind, abi):
-    """The outcomes of ``kind`` that show this wall refused it, at the Landlock ABI ``abi`` the record names.
-
-    Where Landlock handles a kind by itself, only Landlock's refusal shows the wall: the filter holds
-    truncation only, and only below the ABI that first handles it (wall_linux._TRUNCATE_ABI, a fact of the
-    kernel's interface, not a setting). A record that credits the filter anywhere else shows the filter and
-    not the part of the wall that holds files. An ABI that is not a whole number reads as one that handles
-    truncation (the stricter reading)."""
-    below = type(abi) is int and abi < wall_linux._TRUNCATE_ABI
-    if kind == "truncate" and below:
-        return wall_linux.WRITE_OUTCOMES[:2]
-    return wall_linux.WRITE_OUTCOMES[:1]
-
-
+    """The single write outcome that shows this wall refused ``kind`` at Landlock ABI ``abi``."""
+    return (wall_linux.expected_write_outcome(kind, abi),)
 
 
 def _environment_is_clean():
@@ -550,6 +604,9 @@ class _Channel:
 
     def __init__(self, reader, writer):
         self._reader, self._writer = reader, writer
+
+    def descriptors(self) -> tuple[int, int]:
+        return (self._reader.fileno(), self._writer.fileno())
 
     @classmethod
     @contextmanager
@@ -954,7 +1011,7 @@ def main(*, gil_probe: GilProbe | None = None) -> dict:
     with _Channel.from_stdio() as channel:
         # The wall comes after the inherited descriptors are shut and the standard ones point at the null
         # device, and before the first message is read or sent: nothing the daemon sends reaches it.
-        wall = _wall()
+        wall = _wall(channel)
         program = _Program(channel, GilProbe() if gil_probe is None else gil_probe, wall)
         program.serve()
     return program.status()

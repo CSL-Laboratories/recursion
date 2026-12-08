@@ -4,6 +4,10 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `wall.v1.json` is `1.0-draft.14` (2026-12-08)
+
+Tightens proven write and scope attribution by Landlock ABI. From ABI 6 onward a proven record must carry both distinct scopes (`minItems: 2`, `maxItems: 2`, `uniqueItems: true`). From ABI 3 onward `writes.truncate` must be `refused_by_landlock`; below ABI 3 `writes.truncate` must be `refused_by_filter` alone. Five new bad fixtures (`b33` to `b37`) prove each rule, and four `host.v1` fixtures (`h13`, `h14`, `b12`, `b13`) prove the host `hello.wall` field and `plugin_wall_unproven` refusal code.
+
 ## `host.v1.json` is `1.0-draft.10` (2026-12-08)
 
 An additive step: `hello` gains the optional host-only field `wall` (referencing `wall.v1.json`, absent where the probe could not run) and `x-refusal-codes` gains `plugin_wall_unproven` before `load_too_large`. What it breaks: nothing; every draft 9 message still validates.

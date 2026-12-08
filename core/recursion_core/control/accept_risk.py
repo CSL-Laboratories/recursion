@@ -199,11 +199,15 @@ def _read_owned(path, *, owner: int, limit: int) -> tuple[bytes | None, str | No
     raw_path = os.fspath(path)
     if not hasattr(os, "geteuid") or owner < 0:
         try:
-            os.lstat(raw_path)
+            info = os.lstat(raw_path)
         except FileNotFoundError:
             return None, None
         except OSError as exc:
             return None, f"it cannot be looked at ({type(exc).__name__})"
+        if stat.S_ISLNK(info.st_mode):
+            return None, "it is a link"
+        if not stat.S_ISREG(info.st_mode):
+            return None, "it is not a plain file"
         return None, NO_OWNER_CHECK
     parent, name = os.path.split(raw_path)
     if not name or name in (".", ".."):
@@ -243,17 +247,27 @@ def _read_owned(path, *, owner: int, limit: int) -> tuple[bytes | None, str | No
         except OSError as exc:
             if exc.errno in (errno.ELOOP, errno.EMLINK):
                 return None, "it is a link"
+            if exc.errno == errno.EISDIR:
+                return None, "it is not a plain file"
+            if isinstance(exc, PermissionError):
+                try:
+                    if stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                        return None, "it is not a plain file"
+                except OSError:
+                    pass
             return None, f"it cannot be opened ({type(exc).__name__})"
-        with os.fdopen(fd, "rb") as fh:
-            opened = os.fstat(fh.fileno())
+        try:
+            opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode):
                 return None, "it is not a plain file"
             if opened.st_uid != owner or opened.st_mode & 0o022:
                 return None, "another account owns it or its folder, or can write either"
-            try:
+            with os.fdopen(fd, "rb", closefd=False) as fh:
                 data = fh.read(limit + 1)
-            except OSError as exc:
-                return None, f"it cannot be read ({type(exc).__name__})"
+        except OSError as exc:
+            return None, f"it cannot be read ({type(exc).__name__})"
+        finally:
+            os.close(fd)
     finally:
         os.close(dir_fd)
     if len(data) > limit:

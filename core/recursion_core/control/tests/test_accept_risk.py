@@ -1367,5 +1367,180 @@ class ALiveRowIsConfirmedUnderTheLock(_Folder):
         self.assertEqual({"refused_at": T0.isoformat()}, accept_risk.refusals(self.environ)[0][FLAG.name])
 
 
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class DirectoryEntriesFailSafely(_Folder):
+    """A directory placed at confirmations.json, refusals.json or policy.toml yields a diagnostic and never raises
+    IsADirectoryError or leaks a file descriptor."""
+
+    def _run_settings(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(accept_risk, "read_policy", return_value=self.none):
+            code = settings.main(argv, self.environ, out=out, err=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_directory_at_confirmations_refusals_and_policy_returns_diagnostic(self) -> None:
+        fds = Path("/proc/self/fd")
+        before = len(os.listdir(fds)) if fds.is_dir() else None
+        self.put("version = 1\n[accept_risk]\nstand_in_flag = true\n")
+        loaded = settings.load(self.environ)
+
+        # 1. Directory at confirmations.json
+        store = self.store()
+        store.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(store.parent, 0o700)
+        store.mkdir(mode=0o700)
+        os.chmod(store, 0o700)
+        self.assertEqual((None, "it is not a plain file"),
+                         accept_risk._read_owned(str(store), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        note = accept_risk.confirmations_note(loaded, self.environ, now=T0, policy=self.none)
+        self.assertIsNotNone(note)
+        self.assertIn(str(store), note)
+        self.assertIn("it is not a plain file", note)
+        lines = accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0)
+        self.assertTrue(any(str(store) in line and "it is not a plain file" in line for line in lines), lines)
+        for argv in ([], ["--risks"]):
+            code, out, err = self._run_settings(argv)
+            self.assertEqual((0, ""), (code, err), argv)
+            self.assertIn("it is not a plain file", out, argv)
+        self.assertTrue(store.is_dir())
+        store.rmdir()
+
+        # 2. Directory at refusals.json (also holds a LIVE_ROWS stand-in off and stops change_state)
+        ref = self.refusals_file()
+        ref.mkdir(mode=0o700)
+        os.chmod(ref, 0o700)
+        self.assertEqual((None, "it is not a plain file"),
+                         accept_risk._read_owned(str(ref), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        kept, why = accept_risk.refusals(self.environ)
+        self.assertEqual({}, kept)
+        self.assertIsNotNone(why)
+        self.assertIn("it is not a plain file", why)
+        self.assertIn("every row stays off", why)
+        lines = accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0)
+        self.assertTrue(any(str(ref) in line and "it is not a plain file" in line for line in lines), lines)
+        for argv in ([], ["--risks"]):
+            code, out, err = self._run_settings(argv)
+            self.assertEqual((0, ""), (code, err), argv)
+        with mock.patch.object(accept_risk, "LIVE_ROWS", frozenset({FLAG.name})):
+            self.forge({FLAG.name: self.matching(FLAG, True, None)})
+            self.assertFalse(accept_risk.in_force(loaded, FLAG.name, self.environ, policy=self.none, now=T0))
+        with self.assertRaises(PermissionError) as caught:
+            accept_risk.change_state(self.environ, lambda rows: rows)
+        self.assertIn("it is not a plain file", str(caught.exception))
+        self.assertTrue(ref.is_dir())
+        ref.rmdir()
+
+        # 3. Directory at policy.toml
+        etc = self.tmp / "etc-dir-policy"
+        etc.mkdir(mode=0o700)
+        os.chmod(etc, 0o700)
+        pol_dir = etc / "policy.toml"
+        pol_dir.mkdir(mode=0o700)
+        os.chmod(pol_dir, 0o700)
+        self.assertEqual((None, "it is not a plain file"),
+                         accept_risk._read_owned(str(pol_dir), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        policy = accept_risk.read_policy(str(pol_dir), system_uid=os.geteuid())
+        self.assertEqual((False, frozenset()), (policy.honoured, policy.locked))
+        self.assertEqual((f"the policy file {pol_dir} is ignored: it is not a plain file; "
+                          "no lock or limit of it is in force",), policy.notes)
+        lines = accept_risk.start_lines(loaded, self.environ, policy=policy, now=T0)
+        self.assertIn(settings.WARNED + policy.notes[0], lines)
+
+        if before is not None:
+            self.assertEqual(before, len(os.listdir(fds)), "a descriptor was left open")
+
+    def test_fstat_runs_before_fdopen_and_open_errors_release_descriptors(self) -> None:
+        import errno
+        fds = Path("/proc/self/fd")
+        before = len(os.listdir(fds)) if fds.is_dir() else None
+        owned = self.tmp / "owned-dir-check"
+        owned.mkdir(mode=0o700)
+        os.chmod(owned, 0o700)
+        sub = owned / "confirmations.json"
+        sub.mkdir(mode=0o700)
+        os.chmod(sub, 0o700)
+        plain = self.put('{"version": 1, "rows": {}}', owned / "plain.json")
+
+        # Directory must be rejected via os.fstat(fd) before os.fdopen is ever called.
+        no_fdopen = mock.Mock(side_effect=AssertionError("fdopen called on a directory descriptor"))
+        with mock.patch.object(accept_risk.os, "fdopen", no_fdopen):
+            self.assertEqual((None, "it is not a plain file"),
+                             accept_risk._read_owned(str(sub), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        no_fdopen.assert_not_called()
+
+        # Simulate os.open raising IsADirectoryError or PermissionError on a directory vs regular file.
+        real_open = os.open
+
+        def open_err(err_cls, target_name):
+            def wrapped(p, flags, *args, **kwargs):
+                if kwargs.get("dir_fd") is not None and os.fspath(p) == target_name:
+                    raise err_cls(errno.EISDIR if err_cls is IsADirectoryError else errno.EACCES, "err")
+                return real_open(p, flags, *args, **kwargs)
+            return wrapped
+
+        with mock.patch.object(accept_risk.os, "open", open_err(IsADirectoryError, "confirmations.json")):
+            self.assertEqual((None, "it is not a plain file"),
+                             accept_risk._read_owned(str(sub), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        with mock.patch.object(accept_risk.os, "open", open_err(PermissionError, "confirmations.json")):
+            self.assertEqual((None, "it is not a plain file"),
+                             accept_risk._read_owned(str(sub), owner=os.geteuid(), limit=settings.MAX_BYTES))
+        with mock.patch.object(accept_risk.os, "open", open_err(PermissionError, "plain.json")):
+            self.assertEqual((None, "it cannot be opened (PermissionError)"),
+                             accept_risk._read_owned(str(plain), owner=os.geteuid(), limit=settings.MAX_BYTES))
+
+        # fstat failure on the opened file descriptor must still release the descriptor.
+        real_fstat = os.fstat
+        seen = {"count": 0}
+
+        def failing_second_fstat(fd):
+            seen["count"] += 1
+            if seen["count"] == 2:
+                raise OSError(errno.EIO, "io failure")
+            return real_fstat(fd)
+
+        with mock.patch.object(accept_risk.os, "fstat", failing_second_fstat):
+            self.assertEqual((None, "it cannot be read (OSError)"),
+                             accept_risk._read_owned(str(plain), owner=os.geteuid(), limit=settings.MAX_BYTES))
+
+        if before is not None:
+            self.assertEqual(before, len(os.listdir(fds)), "a descriptor was left open")
+
+
+class DirectoryWithoutOwnerCheckTests(unittest.TestCase):
+    """On a system without os.geteuid (Windows), directories at family paths return non-plain-file diagnostics."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        self.environ = {"XDG_CONFIG_HOME": str(self.tmp / "config"), "HOME": str(self.tmp),
+                        "XDG_STATE_HOME": str(self.tmp / "state")}
+        self.folder = self.tmp / "state" / "recursion" / "accept_risk"
+        self.none = accept_risk.Policy(str(self.tmp / "no-policy.toml"), False, frozenset(), None)
+        registry(self, settings.SETTINGS + STAND_INS)
+        if hasattr(os, "geteuid"):
+            real = os.geteuid
+            del os.geteuid
+            self.addCleanup(setattr, os, "geteuid", real)
+
+    def test_directories_return_non_plain_file_without_raising(self) -> None:
+        (self.folder / "confirmations.json").mkdir(parents=True)
+        (self.folder / "refusals.json").mkdir(parents=True)
+        pol = self.tmp / "etc" / "policy.toml"
+        pol.mkdir(parents=True)
+        for target in (self.folder / "confirmations.json", self.folder / "refusals.json", pol):
+            self.assertEqual((None, "it is not a plain file"),
+                             accept_risk._read_owned(str(target), owner=accept_risk._uid(), limit=settings.MAX_BYTES))
+        loaded = settings.load(self.environ)
+        note = accept_risk.confirmations_note(loaded, self.environ, now=T0, policy=self.none)
+        self.assertIn("it is not a plain file", note)
+        kept, why = accept_risk.refusals(self.environ)
+        self.assertEqual({}, kept)
+        self.assertIn("it is not a plain file", why)
+        lines = accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0)
+        self.assertIn(note, lines)
+        self.assertIn(settings.WARNED + why, lines)
+
 if __name__ == "__main__":
     unittest.main()

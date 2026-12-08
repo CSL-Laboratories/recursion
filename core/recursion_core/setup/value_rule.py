@@ -78,15 +78,21 @@ def random_shaped(value: str) -> bool:
     return False
 
 
+def model_allowed(value: str, others) -> bool:
+    """True when ``value`` is an allowed model name (distinct from ``WITHHELD``)."""
+
+    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value):
+        return False
+    for other in others:
+        if len(other) >= _MIN_SHARED and other in value:
+            return False
+    return True
+
+
 def model_value(value: str, others) -> str:
     """The model name, or ``withheld``. ``others`` are the file's other string values."""
 
-    if credential_shaped(value) or not _MODEL_SHAPE.fullmatch(value):
-        return WITHHELD
-    for other in others:
-        if len(other) >= _MIN_SHARED and other in value:
-            return WITHHELD
-    return value
+    return value if model_allowed(value, others) else WITHHELD
 
 
 def mode_value(value: str, words) -> str:

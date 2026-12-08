@@ -23,7 +23,10 @@ or world can write, reports every plugin refused. A revocation store is reported
 only when a side file of ``revoked.sqlite3`` remains; the breaker directory alone is
 not that signal, and this report does not create a replacement store. A legacy
 revocation store is reported ``revocation_store_legacy`` and is not rewritten. A
-symlinked ``plugin-security`` directory is refused. The report adds no key to
+symlinked ``plugin-security`` directory, or one that is not a directory, is refused. A
+revocation store that cannot be inspected (a denied or relative ``XDG_STATE_HOME``, a
+directory that cannot be searched, an unexpected error while checking it) is not taken
+as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
 
 Recursion installs no engine. A missing engine binary is unknown, not ok.
@@ -531,15 +534,23 @@ _REVOCATION_FILE = "revoked.sqlite3"
 _REVOCATION_SIDES = ("-wal", "-shm", "-journal")
 
 
-def _revocation_side_present(folder) -> bool:
+def _revocation_side_status(folder):
+    """``("present", None)``, ``("absent", None)`` or ``("unknown", detail)`` for the side files.
+
+    ``os.lstat`` and not ``os.path.lexists``: only ``FileNotFoundError`` is absent. Any other
+    error leaves the side file unread, which is not the same as no side file.
+    """
+
     for suffix in _REVOCATION_SIDES:
         side = os.path.join(folder, _REVOCATION_FILE + suffix)
         try:
-            if os.path.lexists(side):
-                return True
-        except OSError:
+            os.lstat(side)
+        except FileNotFoundError:
             continue
-    return False
+        except OSError as exc:
+            return "unknown", f"{type(exc).__name__}: {exc}"
+        return "present", None
+    return "absent", None
 
 
 def _store_refusal(path):
@@ -563,14 +574,19 @@ def _store_refusal(path):
 
 
 def _revocation():
-    """``(path or None, state, detail, step)`` for the revocation store.
+    """``(path or None, kind, detail, step)`` for the revocation store.
 
-    ``path`` is set only when the store can be classified. ``fail`` means every
-    installed plugin is reported refused: the directory is a symlink, a side file
-    shows the revocation file is gone, ``check_store`` refused it, or a read-only
-    snapshot open refused it (such as ``revocation_store_legacy`` or
-    ``revocation_store_invalid``). ``unknown`` means the revocation file was
-    never there. The doctor does not create a store and does not migrate one.
+    ``kind`` is ``ok``, ``absent``, ``unknown`` or ``fail``. ``path`` is set only for
+    ``ok``. ``fail`` means every installed plugin is reported refused: the directory is
+    a symlink or not a directory, a side file shows the revocation file is gone,
+    ``check_store`` refused it, or a read-only snapshot open refused it (such as
+    ``revocation_store_legacy`` or ``revocation_store_invalid``). ``absent`` means the
+    store is confirmed not there yet: the directory, or the file in a directory that
+    could be searched, is not there and no side file of it is. ``unknown`` means the
+    store could not be inspected: a denied or relative ``XDG_STATE_HOME``, a directory
+    that cannot be searched, or an unexpected error while checking it. An uninspectable
+    store is never taken as an empty one. The doctor does not create a store and does
+    not migrate one.
     """
 
     folder = _state_store_dir()
@@ -579,22 +595,33 @@ def _revocation():
     path = os.path.join(folder, _REVOCATION_FILE)
     if _denied(folder) or _denied(path):
         return None, "unknown", "the revocation store is not read", None
-    if not os.path.lexists(path):
-        try:
-            info = os.lstat(folder)
-        except FileNotFoundError:
-            return None, "unknown", "revocation store is not there yet", None
-        except OSError as exc:
-            return None, "unknown", f"{type(exc).__name__}: {exc}", None
-        if stat.S_ISLNK(info.st_mode):
-            return (None, "fail",
-                    "revocation_store_untrusted: plugin-security is a symlink",
-                    _STORE_STEP)
-        if stat.S_ISDIR(info.st_mode) and _revocation_side_present(folder):
+    try:
+        info = os.lstat(folder)
+    except FileNotFoundError:
+        return None, "absent", "revocation store is not there yet", None
+    except OSError as exc:
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
+    if stat.S_ISLNK(info.st_mode):
+        return (None, "fail",
+                "revocation_store_untrusted: plugin-security is a symlink",
+                _STORE_STEP)
+    if not stat.S_ISDIR(info.st_mode):
+        return (None, "fail",
+                "revocation_store_untrusted: plugin-security is not a folder",
+                _STORE_STEP)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        side, side_detail = _revocation_side_status(folder)
+        if side == "present":
             return (None, "fail",
                     "revocation_store_missing: revoked.sqlite3 is gone and a side file of it remains",
                     _STORE_STEP)
-        return None, "unknown", "revocation store is not there yet", None
+        if side == "unknown":
+            return None, "unknown", side_detail, None
+        return None, "absent", "revocation store is not there yet", None
+    except OSError as exc:
+        return None, "unknown", f"{type(exc).__name__}: {exc}", None
     from recursion_core.plugin_security.errors import Refused
     from recursion_core.plugin_security.stores import REVOCATION_MAGIC, check_store
 
@@ -616,6 +643,12 @@ def _refused_rows(names, text, step):
     if not names:
         return [_body("fail", text, step, None)]
     return [_body("fail", text, step, name) for name in names]
+
+
+def _unknown_rows(names, text, step):
+    if not names:
+        return [_body("unknown", text, step, None)]
+    return [_body("unknown", text, step, name) for name in names]
 
 
 def _peek_plugin(source, plugins, parse_manifest, refused):
@@ -717,7 +750,9 @@ def _probe_plugin_config():
 
 
 def _probe_revocation():
-    _path, state, detail, step = _revocation()
+    _path, kind, detail, step = _revocation()
+    # A store confirmed not there yet is reported unknown, as before.
+    state = "unknown" if kind == "absent" else kind
     return _body(state, detail, step)
 
 
@@ -725,8 +760,10 @@ def _probe_plugins():
     """One row per installed plugin. Reads manifests and calls ``PluginLoader.doctor``.
 
     Plugin code is not run. An untrusted config folder, or a revocation store that does
-    not pass, reports every plugin refused and does not read the plugin files. The
-    revocation store is opened read-only.
+    not pass, reports every plugin refused and does not read the plugin files. A
+    revocation store that cannot be inspected reports every plugin's trust unknown: no
+    plugin is classified against an empty revoked set unless the store is confirmed not
+    there yet. The revocation store is opened read-only.
     """
 
     kind, folder, detail, step, names = _folder_status()
@@ -740,8 +777,8 @@ def _probe_plugins():
     from recursion_core.plugin_security import CoreHealth, PluginLoader, Refused, TrustStore, parse_manifest
     from recursion_core.plugin_security.signing import backend_available, key_id
 
-    rev_path, rev_state, rev_detail, rev_step = _revocation()
-    if rev_state == "fail":
+    rev_path, rev_kind, rev_detail, rev_step = _revocation()
+    if rev_kind == "fail":
         return _refused_rows(names, f"refused: {rev_detail}", rev_step)
     sources = [os.path.join(folder, name) for name in names]
     if not backend_available():
@@ -761,6 +798,8 @@ def _probe_plugins():
     except plugins.PluginRefused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _refused_rows(names, f"refused: {shown}", _FILE_STEP)
+    if rev_kind not in ("ok", "absent") or (rev_kind == "ok" and rev_path is None):
+        return _unknown_rows(names, _one_line(f"trust unknown: {rev_detail}", 500), rev_step)
     try:
         trust = TrustStore(install["trusted_keys"], revocation_store=rev_path, read_only=True)
     except Refused as exc:

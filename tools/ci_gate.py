@@ -18,6 +18,25 @@ read files the path filter classes as docs (AGENTS.md, CLAUDE.md,
 .claude/settings.json, config/*.json), so skipping the suite for a docs-only
 diff could pass a check whose tests never ran.
 The docs-only classification is still logged. --force is kept for callers.
+
+Keep-going mode (CSL-923): a red step does not end the run. The gate prints
+the same line for it that it printed when it stopped there, and goes on with
+the next step. At the end of a run with any red step it prints one count line
+and one line per red step, in run order, each starting with CI_GATE_RED, then
+ends red with a CI_GATE_FAIL line on stderr and exit status 1. The pass line
+is printed only when no step was red; a green run prints what it printed
+before. Two settings, read from the environment:
+
+    CI_GATE_KEEP_GOING  default 1. 0 (or false, no, off) stops at the first
+                        red step, as the gate did before this mode.
+    CI_GATE_MAX_RED     default 20. After this many red steps the gate stops
+                        going on, prints the list and ends red.
+
+Any other value of either setting ends the run red before the first step.
+These still stop the run at once, because without them the list of steps is
+not known: the base comparison, the test inventory (assert_tests_accounted)
+and the M1 inventory floor (contract_programs). An exception or interrupt
+after a red step also ends the run at once, and red.
 """
 from __future__ import annotations
 
@@ -26,12 +45,24 @@ import ast
 import os
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_SHA = "0" * 40
 GIT = ["git", "-c", "core.longpaths=true", "-c", "core.quotePath=false"]
 RUN_TIMEOUT = 180
+
+# Keep-going mode (CSL-923). Each figure is a setting with a default; see the
+# module text. 20 is well above the few files one change usually turns red,
+# and a tree broken at its root (where nearly every file is red) stops after
+# 20 red files instead of running every file to the job's time limit.
+KEEP_GOING_ENV = "CI_GATE_KEEP_GOING"
+KEEP_GOING_DEFAULT = True
+MAX_RED_ENV = "CI_GATE_MAX_RED"
+MAX_RED_DEFAULT = 20
+TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
+FALSE_WORDS = frozenset({"0", "false", "no", "off"})
 
 # Paths that can break the provider-free gate. Only logged since CSL-376.
 GATE_PREFIXES = (
@@ -417,24 +448,150 @@ def byte_compile() -> None:
         raise SystemExit("byte-compile failed")
 
 
-def run_lightweight() -> None:
+def keep_going_setting() -> bool:
+    raw = os.environ.get(KEEP_GOING_ENV, "").strip().lower()
+    if not raw:
+        return KEEP_GOING_DEFAULT
+    if raw in TRUE_WORDS:
+        return True
+    if raw in FALSE_WORDS:
+        return False
+    raise SystemExit(
+        f"gate failed: {KEEP_GOING_ENV}={raw!r} is not one of "
+        + ", ".join(sorted(TRUE_WORDS | FALSE_WORDS))
+    )
+
+
+def max_red_setting() -> int:
+    raw = os.environ.get(MAX_RED_ENV, "").strip()
+    if not raw:
+        return MAX_RED_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise SystemExit(f"gate failed: {MAX_RED_ENV}={raw!r} is not a whole number of at least 1")
+    return value
+
+
+def _say_failure(exc: BaseException) -> str:
+    """Print what the gate printed for this failure when it stopped on it; return a one-line text."""
+    if isinstance(exc, SystemExit):
+        code = exc.code
+        if isinstance(code, str) and code:
+            print(code, file=sys.stderr, flush=True)
+            text = code
+        else:
+            text = f"step ended with exit code {code!r}"
+            print(text, file=sys.stderr, flush=True)
+    elif isinstance(exc, (ValueError, OSError, subprocess.SubprocessError)):
+        print(f"CI_GATE_FAIL: {exc}", file=sys.stderr, flush=True)
+        text = str(exc) or type(exc).__name__
+    else:
+        traceback.print_exception(type(exc), exc, exc.__traceback__)
+        sys.stderr.flush()
+        text = f"{type(exc).__name__}: {exc}"
+    return " | ".join(text.splitlines()) or type(exc).__name__
+
+
+class GateRun:
+    """Records red steps so that one run lists every red step (CSL-923).
+
+    Every way out of a run that recorded a red step is a SystemExit whose code
+    is a text, which Python turns into exit status 1.
+    """
+
+    def __init__(self, keep_going: bool, max_red: int) -> None:
+        self.keep_going = keep_going
+        self.max_red = max_red
+        self.red: list[str] = []
+        self.reported = False
+
+    @classmethod
+    def from_environment(cls) -> GateRun:
+        return cls(keep_going_setting(), max_red_setting())
+
+    def step(self, func, *args) -> None:
+        if not self.keep_going:
+            func(*args)
+            return
+        try:
+            func(*args)
+        except (Exception, SystemExit) as exc:  # KeyboardInterrupt goes up to run_suite.
+            # Recorded before anything is printed, so a failing print cannot lose it.
+            self.red.append(type(exc).__name__)
+            self.red[-1] = _say_failure(exc)
+        else:
+            return
+        if len(self.red) >= self.max_red:
+            raise SystemExit(
+                self.report(
+                    f"stopped going on after {len(self.red)} red steps "
+                    f"({MAX_RED_ENV}={self.max_red}); later steps did not run"
+                )
+            )
+
+    def report(self, note: str | None = None) -> str:
+        """Print the list of red steps; return the text the run ends with."""
+        self.reported = True
+        count = len(self.red)
+        message = f"CI_GATE_FAIL: {count} red step(s); see the CI_GATE_RED lines"
+        try:
+            if note:
+                print(f"CI_GATE_RED {note}", flush=True)
+            print(f"CI_GATE_RED count={count} (red steps in run order)", flush=True)
+            for index, text in enumerate(self.red, 1):
+                print(f"CI_GATE_RED {index}/{count} {text}", flush=True)
+        except (OSError, ValueError):
+            pass
+        return message
+
+    def stop_on(self, exc: BaseException) -> None:
+        """A failure that stops the run at once. After a red step it still ends red."""
+        if self.reported or not self.red:
+            return
+        try:
+            self.red.append(_say_failure(exc))
+        finally:
+            raise SystemExit(self.report("stopped at once by the last step below")) from exc
+
+    def finish(self) -> None:
+        if self.red:
+            raise SystemExit(self.report())
+
+
+def _call(func, *args) -> None:
+    func(*args)
+
+
+def run_lightweight(gate: GateRun | None = None) -> None:
     """Repository-wide checks that must run even for docs-only diffs."""
-    whitespace_check()
-    run_program(["tools/check_public_scope.py"])
+    step = gate.step if gate is not None else _call
+    step(whitespace_check)
+    step(run_program, ["tools/check_public_scope.py"])
 
 
 def run_suite() -> None:
-    run_lightweight()
-    byte_compile()
-    tests = suite_test_files()
-    run_test_file("tools/test_ci_gate.py")
-    for program in contract_programs(tests):
-        if len(program) == 1:
-            run_test_file(program[0])
-        else:
-            run_program(list(program))
-    for program in extra_suite_programs(tests):
-        run_test_file(program[0])
+    gate = GateRun.from_environment()
+    try:
+        run_lightweight(gate)
+        gate.step(byte_compile)
+        # The test inventory and the M1 floor stop the run at once: without
+        # them the list of steps is not known.
+        tests = suite_test_files()
+        gate.step(run_test_file, "tools/test_ci_gate.py")
+        for program in contract_programs(tests):
+            if len(program) == 1:
+                gate.step(run_test_file, program[0])
+            else:
+                gate.step(run_program, list(program))
+        for program in extra_suite_programs(tests):
+            gate.step(run_test_file, program[0])
+    except BaseException as exc:
+        gate.stop_on(exc)
+        raise
+    gate.finish()
     print("CI_GATE_PASS provider_calls=0 scientific_admission=false", flush=True)
 
 

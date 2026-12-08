@@ -10,6 +10,10 @@ channel against that plugin's grant and must take no result on trust (the daemon
 channel is a later draft and that rule is its first requirement), and the wall around the process,
 which limits what the process can do to the machine. With this draft alone, do not run a plugin you
 do not trust.
+
+``wall_linux``: the wall a host applies to itself on Linux (Landlock and one seccomp filter, through
+``ctypes`` and ``os``) and the probe that proves it from inside and returns the record ``wall.v1``.
+Nothing here imports the daemon, and importing this package walls nothing: only a call does.
 """
 
 from __future__ import annotations

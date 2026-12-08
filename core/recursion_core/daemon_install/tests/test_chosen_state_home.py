@@ -13,6 +13,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,14 +21,14 @@ from unittest import mock
 
 import recursion_core
 from recursion_core.control.commands import setup
-from recursion_core.daemon_install import InstallRefused, Roots, install, owned_paths, render_unit, uninstall, upgrade
+from recursion_core.daemon_install import InstallRefused, Roots, install, leftovers, owned_paths, render_unit, uninstall, upgrade
 from recursion_core.daemon_install.install import ensure_ledger
 from recursion_core.daemon_install.tests.test_daemon_install import EXEC, EXEC_NEXT, POSIX_PATHS, PY
 from recursion_core.daemon_install.unit import UNIT_NAME, state_elsewhere
 from recursion_core.plugin_security import stores
 
 TEST_ANCHOR = "11" * 32  # a test-only public key, not one the installer chooses
-LINUX = os.name == "posix" and POSIX_PATHS
+LINUX = sys.platform.startswith("linux") and POSIX_PATHS
 
 
 def _probe(interpreter):
@@ -160,6 +161,7 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertIsNotNone(state_elsewhere(unit, self.home, self.chosen))
         plan = upgrade(Roots(home=self.home, state_home=odd), EXEC)  # our own unit is current, not elsewhere
         self.assertFalse(plan.changed)
+        self.assertTrue(upgrade(Roots(home=self.home, state_home=odd), EXEC_NEXT).changed)
 
     # state_home_relative: install, upgrade and the daemon's start.
 
@@ -326,7 +328,8 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertNotIn("take the line out", detail)
         self.assertNotIn("move that state folder", detail)
         self.assertIn("To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME unset", detail)
-        self.assertIn(f"To start in {self.state} instead, run `recursiond uninstall`, then `recursiond install` with "
+        self.assertIn(f"To start in {self.state} instead, run `systemctl --user disable --now {UNIT_NAME}` "
+                      f"(if enabled), then `recursiond uninstall`, then `recursiond install` with "
                       f"XDG_STATE_HOME set to {self.chosen}", detail)
         # The first way, as printed: the state stays where it is.
         code, answer = self.run_action("upgrade", {})
@@ -353,7 +356,8 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertIn(f"sets XDG_STATE_HOME={self.chosen}", detail)
         self.assertIn("To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME set to the "
                       "folder that unit names", detail)
-        self.assertIn(f"To start in {self.default_state} instead, run `recursiond uninstall`, then `recursiond install` "
+        self.assertIn(f"To start in {self.default_state} instead, run `systemctl --user disable --now {UNIT_NAME}` "
+                      "(if enabled), then `recursiond uninstall`, then `recursiond install` "
                       "with XDG_STATE_HOME unset", detail)
         code, answer = self.run_action("upgrade", {"XDG_STATE_HOME": self.chosen})  # the first way, as printed
         self.assertEqual((code, answer["code"]), (0, "ok"), answer)
@@ -408,6 +412,144 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertEqual(_tree(self.default_state), before)
         self.assertTrue(os.path.lexists(self.breaker) and os.path.lexists(self.revoked))
 
+
+    def test_state_elsewhere_expands_specifiers_across_environment_and_unset_pairs(self):
+        work = os.path.join(self.home, "work-state")
+        # Both directions: %h in Environment + literal home in UnsetEnvironment, and reverse.
+        cases = (
+            f"[Service]\nEnvironment=XDG_STATE_HOME=%h/work-state\nUnsetEnvironment=XDG_STATE_HOME={work}\nExecStart=/old\n",
+            f"[Service]\nEnvironment=XDG_STATE_HOME={work}\nUnsetEnvironment=XDG_STATE_HOME=%h/work-state\nExecStart=/old\n",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                unit_bytes = text.encode("utf-8")
+                why = state_elsewhere(unit_bytes, self.home, work)
+                self.assertIsNotNone(why, "expanded exact UnsetEnvironment should drop XDG_STATE_HOME")
+                self.assertIn("sets no XDG_STATE_HOME", why)
+                self.assertIsNone(state_elsewhere(unit_bytes, self.home, None))
+
+        # Literal percent (%%) matches across Environment and UnsetEnvironment.
+        pct_work = os.path.join(self.home, "100%", "work")
+        pct_unit = (
+            f"[Service]\nEnvironment=XDG_STATE_HOME={self.home}/100%%/work\n"
+            "UnsetEnvironment=XDG_STATE_HOME=%h/100%%/work\nExecStart=/old\n"
+        ).encode("utf-8")
+        self.assertIsNotNone(state_elsewhere(pct_unit, self.home, pct_work))
+        self.assertIsNone(state_elsewhere(pct_unit, self.home, None))
+
+        # Unknown specifier (%u) in UnsetEnvironment makes exact unsetting indeterminate: refuse conservatively.
+        indet_unit = (
+            "[Service]\nEnvironment=XDG_STATE_HOME=%h/work-state\n"
+            "UnsetEnvironment=XDG_STATE_HOME=/home/%u/work-state\nExecStart=/old\n"
+        ).encode("utf-8")
+        why_chosen = state_elsewhere(indet_unit, self.home, work)
+        self.assertIsNotNone(why_chosen)
+        self.assertIn("UnsetEnvironment=", why_chosen)
+        why_default = state_elsewhere(indet_unit, self.home, None)
+        self.assertIsNotNone(why_default)
+        self.assertIn("UnsetEnvironment=", why_default)
+
+        # HOME= unset pairs expand %h / literal home too, and refuse unknown %u conservatively.
+        svc = os.path.join(self.home, "svc")
+        home_unset = (
+            f"[Service]\nEnvironment=HOME=%h/svc\nUnsetEnvironment=HOME={svc}\nExecStart=/old\n"
+        ).encode("utf-8")
+        self.assertIsNone(state_elsewhere(home_unset, self.home, None))
+        home_unset_rev = (
+            f"[Service]\nEnvironment=HOME={svc}\nUnsetEnvironment=HOME=%h/svc\nExecStart=/old\n"
+        ).encode("utf-8")
+        self.assertIsNone(state_elsewhere(home_unset_rev, self.home, None))
+        home_indet = (
+            "[Service]\nEnvironment=HOME=%h/svc\nUnsetEnvironment=HOME=/home/%u/svc\nExecStart=/old\n"
+        ).encode("utf-8")
+        self.assertIsNotNone(state_elsewhere(home_indet, self.home, None))
+
+    def test_state_elsewhere_evaluates_effective_home_before_fallback_comparison(self):
+        service_home = os.path.join(self.case, "service-home")
+        os.mkdir(service_home, 0o700)
+        service_state = os.path.join(service_home, ".local", "state")
+        legacy = f"[Service]\nEnvironment=HOME={service_home}\nExecStart=/old\n".encode("utf-8")
+
+        # Upgrading with XDG_STATE_HOME matching the legacy unit's effective HOME fallback is accepted.
+        self.assertIsNone(state_elsewhere(legacy, self.home, service_state))
+        os.makedirs(os.path.dirname(self.unit), 0o700, exist_ok=True)
+        with open(self.unit, "wb") as handle:
+            handle.write(legacy)
+        plan = upgrade(Roots(home=self.home, state_home=service_state), EXEC_NEXT)
+        self.assertTrue(plan.changed)
+
+        # Upgrading to a different chosen folder refuses and names the legacy HOME's actual state folder.
+        why = state_elsewhere(legacy, self.home, self.chosen)
+        self.assertIsNotNone(why)
+        self.assertIn(service_state, why)
+        self.assertNotIn(os.path.join(self.home, ".local", "state"), why)
+
+        # EnvironmentFile with UnsetEnvironment=XDG_STATE_HOME can still set HOME: refuse naming EnvironmentFile.
+        envfile_unit = (
+            "[Service]\nEnvironmentFile=/etc/recursion.env\n"
+            "UnsetEnvironment=XDG_STATE_HOME\nExecStart=/old\n"
+        ).encode("utf-8")
+        why_envfile = state_elsewhere(envfile_unit, self.home, self.chosen)
+        self.assertIsNotNone(why_envfile)
+        self.assertIn("EnvironmentFile=/etc/recursion.env", why_envfile)
+
+    def test_elsewhere_detail_for_indeterminate_unit_directs_making_path_explicit(self):
+        os.makedirs(os.path.dirname(self.unit), 0o700, exist_ok=True)
+        indeterminate_units = (
+            f"[Service]\nEnvironmentFile={os.path.join(self.case, 'daemon.env')}\nExecStart=/old\n",
+            "[Service]\nPassEnvironment=XDG_STATE_HOME\nExecStart=/old\n",
+            "[Service]\nEnvironment=XDG_STATE_HOME=%u/work\nExecStart=/old\n",
+        )
+        for text in indeterminate_units:
+            with self.subTest(text=text):
+                with open(self.unit, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                code, answer = self.run_action("upgrade", {"XDG_STATE_HOME": self.chosen})
+                self.assertEqual((code, answer["code"]), (1, "unit_state_elsewhere"), answer)
+                detail = answer["detail"]
+                self.assertNotIn("with XDG_STATE_HOME set to the folder that unit names", detail)
+                self.assertIn("set the effective XDG_STATE_HOME explicitly in the unit", detail)
+
+    def test_elsewhere_detail_includes_disable_step_for_enabled_installed_unit(self):
+        code, answer = self.run_action("install", {})
+        self.assertEqual((code, answer["code"]), (0, "ok"), answer)
+        enabled = owned_paths(Roots(home=self.home)).enabled
+        os.makedirs(os.path.dirname(enabled), 0o700, exist_ok=True)
+        os.symlink(self.unit, enabled)
+
+        code, answer = self.run_action("upgrade", {"XDG_STATE_HOME": self.chosen})
+        self.assertEqual((code, answer["code"]), (1, "unit_state_elsewhere"), answer)
+        detail = answer["detail"]
+        disable_cmd = f"systemctl --user disable --now {UNIT_NAME}"
+        self.assertIn(disable_cmd, detail)
+        self.assertLess(detail.index(disable_cmd), detail.index("recursiond uninstall"))
+
+        # Following the uninstall step without disabling refuses unit_enabled; disabling first succeeds.
+        code, refused = self.run_action("uninstall", {})
+        self.assertEqual((code, refused["code"]), (1, "unit_enabled"), refused)
+        os.unlink(enabled)
+        code, ok_un = self.run_action("uninstall", {})
+        self.assertEqual((code, ok_un["code"]), (0, "ok"), ok_un)
+        code, ok_in = self.run_action("install", {"XDG_STATE_HOME": self.chosen})
+        self.assertEqual((code, ok_in["code"], ok_in["state"]), (0, "ok", self.state), ok_in)
+
+    def test_uninstall_ignores_untrusted_dangling_or_relative_state_home(self):
+        untrusted_parent = os.path.join(self.case, "world-writable")
+        os.mkdir(untrusted_parent, 0o700)
+        os.chmod(untrusted_parent, 0o777)
+        self.addCleanup(os.chmod, untrusted_parent, 0o700)
+        untrusted_state = os.path.join(untrusted_parent, "state")
+
+        dangling_link = os.path.join(self.case, "dangling-state")
+        os.symlink(os.path.join(self.case, "does-not-exist"), dangling_link)
+
+        for bad_state in (untrusted_state, dangling_link, "relative/state"):
+            with self.subTest(state_home=bad_state):
+                install(Roots(home=self.home), EXEC)
+                self.assertEqual(leftovers(Roots(home=self.home, state_home=bad_state)), (self.unit,))
+                plan = uninstall(Roots(home=self.home, state_home=bad_state))
+                self.assertTrue(plan.changed)
+                self.assertFalse(os.path.lexists(self.unit))
 
 if __name__ == "__main__":
     unittest.main()

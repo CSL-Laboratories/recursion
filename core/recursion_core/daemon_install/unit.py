@@ -262,29 +262,51 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
         if "XDG_STATE_HOME" in passed:
             return "passes the user manager's own XDG_STATE_HOME to the daemon (PassEnvironment)"
         value = assigned.get("XDG_STATE_HOME")
-        if value and f"XDG_STATE_HOME={value}" not in unset_pairs:  # empty: the default, as the daemon reads it (Grok R2)
-            if _names(value, expected, home):
-                return None
-            return f"sets XDG_STATE_HOME={value}"
-        if value is None and any(pair.startswith("XDG_STATE_HOME=") for pair in unset_pairs):
+        if value is not None:
+            is_unset, indet = _unset_exact("XDG_STATE_HOME", value, unset_pairs, home)
+            if indet is not None:
+                return (f"has UnsetEnvironment={indet}, which uses an unexpanded specifier, "
+                        "so where it keeps the daemon's state cannot be told")
+            if value and not is_unset:  # empty: the default, as the daemon reads it (Grok R2)
+                if _names(value, expected, home):
+                    return None
+                return f"sets XDG_STATE_HOME={value}"
+        elif any(pair.startswith("XDG_STATE_HOME=") for pair in unset_pairs):
             # No assignment in the unit. systemd removes the manager's variable only when it holds this exact
             # value, and this package does not read that environment, so the folder cannot be told (DeepSeek F3-2).
             shown = min(pair for pair in unset_pairs if pair.startswith("XDG_STATE_HOME="))
             return (f"has UnsetEnvironment={shown}, which may remove the user manager's own value, "
                     "so where it keeps the daemon's state cannot be told")
-    # No XDG_STATE_HOME: the daemon's default. With a chosen place that is another folder than the one chosen.
-    if os.path.realpath(expected) != os.path.realpath(default):
-        return (f"sets no XDG_STATE_HOME, so the daemon keeps its state under {default}, "
-                f"not under the chosen {expected}")
-    # The state is under Path.home(), which reads HOME, so the unit's own HOME moves it too
-    # (DeepSeek H9-2 on #382). The user manager's own HOME is the home's.
+    # No XDG_STATE_HOME: the daemon falls back to <effective HOME>/.local/state (Path.home() reads HOME).
+    # Evaluate the unit's effective HOME before comparing that fallback with expected.
+    effective_home = home
+    home_from_unit: str | None = None
     if "HOME" not in unset:
         if files:
             return f"reads EnvironmentFile={files[0]}, which can set HOME"
-        value = assigned.get("HOME")
-        if value is not None and f"HOME={value}" not in unset_pairs and not _names(value, home, home):
-            return f"sets HOME={value}, so the daemon's default state folder is under it"
-    return None
+        home_val = assigned.get("HOME")
+        if home_val is not None:
+            is_unset, indet = _unset_exact("HOME", home_val, unset_pairs, home)
+            if indet is not None:
+                return (f"has UnsetEnvironment={indet}, which uses an unexpanded specifier, "
+                        "so where it keeps the daemon's state cannot be told")
+            if not is_unset:
+                expanded_home = _expand_specifiers(home_val, home)
+                if expanded_home is None or not os.path.isabs(expanded_home):
+                    return f"sets HOME={home_val}, so the daemon's default state folder is under it"
+                if os.path.realpath(expanded_home) != os.path.realpath(home):
+                    effective_home = expanded_home
+                    home_from_unit = home_val
+    effective_default = default_state_home(effective_home)
+    if os.path.realpath(expected) == os.path.realpath(effective_default):
+        return None
+    if home_from_unit is not None:
+        if os.path.realpath(expected) == os.path.realpath(default):
+            return f"sets HOME={home_from_unit}, so the daemon's default state folder is under it"
+        return (f"sets HOME={home_from_unit}, so the daemon keeps its state under {effective_default}, "
+                f"not under the chosen {expected}")
+    return (f"sets no XDG_STATE_HOME, so the daemon keeps its state under {default}, "
+            f"not under the chosen {expected}")
 
 
 def _words(value: str) -> list[str] | None:
@@ -589,16 +611,65 @@ def _continues(line: str) -> bool:
     return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
+def _expand_specifiers(value: str, home: str) -> str | None:
+    """Expand ``%h`` (to ``home``) and ``%%`` (to literal ``%``) in one left-to-right pass.
+
+    Returns ``None`` when ``value`` holds any other ``%`` specifier or trailing ``%``, so callers
+    refuse conservatively rather than guessing what systemd expands it to. ``home`` is inserted
+    verbatim so a ``%`` in the home path is never re-expanded.
+    """
+
+    out: list[str] = []
+    i = 0
+    n = len(value)
+    while i < n:
+        c = value[i]
+        if c != "%":
+            out.append(c)
+            i += 1
+            continue
+        if i + 1 >= n:
+            return None
+        nxt = value[i + 1]
+        if nxt == "%":
+            out.append("%")
+        elif nxt == "h":
+            out.append(home)
+        else:
+            return None
+        i += 2
+    return "".join(out)
+
+
+def _unset_exact(var: str, value: str, unset_pairs: set[str], home: str) -> tuple[bool, str | None]:
+    """Whether any ``var=...`` entry in ``unset_pairs`` matches ``value`` after ``%h``/``%%`` expansion.
+
+    Returns ``(matched, indeterminate_pair)``. When a ``var=...`` entry (or ``value`` alongside one)
+    holds an unknown ``%`` specifier, exact removal cannot be decided, so ``indeterminate_pair`` names
+    that entry for conservative refusal.
+    """
+
+    prefix = f"{var}="
+    pairs = sorted(pair for pair in unset_pairs if pair.startswith(prefix))
+    if not pairs:
+        return False, None
+    exp_value = _expand_specifiers(value, home)
+    matched = False
+    for pair in pairs:
+        exp_target = _expand_specifiers(pair[len(prefix):], home)
+        if exp_target is None or exp_value is None:
+            return False, pair
+        if exp_value == exp_target:
+            matched = True
+    return matched, None
+
+
 def _names(value: str, folder: str, home: str) -> bool:
     """Whether a unit's ``value`` (``%h`` is ``home``) names ``folder``, links followed."""
 
-    own = value[2:] if value.startswith("%h") else value  # no NUL: it ends the line (DeepSeek H9-1, Grok R1)
-    # The unit's own value is read for specifiers before ``%h`` becomes the home: a ``%`` in the home's name is
-    # part of the folder, not a specifier.
-    if "%" in own.replace("%%", ""):  # another specifier: what systemd makes of it is not followed here
+    named = _expand_specifiers(value, home)
+    if named is None:
         return False
-    own = own.replace("%%", "%")  # systemd's literal percent, as render_unit writes one
-    named = home + own if value.startswith("%h") else own
     return os.path.isabs(named) and os.path.realpath(named) == os.path.realpath(folder)
 
 

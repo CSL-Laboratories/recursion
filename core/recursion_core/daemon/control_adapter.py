@@ -1329,42 +1329,70 @@ class DeviceDoor:
 _UNIT_MARKER_MAX = 16384
 
 
+def _candidate_homes(environ):
+    """Deduplicated absolute home paths: the password-database account home (systemd %h) and HOME."""
+
+    env = os.environ if environ is None else environ
+    raw = []
+    if hasattr(os, 'geteuid'):
+        try:
+            import pwd
+            pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
+            if pw_dir:
+                raw.append(pw_dir)
+        except (ImportError, KeyError, OSError):
+            pass
+    env_home = env.get('HOME')
+    if env_home:
+        raw.append(env_home)
+    elif not raw:
+        raw.append(str(Path.home()))
+    candidates = []
+    seen = set()
+    for entry in raw:
+        path = Path(entry)
+        if not path.is_absolute():
+            continue
+        real = os.path.realpath(str(path))
+        if real in seen:
+            continue
+        seen.add(real)
+        candidates.append(path)
+    return candidates
+
+
 def _installed_profile_store_refusal(state_dir, environ=None):
     """One line when an installed profile is missing the breaker store or the authority ledger.
 
-    Installed means the user unit ``<home>/.config/systemd/user/recursion-daemon.service`` is a
-    regular file whose first line is the installer's marker, and this folder is the state folder
-    it names; ``<home>`` is ``HOME``. The default is decided by comparing this folder with ``HOME``'s
-    default from the one resolver (``daemon_install.layout.default_state_home``), never from the shape
-    of this folder's path, so a chosen place that itself ends in ``.local/state`` is a chosen place:
-    ``<default>/recursion`` (only the unit's first line read), or a place the person chose with
-    ``XDG_STATE_HOME`` (the folder ``daemon_install.layout.state_home`` names), when the installer's unit
-    sets ``XDG_STATE_HOME`` to that place (the whole unit read, at most ``_UNIT_MARKER_MAX`` bytes, by
-    ``daemon_install.unit.state_elsewhere``). The unit is
-    opened with ``O_NOFOLLOW``. A symlink, an unreadable file, a file larger than
-    ``_UNIT_MARKER_MAX`` or any other first line is not an installed profile, and the caller creates
-    a missing breaker store as it always has. A store that is present, including as a symlink, is
-    not missing.
+    Installed means a user unit ``<home>/.config/systemd/user/recursion-daemon.service`` under
+    either the password-database account home (systemd ``%h``) or ``HOME`` is a regular file whose
+    first line is the installer's marker, and ``daemon_install.unit.state_elsewhere`` confirms that
+    unit names ``state_dir`` (uniformly for both default and chosen state folders). This prevents a
+    drop-in overriding ``HOME`` from bypassing missing-store refusal and keeps a custom-state unit
+    from marking the default folder as installed. The unit is opened with ``O_NOFOLLOW``. A symlink,
+    an unreadable file, a file larger than ``_UNIT_MARKER_MAX`` or any other first line is not an
+    installed profile, and the caller creates a missing breaker store as it always has. A store that
+    is present, including as a symlink, is not missing.
     """
 
-    from recursion_core.daemon_install.layout import STATE_FOLDER, default_state_home
+    from recursion_core.daemon_install.layout import STATE_FOLDER
     from recursion_core.daemon_install.unit import MARKER, UNIT_NAME, state_elsewhere
 
     state = Path(state_dir)
     if state.name != STATE_FOLDER:
         return None
-    home = Path((os.environ if environ is None else environ).get('HOME') or str(Path.home()))
-    if not home.is_absolute():
-        return None
-    unit = home / '.config' / 'systemd' / 'user' / UNIT_NAME
-    if os.path.realpath(str(state.parent)) == os.path.realpath(default_state_home(str(home))):  # HOME's default
-        if not _unit_first_line_is(unit, MARKER):
-            return None
-    else:  # a chosen place, wherever it lies: installed only when the installer's unit names it
+    marker_bytes = MARKER.encode()
+    installed = False
+    for candidate_home in _candidate_homes(environ):
+        unit = candidate_home / '.config' / 'systemd' / 'user' / UNIT_NAME
         data = _unit_bytes(unit)
-        if (data is None or data.split(b'\n', 1)[0] != MARKER.encode()
-                or state_elsewhere(data, str(home), str(state.parent)) is not None):
-            return None
+        if (data is not None
+                and data.split(b'\n', 1)[0] == marker_bytes
+                and state_elsewhere(data, str(candidate_home), str(state.parent)) is None):
+            installed = True
+            break
+    if not installed:
+        return None
     breaker = store_path(state)
     ledger = breaker.parent / LEDGER_FILE
     missing = []
@@ -1383,7 +1411,7 @@ def _installed_profile_store_refusal(state_dir, environ=None):
 
 def _unit_bytes(path):
     """The bytes of a regular file of at most ``_UNIT_MARKER_MAX`` bytes, opened with ``O_NOFOLLOW``; None
-    for anything else (a symlink, a larger file, an error), as ``_unit_first_line_is`` reads it."""
+    for anything else (a symlink, a larger file, an error)."""
     nofollow = getattr(os, 'O_NOFOLLOW', None)
     if nofollow is None:
         return None
@@ -1401,26 +1429,6 @@ def _unit_bytes(path):
     finally:
         os.close(fd)
     return data if len(data) <= _UNIT_MARKER_MAX else None
-
-
-def _unit_first_line_is(path, marker):
-    nofollow = getattr(os, 'O_NOFOLLOW', None)
-    if nofollow is None:
-        return False  # without it a symlink could be followed; that is not this unit
-    try:
-        fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
-    except OSError:
-        return False
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _UNIT_MARKER_MAX or info.st_size < 0:
-            return False
-        data = os.read(fd, len(marker.encode()) + 1)
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-    return data.split(b'\n', 1)[0] == marker.encode()
 
 
 class Composition:

@@ -22,8 +22,9 @@ argument: by default the folder this daemon's own code was imported from.
   so nothing can make the system start a host again after its Stop.
 * Nothing watches a host between calls. A host that has ended by itself is found by the next call into it, and that
   call fails with ``ended``; a host that has not answered a call by its deadline is ended, and that call fails with
-  ``timed_out``. Either way the call fails at once, within its own deadline, its plugin is marked degraded, and a
-  new unit is started for it with the plugin's next call, inside that call's deadline, with the package of its last
+  ``timed_out``. Either way the call runs Stop's bounded proof (plugin_host.stop_confirm_s) without waiting on the
+  host, marks its plugin degraded, and fails without starting a replacement; a new unit is started for it with the
+  plugin's next call, inside that call's deadline, with the package of its last
   start. The mark goes when the plugin answers a call again, as the in-process operator deadline in ``plugins.py``
   does for a plugin in the daemon's process. The calls of one plugin start at most plugin_host.restarts_max such
   hosts within plugin_host.restarts_window_s: past it a call starts none and ends ``not_started`` with words that name
@@ -133,6 +134,8 @@ STARTING, RUNNING, ENDING, LIFE_ENDED, UNCONFIRMED = 'starting', 'running', 'end
 # slices of it. poll takes at most a C int of milliseconds (the platform's own figure, not a setting).
 _LONGEST_WAIT_S = threading.TIMEOUT_MAX
 _LONGEST_POLL_S = (2 ** 31 - 1) / 1000
+# Internal retention bound for unsolicited refusals recorded on one HostUnit.
+_REFUSALS_MAX = 64
 
 HOST_UNIT = re.compile(r'recursion-host-[0-9a-f]{16}\.service')
 # The interpreter and this argv start every host, and the core folder comes last. No switch forces the interpreter's
@@ -294,7 +297,8 @@ class HostUnit:
         self.ended = self.stopped = self.replaced = False  # ended: the kill was given (the life says what is shown)
         self.life = STARTING  # the host's one record of its life: starting, running, ending, ended or unconfirmed
         self.stop_words = ''  # what a person reads when the system did not confirm this host's Stop
-        self.refusals = []  # refusals that answered no call (a load the host refused, say)
+        self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
+        self.refusals_dropped = 0  # unsolicited refusals discarded once self.refusals reaches _REFUSALS_MAX
         self._sock, self._process = sock, process
         self._buffer = b''
         self._at_end = False  # the end of the channel was read by a read that did not wait
@@ -368,22 +372,20 @@ class HostUnit:
         return None
 
     def _read_written(self):
-        """Read what the host has already written, without waiting, up to one whole frame. True if anything came."""
-        came = False
+        """Read what the host has already written, without waiting, up to one whole frame. True if one is ready."""
         while True:
             if len(self._buffer) >= HEADER.size:
                 (length,) = HEADER.unpack_from(self._buffer)
                 if length > hc.frame_limit('host') or len(self._buffer) >= HEADER.size + length:
-                    return came  # one whole frame (or one too large to read): receive takes it from here
+                    return True  # one whole frame (or one too large to read): receive takes it from here
             try:
                 chunk = self._sock.recv(1 << 16, socket.MSG_DONTWAIT)
             except BlockingIOError:
-                return came
+                return False
             if not chunk:
                 self._at_end = True
                 return True
             self._buffer += chunk
-            came = True
 
     def start_refusal(self):
         """The host's refusal to start (``host_start_refused``) when it has sent one already, else None.
@@ -533,8 +535,9 @@ class PluginHostUnits:
     def call(self, plugin_id, name, args):
         """Call one function of the plugin in its host. Returns the host's ``result`` or ``refusal`` message.
 
-        No answer by the deadline (plugin_host.call_deadline_s), or the end of the host, ends the host and marks the
-        plugin degraded, and the call raises HostUnavailable at once. The deadline moves on by the daemon's own time on
+        No answer by the deadline (plugin_host.call_deadline_s), or the end of the host, ends the host (running Stop's
+        bounded proof under plugin_host.stop_confirm_s without waiting on the host), marks the plugin degraded, and
+        raises HostUnavailable without starting a replacement. The deadline moves on by the daemon's own time on
         the host's core requests, and that time has a bound of its own (plugin_host.call_daemon_time_max_s): past it
         the call ends ``timed_out`` the same way. Arguments that are not a mapping, or a call whose message the channel
         refuses, are not sent: CallRefused (``call_invalid``), and the host is not touched. A plugin whose host has
@@ -857,6 +860,7 @@ class PluginHostUnits:
         """Send one call (``frame``, checked before) and read until its answer, answering what the host asks of the
         core on the way."""
         daemon_time = 0.0
+        most = self._call_daemon_time_max_s
         try:
             host.send_frame(frame, deadline)
             while True:
@@ -866,19 +870,30 @@ class PluginHostUnits:
                 kind = received.get('type') if type(received) is dict else None
                 if kind in ('result', 'refusal') and received.get('id') == message['id']:
                     return hc.check_message(received, receiver='daemon')
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError('the host did not answer')
                 if kind == 'refusal' and received.get('id') is None:
-                    host.refusals.append(received)
+                    began = time.monotonic()
+                    checked = hc.check_message(received, receiver='daemon')
+                    if len(host.refusals) < _REFUSALS_MAX:
+                        host.refusals.append(checked)
+                    else:
+                        host.refusals_dropped += 1
+                    daemon_time += time.monotonic() - began
+                    if most is not None and daemon_time > most:
+                        raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
+                                            f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "
+                                            'and may be sent again')
                     continue
                 began = time.monotonic()
                 reply = host.end.receive(received)
                 reply = None if reply is None else _reply_frame(received, reply)
                 took = time.monotonic() - began
                 daemon_time += took
-                if deadline is not None:
+                if deadline is not None and kind != 'refusal':
                     # The daemon's own time on the host's message (a slow core request, say) is not the host's: the
                     # call's deadline moves on by it, so a host is never ended for the daemon's slowness.
                     deadline += took
-                most = self._call_daemon_time_max_s
                 if most is not None and daemon_time > most:
                     raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
                                         f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "

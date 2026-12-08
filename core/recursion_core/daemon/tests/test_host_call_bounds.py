@@ -191,5 +191,188 @@ class ACallReplacedWhileItsOwnStartIsUnderWay(tc._Units):
         self.answered_by(units, hosts, 3)
 
 
+
+class RefusalFloodHosts(tc.Hosts):
+    """Stand-in hosts for unsolicited refusal floods, malformed refusals, and immediate results."""
+
+    def __init__(self, case, mode):
+        super().__init__(case, ['answers'])
+        self.mode = mode
+
+    def start_piped(self, unit, argv, channel, *, properties=(), working_directory=None):
+        if len(self.started) >= hs.HOSTS_PER_TEST:
+            raise AssertionError('this test started more hosts than its count allows')
+        self.started.append(unit)
+        seen = []
+        self.seen.append(seen)
+        end = channel.dup()
+        self.ends.append((unit, end))
+
+        def host():
+            try:
+                end.sendall(hc.encode(hs.HELLO))
+                for message in tc.frames(end, seen, self.stop):
+                    if message.get('type') != 'call':
+                        continue
+                    self.called.set()
+                    if self.mode == 'malformed':
+                        end.sendall(hc.encode({'type': 'refusal', 'pad': 'x' * 1024}))
+                    elif self.mode == 'instant_result':
+                        end.sendall(hc.encode({'type': 'result', 'id': message['id'], 'value': 42}))
+                    self.stop.wait(JOIN_S)
+                    return
+            except (OSError, StopIteration):
+                pass
+
+        threading.Thread(target=host, daemon=True).start()
+        return hs.StandInProcess()
+
+
+@unittest.skipUnless(hs.LINUX, 'plugin host units are Linux only')
+class AnUnsolicitedRefusalFloodStillMeetsTheDeadline(tc._Units):
+    @staticmethod
+    def _keep_peer_flooding(hosts, host, batch):
+        """Feed complete frames onto the peer socket as the sole writer so framing stays intact and GIL never starves."""
+        _, peer = hosts.ends[0]
+        real_receive = host.receive
+        pending = b''
+
+        def fed_receive(deadline=None):
+            nonlocal pending
+            if not hosts.stop.is_set():
+                if not pending:
+                    pending = batch
+                try:
+                    sent = peer.send(pending, socket.MSG_DONTWAIT)
+                    pending = pending[sent:]
+                except OSError:
+                    pass
+            return real_receive(deadline)
+
+        host.receive = fed_receive
+
+    def test_a_host_flooding_idless_refusals_ends_timed_out_at_the_deadline_with_bounded_refusals(self):
+        hosts = RefusalFloodHosts(self, 'flood')
+        units = self.units(hosts, call_deadline_s=0.05, start_deadline_s=5,
+                           stop_confirm_s=0.3, stop_confirm_poll_s=0.02)
+        units.start('stand.in', *hs.package(hs.POLITE))
+        host = units.unit_of('stand.in')
+        self.assertIsNotNone(host)
+        self._keep_peer_flooding(hosts, host, hc.encode({
+            'type': 'refusal', 'id': None, 'code': 'load_too_large', 'detail': 'flood',
+        }) * 8)
+        with self.assertLogs(host_units.log, 'ERROR'):
+            thread, box = hs.in_thread(lambda: units.call('stand.in', 'operator', {'command': 'x'}))
+            thread.join(0.5)
+            alive = thread.is_alive()
+            if alive:
+                hosts.stop.set()
+                units.stop('stand.in')
+                thread.join(JOIN_S)
+            hosts.stop.set()
+            self.assertFalse(alive, 'the call went on past call_deadline_s under an id-less refusal flood')
+        self.assertLess(box['took'], 0.45)
+        caught = box.get('error')
+        self.assertIsInstance(caught, host_units.HostUnavailable, box)
+        self.assertEqual(caught.reason, 'timed_out')
+        self.assertIn('plugin_host.call_deadline_s', caught.detail)
+        self.assertEqual(units.degraded, {'stand.in': 1})
+        self.assertIsNone(units.unit_of('stand.in'))
+        self.assertLessEqual(len(host.refusals), host_units._REFUSALS_MAX)
+        self.assertGreater(host.refusals_dropped, 0)
+
+    def test_a_host_flooding_mismatched_refusals_ends_timed_out_at_the_deadline(self):
+        hosts = RefusalFloodHosts(self, 'flood')
+        units = self.units(hosts, call_deadline_s=0.05, start_deadline_s=5,
+                           call_daemon_time_max_s=None, stop_confirm_s=0.3, stop_confirm_poll_s=0.02)
+        units.start('stand.in', *hs.package(hs.POLITE))
+        host = units.unit_of('stand.in')
+        self.assertIsNotNone(host)
+        self._keep_peer_flooding(hosts, host, hc.encode({
+            'type': 'refusal', 'id': 999999, 'code': 'call_failed', 'detail': 'wrong',
+        }) * 8)
+        with self.assertLogs(host_units.log, 'ERROR'):
+            thread, box = hs.in_thread(lambda: units.call('stand.in', 'operator', {'command': 'x'}))
+            thread.join(0.5)
+            alive = thread.is_alive()
+            if alive:
+                hosts.stop.set()
+                units.stop('stand.in')
+                thread.join(JOIN_S)
+            hosts.stop.set()
+            self.assertFalse(alive, 'the call went on past call_deadline_s under a mismatched refusal flood')
+        self.assertLess(box['took'], 0.45)
+        caught = box.get('error')
+        self.assertIsInstance(caught, host_units.HostUnavailable, box)
+        self.assertEqual(caught.reason, 'timed_out')
+        self.assertIn('plugin_host.call_deadline_s', caught.detail)
+        self.assertEqual(units.degraded, {'stand.in': 1})
+
+    def test_a_malformed_idless_refusal_ends_the_host_without_retaining_it(self):
+        hosts = RefusalFloodHosts(self, 'malformed')
+        units = self.units(hosts, call_deadline_s=0.5, start_deadline_s=5,
+                           stop_confirm_s=0.3, stop_confirm_poll_s=0.02)
+        units.start('stand.in', *hs.package(hs.POLITE))
+        host = units.unit_of('stand.in')
+        self.assertIsNotNone(host)
+        with self.assertLogs(host_units.log, 'ERROR'):
+            with self.assertRaises(host_units.HostUnavailable) as caught:
+                units.call('stand.in', 'operator', {'command': 'x'})
+        hosts.stop.set()
+        self.assertEqual(caught.exception.reason, 'ended')
+        self.assertIn('message_invalid', caught.exception.detail)
+        self.assertEqual(host.refusals, [])
+
+    def test_an_already_buffered_matching_result_after_deadline_is_still_taken(self):
+        hosts = RefusalFloodHosts(self, 'instant_result')
+        units = self.units(hosts, call_deadline_s=0.05, start_deadline_s=5)
+        units.start('stand.in', *hs.package(hs.POLITE))
+        host = units.unit_of('stand.in')
+        self.assertIsNotNone(host)
+        real_receive = host.receive
+        delayed = [False]
+
+        def delayed_receive(deadline=None):
+            if not delayed[0]:
+                delayed[0] = True
+                self.assertTrue(hosts.called.wait(JOIN_S))
+                time.sleep(0.12)
+            return real_receive(deadline)
+
+        host.receive = delayed_receive
+        answer = units.call('stand.in', 'operator', {'command': 'x'})
+        hosts.stop.set()
+        self.assertEqual(answer['type'], 'result')
+        self.assertEqual(answer['value'], 42)
+        self.assertEqual(units.degraded, {})
+
+    def test_a_host_flooding_idless_refusals_with_no_call_deadline_still_meets_daemon_time_bound(self):
+        hosts = RefusalFloodHosts(self, 'flood')
+        units = self.units(hosts, call_deadline_s=None, call_daemon_time_max_s=0.1, start_deadline_s=5,
+                           stop_confirm_s=0.3, stop_confirm_poll_s=0.02)
+        units.start('stand.in', *hs.package(hs.POLITE))
+        host = units.unit_of('stand.in')
+        self.assertIsNotNone(host)
+        self._keep_peer_flooding(hosts, host, hc.encode({
+            'type': 'refusal', 'id': None, 'code': 'load_too_large', 'detail': 'flood',
+        }) * 8)
+        with self.assertLogs(host_units.log, 'ERROR'):
+            thread, box = hs.in_thread(lambda: units.call('stand.in', 'operator', {'command': 'x'}))
+            thread.join(JOIN_S)
+            alive = thread.is_alive()
+            if alive:
+                hosts.stop.set()
+                units.stop('stand.in')
+                thread.join(JOIN_S)
+            hosts.stop.set()
+            self.assertFalse(alive, 'the call went on past call_daemon_time_max_s under an id-less refusal flood')
+        caught = box.get('error')
+        self.assertIsInstance(caught, host_units.HostUnavailable, box)
+        self.assertEqual(caught.reason, 'timed_out')
+        self.assertIn('plugin_host.call_daemon_time_max_s', caught.detail)
+        self.assertLessEqual(len(host.refusals), host_units._REFUSALS_MAX)
+        self.assertGreater(host.refusals_dropped, 0)
+        self.assertEqual(units.degraded, {'stand.in': 1})
+
 if __name__ == '__main__':
     unittest.main()

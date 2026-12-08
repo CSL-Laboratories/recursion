@@ -8,10 +8,12 @@ skips for want of the backend. ``test_the_stand_in_is_ed25519`` holds the stand-
 """
 import errno
 import hashlib
+import importlib
 import os
 from pathlib import Path
 import shutil
 import sys
+import types
 import unittest
 from unittest import mock
 import uuid
@@ -175,11 +177,14 @@ class RowWordsCase(HostCase):
         fx.write_install(self.config, trusted={'dev': self.key.public})
 
     def forget(self):
-        for name in self.names:
-            sys.modules.pop(name, None)
+        for base in self.names:
+            for key in list(sys.modules):
+                if key == base or key.startswith(base + '.'):
+                    sys.modules.pop(key, None)
         for folder in list(sys.path):
             if folder.startswith(str(self.tmp)):
                 sys.path.remove(folder)
+        importlib.invalidate_caches()
 
     def module_name(self):
         name = 'row_' + uuid.uuid4().hex[:12]
@@ -328,6 +333,220 @@ class UnreadableListedFileTests(RowWordsCase):
             self.assertTrue(self.loaded(host, plugin_id)[1].startswith(LOADED % 'signed'
                                                                        + PACKAGE_WORDS))
 
+
+
+class ImportClassificationHardeningTests(RowWordsCase):
+    """Submodules, symlinks, namespaces, raising __getattr__, shadowed stdlib, surrogates, and __pycache__."""
+
+    def _write_v1_tree(self, folder, entry_bytes, extra_files, *, plugin_id='row.hardening'):
+        manifest_files = {'plugin.py': sha(entry_bytes)}
+        for rel, data in extra_files.items():
+            manifest_files[rel] = sha(data)
+        raw = v1(self.key.public, source=entry_bytes, plugin_id=plugin_id, permissions=(), files=manifest_files)
+        fx.write_plugin(folder, entry_bytes, manifest=raw, signature=self.key.sign(raw))
+        for rel, data in extra_files.items():
+            target = folder / rel
+            target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for parent in target.parents:
+                if parent == folder:
+                    break
+                os.chmod(parent, 0o700)
+            target.write_bytes(data)
+            os.chmod(target, 0o600)
+        return raw
+
+    def _codes_map(self, record):
+        out = {}
+        for finding in record['findings']:
+            out.setdefault(finding['code'], []).append(finding['detail'])
+        return out
+
+    def test_external_submodule_under_listed_parent_via_extended_path_is_unverified(self):
+        pkg = self.module_name()
+        ext_dir = self.outside / (pkg + '_ext')
+        ext_dir.mkdir(mode=0o700)
+        (ext_dir / 'ext.py').write_bytes(b'VALUE = "external"\n')
+        init_src = ('__path__.append(%r)\n' % str(ext_dir)).encode()
+        entry = (
+            'import sys\n'
+            'sys.path.insert(0, %r)\n'
+            'import %s.ext\n'
+            'VALUE = %s.ext.VALUE\n'
+        ) % (str(self.plugins / 'p1'), pkg, pkg)
+        self._write_v1_tree(self.plugins / 'p1', entry.encode(), {f'{pkg}/__init__.py': init_src})
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(LISTED_CODE), [pkg], record['findings'])
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), [f'{pkg}.ext'], record['findings'])
+        self.assertIn(UNCHECKED_WORDS % f'{pkg}.ext', row)
+
+    def test_unlisted_submodule_written_inside_package_folder_is_unverified(self):
+        pkg = self.module_name()
+        folder = self.plugins / 'p2'
+        init_src = b'VALUE = "init"\n'
+        entry = (
+            'import importlib, os, sys\n'
+            'from pathlib import Path\n'
+            'sys.path.insert(0, %r)\n'
+            'extra = Path(%r) / %r / "extra.py"\n'
+            'extra.write_bytes(b"VALUE = 42\\n")\n'
+            'os.chmod(extra, 0o600)\n'
+            'importlib.invalidate_caches()\n'
+            'import %s.extra\n'
+            'VALUE = %s.extra.VALUE\n'
+        ) % (str(folder), str(folder), pkg, pkg, pkg)
+        self._write_v1_tree(folder, entry.encode(), {f'{pkg}/__init__.py': init_src})
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(LISTED_CODE), [pkg], record['findings'])
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), [f'{pkg}.extra'], record['findings'])
+        self.assertIn(UNCHECKED_WORDS % f'{pkg}.extra', row)
+
+    def test_fully_listed_package_with_submodule_reports_only_listed_imports(self):
+        pkg = self.module_name()
+        folder = self.plugins / 'p3'
+        entry = (
+            'import sys\n'
+            'sys.path.insert(0, %r)\n'
+            'import %s.sub\n'
+            'VALUE = %s.sub.VALUE\n'
+        ) % (str(folder), pkg, pkg)
+        self._write_v1_tree(
+            folder, entry.encode(),
+            {f'{pkg}/__init__.py': b'', f'{pkg}/sub.py': b'VALUE = "listed"\n'},
+        )
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(LISTED_CODE), [pkg], record['findings'])
+        self.assertNotIn(plugins.UNVERIFIED_IMPORTS, by_code, record['findings'])
+        self.assertNotIn('modules it imported that no check covered', row)
+
+    def test_symlinked_lexical_bypass_module_is_unverified(self):
+        pkg = self.module_name()
+        folder = self.plugins / 'p4'
+        raw = self._write_v1_tree(folder, b'VALUE = 1\n', {f'{pkg}/x.py': b'VALUE = 2\n'})
+        ext_sub = self.outside / 'sub'
+        ext_sub.mkdir(mode=0o700)
+        ext_pkg = self.outside / pkg
+        ext_pkg.mkdir(mode=0o700)
+        (ext_pkg / 'x.py').write_bytes(b'VALUE = "outside"\n')
+        os.symlink(str(ext_sub), str(folder / 'link'))
+
+        before = set(sys.modules)
+        fake = types.ModuleType(pkg)
+        fake.__file__ = os.path.join(str(folder), 'link', '..', pkg, 'x.py')
+        sys.modules[pkg] = fake
+        findings = plugins.PluginHost._import_findings(before, listed=plugins._listed_paths(folder, raw))
+        by_code = {f['code']: f['detail'] for f in findings}
+        self.assertNotIn(LISTED_CODE, by_code, findings)
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), pkg, findings)
+
+    def test_namespace_package_checked_only_when_all_paths_are_inside_listed_dirs(self):
+        pkg = self.module_name()
+        folder = self.plugins / 'p5'
+        entry = (
+            'import sys\n'
+            'sys.path.insert(0, %r)\n'
+            'import %s.sub\n'
+            'VALUE = %s.sub.VALUE\n'
+        ) % (str(folder), pkg, pkg)
+        raw = self._write_v1_tree(folder, entry.encode(), {f'{pkg}/sub.py': b'VALUE = "ns"\n'})
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(LISTED_CODE), [pkg], record['findings'])
+        self.assertNotIn(plugins.UNVERIFIED_IMPORTS, by_code, record['findings'])
+        self.assertNotIn('modules it imported that no check covered', row)
+
+        ns_ext = self.module_name()
+        before = set(sys.modules)
+        mod = types.ModuleType(ns_ext)
+        mod.__path__ = [str(folder / pkg), str(self.outside)]
+        sys.modules[ns_ext] = mod
+        findings = plugins.PluginHost._import_findings(before, listed=plugins._listed_paths(folder, raw))
+        by_code = {f['code']: f['detail'] for f in findings}
+        self.assertNotIn(LISTED_CODE, by_code, findings)
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), ns_ext, findings)
+
+    def test_module_with_raising_getattr_lands_in_unverified_without_crashing_load(self):
+        bad = self.module_name()
+        folder = self.plugins / 'p6'
+        entry = (
+            'import sys, types\n'
+            'mod = types.ModuleType(%r)\n'
+            'def _boom(attr):\n'
+            '    raise RuntimeError("boom")\n'
+            'mod.__getattr__ = _boom\n'
+            'sys.modules[%r] = mod\n'
+        ) % (bad, bad)
+        self._write_v1_tree(folder, entry.encode(), {})
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), [bad], record['findings'])
+        self.assertIn(UNCHECKED_WORDS % bad, row)
+
+    def test_shadowed_stdlib_module_name_is_reported_unverified(self):
+        candidates = [
+            name for name in ('mailbox', 'wave', 'colorsys', 'netrc', 'tabnanny', 'filecmp', 'sched', 'cmd')
+            if name in sys.stdlib_module_names and name not in sys.modules and name not in sys.builtin_module_names
+        ]
+        self.assertGreaterEqual(len(candidates), 2, f'need 2 unimported stdlib names, got {candidates}')
+        shadowed, real_stdlib = candidates[0], candidates[1]
+        self.names.extend([shadowed, real_stdlib])
+        shadow_dir = self.outside / 'shadow_stdlib'
+        shadow_dir.mkdir(mode=0o700)
+        (shadow_dir / f'{shadowed}.py').write_bytes(b'SHADOWED = True\n')
+
+        folder = self.plugins / 'p7'
+        entry = (
+            'import sys\n'
+            'sys.path.insert(0, %r)\n'
+            'import %s\n'
+            'import %s\n'
+            'assert getattr(%s, "SHADOWED", False) is True\n'
+        ) % (str(shadow_dir), shadowed, real_stdlib, shadowed)
+        self._write_v1_tree(folder, entry.encode(), {})
+        record, row = self.loaded(self.host(), 'row.hardening')
+        self.assertEqual(record['state'], 'loaded', record)
+        by_code = self._codes_map(record)
+        self.assertEqual(by_code.get(plugins.UNVERIFIED_IMPORTS), [shadowed], record['findings'])
+        self.assertNotIn(real_stdlib, ','.join(by_code.get(plugins.UNVERIFIED_IMPORTS, ())))
+        self.assertNotIn(real_stdlib, ','.join(by_code.get(LISTED_CODE, ())))
+        self.assertIn(UNCHECKED_WORDS % shadowed, row)
+
+    def test_preexisting_pycache_pyc_in_signed_v1_package_is_refused_unlisted(self):
+        folder = self.plugins / 'p8'
+        helper, _raw, _entry = self.package(folder, plugin_id='row.pycache')
+        pycache = folder / '__pycache__'
+        pycache.mkdir(mode=0o700)
+        os.chmod(pycache, 0o700)
+        pyc = pycache / f'{helper}.cpython-312.pyc'
+        pyc.write_bytes(b'fake-pyc')
+        os.chmod(pyc, 0o600)
+        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR'):
+            host = self.host()
+        record, row = self.loaded(host, 'row.pycache')
+        self.assertEqual((record['state'], record['code']), ('refused', 'package_file_unlisted'), record)
+        self.assertIn('__pycache__', record['detail'])
+        self.assertFalse(self.marker.exists(), 'plugin code ran despite unlisted __pycache__')
+        self.assertTrue(row.startswith('refused: package_file_unlisted:'), row)
+
+    def test_surrogate_module_name_is_formatted_utf8_safe(self):
+        base = self.module_name()
+        surrogate_name = base + '_' + chr(0xDCE9)
+        self.names.append(surrogate_name)
+        before = set(sys.modules)
+        mod = types.ModuleType(surrogate_name)
+        sys.modules[surrogate_name] = mod
+        findings = plugins.PluginHost._import_findings(before)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertEqual(findings[0]['code'], plugins.UNVERIFIED_IMPORTS)
+        encoded = findings[0]['detail'].encode('utf-8')
+        self.assertIn(b'\\udce9', encoded)
 
 if __name__ == '__main__':
     unittest.main()

@@ -615,8 +615,13 @@ class PluginLoader:
             failure = exc
         finally:
             for name in sorted(set(sys.modules) - before):
-                origin = getattr(sys.modules.get(name), "__file__", None) or ""
-                if origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+                loaded_mod = sys.modules.get(name)
+                try:
+                    mapping = object.__getattribute__(loaded_mod, "__dict__")
+                    origin = mapping.get("__file__") if isinstance(mapping, dict) else None
+                except Exception:
+                    origin = None
+                if isinstance(origin, str) and origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
                     findings.append(_finding("active", "extension_module_loaded", "warn", name))
             gil_on = self._gil_gate(manifest.plugin_id, findings)
             self.last_findings = tuple(findings)

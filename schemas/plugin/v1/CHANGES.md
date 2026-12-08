@@ -4,6 +4,30 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## Plugin row checked files and bounded package walk (2026-11-28)
+
+The row of a loaded plugin now says which files were checked (every listed file, or `plugin.py`
+only, and why) and names the modules the plugin imported that no check covered (`README.md`). A
+checked listed file that the plugin imports itself gets the finding `plugin_imported_listed_files`
+in place of `plugin_imported_unverified_modules`. A listed file that the loader cannot open as a
+regular file while it checks it (its mode, or the mode of a folder on its path, does not let the
+daemon's user read it; it is gone since the presence check; or a folder stands in its place) is
+refused `package_file_missing`, naming the path; an input or output error while the opened file is
+read for its SHA-256 is refused `package_file_unreadable`, naming the path. What it breaks: nothing
+that loads.
+A reader that matched a loaded row word for word finds more words before its registry label; a load
+whose only imports were checked listed files no longer carries `plugin_imported_unverified_modules`;
+and a read error on one listed file, which stopped the daemon from listing any plugin, now refuses
+that plugin alone. No schema changed.
+
+The walk that reads a signed package no longer keeps every folder it visited open until it ends. A
+valid package with many listed folders (601 listed files in 1,200 folders, under a limit of 1,024
+open files) was refused `package_file_missing` and loads now; the walk holds at most the tree's depth
+plus two descriptors (the package folder, each folder on the path in use, and the file it reads), where
+the depth is the number of folders on the longest listed path. A folder replaced between two visits of the walk is refused
+`package_folder_changed`, and running out of open files is refused `package_open_files_exhausted`.
+What it breaks: nothing that loaded before. No schema changed.
+
 ## `wall.v1.json` is `1.0-draft.13` (2026-11-28)
 
 Two fields, each required of a proven record and null where no filter was loaded in the process. `shared_wait`

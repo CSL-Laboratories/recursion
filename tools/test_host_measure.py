@@ -84,13 +84,27 @@ class HostMeasureTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual({row["name"] for row in rows}, ROW_NAMES)
                 self.assertEqual(len(rows), len(ROW_NAMES))
+                expected_command = f"command={host_measure.builtin_command()!r}"
                 for row in rows:
                     self.assertEqual(set(row), ROW_KEYS)
                     self.assertIn(row["status"], {"ok", "unavailable"})
-                    self.assertIn(sys.executable, row["detail"])
+                    self.assertIn(repr(sys.executable), row["detail"])
+                    self.assertIn(expected_command, row["detail"])
                     self.assertIn("-I", row["detail"])
                     self.assertIn(host_measure.platform.release(), row["detail"])
                     self.assertIn("measured, one host, not a budget", row["detail"])
+
+    def test_windows_backslash_executable_matches_formatted_command_repr(self) -> None:
+        win_exe = r"C:\hostedtoolcache\windows\Python\3.12.10\x64\python.exe"
+        command = [win_exe, "-I"]
+        direct_rows = host_measure.result_rows([(1.0, 100, 120, None)], command)
+        self.assertEqual(len(direct_rows), len(ROW_NAMES))
+        for row in direct_rows:
+            self.assertIn(f"command={command!r}", row["detail"])
+            self.assertIn(repr(win_exe), row["detail"])
+            self.assertNotIn(win_exe, row["detail"])
+        with mock.patch.object(sys, "executable", win_exe):
+            self.test_json_shape_and_zero_exit_for_small_and_big_readings()
 
     @unittest.skipUnless(LINUX_PROC, LINUX_REASON)
     def test_child_without_ready_line_is_unavailable_and_ended(self) -> None:

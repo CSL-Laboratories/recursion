@@ -184,7 +184,8 @@ class TheFamilyIsOneTable(unittest.TestCase):
         row = settings.DECLARED["accept_risk.longest_hours"]
         self.assertEqual((int, 0, 0, None, None), (row.type, row.default, row.floor, row.ceiling, row.risk))
         self.assertEqual(("accept_risk.longest_hours",), settings.FAMILY_ROWS)
-        self.assertEqual((), accept_risk.rows())  # the product declares no row that lets a risk happen yet
+        # the product declares no row that lets a risk happen yet, except a row --accept may confirm
+        self.assertEqual((), tuple(r for r in accept_risk.rows() if r.name not in accept_risk.LIVE_ROWS))
 
     def test_an_ordinary_row_carries_no_risk(self) -> None:
         self.assertIsNone(settings.DECLARED["plugin_host.gil_check"].risk)
@@ -837,6 +838,368 @@ class TheWords(_Folder):
                 code, out, _ = self.command()
                 self.assertEqual(0, code)
                 self.assertNotIn("Risks", out)
+
+
+class TheNoteWhenTheFileGoesAway(_Folder):
+    """A confirmations file that is gone by the time it is read is no file: no line, and no TypeError."""
+
+    def test_confirmations_note_returns_none_when_file_vanishes_during_read(self) -> None:
+        loaded = settings.load(self.environ)
+        self.assertIsNone(accept_risk.confirmations_note(loaded, self.environ, now=T0))   # no file at all
+        self.forge({})
+        self.assertTrue(self.store().exists())
+        with mock.patch.object(accept_risk, "_json_rows", return_value=(None, None)):
+            self.assertIsNone(accept_risk.confirmations_note(loaded, self.environ, now=T0))
+            lines = accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0)
+        self.assertFalse([line for line in lines if "confirmations.json" in line], lines)
+        if hasattr(os, "geteuid"):
+            # The real road: the folder opens, and the file is gone when it is opened inside it.
+            real_open = os.open
+
+            def gone(path, flags, *args, **kwargs):
+                if os.fspath(path) == "confirmations.json" and kwargs.get("dir_fd") is not None:
+                    raise FileNotFoundError(2, "No such file or directory", "confirmations.json")
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(accept_risk.os, "open", gone):
+                self.assertIsNone(accept_risk.confirmations_note(loaded, self.environ, now=T0))
+                self.assertEqual([], accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0))
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class DeepJsonFailsClosed(_Folder):
+    """A file nested as deep as the size bound allows is refused with a line, never raised out of the reading."""
+
+    DEPTH = settings.MAX_BYTES // 2 - 16   # the deepest list nesting that fits under MAX_BYTES
+
+    def test_deeply_nested_json_confirmations_and_refusals_fail_closed_without_recursion_error(self) -> None:
+        text = "[" * self.DEPTH + "]" * self.DEPTH
+        self.assertLessEqual(len(text), settings.MAX_BYTES)
+        try:
+            json.loads(text)
+            raises = False
+        except RecursionError:
+            raises = True   # this interpreter's own limit is reached (3.12); a stack-checked one parses it
+        self.forge({})
+        self.put(text, self.store())
+        self.put(text, self.refusals_file())
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = true\n')
+
+        def read_all():
+            loaded = settings.load(self.environ)
+            return (accept_risk.confirmations_note(loaded, self.environ, now=T0), accept_risk.refusals(self.environ),
+                    self.start_lines())
+
+        note, (kept, why), lines = read_all()
+        self.assertIn("is ignored", note)
+        self.assertEqual({}, kept)
+        self.assertIn("is not used", why)
+        self.assertIn(note, lines)
+        self.assertIn(settings.WARNED + why, lines)
+        if raises:
+            self.assertIn("RecursionError", note)
+            self.assertIn("RecursionError", why)
+        for row in STAND_INS:
+            self.assertFalse(self.in_force(row.name))
+        # The same with the reader's RecursionError forced, so its words are held on every interpreter.
+        with mock.patch.object(accept_risk.json, "loads", side_effect=RecursionError("maximum recursion depth")):
+            note, (kept, why), lines = read_all()
+            in_force = [self.in_force(row.name) for row in STAND_INS]
+        self.assertIn("it cannot be read (RecursionError)", note)
+        self.assertIn("it cannot be read (RecursionError)", why)
+        self.assertEqual({}, kept)
+        self.assertIn(note, lines)
+        self.assertEqual([False, False], in_force)
+        with mock.patch.object(accept_risk.tomllib, "loads", side_effect=RecursionError("maximum recursion depth")):
+            policy = self.honoured("[accept_risk]\n")
+        self.assertEqual(frozenset(row.name for row in accept_risk.rows()), policy.locked)
+        self.assertIn("RecursionError", policy.notes[0])
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class TheReadingUsesDescriptors(_Folder):
+    """_read_owned judges the folder and the file on open descriptors, never by a look before the open."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.dir = self.tmp / "owned"
+        self.dir.mkdir(mode=0o700)
+        os.chmod(self.dir, 0o700)
+        self.good = self.put('{"version": 1, "rows": {}}', self.dir / "good.json")
+
+    def read(self, path) -> tuple:
+        return accept_risk._read_owned(str(path), owner=os.geteuid(), limit=settings.MAX_BYTES)
+
+    def test_read_owned_uses_dir_fd_and_fstat_without_lstat_open_race(self) -> None:
+        fds = Path("/proc/self/fd")
+        before = len(os.listdir(fds)) if fds.is_dir() else None
+        calls = []
+        real_open = os.open
+
+        def spy(path, flags, *args, **kwargs):
+            calls.append((os.fspath(path), flags, kwargs.get("dir_fd")))
+            return real_open(path, flags, *args, **kwargs)
+
+        no_look = mock.Mock(side_effect=AssertionError("a look by path before the open"))
+        with mock.patch.object(accept_risk.os, "open", spy), mock.patch.object(accept_risk.os, "lstat", no_look), \
+                mock.patch.object(accept_risk.os, "stat", no_look):
+            self.assertEqual((b'{"version": 1, "rows": {}}', None), self.read(self.good))
+        no_look.assert_not_called()
+        self.assertEqual([str(self.dir), "good.json"], [path for path, _, _ in calls])
+        (_, dir_flags, dir_fd_of_dir), (_, file_flags, dir_fd_of_file) = calls
+        self.assertIsNone(dir_fd_of_dir)
+        self.assertIsInstance(dir_fd_of_file, int)
+        for flag in ("O_DIRECTORY", "O_NOFOLLOW"):
+            self.assertTrue(dir_flags & getattr(os, flag), flag)
+        for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+            self.assertTrue(file_flags & getattr(os, flag), flag)
+
+        link_dir = self.tmp / "link-to-owned"
+        os.symlink(self.dir, link_dir)
+        self.assertEqual((None, "it is a link"), self.read(link_dir / "good.json"))
+        os.symlink(self.good, self.dir / "link.json")
+        self.assertEqual((None, "it is a link"), self.read(self.dir / "link.json"))
+
+        os.mkfifo(self.dir / "pipe.json", 0o600)
+        answer = []
+        reader = threading.Thread(target=lambda: answer.append(self.read(self.dir / "pipe.json")), daemon=True)
+        reader.start()
+        reader.join(10)
+        self.assertFalse(reader.is_alive(), "the reading waited on a pipe")
+        self.assertEqual([(None, "it is not a plain file")], answer)
+
+        other = "another account owns it or its folder, or can write either"
+        for mode in (0o720, 0o702):
+            with self.subTest(folder_mode=oct(mode)):
+                os.chmod(self.dir, mode)
+                self.assertEqual((None, other), self.read(self.good))
+        os.chmod(self.dir, 0o700)
+        for mode in (0o620, 0o602):
+            with self.subTest(file_mode=oct(mode)):
+                os.chmod(self.good, mode)
+                self.assertEqual((None, other), self.read(self.good))
+        os.chmod(self.good, 0o600)
+        self.assertEqual((None, other), self.read(self.good / "under-a-file.json"))   # the folder is a file
+        os.chmod(self.dir, 0o720)
+        self.assertEqual((None, None), self.read(self.dir / "absent.json"))   # no file is no file, in any folder
+        os.chmod(self.dir, 0o700)
+        self.assertEqual((None, None), self.read(self.dir / "absent.json"))
+        self.assertEqual((None, None), self.read(self.tmp / "absent-folder" / "absent.json"))
+        self.put("x" * (settings.MAX_BYTES + 1), self.dir / "large.json")
+        self.assertEqual((None, "it is too large"), self.read(self.dir / "large.json"))
+        self.assertEqual((None, accept_risk.NO_OWNER_CHECK),
+                         accept_risk._read_owned(str(self.good), owner=-1, limit=settings.MAX_BYTES))
+        if before is not None:
+            self.assertEqual(before, len(os.listdir(fds)), "a descriptor was left open")
+
+    def test_duplicate_json_keys_fail_closed(self) -> None:
+        twice = "it cannot be read (a key is written twice)"
+        for text in ('{"version": 1, "version": 1, "rows": {}}',
+                     '{"version": 1, "rows": {"accept_risk.stand_in_flag": {}, "accept_risk.stand_in_flag": {}}}',
+                     '{"version": 1, "rows": {"a": {"refused_at": "x", "refused_at": "y"}}}'):
+            with self.subTest(text=text):
+                self.put(text, self.dir / "twice.json")
+                self.assertEqual((None, twice), accept_risk._json_rows(str(self.dir / "twice.json"),
+                                                                       owner=os.geteuid()))
+        self.forge({})
+        self.put('{"version": 1, "rows": {}, "rows": {}}', self.store())
+        note = accept_risk.confirmations_note(settings.load(self.environ), self.environ, now=T0)
+        self.assertIn(twice, note)
+
+
+class WindowsUidCheckTests(unittest.TestCase):
+    """On a system with no uid (Windows, or here with os.geteuid taken away) nothing of this family is read and
+    nothing raises: no file is no file, and a file that is there is refused with a line."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name)
+        (self.tmp / "config" / "recursion").mkdir(parents=True)
+        self.environ = {"XDG_CONFIG_HOME": str(self.tmp / "config"), "HOME": str(self.tmp),
+                        "XDG_STATE_HOME": str(self.tmp / "state")}
+        self.folder = self.tmp / "state" / "recursion" / "accept_risk"
+        self.none = accept_risk.Policy(str(self.tmp / "no-policy.toml"), False, frozenset(), None)
+        registry(self, settings.SETTINGS + STAND_INS)
+        if hasattr(os, "geteuid"):
+            real = os.geteuid
+            del os.geteuid
+            self.addCleanup(setattr, os, "geteuid", real)
+
+    def check_every_reader(self) -> tuple:
+        self.assertFalse(hasattr(os, "geteuid"))
+        self.assertEqual(-1, accept_risk._uid())
+        loaded = settings.load(self.environ)
+        note = accept_risk.confirmations_note(loaded, self.environ, now=T0)
+        kept, why = accept_risk.refusals(self.environ)
+        policy = accept_risk.read_policy(str(self.tmp / "etc" / "policy.toml"))
+        self.assertEqual((False, frozenset(), None), (policy.honoured, policy.locked, policy.longest_hours))
+        lines = accept_risk.start_lines(loaded, self.environ, policy=self.none, now=T0)
+        out, err = io.StringIO(), io.StringIO()
+        code = settings.main([], self.environ, out, err)
+        self.assertIsInstance(code, int)
+        self.assertIn("settings file:", out.getvalue())
+        self.assertEqual({}, kept)
+        for live in (frozenset(), frozenset({FLAG.name})):
+            with mock.patch.object(accept_risk, "LIVE_ROWS", live):
+                for row in STAND_INS:
+                    self.assertFalse(accept_risk.in_force(loaded, row.name, self.environ, policy=self.none, now=T0))
+        return note, why, lines, out.getvalue()
+
+    def test_absent_files_read_as_nothing_with_no_exception(self) -> None:
+        note, why, lines, shown = self.check_every_reader()
+        self.assertEqual((None, None, []), (note, why, lines))
+
+    def test_present_files_fail_closed_on_a_system_with_no_owner_check(self) -> None:
+        self.folder.mkdir(parents=True)
+        record = {"sha256": forged_digest(FLAG.name, True), "confirmed_at": (T0 - dt.timedelta(hours=1)).isoformat()}
+        (self.folder / "confirmations.json").write_text(json.dumps({"version": 1, "rows": {FLAG.name: record}}),
+                                                        encoding="utf-8")
+        (self.folder / "refusals.json").write_text(json.dumps({"version": 1, "rows": {}}), encoding="utf-8")
+        for name in ("confirmations.json", "refusals.json"):
+            self.assertEqual((None, accept_risk.NO_OWNER_CHECK),
+                             accept_risk._read_owned(str(self.folder / name), owner=accept_risk._uid(),
+                                                     limit=settings.MAX_BYTES))
+        note, why, lines, shown = self.check_every_reader()
+        self.assertIn(accept_risk.NO_OWNER_CHECK, note)
+        self.assertIn(accept_risk.NO_OWNER_CHECK, why)
+        self.assertIn(note, lines)
+        self.assertIn(settings.WARNED + why, lines)
+        self.assertIn(accept_risk.NO_OWNER_CHECK, shown)
+
+
+class NoSideDoorAcceptsARisk(unittest.TestCase):
+    """One table accepts risks: no row outside [accept_risk] carries a risk, a policy key or the family's word."""
+
+    def test_no_setting_outside_accept_risk_can_accept_a_risk(self) -> None:
+        outside = [row for row in settings.SETTINGS if not row.name.startswith("accept_risk.")]
+        self.assertTrue(outside)
+        for row in outside:
+            with self.subTest(row=row.name):
+                self.assertIsNone(row.risk)
+                self.assertIsNone(row.policy_key)
+                self.assertNotIn("accept_risk", row.name.lower())
+                self.assertFalse([c for c in (row.choices or ()) if "accept_risk" in str(c).lower()])
+        self.assertEqual([], accept_risk.bypass_faults(settings.SETTINGS))
+        says = "What the stores do on an SQLite with the WAL-reset bug; a row of this test only."
+        rogue = settings.Setting("stores.sqlite_wal_bug", str, "refuse", says, choices=("refuse", "accept_risk"))
+        faults = accept_risk.bypass_faults(settings.SETTINGS + (rogue,))
+        self.assertEqual(1, len(faults), faults)
+        self.assertIn("'stores.sqlite_wal_bug'", faults[0])
+        self.assertIn("offers accept_risk as a choice", faults[0])
+        cases = (
+            (settings.Setting("stores.flag", bool, False, says, risk="This lets a thing happen.",
+                              policy_key="stores.flag"), "carries a risk, carries a policy key"),
+            (settings.Setting("stores.accept_risk_mode", bool, False, says), "says accept_risk in its name"),
+            (settings.Setting("stores.mode", str, "accept_risk", says, choices=("accept_risk", "refuse")),
+             "says accept_risk in its default, offers accept_risk as a choice"),
+        )
+        for row, words in cases:
+            with self.subTest(row=row.name):
+                found = accept_risk.bypass_faults((row,))
+                self.assertEqual(1, len(found), found)
+                self.assertIn(words, found[0])
+        self.assertEqual([], accept_risk.bypass_faults(STAND_INS))   # rows of the table are the table
+
+
+@unittest.skipUnless(hasattr(os, "geteuid"), POSIX_ONLY)
+class ALiveRowIsConfirmedUnderTheLock(_Folder):
+    """With a stand-in named in LIVE_ROWS (none is in this build): off by default, on only after --accept wrote a
+    record for exactly the file's value under the one lock, and off again by a lock, a refusal, a change of value
+    or bound, a passed bound or longest_hours."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(accept_risk, "LIVE_ROWS", frozenset({FLAG.name}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def at(self, moment, *argv, policy=None) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(accept_risk, "read_policy", return_value=self.none if policy is None else policy), \
+                mock.patch.object(accept_risk, "now_utc", return_value=moment):
+            code = settings.main(list(argv), self.environ, out, err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_live_row_confirmation_lifecycle_under_lock(self) -> None:
+        hours = dt.timedelta(hours=1)
+        on_file = 'version = 1\n[accept_risk]\nstand_in_flag = true\n'
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertEqual("off", self.words(FLAG.name))
+        code, out, err = self.at(T0 - 3 * hours, "--accept", "stand_in_flag")
+        self.assertEqual((1, ""), (code, out))
+        self.assertIn("Set it on in your settings file", err)
+        self.assertFalse(self.store().exists())
+
+        self.put(on_file)
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertIn("it has no confirmation", self.words(FLAG.name))
+        self.assertIn("warning: accept_risk.stand_in_flag: set in your settings file, not in force: it has no "
+                      f"confirmation; {COMMAND} --accept stand_in_flag confirms it", self.start_lines())
+
+        taken = []
+        real_flock = accept_risk.fcntl.flock
+
+        def flock(fd, operation):
+            taken.append((operation, (self.store().parent / ".lock").exists()))
+            return real_flock(fd, operation)
+
+        with mock.patch.object(accept_risk.fcntl, "flock", flock):
+            code, out, err = self.at(T0 - 2 * hours, "--accept", "stand_in_flag")
+        self.assertEqual((0, ""), (code, err))
+        self.assertEqual([(accept_risk.fcntl.LOCK_EX, True)], taken)
+        self.assertIn("On now: stand_in_flag is confirmed for the value true", out)
+        self.assertIn(FLAG.risk, out)
+        self.assertIn(f"kept in {self.store()}", out)
+        self.assertIn("Bound: none", out)
+        self.assertIn(f"{COMMAND} --refuse stand_in_flag", out)
+        record = json.loads(self.store().read_text(encoding="utf-8"))["rows"][FLAG.name]
+        self.assertEqual({"sha256": forged_digest(FLAG.name, True), "confirmed_at": (T0 - 2 * hours).isoformat()},
+                         record)
+        self.assertEqual(0o600, stat.S_IMODE(os.stat(self.store()).st_mode))
+        self.assertTrue(self.in_force(FLAG.name))
+        self.assertTrue(self.words(FLAG.name).startswith("on: confirmed at 2026-11-28 10:00 UTC"))
+        self.assertIn(f"Risks you accepted: 1 on (stand_in_flag). See: {COMMAND} --risks", self.start_lines())
+        self.assertIsNone(accept_risk.confirmations_note(settings.load(self.environ), self.environ, now=T0))
+        self.assertFalse(self.in_force(PLUGINS.name))   # a row not named in LIVE_ROWS is never on
+        code, out, err = self.command("--risks")
+        self.assertIn(f"Only stand_in_flag may be confirmed, with {COMMAND} --accept <row>", out)
+
+        locked = self.honoured('[accept_risk]\nstand_in_flag = "locked_off"\n')
+        self.assertFalse(self.in_force(FLAG.name, policy=locked))
+        code, out, err = self.at(T0, "--accept", "stand_in_flag", policy=locked)
+        self.assertEqual(1, code)
+        self.assertIn("is locked off by the policy file", err)
+        self.assertFalse(self.in_force(FLAG.name, policy=self.honoured("[accept_risk]\nlongest_hours = 1\n")))
+        self.assertTrue(self.in_force(FLAG.name, policy=self.honoured("[accept_risk]\nlongest_hours = 3\n")))
+        self.put(on_file + "longest_hours = 1\n")
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertIn("older than 1 hours", self.words(FLAG.name))
+        self.put(on_file)
+        self.assertTrue(self.in_force(FLAG.name))
+
+        self.put('version = 1\n[accept_risk]\nstand_in_flag = { value = true, until = 2026-11-29T00:00:00Z }\n')
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertIn("does not match the value in your settings file", self.words(FLAG.name))
+        code, out, err = self.at(T0 - hours, "--accept", "stand_in_flag")
+        self.assertEqual((0, ""), (code, err))
+        self.assertIn("Bound: 2026-11-29 00:00 UTC", out)
+        self.assertTrue(self.in_force(FLAG.name))
+        self.assertFalse(self.in_force(FLAG.name, now=dt.datetime(2026, 11, 29, tzinfo=UTC)))
+        code, out, err = self.at(dt.datetime(2026, 11, 29, 1, 0, tzinfo=UTC), "--accept", "stand_in_flag")
+        self.assertEqual(1, code)
+        self.assertIn("passed at 2026-11-29 00:00 UTC", err)
+
+        code, out, err = self.at(T0 - hours / 2, "--refuse", "stand_in_flag")
+        self.assertEqual(0, code)
+        self.assertFalse(self.in_force(FLAG.name))
+        self.assertIn("a refusal is as recent as its confirmation", self.words(FLAG.name))
+        code, out, err = self.at(T0 - hours / 6, "--accept", "stand_in_flag")
+        self.assertEqual(0, code)
+        self.assertTrue(self.in_force(FLAG.name))
+        self.assertIn(FLAG.name, json.loads(self.refusals_file().read_text(encoding="utf-8"))["rows"])
+        self.put(json.dumps({"version": 1, "rows": {FLAG.name: {"refused_at": "not a time"}}}), self.refusals_file())
+        self.assertFalse(self.in_force(FLAG.name))   # a refusal whose time cannot be read holds
 
 
 if __name__ == "__main__":

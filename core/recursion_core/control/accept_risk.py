@@ -26,14 +26,29 @@ build it is NEVER in force, whatever that file or any other file says:
   file sets is read here only through ``Loaded.set_in_file``, to be shown as set and not in force: ``--risks``, and
   one line for each set row in the settings command's listing and in the daemon's start log.
 
+* ROWS OPEN TO CONFIRMATION ARE NAMED, AND NONE IS NAMED YET. ``LIVE_ROWS`` lists the rows that ``--accept`` may
+  confirm. It is empty in this build, so every rule above holds for every row. A row named there is in force only
+  while the file sets it on, the policy file does not lock it, its bound has not passed, ``--accept`` wrote a
+  record for exactly that value and bound into ``accept_risk/confirmations.json`` (under the one lock) within
+  ``longest_hours``, and no refusal is as recent as that record. Such a record is a file the person's own programs
+  can also write, so a row is named there only when that is the trust its risk asks for.
+* NO SETTING ELSEWHERE ACCEPTS A RISK. ``bypass_faults`` names any row outside ``[accept_risk]`` that carries a
+  risk, a policy key, or a name or choice that says ``accept_risk``: there is one table, and no side door.
+
 Nothing here is reachable from a plugin's connection, a paired device or a run: no method of the control door,
 the plugin protocol or the host channel names it. The status line (``risk_line``) is one line while any row is in
 force; in this build no row is, so it is never shown.
+
+Every file of this family is read through descriptors: its folder is opened without following a link, checked
+with ``fstat``, and the file is opened inside it without following a link and without waiting on a pipe, then
+checked with ``fstat`` again before a byte is read. A system with no uid (Windows) reads none of them.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import errno
 import hashlib
 import json
 import os
@@ -52,6 +67,8 @@ except ImportError:  # pragma: no cover - Windows
 from recursion_core import settings
 
 FAMILY = "accept_risk"
+# The rows ``--accept`` may confirm (see the module text). None in this build: every row stays off.
+LIVE_ROWS: frozenset[str] = frozenset()
 COMMAND = "python -m recursion_core.settings"   # the settings command the person runs
 FOLDER = "accept_risk"                          # under the core's state folder
 CONFIRMATIONS = "confirmations.json"            # an earlier frame's file: read only to say why it is ignored
@@ -117,6 +134,33 @@ def family_faults(registry) -> list[str]:
     return faults
 
 
+def bypass_faults(registry) -> list[str]:
+    """Every row of ``registry`` outside ``[accept_risk]`` that could accept a risk by another road, in words
+    naming the row; empty when there is none. Such a row carries ``risk`` or a policy key, or says ``accept_risk``
+    in its name, its default or one of its choices (``stores.sqlite_wal_bug = "accept_risk"`` is one)."""
+    faults = []
+    for row in registry:
+        name = row.name if isinstance(row.name, str) else repr(row.name)
+        if name.startswith(FAMILY + "."):
+            continue
+        why = []
+        if getattr(row, "risk", None) is not None:
+            why.append("carries a risk")
+        if getattr(row, "policy_key", None) is not None:
+            why.append("carries a policy key")
+        if FAMILY in name.lower():
+            why.append(f"says {FAMILY} in its name")
+        default = getattr(row, "default", None)
+        if isinstance(default, str) and FAMILY in default.lower():
+            why.append(f"says {FAMILY} in its default")
+        if any(isinstance(choice, str) and FAMILY in choice.lower() for choice in getattr(row, "choices", None) or ()):
+            why.append(f"offers {FAMILY} as a choice")
+        if why:
+            faults.append(f"the row {name!r} is outside [{FAMILY}] but {', '.join(why)}: a risk is accepted only by "
+                          f"a row of [{FAMILY}]; move it there or take that out")
+    return faults
+
+
 def state_folder(environ) -> Path:
     """The core's own state folder, as the daemon makes it: ``$XDG_STATE_HOME/recursion`` or under
     ``$HOME/.local/state``."""
@@ -140,39 +184,94 @@ def as_written(loaded, name: str):
 
 # ---- reading a file of this family, failing closed ----------------------------------------------------------
 
+NO_OWNER_CHECK = "this system has no owner check for this file"
+
+
 def _read_owned(path, *, owner: int, limit: int) -> tuple[bytes | None, str | None]:
     """The bytes of ``path``, or (None, None) when there is none, or (None, why) when it must not be used: a link,
-    not a plain file, a file or folder of another account or one another account can write, a file swapped while
-    it was opened, too large or unreadable. Never follows a link."""
+    not a plain file, a file or folder of another account or one another account can write, too large or
+    unreadable. Never follows a link and never waits on a pipe.
+
+    Everything is judged on open descriptors: the folder is opened with O_DIRECTORY and O_NOFOLLOW and judged by
+    ``fstat``, the file is opened inside that folder (``dir_fd``) with O_NOFOLLOW and O_NONBLOCK and judged by
+    ``fstat`` before a byte is read, so nothing can be swapped between a look and the open. A system with no uid
+    (Windows), or an owner below 0, reads no file: one that is there is refused, and none is no file."""
+    raw_path = os.fspath(path)
+    if not hasattr(os, "geteuid") or owner < 0:
+        try:
+            os.lstat(raw_path)
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            return None, f"it cannot be looked at ({type(exc).__name__})"
+        return None, NO_OWNER_CHECK
+    parent, name = os.path.split(raw_path)
+    if not name or name in (".", ".."):
+        return None, "it is not a plain file"
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        folder = os.lstat(os.path.dirname(path) or ".")
-        info = os.lstat(path)
+        dir_fd = os.open(parent or ".", dir_flags)
     except FileNotFoundError:
         return None, None
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK):
+            return None, "it is a link"
+        if exc.errno == errno.ENOTDIR:
+            # Linux answers a link opened with O_DIRECTORY and O_NOFOLLOW so; the look only words the refusal.
+            if os.path.islink(parent or "."):
+                return None, "it is a link"
+            return None, "another account owns it or its folder, or can write either"
         return None, f"it cannot be looked at ({type(exc).__name__})"
-    if stat.S_ISLNK(info.st_mode):
-        return None, "it is a link"
-    if not stat.S_ISREG(info.st_mode):
-        return None, "it is not a plain file"
-    if (info.st_uid != owner or folder.st_uid != owner or not stat.S_ISDIR(folder.st_mode)
-            or info.st_mode & 0o022 or folder.st_mode & 0o022):
-        return None, "another account owns it or its folder, or can write either"
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-    except OSError as exc:
-        return None, f"it cannot be opened ({type(exc).__name__})"
-    with os.fdopen(fd, "rb") as fh:
-        opened = os.fstat(fh.fileno())
-        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
-            return None, "it was replaced while it was opened"
+        folder = os.fstat(dir_fd)
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid != owner or folder.st_mode & 0o022:
+            # Refused either way; a file that is not in the folder is still no file (looked at through dir_fd,
+            # never opened, so nothing in a folder of another account is ever opened).
+            try:
+                os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return None, None
+            except OSError:
+                pass
+            return None, "another account owns it or its folder, or can write either"
+        file_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                      | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
         try:
-            data = fh.read(limit + 1)
+            fd = os.open(name, file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None, None
         except OSError as exc:
-            return None, f"it cannot be read ({type(exc).__name__})"
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                return None, "it is a link"
+            return None, f"it cannot be opened ({type(exc).__name__})"
+        with os.fdopen(fd, "rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                return None, "it is not a plain file"
+            if opened.st_uid != owner or opened.st_mode & 0o022:
+                return None, "another account owns it or its folder, or can write either"
+            try:
+                data = fh.read(limit + 1)
+            except OSError as exc:
+                return None, f"it cannot be read ({type(exc).__name__})"
+    finally:
+        os.close(dir_fd)
     if len(data) > limit:
         return None, "it is too large"
     return data, None
+
+
+class _RepeatedKey(ValueError):
+    """A JSON object that names one key twice: which of the two counts is not known, so the file is not used."""
+
+
+def _no_duplicate_keys(pairs) -> dict:
+    found = {}
+    for key, value in pairs:
+        if key in found:
+            raise _RepeatedKey("a key is written twice")
+        found[key] = value
+    return found
 
 
 def _json_rows(path, *, owner: int) -> tuple[dict | None, str | None]:
@@ -180,7 +279,9 @@ def _json_rows(path, *, owner: int) -> tuple[dict | None, str | None]:
     if data is None:
         return None, why
     try:
-        doc = json.loads(data.decode("utf-8"))
+        doc = json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except _RepeatedKey:
+        return None, "it cannot be read (a key is written twice)"
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         return None, f"it cannot be read ({type(exc).__name__})"
     found = doc.get("rows") if isinstance(doc, dict) and doc.get("version") == STORE_VERSION else None
@@ -227,21 +328,92 @@ def _record_reason(loaded, name: str, record, now: _dt.datetime) -> str:
     return f"{who} would match your settings file, but no record is trusted"
 
 
-def confirmations_note(loaded, environ, *, now: _dt.datetime | None = None) -> str | None:
-    """The one status line for a confirmations file left in the state folder, or None when there is none. The file
-    is never trusted and never deleted."""
+def _effective_hours(loaded, policy: Policy | None) -> int | None:
+    """The longest a confirmation holds, in hours: the smaller of ``accept_risk.longest_hours`` and the policy
+    file's ``longest_hours``, where 0 (or none) sets no limit; None when neither sets one."""
+    ours = loaded["accept_risk.longest_hours"] if "accept_risk.longest_hours" in loaded.values else 0
+    theirs = policy.longest_hours if policy is not None else None
+    limits = [hours for hours in (ours, theirs) if type(hours) is int and hours > 0]
+    return min(limits) if limits else None
+
+
+def _live_confirm_reason(loaded, name: str, record, now: _dt.datetime, *, policy: Policy | None = None) -> str | None:
+    """None when ``record`` confirms row ``name`` at ``now``; else why it does not. Only a row of ``LIVE_ROWS`` can
+    be confirmed, by a record for exactly the value and bound the file sets, dated no later than now, within its
+    bound and within ``longest_hours`` of its time."""
+    row = settings.DECLARED.get(name)
+    if name not in LIVE_ROWS or row is None or getattr(row, "risk", None) is None:
+        return f"{name} names no row that may be confirmed"
+    who = f"the record of {short(name)}"
+    if not isinstance(record, dict):
+        return f"{who} is not a record"
+    if record.get("withdrawn") is True:
+        return f"{who} is withdrawn"
+    at = _when(record.get("confirmed_at"))
+    if at is None:
+        return f"{who} has no readable time"
+    if at > now:
+        return f"{who} is dated later than now"
+    found = loaded.set_in_file(name)
+    if found is None or _off(row, found.value):
+        return f"{who} confirms a row your settings file does not set on"
+    until = getattr(found, "until", None)
+    if record.get("sha256") != _digest(name, found.value, until):
+        return f"{who} does not match the value in your settings file"
+    if until is not None and now >= until:
+        return f"{who} is for a bound that passed at {_utc(until)}"
+    hours = _effective_hours(loaded, policy)
+    if hours is not None and now >= at + _dt.timedelta(hours=hours):
+        return f"{who} is older than {hours} hours (longest_hours)"
+    return None
+
+
+def _refused_since(refusal, confirmed_at: _dt.datetime) -> bool:
+    """Whether a refusal holds against a confirmation made at ``confirmed_at``: it does when it is as recent or
+    later, and when its time cannot be read."""
+    if refusal is None:
+        return False
+    at = _when(refusal.get("refused_at")) if isinstance(refusal, dict) else None
+    return at is None or at >= confirmed_at
+
+
+def confirmations(environ) -> tuple[dict, str | None]:
+    """The records of ``accept_risk/confirmations.json`` by row name, and why the file could not be used (None when
+    it is fine or absent). Only a row of ``LIVE_ROWS`` is ever confirmed by one, and only as ``state`` says."""
+    found, why = _json_rows(str(_folder(environ) / CONFIRMATIONS), owner=_uid())
+    return (found or {}), why
+
+
+def confirmations_note(loaded, environ, *, now: _dt.datetime | None = None,
+                       policy: Policy | None = None) -> str | None:
+    """The one status line for a confirmations file in the state folder, or None when there is none (or it went
+    away while it was read) or when it holds only records that confirm a row of ``LIVE_ROWS``. The file is never
+    deleted, and a record of any other row is never trusted."""
     path = _folder(environ) / CONFIRMATIONS
-    if not os.path.lexists(path):
-        return None
     now = now_utc() if now is None else now
     found, why = _json_rows(str(path), owner=_uid())
     if found is None:
+        if why is None:
+            return None
         reasons = [why]
     else:
-        reasons = [_record_reason(loaded, name, record, now) for name, record in sorted(found.items(), key=str)]
-    return (f"{settings.WARNED}{path} is ignored: {NOT_AVAILABLE}, and no file can confirm one; "
-            f"{'; '.join(reasons) or 'it holds no record'}. Every row of [{FAMILY}] stays off; the file is not used "
-            "and not deleted.")
+        reasons = []
+        for name, record in sorted(found.items(), key=str):
+            if name in LIVE_ROWS:
+                live_why = _live_confirm_reason(loaded, name, record, now, policy=policy)
+                if live_why is not None:
+                    reasons.append(live_why)
+            else:
+                reasons.append(_record_reason(loaded, name, record, now))
+        if not reasons and found and all(name in LIVE_ROWS for name in found):
+            return None
+    if not LIVE_ROWS:
+        return (f"{settings.WARNED}{path} is ignored: {NOT_AVAILABLE}, and no file can confirm one; "
+                f"{'; '.join(reasons) or 'it holds no record'}. Every row of [{FAMILY}] stays off; the file is not "
+                "used and not deleted.")
+    return (f"{settings.WARNED}{path}: {'; '.join(reasons) or 'it holds no record'}. Those records confirm nothing "
+            f"and the rows they name stay off; only {COMMAND} --accept <row> confirms a row that may be confirmed. "
+            "The file is not deleted.")
 
 
 # ---- the refusals, written under the one lock ---------------------------------------------------------------
@@ -260,8 +432,17 @@ def _owner_only_dir(info) -> bool:
 
 
 def _write_rows(folder: Path, kept: dict) -> None:
-    path = folder / REFUSALS
-    temp = folder / f"{REFUSALS}.{os.getpid()}.{id(kept)}.new"
+    _write_store(folder, REFUSALS, kept)
+
+
+def _write_confirmations(folder: Path, rows_: dict) -> None:
+    """Replace ``confirmations.json`` at once; called only under the one lock."""
+    _write_store(folder, CONFIRMATIONS, rows_)
+
+
+def _write_store(folder: Path, filename: str, kept: dict) -> None:
+    path = folder / filename
+    temp = folder / f"{filename}.{os.getpid()}.{id(kept)}.new"
     fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
                  | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
@@ -278,10 +459,9 @@ def _write_rows(folder: Path, kept: dict) -> None:
         raise
 
 
-def change_state(environ, change) -> dict:
-    """The ONE way this family's state is written: under an exclusive lock on ``accept_risk/.lock`` it reads the
-    refusals, applies ``change`` (a function of a copy of them) and replaces the file. No change ever undoes a
-    refusal: every row refused before stays refused, so a refusal wins any tie. Returns what was written."""
+@contextlib.contextmanager
+def _locked(environ):
+    """Hold the ONE lock of this family's state (an exclusive lock on ``accept_risk/.lock``); yields the folder."""
     if fcntl is None:
         raise PermissionError("this system has no lock for the state of the risks you accept; nothing was written")
     folder = _folder(environ)
@@ -292,6 +472,16 @@ def change_state(environ, change) -> dict:
                  0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
+        yield folder
+    finally:
+        os.close(fd)   # closing the descriptor lets the lock go
+
+
+def change_state(environ, change) -> dict:
+    """The ONE way the refusals are written: under the one lock it reads the refusals, applies ``change`` (a
+    function of a copy of them) and replaces the file. No change ever undoes a refusal: every row refused before
+    stays refused, so a refusal wins any tie. Returns what was written."""
+    with _locked(environ) as folder:
         before, _ = refusals(environ)
         after = change(dict(before))
         after = dict(after) if isinstance(after, dict) else {}
@@ -301,8 +491,20 @@ def change_state(environ, change) -> dict:
         kept = {k: v for k, v in after.items() if isinstance(k, str) and isinstance(v, dict) and "refused_at" in v}
         _write_rows(folder, kept)
         return kept
-    finally:
-        os.close(fd)   # closing the descriptor lets the lock go
+
+
+def _keep_confirmation(environ, name: str, record: dict) -> Path:
+    """Write one confirmation of a row of ``LIVE_ROWS`` under the one lock; every other record in the file is kept
+    as it is. A confirmations file that cannot be used is left as it is and nothing is written."""
+    with _locked(environ) as folder:
+        path = folder / CONFIRMATIONS
+        found, why = _json_rows(str(path), owner=_uid())
+        if found is None and why is not None:
+            raise PermissionError(f"{path} cannot be used ({why}); nothing was written")
+        kept = dict(found or {})
+        kept[name] = record
+        _write_confirmations(folder, kept)
+        return path
 
 
 # ---- the organization's policy file -------------------------------------------------------------------------
@@ -376,7 +578,7 @@ class RowState:
     locked: bool
     ended: bool
     refused: bool
-    in_force: bool               # never True in this build
+    in_force: bool               # True only for a row of LIVE_ROWS that state confirms; none in this build
     words: str                   # the state in the words --risks shows
 
 
@@ -384,22 +586,42 @@ def _off(row, value) -> bool:
     return value == row.default
 
 
-def state(loaded, row, *, policy: Policy, now: _dt.datetime, refused=frozenset()) -> RowState:
-    """The state of ``row`` at ``now``. In this build no row is in force: nothing can be accepted yet, and no
-    file is read for a confirmation."""
+def state(loaded, row, *, policy: Policy, now: _dt.datetime, refused=frozenset(), confirmed=None,
+          refusal_records=None) -> RowState:
+    """The state of ``row`` at ``now``. A row not in ``LIVE_ROWS`` is never in force: nothing can accept it, and no
+    file is read for its confirmation. A row of ``LIVE_ROWS`` is in force only when the file sets it on, the
+    policy does not lock it, its bound has not passed, ``confirmed`` (the confirmations by row) holds a record
+    that confirms it now and no refusal is as recent as that record (a refusal whose time cannot be read, or a
+    refused row whose record is not given, holds)."""
     found = as_written(loaded, row.name)
     until = getattr(found, "until", None)
     locked = row.name in policy.locked
     ended = until is not None and now >= until
+    on = False
     if _off(row, found.value):
         words = "off"
     elif locked:
         words = f"locked off by the policy file {policy.path}; only its administrator can change that"
     elif ended:
         words = f"set in your settings file, its bound passed at {_utc(until)}; not in force"
+    elif row.name in LIVE_ROWS:
+        record = (confirmed or {}).get(row.name)
+        why = ("it has no confirmation" if record is None
+               else _live_confirm_reason(loaded, row.name, record, now, policy=policy))
+        if why is None:
+            at = _when(record.get("confirmed_at"))
+            default = {} if row.name in refused else None
+            if _refused_since((refusal_records or {}).get(row.name, default), at):
+                why = "a refusal is as recent as its confirmation"
+        if why is None:
+            on = True
+            words = f"on: confirmed at {_utc(at)}" + (f", until {_utc(until)}" if until is not None else "")
+        else:
+            words = (f"set in your settings file, not in force: {why}; {COMMAND} --accept {short(row.name)} "
+                     "confirms it")
     else:
         words = f"set in your settings file, not in force: {NOT_AVAILABLE}"
-    return RowState(row.name, found.value, found.source, until, locked, ended, row.name in refused, False, words)
+    return RowState(row.name, found.value, found.source, until, locked, ended, row.name in refused, on, words)
 
 
 def _utc(moment: _dt.datetime) -> str:
@@ -413,17 +635,25 @@ def now_utc() -> _dt.datetime:
 def states(loaded, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> tuple:
     policy = read_policy() if policy is None else policy
     now = now_utc() if now is None else now
-    refused = frozenset(refusals(environ)[0])
-    return tuple(state(loaded, row, policy=policy, now=now, refused=refused) for row in rows())
+    kept = refusals(environ)[0]
+    confirmed = confirmations(environ)[0] if LIVE_ROWS else {}
+    return tuple(state(loaded, row, policy=policy, now=now, refused=frozenset(kept), confirmed=confirmed,
+                       refusal_records=kept) for row in rows())
 
 
 def in_force(loaded, name: str, environ, *, policy: Policy | None = None, now: _dt.datetime | None = None) -> bool:
-    """The one question a use of a risk row asks, at the moment of the use. In this build: never."""
+    """The one question a use of a risk row asks, at the moment of the use. Never for a row not in ``LIVE_ROWS``
+    (none is in this build); for one in it, as ``state`` says with the files read now."""
     row = settings.DECLARED.get(name)
     if row is None or getattr(row, "risk", None) is None:
         return False
     policy = read_policy() if policy is None else policy
-    return state(loaded, row, policy=policy, now=now_utc() if now is None else now).in_force
+    now = now_utc() if now is None else now
+    if row.name not in LIVE_ROWS:
+        return state(loaded, row, policy=policy, now=now).in_force
+    kept = refusals(environ)[0]
+    return state(loaded, row, policy=policy, now=now, refused=frozenset(kept), confirmed=confirmations(environ)[0],
+                 refusal_records=kept).in_force
 
 
 # ---- the words a person reads -------------------------------------------------------------------------------
@@ -462,7 +692,7 @@ def start_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datet
     and the status line."""
     policy = read_policy() if policy is None else policy
     out = [settings.WARNED + note for note in policy.notes]
-    note = confirmations_note(loaded, environ, now=now)
+    note = confirmations_note(loaded, environ, now=now, policy=policy)
     if note:
         out.append(note)
     _, why = refusals(environ)
@@ -476,6 +706,8 @@ def start_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datet
         if s.locked:
             out.append(f"{settings.WARNED}{s.name} is refused: it is locked off by the policy file {policy.path}, "
                        "and only its administrator can change that; it stays off")
+        elif s.name in LIVE_ROWS and not s.in_force:
+            out.append(f"{settings.WARNED}{s.name}: {s.words}")
         elif not s.in_force:
             out.append(set_line(row, s.value))
     line = risk_line(found)
@@ -496,20 +728,28 @@ def risks_lines(loaded, environ, *, policy: Policy | None = None, now: _dt.datet
     for s in states(loaded, environ, policy=policy, now=now):
         row = settings.DECLARED[s.name]
         refusal = f"; refused {kept[s.name].get('refused_at', '')}".rstrip() if s.refused else ""
+        if s.name in LIVE_ROWS:
+            confirmation = "kept, in force" if s.in_force else "none in force"
+        else:
+            confirmation = f"none, {NOT_AVAILABLE}"
         out.append(f"{s.name}: {s.words}")
         out += ["  " + line for line in four_lines(row)]
-        out.append(f"  source: {s.source}; scope: {_scope(s.value) or 'this daemon'}; confirmation: none, "
-                   f"{NOT_AVAILABLE}{refusal}; bound: {_utc(s.until) if s.until else 'none'}; lock: "
+        out.append(f"  source: {s.source}; scope: {_scope(s.value) or 'this daemon'}; confirmation: "
+                   f"{confirmation}{refusal}; bound: {_utc(s.until) if s.until else 'none'}; lock: "
                    f"{'locked off by ' + str(policy.path) if s.locked else 'none'}")
     hours = loaded["accept_risk.longest_hours"] if "accept_risk.longest_hours" in loaded.values else 0
     out.append(f"accept_risk.longest_hours = {hours} ({'no limit of ours' if hours == 0 else f'{hours} hours at most'}"
                + (f"; the policy allows {policy.longest_hours} hours at most" if policy.longest_hours else "") + ")")
+    live = [short(row.name) for row in rows() if row.name in LIVE_ROWS]
     if not rows():
         out.append("No row of this version lets a risk happen; nothing can be turned on.")
+    elif live:
+        out.append(f"Only {', '.join(live)} may be confirmed, with {COMMAND} --accept <row> after your settings "
+                   "file sets it on; every other row above is off, whatever any file says.")
     else:
         out.append("Accepting a risk is not available in this build: every row above is off, whatever any file "
                    "says.")
-    note = confirmations_note(loaded, environ, now=now)
+    note = confirmations_note(loaded, environ, now=now, policy=policy)
     return out + [settings.WARNED + n for n in policy.notes] + ([note] if note else [])
 
 
@@ -523,16 +763,58 @@ def _row_named(text: str):
     return None
 
 
-def accept(name: str, environ, *, out=None, err=None) -> int:
-    """``--accept <row>``: in this build a refusal, the same for every caller, with words that say what is true,
-    what the person can do today and what comes. It reads no terminal, no unit and no file, and writes nothing."""
+def accept(name: str, environ, *, out=None, err=None, now=None) -> int:
+    """``--accept <row>``: for a row not in ``LIVE_ROWS`` (every row in this build) a refusal, the same for every
+    caller, with words that say what is true, what the person can do today and what comes; it reads no terminal,
+    no unit and no file, and writes nothing. For a row of ``LIVE_ROWS``, see ``_accept_live``."""
     err = err or sys.stderr
     row = _row_named(name)
+    if row is not None and row.name in LIVE_ROWS:
+        return _accept_live(row, environ, out=out or sys.stdout, err=err, now=now)
     if row is None:
         print(f"{name} is not a row that lets a risk happen; {COMMAND} --risks lists them", file=err)
     for line in ACCEPT_REFUSED:
         print(line.format(row=short(row.name) if row is not None else name), file=err)
     return 1 if row is not None else 2
+
+
+def _accept_live(row, environ, *, out, err, now=None) -> int:
+    """Confirm a row of ``LIVE_ROWS``: only when the settings file sets it on, the policy file does not lock it and
+    its bound has not passed. The record (row, value, bound, time) is written under the one lock, and the lines
+    printed name the row, what it allows, the file that keeps the record, the bound and the way to refuse it."""
+    moment = now_utc() if now is None else now
+    who = short(row.name)
+    loaded = settings.load(environ)
+    found = loaded.set_in_file(row.name)
+    if found is None or _off(row, found.value):
+        print(f"Not turned on: {who} stays off. Set it on in your settings file under [{FAMILY}] first; "
+              f"{COMMAND} --risks shows what it would allow. Nothing changed.", file=err)
+        return 1
+    policy = read_policy()
+    if row.name in policy.locked:
+        print(f"Not turned on: {who} is locked off by the policy file {policy.path}, and only its administrator "
+              "can change that. Nothing changed.", file=err)
+        return 1
+    until = getattr(found, "until", None)
+    if until is not None and moment >= until:
+        print(f"Not turned on: the bound your settings file gives {who} passed at {_utc(until)}. Nothing changed.",
+              file=err)
+        return 1
+    record = {"sha256": _digest(row.name, found.value, until), "confirmed_at": moment.isoformat()}
+    try:
+        path = _keep_confirmation(environ, row.name, record)
+    except OSError as exc:
+        print(f"Not turned on: your confirmation of {who} could not be kept ({exc}); it stays off.", file=err)
+        return 1
+    hours = _effective_hours(loaded, policy)
+    ends = [end for end in (until, moment + _dt.timedelta(hours=hours) if hours else None) if end is not None]
+    bound = _utc(min(ends)) if ends else "none; it holds until you refuse it or change its value"
+    print(f"On now: {who} is confirmed for the value {settings._shown(found.value)} in your settings file.", file=out)
+    print(f"  {row.risk}", file=out)
+    print(f"  The confirmation is kept in {path}; it holds only while the value and bound stay as written. "
+          f"Bound: {bound}.", file=out)
+    print(f"  To turn it off in one step: {COMMAND} --refuse {who}", file=out)
+    return 0
 
 
 def refuse(name: str, environ, *, out=None, err=None, now=None) -> int:

@@ -34,12 +34,12 @@ pinned route ``argv[0]`` must be the pinned path. Launch options that would repl
 widen the launch refuse, ``cwd`` is forwarded, and any other option refuses unless the caller
 lists it in ``RouteRequirements.extra_launch_options``.
 
-Configured requirements (2026-11-09, Lucas; PRODUCT.md 055cc7a5 Q20, O44, H-06) come in as explicit
+Configured requirements (2026-11-09, the owner; PRODUCT.md 055cc7a5 Q20, O44, H-06) come in as explicit
 inputs: a ``RouteRequirements`` value and ``full_access_acknowledged``. Nothing here reads a config
 file, the environment, a keyring or a prompt to find them, and nothing here renders a notice: the
 driver owns prompts, saved configuration and the full-access danger notice.
 
-2026-11-08 briefing (Lucas): allow a subscription sign-in in these harnesses only where the provider names
+2026-11-08 briefing (the owner): allow a subscription sign-in in these harnesses only where the provider names
 that harness. ChatGPT: OpenCode and Pi, through their registered Sign in with ChatGPT method only. Grok:
 OpenCode and Hermes. Claude and Google sign-ins stay refused in all three; anything unconfirmed is refused; an API key
 still works. PRODUCT.md 055cc7a5 section 2 (E9): "the E9 profile sets Hermes's
@@ -53,7 +53,7 @@ own default cannot pick a Claude model. The sign-in stays in the engine's own lo
 Recursion holds, copies or ships no token, and a subscription child env carries no credential at all.
 That store is allowed by presence only and never read, so whether it also holds an adopted Claude or
 Codex login is not known here: the decision says so with an ``own_login_store_not_inspected:<entry>``
-flag. Whether to read or refuse those stores is open for Lucas (PRODUCT.md 055cc7a5 section 2).
+flag. Whether to read or refuse those stores is open for the owner (PRODUCT.md 055cc7a5 section 2).
 
 Candidate code: no engine, provider or network is used, and nothing here claims a running core
 calls it yet. Provider ids marked unverified below were not read from the engines' source.
@@ -487,7 +487,7 @@ def _check_subscription(
     _check_hermes_home(engine, route_home, checked)
     flags = tuple(f"parent_env_has:{name}" for name in CLAUDE_SUBSCRIPTION_ENV if name in (parent_env or {}))
     # The engine's own store was allowed by presence only; whether it holds an adopted Claude or Codex
-    # login, or a Claude provider plugin, was not inspected (open for Lucas). A .hermes that holds only
+    # login, or a Claude provider plugin, was not inspected (open for the owner). A .hermes that holds only
     # Recursion's own adopt switch has nothing uninspected in it and gets no flag.
     flags += tuple(f"own_login_store_not_inspected:{entry}" for entry in own
                    if os.path.lexists(os.path.join(route_home, entry))
@@ -513,7 +513,9 @@ def guard_then_spawn(
 ) -> tuple[RouteDecision, object]:
     """Run ``check_route`` and only then call the launcher with the env that check accepted.
 
-    A later change to ``child_env`` is not what launches: the launcher receives ``decision.child_env``.
+    A later change to ``child_env`` is not what launches. The launcher receives that checked
+    snapshot rebuilt by ``child_env.build_child_env`` (a private temp root when a temp name is
+    present, and the one checked credential under its own name). It is never ``os.environ``.
     A subscription route's ``model`` must be an argv element (or ``--model`` / ``-m``), so the engine is
     not left to its own default. On Pi and Hermes ``argv[0]`` must be an absolute path that resolves to
     the pinned ``wrapper.launcher_path`` (``argv0_not_pinned``); OpenCode has no pin and no such check.
@@ -556,9 +558,9 @@ def _check_home(
     ``own`` lists the engine's own login store entries a subscription sign-in may keep there.
     """
 
-    if os.name == "nt":
+    if os.name == "nt" or not hasattr(os, "geteuid"):
         raise SubscriptionRouteRefused(engine, "platform_unsupported")
-    if not isinstance(route_home, str) or not os.path.isabs(route_home):
+    if not isinstance(route_home, str) or "\0" in route_home or not os.path.isabs(route_home):
         raise SubscriptionRouteRefused(engine, "route_home_missing")
     if env.get("HOME") != route_home:
         raise SubscriptionRouteRefused(engine, "child_home_not_route_home")
@@ -577,6 +579,14 @@ def _check_home(
     for entry in CLAUDE_STORE_ENTRIES:
         if os.path.lexists(os.path.join(route_home, entry)):  # presence only; never opened or read
             raise SubscriptionRouteRefused(engine, "claude_store_in_route_home", entry)
+    # Check the store's parent components even when the leaf is absent.
+    # Otherwise .config -> an operator directory can expose unrelated stores.
+    for entry in (*CLAUDE_STORE_ENTRIES, *ENGINE_STORE_ENTRIES):
+        path = route_home
+        for part in entry.split("/")[:-1]:
+            path = os.path.join(path, part)
+            if os.path.islink(path):
+                raise SubscriptionRouteRefused(engine, "own_store_is_link", os.path.relpath(path, route_home))
     for entry in ENGINE_STORE_ENTRIES:
         if entry in own:
             _check_own_store(engine, route_home, real, entry)
@@ -762,7 +772,15 @@ def _argv0_is_pinned(argv: list[str], pinned: tuple[str, ...]) -> bool:
     if "\x00" in first or not os.path.isabs(first):
         return False
     real = os.path.realpath(first)
-    return any(isinstance(path, str) and os.path.isabs(path) and os.path.realpath(path) == real for path in pinned)
+    if not any(isinstance(path, str) and os.path.isabs(path) and os.path.realpath(path) == real for path in pinned):
+        return False
+    # The caller may spell a pinned launcher through a different symlink. Its
+    # actual spelling must have the same safe ownership chain as the pin itself.
+    from recursion_core.child_env.policy import _unsafe_file
+    try:
+        return _unsafe_file(first) is None
+    except OSError:
+        return False
 
 
 def _argv_binds_model(argv: list[str], model: str) -> bool:
@@ -983,11 +1001,23 @@ def _launch_checked(
         raise SubscriptionRouteRefused(decision.engine, "argv0_not_pinned")
     if decision.auth == "subscription" and not _argv_binds_model(argv, decision.model):
         raise SubscriptionRouteRefused(decision.engine, "model_not_bound", decision.model)
+    # Rebuild before the Hermes write, so a refused environment does not leave a config behind.
+    # Imported here: validated_launch does not import this module.
+    from recursion_core.child_env import EnvRefused
+    from recursion_core.subscription_routes.validated_launch import launch_env
+
+    try:
+        _validated, launched = launch_env(
+            decision.child_env, route_home=route_home, credential_env=decision.credential_env,
+        )
+    except EnvRefused as exc:
+        detail = exc.cause if not exc.name else f"{exc.name}:{exc.cause}"
+        raise SubscriptionRouteRefused(decision.engine, "child_env_refused", detail) from None
     _apply_hermes_adopt_override(decision, route_home)
-    # The checked snapshot, not another read of the caller's mapping. ``forward`` holds only the
-    # launch options _reject_launch_shape let through; none can replace env, shell or the model.
+    # ``launched`` is the rebuilt snapshot, not another read of the caller's mapping and not
+    # ``os.environ``. ``forward`` holds only the options _reject_launch_shape let through.
     return decision, launcher(
-        list(argv), env=dict(decision.child_env), shell=False,
+        list(argv), env=launched, shell=False,
         engine_config=decision.engine_config, model=decision.model, **forward,
     )
 

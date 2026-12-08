@@ -1268,6 +1268,12 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
     one out of its parent. A folder that merely holds a ``cgroup.procs`` file is not proof.
     A check that cannot be made (an unreadable mountinfo, no line for the device, a
     descriptor that is not a directory, any error) answers False: not proven.
+
+    The file is read as bytes and split only where the kernel splits it: a line ends at a
+    newline and a field ends at an ASCII space. The kernel writes a space, tab, newline or
+    backslash inside a name as an octal escape and every other byte as it is, so a mount
+    point that holds a carriage return, a Unicode line break or a no-break space can start
+    no line and add no field.
     """
     major_of = getattr(os, 'major', None)
     minor_of = getattr(os, 'minor', None)
@@ -1277,20 +1283,20 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
         info = os.fstat(dir_fd)
         if not stat.S_ISDIR(info.st_mode):
             return False
-        wanted = f'{major_of(info.st_dev)}:{minor_of(info.st_dev)}'
+        wanted = f'{major_of(info.st_dev)}:{minor_of(info.st_dev)}'.encode('ascii')
         source = CGROUP2_MOUNTINFO if mountinfo is None else mountinfo
-        with open(source, encoding='utf-8', errors='replace') as handle:
-            lines = handle.read().splitlines()
+        with open(source, 'rb') as handle:
+            raw = handle.read()
     except (OSError, ValueError, TypeError, OverflowError):
         return False
-    for line in lines:
+    for line in raw.split(b'\n'):
         # id parent major:minor root mount-point options [optional fields] - type source options
-        fields = line.split()
+        fields = line.split(b' ')
         try:
-            separator = fields.index('-', 6)
+            separator = fields.index(b'-', 6)
         except ValueError:
             continue
-        if fields[2] == wanted and len(fields) > separator + 1 and fields[separator + 1] == 'cgroup2':
+        if fields[2] == wanted and len(fields) > separator + 1 and fields[separator + 1] == b'cgroup2':
             return True
     return False
 

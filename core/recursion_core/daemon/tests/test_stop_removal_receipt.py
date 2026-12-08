@@ -794,5 +794,62 @@ class ManagerMountCheckTest(unittest.TestCase):
         self.addCleanup(os.close, fd)
         self.assertTrue(held_cgroup2_mount(fd))
 
+    def _held_tmp(self):
+        """A descriptor on the temporary folder and its device as mountinfo writes it."""
+        fd = os.open(self.tmp, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        device = os.fstat(fd).st_dev
+        return fd, device, f'{os.major(device)}:{os.minor(device)}'
+
+    def _mountinfo(self, name, text):
+        """A mountinfo file holding ``text`` as UTF-8 bytes, the way the kernel writes a name."""
+        path = self.tmp / name
+        path.write_bytes(text.encode('utf-8'))
+        return path
+
+    def test_a_unicode_space_in_a_mount_point_is_no_field_separator(self):
+        """Only an ASCII space ends a field. A mount point of a plain file system whose name holds
+        a no-break space (or another Unicode space) and the words ``- cgroup2`` is not proven."""
+        from recursion_core.daemon import held_cgroup2_mount
+        fd, _device, number = self._held_tmp()
+        for space in ('\u00a0', '\u2003', '\u202f', '\u3000', '\u1680', '\x1f', '\x85'):
+            with self.subTest(space=hex(ord(space))):
+                point = space.join(['/tmp/a', 'b', '-', 'cgroup2', 'cgroup2', 'rw'])
+                listed = self._mountinfo('mountinfo-space', f'31 1 {number} / {point} rw - ext4 /dev/x rw\n')
+                self.assertFalse(held_cgroup2_mount(fd, mountinfo=listed))
+
+    def test_a_line_break_other_than_newline_starts_no_line(self):
+        """Only a newline ends a line. A mount point of another device that holds a carriage
+        return, a line separator or another Unicode break, then a line forged with no-break
+        spaces for this device, is not proven."""
+        from recursion_core.daemon import held_cgroup2_mount
+        fd, device, number = self._held_tmp()
+        unrelated = f'{os.major(device) + 1}:{os.minor(device)}'
+        forged = '\u00a0'.join(['30', '1', number, '/', '/x', 'rw', '-', 'cgroup2', 'cgroup2', 'rw'])
+        for brk in ('\r', '\u2028', '\u2029', '\x85', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e'):
+            with self.subTest(brk=hex(ord(brk))):
+                listed = self._mountinfo('mountinfo-break',
+                                         f'40 1 {unrelated} / /tmp/u{brk}{forged} rw - ext4 /dev/y rw\n'
+                                         f'31 1 {number} / {self.tmp} rw - ext4 /dev/x rw\n')
+                self.assertFalse(held_cgroup2_mount(fd, mountinfo=listed))
+
+    def test_a_cgroup2_mount_point_with_an_escaped_space_is_proven(self):
+        """The kernel writes a space in a mount point as ``\\040``. Such a cgroup2 line is still
+        proven, also after optional fields and when the name holds a carriage return, a Unicode
+        line break or a no-break space, which the kernel writes as they are."""
+        from recursion_core.daemon import held_cgroup2_mount
+        fd, _device, number = self._held_tmp()
+        for point, optional in (('/sys/fs/my\\040cgroup', ''),
+                                ('/sys/fs/my\\040cgroup', 'shared:5 unbindable '),
+                                ('/sys/fs/my\\040cg\rroup', ''),
+                                ('/sys/fs/my\\040cg\u2028roup', ''),
+                                ('/sys/fs/my\\040cg\x85roup', 'shared:5 '),
+                                ('/sys/fs/my\\040cg\u00a0roup', '')):
+            with self.subTest(point=point, optional=optional):
+                listed = self._mountinfo('mountinfo-escaped',
+                                         f'29 1 8:1 / / rw - ext4 /dev/sda1 rw\n'
+                                         f'30 1 {number} / {point} rw,nosuid {optional}- cgroup2 cgroup2 rw\n')
+                self.assertTrue(held_cgroup2_mount(fd, mountinfo=listed))
+
 if __name__ == '__main__':
     unittest.main()

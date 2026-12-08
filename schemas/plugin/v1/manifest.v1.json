@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "manifest.v1.json",
   "title": "manifest.v1: the plugin manifest, 'csl-plugin-manifest/1'",
-  "x-version": "1.0-draft.2",
+  "x-version": "1.0-draft.4",
   "description": "The manifest a plugin's developer signs. It is the ten fields of 'csl-plugin-manifest/vNext' (core/recursion_core/plugin_security/manifest.py) with the same meanings, plus three: runtime (how the plugin's code is run), interface (which plugin API it is written against) and files (every file of the package with its SHA-256, so the signature covers the whole package and not only the entry file). The manifest is read as bytes in the restricted canonical form (ASCII, sorted keys, whole numbers, no spaces) and the developer's Ed25519 signature is over those bytes. PROVISIONAL (recommended, not decided): that this contract is frozen as version 1 now, and the five permission names after 'order'. Four rules the parser enforces cannot be written in a schema and are listed in README.md: permissions must be in the order this schema lists them; network_destinations and credential_refs must be sorted; files must contain the entry file, with the digest artifact_sha256 names; and the bytes must be in canonical form. Permissions are only ever appended to the list: an existing name never changes its place or its meaning, so the signed bytes for an existing set of permissions never change.",
   "type": "object",
   "additionalProperties": false,
@@ -89,7 +89,8 @@
           "$defs": {
             "schedule": {"description": "To start runs on a schedule or on an event."},
             "memory": {"description": "To keep and read what a persistent agent remembers between runs."},
-            "computer": {"description": "To use a computer or a browser on the user's behalf."}
+            "computer": {"description": "To use a computer or a browser on the user's behalf."},
+            "levers": {"description": "To read and move settings for the model a person is working with, inside the tiers the person set."}
           }
         },
         "record_kind": {
@@ -99,7 +100,10 @@
             "agent.v1": {"description": "A persistent agent: its name, its instructions and what it may do."},
             "memory.lesson.v1": {"description": "One lesson a persistent agent keeps between runs."},
             "work.packet.v1": {"description": "A unit of work handed from one node to another."},
-            "node.v1": {"description": "A machine that takes part in running work."}
+            "node.v1": {"description": "A machine that takes part in running work."},
+            "session.v1": {"description": "A session a plugin keeps for the runs it asks for: what a run.request continues."},
+            "routine.record.v1": {"description": "The person's routine record: what a routine may start."},
+            "node.receipt.v1": {"description": "What one machine reported for one run's Stop: confirmed with what it observed, pending, or not reached."}
           }
         }
       }

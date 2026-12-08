@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from recursion_core.daemon import Daemon, Registry
 from recursion_core.daemon import control_adapter as adapter
@@ -22,7 +25,7 @@ from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDown
 from recursion_core.plugin_security import stores
 
 TEST_ANCHOR = '11' * 32
-LINUX = os.name == 'posix' and POSIX_PATHS
+LINUX = sys.platform.startswith('linux') and POSIX_PATHS
 
 
 class QuietManager(EngineUnitManager):
@@ -144,6 +147,47 @@ class InstalledProfileStoreTests(unittest.TestCase):
         self.assertTrue(os.path.lexists(created))
         self.assertFalse(os.path.lexists(os.path.join(state, 'plugin-security', 'ledger.sqlite3')))
 
+
+    def test_home_override_dropin_cannot_bypass_installed_profile_refusal(self):
+        # Simulate a systemd drop-in overriding HOME while the unit lives under passwd pw_dir (self.home).
+        dropin_home = os.path.join(self.tmp, 'service-home')
+        os.mkdir(dropin_home, 0o700)
+        self._drop(self.breaker)
+        env = dict(self.environ, HOME=dropin_home)
+        fake_pw = types.SimpleNamespace(pw_dir=self.home)
+        with mock.patch('pwd.getpwuid', return_value=fake_pw):
+            refusal = adapter._installed_profile_store_refusal(self.state, env)
+            self.assertIsNotNone(refusal)
+            self.assertIn('breaker store is missing', refusal)
+            self.assertIn('authority ledger is missing', refusal)
+            daemon = Daemon(Registry(self.state), QuietManager(), boot_id=lambda: 'test-boot')
+            daemon.sweep()
+            try:
+                with self.assertRaises(SystemExit) as caught:
+                    adapter.compose_control(daemon, self.state, environ=env, routes={})
+            finally:
+                daemon.close()
+        self.assertIn('breaker store is missing', str(caught.exception))
+        self.assertFalse(os.path.lexists(self.breaker))
+
+    def test_custom_state_unit_does_not_mark_default_state_folder_as_installed(self):
+        # Replace default install with an install pointing at a chosen state folder.
+        chosen_root = os.path.join(self.tmp, 'chosen-state')
+        chosen_state = os.path.join(chosen_root, 'recursion')
+        os.unlink(os.path.join(self.home, '.config', 'systemd', 'user', 'recursion-daemon.service'))
+        install(Roots(home=self.home, state_home=chosen_root), EXEC)
+
+        # Remove default stores: the unit names chosen_state, so default self.state is NOT an installed profile.
+        self._drop(self.breaker)
+        self._drop(self.ledger)
+        self.assertIsNone(adapter._installed_profile_store_refusal(self.state, self.environ))
+        _daemon, _composed = self.start(self.state)
+        self.assertTrue(os.path.lexists(self.breaker))
+
+        # Meanwhile, the chosen folder the unit DOES name is still refused when missing stores.
+        refusal = adapter._installed_profile_store_refusal(chosen_state, self.environ)
+        self.assertIsNotNone(refusal)
+        self.assertIn('authority ledger is missing', refusal)
 
 if __name__ == '__main__':
     unittest.main()

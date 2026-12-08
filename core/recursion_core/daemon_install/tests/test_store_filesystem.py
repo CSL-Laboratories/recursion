@@ -46,6 +46,11 @@ PINNED = (
     "recursion_core.daemon_install.tests.test_store_filesystem",
     "recursion_core.daemon_install.tests.test_unit_surrogate",
     "recursion_core.setup.tests.test_setup_commands",
+    # master's own modules that run install or upgrade in this process
+    "recursion_core.daemon_install.tests.test_unit_byte_escapes",
+    "recursion_core.daemon_install.tests.test_unit_escape_forms",
+    "recursion_core.daemon_install.tests.test_unit_skipped_word",
+    "recursion_core.setup.tests.test_provision_up",
 )
 # The one that runs the setup command in a child process: it points the child's reader at a stand-in table.
 CHILD_PINNED = ("recursion_core.setup.tests.test_packaging",)

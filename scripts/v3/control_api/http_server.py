@@ -31,6 +31,12 @@ MAX_CONNECTIONS = 32
 # Headers plus one capped body. A refusal must not read without a bound.
 _REFUSE_HEADER_CAP = 8192
 _REFUSE_IO_TIMEOUT_S = 1.0
+# Bounded RFC 9112 section 9.6 drain after an early error response (such as
+# 413 body_too_large). Half-closing with SHUT_WR and briefly draining unread
+# body bytes avoids kernel RST-on-close without letting a slow or huge peer
+# hold a handler thread.
+_EARLY_CLOSE_DRAIN_CAP = 256 * 1024
+_EARLY_CLOSE_DRAIN_TIMEOUT_S = 0.5
 
 _STATUS_FOR_CODE = {
     err.PARSE_ERROR: 400,
@@ -145,6 +151,27 @@ def _refuse_over_limit(request: Any) -> None:
         pass
     _drain_refused_request(request, deadline)
     _close_socket(request)
+
+
+def _drain_after_shutdown(
+    request: Any,
+    *,
+    max_bytes: int = _EARLY_CLOSE_DRAIN_CAP,
+    timeout_s: float = _EARLY_CLOSE_DRAIN_TIMEOUT_S,
+) -> None:
+    """Half-close the write side, then drain unread peer bytes within strict bounds."""
+
+    try:
+        request.shutdown(socket.SHUT_WR)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout_s
+    drained = 0
+    while drained < max_bytes:
+        chunk = _recv_until(request, min(4096, max_bytes - drained), deadline)
+        if not chunk:
+            return
+        drained += len(chunk)
 
 
 class _Server(ThreadingHTTPServer):
@@ -289,14 +316,19 @@ class _Handler(BaseHTTPRequestHandler):
         if close or status >= 400:
             self.close_connection = True
         self._finish(json.dumps({"error": token}).encode("utf-8"), "application/json")
+        if self.close_connection:
+            _drain_after_shutdown(self.connection)
 
     def _finish(self, payload: bytes, content_type: str) -> None:
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
+        self.wfile.flush()
 
     def do_HEAD(self) -> None:
         self._plain(405, "method_not_allowed")

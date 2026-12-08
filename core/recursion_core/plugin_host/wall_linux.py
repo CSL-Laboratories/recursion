@@ -470,9 +470,11 @@ LIMITS_OF_PROVEN = {
                             "kernel's page cache which of its pages this process brought into memory: a channel out "
                             "through reading alone, which no row of the allow list shuts (one run on a test host passed "
                             "64 of 64 bits in 0.4 seconds on the free-threaded interpreter: a measurement, not a bound)",
-    "what_the_process_shows": "a process started before the wall and no longer this one's child is not seen by the "
-                              "probe: it can read this process's command line, which lives in this process's own "
-                              "memory; the host must start no process before the wall",
+    "what_the_process_shows": "a process started before the wall through a child that ended before the wall "
+                              "(a double-forked descendant no longer this process's child) is not refused by "
+                              "apply_wall, continues running unwalled, and is not seen by the probe: it can also "
+                              "read this process's command line, which lives in this process's own memory; the host "
+                              "must start no process before the wall (enforced before release by subreaper and cgroup)",
 }
 _FUTEX_FORM_NAMES = {0: "FUTEX_WAIT", 9: "FUTEX_WAIT_BITSET"}  # the kernel's names of its two waits
 _RING_OFF = ("the kernel made no ring of kernel calls for this process before the wall (rings turned off), so there "
@@ -647,7 +649,9 @@ WORDS = {
     "limit_page_cache_residency": "Any process on the same machine that opens a file the plugin host can read can learn "
                                   "which parts of it the host read, and so read bits a plugin chooses to send (on one "
                                   "test machine 64 of 64 in under half a second).",
-    "limit_what_the_process_shows": "A process started before the plugin host shut itself in, and no longer its child, "
+    "limit_what_the_process_shows": "A process started before the plugin host shut itself in through a child that "
+                                    "ended before the wall (a double-forked descendant no longer its child) is not "
+                                    "refused when the sandbox is applied, continues running outside the sandbox, and "
                                     "is not seen by the test: it can still read the host's command line.",
     "limit_unknown": "The record names a limit that this sandbox does not know ({name}); it is not shown to hold.",
     "limits_what_to_do": "What you can do: let no process start before the plugin host shuts itself in, as the daemon "
@@ -1313,7 +1317,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
     ``read_only_paths`` is read whole into a list before the threads are counted, so that reading it cannot
     start a thread the count does not see. Refuses, before any change: ``wall_system_unsupported`` (not Linux;
     nothing is tried), ``wall_arch_unsupported`` (not x86_64 or aarch64), ``wall_threads_running`` (more than
-    one thread), ``wall_children_running`` (a child process alive), ``landlock_unavailable`` (no Landlock: this kernel gives none, or a filter around Recursion refuses it; the words name both and the errno read). A bad path raises ``ValueError`` or
+    one thread), ``wall_children_running`` (a live child of this process; a descendant started through a child that ended before the wall is not seen by ``_children``), ``landlock_unavailable`` (no Landlock: this kernel gives none, or a filter around Recursion refuses it; the words name both and the errno read). A bad path raises ``ValueError`` or
     ``OSError`` before any change as well, and a path that is a link, or has a link in any part of it, is refused
     ``wall_path_is_link`` (the wall would grant the place the link points to, not the one named). A kernel failure at any step, more than one thread immediately before
     ``landlock_restrict_self`` (``threads_before_landlock``) or after the filter (``threads_after_filter``), and a

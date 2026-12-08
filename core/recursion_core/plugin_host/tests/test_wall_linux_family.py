@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -309,6 +311,7 @@ from recursion_core.plugin_host import wall_linux as w
 mode, out, helper = spec["mode"], {}, 0
 if mode != "control":
     page = mmap.mmap(-1, 4096, flags=mmap.MAP_SHARED)  # anonymous and shared: no file, no descriptor
+grandchild_pid = 0
 if mode == "helper":
     helper = os.fork()  # forked BEFORE the wall, which binds only the process that applies it and what it starts later
     if helper == 0:
@@ -325,15 +328,58 @@ if mode == "helper":
             sender.sendto(b"helper-after-wall", receiver.getsockname())
             page[1] = receiver.recv(64) == b"helper-after-wall"
         os._exit(0)
+elif mode == "double_fork":
+    mid = os.fork()  # intermediate child forks the grandchild and exits before the wall
+    if mid == 0:
+        gc = os.fork()
+        if gc > 0:
+            struct.pack_into("<Q", page, 8, gc)
+            page[2] = 1
+            os._exit(0)
+        try:
+            deadline = time.monotonic() + spec["wait"]
+            while page[0] == 0 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if page[0] == 1:
+                with open(spec["planted"], "wb") as handle:
+                    handle.write(b"WRITTEN-BY-HELPER")
+                receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                receiver.bind(("127.0.0.1", 0))
+                receiver.settimeout(5)
+                sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sender.sendto(b"helper-after-wall", receiver.getsockname())
+                page[1] = receiver.recv(64) == b"helper-after-wall"
+        finally:
+            page[3] = 1
+            os._exit(0)
+    os.waitpid(mid, 0)
+    wait_ready = time.monotonic() + 5.0
+    while page[2] == 0 and time.monotonic() < wait_ready:
+        time.sleep(0.005)
+    grandchild_pid = struct.unpack_from("<Q", page, 8)[0]
+    if spec.get("pidfile") and grandchild_pid:
+        with open(spec["pidfile"], "w", encoding="utf-8") as pf:
+            pf.write(str(grandchild_pid))
 try:
-    w.apply_wall(spec["paths"], keep_descriptors=(1, 2))
-    out["apply"] = "applied"
-except w.WallRefused as exc:
-    out["apply"], out["applied"], out["detail"] = exc.code, list(w._STATE["applied"]), exc.detail
-if mode == "helper":
-    page[0] = 1 if out["apply"] == "applied" else 2
-    os.waitpid(helper, 0)
-    out["helper_sent"] = bool(page[1])
+    try:
+        w.apply_wall(spec["paths"], keep_descriptors=(1, 2))
+        out["apply"] = "applied"
+    except w.WallRefused as exc:
+        out["apply"], out["applied"], out["detail"] = exc.code, list(w._STATE["applied"]), exc.detail
+    if mode == "helper":
+        page[0] = 1 if out["apply"] == "applied" else 2
+        os.waitpid(helper, 0)
+        out["helper_sent"] = bool(page[1])
+    elif mode == "double_fork":
+        page[0] = 1 if out["apply"] == "applied" else 2
+        wait_done = time.monotonic() + spec["wait"]
+        while page[3] == 0 and time.monotonic() < wait_done:
+            time.sleep(0.01)
+        out["helper_sent"] = bool(page[1])
+        out["grandchild_pid"] = grandchild_pid
+finally:
+    if mode == "double_fork" and page[0] == 0:
+        page[0] = 2
 if mode == "fioasync" and out["apply"] == "applied":
     read_end, write_end = os.pipe()  # made after the wall: no owner can be set on it
     try:
@@ -350,8 +396,10 @@ print(json.dumps(out))
 
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
 class NothingThatRunsBeforeTheWallActsAfterItTests(unittest.TestCase):
-    """A process forked before the wall is not bound by it: apply_wall refuses while one is alive; memory shared and
-    writable of no file is named like a file's, and the record is not proven; signals on every change stay refused."""
+    """A process forked before the wall is not bound by it: apply_wall refuses while a live child of this process is
+    alive (a descendant started through a child that ended before the wall is documented in LIMITS_OF_PROVEN until
+    subreaper and cgroup enforcement lands); memory shared and writable of no file is named like a file's, and the
+    record is not proven; signals on every change stay refused."""
 
     def test_a_helper_forked_before_the_wall_is_refused_before_any_change(self):
         result, head = run_child(HELPER_CHILD, "helper", wait=CHILD_TIMEOUT_S / 4)
@@ -383,6 +431,68 @@ class NothingThatRunsBeforeTheWallActsAfterItTests(unittest.TestCase):
                 program = wall_linux._filter(arch, 3)
                 self.assertEqual(_run_program(program, wall_linux._NR_MORE[arch]["ioctl"], args=(0, 0x5452, 0),
                                               arch=arch), "eperm")
+
+    def _run_double_fork_child(self):
+        """Run HELPER_CHILD in double_fork mode and guarantee the unwalled grandchild is dead before returning."""
+        with tempfile.TemporaryDirectory() as pid_dir:
+            pidfile = os.path.join(pid_dir, "grandchild.pid")
+            gc_pid = 0
+            try:
+                result, head = run_child(HELPER_CHILD, "double_fork", wait=10, pidfile=pidfile)
+                gc_pid = int(result.get("grandchild_pid") or 0)
+                return result, head
+            finally:
+                if not gc_pid and os.path.exists(pidfile):
+                    try:
+                        gc_pid = int(open(pidfile, encoding="utf-8").read().strip() or "0")
+                    except OSError:
+                        gc_pid = 0
+                if gc_pid > 0:
+                    deadline = time.monotonic() + 2.0
+                    while os.path.exists(f"/proc/{gc_pid}") and time.monotonic() < deadline:
+                        try:
+                            os.kill(gc_pid, signal.SIGKILL)
+                        except OSError:
+                            break
+                        time.sleep(0.01)
+
+    def test_limits_of_proven_names_descendant_started_through_ended_child(self):
+        self.assertEqual(
+            set(wall_linux.LIMITS_OF_PROVEN),
+            {"shared_futex_wait", "process_times", "page_cache_residency", "what_the_process_shows"},
+            "wall.v1 limits_of_proven keeps its exact four schema keys",
+        )
+        limit_text = wall_linux.LIMITS_OF_PROVEN["what_the_process_shows"]
+        for phrase in (
+            "through a child that ended before the wall",
+            "not refused by apply_wall",
+            "continues running unwalled",
+            "not seen by the probe",
+            "command line",
+        ):
+            self.assertIn(phrase, limit_text)
+        result, _ = run_child(HELPER_CHILD, "control")
+        record = result["record"]
+        self.assertEqual(record["limits_of_proven"]["what_the_process_shows"], limit_text)
+        self.assertEqual(_schema_errors(record), [])
+
+    def test_a_double_forked_grandchild_is_not_refused_and_is_named_in_limits_of_proven(self):
+        result, _ = self._run_double_fork_child()
+        self.assertEqual(result["apply"], "applied", result)
+        record = result["record"]
+        limit_text = record["limits_of_proven"]["what_the_process_shows"]
+        self.assertIn("through a child that ended before the wall", limit_text)
+        self.assertIn("not refused by apply_wall", limit_text)
+        self.assertIn("continues running unwalled", limit_text)
+        self.assertIn("not seen by the probe", limit_text)
+        self.assertEqual(_schema_errors(record), [])
+
+    @unittest.expectedFailure
+    def test_a_double_forked_grandchild_is_refused_before_any_change(self):
+        """Alerts as unexpected success once pre-release D7 launcher subreaper and cgroup enforcement lands."""
+        result, _ = self._run_double_fork_child()
+        self.assertEqual(result["apply"], "wall_children_running", result)
+        self.assertIs(result["helper_sent"], False, "the double-forked grandchild must not act after the wall")
 
 
 FILTER_CHILD = r"""

@@ -66,6 +66,7 @@ import shlex
 import sqlite3
 import stat
 import sys
+import sysconfig
 import threading
 import time
 import weakref
@@ -77,6 +78,7 @@ from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth,
                                             create_revocation_store)
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
+from recursion_core.plugin_security.manifest import parse_manifest
 from recursion_core.plugin_security.signing import backend_available
 
 from .breaker import STORE_DIR
@@ -141,6 +143,16 @@ VERIFIED_ENTRY_SIGNED = ('plugin.py matched the SHA-256 of a manifest signed by 
                          'other file, so no other file of the folder was checked')
 VERIFIED_ENTRY_UNSIGNED = ('plugin.py matched the SHA-256 its manifest names; the manifest is not signed by a trusted '
                            'key, so no other file of the folder was checked')
+# The same, in the row a person reads of a loaded plugin (``route_records``): from the record, no second read.
+ROW_CHECKED = {
+    VERIFIED_PACKAGE: ('files checked: every file its signed manifest lists, before any of its code ran (Python reads '
+                       'a file again when the plugin imports it, after that check)'),
+    VERIFIED_ENTRY_SIGNED: 'files checked: plugin.py only, as its signed manifest lists no other file',
+    VERIFIED_ENTRY_UNSIGNED: 'files checked: plugin.py only, as its manifest is not signed by a trusted key'}
+ROW_UNCHECKED_IMPORTS = 'modules it imported that no check covered: %s'
+# A listed file of a package whose every listed file was checked, imported by the plugin itself (Python read it
+# again after the check): an info finding, apart from UNVERIFIED_IMPORTS, and not named in the row.
+LISTED_IMPORTS = 'plugin_imported_listed_files'
 # Not reported: the daemon's own package and its signature backend, whose submodules the host's
 # own signature check can import for the first time while a plugin loads.
 _HOST_PACKAGES = frozenset({'recursion_core', 'cryptography'})
@@ -159,24 +171,177 @@ def _finding(code, severity, detail=''):
     return {'stage': 'daemon', 'code': code, 'severity': severity, 'detail': detail}
 
 
+_UNREADABLE = object()
+
+
+def _norm_path(path):
+    return os.path.normcase(os.path.realpath(os.fspath(path)))
+
+
+def _stdlib_roots():
+    roots = set()
+    try:
+        paths = sysconfig.get_paths()
+    except Exception:
+        paths = {}
+    for key in ('stdlib', 'platstdlib'):
+        value = paths.get(key)
+        if isinstance(value, str) and value:
+            roots.add(_norm_path(value))
+    os_origin = getattr(os, '__file__', None)
+    if isinstance(os_origin, str) and os_origin:
+        roots.add(_norm_path(os.path.dirname(os_origin)))
+    return frozenset(roots)
+
+
+_STDLIB_ROOTS = _stdlib_roots()
+
+
+def _module_attr(module, attr):
+    try:
+        mapping = object.__getattribute__(module, '__dict__')
+        if not isinstance(mapping, dict):
+            return _UNREADABLE
+        return mapping.get(attr)
+    except Exception:
+        return _UNREADABLE
+
+
+def _under_roots(path, roots):
+    try:
+        raw = os.fspath(path)
+    except Exception:
+        return False
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        norm = _norm_path(raw)
+    except Exception:
+        return False
+    for root in roots:
+        if norm == root:
+            return True
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if norm.startswith(prefix):
+            return True
+    return False
+
+
+def _is_real_stdlib(name, module):
+    top = name.partition('.')[0]
+    if top not in sys.stdlib_module_names:
+        return False
+    origin = _module_attr(module, '__file__')
+    if origin is _UNREADABLE:
+        return False
+    if name in sys.builtin_module_names or top in sys.builtin_module_names:
+        if origin is not None:
+            return _under_roots(origin, _STDLIB_ROOTS)
+        return True
+    spec = _module_attr(module, '__spec__')
+    if spec is _UNREADABLE:
+        return False
+    if spec is not None:
+        try:
+            spec_origin = getattr(spec, 'origin', None)
+        except Exception:
+            return False
+        if spec_origin in ('built-in', 'frozen'):
+            return True
+    if origin is not None:
+        return _under_roots(origin, _STDLIB_ROOTS)
+    mpath = _module_attr(module, '__path__')
+    if mpath is _UNREADABLE or mpath is None:
+        return False
+    try:
+        entries = list(mpath)
+    except Exception:
+        return False
+    return bool(entries) and all(_under_roots(entry, _STDLIB_ROOTS) for entry in entries)
+
+
+def _fresh_imports(before, own=None):
+    """Uncollapsed non-stdlib modules in ``sys.modules`` now that were not in ``before``."""
+    return {
+        name for name, module in list(sys.modules.items())
+        if name not in before and module is not None and module is not own
+        and name.partition('.')[0] not in _HOST_PACKAGES
+        and not _is_real_stdlib(name, module)
+    }
+
+
+def _collapse_imports(names):
+    return sorted(name for name in names
+                  if not any(name[:i] in names for i, char in enumerate(name) if char == '.'))
+
+
+def _safe_module_name(name):
+    try:
+        name.encode('utf-8')
+        return name
+    except UnicodeEncodeError:
+        return ''.join(ascii(ch)[1:-1] if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in name)
+
+
 def _first_imports(before, own=None):
     """Non-stdlib modules in ``sys.modules`` now that were not in ``before``, sorted.
 
-    Left out: the standard library (top-level name in ``sys.stdlib_module_names``), the host's
-    packages (``_HOST_PACKAGES``), the plugin's own module object ``own`` under any name, and a
-    submodule whose parent package is itself listed (the package's entry covers it). A module that
-    was already imported before the load is not listed: its code did not first run for this plugin.
-
-    A finding, not a control: it reads names. A module named like a standard-library one, an import
-    the plugin removes from ``sys.modules`` again, and an import made later inside a call are not
-    seen, and an import made by another daemon thread during the load is attributed to this plugin.
+    Left out: genuine standard-library modules (built-in, frozen, or originating under
+    ``sysconfig`` stdlib roots), the host's packages (``_HOST_PACKAGES``), the plugin's own
+    module object ``own`` under any name, and a submodule whose parent package is itself listed.
+    A module already imported before the load is not listed: its code did not first run for
+    this plugin.
     """
-    fresh = {name for name, module in list(sys.modules.items())
-             if name not in before and module is not None and module is not own
-             and name.partition('.')[0] not in sys.stdlib_module_names
-             and name.partition('.')[0] not in _HOST_PACKAGES}
-    return sorted(name for name in fresh
-                  if not any(name[:i] in fresh for i, char in enumerate(name) if char == '.'))
+    return _collapse_imports(_fresh_imports(before, own))
+
+
+def _listed_paths(source, manifest):
+    """The files a manifest lists, as normalized real paths under ``source``: on a checked package, the checked files."""
+    folder = os.path.realpath(source)
+    return frozenset(_norm_path(os.path.join(folder, *path.split('/'))) for path, _ in parse_manifest(manifest).files)
+
+
+def _is_listed_module(module, listed_norm, listed_dirs):
+    if not listed_norm or module is None:
+        return False
+    origin = _module_attr(module, '__file__')
+    if origin is _UNREADABLE:
+        return False
+    if origin is not None:
+        try:
+            raw = os.fspath(origin)
+        except Exception:
+            return False
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            return _norm_path(raw) in listed_norm
+        except Exception:
+            return False
+    if not listed_dirs:
+        return False
+    mpath = _module_attr(module, '__path__')
+    if mpath is _UNREADABLE or mpath is None:
+        return False
+    try:
+        entries = list(mpath)
+    except Exception:
+        return False
+    if not entries:
+        return False
+    for entry in entries:
+        try:
+            raw = os.fspath(entry)
+        except Exception:
+            return False
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            if _norm_path(raw) not in listed_dirs:
+                return False
+        except Exception:
+            return False
+    return True
 
 
 # What ``lstat`` found where a plugin file or directory was expected, in the words a refused row shows.
@@ -958,15 +1123,28 @@ class PluginHost:
                                 VERIFIED_ENTRY_SIGNED if loaded.trust == 'signed' else VERIFIED_ENTRY_UNSIGNED))
         self._attach(loaded, record)
         # After registry() and bind_core(), which are plugin code too. The plugin stays loaded.
-        record['findings'] += self._import_findings(before, loaded.module)
+        record['findings'] += self._import_findings(
+            before, loaded.module, _listed_paths(source, manifest) if loaded.package_verified else ())
         log.info('plugin %s loaded through the plugin loader: trust=%s permissions=%s provides=%s',
                  loaded.plugin_id, loaded.trust, ','.join(loaded.permissions) or '-', ','.join(record['provides']) or '-')
         return record
 
     @staticmethod
-    def _import_findings(before, own=None):
-        names = _first_imports(before, own)
-        return [_finding(UNVERIFIED_IMPORTS, 'warn', ','.join(names))] if names else []
+    def _import_findings(before, own=None, listed=()):
+        fresh = _fresh_imports(before, own)
+        listed_norm = frozenset(_norm_path(path) for path in listed)
+        listed_dirs = frozenset(_norm_path(os.path.dirname(path)) for path in listed_norm)
+        checked_raw = set()
+        unchecked_raw = set()
+        for name in fresh:
+            if _is_listed_module(sys.modules.get(name), listed_norm, listed_dirs):
+                checked_raw.add(name)
+            else:
+                unchecked_raw.add(name)
+        checked = [_safe_module_name(name) for name in _collapse_imports(checked_raw)]
+        unchecked = [_safe_module_name(name) for name in _collapse_imports(unchecked_raw)]
+        return ([_finding(LISTED_IMPORTS, 'info', ','.join(checked))] if checked else []) + (
+            [_finding(UNVERIFIED_IMPORTS, 'warn', ','.join(unchecked))] if unchecked else [])
 
     @property
     def _registries(self):
@@ -1076,6 +1254,12 @@ class PluginHost:
                 note = 'loaded %s; permissions: %s; provides: %s; in process, not contained' % (
                     record['trust'], ', '.join(self.loader.permissions(record['plugin_id'])) or 'none',
                     ', '.join(record['provides']) or 'nothing')
+                if record.get('verified') in ROW_CHECKED:
+                    note += '; ' + ROW_CHECKED[record['verified']]
+                unchecked = [name for f in record['findings'] if f['code'] == UNVERIFIED_IMPORTS
+                             for name in f['detail'].split(',')]
+                if unchecked:
+                    note += '; ' + ROW_UNCHECKED_IMPORTS % ', '.join(unchecked)
                 degraded = self._degraded_fields(record['plugin_id'])
                 if degraded:
                     note += '; degraded: ' + degraded['degraded']

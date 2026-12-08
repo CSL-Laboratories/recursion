@@ -20,3 +20,7 @@ control_reading_frame_bytes = 32768
 control_reading_max = 256
 # Up to 1024 connections may wait to be taken in.
 control_listen_backlog = 1024
+
+[tui]
+# Wait up to half a second on quit for an in-flight Stop answer before exiting.
+close_stop_wait_ms = 500

@@ -46,7 +46,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import TextIO
 
-from recursion_core.tui.app import Loop, TuiApp
+from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, Loop, TuiApp
 from recursion_core.tui.events import speech_lines
 from recursion_core.tui.keymap import Keymap, default_toml, load
 from recursion_core.tui.keys import ESC_WAIT_S, Key, KeyDecoder
@@ -105,12 +105,12 @@ class LogReader:
 
 def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
           clock: Callable[[], float] = time.monotonic, app: TuiApp | None = None,
-          keymap: Keymap | None = None) -> int:
+          keymap: Keymap | None = None, close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> int:
     """Linear renderer: each input line is a command; each logged event is said once, in order.
 
     A condition is said when it appears, changes or clears; ``conditions`` says the current set again."""
 
-    app = app or TuiApp(api, clock=clock, environ=environ, keymap=keymap)
+    app = app or TuiApp(api, clock=clock, environ=environ, keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)
     reader = LogReader(app)
 
     def flush() -> None:
@@ -258,12 +258,13 @@ class Tty:
 
 def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, alt_screen: bool = True,
                 on_app: Callable[[TuiApp], None] | None = None, stderr: TextIO | None = None,
-                keymap: Keymap | None = None) -> int:
+                keymap: Keymap | None = None, close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> int:
     def size() -> tuple[int, int]:  # polled every tick: a resize gets a frame that fits (no signal handler)
         now = terminal.size()
         return now.columns, now.lines
 
-    app = TuiApp(api, clock=time.monotonic, environ=environ, width=size()[0], height=size()[1], keymap=keymap)
+    app = TuiApp(api, clock=time.monotonic, environ=environ, width=size()[0], height=size()[1],
+                 keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)
     if on_app is not None:
         on_app(app)
 
@@ -300,7 +301,7 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
             write(PASTE_ON)
             loop.start()
             while not app.closed:
-                key = terminal.read_key(0.1)
+                key = terminal.read_key(0.01 if app.closing else 0.1)
                 if key:
                     loop.press(key, burst=bool(getattr(terminal, "burst", False)))
                 elif getattr(terminal, "eof", False) or gone[0]:
@@ -323,6 +324,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         try:
             for line in app.errors:  # the error log survives leaving the alternate screen
                 print(f"error: {line}", file=err)
+            if app.close_warning:  # an unconfirmed-Stop close line survives leaving the alternate screen
+                print(app.close_warning, file=err, flush=True)
         except OSError as exc:  # the same hung-up terminal; anything else is raised
             if exc.errno != errno.EIO:
                 raise
@@ -331,7 +334,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
 
 def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: TextIO | None = None,
          stdout: TextIO | None = None, environ: Mapping[str, str] | None = None,
-         clock: Callable[[], float] = time.monotonic, terminal=None, stderr: TextIO | None = None) -> int:
+         clock: Callable[[], float] = time.monotonic, terminal=None, stderr: TextIO | None = None,
+         close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> int:
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     environ = os.environ if environ is None else environ
     args, keys_file, unknown, modes = list(argv), None, [], set()
@@ -374,11 +378,11 @@ def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: Te
         return bool(getattr(stream, "isatty", lambda: False)())
 
     if "plain" in modes or environ.get("TERM") == "dumb" or not (is_tty(stdin) and is_tty(stdout)):
-        return plain(api, stdin, stdout, environ, clock, keymap=keymap)
+        return plain(api, stdin, stdout, environ, clock, keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)
     try:
         terminal = terminal or Tty(stdin)
     except TerminalUnsupported as exc:
         print(f"status={exc}; nothing sent; --plain works without it", file=stderr)
         return 1
     return interactive(api, stdout, environ, terminal, alt_screen="no_alt_screen" not in modes,
-                       stderr=stderr, keymap=keymap)
+                       stderr=stderr, keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import builtins
 import inspect
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,8 +43,8 @@ def _owned_by(target: str, uid: int | None = None):
     return mock.patch("os.lstat", side_effect=fake)
 
 
-@unittest.skipUnless(os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() != 0,
-                     "Linux file owners and modes, and a non-root uid")
+@unittest.skipUnless(sys.platform.startswith("linux") and hasattr(os, "geteuid") and os.geteuid() != 0,
+                     "Linux file owners, modes, MAXSYMLINKS (40), and a non-root uid")
 class RouteHomeTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="route-home-")

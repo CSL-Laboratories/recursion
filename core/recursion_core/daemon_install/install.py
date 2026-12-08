@@ -30,7 +30,7 @@ from .layout import (BREAKER_FILE, LEDGER_FILE, REVOCATION_FILE, STATE_FOLDER, S
                      ensure_state_root, file_untrusted, held_regular, owned_paths, read_regular_and_stat,
                      replace_regular, still_holds, still_names, unlink_regular, write_exclusive)
 from .layout import _fsync_dir
-from .unit import MARKER, UNIT_NAME, render_unit, state_elsewhere
+from .unit import MARKER, UNIT_NAME, _expand_specifiers, render_unit, state_elsewhere
 
 _UNIT_MODE = 0o644
 _DIR_MODE = 0o700
@@ -554,18 +554,36 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
         return _plan("upgrade", not current or _any_created(made) or homes or ledger[1], paths, made, ledger, anchor)
 
 
+def _comparable_elsewhere(home: str, why: str) -> bool:
+    """Whether ``state_elsewhere`` refused a unit naming one explicit, comparable absolute folder."""
+
+    if why.startswith("sets no XDG_STATE_HOME"):
+        return True
+    if why.startswith("sets XDG_STATE_HOME="):
+        raw = why[len("sets XDG_STATE_HOME="):]
+        expanded = _expand_specifiers(raw, home)
+        return expanded is not None and os.path.isabs(expanded)
+    if why.startswith("sets HOME="):
+        raw = why[len("sets HOME="):].split(", so the daemon", 1)[0]
+        expanded = _expand_specifiers(raw, home)
+        return expanded is not None and os.path.isabs(expanded)
+    return False
+
+
 def _elsewhere_detail(paths: Owned, data: bytes, why: str) -> str:
     """The text of ``unit_state_elsewhere``: what the unit does, and only ways out that work.
 
     With a place the person chose, or a unit this installer wrote (which names a chosen place when it is
-    refused), the two ways that work: run ``recursiond upgrade`` again with ``XDG_STATE_HOME`` naming the
-    folder the unit names (unset where the unit names the default) to keep the state where it is, or
-    the daemon stopped, ``recursiond uninstall``, the state folder the unit names moved to the folder this
-    command would use,
-    then ``recursiond install`` to start there: the ledger moves with the stores, since a key with no ledger
-    is refused (``find_anchor``). A unit
-    placed by hand, while the default applies, is still told to move the state folder and take its line
-    out: that unit has no chosen place of this installer's in it."""
+    refused), the two ways that work: when the unit names one explicit comparable folder, run
+    ``recursiond upgrade`` again with ``XDG_STATE_HOME`` naming that folder (unset where the unit names
+    the default) to keep the state where it is; for indeterminate directives (``EnvironmentFile``,
+    ``PassEnvironment``, unreadable or unexpanded entries), make the effective ``XDG_STATE_HOME`` explicit
+    in the unit first. To start in the folder this command would use instead, disable and stop an enabled
+    unit before ``recursiond uninstall``, move the state folder the unit names (with the ledger in it) to
+    the folder this command would use, then run ``recursiond install``: the ledger moves with the stores,
+    since a key with no ledger is refused (``find_anchor``). A unit placed by hand, while the default
+    applies, is still told to move the state folder and take its line out: that unit has no chosen place
+    of this installer's in it."""
 
     said = (f"{paths.unit} {why}: the daemon it starts may keep its state (the revocation and breaker stores, the "
             f"run registry) there, and the unit `recursiond upgrade` writes puts it in {paths.state}. ")
@@ -573,12 +591,21 @@ def _elsewhere_detail(paths: Owned, data: bytes, why: str) -> str:
     if not ours and not paths.chosen:
         return said + (f"Stop the daemon, move that state folder to {paths.state}, take the line out of the unit, "
                        "then run `recursiond upgrade` again")
-    keep = "unset" if state_elsewhere(data, paths.home) is None else "set to the folder that unit names"
+    if _comparable_elsewhere(paths.home, why):
+        keep = "unset" if state_elsewhere(data, paths.home) is None else "set to the folder that unit names"
+        keep_sentence = f"To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME {keep}. "
+    else:
+        keep_sentence = (
+            "To keep the state where it is, set the effective XDG_STATE_HOME explicitly in the unit first "
+            "(removing any EnvironmentFile, PassEnvironment, or indeterminate directive for it), then run "
+            "`recursiond upgrade` again with XDG_STATE_HOME set to that folder. "
+        )
     now = f"set to {paths.state_home}" if paths.chosen else "unset"
-    start = ("run `recursiond uninstall`" if ours else
-             f"remove {paths.unit}, which `recursiond install` did not write")
-    return said + (f"To keep the state where it is, run `recursiond upgrade` again with XDG_STATE_HOME {keep}. "
-                   f"To start in {paths.state} instead, stop the daemon, {start}, move the state folder that unit "
+    start = (f"run `systemctl --user disable --now {UNIT_NAME}` (if enabled), then `recursiond uninstall`"
+             if ours else
+             f"stop the daemon, remove {paths.unit}, which `recursiond install` did not write")
+    return said + (f"{keep_sentence}"
+                   f"To start in {paths.state} instead, {start}, move the state folder that unit "
                    f"names (with the ledger in it) to {paths.state}, where nothing may be yet, then "
                    "run `recursiond install` with "
                    f"XDG_STATE_HOME {now}: the ledger moves with the stores, since a key with no ledger is refused")
@@ -588,7 +615,9 @@ def uninstall(roots: Roots) -> Plan:
     """Remove the unit this installer wrote. Refused while it is enabled, or if another wrote it. The unit
     is removed while the file read is still held open, after the path was checked to name it."""
 
-    paths = owned_paths(roots)
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    paths = owned_paths(Roots(home=roots.home))
     check_dirs(paths.home, paths.unit_dir)
     if os.path.lexists(paths.enabled):
         raise InstallRefused("unit_enabled", f"run `systemctl --user disable --now {UNIT_NAME}` first")
@@ -608,7 +637,9 @@ def uninstall(roots: Roots) -> Plan:
 def leftovers(roots: Roots) -> tuple[str, ...]:
     """The files ``uninstall`` removes that are present now: the unit. The stores stay (question 3)."""
 
-    paths = owned_paths(roots)
+    if type(roots) is not Roots:
+        raise InstallRefused("roots")
+    paths = owned_paths(Roots(home=roots.home))
     return tuple(path for path in (paths.unit,) if os.path.lexists(path))
 
 

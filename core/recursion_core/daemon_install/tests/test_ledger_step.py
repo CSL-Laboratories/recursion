@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 import tempfile
 import unittest
 
@@ -29,7 +30,7 @@ NEEDS_ANCHOR = "needs the anchor key, which recursiond install makes"
 
 
 @unittest.skipUnless(POSIX_PATHS, "the unit's interpreter path is not absolute on this host")
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only; on Windows install and upgrade refuse "
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only; off Linux install and upgrade refuse "
                      "platform_unsupported, tested in test_unit_surrogate.py")
 class LedgerStepTests(unittest.TestCase):
     def setUp(self) -> None:

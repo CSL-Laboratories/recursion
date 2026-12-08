@@ -261,8 +261,9 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(report["code"], "ok")
         self.assertRegex(report["generated_at"], _STAMP)
         self.assertEqual(report["record"], record)
-        self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(record)).st_mode), 0o700)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(record)).st_mode), 0o700)
         self.assertEqual(
             [row["id"] for row in report["sources"]],
             ["claude", "codex", "cursor", "git", "project"],
@@ -531,7 +532,8 @@ class ObserveTests(unittest.TestCase):
         report = json.loads(out.getvalue())
         self.assertEqual(report["code"], "ok")
         record = os.path.join(state, "recursion", "observe", "record.json")
-        self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
         _clean(out.getvalue())
         with open(record, encoding="ascii") as handle:
             _clean(handle.read())
@@ -757,10 +759,11 @@ class ObserveTests(unittest.TestCase):
         record = os.path.join(home, ".local", "state", "recursion", "observe", "record.json")
         self.assertTrue(os.path.isfile(record))
         self.assertFalse(os.path.islink(os.path.join(home, ".local")))
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local")).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local", "state")).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.dirname(record)).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local")).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local", "state")).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.dirname(record)).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
         report = json.loads(text)
         self.assertEqual(report["code"], "ok")
         self.assertEqual(report["record"], record)
@@ -809,7 +812,8 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(code, 0, "mkdir from the other caller was not tolerated")
         record = os.path.join(observe_dir, "record.json")
         self.assertTrue(os.path.isfile(record))
-        self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
         self.assertEqual(json.loads(out.getvalue())["code"], "ok")
 
     def test_a_writer_does_not_share_one_temp_name(self):
@@ -1391,6 +1395,112 @@ class ObserveWriteSafetyTests(unittest.TestCase):
             self.assertEqual(observe._write_flags(), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             self.assertEqual(observe._read_flags(), os.O_RDONLY)
 
+
+    def test_observe_write_dir_fd_pinning_works_when_lstat_not_in_supports_dir_fd(self):
+        if (
+            os.name != "posix"
+            or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_follow_symlinks", set())
+        ):
+            self.skipTest("dir_fd pinning requires POSIX O_DIRECTORY/O_NOFOLLOW and os.stat dir_fd support")
+        observe = _observe()
+        home, project, state = self._layout()
+        observe_dir = os.path.join(state, "recursion", "observe")
+        os.makedirs(observe_dir, mode=0o700, exist_ok=True)
+        os.chmod(observe_dir, 0o700)
+        decoy = os.path.join(os.path.dirname(state), "decoy")
+        os.mkdir(decoy, 0o700)
+        moved = os.path.join(state, "recursion", "observe.moved")
+
+        real_write_bytes = observe._write_bytes
+        real_lstat = os.lstat
+        swapped = []
+
+        def swap_before_write(*args, **kwargs):
+            if not swapped:
+                os.rename(observe_dir, moved)
+                os.symlink(decoy, observe_dir)
+                swapped.append(True)
+            return real_write_bytes(*args, **kwargs)
+
+        def forbid_lstat_dir_fd(path, *, dir_fd=None):
+            if dir_fd is not None:
+                raise NotImplementedError("os.lstat does not support dir_fd on CPython 3.12.10 macOS")
+            return real_lstat(path)
+
+        without_lstat = set(os.supports_dir_fd) - {os.lstat}
+        out = io.StringIO()
+        with (
+            mock.patch.object(os, "supports_dir_fd", without_lstat),
+            mock.patch.object(os, "lstat", side_effect=forbid_lstat_dir_fd),
+            mock.patch.object(observe, "_write_bytes", side_effect=swap_before_write),
+        ):
+            self.assertTrue(observe._supports_dir_fd())
+            code = observe.command(
+                out, home=home, project=project, state_home=state, runner=_login_ok,
+            )
+            moved_fd = os.open(moved, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                scratch = os.path.join(moved, "tmp-unlink-check")
+                with open(scratch, "wb") as handle:
+                    handle.write(b"ok")
+                observe._unlink_regular("tmp-unlink-check", dir_fd=moved_fd)
+                self.assertFalse(os.path.lexists(scratch))
+            finally:
+                os.close(moved_fd)
+
+        self.assertTrue(swapped, "swap hook did not run")
+        self.assertFalse(
+            os.path.exists(os.path.join(decoy, "record.json")),
+            "record.json was written into the symlinked decoy directory",
+        )
+        self.assertEqual(os.listdir(decoy), [], "decoy directory received temporary or record files")
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(os.path.islink(observe_dir))
+        pinned_record = os.path.join(moved, "record.json")
+        self.assertTrue(os.path.isfile(pinned_record))
+        self.assertEqual(stat.S_IMODE(real_lstat(pinned_record).st_mode), 0o600)
+        with open(pinned_record, encoding="ascii") as handle:
+            self.assertEqual(handle.read(), out.getvalue())
+
+    def test_record_mode_checks_succeed_on_simulated_windows_ntfs_modes(self):
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        class _NtfsStat:
+            def __init__(self, inner):
+                self._inner = inner
+                perm = 0o777 if stat.S_ISDIR(inner.st_mode) else 0o666
+                self.st_mode = stat.S_IFMT(inner.st_mode) | perm
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def ntfs_stat(path, *args, **kwargs):
+            return _NtfsStat(real_stat(path, *args, **kwargs))
+
+        def ntfs_lstat(path, *args, **kwargs):
+            return _NtfsStat(real_lstat(path, *args, **kwargs))
+
+        for method_name in (
+            "test_observe_is_the_subcommand_row_and_refuses_off_linux",
+            "test_a_home_without_local_or_xdg_state_home_gets_a_record",
+            "test_mkdir_tolerates_the_other_caller",
+        ):
+            with self.subTest(method=method_name):
+                case = ObserveTests(method_name)
+                with (
+                    mock.patch.object(os, "name", "nt"),
+                    mock.patch.object(os, "stat", side_effect=ntfs_stat),
+                    mock.patch.object(os, "lstat", side_effect=ntfs_lstat),
+                ):
+                    try:
+                        getattr(case, method_name)()
+                    finally:
+                        case.doCleanups()
 
 if __name__ == "__main__":
     unittest.main()

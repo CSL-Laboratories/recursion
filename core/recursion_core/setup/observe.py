@@ -509,12 +509,14 @@ def _supports_dir_fd() -> bool:
     if not (_extra_flag("O_DIRECTORY") and _extra_flag("O_NOFOLLOW")):
         return False
     supported = getattr(os, "supports_dir_fd", set())
+    follow_supported = getattr(os, "supports_follow_symlinks", set())
     return (
         os.open in supported
         and os.mkdir in supported
         and os.rename in supported
         and os.unlink in supported
-        and os.lstat in supported
+        and os.stat in supported
+        and os.stat in follow_supported
     )
 
 
@@ -657,7 +659,11 @@ def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
 
 def _is_link(target: str, *, dir_fd: int | None) -> bool:
     try:
-        info = os.lstat(target) if dir_fd is None else os.lstat(target, dir_fd=dir_fd)
+        info = (
+            os.lstat(target)
+            if dir_fd is None
+            else os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+        )
     except FileNotFoundError:
         return False
     return stat.S_ISLNK(info.st_mode)
@@ -665,7 +671,11 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
 
 def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
     try:
-        info = os.lstat(target) if dir_fd is None else os.lstat(target, dir_fd=dir_fd)
+        info = (
+            os.lstat(target)
+            if dir_fd is None
+            else os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+        )
     except FileNotFoundError:
         return
     if not stat.S_ISLNK(info.st_mode):

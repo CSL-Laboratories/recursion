@@ -187,6 +187,21 @@ class WalkedOpenTests(_Layout, unittest.TestCase):
         _root, home, settings = self._layout()
         self.assertTrue(_MARKER.encode() in self._read(settings, home), "a plain file was not read")
 
+    @unittest.skipUnless(
+        hasattr(os, "O_PATH") and hasattr(os, "geteuid"),
+        "O_PATH traversal applies on platforms with os.O_PATH",
+    )
+    def test_a_search_only_ancestor_directory_is_traversed_with_o_path(self):
+        if os.geteuid() == 0:
+            self.skipTest("mode 0100 read restriction does not apply to uid 0")
+        _root, home, settings = self._layout()
+        claude_dir = os.path.dirname(settings)
+        os.chmod(claude_dir, 0o100)
+        self.addCleanup(os.chmod, claude_dir, 0o700)
+        dir_flags, _file_flags = open_guard._walk_flags()
+        self.assertEqual(dir_flags & os.O_PATH, os.O_PATH)
+        self.assertTrue(_MARKER.encode() in self._read(settings, home), "search-only ancestor was rejected")
+
 
 class MissingNameTests(_Layout, unittest.TestCase):
     """Each name the walk needs, when missing, refuses before any open (read 533-c2e98377, P4)."""
@@ -200,9 +215,10 @@ class MissingNameTests(_Layout, unittest.TestCase):
     def _assert_refused_unopened(self, settings, home):
         _watch_opens()
         before = len(_OPENED)
-        self.assertEqual(self._refused(settings, home), "platform_unsupported")
+        with mock.patch.object(open_guard.os, "open", side_effect=AssertionError("os.open called")):
+            self.assertEqual(self._refused(settings, home), "platform_unsupported")
         opened = _names(_OPENED[before:])
-        self.assertFalse(any(name.endswith("settings.json") for name in opened), "the file was opened")
+        self.assertEqual(opened, [])
 
     def test_a_missing_directory_no_block_or_euid_name_refuses_before_any_open(self):
         _root, home, settings = self._layout()

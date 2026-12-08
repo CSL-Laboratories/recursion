@@ -1,18 +1,21 @@
 """The ``recursiond`` console script (distribution ``csl-recursion``). Standard library only.
 
     recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
+    recursiond provision                        unit, stores and the route homes' custody root
     recursiond doctor [--json]                  report this machine; no daemon is required
     recursiond observe [--json]                 local tool setup, owner-only record
     recursiond import --from codex|claude|cursor --dry-run
                                                 print a proposed config and write nothing
+    recursiond up                               start the user unit and print the GUI address
     recursiond serve [daemon options]           run the daemon in the foreground
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
-before anything else is imported; ``--help`` still prints. install, upgrade and uninstall print
-one JSON object. ``doctor --json`` prints one report; without ``--json`` it prints one line per
-check. ``observe`` prints one JSON object with or without ``--json``; secret values stay out.
-``import`` prints one JSON object and writes nothing.
-0 is ok, 1 a refusal or a report that has a fail, 2 a usage error.
+before anything else is imported; ``--help`` still prints. install, upgrade, uninstall and
+provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
+it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
+secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
+one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
+answer, 2 a usage error.
 
 ``serve`` checks the build before it imports anything of the daemon's: the daemon needs
 free-threaded CPython 3.14 (``build_not_free_threaded`` otherwise). It then replaces this process
@@ -36,8 +39,8 @@ DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _IMPORT_SOURCES = ("codex", "claude", "cursor")
 _DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
-                "install, upgrade and uninstall each print one JSON object. "
-                "doctor prints a report. observe prints one JSON object. "
+                "install, upgrade, uninstall and provision each print one JSON object. "
+                "doctor prints a report. observe and up each print one JSON object. "
                 "import prints a proposal and writes nothing.")
 
 
@@ -87,12 +90,24 @@ def _handle_import(args) -> int:
     )
 
 
+def _configure_plain(parser) -> None:
+    """A subcommand with no options. The table's shape stays (name, help, configure, handle)."""
+
+
+def _handle_provision(_args) -> int:
+    import recursion_core.control.commands.setup as setup_commands
+
+    return setup_commands.provision_command()
+
+
+def _handle_up(_args) -> int:
+    import recursion_core.setup.up as up
+
+    return up.command()
+
+
 # Later cogs append a row: (name, help, configure, handle). configure adds that command's options.
 # This is the one SUBCOMMANDS table. Doctor owns it; a later draft appends its row here.
-# The doctor-command draft adds this table too. It is not on the doctor-core base, so this
-# draft adds the minimal table. The two drafts conflict on this name. This row is observe.
-# A separate row from SUBCOMMANDS. import only prints a proposal; it writes nothing.
-# import's entry is in this same table, beside doctor and observe.
 SUBCOMMANDS = (
     ("doctor", "report what is ok, warn, fail or unknown on this machine",
      _configure_doctor, _handle_doctor),
@@ -100,6 +115,10 @@ SUBCOMMANDS = (
      _configure_observe, _handle_observe),
     ("import", "print a proposed Recursion config and write nothing",
      _configure_import, _handle_import),
+    ("provision", "create the stores, the route homes' custody root and the per-user unit",
+     _configure_plain, _handle_provision),
+    ("up", "start the per-user unit and print the GUI address when the socket answers",
+     _configure_plain, _handle_up),
 )
 
 

@@ -2,11 +2,14 @@
 
 The report is the object at ``methods.v1.json#/$defs/doctor_report``. A probe that raises,
 or that names a state outside ok, warn, fail and unknown, is reported unknown. Unknown is
-never turned into ok. Nothing in a run opens a path ``deny.py`` names.
+never turned into ok. Nothing in a run opens a path ``deny.py`` names. Checking a report against
+its schema resolves every reference from the schema files the repository ships: no URL is opened
+and no socket is made for it.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -16,6 +19,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+try:
+    import jsonschema  # hosted CI installs it; the free-threaded interpreter has none
+except ImportError:
+    jsonschema = None
 
 REPO = Path(__file__).resolve().parents[4]
 SCHEMA_DIR = REPO / "schemas" / "control" / "v1"
@@ -79,18 +87,29 @@ def _plain_report(report):
             raise AssertionError("mend field")
 
 
+def _registry():
+    """Every schema file under ``SCHEMA_DIR``, by its ``$id``. The registry has no retrieve function: a
+    reference to anything else is refused, and nothing is opened to resolve it."""
+
+    from referencing import Registry, Resource
+    from referencing.jsonschema import DRAFT202012
+
+    resources = []
+    for path in sorted(SCHEMA_DIR.glob("*.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if "$id" in doc:
+            resources.append((doc["$id"], Resource(contents=doc, specification=DRAFT202012)))
+    return Registry().with_resources(resources)
+
+
 def _validate(report):
     _plain_report(report)
-    try:
-        import jsonschema
-    except ImportError:
+    if jsonschema is None:
         return  # free-threaded 3.14 does not install jsonschema; the plain check above is what runs there
-    import warnings
     methods = json.loads(METHODS_PATH.read_text(encoding="utf-8"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        resolver = jsonschema.RefResolver(base_uri=METHODS_PATH.as_uri(), referrer=methods)
-        jsonschema.validate(instance=report, schema=methods["$defs"]["doctor_report"], resolver=resolver)
+    jsonschema.Draft202012Validator.check_schema(methods["$defs"]["doctor_report"])
+    root = {"$ref": f"{methods['$id']}#/$defs/doctor_report"}
+    jsonschema.Draft202012Validator(root, registry=_registry()).validate(report)
 
 
 def _body(state, detail, fix=None, subject=None):
@@ -209,13 +228,13 @@ class DoctorReportTests(unittest.TestCase):
 
         home = "/home/operator"
         paths = set(deny.denied_paths(home))
-        self.assertIn(os.path.join(home, ".claude", ".credentials.json"), paths)
+        self.assertIn(os.path.abspath(os.path.join(home, ".claude", ".credentials.json")), paths)
         for entry in ENGINE_STORE_ENTRIES:
             self.assertIn(os.path.abspath(os.path.join(home, entry)), paths, entry)
         for row in SIGNIN_STORES.values():
             store = row.get("store_path") or ""
             if store.startswith("~/"):
-                self.assertIn(os.path.join(home, store[2:]), paths, store)
+                self.assertIn(os.path.abspath(os.path.join(home, store[2:])), paths, store)
             elif store.startswith("unconfirmed"):
                 self.assertFalse(any(store in path for path in paths))
         self.assertTrue(deny.is_denied(os.path.join(home, ".pi", "agent", "auth.json"), home))
@@ -251,12 +270,148 @@ class DoctorReportTests(unittest.TestCase):
             with mock.patch.dict(os.environ, env, clear=False):
                 report = doctor.run(None)
             for raw in _OPENED[before:]:
+                if isinstance(raw, int):
+                    # A file descriptor names no path: the deny check refuses it by its type.
+                    with self.assertRaises(TypeError):
+                        deny.is_denied(raw, home)
+                    continue
                 self.assertFalse(deny.is_denied(raw, home), raw)
             self.assertNotIn(_CANARY, json.dumps(report))
             _validate(report)
             socket = _check(report, "daemon.socket")
             self.assertIn(socket["state"], ("fail", "unknown"))
             self.assertNotEqual(socket["state"], "ok")
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed: no schema reference is resolved here")
+    def test_checking_a_report_against_its_schema_opens_no_url_and_no_socket(self):
+        import recursion_core.setup.doctor as doctor
+
+        report = doctor.run(_fake())
+        error = None
+        with _no_opener() as calls:
+            try:
+                _validate(report)
+            except Exception as exc:  # reported below, after the calls
+                error = f"{type(exc).__name__}: {exc}"
+        self.assertEqual(calls, [])
+        self.assertIsNone(error)
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed: no schema reference is resolved here")
+    def test_a_reference_outside_the_shipped_schema_files_is_refused_and_opens_nothing(self):
+        import recursion_core.setup.doctor as doctor
+
+        report = doctor.run(_fake())
+        shipped = json.dumps("common.v1.json#/$defs/timestamp")
+        elsewhere = json.dumps("https://schemas.example.invalid/common.v1.json#/$defs/timestamp")
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for path in SCHEMA_DIR.glob("*.json"):
+                (folder / path.name).write_bytes(path.read_bytes())
+            text = json.dumps(json.loads((folder / "methods.v1.json").read_text(encoding="utf-8")))
+            self.assertIn(shipped, text)
+            (folder / "methods.v1.json").write_text(text.replace(shipped, elsewhere), encoding="utf-8")
+            moved = {"SCHEMA_DIR": folder, "METHODS_PATH": folder / "methods.v1.json"}
+            with mock.patch.dict(_validate.__globals__, moved), _no_opener() as calls:
+                with self.assertRaises(Exception) as refused:
+                    _validate(report)
+        self.assertEqual(calls, [])
+        self.assertIn("schemas.example.invalid", str(refused.exception))
+
+
+@contextlib.contextmanager
+def _no_opener():
+    """urllib's openers and the socket constructor, each replaced by a stand-in that records the call and raises."""
+
+    import socket
+    import urllib.request
+
+    calls = []
+
+    def refuse(kind):
+        def stand_in(*args, **kwargs):
+            calls.append((kind, [repr(arg)[:120] for arg in args[:2]]))
+            raise OSError(f"{kind} was called while a schema reference was resolved")
+        return stand_in
+
+    with mock.patch.object(urllib.request, "urlopen", refuse("urllib.request.urlopen")), \
+            mock.patch.object(urllib.request.OpenerDirector, "open", refuse("OpenerDirector.open")), \
+            mock.patch.object(socket, "socket", refuse("socket.socket")):
+        yield calls
+
+
+@contextlib.contextmanager
+def _interpreter(gil):
+    """Free-threaded CPython 3.14 by build, with ``sys._is_gil_enabled`` answering ``gil`` (None: absent)."""
+
+    import sysconfig
+
+    real = sysconfig.get_config_var
+    missing = object()
+    before = getattr(sys, "_is_gil_enabled", missing)
+
+    def config(name):
+        return 1 if name == "Py_GIL_DISABLED" else real(name)
+
+    with mock.patch.object(sys, "version_info", (3, 14, 0, "final", 0)), \
+            mock.patch.object(sysconfig, "get_config_var", config):
+        try:
+            if gil is None:
+                if hasattr(sys, "_is_gil_enabled"):
+                    del sys._is_gil_enabled
+            else:
+                sys._is_gil_enabled = lambda: gil
+            yield
+        finally:
+            if before is missing:
+                if hasattr(sys, "_is_gil_enabled"):
+                    del sys._is_gil_enabled
+            else:
+                sys._is_gil_enabled = before
+
+
+class InterpreterCheckTests(unittest.TestCase):
+    """The interpreter check asks what the daemon's ``require_free_threaded`` asks."""
+
+    def _probe(self, gil):
+        import recursion_core.setup.doctor as doctor
+
+        with _interpreter(gil):
+            return doctor._probe_interpreter()
+
+    def test_a_free_threaded_build_with_the_gil_off_is_ok(self):
+        body = self._probe(False)
+        self.assertEqual(body["state"], "ok")
+        self.assertIn("GIL off", body["detail"])
+
+    def test_a_free_threaded_build_with_the_gil_on_at_run_time_is_fail(self):
+        body = self._probe(True)
+        self.assertEqual(body["state"], "fail")
+        self.assertIn("GIL on at run time", body["detail"])
+        self.assertNotIn("GIL off", body["detail"])
+        self.assertNotIn("with the GIL", body["detail"])  # the words for a build that has the GIL
+        self.assertIn("-X gil=0", body["fix"])
+        self.assertIn("PYTHON_GIL=0", body["fix"])
+
+    def test_an_interpreter_that_cannot_say_its_gil_state_is_fail(self):
+        body = self._probe(None)
+        self.assertEqual(body["state"], "fail")
+        self.assertNotIn("GIL off", body["detail"])
+
+    def test_the_check_is_ok_exactly_when_the_daemon_would_start(self):
+        import recursion_core.daemon as daemon
+        import recursion_core.setup.doctor as doctor
+
+        for gil in (False, True, None):
+            with self.subTest(gil=gil), _interpreter(gil):
+                body = doctor._probe_interpreter()
+                try:
+                    daemon.require_free_threaded()
+                except RuntimeError:
+                    starts = False
+                else:
+                    starts = True
+            self.assertIn(body["state"], ("ok", "fail"))
+            self.assertEqual(body["state"] == "ok", starts, (gil, body))
 
 
 if __name__ == "__main__":

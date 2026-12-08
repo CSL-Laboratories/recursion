@@ -19,6 +19,7 @@ import stat
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -261,8 +262,9 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(report["code"], "ok")
         self.assertRegex(report["generated_at"], _STAMP)
         self.assertEqual(report["record"], record)
-        self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(record)).st_mode), 0o700)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(record)).st_mode), 0o700)
         self.assertEqual(
             [row["id"] for row in report["sources"]],
             ["claude", "codex", "cursor", "git", "project"],
@@ -531,7 +533,8 @@ class ObserveTests(unittest.TestCase):
         report = json.loads(out.getvalue())
         self.assertEqual(report["code"], "ok")
         record = os.path.join(state, "recursion", "observe", "record.json")
-        self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.stat(record).st_mode), 0o600)
         _clean(out.getvalue())
         with open(record, encoding="ascii") as handle:
             _clean(handle.read())
@@ -757,10 +760,11 @@ class ObserveTests(unittest.TestCase):
         record = os.path.join(home, ".local", "state", "recursion", "observe", "record.json")
         self.assertTrue(os.path.isfile(record))
         self.assertFalse(os.path.islink(os.path.join(home, ".local")))
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local")).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local", "state")).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(os.path.dirname(record)).st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local")).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(home, ".local", "state")).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.dirname(record)).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
         report = json.loads(text)
         self.assertEqual(report["code"], "ok")
         self.assertEqual(report["record"], record)
@@ -809,7 +813,8 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(code, 0, "mkdir from the other caller was not tolerated")
         record = os.path.join(observe_dir, "record.json")
         self.assertTrue(os.path.isfile(record))
-        self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(record).st_mode), 0o600)
         self.assertEqual(json.loads(out.getvalue())["code"], "ok")
 
     def test_a_writer_does_not_share_one_temp_name(self):
@@ -928,6 +933,91 @@ class ObserveTests(unittest.TestCase):
         xdg_row = _by_path(json.loads(text), xdg_path)
         self.assertIs(xdg_row["allow"]["user_name_present"], True)
         self.assertIs(xdg_row["allow"]["user_email_present"], True)
+
+    def test_a_symlinked_ancestor_above_home_writes_record_while_symlinks_below_refuse(self):
+        root = tempfile.TemporaryDirectory(prefix="observe-ancestor-")
+        self.addCleanup(root.cleanup)
+        real_parent = os.path.join(root.name, "var", "home")
+        os.makedirs(real_parent, mode=0o700)
+        link_parent = os.path.join(root.name, "home")
+        try:
+            os.symlink(real_parent, link_parent)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("creating a symlink requires privilege on Windows (WinError 1314)")
+        home = os.path.join(link_parent, "alice")
+        project = os.path.join(link_parent, "project")
+        os.mkdir(home, 0o700)
+        os.mkdir(project, 0o700)
+
+        # (1) Default state_home under home succeeds even when an ancestor above home is a symlink.
+        out = io.StringIO()
+        code = _observe().command(
+            out, home=home, project=project, state_home=None, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code, 0, out.getvalue())
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["code"], "ok")
+        record = os.path.join(home, ".local", "state", "recursion", "observe", "record.json")
+        self.assertEqual(report["record"], record)
+        self.assertTrue(os.path.isfile(record))
+
+        # (2) Explicit state_home beneath the symlinked ancestor also succeeds.
+        explicit_state = os.path.join(link_parent, "explicit-state")
+        os.mkdir(explicit_state, 0o700)
+        out2 = io.StringIO()
+        code2 = _observe().command(
+            out2, home=home, project=project, state_home=explicit_state, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code2, 0, out2.getvalue())
+        self.assertEqual(json.loads(out2.getvalue())["code"], "ok")
+
+        # (3) A symlink placed below home (.local) still refuses and writes nothing.
+        home2 = os.path.join(link_parent, "bob")
+        outside = os.path.join(root.name, "outside")
+        os.mkdir(home2, 0o700)
+        os.mkdir(outside, 0o700)
+        os.symlink(outside, os.path.join(home2, ".local"))
+        out3 = io.StringIO()
+        code3 = _observe().command(
+            out3, home=home2, project=project, state_home=None, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code3, 1)
+        self.assertEqual(json.loads(out3.getvalue())["code"], "filesystem_error")
+        self.assertFalse(os.path.exists(os.path.join(outside, "state")))
+
+        # (4) A symlink directly at explicit state_home still refuses and writes nothing.
+        linked_state = os.path.join(link_parent, "linked-state")
+        os.symlink(outside, linked_state)
+        out4 = io.StringIO()
+        code4 = _observe().command(
+            out4, home=home, project=project, state_home=linked_state, runner=_login_ok, environ={},
+        )
+        self.assertEqual(code4, 1)
+        self.assertEqual(json.loads(out4.getvalue())["code"], "filesystem_error")
+        self.assertFalse(os.path.exists(os.path.join(outside, "recursion")))
+
+    def test_git_section_handles_escaped_quotes_and_backslashes_in_subsections(self):
+        observe = _observe()
+        self.assertEqual(observe._git_section('[remote "a\\"b"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\\\"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\\\]b"]'), "remote")
+        self.assertEqual(observe._git_section('[remote "a\\"b"] # trailing ]'), "remote")
+        self.assertIsNone(observe._git_section('[remote "unterminated\\"]'))
+
+        for header in ('[remote "a\\"b"]', '[remote "a\\\\"]'):
+            with self.subTest(header=header):
+                raw = (
+                    "[user]\n"
+                    "\temail = a@example.org\n"
+                    f"{header}\n"
+                    "\tname = remote-only\n"
+                ).encode("utf-8")
+                self.assertEqual(
+                    observe._allow_git(raw),
+                    {"user_email_present": True, "user_name_present": False},
+                )
 
 
 def _fake_key(prefix):
@@ -1221,6 +1311,343 @@ class RefusalWordTests(unittest.TestCase):
                 self.assertEqual(self._detail(mode), word)
         self.assertEqual(self._detail(0o600, euid=os.geteuid() + 1), "not_owner")
 
+
+class ObserveWriteSafetyTests(unittest.TestCase):
+    """Pin observe record writes to the opened dir_fd and guard O_CLOEXEC on Windows."""
+
+    _layout = ObserveTests._layout
+
+    def test_observe_write_is_pinned_to_opened_dir_fd_against_symlink_swap(self):
+        if (
+            os.name != "posix"
+            or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+        ):
+            self.skipTest("dir_fd pinning requires POSIX O_DIRECTORY/O_NOFOLLOW and supports_dir_fd")
+        observe = _observe()
+        home, project, state = self._layout()
+        observe_dir = os.path.join(state, "recursion", "observe")
+        os.makedirs(observe_dir, mode=0o700, exist_ok=True)
+        os.chmod(observe_dir, 0o700)
+        decoy = os.path.join(os.path.dirname(state), "decoy")
+        os.mkdir(decoy, 0o700)
+        moved = os.path.join(state, "recursion", "observe.moved")
+
+        real_write_bytes = observe._write_bytes
+        swapped = []
+
+        def swap_before_write(*args, **kwargs):
+            if not swapped:
+                os.rename(observe_dir, moved)
+                os.symlink(decoy, observe_dir)
+                swapped.append(True)
+            return real_write_bytes(*args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(observe, "_write_bytes", side_effect=swap_before_write):
+            code = observe.command(
+                out, home=home, project=project, state_home=state, runner=_login_ok,
+            )
+
+        self.assertTrue(swapped, "swap hook did not run")
+        self.assertFalse(
+            os.path.exists(os.path.join(decoy, "record.json")),
+            "record.json was written into the symlinked decoy directory",
+        )
+        self.assertEqual(os.listdir(decoy), [], "decoy directory received temporary or record files")
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(os.path.islink(observe_dir))
+        pinned_record = os.path.join(moved, "record.json")
+        self.assertTrue(os.path.isfile(pinned_record))
+        self.assertEqual(stat.S_IMODE(os.lstat(pinned_record).st_mode), 0o600)
+        with open(pinned_record, encoding="ascii") as handle:
+            self.assertEqual(handle.read(), out.getvalue())
+
+    def test_write_and_read_flags_succeed_when_o_cloexec_is_absent_like_windows(self):
+        import types
+
+        observe = _observe()
+        win_os = types.SimpleNamespace(
+            O_WRONLY=os.O_WRONLY,
+            O_CREAT=os.O_CREAT,
+            O_EXCL=os.O_EXCL,
+            O_RDONLY=os.O_RDONLY,
+            O_NOINHERIT=0x80,
+            O_BINARY=0x8000,
+        )
+        with mock.patch.object(observe, "os", win_os):
+            self.assertEqual(
+                observe._write_flags(),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | 0x80 | 0x8000,
+            )
+            self.assertEqual(
+                observe._read_flags(),
+                os.O_RDONLY | 0x80 | 0x8000,
+            )
+
+        bare_os = types.SimpleNamespace(
+            O_WRONLY=os.O_WRONLY,
+            O_CREAT=os.O_CREAT,
+            O_EXCL=os.O_EXCL,
+            O_RDONLY=os.O_RDONLY,
+        )
+        with mock.patch.object(observe, "os", bare_os):
+            self.assertEqual(observe._write_flags(), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            self.assertEqual(observe._read_flags(), os.O_RDONLY)
+
+
+    def test_observe_write_dir_fd_pinning_works_when_lstat_not_in_supports_dir_fd(self):
+        if (
+            os.name != "posix"
+            or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_dir_fd", set())
+            or os.stat not in getattr(os, "supports_follow_symlinks", set())
+        ):
+            self.skipTest("dir_fd pinning requires POSIX O_DIRECTORY/O_NOFOLLOW and os.stat dir_fd support")
+        observe = _observe()
+        home, project, state = self._layout()
+        observe_dir = os.path.join(state, "recursion", "observe")
+        os.makedirs(observe_dir, mode=0o700, exist_ok=True)
+        os.chmod(observe_dir, 0o700)
+        decoy = os.path.join(os.path.dirname(state), "decoy")
+        os.mkdir(decoy, 0o700)
+        moved = os.path.join(state, "recursion", "observe.moved")
+
+        real_write_bytes = observe._write_bytes
+        real_lstat = os.lstat
+        swapped = []
+
+        def swap_before_write(*args, **kwargs):
+            if not swapped:
+                os.rename(observe_dir, moved)
+                os.symlink(decoy, observe_dir)
+                swapped.append(True)
+            return real_write_bytes(*args, **kwargs)
+
+        def forbid_lstat_dir_fd(path, *, dir_fd=None):
+            if dir_fd is not None:
+                raise NotImplementedError("os.lstat does not support dir_fd on CPython 3.12.10 macOS")
+            return real_lstat(path)
+
+        without_lstat = set(os.supports_dir_fd) - {os.lstat}
+        out = io.StringIO()
+        with (
+            mock.patch.object(os, "supports_dir_fd", without_lstat),
+            mock.patch.object(os, "lstat", side_effect=forbid_lstat_dir_fd),
+            mock.patch.object(observe, "_write_bytes", side_effect=swap_before_write),
+        ):
+            self.assertTrue(observe._supports_dir_fd())
+            code = observe.command(
+                out, home=home, project=project, state_home=state, runner=_login_ok,
+            )
+            moved_fd = os.open(moved, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                scratch = os.path.join(moved, "tmp-unlink-check")
+                with open(scratch, "wb") as handle:
+                    handle.write(b"ok")
+                observe._unlink_regular("tmp-unlink-check", dir_fd=moved_fd)
+                self.assertFalse(os.path.lexists(scratch))
+            finally:
+                os.close(moved_fd)
+
+        self.assertTrue(swapped, "swap hook did not run")
+        self.assertFalse(
+            os.path.exists(os.path.join(decoy, "record.json")),
+            "record.json was written into the symlinked decoy directory",
+        )
+        self.assertEqual(os.listdir(decoy), [], "decoy directory received temporary or record files")
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(os.path.islink(observe_dir))
+        pinned_record = os.path.join(moved, "record.json")
+        self.assertTrue(os.path.isfile(pinned_record))
+        self.assertEqual(stat.S_IMODE(real_lstat(pinned_record).st_mode), 0o600)
+        with open(pinned_record, encoding="ascii") as handle:
+            self.assertEqual(handle.read(), out.getvalue())
+
+    def test_record_mode_checks_succeed_on_simulated_windows_ntfs_modes(self):
+        real_stat = os.stat
+        real_lstat = os.lstat
+
+        class _NtfsStat:
+            def __init__(self, inner):
+                self._inner = inner
+                perm = 0o777 if stat.S_ISDIR(inner.st_mode) else 0o666
+                self.st_mode = stat.S_IFMT(inner.st_mode) | perm
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        def ntfs_stat(path, *args, **kwargs):
+            return _NtfsStat(real_stat(path, *args, **kwargs))
+
+        def ntfs_lstat(path, *args, **kwargs):
+            return _NtfsStat(real_lstat(path, *args, **kwargs))
+
+        for method_name in (
+            "test_observe_is_the_subcommand_row_and_refuses_off_linux",
+            "test_a_home_without_local_or_xdg_state_home_gets_a_record",
+            "test_mkdir_tolerates_the_other_caller",
+        ):
+            with self.subTest(method=method_name):
+                case = ObserveTests(method_name)
+                with (
+                    mock.patch.object(os, "name", "nt"),
+                    mock.patch.object(os, "stat", side_effect=ntfs_stat),
+                    mock.patch.object(os, "lstat", side_effect=ntfs_lstat),
+                ):
+                    try:
+                        getattr(case, method_name)()
+                    finally:
+                        case.doCleanups()
+
+
+def _sharing_error(message, path, winerror):
+    """A PermissionError as Windows raises it; ``winerror`` is set by hand off Windows."""
+
+    exc = PermissionError(errno.EACCES, message, path)
+    if winerror is not None:
+        exc.winerror = winerror
+    return exc
+
+
+class NtSharingRetryTests(unittest.TestCase):
+    """Replace, chmod and read of the record retry only a Windows sharing refusal."""
+
+    def _folder(self):
+        holder = tempfile.TemporaryDirectory(prefix="observe-nt-share-")
+        self.addCleanup(holder.cleanup)
+        return holder.name
+
+    def test_write_and_read_retry_transient_windows_sharing_errors(self):
+        observe = _observe()
+        folder = self._folder()
+        path = os.path.join(folder, "record.json")
+        blob = b'{"code": "ok"}\n'
+        real_replace, real_open, real_chmod = os.replace, os.open, os.chmod
+        refusals = {
+            "replace": [
+                _sharing_error("sharing", path, 32),
+                _sharing_error("sharing", path, 32),
+                _sharing_error("denied", path, 5),
+            ],
+            "open": [_sharing_error("sharing", path, 32), _sharing_error("sharing", path, 32)],
+            "chmod": [_sharing_error("sharing", path, 32)],
+        }
+        calls = {"replace": 0, "open": 0, "chmod": 0}
+
+        def flaky_replace(src, dst, *args, **kwargs):
+            if dst == path:
+                calls["replace"] += 1
+                if refusals["replace"]:
+                    raise refusals["replace"].pop(0)
+            return real_replace(src, dst, *args, **kwargs)
+
+        def flaky_open(target, flags, *args, **kwargs):
+            if target == path:
+                calls["open"] += 1
+                if refusals["open"]:
+                    raise refusals["open"].pop(0)
+            return real_open(target, flags, *args, **kwargs)
+
+        def flaky_chmod(target, mode, *args, **kwargs):
+            if target == path:
+                calls["chmod"] += 1
+                if refusals["chmod"]:
+                    raise refusals["chmod"].pop(0)
+            return real_chmod(target, mode, *args, **kwargs)
+
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(os, "replace", side_effect=flaky_replace),
+            mock.patch.object(os, "open", side_effect=flaky_open),
+            mock.patch.object(os, "chmod", side_effect=flaky_chmod),
+            mock.patch.object(time, "sleep") as slept,
+        ):
+            observe._write_bytes(path, blob, dir_fd=None)
+            text = observe._read_record(path, dir_fd=None)
+        self.assertEqual(calls, {"replace": 4, "open": 3, "chmod": 2})
+        self.assertEqual(slept.call_count, 6)
+        self.assertEqual(text, blob.decode("ascii"))
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), blob)
+        self.assertEqual(sorted(os.listdir(folder)), ["record.json"])
+
+        if not hasattr(os, "symlink"):
+            return
+        with self.subTest("a link put in place during the retry is refused, not followed"):
+            decoy = os.path.join(folder, "decoy.json")
+            with open(decoy, "wb") as handle:
+                handle.write(b"decoy\n")
+            os.unlink(path)
+            swapped = []
+
+            def swap_then_refuse(src, dst, *args, **kwargs):
+                if dst == path and not swapped:
+                    swapped.append(dst)
+                    os.symlink(decoy, path)
+                    raise _sharing_error("sharing", path, 32)
+                return real_replace(src, dst, *args, **kwargs)
+
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(os, "replace", side_effect=swap_then_refuse),
+                mock.patch.object(time, "sleep"),
+            ):
+                with self.assertRaises(OSError) as caught:
+                    observe._write_bytes(path, blob, dir_fd=None)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+            self.assertTrue(os.path.islink(path))
+            with open(decoy, "rb") as handle:
+                self.assertEqual(handle.read(), b"decoy\n")
+            self.assertEqual(sorted(os.listdir(folder)), ["decoy.json", "record.json"])
+
+    def test_non_sharing_permission_error_is_not_retried(self):
+        observe = _observe()
+        real_replace, real_open = os.replace, os.open
+        for name, winerror in (("posix", None), ("nt", None), ("nt", 19)):
+            with self.subTest(os_name=name, winerror=winerror):
+                folder = self._folder()
+                path = os.path.join(folder, "record.json")
+                calls = {"replace": 0, "open": 0}
+
+                def refuse_replace(src, dst, *args, **kwargs):
+                    if dst == path:
+                        calls["replace"] += 1
+                        raise _sharing_error("denied", path, winerror)
+                    return real_replace(src, dst, *args, **kwargs)
+
+                with (
+                    mock.patch.object(os, "name", name),
+                    mock.patch.object(os, "replace", side_effect=refuse_replace),
+                    mock.patch.object(time, "sleep") as slept,
+                ):
+                    with self.assertRaises(PermissionError):
+                        observe._write_bytes(path, b"x\n", dir_fd=None)
+                self.assertEqual(calls["replace"], 1)
+                self.assertEqual(slept.call_count, 0)
+                self.assertEqual(os.listdir(folder), [])
+
+                with open(path, "wb") as handle:
+                    handle.write(b"x\n")
+
+                def refuse_open(target, flags, *args, **kwargs):
+                    if target == path:
+                        calls["open"] += 1
+                        raise _sharing_error("denied", path, winerror)
+                    return real_open(target, flags, *args, **kwargs)
+
+                with (
+                    mock.patch.object(os, "name", name),
+                    mock.patch.object(os, "open", side_effect=refuse_open),
+                    mock.patch.object(time, "sleep") as slept,
+                ):
+                    with self.assertRaises(PermissionError):
+                        observe._read_record(path, dir_fd=None)
+                self.assertEqual(calls["open"], 1)
+                self.assertEqual(slept.call_count, 0)
 
 if __name__ == "__main__":
     unittest.main()

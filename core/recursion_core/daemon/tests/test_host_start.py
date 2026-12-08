@@ -330,6 +330,12 @@ class _Folder(unittest.TestCase):
         self.state.mkdir(mode=0o700)
         os.chmod(self.tmp, 0o700)
 
+    def _require_real_wall(self):
+        from recursion_core.plugin_host.tests.test_wall_linux import _why_not_here
+        why = _why_not_here()
+        if why is not None:
+            self.skipTest(why)
+
     def child(self, argv, *, env, stdin=b''):
         """Run one host as a child of this test, in an empty folder of its own; its status and its frames."""
         work = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -357,6 +363,7 @@ class TheHostStartedAsTheDaemonStartsIt(_Folder):
         return units
 
     def test_a_host_greets_through_its_one_restart_and_runs_the_core_of_the_folder_it_was_handed(self):
+        self._require_real_wall()
         manager = ProcessManager(self, self.env)
         units = self.units(manager, core_folder=self.core_folder)
         units.start('stand.in', *package(WHERE))
@@ -542,6 +549,7 @@ class TheHostsOwnRestart(_Folder):
                 self.assertTrue(frames[1]['detail'].endswith(repr(str(bad_folder))), frames)
 
     def test_a_channel_left_close_on_exec_survives_the_restart(self):
+        self._require_real_wall()
         # The starter leaves descriptors 0 and 1 close-on-exec; the environment is not clean, so the host restarts.
         wrap = ('import os, sys\nsys.path.insert(0, sys.argv[1])\nos.set_inheritable(0, False)\n'
                 'os.set_inheritable(1, False)\nfrom recursion_core.plugin_host import main\nmain()\n')
@@ -577,6 +585,7 @@ class TheHostsOwnRestart(_Folder):
         self.assertEqual(json.loads(done.stdout), {'alive': False})
 
     def test_restarted_start_code_host_ends_on_eof_with_non_daemon_thread(self):
+        self._require_real_wall()
         work = Path(tempfile.mkdtemp(dir=self.tmp))
         stdin = b''.join(hc.encode(message) for message in (
             dict(HELLO, gil_check='off'),
@@ -605,6 +614,28 @@ class TheHostsOwnRestart(_Folder):
         self.assertIsInstance(frames[0].get('wall'), dict, frames)
         self.assertIs(frames[0]['wall'].get('proven'), True, frames)
         self.assertEqual(frames[1], {'type': 'result', 'id': 7, 'value': {'threads': 2}})
+
+    def test_restart_load_tests_skip_when_real_wall_is_unavailable(self):
+        from recursion_core.plugin_host.tests import test_wall_linux
+        reason = 'no landlock here'
+        cases = (
+            self.test_a_channel_left_close_on_exec_survives_the_restart,
+            self.test_restarted_start_code_host_ends_on_eof_with_non_daemon_thread,
+            TheHostStartedAsTheDaemonStartsIt(
+                'test_a_host_greets_through_its_one_restart_and_runs_the_core_of_the_folder_it_was_handed'
+            ).test_a_host_greets_through_its_one_restart_and_runs_the_core_of_the_folder_it_was_handed,
+            ARealExtensionInAHostStartedAsTheDaemonStartsIt(
+                'test_a_call_that_imports_it_is_refused_for_the_lock_and_no_further_work_runs'
+            ).test_a_call_that_imports_it_is_refused_for_the_lock_and_no_further_work_runs,
+        )
+        with unittest.mock.patch.object(test_wall_linux, '_why_not_here', return_value=reason), \
+                unittest.mock.patch.object(subprocess, 'Popen', side_effect=AssertionError('should skip before spawning')), \
+                unittest.mock.patch.object(subprocess, 'run', side_effect=AssertionError('should skip before spawning')):
+            for call in cases:
+                with self.subTest(test=call.__name__):
+                    with self.assertRaises(unittest.SkipTest) as caught:
+                        call()
+                    self.assertEqual(str(caught.exception), reason)
 
 
 @unittest.skipUnless(LINUX, 'the asynchronous flag and the wall are Linux only')
@@ -953,6 +984,7 @@ class ARealExtensionInAHostStartedAsTheDaemonStartsIt(_Folder):
         self.core_folder = copy_core(self.tmp / 'lib')
 
     def test_a_call_that_imports_it_is_refused_for_the_lock_and_no_further_work_runs(self):
+        self._require_real_wall()
         home = self.tmp / 'home'
         home.mkdir()
         manager = ProcessManager(self, {'PATH': '/usr/bin:/bin', 'HOME': str(home)})

@@ -119,7 +119,7 @@ def _route(method, target, peer, pages, posts, files, extra=None):
     path = parts.path
     if extra and path in extra and method in ('GET', 'HEAD'):
         return extra[path](peer)
-    reads = path in pages or path in files
+    reads = path in pages or path in files or bool(extra and path in extra)
     allowed = [m for m, ok in (('GET', reads), ('HEAD', reads), ('POST', path in posts)) if ok]
     if not allowed:
         return Reply(404, TEXT, b'There is no such page on this test site.\n')

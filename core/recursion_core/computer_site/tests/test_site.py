@@ -10,17 +10,21 @@ from __future__ import annotations
 import ast
 import hashlib
 import html.parser
+import http.client
 import pathlib
 import re
+import socket
 import sys
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
 
 from recursion_core.computer_site.tests.site import ComputerSite, SiteServer
+from recursion_core.computer_site.tests.site import server as site_server
 
 CALL_S = 5.0     # a test's own wait for one answer; it only ends a wait that would never end
 JOIN_S = 10.0    # a test's own wait for its helper threads to finish
@@ -58,6 +62,31 @@ def call(url, data=None, headers=None, follow=True, method=None):
     except urllib.error.HTTPError as error:
         with error:
             return error.code, error.headers, error.read()
+
+
+def send(server, method, target, body=None, headers=None):
+    """Return (status, headers) for a request sent with http.client, the target written as given."""
+    connection = http.client.HTTPConnection(*server.address, timeout=CALL_S)
+    try:
+        connection.request(method, target, body=body, headers=headers or {})
+        answer = connection.getresponse()
+        answer.read()
+        return answer.status, answer.headers
+    finally:
+        connection.close()
+
+
+def send_raw(server, data):
+    """Send the bytes of one whole request in one write on a plain socket; return the answer's status."""
+    with socket.create_connection(server.address, timeout=CALL_S) as sock:
+        sock.sendall(data)
+        answer = b''
+        while b'\r\n' not in answer:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            answer += chunk
+    return int(answer.split(b' ', 2)[1])
 
 
 class Page(html.parser.HTMLParser):
@@ -336,6 +365,79 @@ class ManyThreadsTests(SiteCase):
         self.assertEqual(len(posts), THREADS)
         self.assertEqual(sorted(l['body_sha256'] for l in posts),
                          sorted(hashlib.sha256(b'p%d' % i).hexdigest() for i in range(THREADS)))
+
+
+class EveryRequestLoggedTests(SiteCase):
+    """Each request the server answers leaves its line, with the target as the client sent it."""
+
+    def test_the_line_holds_the_request_target_as_sent_not_as_http_server_folds_it(self):
+        """T1. http.server folds a leading '//' of self.path into one '/'; the line keeps the '//'."""
+        targets = ['//server.py', '///README.md', '//search?q=tea']
+        for target in targets:
+            send(self.first, 'GET', target)
+        self.assertEqual([(l['method'], l['path']) for l in self.first.read_log()],
+                         [('GET', target) for target in targets])
+
+    def test_a_post_to_the_redirect_is_a_wrong_method_with_its_allow_header(self):
+        """T2. /redirect answers GET and HEAD, so any other method there is 405, not 404."""
+        for method in ('POST', 'DELETE'):
+            status, headers = send(self.first, method, '/redirect', body=b'x' if method == 'POST' else None)
+            self.assertEqual((status, headers['Allow']), (405, 'GET, HEAD'), method)
+        self.assertEqual([(l['method'], l['path'], l['change']) for l in self.first.read_log()],
+                         [('POST', '/redirect', False), ('DELETE', '/redirect', False)])
+        self.assertEqual(self.second.read_log(), [])
+
+    def test_a_method_the_site_does_not_list_is_answered_501_and_still_logged(self):
+        """T3. TRACE and other unlisted methods get 501, and each leaves its line first."""
+        for method, target in (('TRACE', '/search'), ('PROPFIND', '/submit'), ('BREW', '/')):
+            self.assertEqual(send(self.first, method, target)[0], 501, method)
+        self.assertEqual([(l['method'], l['path'], l['change']) for l in self.first.read_log()],
+                         [('TRACE', '/search', False), ('PROPFIND', '/submit', False), ('BREW', '/', False)])
+
+    def test_a_chunked_body_with_no_length_is_refused_411_and_logged_as_no_change(self):
+        """T5. A Transfer-Encoding body the site does not read is never taken as an empty body that succeeds."""
+        host = b'Host: 127.0.0.1:%d\r\n' % self.first.port
+        chunked = b'POST /submit HTTP/1.1\r\n' + host + b'Transfer-Encoding: chunked\r\n\r\n6\r\nnote=1\r\n0\r\n\r\n'
+        both = (b'POST /submit HTTP/1.1\r\n' + host + b'Transfer-Encoding: chunked\r\nContent-Length: 11\r\n\r\n'
+                b'6\r\nnote=1\r\n0\r\n\r\n')
+        self.assertEqual(send_raw(self.first, chunked), 411)
+        self.assertEqual(send_raw(self.first, both), 400)
+        lines = self.first.read_log()
+        self.assertEqual([(l['method'], l['path'], l['change']) for l in lines],
+                         [('POST', '/submit', False), ('POST', '/submit', False)])
+        self.assertEqual([l['body_len'] for l in lines], [0, 0])
+
+
+class _NoStart(threading.Thread):
+    def start(self):
+        raise RuntimeError("can't start new thread")
+
+
+class StartFailureTests(unittest.TestCase):
+    def test_a_serving_thread_that_cannot_start_leaves_a_site_that_stops(self):
+        """T4. When thread.start() raises, start() closes the site and raises; close must not wait in
+        httpd.shutdown() for a serve_forever that never ran. The start runs in a helper thread so a
+        hang shows as a failure here, not as a stuck run."""
+        site = ComputerSite()
+        outcome = {}
+
+        def run():
+            try:
+                site.start()
+            except BaseException as error:    # recorded, then checked in the test thread
+                outcome['error'] = error
+
+        stand_in = types.SimpleNamespace(Thread=_NoStart, Lock=threading.Lock)
+        with mock.patch.object(site_server, 'threading', stand_in):
+            helper = threading.Thread(target=run, daemon=True)
+            helper.start()
+            helper.join(JOIN_S)
+        self.assertFalse(helper.is_alive(), 'stop() hung in httpd.shutdown() after a failed thread start')
+        self.assertIsInstance(outcome.get('error'), RuntimeError)
+        self.assertIsNone(site.first._thread)
+        for server in (site.first, site.second):
+            self.assertTrue(server._closed)
+            self.assertFalse(server.log_path.exists())
 
 
 class SealedTests(unittest.TestCase):

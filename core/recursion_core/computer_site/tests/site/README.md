@@ -48,7 +48,9 @@ finally:
 - Second server: `/` and `/landing` (a static page), `/pixel.gif` (one pixel), `/ping` (answers a GET or
   a POST with `ok`).
 
-A path the site does not know answers 404 and a method a page does not answer gets 405; both are
+A path the site does not know answers 404, a method a page does not answer gets 405 with an `Allow`
+header, a method outside the seven the site lists gets 501, and a body sent with `Transfer-Encoding`
+gets 411 (no `Content-Length`) or 400 (both sent), since the site reads no transfer coding. Each is
 logged like any other request.
 
 ## Test values

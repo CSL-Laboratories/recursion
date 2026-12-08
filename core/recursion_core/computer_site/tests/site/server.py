@@ -36,21 +36,44 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         """Nothing goes to stderr: the server's own log is the one record."""
 
+    def __getattr__(self, name):
+        """A method outside METHODS is served too, so it is logged. http.server answers a method that has
+        no do_ handler with 501 itself, before any line could be written; _serve answers it 501 instead."""
+        if name.startswith('do_'):
+            return self._serve
+        raise AttributeError(name)
+
+    def _target(self):
+        """The request target as the client sent it, read from the raw request line. http.server folds a
+        leading '//' of self.path into one '/', and the log keeps what was sent."""
+        words = str(self.raw_requestline, 'iso-8859-1').rstrip('\r\n').split()
+        return words[1] if len(words) >= 2 else self.path
+
     def _serve(self):
         owner = self.server.owner
+        body = b''
         declared = self.headers.get('Content-Length')
-        try:
-            length = int(declared) if declared else 0
-        except ValueError:
-            length = -1
-        body = self.rfile.read(min(length, owner.body_cap)) if length > 0 else b''
-        if length < 0:
-            reply = pages.Reply(400, pages.TEXT, b'The Content-Length header is not a number.\n')
-        elif length > owner.body_cap:
-            reply = pages.Reply(413, pages.TEXT, b'The request body is larger than this test site reads.\n')
+        if self.command not in METHODS:
+            reply = pages.Reply(501, pages.TEXT, b'This test site does not answer that method.\n')
+        elif 'Transfer-Encoding' in self.headers:
+            # The site reads no transfer coding. A body it did not read is never taken as an empty body.
+            if declared is None:
+                reply = pages.Reply(411, pages.TEXT, b'Send the request body with a Content-Length.\n')
+            else:
+                reply = pages.Reply(400, pages.TEXT, b'Transfer-Encoding and Content-Length were both sent.\n')
         else:
-            reply = owner.routes(self.command, self.path, owner.peer_origin)
-        owner.record(self.command, self.path, self.headers, body, reply.change)
+            try:
+                length = int(declared) if declared else 0
+            except ValueError:
+                length = -1
+            body = self.rfile.read(min(length, owner.body_cap)) if length > 0 else b''
+            if length < 0:
+                reply = pages.Reply(400, pages.TEXT, b'The Content-Length header is not a number.\n')
+            elif length > owner.body_cap:
+                reply = pages.Reply(413, pages.TEXT, b'The request body is larger than this test site reads.\n')
+            else:
+                reply = owner.routes(self.command, self.path, owner.peer_origin)
+        owner.record(self.command, self._target(), self.headers, body, reply.change)
         self.send_response(reply.status)
         self.send_header('Content-Type', reply.content_type)
         self.send_header('Content-Length', str(len(reply.body)))
@@ -91,9 +114,11 @@ class SiteServer:
         return self.origin + path
 
     def serve(self):
-        self._thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': POLL_S},
-                                        name='computer-site-' + self.name, daemon=True)
-        self._thread.start()
+        thread = threading.Thread(target=self.httpd.serve_forever, kwargs={'poll_interval': POLL_S},
+                                  name='computer-site-' + self.name, daemon=True)
+        thread.start()
+        # Kept only once started: stop() waits in httpd.shutdown() for a serve_forever that is running.
+        self._thread = thread
 
     def record(self, method, target, headers, body, change):
         line = {

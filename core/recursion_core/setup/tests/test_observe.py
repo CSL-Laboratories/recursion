@@ -1307,5 +1307,90 @@ class RefusalWordTests(unittest.TestCase):
         self.assertEqual(self._detail(0o600, euid=os.geteuid() + 1), "not_owner")
 
 
+class ObserveWriteSafetyTests(unittest.TestCase):
+    """Pin observe record writes to the opened dir_fd and guard O_CLOEXEC on Windows."""
+
+    _layout = ObserveTests._layout
+
+    def test_observe_write_is_pinned_to_opened_dir_fd_against_symlink_swap(self):
+        if (
+            os.name != "posix"
+            or not hasattr(os, "O_DIRECTORY")
+            or not hasattr(os, "O_NOFOLLOW")
+            or os.open not in getattr(os, "supports_dir_fd", set())
+        ):
+            self.skipTest("dir_fd pinning requires POSIX O_DIRECTORY/O_NOFOLLOW and supports_dir_fd")
+        observe = _observe()
+        home, project, state = self._layout()
+        observe_dir = os.path.join(state, "recursion", "observe")
+        os.makedirs(observe_dir, mode=0o700, exist_ok=True)
+        os.chmod(observe_dir, 0o700)
+        decoy = os.path.join(os.path.dirname(state), "decoy")
+        os.mkdir(decoy, 0o700)
+        moved = os.path.join(state, "recursion", "observe.moved")
+
+        real_write_bytes = observe._write_bytes
+        swapped = []
+
+        def swap_before_write(*args, **kwargs):
+            if not swapped:
+                os.rename(observe_dir, moved)
+                os.symlink(decoy, observe_dir)
+                swapped.append(True)
+            return real_write_bytes(*args, **kwargs)
+
+        out = io.StringIO()
+        with mock.patch.object(observe, "_write_bytes", side_effect=swap_before_write):
+            code = observe.command(
+                out, home=home, project=project, state_home=state, runner=_login_ok,
+            )
+
+        self.assertTrue(swapped, "swap hook did not run")
+        self.assertFalse(
+            os.path.exists(os.path.join(decoy, "record.json")),
+            "record.json was written into the symlinked decoy directory",
+        )
+        self.assertEqual(os.listdir(decoy), [], "decoy directory received temporary or record files")
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertTrue(os.path.islink(observe_dir))
+        pinned_record = os.path.join(moved, "record.json")
+        self.assertTrue(os.path.isfile(pinned_record))
+        self.assertEqual(stat.S_IMODE(os.lstat(pinned_record).st_mode), 0o600)
+        with open(pinned_record, encoding="ascii") as handle:
+            self.assertEqual(handle.read(), out.getvalue())
+
+    def test_write_and_read_flags_succeed_when_o_cloexec_is_absent_like_windows(self):
+        import types
+
+        observe = _observe()
+        win_os = types.SimpleNamespace(
+            O_WRONLY=os.O_WRONLY,
+            O_CREAT=os.O_CREAT,
+            O_EXCL=os.O_EXCL,
+            O_RDONLY=os.O_RDONLY,
+            O_NOINHERIT=0x80,
+            O_BINARY=0x8000,
+        )
+        with mock.patch.object(observe, "os", win_os):
+            self.assertEqual(
+                observe._write_flags(),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | 0x80 | 0x8000,
+            )
+            self.assertEqual(
+                observe._read_flags(),
+                os.O_RDONLY | 0x80 | 0x8000,
+            )
+
+        bare_os = types.SimpleNamespace(
+            O_WRONLY=os.O_WRONLY,
+            O_CREAT=os.O_CREAT,
+            O_EXCL=os.O_EXCL,
+            O_RDONLY=os.O_RDONLY,
+        )
+        with mock.patch.object(observe, "os", bare_os):
+            self.assertEqual(observe._write_flags(), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            self.assertEqual(observe._read_flags(), os.O_RDONLY)
+
+
 if __name__ == "__main__":
     unittest.main()

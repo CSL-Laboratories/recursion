@@ -498,6 +498,78 @@ def _login_env() -> dict:
     return kept
 
 
+def _extra_flag(name: str) -> int:
+    value = getattr(os, name, 0)
+    return value if isinstance(value, int) and value else 0
+
+
+def _supports_dir_fd() -> bool:
+    if os.name != "posix":
+        return False
+    if not (_extra_flag("O_DIRECTORY") and _extra_flag("O_NOFOLLOW")):
+        return False
+    supported = getattr(os, "supports_dir_fd", set())
+    return (
+        os.open in supported
+        and os.mkdir in supported
+        and os.rename in supported
+        and os.unlink in supported
+        and os.lstat in supported
+    )
+
+
+def _open_pinned_dir(state_home: str, *, home: str, base: str) -> int:
+    """Walk from the canonicalized trusted base into ``observe`` and return its pinned fd."""
+
+    dir_flags = (
+        os.O_RDONLY
+        | _extra_flag("O_DIRECTORY")
+        | _extra_flag("O_NOFOLLOW")
+        | _extra_flag("O_CLOEXEC")
+    )
+    norm_state = os.path.abspath(state_home)
+    if _text_under(state_home, home):
+        norm_home = os.path.abspath(home)
+        anchor = os.path.realpath(norm_home)
+        rel = os.path.relpath(norm_state, norm_home)
+        state_parts = [] if rel == "." else [p for p in rel.split(os.sep) if p]
+        steps = [(p, False) for p in state_parts] + [("recursion", False), ("observe", True)]
+    elif norm_state == os.sep:
+        anchor = os.sep
+        steps = [("recursion", False), ("observe", True)]
+    else:
+        parent = os.path.dirname(norm_state)
+        leaf = os.path.basename(norm_state)
+        anchor = os.path.realpath(parent)
+        steps = [(leaf, False), ("recursion", False), ("observe", True)]
+
+    cur = os.open(anchor, dir_flags)
+    try:
+        for part, tighten in steps:
+            created = False
+            try:
+                nxt = os.open(part, dir_flags, dir_fd=cur)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur)
+                    created = True
+                except FileExistsError:
+                    created = False
+                nxt = os.open(part, dir_flags, dir_fd=cur)
+            try:
+                if created or tighten:
+                    os.fchmod(nxt, 0o700)
+            except BaseException:
+                os.close(nxt)
+                raise
+            os.close(cur)
+            cur = nxt
+        return cur
+    except BaseException:
+        os.close(cur)
+        raise
+
+
 def _persist(state_home: str, home: str, report: dict) -> str:
     directory = os.path.join(state_home, "recursion", "observe")
     path = os.path.join(directory, _RECORD_NAME)
@@ -506,19 +578,27 @@ def _persist(state_home: str, home: str, report: dict) -> str:
     if os.path.islink(state_home):
         raise OSError(errno.ELOOP, "link", state_home)
     base = home if _text_under(state_home, home) else state_home
-    _ensure_dir(state_home, home=home, tighten=False, base=base)
-    _ensure_dir(os.path.join(state_home, "recursion"), home=home, tighten=False, base=base)
-    _ensure_dir(directory, home=home, tighten=True, base=base)
-    body = {
-        "code": "ok",
-        "generated_at": report["generated_at"],
-        "record": path,
-        "sources": report["sources"],
-    }
-    text = json.dumps(body, sort_keys=True) + "\n"
-    _write_bytes(path, text.encode("ascii"))
-    # What this call returns is the record as it stood after the replace.
-    return _read_record(path)
+    dir_fd = None
+    if _supports_dir_fd():
+        dir_fd = _open_pinned_dir(state_home, home=home, base=base)
+    else:
+        _ensure_dir(state_home, home=home, tighten=False, base=base)
+        _ensure_dir(os.path.join(state_home, "recursion"), home=home, tighten=False, base=base)
+        _ensure_dir(directory, home=home, tighten=True, base=base)
+    try:
+        body = {
+            "code": "ok",
+            "generated_at": report["generated_at"],
+            "record": path,
+            "sources": report["sources"],
+        }
+        text = json.dumps(body, sort_keys=True) + "\n"
+        _write_bytes(path, text.encode("ascii"), dir_fd=dir_fd)
+        # What this call returns is the record as it stood after the replace.
+        return _read_record(path, dir_fd=dir_fd)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None) -> None:
@@ -575,34 +655,64 @@ def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
             return
 
 
+def _is_link(target: str, *, dir_fd: int | None) -> bool:
+    try:
+        info = os.lstat(target) if dir_fd is None else os.lstat(target, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode)
+
+
+def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
+    try:
+        info = os.lstat(target) if dir_fd is None else os.lstat(target, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISLNK(info.st_mode):
+        if dir_fd is None:
+            os.unlink(target)
+        else:
+            os.unlink(target, dir_fd=dir_fd)
+
+
 def _write_flags() -> int:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
-    extra = getattr(os, "O_NOFOLLOW", 0)
-    if isinstance(extra, int) and extra:
-        flags |= extra
-    return flags
+    return (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | _extra_flag("O_CLOEXEC")
+        | _extra_flag("O_NOINHERIT")
+        | _extra_flag("O_BINARY")
+        | _extra_flag("O_NOFOLLOW")
+    )
 
 
-def _write_bytes(path: str, blob: bytes) -> None:
-    if os.path.islink(path):
+def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
+    name = os.path.basename(path)
+    target_ref = name if dir_fd is not None else path
+    if _is_link(target_ref, dir_fd=dir_fd):
         raise OSError(errno.ELOOP, "link", path)
     directory = os.path.dirname(path)
     flags = _write_flags()
     fd = None
-    temporary = None
+    tmp_ref = None
     for _attempt in range(16):
-        temporary = os.path.join(
-            directory, f".{os.path.basename(path)}.{os.getpid()}.{os.urandom(8).hex()}.tmp",
-        )
-        if os.path.islink(temporary):
+        tmp_name = f".{name}.{os.getpid()}.{os.urandom(8).hex()}.tmp"
+        candidate = tmp_name if dir_fd is not None else os.path.join(directory, tmp_name)
+        if _is_link(candidate, dir_fd=dir_fd):
             continue
         try:
-            fd = os.open(temporary, flags, 0o600)
+            fd = (
+                os.open(candidate, flags, 0o600)
+                if dir_fd is None
+                else os.open(candidate, flags, 0o600, dir_fd=dir_fd)
+            )
+            tmp_ref = candidate
             break
         except FileExistsError:
             fd = None
             continue
-    if fd is None or temporary is None:
+    if fd is None or tmp_ref is None:
         raise OSError(errno.EEXIST, "temp name", path)
     try:
         try:
@@ -610,41 +720,47 @@ def _write_bytes(path: str, blob: bytes) -> None:
             while view:
                 written = os.write(fd, view)
                 if written <= 0:
-                    raise OSError(errno.EIO, "short write", temporary)
+                    raise OSError(errno.EIO, "short write", tmp_ref)
                 view = view[written:]
             if hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
             else:
-                os.chmod(temporary, 0o600)
+                os.chmod(tmp_ref, 0o600)
             os.fsync(fd)
         finally:
             os.close(fd)
-        if os.path.islink(path):
+        if _is_link(target_ref, dir_fd=dir_fd):
             raise OSError(errno.ELOOP, "link", path)
-        os.replace(temporary, path)
+        if dir_fd is None:
+            os.replace(tmp_ref, target_ref)
+        else:
+            os.replace(tmp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            os.fsync(dir_fd)
     except OSError:
-        if os.path.lexists(temporary) and not os.path.islink(temporary):
-            os.unlink(temporary)
+        _unlink_regular(tmp_ref, dir_fd=dir_fd)
         raise
-    if not os.path.islink(path):
+    if dir_fd is None and not os.path.islink(path):
         os.chmod(path, 0o600)
 
 
 def _read_flags() -> int:
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    extra = getattr(os, "O_NOFOLLOW", 0)
-    if isinstance(extra, int) and extra:
-        flags |= extra
-    return flags
+    return (
+        os.O_RDONLY
+        | _extra_flag("O_CLOEXEC")
+        | _extra_flag("O_NOINHERIT")
+        | _extra_flag("O_BINARY")
+        | _extra_flag("O_NOFOLLOW")
+    )
 
 
-def _read_record(path: str) -> str:
+def _read_record(path: str, *, dir_fd: int | None = None) -> str:
     """The record bytes now at ``path``. A symlink is refused, not followed."""
 
-    if os.path.islink(path):
+    target_ref = os.path.basename(path) if dir_fd is not None else path
+    if _is_link(target_ref, dir_fd=dir_fd):
         raise OSError(errno.ELOOP, "link", path)
     flags = _read_flags()
-    fd = os.open(path, flags)
+    fd = os.open(target_ref, flags) if dir_fd is None else os.open(target_ref, flags, dir_fd=dir_fd)
     try:
         chunks = []
         total = 0

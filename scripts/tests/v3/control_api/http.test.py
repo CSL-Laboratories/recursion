@@ -1207,6 +1207,8 @@ class EarlyErrorResponseTests(unittest.TestCase):
     def _start_early_reply_server(
         self,
         response_bytes: bytes | None,
+        *,
+        drain: bool = False,
     ) -> tuple[socket.socket, int, threading.Event]:
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1233,6 +1235,20 @@ class EarlyErrorResponseTests(unittest.TestCase):
                         conn.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
+                    if drain:
+                        # RFC 9112 section 9.6: half-close write side, then drain unread peer bytes
+                        # for up to 0.5 s before closing so TCP avoids RST on teardown.
+                        deadline = time.monotonic() + 0.5
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            conn.settimeout(remaining)
+                            try:
+                                if not conn.recv(65536):
+                                    break
+                            except (TimeoutError, OSError):
+                                break
                 finally:
                     conn.close()
             except OSError:
@@ -1286,14 +1302,25 @@ class EarlyErrorResponseTests(unittest.TestCase):
                 self.assertEqual("body_too_large", raised.exception.message)
                 self.assertGreaterEqual(send_calls, 2)
 
-        # Real socket end-to-end check with a large body against a peer that closes
-        # immediately after writing 413 without draining the request body.
-        _, port, handled = self._start_early_reply_server(reply)
+        # Cross-platform real socket end-to-end check with a 4 MiB body against a peer
+        # that half-closes and drains unread bytes per RFC 9112 section 9.6.
+        _, port, handled = self._start_early_reply_server(reply, drain=True)
         client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
         status, _, body = client.request("POST", "/v1/rpc", b"x" * (4 * 1024 * 1024))
         self.assertTrue(handled.wait(2.0))
         self.assertEqual(413, status)
         self.assertEqual(payload, body)
+
+        # Zero-drain abrupt-reset raw-socket check: Winsock discards unread client
+        # receive-buffer bytes on a zero-drain peer RST, whereas POSIX preserves
+        # buffered response bytes for getresponse().
+        if os.name != "nt":
+            _, port, handled = self._start_early_reply_server(reply, drain=False)
+            client = ControlClient(f"http://127.0.0.1:{port}", "t" * 40)
+            status, _, body = client.request("POST", "/v1/rpc", b"x" * (4 * 1024 * 1024))
+            self.assertTrue(handled.wait(2.0))
+            self.assertEqual(413, status)
+            self.assertEqual(payload, body)
 
     def test_client_reraises_write_error_when_peer_sends_no_or_truncated_response(self) -> None:
         truncated = (

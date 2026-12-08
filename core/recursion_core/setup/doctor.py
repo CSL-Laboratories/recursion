@@ -226,13 +226,23 @@ def _probe_linux():
 
 
 def _probe_interpreter():
-    free = (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
-            and bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
-    gil = "GIL off" if free else "with the GIL"
-    shown = f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]} {gil}"
-    if free:
-        return _body("ok", shown)
-    return _body("fail", shown, "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    # The three questions daemon.require_free_threaded asks, in its order: the build, whether the
+    # running interpreter can say its GIL state, and that state. A free-threaded build started with
+    # PYTHON_GIL=1 or -X gil=1 is refused by the daemon, so it is a fail here, never "GIL off".
+    build = (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
+             and bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+    shown = f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]}"
+    if not build:
+        return _body("fail", f"{shown} with the GIL",
+                     "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    check = getattr(sys, "_is_gil_enabled", None)
+    if check is None:
+        return _body("fail", f"{shown} free-threaded build that cannot say whether its GIL is on",
+                     "install free-threaded CPython 3.14 (python3.14t) and run its recursiond")
+    if check():
+        return _body("fail", f"{shown} free-threaded build, GIL on at run time",
+                     "start it with `-X gil=0` or `PYTHON_GIL=0`")
+    return _body("ok", f"{shown} GIL off")
 
 
 def _probe_user_manager():
@@ -606,7 +616,7 @@ def _peek_plugin(source, plugins, parse_manifest, refused):
 
     name = os.path.basename(source)
     try:
-        if not plugins._owned_directory(source):
+        if plugins.plugin_directory_verdict(source) is not None:
             return name, "unknown"
         raw = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)
         parsed = parse_manifest(raw)
@@ -618,10 +628,9 @@ def _peek_plugin(source, plugins, parse_manifest, refused):
 def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id):
     name = os.path.basename(source)
     try:
-        if not plugins._owned_directory(source):
-            raise plugins.PluginRefused(
-                "plugin_directory_untrusted",
-                "must be an operator-owned directory, not group or world writable")
+        refusal = plugins.plugin_directory_verdict(source)
+        if refusal is not None:
+            raise refusal
         if _denied(source):
             return _body("unknown", "the plugin directory is not read", None, name)
         manifest = plugins._read_owned(Path(source) / "manifest.json", plugins.MAX_MANIFEST_BYTES)

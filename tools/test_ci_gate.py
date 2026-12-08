@@ -790,7 +790,8 @@ class StrictAreaTests(unittest.TestCase):
         if isinstance(data, bytes):
             path.write_bytes(data)
         else:
-            path.write_text(data if isinstance(data, str) else json.dumps(data) + "\n", encoding="utf-8")
+            text = data if isinstance(data, str) else json.dumps(data) + "\n"
+            path.write_bytes(text.encode("utf-8"))
         return path
 
     def core_package(self) -> None:
@@ -1090,11 +1091,15 @@ class StrictAreaTests(unittest.TestCase):
         line = json.dumps(self.COUNTS_LINE)
         exact = line + " " * (limit - len(line) - 1) + "\n"
         self.assertEqual(len(exact.encode("utf-8")), limit)
-        counts = ci_gate.read_counts(self.counts_file(exact))
+        exact_path = self.counts_file(exact)
+        self.assertEqual(len(exact_path.read_bytes()), limit)
+        counts = ci_gate.read_counts(exact_path)
         self.assertEqual((counts.error, counts.collected, counts.run, counts.executed), ("", 2, 2, 1))
         one_more = line + " " * (limit - len(line)) + "\n"
         self.assertEqual(len(one_more.encode("utf-8")), limit + 1)
-        counts = ci_gate.read_counts(self.counts_file(one_more))
+        one_more_path = self.counts_file(one_more)
+        self.assertEqual(len(one_more_path.read_bytes()), limit + 1)
+        counts = ci_gate.read_counts(one_more_path)
         self.assertIn(f"longer than COUNTS_FILE_MAX_BYTES ({limit} bytes)", counts.error)
         self.assertEqual((counts.collected, counts.executed), (0, 0))
 

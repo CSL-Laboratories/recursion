@@ -324,6 +324,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         try:
             for line in app.errors:  # the error log survives leaving the alternate screen
                 print(f"error: {line}", file=err)
+            if app.close_warning:  # an unconfirmed-Stop close line survives leaving the alternate screen
+                print(app.close_warning, file=err, flush=True)
         except OSError as exc:  # the same hung-up terminal; anything else is raised
             if exc.errno != errno.EIO:
                 raise

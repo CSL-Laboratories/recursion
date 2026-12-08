@@ -214,6 +214,7 @@ class TuiApp:
         self.closing = False  # True while quit waits up to close_stop_wait_ms for in-flight Stop answers
         self._close_deadline: float | None = None
         self._in_flight_stops: list[object] = []  # run_ids of run.stop requests awaiting an answer
+        self.close_warning: str | None = None  # set by close() if any Stop was still unconfirmed
         # Held while the app's state changes, by frame() (review 2 of #404, DeepSeek L5) and by close(); never
         # while reading a caller's answer or logging engine output, so close() cannot wait on a stalled thread
         # (reviews of a1f16a20, C4).
@@ -319,6 +320,7 @@ class TuiApp:
             if self._in_flight_stops:
                 text = (f"closed: stop unconfirmed (still in flight for {self._pending_stop_label()}); "
                         f"closing sent nothing; check status to verify")
+                self.close_warning = text
             else:
                 text = "closed: no request sent; runs keep going and can be reattached"
             self._emit("close", "operator", text)

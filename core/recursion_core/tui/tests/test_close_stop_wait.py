@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import os
 import tempfile
@@ -360,6 +361,199 @@ class CloseStopWaitTests(unittest.TestCase):
         events = list(app.log)
         self.assertEqual(events[-1].event_type, "close")
         self.assertEqual(events[-1].text, "closed: no request sent; runs keep going and can be reattached")
+
+    def test_alt_screen_timed_out_stop_emits_warning_to_stderr_after_restore(self) -> None:
+        driver = FakeDriver()
+        run_id = driver.start_run()
+        api = _GatedStopAPI(driver.api, wait_cap=5.0)
+        terminal = _EventTerminal()
+        out = _TtyOut()
+        write_states: list[tuple[bool, bool]] = []
+
+        class _RecordingErr(io.StringIO):
+            def write(self, text: str) -> int:
+                write_states.append((terminal.raw, "\x1b[?1049l" in out.getvalue()))
+                return super().write(text)
+
+        err = _RecordingErr()
+        apps: list[TuiApp] = []
+        done_ev = threading.Event()
+        codes: list[int] = []
+
+        def run_tui() -> None:
+            try:
+                codes.append(term.interactive(
+                    api, out, {"NO_COLOR": "1"}, terminal,
+                    on_app=apps.append, stderr=err, close_stop_wait_ms=120,
+                ))
+            finally:
+                done_ev.set()
+
+        worker = threading.Thread(target=run_tui, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(_wait_for(lambda: apps and bool(apps[0].runs)))
+            terminal.push("s", "y")
+            self.assertTrue(api.stop_entered.wait(2.0))
+            terminal.push("q")
+            self.assertTrue(done_ev.wait(2.0))
+        finally:
+            api.release.set()
+            worker.join(timeout=3.0)
+
+        self.assertEqual(codes, [0])
+        app = apps[0]
+        self.assertTrue(app.closed)
+        self.assertEqual(app.pending_stops, (run_id,))
+        self.assertIn("\x1b[?1049h", out.getvalue())
+        self.assertIn("\x1b[?1049l", out.getvalue())
+        err_text = err.getvalue()
+        self.assertIn("closed: stop unconfirmed", err_text)
+        self.assertIn(f"run={run_id}", err_text)
+        self.assertIn("check status to verify", err_text)
+        self.assertNotIn("no request sent", err_text)
+        self.assertEqual(app.close_warning, list(app.log)[-1].text)
+        self.assertIn(app.close_warning, err_text)
+        self.assertTrue(write_states, "expected at least one write to stderr")
+        for was_raw, left_alt_screen in write_states:
+            self.assertFalse(was_raw, "stderr warning must be emitted after restoring terminal mode")
+            self.assertTrue(left_alt_screen, "stderr warning must be emitted after leaving alternate screen")
+
+    def test_alt_screen_unconfirmed_stop_sanitizes_hostile_run_id_on_stderr(self) -> None:
+        hostile_id = "run-\x1b[31mRED\x1b[0m\nINJECT\rZ"
+        driver = FakeDriver(new_run_id=lambda: hostile_id)
+        driver.start_run()
+        api = _GatedStopAPI(driver.api, wait_cap=5.0)
+        terminal = _EventTerminal()
+        out = _TtyOut()
+        err = io.StringIO()
+        apps: list[TuiApp] = []
+        done_ev = threading.Event()
+        codes: list[int] = []
+
+        def run_tui() -> None:
+            try:
+                codes.append(term.interactive(
+                    api, out, {"NO_COLOR": "1"}, terminal,
+                    on_app=apps.append, stderr=err, close_stop_wait_ms=0,
+                ))
+            finally:
+                done_ev.set()
+
+        worker = threading.Thread(target=run_tui, daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(_wait_for(lambda: apps and bool(apps[0].runs)))
+            terminal.push("s", "y")
+            self.assertTrue(api.stop_entered.wait(2.0))
+            terminal.push("q")
+            self.assertTrue(done_ev.wait(2.0))
+        finally:
+            api.release.set()
+            worker.join(timeout=3.0)
+
+        self.assertEqual(codes, [0])
+        err_text = err.getvalue()
+        self.assertIn("closed: stop unconfirmed", err_text)
+        self.assertIn("check status to verify", err_text)
+        self.assertIn("RED", err_text)
+        self.assertIn("INJECT", err_text)
+        self.assertNotIn("\x1b", err_text)
+        self.assertNotIn("\r", err_text)
+        self.assertEqual(len(err_text.splitlines()), 1)
+
+    def test_alt_screen_clean_quit_and_settled_stop_emit_nothing_to_stderr(self) -> None:
+        for with_settled_stop in (False, True):
+            with self.subTest(with_settled_stop=with_settled_stop):
+                driver = FakeDriver()
+                driver.start_run()
+                api = _GatedStopAPI(driver.api, wait_cap=5.0)
+                terminal = _EventTerminal()
+                out = _TtyOut()
+                err = io.StringIO()
+                apps: list[TuiApp] = []
+                done_ev = threading.Event()
+                codes: list[int] = []
+
+                def run_tui() -> None:
+                    try:
+                        codes.append(term.interactive(
+                            api, out, {"NO_COLOR": "1"}, terminal,
+                            on_app=apps.append, stderr=err, close_stop_wait_ms=2000,
+                        ))
+                    finally:
+                        done_ev.set()
+
+                worker = threading.Thread(target=run_tui, daemon=True)
+                worker.start()
+                try:
+                    self.assertTrue(_wait_for(lambda: apps and bool(apps[0].runs)))
+                    if with_settled_stop:
+                        terminal.push("s", "y")
+                        self.assertTrue(api.stop_entered.wait(2.0))
+                        terminal.push("q")
+                        self.assertTrue(_wait_for(lambda: apps[0].closing))
+                        api.release.set()
+                    else:
+                        terminal.push("q")
+                    self.assertTrue(done_ev.wait(2.0))
+                finally:
+                    api.release.set()
+                    worker.join(timeout=3.0)
+
+                self.assertEqual(codes, [0])
+                self.assertIsNone(apps[0].close_warning)
+                self.assertEqual(apps[0].pending_stops, ())
+                self.assertEqual(err.getvalue(), "")
+
+    def test_alt_screen_unconfirmed_stop_stderr_eio_quiet_and_other_error_raised(self) -> None:
+        class _FailingErr(io.StringIO):
+            def __init__(self, code: int) -> None:
+                super().__init__()
+                self.code = code
+
+            def write(self, text: str) -> int:
+                raise OSError(self.code, "stderr failure")
+
+        for err_no, expect_raise in ((errno.EIO, False), (errno.EBADF, True)):
+            with self.subTest(errno=err_no):
+                driver = FakeDriver()
+                driver.start_run()
+                api = _GatedStopAPI(driver.api, wait_cap=5.0)
+                terminal = _EventTerminal()
+                apps: list[TuiApp] = []
+                done_ev = threading.Event()
+                outcome: list[object] = []
+
+                def run_tui() -> None:
+                    try:
+                        outcome.append(term.interactive(
+                            api, _TtyOut(), {"NO_COLOR": "1"}, terminal,
+                            on_app=apps.append, stderr=_FailingErr(err_no), close_stop_wait_ms=0,
+                        ))
+                    except BaseException as exc:  # noqa: BLE001
+                        outcome.append(exc)
+                    finally:
+                        done_ev.set()
+
+                worker = threading.Thread(target=run_tui, daemon=True)
+                worker.start()
+                try:
+                    self.assertTrue(_wait_for(lambda: apps and bool(apps[0].runs)))
+                    terminal.push("s", "y")
+                    self.assertTrue(api.stop_entered.wait(2.0))
+                    terminal.push("q")
+                    self.assertTrue(done_ev.wait(2.0))
+                finally:
+                    api.release.set()
+                    worker.join(timeout=3.0)
+
+                if expect_raise:
+                    self.assertEqual(len(outcome), 1)
+                    self.assertIsInstance(outcome[0], OSError)
+                    self.assertEqual(outcome[0].errno, err_no)
+                else:
+                    self.assertEqual(outcome, [0])
 
 
 class CloseStopWaitSettingTests(unittest.TestCase):

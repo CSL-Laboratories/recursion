@@ -859,5 +859,227 @@ class PluginDoctorTests(unittest.TestCase):
         self.assertIsNotNone(revocation2["fix"])
 
 
+    def _setup_live_wal_revocation(self, *, key_hex="cc" * 32, with_plugin=False):
+        from recursion_core.plugin_security import stores
+        from recursion_core.plugin_security.signing import key_id
+
+        parent = os.path.join(self.state_home, "recursion")
+        _mkdir(parent)
+        store_dir = os.path.join(parent, "plugin-security")
+        _mkdir(store_dir)
+        live_db = os.path.join(store_dir, "revoked.sqlite3")
+        try:
+            stores.create_revocation_store(live_db)
+        except AttributeError as exc:
+            self.assertFalse(hasattr(os, "O_DIRECTORY"))
+            self.assertIn("O_DIRECTORY", str(exc))
+            self.assertTrue(os.path.isfile(live_db))
+
+        key = None
+        if with_plugin and backend_available():
+            from recursion_core.plugin_security.tests.support import Key
+
+            key = Key()
+            revoked_kid = key_id(key.public)
+            config = os.path.join(self.config_home, "recursion")
+            grants = [fx.grant_for(self.source, key=key, plugin_id="fixture.revoked", permissions=("read",))]
+            plugins = fx.write_install(config, trusted={"dev": key.public}, grants=grants)
+            fx.write_plugin(
+                plugins / "fixture.revoked",
+                self.source,
+                key=key,
+                plugin_id="fixture.revoked",
+                permissions=("read",),
+            )
+        else:
+            revoked_kid = key_id(key_hex)
+
+        writer = sqlite3.connect(live_db, isolation_level=None)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO revoked (key_id, generation) VALUES (?, ?)",
+            (revoked_kid, 1),
+        )
+        self.assertTrue(os.path.isfile(live_db + "-wal"))
+        self.assertGreater(os.path.getsize(live_db + "-wal"), 0)
+        return store_dir, live_db, writer, revoked_kid, key
+
+    def test_wal_checkpoint_truncate_during_readonly_snapshot_retries_and_preserves_revocation(self):
+        from unittest import mock
+        from recursion_core.plugin_security import TrustStore
+
+        before_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        _store_dir, live_db, writer, revoked_kid, key = self._setup_live_wal_revocation(
+            key_hex="aa" * 32, with_plugin=True,
+        )
+        try:
+            real_copy = TrustStore._copy_regular_file
+            triggered = [False]
+
+            def checkpoint_after_main_copy(src, dst, *, missing_ok):
+                res = real_copy(src, dst, missing_ok=missing_ok)
+                if src == live_db and not triggered[0]:
+                    triggered[0] = True
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return res
+
+            with mock.patch.object(
+                TrustStore, "_copy_regular_file", staticmethod(checkpoint_after_main_copy),
+            ):
+                trust = TrustStore({}, revocation_store=live_db, read_only=True)
+                try:
+                    self.assertTrue(triggered[0])
+                    self.assertIn(revoked_kid, trust.revoked)
+                    self.assertEqual(trust.generation(revoked_kid), 1)
+                finally:
+                    trust.close()
+
+            # Trigger checkpoint again during doctor's own read-only snapshot.
+            writer.execute(
+                "INSERT OR REPLACE INTO revoked (key_id, generation) VALUES (?, ?)",
+                (revoked_kid, 2),
+            )
+            self.assertGreater(os.path.getsize(live_db + "-wal"), 0)
+            triggered_doc = [False]
+
+            def checkpoint_for_doctor(src, dst, *, missing_ok):
+                res = real_copy(src, dst, missing_ok=missing_ok)
+                if src == live_db and not triggered_doc[0]:
+                    triggered_doc[0] = True
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return res
+
+            with mock.patch.object(
+                TrustStore, "_copy_regular_file", staticmethod(checkpoint_for_doctor),
+            ):
+                report = _doctor_json(self.env())
+            self.assertTrue(triggered_doc[0])
+            revocation = _rows(report, "plugin.revocation")[0]
+            self.assertEqual(revocation["state"], "ok", revocation)
+            if key is not None and os.name == "posix" and hasattr(os, "geteuid") and not _WINDOWS_HOST:
+                installed = _rows(report, "plugin.installed")
+                self.assertEqual(len(installed), 1, installed)
+                self.assertIn("signer_key_revoked", installed[0]["detail"])
+                self.assertIn("trust unsigned", installed[0]["detail"])
+                self.assertNotIn("trust signed", installed[0]["detail"])
+        finally:
+            writer.close()
+        after_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        self.assertTrue(after_tmp <= before_tmp, after_tmp - before_tmp)
+
+    def test_wal_writer_close_during_readonly_snapshot_retries_and_preserves_revocation(self):
+        from unittest import mock
+        from recursion_core.plugin_security import TrustStore
+
+        before_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        _store_dir, live_db, writer, revoked_kid, key = self._setup_live_wal_revocation(
+            key_hex="bb" * 32, with_plugin=True,
+        )
+        closed = [False]
+        try:
+            real_copy = TrustStore._copy_regular_file
+
+            def close_after_main_copy(src, dst, *, missing_ok):
+                res = real_copy(src, dst, missing_ok=missing_ok)
+                if src == live_db and not closed[0]:
+                    closed[0] = True
+                    writer.close()
+                return res
+
+            with mock.patch.object(
+                TrustStore, "_copy_regular_file", staticmethod(close_after_main_copy),
+            ):
+                trust = TrustStore({}, revocation_store=live_db, read_only=True)
+                try:
+                    self.assertTrue(closed[0])
+                    self.assertIn(revoked_kid, trust.revoked)
+                    self.assertEqual(trust.generation(revoked_kid), 1)
+                finally:
+                    trust.close()
+
+            report = _doctor_json(self.env())
+            revocation = _rows(report, "plugin.revocation")[0]
+            self.assertEqual(revocation["state"], "ok", revocation)
+            if key is not None and os.name == "posix" and hasattr(os, "geteuid") and not _WINDOWS_HOST:
+                installed = _rows(report, "plugin.installed")
+                self.assertEqual(len(installed), 1, installed)
+                self.assertIn("signer_key_revoked", installed[0]["detail"])
+                self.assertIn("trust unsigned", installed[0]["detail"])
+                self.assertNotIn("trust signed", installed[0]["detail"])
+        finally:
+            if not closed[0]:
+                writer.close()
+        after_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        self.assertTrue(after_tmp <= before_tmp, after_tmp - before_tmp)
+
+    def test_continuously_mutating_revocation_store_refuses_busy_fail_closed(self):
+        from unittest import mock
+        from recursion_core.plugin_security import Refused, TrustStore
+        from recursion_core.plugin_security.signing import key_id
+
+        before_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        _store_dir, live_db, writer, _revoked_kid, key = self._setup_live_wal_revocation(
+            key_hex="dd" * 32, with_plugin=True,
+        )
+        try:
+            real_copy = TrustStore._copy_regular_file
+            counter = [0]
+
+            def mutate_every_main_copy(src, dst, *, missing_ok):
+                res = real_copy(src, dst, missing_ok=missing_ok)
+                if src == live_db:
+                    counter[0] += 1
+                    extra_kid = key_id(f"{counter[0]:064x}")
+                    writer.execute(
+                        "INSERT OR REPLACE INTO revoked (key_id, generation) VALUES (?, ?)",
+                        (extra_kid, counter[0]),
+                    )
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return res
+
+            with mock.patch.object(
+                TrustStore, "_copy_regular_file", staticmethod(mutate_every_main_copy),
+            ):
+                with self.assertRaises(Refused) as caught:
+                    TrustStore({}, revocation_store=live_db, read_only=True)
+                self.assertEqual(caught.exception.code, "revocation_store_busy")
+
+                report = _doctor_json(self.env())
+            revocation = _rows(report, "plugin.revocation")[0]
+            self.assertEqual(revocation["state"], "fail", revocation)
+            self.assertIn("revocation_store_busy", revocation["detail"])
+            self.assertIsNotNone(revocation["fix"])
+            if key is not None and os.name == "posix" and hasattr(os, "geteuid") and not _WINDOWS_HOST:
+                installed = _rows(report, "plugin.installed")
+                self.assertEqual(len(installed), 1, installed)
+                self.assertEqual(installed[0]["state"], "fail", installed)
+                self.assertIn("refused: revocation_store_busy", installed[0]["detail"])
+                self.assertNotIn("trust signed", installed[0]["detail"])
+        finally:
+            writer.close()
+
+        # Even though -shm is not copied into the private temp snapshot, a symlink at -shm still refuses invalid.
+        shm_path = live_db + "-shm"
+        if os.path.lexists(shm_path):
+            os.unlink(shm_path)
+        decoy = os.path.join(self.tmp, "shm-decoy")
+        Path(decoy).write_bytes(b"decoy")
+        try:
+            os.symlink(decoy, shm_path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+        else:
+            try:
+                with self.assertRaises(Refused) as caught_shm:
+                    TrustStore({}, revocation_store=live_db, read_only=True)
+                self.assertEqual(caught_shm.exception.code, "revocation_store_invalid")
+            finally:
+                if os.path.lexists(shm_path):
+                    os.unlink(shm_path)
+
+        after_tmp = {n for n in os.listdir(tempfile.gettempdir()) if n.startswith("csl-ro-store-")}
+        self.assertTrue(after_tmp <= before_tmp, after_tmp - before_tmp)
+
 if __name__ == "__main__":
     unittest.main()

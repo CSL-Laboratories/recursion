@@ -86,6 +86,11 @@ _TRUST_CODES = frozenset({
 _FOLDER_STEP = "run `chmod go-w` on the plugin config folder"
 _FILE_STEP = "the plugin file must be this user's regular file and not writable by group or world"
 _STORE_STEP = "restore the revocation store; a missing store after install refuses every plugin"
+_STORE_BUSY_STEP = "retry `recursiond doctor`; the revocation store changed while reading"
+
+
+def _store_step(code: str) -> str:
+    return _STORE_BUSY_STEP if code == "revocation_store_busy" else _STORE_STEP
 _VERIFY_STEP = "install the signature backend named in plugin_security/README.md"
 
 
@@ -598,12 +603,12 @@ def _revocation():
         refusal = _store_refusal(path)
     except Refused as exc:
         detail = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
-        return None, "fail", detail, _STORE_STEP
+        return None, "fail", detail, _store_step(exc.code)
     except Exception as exc:
         return None, "unknown", f"{type(exc).__name__}: {exc}", None
     if refusal is not None:
         detail = refusal.code if not refusal.detail else f"{refusal.code}: {refusal.detail}"
-        return None, "fail", detail, _STORE_STEP
+        return None, "fail", detail, _store_step(refusal.code)
     return path, "ok", path, None
 
 
@@ -760,7 +765,7 @@ def _probe_plugins():
         trust = TrustStore(install["trusted_keys"], revocation_store=rev_path, read_only=True)
     except Refused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
-        return _refused_rows(names, f"refused: {shown}", _STORE_STEP)
+        return _refused_rows(names, f"refused: {shown}", _store_step(exc.code))
     labels = install["registry_labels"]
     loader = PluginLoader(trust, install["grants"], install["reserved"], CoreHealth())
     try:

@@ -3,14 +3,19 @@
     recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
     recursiond provision                        unit, stores and the route homes' custody root
     recursiond doctor [--json]                  report this machine; no daemon is required
+    recursiond observe [--json]                 local tool setup, owner-only record
+    recursiond import --from codex|claude|cursor --dry-run
+                                                print a proposed config and write nothing
     recursiond up                               start the user unit and print the GUI address
     recursiond serve [daemon options]           run the daemon in the foreground
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
 before anything else is imported; ``--help`` still prints. install, upgrade, uninstall and
 provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
-it prints one line per check. ``up`` prints one JSON object. 0 is ok, 1 a refusal, a report
-that has a fail, or a socket that did not answer, 2 a usage error.
+it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
+secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
+one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
+answer, 2 a usage error.
 
 ``serve`` checks the build before it imports anything of the daemon's: the daemon needs
 free-threaded CPython 3.14 (``build_not_free_threaded`` otherwise). It then replaces this process
@@ -32,9 +37,11 @@ import sysconfig
 PROG = "recursiond"
 DAEMON_MODULE = "recursion_core.daemon"
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
+_IMPORT_SOURCES = ("codex", "claude", "cursor")
 _DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
                 "install, upgrade, uninstall and provision each print one JSON object. "
-                "doctor prints a report. up prints one JSON object.")
+                "doctor prints a report. observe and up each print one JSON object. "
+                "import prints a proposal and writes nothing.")
 
 
 def _configure_doctor(parser) -> None:
@@ -51,6 +58,36 @@ def _handle_doctor(args) -> int:
     else:
         sys.stdout.write(doctor.text(report))
     return doctor.exit_code(report)
+
+
+def _configure_observe(parser) -> None:
+    parser.add_argument("--json", action="store_true",
+                        help="print one observe report")
+
+
+def _handle_observe(args) -> int:
+    import recursion_core.setup.observe as observe
+
+    # One object either way. The flag is on the row so --help and --json agree.
+    if args.json not in (True, False):
+        print("usage error: --json", file=sys.stderr)
+        return EXIT_USAGE
+    return observe.command(sys.stdout, sys.stderr)
+
+
+def _configure_import(parser) -> None:
+    parser.add_argument("--from", dest="source", required=True, choices=_IMPORT_SOURCES,
+                        help="local tool to read: codex, claude or cursor")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="print the proposal and write nothing")
+
+
+def _handle_import(args) -> int:
+    import recursion_core.setup.import_ as import_
+
+    return import_.command(
+        sys.stdout, sys.stderr, source=args.source, dry_run=args.dry_run is True,
+    )
 
 
 def _configure_plain(parser) -> None:
@@ -70,9 +107,14 @@ def _handle_up(_args) -> int:
 
 
 # Later cogs append a row: (name, help, configure, handle). configure adds that command's options.
+# This is the one SUBCOMMANDS table. Doctor owns it; a later draft appends its row here.
 SUBCOMMANDS = (
     ("doctor", "report what is ok, warn, fail or unknown on this machine",
      _configure_doctor, _handle_doctor),
+    ("observe", "report local tool setup into an owner-only record; secret values stay out",
+     _configure_observe, _handle_observe),
+    ("import", "print a proposed Recursion config and write nothing",
+     _configure_import, _handle_import),
     ("provision", "create the stores, the route homes' custody root and the per-user unit",
      _configure_plain, _handle_provision),
     ("up", "start the per-user unit and print the GUI address when the socket answers",

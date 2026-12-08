@@ -46,11 +46,12 @@ def attempt(call):
     return "applied"
 
 mode, out = spec["mode"], {}
+out["status_before"] = status()  # the child's own reading before any call of the wall: a runner may hold no-new-privileges
 chan = socket.socket(fileno=spec["chan"])
 if mode == "nowall":
     out["record"] = w.probe_wall(spec["canary"], spec["daemon"], write_file=spec["canary"], write_folder=spec["writes"])
 elif mode in ("wall", "wall_missing_canary"):
-    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"]))
+    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now()))
     out["record"] = w.probe_wall(spec["canary"], spec["daemon"], write_file=spec["canary"], write_folder=spec["writes"])
     if mode == "wall":
         def denied(call):
@@ -89,7 +90,7 @@ elif mode == "thread_then_apply":
     gate = threading.Event()
     waiting = threading.Thread(target=gate.wait)
     waiting.start()
-    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"]))
+    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now()))
     gate.set()
     waiting.join()
     out["status"] = status()
@@ -110,18 +111,18 @@ elif mode == "thread_then_filter":
     out["thread"] = seen.get("socket")
 elif mode == "no_landlock":
     w._landlock_abi = lambda libc: 0
-    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"]))
+    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now()))
     out["status"] = status()
 elif mode == "other_arch":
     platform.machine = lambda: "riscv64"
-    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"]))
+    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now()))
     out["status"] = status()
 elif mode == "not_linux":
     def no_library(*args, **kwargs):
         raise AssertionError("the C library was reached on a system without the two calls")
     w.ctypes.CDLL = no_library
     sys.platform = "darwin"
-    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"]))
+    out["apply"] = attempt(lambda: w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now()))
     out["probe"] = attempt(lambda: w.probe_wall(spec["canary"], spec["daemon"], write_file=spec["canary"], write_folder=spec["writes"]))
     sys.platform = "linux"
     out["status"] = status()
@@ -249,7 +250,8 @@ class WallInAChildTests(unittest.TestCase):
     def test_a_second_thread_is_refused_before_any_change(self):
         result, _ = run_child("thread_then_apply")
         self.assertEqual(result["apply"], "wall_threads_running")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_the_filter_reaches_a_thread_started_before_it(self):
         result, _ = run_child("thread_then_filter")
@@ -259,17 +261,20 @@ class WallInAChildTests(unittest.TestCase):
     def test_no_landlock_is_refused_before_any_change(self):
         result, _ = run_child("no_landlock")
         self.assertEqual(result["apply"], "landlock_unavailable")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_another_arch_is_refused_before_any_change(self):
         result, _ = run_child("other_arch")
         self.assertEqual(result["apply"], "wall_arch_unsupported")
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
     def test_without_the_two_calls_the_module_answers_unsupported_without_trying(self):
         result, _ = run_child("not_linux")
         self.assertEqual((result["apply"], result["probe"]), ("wall_system_unsupported", "wall_system_unsupported"))
-        self.assertEqual(result["status"], {"NoNewPrivs": "0", "Seccomp": "0"})
+        self.assertEqual(sorted(result["status_before"]), ["NoNewPrivs", "Seccomp"])
+        self.assertEqual(result["status"], result["status_before"], "no-new-privileges and seccomp as before the call")
 
 
 class WallDefinitionTests(unittest.TestCase):
@@ -278,8 +283,9 @@ class WallDefinitionTests(unittest.TestCase):
         self.assertEqual(wall_linux.DENIED_CALLS, (
             "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4", "execve", "execveat",
             "ptrace", "process_vm_readv", "process_vm_writev", "pidfd_open", "pidfd_getfd", "pidfd_send_signal",
-            "keyctl", "add_key", "request_key", "mount", "umount2", "unshare", "setns", "bpf", "perf_event_open",
-            "userfaultfd", "io_uring_setup"))
+            "keyctl", "add_key", "request_key", "mount", "umount2", "open_tree", "move_mount", "fsopen", "fsconfig",
+            "fsmount", "fspick", "mount_setattr", "open_tree_attr", "unshare", "setns", "bpf", "perf_event_open",
+            "userfaultfd", "io_uring_setup", "io_uring_enter", "io_uring_register", "sendmsg", "sendmmsg"))
         self.assertEqual(wall_linux.DENIED_SIGNAL_CALLS, ("kill", "tkill", "tgkill", "rt_sigqueueinfo", "rt_tgsigqueueinfo"))
         for arch, numbers in wall_linux._NR.items():
             with self.subTest(arch=arch):
@@ -296,7 +302,7 @@ class WallDefinitionTests(unittest.TestCase):
                 for name in wall_linux.DENIED_SIGNAL_CALLS:
                     for target in (4242, 4243, 0, -1):
                         self.assertEqual(_interpret(rows, arch, wall_linux._NR_MORE[arch][name], target), "eperm")
-                self.assertEqual(_interpret(rows, arch, 0, 0), "allow")
+                self.assertEqual(_interpret(rows, arch, {"x86_64": 0, "aarch64": 63}[arch], 0), "allow")
                 self.assertEqual(_interpret(rows, arch, wall_linux._NR[arch]["socket"], 0, audit_arch=0x40000003), "eperm")
                 if arch == "x86_64":  # the x32 calls share the arch value: denied whole
                     self.assertEqual(_interpret(rows, arch, 0x40000000 | 0, 0), "eperm")
@@ -305,7 +311,11 @@ class WallDefinitionTests(unittest.TestCase):
         schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
         fields = set(wall_linux.RECORD_CHECKS) | {"writes", "writes_not_tried", "landlock_abi", "landlock_scopes",
                                                   "arch", "proven"}
-        later = {"threads", "descriptors_open_for_write"}  # draft 5: required of a proven record only (additive)
+        later = {"threads", "descriptors_open_for_write", "memory_maps_open_for_write", "descriptors_seen_by",
+                 "descriptors_unaccounted", "descriptors_kept", "descriptors_not_closed", "held_objects",
+                 "held_objects_not_tried", "allow_list", "proven_over", "shared_waits_allowed",
+                 "limits_of_proven", "descriptors_counted_by",
+                 "shared_wait", "filter_program"}  # required of a proven record only
         self.assertEqual(set(schema["required"]), fields)
         self.assertEqual(set(schema["then"]["required"]), later)
         self.assertEqual(set(schema["properties"]), fields | later)

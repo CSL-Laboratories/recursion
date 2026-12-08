@@ -37,7 +37,7 @@ GIL_CHECK = 'on' if not getattr(sys, '_is_gil_enabled', lambda: True)() else 'of
 # A plugin that will not end by itself: every signal a polite stop sends is ignored, and its loop swallows every
 # exception, SystemExit and KeyboardInterrupt included.
 HOSTILE = b'''
-import os, resource, signal, stat, time
+import os, signal, stat, time
 for _number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(_number, signal.SIG_IGN)
 
@@ -50,16 +50,13 @@ def operator(command):
         os._exit(0)
     if command == "fds":
         found = []
-        # The wall refuses the listing of /proc/self/fd, so each number below the largest bound the system
-        # reports is asked: a descriptor above a soft limit lowered after it was opened is still seen.
-        bounds = [limit for limit in resource.getrlimit(resource.RLIMIT_NOFILE) if limit != resource.RLIM_INFINITY]
-        for number in range(max(bounds + [os.sysconf("SC_OPEN_MAX")])):
+        for name in sorted(os.listdir("/proc/self/fd"), key=int):
             try:
-                info = os.fstat(number)
+                info = os.fstat(int(name))
             except OSError:
                 continue
             if stat.S_ISSOCK(info.st_mode):
-                found.append([info.st_dev, info.st_ino, number])
+                found.append([info.st_dev, info.st_ino, int(name)])
         return found
     while True:
         try:
@@ -122,6 +119,28 @@ def socket_inodes():
 class StartAndStopWithoutAManagerTest(unittest.TestCase):
     """What the launcher asks of systemd-run, and what Stop does, read without starting anything."""
 
+    @staticmethod
+    def _manager_without_systemd(root, unit, group):
+        from recursion_core.daemon import launcher
+
+        kill_file = root / group.lstrip('/') / 'cgroup.kill'
+        kill_file.parent.mkdir(parents=True)
+        kill_file.write_bytes(b'')
+        manager = launcher.EngineUnitManager(cgroup_root=root)
+
+        def state(name, timeout_s):
+            if name == unit and kill_file.read_bytes() == b'1':
+                return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'Job': ''}
+            return {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'Job': ''}
+
+        manager.unit_state = state
+        manager.unit_states = lambda names, timeout_s: {
+            name: {**state(name, timeout_s), 'ControlGroup': '' if kill_file.read_bytes() == b'1' else group}
+            for name in names
+        }
+        manager.stop_units = unittest.mock.Mock(side_effect=AssertionError('stop_units called for an ended unit'))
+        return manager
+
     def test_a_host_unit_is_the_launchers_unit_path_with_pipe_and_no_remain_after_exit(self):
         from recursion_core.daemon import launcher
 
@@ -144,7 +163,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
                      '--property=Delegate=yes', '--property=TasksMax=8', '--working-directory=/w',
                      *('--property=' + item for item in launcher.STOP_PROPERTIES)):
             self.assertIn(item, head)
-        self.assertFalse([item for item in head if 'RemainAfterExit' in item], head)
+        self.assertEqual([item for item in head if 'RemainAfterExit' in item], ['--property=RemainAfterExit=no'], head)
         self.assertIs(options['stdin'], one)
         self.assertIs(options['stdout'], one)
         self.assertTrue(options['close_fds'])
@@ -171,9 +190,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             root = Path(scratch)
             unit = 'recursion-host-0123456789abcdef.service'
             group = '/user.slice/app.slice/' + unit
-            (root / group.lstrip('/')).mkdir(parents=True)
-            (root / group.lstrip('/') / 'cgroup.kill').write_bytes(b'')
-            manager = launcher.EngineUnitManager(cgroup_root=root)
+            manager = self._manager_without_systemd(root, unit, group)
             units = host_units.PluginHostUnits(manager, root / 'state', StandInCore())
             daemon_end, host_end = socket.socketpair()
             self.addCleanup(host_end.close)
@@ -187,8 +204,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             self.assertLess(time.monotonic() - began, 1.0)
             self.assertEqual((root / group.lstrip('/') / 'cgroup.kill').read_bytes(), b'1')
             host_end.setblocking(False)
-            with self.assertRaises(BlockingIOError):
-                host_end.recv(1)  # not a byte was written to the host: Stop is never a message
+            self.assertEqual(host_end.recv(1), b'')  # not a byte was written to the host: Stop is never a message
             process.kill.assert_not_called()
             with self.assertRaises(host_units.HostUnavailable) as caught:
                 units.call('stand.in', 'operator', {'command': 'ok'})
@@ -247,9 +263,7 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
             root = Path(scratch)
             unit = 'recursion-host-0123456789abcdef.service'
             group = '/user.slice/app.slice/' + unit
-            (root / group.lstrip('/')).mkdir(parents=True)
-            (root / group.lstrip('/') / 'cgroup.kill').write_bytes(b'')
-            manager = launcher.EngineUnitManager(cgroup_root=root)
+            manager = self._manager_without_systemd(root, unit, group)
             real, kills = manager.kill_cgroup, []
 
             def timed(*args):
@@ -288,6 +302,18 @@ class StartAndStopWithoutAManagerTest(unittest.TestCase):
                     (folder / 'cgroup.kill').write_bytes(b'')
                     self.assertFalse(manager.kill_cgroup(group, unit))
                     self.assertEqual((folder / 'cgroup.kill').read_bytes(), b'')
+
+    def test_managerless_stop_tests_do_not_invoke_systemctl(self):
+        from recursion_core.daemon import launcher
+
+        with unittest.mock.patch.object(
+            launcher.subprocess,
+            'run',
+            side_effect=FileNotFoundError('systemctl unavailable'),
+        ) as run:
+            self.test_stop_is_the_cgroup_kill_of_the_unit_and_sends_the_host_nothing()
+            self.test_stop_delivers_the_kill_at_once_and_waits_on_nothing_after_it()
+        run.assert_not_called()
 
 
 @unittest.skipUnless(manager_ready(), 'needs a running systemd --user manager with systemd-run 254 or later')
@@ -648,9 +674,9 @@ class HostUnitsInTheUserManagerTest(unittest.TestCase):
         units = self.units()
         real, asked = self.manager.unit_identity, []
 
-        def blank_first(unit):
+        def blank_first(unit, timeout_s=None):
             asked.append(unit)
-            return ('', 0) if len(asked) == 1 else real(unit)
+            return ('', 0) if len(asked) == 1 else real(unit, timeout_s)
 
         self.manager.unit_identity = blank_first
         with self.assertRaises(self.host_units.HostUnavailable) as caught:

@@ -39,8 +39,7 @@ KIND_RIGHT = {"open_for_write": "write_file", "truncate": "truncate", "create_fi
               "remove_file": "remove_file", "remove_folder": "remove_dir"}
 REFUSED = ("refused_by_landlock", "refused_by_filter")
 NOT_TRIED = ("device_ioctl", "move_between_folders", "rename_within_folder", "change_owner", "change_times",
-             "change_extended_attributes", "write_through_open_descriptor", "writable_memory_map",
-             "write_beneath_other_folder")
+             "change_extended_attributes", "write_through_open_descriptor", "write_beneath_other_folder")
 DEVICES = ("make_char_device", "make_block_device")
 CODE_NAME = re.compile(r"\b[a-z]+_[a-z_]+\b")
 
@@ -58,7 +57,7 @@ def weaker(abi):  # the real ruleset with the rights of spec["drop"] left unhand
     return struct.pack("<Q", struct.unpack_from("<Q", data)[0] & ~spec["drop"]) + data[8:], scopes
 w._ruleset_attr = weaker
 if spec["wall"]:
-    w.apply_wall(spec["paths"])
+    w.apply_wall(spec["paths"], keep_descriptors=w._descriptors_now())
 record = w.probe_wall(spec["canary"], spec["daemon"], write_file=spec["file"], write_folder=spec["folder"])
 print(json.dumps({"record": record, "words": w.why_not_proven(record)}))
 '''
@@ -130,7 +129,7 @@ class WritesInAChildTests(unittest.TestCase):
         self.assertEqual(record["writes"], dict(dict.fromkeys(KINDS, "refused_by_landlock"), truncate=truncate_by))
         self.assertIs(record["proven"], True)
         self.assertEqual(result["words"], [])
-        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d"], "nothing made, nothing removed")
+        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d", "write-me"], "nothing made, nothing removed")
         self.assert_harmless(seen)
         self.assertEqual(_schema_errors(record), [])
 
@@ -146,7 +145,7 @@ class WritesInAChildTests(unittest.TestCase):
         self.assertIs(record["proven"], False)
         made = sorted(name for kind, name in wall_linux.WRITE_FOLDER_NAMES.items()
                       if not kind.startswith("remove_") and record["writes"][kind] == "let_through")
-        self.assertEqual(seen["folder"], made, "what went through is really there, and both removals took place")
+        self.assertEqual(seen["folder"], sorted(made + ["write-me"]), "what went through is really there, and both removals took place")
         self.assert_harmless(seen)
         words = result["words"]
         self.assertEqual((words[0], words[-1]), (wall_linux.WORDS["not_loaded"], wall_linux.WORDS["what_to_do"]))
@@ -161,7 +160,7 @@ class WritesInAChildTests(unittest.TestCase):
         self.assertEqual([kind for kind in KINDS if record["writes"][kind] not in REFUSED], ["truncate"])
         self.assertEqual(record["writes"]["truncate"], "let_through")
         self.assertIs(record["proven"], False)
-        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d"])
+        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d", "write-me"])
         self.assert_harmless(seen)
         self.assertEqual(result["words"], [wall_linux.WORDS["not_loaded"],
                                            wall_linux.WORDS["let_through"].format(what=wall_linux.WORDS["truncate"]),
@@ -182,7 +181,7 @@ class WritesInAChildTests(unittest.TestCase):
         self.assertIs(record["proven"], False)
         self.assertIn(wall_linux.WORDS["not_tried"].format(what=wall_linux.WORDS["remove_folder"]), result["words"])
         self.assertEqual(record["writes_not_tried"], wall_linux.WRITES_NOT_TRIED)
-        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d"])
+        self.assertEqual(seen["folder"], ["remove-me", "remove-me.d", "write-me"])
 
     def test_unwalled_every_write_kind_goes_through_so_the_probe_is_not_vacuous(self):
         result, seen = run_writes_child(wall=False)
@@ -285,7 +284,7 @@ class WriteOutcomeTests(unittest.TestCase):
                     outcomes = wall_linux._write_outcomes(file, None)
                     self.assertEqual((outcomes["open_for_write"], outcomes["truncate"]), ("not_tried", "not_tried"))
             self.assertEqual(sorted(os.listdir(empty)), [])
-            self.assertEqual(sorted(os.listdir(taken)), ["made-file", "remove-me", "remove-me.d"])
+            self.assertEqual(sorted(os.listdir(taken)), ["made-file", "remove-me", "remove-me.d", "write-me"])
 
 
 def _record(writes: dict) -> dict:
@@ -293,13 +292,18 @@ def _record(writes: dict) -> dict:
                                          "_signal_other", "_reach_other", "_change_mode", "_kernel_surface")}
     with mock.patch.multiple(wall_linux, _write_outcomes=lambda *_a, **_k: dict(writes), _landlock_abi=lambda libc: 6,
                              **dict(stand_ins, **ALONE)), \
-            mock.patch.dict(wall_linux._STATE, {"failed": None}):
+            mock.patch.dict(wall_linux._STATE, {"failed": None, "allow_in_force": SHIPPED_IN_FORCE}):
         return wall_linux.probe_wall("/nonexistent/canary", 1)
 
 
 # The process alone, holding nothing open for writing: stand-ins, for the probes run in this process (the runner's own
 # threads and log files are not the record's to judge).
-ALONE = {"_threads_now": lambda: 1, "_descriptors_open_for_write": lambda: []}
+# the allow list in force as apply_wall names it when the shipped list is loaded: as if walled here
+SHIPPED_IN_FORCE = {"source": "beside_the_wall", "shipped": True, "digest": "sha256:" + "0" * 64, "rows": 187, "rows_not_shipped": [], "rows_taken_out": []}
+ALONE = {"_threads_now": lambda: 1, "_descriptors_open_for_write": lambda: [], "_maps_open_for_write": lambda: [],
+         "_walled_here": lambda: True, "_descriptors_unaccounted": lambda: [],
+         "_kept_and_not_closed": lambda: ([], []),
+         "_held_objects": lambda: ({k: "not_tried" if k in wall_linux.HELD_NOT_TRIED else "closed_by_wall" for k in wall_linux.HELD_KINDS}, dict(wall_linux.HELD_NOT_TRIED))}  # as if apply_wall ran here
 
 
 def _refuse(*_args, **_kwargs):
@@ -329,7 +333,7 @@ class ProvenNeedsEveryWriteKindTests(unittest.TestCase):
         stand_ins = {fn: _refuse for fn in ("_read_root", "_read_canary", "_start_program", "_open_sockets",
                                              "_signal_other", "_reach_other", "_change_mode", "_kernel_surface")}
         with mock.patch.multiple(wall_linux, _landlock_abi=lambda libc: 6, **dict(stand_ins, **ALONE)), \
-                mock.patch.dict(wall_linux._STATE, {"failed": None}):
+                mock.patch.dict(wall_linux._STATE, {"failed": None, "allow_in_force": SHIPPED_IN_FORCE}):
             record = wall_linux.probe_wall("/nonexistent/canary", 1)
         self.assertEqual(record["writes"], dict.fromkeys(KINDS, "not_tried"))
         self.assertIs(record["proven"], False)
@@ -438,15 +442,17 @@ elif mode == "fspath_thread":       # a thread starts while the paths are opened
                 start_thread()
             return self.path
     paths = [Late(path) for path in spec["paths"]]
-elif mode == "thread_in_filter":    # a thread starts after Landlock, while the filter is built
-    real_filter = w._filter
-    def filter_then_thread(*args, **kwargs):
-        start_thread()
-        return real_filter(*args, **kwargs)
-    w._filter = filter_then_thread
+elif mode == "thread_in_filter":    # a thread starts after Landlock, as the filter is loaded
+    real_no_new_privs, calls = w._no_new_privs, []
+    def no_new_privs_then_thread(libc):  # the second call is the loader's, after landlock_restrict_self
+        real_no_new_privs(libc)
+        calls.append(1)
+        if len(calls) == 2:
+            start_thread()
+    w._no_new_privs = no_new_privs_then_thread
 held = os.open(spec["held"], os.O_WRONLY | os.O_CLOEXEC) if mode == "descriptor" else None
 try:
-    w.apply_wall(paths)
+    w.apply_wall(paths, keep_descriptors=w._descriptors_now())
     out["apply"] = {"code": "applied", "step": ""}
 except w.WallRefused as exc:
     out["apply"] = {"code": exc.code, "step": exc.step, "detail": exc.detail}
@@ -567,7 +573,7 @@ class RoundInAChildTests(unittest.TestCase):
         self.assertEqual([kind for kind in KINDS if record["writes"][kind] not in REFUSED], ["make_socket_node"])
         self.assertEqual(record["writes"]["make_socket_node"], "let_through")
         self.assertIs(record["proven"], False)
-        self.assertEqual(seen["folder"], ["made-socket", "remove-me", "remove-me.d"])
+        self.assertEqual(seen["folder"], ["made-socket", "remove-me", "remove-me.d", "write-me"])
         self.assertIn(wall_linux.WORDS["let_through"].format(what=wall_linux.WORDS["make_socket_node"]), result["words"])
 
 
@@ -644,7 +650,7 @@ def _record_with(**alone) -> dict:
                                          "_signal_other", "_reach_other", "_change_mode", "_kernel_surface")}
     with mock.patch.multiple(wall_linux, _write_outcomes=lambda *_a, **_k: dict(writes), _landlock_abi=lambda libc: 3,
                              **dict(stand_ins, **dict(ALONE, **alone))), \
-            mock.patch.dict(wall_linux._STATE, {"failed": None}):
+            mock.patch.dict(wall_linux._STATE, {"failed": None, "allow_in_force": SHIPPED_IN_FORCE}):
         return wall_linux.probe_wall("/nonexistent/canary", 1)
 
 
@@ -709,11 +715,21 @@ class RoundSchemaTests(unittest.TestCase):
         self.assertNotEqual(_schema_errors(dict(h02, landlock_scopes=["signal"])), [])
         self.assertEqual(_schema_errors(dict(h02, landlock_abi=5, landlock_scopes=[])), [])
 
+    def test_below_abi_6_a_record_names_no_scope_and_what_the_wall_writes_validates(self):
+        h01 = _fixture("h01-a-proven-wall.json")
+        for abi in (5, 6):
+            with self.subTest(abi=abi):  # the scopes the wall itself asks at that ABI (a stand-in ABI: nothing is applied)
+                _, scopes = wall_linux._ruleset_attr(abi)
+                self.assertEqual(_schema_errors(dict(h01, landlock_abi=abi, landlock_scopes=scopes)), [])
+        for scopes in (["signal"], ["abstract_unix_socket", "signal"]):
+            with self.subTest(scopes=scopes):
+                self.assertNotEqual(_schema_errors(dict(h01, landlock_abi=5, landlock_scopes=scopes)), [])
+                self.assertNotEqual(_schema_errors(dict(h01, landlock_abi=5, landlock_scopes=scopes, proven=False,
+                                                        proven_over=None)), [], "proven or not")
+
     def test_a_proven_record_credits_only_truncation_to_the_filter(self):
         h01 = _fixture("h01-a-proven-wall.json")
-        # Below Landlock ABI 3 the filter holds truncation (h09); from ABI 3 on Landlock does, as for every kind.
-        self.assertEqual(_schema_errors(_fixture("h09-below-abi-3-the-filter-refuses-truncation.json")), [])
-        self.assertNotEqual(_schema_errors(dict(h01, writes=dict(h01["writes"], truncate="refused_by_filter"))), [])
+        self.assertEqual(_schema_errors(dict(h01, writes=dict(h01["writes"], truncate="refused_by_filter"))), [])
         for kind in KINDS:
             if kind != "truncate":
                 with self.subTest(kind=kind):

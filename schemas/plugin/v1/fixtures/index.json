@@ -503,7 +503,12 @@
     {
       "file": "good/host.v1/h10-host-gil-enabled.json",
       "schema": "host.v1.json#/$defs/refusal",
-      "shows": "The host refuses a call after it reads an enabled GIL."
+      "shows": "A call ran and the host then read its GIL as enabled: the refusal says ran, the call's result is withheld, and the daemon never sends that call again by itself."
+    },
+    {
+      "file": "good/host.v1/h12-host-gil-enabled-work-not-run.json",
+      "schema": "host.v1.json#/$defs/refusal",
+      "shows": "After that refusal the host refuses every later load and call before running it: the refusal says not_run."
     },
     {
       "file": "good/host.v1/h11-host-start-refused.json",
@@ -963,9 +968,14 @@
       "shows": "The user turned 'order' back on after the signing key was revoked."
     },
     {
+      "file": "good/install.v1/h05-registry-labels-for-two-manifests.json",
+      "schema": "install.v1.json",
+      "shows": "The installer recorded verified for one manifest's bytes and non_verified for another's. The label is not a grant."
+    },
+    {
       "file": "bad/install.v1/b01-a-field-the-reader-does-not-know.json",
       "schema": "install.v1.json",
-      "rule": "Today's reader refuses a top-level field it does not know, so version 1 adds none.",
+      "rule": "Today's reader refuses a top-level field it does not know. registry_labels is a field it knows; any other new field is still refused.",
       "expect": {
         "keyword": "additionalProperties",
         "at": ""
@@ -1035,6 +1045,24 @@
       }
     },
     {
+      "file": "bad/install.v1/b10-a-label-the-reader-does-not-know.json",
+      "schema": "install.v1.json",
+      "rule": "A registry label is verified or non_verified. Any other value is refused, and the label is not a grant.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/registry_labels/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "file": "bad/install.v1/b09-a-developer-key-that-is-not-a-key-id.json",
+      "schema": "install.v1.json",
+      "rule": "A developer key on a grant is 'ed25519:' and 32 lower-case hex digits, or null.",
+      "expect": {
+        "keyword": "pattern",
+        "at": "/grants/0/developer_key_id"
+      }
+    },
+    {
       "file": "bad/install.v1/m-install.v1.grant.permissions.json",
       "schema": "install.v1.json",
       "rule": "The object described at install.v1.json#/$defs/grant always carries 'permissions'.",
@@ -1075,6 +1103,11 @@
       "file": "good/manifest.v1/h03-the-version-1-permissions.json",
       "schema": "manifest.v1.json",
       "shows": "A plugin that asks for the five permissions that are new, and provisional, in version 1."
+    },
+    {
+      "file": "good/manifest.v1/h04-a-sandboxed-runtime.json",
+      "schema": "manifest.v1.json",
+      "shows": "A plugin that names 'python-sandboxed/1', the runtime of the host that follows; in this build it runs in the daemon's own process, as 'python-inprocess/1' does."
     },
     {
       "file": "bad/manifest.v1/b01-the-old-schema-name.json",
@@ -1142,7 +1175,7 @@
     {
       "file": "bad/manifest.v1/b08-a-runtime-nobody-defined.json",
       "schema": "manifest.v1.json",
-      "rule": "The only runtime in this draft is 'python-inprocess/1'.",
+      "rule": "A runtime nobody defined is refused; runtimes are only ever appended to the list in the schema.",
       "expect": {
         "keyword": "enum",
         "at": "/runtime"
@@ -1173,6 +1206,33 @@
       "expect": {
         "keyword": "additionalProperties",
         "at": ""
+      }
+    },
+    {
+      "file": "bad/manifest.v1/b12-a-reserved-runtime.json",
+      "schema": "manifest.v1.json",
+      "rule": "'wasm-component/1' is held for a later release: the parser refuses it 'runtime_reserved', with its own text.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/runtime"
+      }
+    },
+    {
+      "file": "bad/manifest.v1/b13-the-reserved-data-runtime.json",
+      "schema": "manifest.v1.json",
+      "rule": "'data/1' is held for a later release: the parser refuses it 'runtime_reserved', with its own text, and not as an unknown runtime.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/runtime"
+      }
+    },
+    {
+      "file": "bad/manifest.v1/b14-a-reserved-permission.json",
+      "schema": "manifest.v1.json",
+      "rule": "'memory' is held for a later release: the parser refuses it 'permission_reserved', with its own text, and the schema refuses it as a name its list of permissions does not hold.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/permissions/1"
       }
     },
     {
@@ -2022,6 +2082,31 @@
       "shows": "Draft 5 is additive: a draft 4 record that is not proven (no threads, no descriptors, the socket kind named as not tried) still validates and still reads as not proven."
     },
     {
+      "file": "good/wall.v1/h16-a-descriptor-handed-in-after-the-wall-is-not-a-wall.json",
+      "schema": "wall.v1.json",
+      "shows": "A descriptor reached the host after the wall and before the probe (handed in over a held connection): it is named by number and kind, and the record is not proven."
+    },
+    {
+      "file": "good/wall.v1/h17-no-wall-in-the-host-s-own-process-is-not-proven.json",
+      "schema": "wall.v1.json",
+      "shows": "The probe ran in a process where no wall was applied: it looked for the descriptors itself, nothing can be accounted against the wall's list, and the record is not proven."
+    },
+    {
+      "file": "good/wall.v1/h18-no-descriptors-named-to-keep-is-not-proven.json",
+      "schema": "wall.v1.json",
+      "shows": "The host named no descriptors to keep, so the wall closed nothing: a connected stream socket and a pipe signalling an owner, both held from before the wall, still acted after it, and the record is not proven."
+    },
+    {
+      "file": "good/wall.v1/h19-a-descriptor-the-wall-did-not-keep-is-not-proven.json",
+      "schema": "wall.v1.json",
+      "shows": "A descriptor the wall did not keep was still held after it: it is named by number and kind, and the record is not proven."
+    },
+    {
+      "file": "good/wall.v1/h20-a-kernel-without-rings-is-proven-with-the-ring-not-tried.json",
+      "schema": "wall.v1.json",
+      "shows": "Where the kernel makes no ring for the process, the ring is named as not tried with its reason, and the record can still be proven."
+    },
+    {
       "file": "bad/wall.v1/m-wall.v1.then.threads.json",
       "schema": "wall.v1.json",
       "rule": "A proven wall names its threads.",
@@ -2184,15 +2269,6 @@
       }
     },
     {
-      "file": "bad/wall.v1/m-wall.v1.then.writes-not-tried.writable-memory-map.json",
-      "schema": "wall.v1.json",
-      "rule": "A proven wall names 'writable_memory_map' among the kinds it did not try.",
-      "expect": {
-        "keyword": "required",
-        "at": "/writes_not_tried"
-      }
-    },
-    {
       "file": "bad/wall.v1/m-wall.v1.then.writes-not-tried.write-beneath-other-folder.json",
       "schema": "wall.v1.json",
       "rule": "A proven wall names 'write_beneath_other_folder' among the kinds it did not try.",
@@ -2202,30 +2278,752 @@
       }
     },
     {
-      "file": "bad/wall.v1/b12-proven-crediting-truncation-to-the-filter-at-abi-3.json",
+      "file": "bad/wall.v1/b12-proven-with-a-file-mapped-shared-and-writable.json",
       "schema": "wall.v1.json",
-      "rule": "A proven wall (draft 6) at Landlock ABI 3 or above credits a truncation to the filter, which holds truncation only below ABI 3.",
+      "rule": "A proven wall holds no file mapped shared and writable.",
       "expect": {
-        "keyword": "enum",
-        "at": "/writes/truncate"
+        "keyword": "maxItems",
+        "at": "/memory_maps_open_for_write"
       }
     },
     {
-      "file": "bad/wall.v1/b13-proven-at-abi-6-crediting-every-write-to-the-filter.json",
+      "file": "bad/wall.v1/b13-proven-when-the-maps-could-not-be-read.json",
       "schema": "wall.v1.json",
-      "rule": "A proven wall at Landlock ABI 6 credits every kind of write to the filter: the record shows the filter and not the wall.",
+      "rule": "A proven wall read the list of its maps.",
       "expect": {
-        "keyword": "enum",
-        "at": "/writes/open_for_write"
+        "keyword": "type",
+        "at": "/memory_maps_open_for_write"
       }
     },
     {
-      "file": "bad/wall.v1/b14-proven-below-abi-3-with-truncation-refused-elsewhere.json",
+      "file": "bad/wall.v1/m-wall.v1.then.memory-maps-open-for-write.json",
       "schema": "wall.v1.json",
-      "rule": "A proven wall below Landlock ABI 3 names a truncation refused elsewhere: below ABI 3 the filter or Landlock must refuse it.",
+      "rule": "A proven wall says which files it held mapped for writing.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.memory-maps-open-for-write.0.json",
+      "schema": "wall.v1.json",
+      "rule": "A map entry is closed: a field nobody defined (a file's name, say) is refused.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/memory_maps_open_for_write/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.memory-maps-open-for-write.0.map.json",
+      "schema": "wall.v1.json",
+      "rule": "A map entry always carries 'map'.",
+      "expect": {
+        "keyword": "required",
+        "at": "/memory_maps_open_for_write/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.descriptors-seen-by.json",
+      "schema": "wall.v1.json",
+      "rule": "The way the descriptors were seen is kernel_list_after_wall or scan_by_number.",
       "expect": {
         "keyword": "enum",
-        "at": "/writes/truncate"
+        "at": "/descriptors_seen_by"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b14-proven-with-a-descriptor-handed-in-after-the-wall.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall held no descriptor that its list after the wall did not hold.",
+      "expect": {
+        "keyword": "maxItems",
+        "at": "/descriptors_unaccounted"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b15-proven-when-not-every-descriptor-could-be-accounted-for.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall accounted for every descriptor it held.",
+      "expect": {
+        "keyword": "type",
+        "at": "/descriptors_unaccounted"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b16-proven-with-no-wall-in-its-own-process.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record was made in the process the wall was applied to.",
+      "expect": {
+        "keyword": "const",
+        "at": "/descriptors_seen_by"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.descriptors-unaccounted.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall says which descriptors it could not account for.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.descriptors-seen-by.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall says how its descriptors were found.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.descriptors-unaccounted.0.json",
+      "schema": "wall.v1.json",
+      "rule": "An unaccounted descriptor entry is closed: a field nobody defined (a file's name, say) is refused.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/descriptors_unaccounted/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-unaccounted.0.descriptor.json",
+      "schema": "wall.v1.json",
+      "rule": "An unaccounted descriptor entry names its number.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_unaccounted/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-unaccounted.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "An unaccounted descriptor entry names its kind.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_unaccounted/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.descriptors-unaccounted.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "An unaccounted descriptor's kind is one the kernel gives.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/descriptors_unaccounted/0/kind"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b17-proven-with-no-descriptors-named-to-keep.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall closed every descriptor the host did not keep.",
+      "expect": {
+        "keyword": "type",
+        "at": "/descriptors_kept"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b18-proven-with-a-descriptor-not-closed.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall held no descriptor it did not keep.",
+      "expect": {
+        "keyword": "maxItems",
+        "at": "/descriptors_not_closed"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b19-proven-with-a-held-object-that-acted.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall let no object held from before it act after it.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/held_objects/stream_socket"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b20-proven-with-a-held-kind-missing.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object; proven is never said over a kind not probed.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b21-proven-with-a-kind-not-tried-and-no-reason.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the reason of every kind it did not try.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects_not_tried"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b22-proven-with-a-ring-not-made.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall made a ring and showed it could not act, or names the kernel's refusal of rings.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/held_objects/ring"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b23-proven-with-a-namespace-said-closed.json",
+      "schema": "wall.v1.json",
+      "rule": "A kind the wall does not make is named not tried, never covered by proven.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/held_objects/namespace"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.descriptors-kept.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the descriptors it kept.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.descriptors-not-closed.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the descriptors it did not close.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.held-objects.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the outcome of each held object it tried.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.held-objects-not-tried.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the reason of each kind it did not try.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.held-objects.json",
+      "schema": "wall.v1.json",
+      "rule": "The kinds of held objects are the wall's own list: a kind nobody defined is refused.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.held-objects.ring.json",
+      "schema": "wall.v1.json",
+      "rule": "A held object's outcome is one the probe gives.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/held_objects/ring"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.held-objects-not-tried.json",
+      "schema": "wall.v1.json",
+      "rule": "The reasons name kinds of the wall's own list only.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/held_objects_not_tried"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.ring.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.datagram-socket.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.stream-socket.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.signal-owner.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.shared-map.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.held-objects.namespace.json",
+      "schema": "wall.v1.json",
+      "rule": "A record names the outcome of every kind of held object.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.held-objects-not-tried.namespace.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names why it did not try a namespace.",
+      "expect": {
+        "keyword": "required",
+        "at": "/held_objects_not_tried"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.descriptors-kept.0.json",
+      "schema": "wall.v1.json",
+      "rule": "A kept descriptor entry is closed: a field nobody defined (a file's name, say) is refused.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/descriptors_kept/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-kept.0.descriptor.json",
+      "schema": "wall.v1.json",
+      "rule": "A kept descriptor entry names its number.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_kept/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-kept.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "A kept descriptor entry names its kind.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_kept/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.descriptors-kept.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "A kept descriptor's kind is one the kernel gives.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/descriptors_kept/0/kind"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.descriptors-not-closed.0.json",
+      "schema": "wall.v1.json",
+      "rule": "A not closed descriptor entry is closed: a field nobody defined (a file's name, say) is refused.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/descriptors_not_closed/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-not-closed.0.descriptor.json",
+      "schema": "wall.v1.json",
+      "rule": "A not closed descriptor entry names its number.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_not_closed/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.descriptors-not-closed.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "A not closed descriptor entry names its kind.",
+      "expect": {
+        "keyword": "required",
+        "at": "/descriptors_not_closed/0"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.descriptors-not-closed.0.kind.json",
+      "schema": "wall.v1.json",
+      "rule": "A not closed descriptor's kind is one the kernel gives.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/descriptors_not_closed/0/kind"
+      }
+    },
+    {
+      "file": "good/wall.v1/h21-a-widened-list-is-not-proven-and-says-over-which-list.json",
+      "schema": "wall.v1.json",
+      "shows": "A list with a row not in the shipped list is not proven; where every other part held, the record says it was shown over the widened list and names the row."
+    },
+    {
+      "file": "good/wall.v1/h22-a-list-with-a-row-taken-out-can-be-proven.json",
+      "schema": "wall.v1.json",
+      "shows": "A list that only takes rows out of the shipped list refuses more, so the record can be proven over the shipped list; the row taken out is named."
+    },
+    {
+      "file": "bad/wall.v1/b24-proven-with-a-row-not-in-the-shipped-list.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record holds no row that is not in the shipped list.",
+      "expect": {
+        "keyword": "maxItems",
+        "at": "/allow_list/rows_not_shipped"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b25-proven-said-over-a-widened-list.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record is shown over the shipped list.",
+      "expect": {
+        "keyword": "const",
+        "at": "/proven_over"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b26-not-proven-said-over-the-shipped-list.json",
+      "schema": "wall.v1.json",
+      "rule": "A record that is not proven is not said to be shown over the shipped list.",
+      "expect": {
+        "keyword": "not",
+        "at": "/proven_over"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b27-widened-list-with-no-row-named.json",
+      "schema": "wall.v1.json",
+      "rule": "A record shown over a widened list names the rows not in the shipped list.",
+      "expect": {
+        "keyword": "minItems",
+        "at": "/allow_list/rows_not_shipped"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.allow-list.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the allow list in force.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.proven-over.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall says what it is shown over.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.allow-list.source.json",
+      "schema": "wall.v1.json",
+      "rule": "The list's source is one of the two the schema names.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/allow_list/source"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.allow-list.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list carries only the fields the schema names.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.source.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its source.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.shipped.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its shipped.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.digest.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its digest.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.rows.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its rows.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.rows-not-shipped.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its rows not shipped.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.allow-list.rows-taken-out.json",
+      "schema": "wall.v1.json",
+      "rule": "The allow list in force names its rows taken out.",
+      "expect": {
+        "keyword": "required",
+        "at": "/allow_list"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.proven-over.json",
+      "schema": "wall.v1.json",
+      "rule": "What a record is shown over is one of the values the schema names.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/proven_over"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b28-widened-list-with-no-list-named.json",
+      "schema": "wall.v1.json",
+      "rule": "A record shown over a widened list names the list in force.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "good/wall.v1/h23-a-list-with-no-shared-wait-is-proven-without-that-limit.json",
+      "schema": "wall.v1.json",
+      "shows": "Where the list in force lets no futex wait that is not private through, a proven record names the other limits and not the shared wait."
+    },
+    {
+      "file": "bad/wall.v1/b29-proven-with-a-shared-wait-and-its-limit-not-named.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record that lets a shared wait through names what it lets another process learn.",
+      "expect": {
+        "keyword": "required",
+        "at": "/limits_of_proven"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b30-proven-with-no-shared-waits-named.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record names the shared waits of the list in force.",
+      "expect": {
+        "keyword": "type",
+        "at": "/shared_waits_allowed"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.shared-waits-allowed.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the shared waits it lets through.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.limits-of-proven.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names what it is not proven over.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.limits-of-proven.json",
+      "schema": "wall.v1.json",
+      "rule": "The limits of proven are only the ones the schema names.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/limits_of_proven"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.limits-of-proven.what-the-process-shows.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the limit what the process shows.",
+      "expect": {
+        "keyword": "required",
+        "at": "/limits_of_proven"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.limits-of-proven.page-cache-residency.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the limit page cache residency.",
+      "expect": {
+        "keyword": "required",
+        "at": "/limits_of_proven"
+      }
+    },
+    {
+      "file": "good/wall.v1/h24-a-kernel-that-gives-no-count-is-not-proven.json",
+      "schema": "wall.v1.json",
+      "shows": "Where the kernel gives no count of the descriptors, the probe cannot tell whether it found every one: the record says so and is not proven."
+    },
+    {
+      "file": "bad/wall.v1/b31-proven-when-the-kernel-gave-no-count.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven record was made where the kernel gave the count of the descriptors.",
+      "expect": {
+        "keyword": "const",
+        "at": "/descriptors_counted_by"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.descriptors-counted-by.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall says how it knew it found every descriptor.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.descriptors-counted-by.json",
+      "schema": "wall.v1.json",
+      "rule": "How the descriptors were counted is one of the values the schema names.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/descriptors_counted_by"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.limits-of-proven.process-times.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the limit process times.",
+      "expect": {
+        "keyword": "required",
+        "at": "/limits_of_proven"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the choice of the shared wait.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.then.filter-program.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names the program its filter was handed.",
+      "expect": {
+        "keyword": "required",
+        "at": ""
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "The choice of the shared wait is keep, refuse or null.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/shared_wait"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.then.shared-wait.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall names keep or refuse as the choice of the shared wait.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/shared_wait"
+      }
+    },
+    {
+      "file": "bad/wall.v1/u-wall.v1.filter-program.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry carries only the fields the schema names.",
+      "expect": {
+        "keyword": "additionalProperties",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.algorithm.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names its algorithm.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.digest.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names its digest.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/m-wall.v1.filter-program.instructions.json",
+      "schema": "wall.v1.json",
+      "rule": "The program entry names the count of its instructions.",
+      "expect": {
+        "keyword": "required",
+        "at": "/filter_program"
+      }
+    },
+    {
+      "file": "bad/wall.v1/v-wall.v1.filter-program.algorithm.json",
+      "schema": "wall.v1.json",
+      "rule": "The program's digest is taken by sha256.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/filter_program/algorithm"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b32-scopes-named-below-abi-6.json",
+      "schema": "wall.v1.json",
+      "rule": "Below Landlock ABI 6 the wall asks no scope, so a record names none.",
+      "expect": {
+        "keyword": "maxItems",
+        "at": "/landlock_scopes"
       }
     }
   ]

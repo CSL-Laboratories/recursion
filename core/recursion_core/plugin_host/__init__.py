@@ -4,11 +4,16 @@ What this host is and is not. Plugin code runs in this very process. Every frame
 plugin's voice: the plugin can read the daemon's next message and write any frame this host may write,
 by the channel's two descriptors, and neither a guard in this module nor a wall around the process can
 keep it from those descriptors. The guards here (one plugin and one load per host, nothing before hello,
-core requests only from the plugin's own thread) keep an honest plugin in order; they are not a
-boundary. The boundary is on the daemon's side, which must check every request that arrives on the
+core requests only from the plugin's own thread and one at a time) keep an honest plugin in order; they
+are not a boundary. The boundary is on the daemon's side, which must check every request that arrives on the
 channel against that plugin's grant and must take no result on trust (the daemon's reader of this
 channel is a later draft and that rule is its first requirement), and the wall around the process,
-which limits what the process can do to the machine.
+which limits what the process can do to the machine. With this draft alone, do not run a plugin you
+do not trust.
+
+``wall_linux``: the wall a host applies to itself on Linux (Landlock and one seccomp filter, through
+``ctypes`` and ``os``) and the probe that proves it from inside and returns the record ``wall.v1``.
+Nothing here imports the daemon, and importing this package walls nothing: only a call does.
 
 The wall. Before it reads its first load, the host walls itself in (``wall_linux.apply_wall``, with the
 Python install as the only path it may read) and proves that wall from inside (``wall_linux.probe_wall``,
@@ -20,8 +25,7 @@ A host whose record is not proven, or whose wall was refused, answers every load
 ``plugin_wall_unproven`` naming what is missing, loads nothing and runs no plugin byte. Nothing on
 the channel, in a manifest, in a file or in a setting reaches that step: it runs once, before the host
 reads any message, and nothing here offers a way around it. Outside Linux there is no wall, so no load
-is ever taken there. Until the daemon's reader of this channel exists, do not run a plugin you do not
-trust.
+is ever taken there.
 """
 
 from __future__ import annotations
@@ -29,10 +33,11 @@ from __future__ import annotations
 import base64
 import io
 import os
+import re
 import shutil
 import sys
 import types
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from itertools import count
 from threading import get_ident
@@ -59,9 +64,16 @@ DEFAULT_GIL_CHECK = "on"
 # hide a starter's own LC_CTYPE, which the locale step may overwrite. So there an image counts as clean
 # only when this host made it itself (it carries RESTARTED) and os.environ then holds the marker alone;
 # the one name the interpreter itself may add to os.environ is LC_CTYPE, and it is set aside only with
-# a value that locale step writes.
+# a value that locale step writes. On macOS the platform itself writes one more name: CoreFoundation,
+# which the interpreter links there, writes __CF_USER_TEXT_ENCODING into the environment of a process
+# that lacks it, so the image the restart makes holds it although the restart passed the marker alone.
+# It is set aside on macOS only, and only with a value of the form CoreFoundation writes: three numbers
+# joined by colons, the first in hex (the user, the text encoding, the region). Any other name, or that
+# name with any other value or on any other system, still leaves the image not clean.
 RESTART_GUARD = "CSL_PLUGIN_HOST_CLEAN"
 _LOCALE_NAME, _LOCALE_VALUES = "LC_CTYPE", ("C.UTF-8", "C.utf8", "UTF-8")
+_MACOS_NAME = "__CF_USER_TEXT_ENCODING"
+_MACOS_VALUE = re.compile(r"0x[0-9A-Fa-f]{1,8}(?::(?:0x[0-9A-Fa-f]{1,8}|[0-9]{1,10})){2}")
 
 # How many restarts there are is decided by the mechanism, not by a figure: a restart appends this one
 # word to the command line, and an image that carries it never restarts again. A host whose block is
@@ -77,7 +89,8 @@ RESTARTED = "--restarted-once"
 # ends with one of these statuses. They are named parts of this program's interface, not settings:
 # 71 (sysexits EX_OSERR) the restart could not be made; 78 (EX_CONFIG) the environment was not clean
 # after the restart. 0 is a clean end and 1 an internal failure of the host.
-# 66 (EX_NOINPUT) the folder handed for Recursion's own code is not one that holds it (see START_CODE).
+# 66 (EX_NOINPUT) the folder handed for Recursion's own code is not one that holds it, or Recursion's code
+# there fails to import (see START_CODE).
 START_REFUSED = "host_start_refused"
 EXIT_RESTART_FAILED = 71
 EXIT_ENVIRONMENT_NOT_CLEAN = 78
@@ -95,6 +108,14 @@ _FOLDER_TEXT = (
     ": the plugin host could not start because the folder it was given for Recursion's own code is not "
     "an absolute folder that holds that code, so no plugin code ran. Reinstall Recursion by its recipe, or "
     "give the daemon's plugin hosts the folder that holds recursion_core. The folder given: ")
+# What the daemon reads when the folder holds Recursion's code but that code fails to import: the exception's type and
+# the first line of its words stand between the two parts.
+CORE_CODE_FAILED = "core_code_failed"
+_FAILED_TEXT = (
+    ": the plugin host could not start because Recursion's own code in the folder it was given failed to import (")
+_FAILED_TAIL = (
+    "), so no plugin code ran. Reinstall Recursion by its recipe, or give the daemon's plugin hosts a folder whose "
+    "recursion_core imports whole. The folder given: ")
 # The channel's own limit on a refusal's detail (host_channel), not a setting.
 _DETAIL_MAX = 1000
 
@@ -106,21 +127,37 @@ _DETAIL_MAX = 1000
 # the argv). A folder that is not absolute, is not a folder or holds no recursion_core is refused on the
 # channel (START_REFUSED, detail FOLDER_REFUSED and the words above) and the host ends with
 # EXIT_FOLDER_REFUSED; it writes those two frames itself, because the channel's codec is part of the code it
-# could not find. The code holds no dollar sign and no percent sign, so no launcher reads a variable or a
-# specifier into it.
+# could not find. A folder that holds that code but whose code fails to import (an import error inside the tree,
+# a syntax error, any exception) is refused the same way and with the same status, with the detail
+# CORE_CODE_FAILED and words that name the exception's type and the first line of its words; the words above stay
+# for a folder where recursion_core or its plugin_host is not found. The code holds no dollar sign and no percent
+# sign, so no launcher reads a variable or a specifier into it.
 START_CODE = "\n".join((
     "import os, sys",
     "folder = sys.argv[1] if len(sys.argv) > 1 else ''",
     "start = None",
-    "if os.path.isabs(folder) and os.path.isdir(os.path.join(folder, 'recursion_core')):",
+    "failed = ''",
+    "if os.path.isabs(folder) and os.path.isfile(os.path.join(folder, 'recursion_core', '__init__.py')):",
     "    sys.path.insert(0, folder)",
     "    try:",
-    "        from recursion_core.plugin_host import start",
-    "    except ImportError:",
+    "        import recursion_core.plugin_host as _ph",
+    "        _pkg = os.path.realpath(os.path.join(folder, 'recursion_core')) + os.sep",
+    "        _mod = os.path.realpath(getattr(_ph, '__file__', '') or '')",
+    "        if _mod.startswith(_pkg):",
+    "            start = _ph.start",
+    "    except BaseException as exc:",
     "        start = None",
+    "        if not (isinstance(exc, ModuleNotFoundError) and exc.name in %r):"
+    % (('recursion_core', 'recursion_core.plugin_host'),),
+    "            lines = str(exc).splitlines()",
+    "            failed = type(exc).__name__ + ': ' + (lines[0] if lines else '')",
     "if start is None:",
     "    import json, struct",
-    "    detail = (%r + repr(folder))[:%d]" % (FOLDER_REFUSED + _FOLDER_TEXT, _DETAIL_MAX),
+    "    if failed:",
+    "        detail = (%r + failed + %r + repr(folder))[:%d]" % (CORE_CODE_FAILED + _FAILED_TEXT, _FAILED_TAIL,
+                                                               _DETAIL_MAX),
+    "    else:",
+    "        detail = (%r + repr(folder))[:%d]" % (FOLDER_REFUSED + _FOLDER_TEXT, _DETAIL_MAX),
     "    frames = b''",
     "    for message in ({'type': 'hello', 'channel': %r}," % hc.CHANNEL,
     "                    {'type': 'refusal', 'id': None, 'code': %r, 'detail': detail}):" % START_REFUSED,
@@ -366,10 +403,13 @@ def _refused_by_wall(kind, abi):
     return wall_linux.WRITE_OUTCOMES[:1]
 
 
+
+
 def _environment_is_clean():
     """True when the environment block holds nothing, or exactly RESTART_GUARD=1 (see above).
 
-    Without the kernel's record it is true only for an image this host made by its own restart."""
+    Without the kernel's record it is true only for an image this host made by its own restart, and the
+    names the interpreter and, on macOS, the platform write there are set aside as said above."""
     try:
         with open("/proc/self/environ", "rb") as record:
             held = [item for item in record.read().split(b"\0") if item]
@@ -382,6 +422,8 @@ def _environment_is_clean():
     environment = dict(os.environ)
     if environment.get(_LOCALE_NAME) in _LOCALE_VALUES:
         del environment[_LOCALE_NAME]
+    if sys.platform == "darwin" and _MACOS_VALUE.fullmatch(environment.get(_MACOS_NAME, "")):
+        del environment[_MACOS_NAME]
     return environment in ({}, {RESTART_GUARD: "1"})
 
 
@@ -407,12 +449,18 @@ def _found_after_restart():
     loses is every variable, and the variable that adds folders to the import path is PYTHONPATH (isolated
     mode reads none). So its import path is this one without PYTHONPATH's folders, the handed folder kept,
     and each finder on sys.meta_path is asked with that path, as the restarted image would ask it."""
-    taken = set()
+    taken = Counter()
     if not (sys.flags.isolated or sys.flags.ignore_environment):
-        taken = {os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry}
+        taken = Counter(os.path.abspath(entry) for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep) if entry)
     if _handed_folder is not None:
-        taken.discard(os.path.abspath(_handed_folder))
-    path = [entry for entry in sys.path if os.path.abspath(entry) not in taken]
+        taken.pop(os.path.abspath(_handed_folder), None)
+    path = []
+    for entry in sys.path:
+        key = os.path.abspath(entry)
+        if taken[key] > 0:
+            taken[key] -= 1
+            continue
+        path.append(entry)
     own = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     saved = sys.path[:]
     sys.path[:] = path
@@ -578,6 +626,33 @@ def _check_json(value):
     raise TypeError("expected a JSON value")
 
 
+def _ran(answer, failure):
+    """Whether plugin code may have run for one load or call that has ended.
+
+    False only when the channel's own checks refused the work before any plugin code ran: the answer is a refusal
+    of any code but call_failed and nothing was raised (an unknown, reserved or not offered call name, arguments
+    that are not the call's own, a load of another plugin or a second load). Everything else ran: a result, a load
+    that bound, and every failure, also a plugin's SystemExit (an artifact that does not compile at a load before any
+    plugin code ran in this host is refused message_invalid by the load itself, so it did not run)."""
+    if failure is not None or answer is None or answer["type"] != "refusal":
+        return True
+    return answer["code"] == "call_failed"
+
+
+# The detail of a load whose artifact does not compile before any plugin code ran in this host (message_invalid).
+_NOT_COMPILED = "load: the artifact does not compile"
+
+
+class _HostEnds(BaseException):
+    """Carries a KeyboardInterrupt or SystemExit raised inside compile, at a load before any plugin code ran in this
+    host, out to _work: the host's own end."""
+
+
+# The words of a core request made inside another one's wait on the same thread (a ChannelReentered).
+_NESTED = ("core requests do not nest: an earlier core request of this plugin is still waiting for its answer; "
+           "make this request after that one returns")
+
+
 class _Program:
     def __init__(self, channel, probe, wall=(None, "wall_not_applied")):
         self._channel, self._probe = channel, probe
@@ -589,14 +664,23 @@ class _Program:
         self._core_ids = count()
         self._thread = get_ident()
         self._plugin_id = self._module = None
-        self._greeted = self._closed = self._gil_latched = False
+        self._greeted = self._closed = self._gil_latched = self._core_pending = self._worked = False
         self._gil_check, self._gil = DEFAULT_GIL_CHECK, "unknown"
+        # Set just before the module's code is first executed: from then on plugin code has run in this host.
+        self._plugin_code_ran = False
 
     def status(self) -> dict:
-        """Snapshot of the GIL gate and the latest GIL reading."""
+        """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
+        or "enabled_between_calls" when it was found enabled at the start of a load or call, not after one."""
         return {"gil_check": self._gil_check, "gil": self._gil, "accepting_work": not self._gil_latched}
 
     def serve(self):
+        """Send this host's hello, then answer the daemon until the channel ends.
+
+        The channel ends at the end of input, or at the daemon's bye at ANY time, also before the
+        daemon's hello and while a core request waits: the host then sends nothing more (its own
+        hello is already out), reads no later frame and returns, so nothing after a bye is taken.
+        """
         hello = {"type": "hello", "channel": hc.CHANNEL}
         if type(self._wall_record) is dict:
             hello["wall"] = self._wall_record
@@ -643,25 +727,46 @@ class _Program:
         if answer is not None:
             self._channel.send(answer)
 
+    def _read_gil_at_start(self):
+        """True when an enforcing host that is still taking work reads its GIL as enabled before a load or call.
+
+        Read only from the second load or call on: before the first one no plugin code has run in this host, and
+        the read at the end of that first work sees the host's own state as before."""
+        return not self._gil_latched and self._worked and self._gil_check != "off" and self._probe.gil_enabled()
+
+    def _latch(self):
+        self._gil_latched = True
+        self._handlers.clear()
+        self._module = None
+
     def _work(self, message):
         if message["type"] == "load" and self._wall_missing:
             self._channel.send(self._wall_refusal(message))
             return
+        # The lock found on at the START: it turned on between calls (a thread of the plugin, say), so this work
+        # is not charged with it: it does not run and is answered not_run, and the record says between calls.
+        between = self._read_gil_at_start()
+        if between:
+            self._gil = "enabled_between_calls"
+            self._latch()
         if self._gil_latched:
-            self._channel.send(self._gil_refusal(message))
+            self._channel.send(self._gil_refusal(message, hc.GIL_WORK_NOT_RUN))
             return
+        self._worked = True
         answer = failure = None
         try:
             answer = self._load(message) if message["type"] == "load" else self._end.receive(message)
+        except _HostEnds as end:
+            # Nothing is sent for this load: no answer may say that it ran, and the host ends with the exception.
+            self._closed = True
+            raise end.args[0] from None
         except BaseException as exc:
             # A plugin can raise SystemExit too. Read the GIL before answering.
             failure = exc
         self._gil = "enabled" if self._probe.gil_enabled() else "disabled"
         if self._gil == "enabled" and self._gil_check != "off":
-            self._gil_latched = True
-            self._handlers.clear()
-            self._module = None
-            answer = self._gil_refusal(message)
+            self._latch()
+            answer = self._gil_refusal(message, hc.GIL_WORK_RAN if _ran(answer, failure) else hc.GIL_WORK_NOT_RUN)
         elif failure is not None:
             answer = self._failed(message, failure)
         if not self._closed and answer is not None:
@@ -677,8 +782,9 @@ class _Program:
                                                                                       self._wall_missing)))
 
     @staticmethod
-    def _gil_refusal(message):
-        return hc.refusal(message, hc.ChannelRefusal("host_gil_enabled"))
+    def _gil_refusal(message, word):
+        """host_gil_enabled, its detail the word that says whether the work it answers ran in this host."""
+        return hc.refusal(message, hc.ChannelRefusal("host_gil_enabled", word))
 
     @staticmethod
     def _failed(message, exc):
@@ -695,9 +801,30 @@ class _Program:
 
         # Verification and admission already ran. The manifest stays opaque.
         files = {path: base64.b64decode(data) for path, data in message["files"].items()}
-        code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+        # At a load before any plugin code ran in this host (the first, or one retried after artifacts that did not
+        # compile), what compile raises comes from the compiler alone. Once plugin code has run (a load whose module
+        # raised at its top level, or whose bind_core raised, may be retried), plugin code it left behind (a trace
+        # or profile function, say) may run inside compile and raise there: the host cannot tell it from the
+        # compiler, so anything compile raises is then handled as every other failure of plugin code (call_failed,
+        # or ran with the lock on), the safer word: the work may have run.
+        try:
+            code = compile(files[ARTIFACT], "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+        except Exception:
+            if self._plugin_code_ran:
+                raise
+            # No plugin code ran, whatever compile raised (a SyntaxError, a ValueError for a null byte, a
+            # RecursionError or a MemoryError for an artifact nested too deep): the load cannot be taken
+            # (call_failed is kept for plugin code that ran).
+            return hc.refusal(message, hc.ChannelRefusal("message_invalid", _NOT_COMPILED))
+        except BaseException as exc:
+            if self._plugin_code_ran:
+                raise
+            # A KeyboardInterrupt or SystemExit inside compile before any plugin code ran in this host: the
+            # exception is the host's own end, never an answer.
+            raise _HostEnds(exc) from None
         module = types.ModuleType("csl_plugin_" + plugin_id.replace(".", "_").replace("-", "_"))
         module.__dict__["package"] = _Package(files)
+        self._plugin_code_ran = True
         exec(code, module.__dict__)
         bind = module.__dict__.get("bind_core")
         if callable(bind):
@@ -707,25 +834,66 @@ class _Program:
         return None
 
     def _relay_core(self, request: bytes) -> bytes:
+        """Send one core request for the plugin and return the daemon's answer.
+
+        ONE RULE for a request made from inside another on the same thread (plugin code that a trace or
+        profile function, a signal handler or a finalizer runs): while a core request waits for its
+        answer, or while this thread is inside the channel end's own section, a core request is refused at
+        the plugin's own call with ``hc.ChannelReentered`` (a ``RuntimeError``) before anything is sent or
+        read, so it never waits on the channel or on the end's lock and no answer of it comes late; the
+        request the thread was busy with still gets its own answer when the handler or trace function that
+        made the nested request catches its refusal, and a request made after it returns is sent as usual
+        with the next id. A refusal that a signal handler or a trace function lets escape unwinds the
+        waiting request, as any exception raised there does: the waiting request raises it, the call is
+        answered ``call_failed`` unless the plugin's own code catches it, the daemon's answer that arrives
+        after it is refused ``message_invalid`` (detail ``core: no pending request``), and the host goes
+        on. A request is refused as nested only while a wait of this program's
+        ``_relay_core`` is still running below it on this thread (its frame is on the stack): a mark left
+        set by plugin code that raised at the first or the last line of a wait (a trace function, say) is
+        cleared, and the request goes on. A refusal of this request that arrives is raised as
+        ``hc.ChannelRefusal`` whatever its code: a code this release does not list is kept as it came
+        (``known`` is then False).
+        """
         if get_ident() != self._thread:
             raise RuntimeError("core requests run on the plugin dispatch thread")
+        if self._core_pending:
+            if self._waiting_below():
+                raise hc.ChannelReentered(_NESTED)
+            # Left set by plugin code that raised at the first or the last line of a wait: no wait runs below.
+            self._core_pending = False
+        if self._end._is_inside():
+            raise hc.ChannelReentered()
         if self._closed:
             raise EOFError("plugin channel ended")
         if type(request) is not bytes:
             raise TypeError("core requests are bytes")
         id_ = next(self._core_ids)
-        self._channel.send({"type": "core", "id": id_, "bytes_b64": base64.b64encode(request).decode("ascii")})
-        while (message := self._read_peer()) is not None:
-            kind = message["type"]
-            if kind == "core" and message["id"] == id_:
-                return base64.b64decode(message["bytes_b64"])
-            if kind == "refusal" and message["id"] == id_:
-                raise hc.ChannelRefusal(message["code"], message["detail"])
-            if kind in ("call", "load"):
-                self._deferred.append(message)
-            else:
-                self._dispatch(message)
-        raise EOFError("plugin channel ended")
+        try:
+            self._core_pending = True
+            self._channel.send({"type": "core", "id": id_, "bytes_b64": base64.b64encode(request).decode("ascii")})
+            while (message := self._read_peer()) is not None:
+                kind = message["type"]
+                if kind == "core" and message["id"] == id_:
+                    return base64.b64decode(message["bytes_b64"])
+                if kind == "refusal" and message["id"] == id_:
+                    raise hc._read_refusal(message)
+                if kind in ("call", "load"):
+                    self._deferred.append(message)
+                else:
+                    self._dispatch(message)
+            raise EOFError("plugin channel ended")
+        finally:
+            self._core_pending = False
+
+    def _waiting_below(self):
+        """True while a frame of this program's ``_relay_core`` runs below the caller's own frame on this thread."""
+        frame = sys._getframe(2)
+        while frame is not None:
+            if frame.f_code is _Program._relay_core.__code__ and frame.f_locals.get("self") is self:
+                return True
+            frame = frame.f_back
+        return False
+
 
 
 def _unproven_detail(record, missing):
@@ -762,14 +930,18 @@ def _unproven_detail(record, missing):
     return (text[:room] + tail)[-_DETAIL_MAX:] if len(text) > room else text + tail
 
 
+
 def start(folder):
     """The entry of START_CODE: run the host with Recursion's own code taken from ``folder``.
 
     ``folder`` is on the import path already. ``main`` is read here, at the call, so a stand-in for it
-    is the one that runs."""
+    is the one that runs. Once ``main`` returns (the channel has ended), this entry point ends the process
+    with ``os._exit(0)``, as ``__main__.py`` does, so a plugin's non-daemon thread or ``atexit`` hook cannot
+    outlive the channel; exceptions raised by ``main`` still unwind normally."""
     global _handed_folder
     _handed_folder = folder
-    return main()
+    main()
+    os._exit(0)
 
 
 def main(*, gil_probe: GilProbe | None = None) -> dict:

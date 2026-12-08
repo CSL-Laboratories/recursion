@@ -2,8 +2,8 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "host.v1.json",
   "title": "host.v1: every message between the daemon and a plugin host ('csl-plugin-host/1')",
-  "x-version": "1.0-draft.4",
-  "description": "One channel per loaded plugin; every load on a channel names the plugin the channel was opened for. This file holds every message on it. A plugin's whole world is the messages on its one channel to the daemon: the plugin imports nothing from Recursion and shares no object with the daemon. FRAMING: the length-prefixed frames of control_transport/framing.py, reused as they are: a 4-byte big-endian length, then that many bytes of UTF-8 JSON holding one object. FRAME SIZE: a load frame (daemon to host only) may be as large as the daemon's largest package needs: the daemon's largest manifest and largest package file (MAX_MANIFEST_BYTES and MAX_ARTIFACT_BYTES of plugin_security/limits.py, the sizes daemon/plugins.py reads) as base64, plus the load's envelope with the longest plugin id; that limit is computed from those constants, never a second number. Every other frame, and every frame a host sends, is at most 1 MiB. A package that still does not fit one load frame is refused on the daemon's side with 'load_too_large' and is never sent; it is never a frame error. No load comes in parts in this release. Every byte string on the channel is standard base64 with padding, in a field whose name ends in '_b64'. THE MESSAGES (each in $defs): hello (each side, once, first); load (daemon to host: one plugin's id, its manifest bytes and its verified package files as bytes; load may arrive after hello at any time, even though the daemon sends it only at start in this release); call (either side: a call NAME taken from the one append-only list x-call-names, with its arguments; the daemon calls a plugin's function by name, and a plugin's host calls a broker handle by name); core (host to daemon: one csl-core/v0 request, its bytes unchanged; daemon to host: the core's answer, its bytes unchanged); result (either side: what a call returned, under the id of the call it answers; a result for an id the receiver never called is refused); refusal (each side: a typed refusal of one message); bye (each side, last). THE CALLER: the daemon sets the caller of every core message from the channel it came in on, never from the message: no message carries a caller, and a core message that names one is refused 'caller_forged' before the core sees it. Every csl-core/v0 op stays the core's: the host relays the bytes and decides nothing, and every call still passes the core's one dispatcher. CALL NAMES: x-call-names is ONE list, append-only, never a fixed set of message types: a later surface kind is a new name on that list and never a schema break. A call whose name the receiver does not know is refused 'call_unknown' and nothing runs; a call with a reserved name is refused 'call_reserved' with the words 'reserved; not available in this release' and nothing runs; at the daemon that refusal comes before any other check of the name. MESSAGE TYPES: a message whose type the receiver does not know is answered with a typed refusal ('message_unknown') and the channel stays up; the message names in x-reserved.message_types are reserved: named here, refused 'message_reserved' if sent in this release, never built here. x-refusal-codes lists each code this channel answers with.",
+  "x-version": "1.0-draft.10",
+  "description": "One channel per loaded plugin; every load on a channel names the plugin the channel was opened for. This file holds every message on it. A plugin's whole world is the messages on its one channel to the daemon: the plugin imports nothing from Recursion and shares no object with the daemon. FRAMING: the length-prefixed frames of control_transport/framing.py, reused as they are: a 4-byte big-endian length, then that many bytes of UTF-8 JSON holding one object. FRAME SIZE: a load frame (daemon to host only) may be as large as the daemon's largest package needs: the daemon's largest manifest and largest package file (MAX_MANIFEST_BYTES and MAX_ARTIFACT_BYTES of plugin_security/limits.py, the sizes daemon/plugins.py reads) as base64, plus the load's envelope with the longest plugin id; that limit is computed from those constants, never a second number. Every other frame, and every frame a host sends, is at most 1 MiB. A reader that reads the daemon's frames up to the load's size must hand every body to the decoding of plugin_security/host_channel.py, which holds the 1 MiB rule for every type but load once the body is read. A package that still does not fit one load frame is refused on the daemon's side with 'load_too_large' and is never sent; it is never a frame error. The daemon's side also holds the package sizes itself: a manifest over MAX_MANIFEST_BYTES or a package file over MAX_ARTIFACT_BYTES is refused 'load_too_large' before any frame is built, and the host's side refuses a load whose decoded manifest or file is over the same size with 'load_too_large' and the same words. No load comes in parts in this release. Every byte string on the channel is standard base64 with padding, in a field whose name ends in '_b64'. THE MESSAGES (each in $defs): hello (each side sends it once, first; a second hello is refused 'message_invalid'; the two ends of plugin_security/host_channel.py make no other message wait for it, and a program above an end may); load (daemon to host: one plugin's id, its manifest bytes and its verified package files as bytes; load may arrive after hello at any time, even though the daemon sends it only at start in this release); call (either side: a call NAME taken from the one append-only list x-call-names, with its arguments; defined both ways: the daemon is to call a plugin's function by name, and a plugin's host calls a broker handle by name; at this head the daemon's end sends no call: the daemon's own call of a plugin's function through this channel is later work, and until it is built daemon/plugins.py calls those functions in its own process); core (host to daemon: one csl-core/v0 request, its bytes unchanged; daemon to host: the core's answer, its bytes unchanged); result (either side: what a call returned, under the id of the call it answers; a result for an id the receiver never called is refused); refusal (each side: a typed refusal of one message); bye (each side, at any time, also before the hello: the channel ends; after a bye every later message is refused 'message_invalid'; this holds at the end that sent the bye as at the end that took it, and such an end sends no message of its own any more and nothing in answer to a refusal: what it still answers is one refusal for each later message, never more, but a refusal that arrives after the bye is dropped unanswered, so two ended ends fall silent). THE CALLER: the daemon sets the caller of every core message from the channel it came in on, never from the message: no message carries a caller, and a core message that names one is refused 'caller_forged' before the core sees it. Every csl-core/v0 op stays the core's: the host relays the bytes and decides nothing, and every call still passes the core's one dispatcher. CALL NAMES: x-call-names is ONE list, append-only, never a fixed set of message types: a later surface kind is a new name on that list and never a schema break. A call whose name the receiver does not know is refused 'call_unknown' and nothing runs; a call with a reserved name is refused 'call_reserved' with the words 'reserved; not available in this release' and nothing runs; at the daemon that refusal comes before any other check of the name. A plugin's host whose functions offer a reserved call name is refused 'call_reserved' with the same words before its end is made, so no plugin takes a held name first. A name in x-reserved.daemon_call_names is one the daemon is to send: at the host it is refused 'call_reserved' with the same words before any other check of the name, and at the daemon it is a name the receiver does not know. MESSAGE TYPES: a message whose type the receiver does not know is answered with a typed refusal ('message_unknown') and the channel stays up; the message names in x-reserved.message_types are reserved: named here, refused 'message_reserved' if sent in this release, never built here. x-refusal-codes lists each code this channel answers with; an end makes a refusal only with one of them. A refusal that arrives with a code not on that list is still read as a refusal of the message its id names: a newer peer may know a newer code, and the list is append-only. THE ROOT: a message is valid at the root of this file when it is one of the seven message forms in $defs (oneOf); each form fixes its own type, so the message's type decides which form applies, and a message of any other type is refused at the root as the receiver refuses it.",
   "x-message-types": {
     "hello": {"from": ["daemon", "host"], "fields": ["channel", "type"], "optional_from": {"daemon": ["gil_check"], "host": ["wall"]}},
     "load": {"from": ["daemon"], "fields": ["files", "manifest_b64", "plugin_id", "type"]},
@@ -28,7 +28,21 @@
       {"name": "computer.observe", "about": "What an open computer or browser session shows now."},
       {"name": "computer.close", "about": "Ends a computer or browser session."},
       {"name": "net.request", "about": "The core makes an HTTPS request to a granted destination and returns the answer."},
-      {"name": "net.connect", "about": "The core connects to a granted destination and hands the connected socket to the host."}
+      {"name": "net.connect", "about": "The core connects to a granted destination and hands the connected socket to the host."},
+      {"name": "run.input", "about": "A plugin's host sends input into a live run the plugin owns."},
+      {"name": "unit.stop", "about": "A plugin's host asks for a Stop of a unit the plugin owns; the core's own Stop does the stopping."},
+      {"name": "event.append", "about": "A plugin's host appends one event of its own to the core's one event record."},
+      {"name": "engine.register", "about": "A plugin's host offers an engine for the core to drive; the launch check and the breaker stay the core's."},
+      {"name": "routine.propose", "about": "A plugin offers a routine a model drafted; it is kept inert until the person admits it."},
+      {"name": "occurrence.report", "about": "A plugin offers what happened to an occurrence (missed, overlap-skipped); it is stored as the plugin's claim."},
+      {"name": "process.start", "about": "A plugin's host asks the core to start a program the plugin owns, as a run of its own with its own Stop."},
+      {"name": "process.run", "about": "A plugin's host asks the core to run a program to its end and return its exit and output."},
+      {"name": "levers.read", "about": "A plugin's host reads, within an open call of the daemon, the settings the model it serves may see."},
+      {"name": "levers.move", "about": "A plugin's host moves settings for the model it serves, within an open call of the daemon and inside the tiers the person set."},
+      {"name": "levers.propose", "about": "A plugin's host proposes a value for a setting out of the model's reach; only the person's act admits it."},
+      {"name": "levers.propose_rule", "about": "A plugin's host proposes a tuning rule a model drafted; a move of continuous tuning cites a declared rule, and only the person's act admits one."},
+      {"name": "prefs.put", "about": "A plugin's host keeps one private preference of its own plugin; the core never reads it for a decision."},
+      {"name": "prefs.get", "about": "A plugin's host reads back its own plugin's private preferences."}
     ],
     "message_types": [
       {"name": "event", "about": "An event delivered to a host that subscribed to it."},
@@ -40,10 +54,22 @@
       {"name": "agent", "about": "A run started by a persistent agent."},
       {"name": "packet", "about": "A run started by a work packet from another node."}
     ],
-    "run_origin_about": "Where a run came from. No message on this channel carries a run's origin yet, so no field is made for it: the three values are reserved here by name, and their refusal is placed when a field carries them."
+    "run_origin_about": "Where a run came from. No message on this channel carries a run's origin yet, so no field is made for it: the three values are reserved here by name, and their refusal is placed when a field carries them.",
+    "daemon_call_names": [
+      {"name": "computer.snapshot", "about": "The daemon asks the computer and browser executor for what its session shows now."},
+      {"name": "computer.perform", "about": "The daemon asks the computer and browser executor to perform one action in its session."},
+      {"name": "run.ended", "about": "The daemon tells a plugin that a run ended, with its usage and its leaf readings."},
+      {"name": "admission.check", "about": "The daemon asks a plugin's admission check whether a run may start; the core's answer is the last."},
+      {"name": "run.brief", "about": "At a run's start the daemon asks a plugin of model control for the run's start brief; the answer is bounded and labelled."}
+    ],
+    "event_types": [
+      {"name": "levers.changed", "about": "Settings moved for a model, or the person's fixes, holds, switch or tiers changed: model control's one change event."}
+    ],
+    "event_types_about": "Event types held by name for later work, delivered once built with the existing subscribe permission. No message on this channel carries an event type yet, so no field is made for it: each type is held here by name, and its refusal is placed when a field carries it. This list is append-only, and reserved is not frozen.",
+    "daemon_call_names_about": "Call names reserved for later work that the daemon is to send to a plugin's host, kept apart from call_names, whose names a host sends: here the core asks a plugin and the plugin answers by result or refusal. A host refuses each one 'call_reserved' with the words 'reserved; not available in this release' before any other check of the name, and nothing runs; at the daemon such a name is one it does not know. This list is append-only, and reserved is not frozen."
   },
   "x-inventory": {
-    "about": "Every function the daemon calls on a plugin, and the one message that carries it. registry, operator and bind_core are what daemon/plugins.py calls today; surfaces and surface are the provisional ones of the themes plugin.",
+    "about": "Every function daemon/plugins.py calls on a plugin, and the one message that is to carry it once the daemon calls through this channel: at this head the daemon's end sends no call, and the daemon's own call through the channel is later work. registry, operator and bind_core are what daemon/plugins.py calls today, in the daemon's own process; surfaces and surface are the provisional ones of the themes plugin.",
     "functions": [
       {"function": "registry", "message": "call", "name": "registry"},
       {"function": "operator", "message": "call", "name": "operator"},
@@ -53,7 +79,7 @@
     ]
   },
   "x-refusal-codes": {
-    "message_invalid": "The message has an invalid form or is out of sequence, a load cannot be taken for this plugin, or an answer has no matching request.",
+    "message_invalid": "The message is not one object of a known type with exactly its fields and their forms; or it is out of sequence (among others: it came after a bye, or it is a second hello); or a load cannot be taken for this plugin (a load whose artifact does not compile is one, at a load before any plugin code ran in this host, the first or one retried after artifacts that did not compile: detail 'load: the artifact does not compile', and no plugin code ran; once plugin code has run in this host, whatever compile raises at a later load is call_failed); or it is an answer with no matching request (among others: a result for an id the receiver never called).",
     "message_unknown": "The receiver does not know the message type; the channel stays up.",
     "message_reserved": "The message type is reserved; not available in this release. The channel stays up.",
     "message_wrong_side": "The message type is known but is never sent by this side of the channel.",
@@ -62,15 +88,24 @@
     "call_reserved": "The call name is reserved; not available in this release. Nothing ran.",
     "call_args_invalid": "The call's arguments are not exactly the ones listed for its name; nothing ran.",
     "call_not_offered": "The plugin does not offer this call; nothing ran.",
-    "call_failed": "Plugin compilation, activation, a function or result encoding failed; the detail names the exception's type only.",
-    "host_gil_enabled": "An enforcing host read its own GIL as enabled after a load or call. It refuses that work and all later loads and calls on this channel.",
+    "call_failed": "The plugin's code ran and failed: its activation (the load's own code), a function or result encoding failed (the detail names the exception's type only); or the plugin's function tried to end the host process (SystemExit: the detail says so, and the host goes on), or returned a value that cannot be written as JSON (the detail names the value's type) or whose own code raised while it was written (the detail names that exception's type), or returned a value whose result would not fit one frame; at the daemon, also a core answer that would not fit one frame. Each of the last two says it is too large to send. The work it answers ran; the daemon never sends it again by itself. An artifact that does not compile, at a load before any plugin code ran in this host (the first, or one retried after artifacts that did not compile), is not this code: it is message_invalid, and no plugin code ran. Once plugin code has run in this host, whatever compile raises at a later load, an interrupt or an exit too, is this code and the host goes on: plugin code left behind (a trace or profile function, say) may run inside compile, and the host cannot tell it from the compiler.",
+    "host_gil_enabled": "An enforcing host read its own GIL as enabled after a load or call. It refuses that work and all later loads and calls on this channel. The detail says whether the work it answers ran in this host: 'ran' (the load or call ran and the GIL was read as enabled after it: its effects are not known to the host and its result is withheld; the daemon never sends such work again by itself) or 'not_run' (the host refused it before it ran: every load and call after the first such refusal, and work the channel's own checks refused before any plugin code ran). 'not_run' is said of that load or call only: the host did not enter the plugin's code for it; it does not say that no plugin code ran in the host at that time (a thread, a finalizer, a signal handler, or a trace or profile function the plugin set may run then). The daemon by itself sends again no load or call this host refused, 'not_run' work included: the host refuses for the rest of its life, and a new host would load the plugin again. A detail of another value is still a refusal of this code: a newer peer may say more.",
     "host_start_refused": "The host could not start with a clean environment: the restart could not be made (detail restart_failed), or the environment was still not clean after the one restart (detail environment_not_clean). The host sends it once, after its hello, and ends with a named exit status; no plugin code ran.",
-    "plugin_wall_unproven": "The host's own wall is not proven: its hello carried no wall record, or a record that is not proven, or the wall itself was refused. The host answers every load with this code, naming in the detail what is missing (the wall's refusal, each check the kernel did not refuse); it loads nothing and runs no plugin code. Nothing on the channel, in a manifest, in a file or in a setting skips the wall.",
-    "load_too_large": "The daemon's side: a package does not fit one load frame, so no load is sent; never a frame error."
+    "plugin_wall_unproven": "The host's own wall is not proven (or could not be put up), so it refuses every load and runs no plugin byte. The detail names what is missing (the wall's refusal, each check the kernel did not refuse, and proven).",
+    "load_too_large": "The daemon's side: a manifest or a package file is over its size, or a package does not fit one load frame, so no load is sent; never a frame error. The host's side: a load whose decoded manifest or file is over the same size is not taken, with the same words."
   },
+  "oneOf": [
+    {"$ref": "#/$defs/hello"},
+    {"$ref": "#/$defs/load"},
+    {"$ref": "#/$defs/call"},
+    {"$ref": "#/$defs/core"},
+    {"$ref": "#/$defs/result"},
+    {"$ref": "#/$defs/refusal"},
+    {"$ref": "#/$defs/bye"}
+  ],
   "$defs": {
     "id": {
-      "description": "A message id, chosen by the side that sends the request and echoed by the answer.",
+      "description": "A message id, chosen by the side that sends the request and echoed by the answer. A whole number written without a fraction: 1, never 1.0. JSON Schema cannot decide this (to it 1.0 is the integer 1), so a validator of this file accepts 1.0, and both ends refuse it 'message_invalid'.",
       "type": "integer",
       "minimum": 0,
       "maximum": 9007199254740991
@@ -89,7 +124,7 @@
       "not": {"pattern": "[\\r\\n]"}
     },
     "hello": {
-      "description": "The first message each side sends, naming the channel's version. Only the daemon may send gil_check; only the host sends wall.",
+      "description": "The first message each side sends, naming the channel's version. Each side sends it once; a second hello is refused 'message_invalid'. Only the daemon may send gil_check, and only the host may send wall. The two ends of plugin_security/host_channel.py make no other message wait for it; a program above an end may.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "channel"],
@@ -97,7 +132,7 @@
         "type": {"const": "hello"},
         "channel": {"const": "csl-plugin-host/1"},
         "gil_check": {"enum": ["on", "off"], "description": "Daemon only. The host defaults to on when this field is absent."},
-        "wall": {"$ref": "wall.v1.json", "description": "Host only. The record of the wall the host applied to itself and probed from inside before it read any message (wall.v1.json). A host sends no record where no probe can run (not Linux). A host whose record is absent or not proven answers every load with 'plugin_wall_unproven'."}
+        "wall": {"$ref": "wall.v1.json", "description": "Host only. What the host proved of its own wall from inside before it loaded any plugin byte (wall.v1); absent where the probe could not run."}
       }
     },
     "load": {
@@ -120,7 +155,7 @@
       }
     },
     "call": {
-      "description": "Either side: one call by NAME (the daemon calls a plugin's function; a plugin's host calls a broker handle). Which arguments a name takes is listed for it in x-call-names; the receiver refuses any other set.",
+      "description": "Either side: one call by NAME (the daemon is to call a plugin's function, which is later work: at this head the daemon's end sends no call; a plugin's host calls a broker handle). Which arguments a name takes is listed for it in x-call-names; the receiver refuses any other set.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "id", "name", "args"],
@@ -167,12 +202,12 @@
       "properties": {
         "type": {"const": "refusal"},
         "id": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
-        "code": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "not": {"pattern": "[\\r\\n]"}},
+        "code": {"description": "One of x-refusal-codes when an end of this release makes the refusal. A receiver reads any code of this form as a refusal: a newer peer may know a newer code.", "type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "not": {"pattern": "[\\r\\n]"}},
         "detail": {"type": "string", "maxLength": 1000}
       }
     },
     "bye": {
-      "description": "Either side, last: the channel ends.",
+      "description": "Either side, at any time, also before the hello: the channel ends, at the end that sent it as at the end that took it. After a bye every later message is refused 'message_invalid' (one refusal for each message, never more), except a refusal, which is dropped unanswered: that end sends nothing more, no message of its own and no answer to a refusal, so two ended ends fall silent.",
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "reason"],

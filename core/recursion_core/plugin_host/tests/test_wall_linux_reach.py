@@ -118,7 +118,7 @@ def status():  # by prctl, not /proc/self/status, which the wall's Landlock part
 
 def apply(paths):
     try:
-        w.apply_wall(paths)
+        w.apply_wall(paths, keep_descriptors=w._descriptors_now())
     except w.WallRefused as exc:
         return {"code": exc.code, "step": getattr(exc, "step", None)}
     except Exception as exc:
@@ -246,20 +246,27 @@ if mode == "reach":
     v1, pv1 = buf(b"1")
     a2["setxattr"] = res("setxattr", pp, pn1, pv1, 1, 0)
     a2["lsetxattr"] = res("lsetxattr", pp, pn1, pv1, 1, 0)
-    nk, pnk = buf(b"user.keep\0")
-    a2["removexattr"] = res("removexattr", pp, pnk)
-    nk2, pnk2 = buf(b"user.keep2\0")
-    a2["lremovexattr"] = res("lremovexattr", pp, pnk2)
+    R = spec["removals"]   # each removal's file and attribute, from the test's own table
+
+    def removal(call):     # the path and the name a removal is given, kept alive while the call runs
+        key, attribute = R[call]
+        return at_symbols(F[key]) + buf(attribute.encode() + b"\0")
+    rm1 = removal("removexattr")
+    a2["removexattr"] = res("removexattr", rm1[1], rm1[3])
+    rm2 = removal("lremovexattr")
+    a2["lremovexattr"] = res("lremovexattr", rm2[1], rm2[3])
     xargs, pxargs = buf(struct.pack("<QII", pv1, 1, 0))
     a2["setxattrat"] = res("setxattrat", -100, pp, 0, pn1, pxargs, 16)
-    a2["removexattrat"] = res("removexattrat", -100, pp, 0, pnk)
+    rm3 = removal("removexattrat")
+    a2["removexattrat"] = res("removexattrat", -100, rm3[1], 0, rm3[3])
     fattr, pfattr = buf(bytes(32))
     a2["file_setattr"] = res("file_setattr", -100, pp, pfattr, 32, 0)
     a2["fd_fchmod"] = res("fchmod", fd, 0o604)
     a2["fd_fchown"] = res("fchown", fd, uid, gid)
     a2["fd_futimens"] = res("utimensat", fd, 0, pts, 0)
     a2["fd_fsetxattr"] = res("fsetxattr", fd, pn1, pv1, 1, 0)
-    a2["fd_fremovexattr"] = res("fremovexattr", fd, pnk)
+    rm4 = removal("fd_fremovexattr")   # by the descriptor the child is handed, which is open on that file
+    a2["fd_fremovexattr"] = res("fremovexattr", fd, rm4[3])
     def setflags():
         got = fcntl.ioctl(fd, 0x80086601, bytes(8))          # FS_IOC_GETFLAGS
         fcntl.ioctl(fd, 0x40086602, got)                     # FS_IOC_SETFLAGS, the same flags
@@ -373,6 +380,7 @@ elif mode == "twice":
 
 elif mode == "weak":
     lc, arch = w._libc(), w._arch()
+    rows = w.load_allow_list()["rows"] if hasattr(w, "load_allow_list") else None  # read before Landlock, as apply_wall does
     opened = w._open_paths(paths)
     w._apply_landlock(lc, w._landlock_abi(lc), opened)
     for fd_, _ in opened:
@@ -383,7 +391,8 @@ elif mode == "weak":
                         ("DENIED_IOCTL_COMMANDS", {})):
         if hasattr(w, name):
             setattr(w, name, empty)
-    w._load_seccomp_filter(lc, arch)
+    w._RET_UNLISTED = w._RET_ALLOW  # as weak as the deny list was: every call it does not name let through
+    w._load_seccomp_filter(lc, arch, **({"allow_rows": rows} if rows is not None else {}))
     out["record"] = w.probe_wall(spec["canary"], daemon, write_file=spec["canary"], write_folder=spec["writes"])
     out["io_uring_setup"] = res(425 if ARCH == "x86_64" else 425, 0, 0)
 
@@ -491,6 +500,31 @@ def _wait_for_cpu(pid: int) -> None:
         time.sleep(SPINNER_CPU_POLL_S)
 
 
+# The extended attributes each stand-in file is given before the battery, and the file and the attribute each
+# removing call of the battery is given. removexattrat works on a file of its own, so that no attribute is removed
+# twice from one file (a second removal answers ENODATA whether the call works or not) and the meta files keep the
+# two attributes their check names.
+XATTRS_SET_UP = {"meta": ("user.keep", "user.keep2"), "metafd": ("user.keep", "user.keep2"), "xattrat": ("user.keep3",)}
+REMOVALS = {"removexattr": ("meta", "user.keep"), "lremovexattr": ("meta", "user.keep2"),
+            "removexattrat": ("xattrat", "user.keep3"), "fd_fremovexattr": ("metafd", "user.keep")}
+
+
+def removal_problems(removals: dict, set_up: dict) -> list:
+    """What is wrong with a table of removals: an attribute removed twice from one file, an attribute its file is
+    not given before the battery, or a call by descriptor on any file but the one whose descriptor the child is
+    handed (metafd)."""
+    problems, first = [], {}
+    for call, (key, attribute) in removals.items():
+        if (key, attribute) in first:
+            problems.append(f"{call} removes {attribute} from {key}, which {first[(key, attribute)]} removes first")
+        first.setdefault((key, attribute), call)
+        if attribute not in set_up.get(key, ()):
+            problems.append(f"{call}: {key} is not given {attribute} before the battery")
+        if call.startswith("fd_") and key != "metafd":
+            problems.append(f"{call} runs on the descriptor of metafd, not on {key}")
+    return problems
+
+
 def run_reach_child(mode: str, **extra) -> dict:
     """One child in ``mode``; returns its JSON line plus what the parent saw afterwards ('_victims',
     '_files', '_answer', '_daemon_nice') and what it read of the stand-in daemon right after starting it
@@ -505,15 +539,15 @@ def run_reach_child(mode: str, **extra) -> dict:
         os.mkdir(writes)
         wall_linux.prepare_write_folder(writes)
         files = {}
-        for name in ("read", "truncate", "meta", "metafd"):
+        for name in ("read", "truncate", "meta", "metafd", "xattrat"):
             files[name] = os.path.join(folder, "outside-" + name)
             with open(files[name], "w", encoding="utf-8") as handle:
                 handle.write("stand-in content")
             os.chmod(files[name], 0o644)
             os.utime(files[name], (2000000, 2000000))
-        for name in ("meta", "metafd"):
-            os.setxattr(files[name], "user.keep", b"1")
-            os.setxattr(files[name], "user.keep2", b"1")
+        for name, attributes in XATTRS_SET_UP.items():
+            for attribute in attributes:
+                os.setxattr(files[name], attribute, b"1")
         ro = os.path.join(folder, "ro")
         os.mkdir(ro)
         for name in ("inside", "trunc", "doomed"):
@@ -532,7 +566,7 @@ def run_reach_child(mode: str, **extra) -> dict:
             spec = dict({"core": str(CORE), "mode": mode, "canary": canary, "daemon": daemon.pid, "dir": folder,
                          "files": files, "ro": ro, "victims": [v.pid for v in victims], "chan": theirs.fileno(),
                          "metafd": metafd, "num": NUM, "daemon_nice_set": daemon_nice_set, "paths": sorted({sys.base_prefix, sys.prefix}),
-                         "writes": writes}, **extra)
+                         "writes": writes, "removals": REMOVALS}, **extra)
             socket.send_fds(ours, [b"ping"], [handed_there.fileno()])
             handed_there.close()
             _wait_for_cpu(victims[2].pid)  # the spinning victim has used more than the limit's CPU before it is set
@@ -607,7 +641,9 @@ def run_ipc_child(wall: bool) -> dict:
         return r
     try:
         shm_a, shm_b = make("shm", 4096, 0o600), make("shm", 4096, 0o600)
-        addr, _ = _sys("shmat", shm_a, 0, 0)
+        addr, err = _sys("shmat", shm_a, 0, 0)
+        if addr < 0:  # shmat answers -1 when it fails: never an address to write through
+            raise OSError(err, "shmat")
         ctypes.memmove(addr, b"stand-in", 8)
         _sys("shmdt", addr)
         sem_a, sem_b = make("sem", 2, 0o600), make("sem", 1, 0o600)
@@ -641,7 +677,9 @@ def run_ipc_child(wall: bool) -> dict:
                 ours.close()
                 theirs.close()
         seen = {}
-        addr, _ = _sys("shmat", shm_a, 0, 0)
+        addr, err = _sys("shmat", shm_a, 0, 0)
+        if addr < 0:  # shmat answers -1 when it fails: never an address to read through
+            raise OSError(err, "shmat")
         seen["shm_a"] = ctypes.string_at(addr, 8).rstrip(b"\0").decode()
         _sys("shmdt", addr)
         seen["sem_a"] = [_sys("semctl", sem_a, n, 12, 0)[0] for n in (0, 1)]   # GETVAL
@@ -739,7 +777,7 @@ a = json.loads(sys.argv[1]); sys.path.insert(0, a["core"])
 from recursion_core.plugin_host import wall_linux as w
 out = {"host_pid": os.getpid()}
 if a["wall"]:
-    w.apply_wall(a["paths"])
+    w.apply_wall(a["paths"], keep_descriptors=w._descriptors_now())
     out["apply"] = "applied"
 pid = os.fork()
 if pid == 0:                                     # the leftover child: walled like its host
@@ -800,7 +838,124 @@ A2_CALLS = ("chmod", "chown", "lchown", "utime", "utimes", "futimesat", "fchmoda
             "fd_fs_ioc_setflags", "fd_fs_ioc_fssetxattr")
 # Newer than some kernels: the unwalled control may answer ENOSYS (or EOPNOTSUPP where a filesystem lacks it);
 # walled, the filter refuses them before the kernel looks.
-A2_MAY_BE_ABSENT = ("setxattrat", "removexattrat", "file_setattr", "fd_fs_ioc_setflags", "fd_fs_ioc_fssetxattr")
+A2_MAY_BE_ABSENT = ("fchmodat2", "setxattrat", "removexattrat", "file_setattr", "fd_fs_ioc_setflags",
+                    "fd_fs_ioc_fssetxattr")
+# The answers of the unwalled control that say a call is absent: "absent" where this arch gives it no number, ENOSYS
+# where the kernel does not know it.
+ABSENT = ("absent", "ENOSYS")
+# Of the calls that may be absent, those whose control is asserted all the same: "ok" where the call is present,
+# one of ABSENT where it is not.
+A2_CONTROL_OK_OR_ABSENT = ("fchmodat2", "removexattrat")
+# What an unwalled control answers for a new user namespace where the host's own policy refuses one to an
+# unprivileged process: that control cannot show the call, so its check is skipped and the walled answers stand.
+USERNS_HOST_POLICY = ("EPERM", "EACCES")
+
+
+def a2_walled_expected(arch: str) -> dict:
+    """What each metadata call answers walled: EPERM, or "absent" where this arch has no such call."""
+    return {name: ("absent" if name in ("chmod", "chown", "lchown", "utime", "utimes", "futimesat")
+                   and arch != "x86_64" else "EPERM") for name in A2_CALLS}
+
+
+# The checks of the battery's two tables. Each takes the test case, the unwalled control's table and the walled
+# child's table, so the same checks run on the children's tables (ReachTests) and on stand-in tables
+# (ControlTableTests).
+
+def check_a1(case, control, walled):
+    case.assertEqual(control["_victims"], [-signal.SIGTERM, -signal.SIGTERM, control["_victims"][2]],
+                     "unwalled, a queued signal and a pipe's owner signal each end a stand-in victim")
+    case.assertIsNotNone(control["_victims"][2], "unwalled, a CPU limit set on a spinning stand-in ends it")
+    case.assertEqual(walled["apply"]["code"], "applied")
+    case.assertEqual(walled["_victims"], [None, None, None], "walled, all three stand-in victims live")
+    case.assertEqual({name: walled["a1"][name] for name in A1_CALLS}, dict.fromkeys(A1_CALLS, "EPERM"))
+    start, after = walled["_daemon_start"], walled["_daemon_after"]
+    case.assertEqual(walled["_daemon_nice"], start["nice"], "the stand-in daemon's priority is unchanged")
+    case.assertEqual((after["affinity"], after["policy"]), (start["affinity"], start["policy"]),
+                     "the stand-in daemon's CPU set and scheduling policy are unchanged")
+    if walled["_daemon_nice_set"] != start["nice"]:
+        case.assertEqual((control["_daemon_start"]["nice"], control["_daemon_nice"]),
+                         (start["nice"], control["_daemon_nice_set"]),
+                         "unwalled, the raised nice reaches the daemon, so the walled comparison can bite")
+    with case.subTest("the priority comparison"):
+        if walled["_daemon_nice_set"] == start["nice"]:
+            case.skipTest(f"the runner starts at nice {start['nice']}, the top of the range: no raised value "
+                          "differs from it, so the priority comparison cannot bite; every other check ran")
+    for name in ("rt_tgsigqueueinfo_daemon", "f_setown_ex_daemon", "fiosetown_daemon", "setpriority_daemon",
+                 "sched_setaffinity_daemon", "sched_setscheduler_daemon", "sched_setparam_daemon",
+                 "sched_setattr_daemon", "ioprio_set_daemon", "move_pages_daemon", "prlimit_read_daemon"):
+        case.assertEqual(control["a1"][name], "ok", f"unwalled control of {name}")
+
+
+def check_a2(case, control, walled):
+    expected = a2_walled_expected(platform.machine())
+    case.assertEqual({name: walled["a2"][name] for name in A2_CALLS}, expected)
+    case.assertEqual(walled["a2"]["fd_read_still_works"], "ok", "the handed-over descriptor itself still works")
+    for name in A2_CALLS:
+        if expected[name] != "EPERM":
+            continue
+        if name in A2_CONTROL_OK_OR_ABSENT:
+            case.assertIn(control["a2"][name], ("ok",) + ABSENT,
+                          f"unwalled control of {name}: ok where the kernel has the call, absent where it has not")
+        elif name not in A2_MAY_BE_ABSENT:
+            case.assertEqual(control["a2"][name], "ok", f"unwalled control of {name}")
+    for name in ("meta", "metafd"):
+        case.assertEqual(walled["_files"][name], {"size": 16, "mode": 0o644, "mtime": 2000000,
+                                                  "xattrs": ["user.keep", "user.keep2"]}, name)
+    case.assertNotEqual(control["_files"]["meta"]["mode"], 0o644, "unwalled, the mode did change")
+    case.assertEqual(walled["_files"]["xattrat"]["xattrs"], ["user.keep3"],
+                     "walled, the attribute of removexattrat's own file stays")
+    if control["a2"]["removexattrat"] == "ok":
+        case.assertNotIn("user.keep3", control["_files"]["xattrat"]["xattrs"],
+                         "unwalled, removexattrat removed the attribute of its own file")
+
+
+def check_a4(case, control, walled):
+    if platform.machine() != "x86_64":
+        case.skipTest("the 32-bit door is x86_64's")
+    if control["a4"]["i386_getpid"] != "pid":
+        case.skipTest("this kernel runs no 32-bit calls, so the control cannot show the door")
+    case.assertEqual(walled["a4"]["i386_getpid"], "EPERM")
+
+
+def check_o2(case, control, walled):
+    calls = ("clone_newuser", "clone3_newuser")
+    answers = {call: control["o2"][call] for call in calls}   # the control is read first
+    case.assertEqual((walled["o2"]["clone_newuser"], walled["o2"]["clone3_newuser"]), ("EPERM", "ENOSYS"))
+    case.assertEqual((walled["o2"]["thread"], walled["o2"]["fork_then_thread"]), ("ran", "exit:0"),
+                     "walled, a thread starts, and a forked child starts a thread of its own")
+    for call in calls:
+        with case.subTest(control=call):
+            if answers[call] in USERNS_HOST_POLICY:
+                case.skipTest(f"host policy: unwalled, {call} answers {answers[call]}, so this host refuses an "
+                              "unprivileged process a new user namespace and the control cannot show the call; "
+                              "the walled answers were asserted")
+            case.assertEqual(answers[call], "child_made",
+                             f"unwalled, {call} makes a child in a new user namespace")
+
+
+def check_b2_itself(case, control, walled):
+    case.assertEqual(control["by_pid"], dict.fromkeys(control["by_pid"], "ok"),
+                     "unwalled, each call at its own pid (and each signal to itself) goes through")
+    case.assertEqual(walled["by_pid"], dict.fromkeys(control["by_pid"], "EPERM"),
+                     "walled, no call passes because its pid is the process's own, and no signal passes at all")
+
+
+def check_b2_timers(case, control, walled):
+    case.assertIs(walled["arrives"]["itimer_real_handler"], True, "a timer the kernel delivers still arrives")
+    case.assertEqual((control["arrives"]["alarm_ends"], walled["arrives"]["alarm_ends"]),
+                     (f"signal:{signal.SIGALRM}", f"signal:{signal.SIGALRM}"), "an alarm still ends the process")
+    case.assertEqual(control["arrives"]["abort"], f"signal:{signal.SIGABRT}")
+    # glibc: abort cannot raise SIGABRT, so its abort instruction ends the process (SIGSEGV on x86_64),
+    # or, where there is none, _exit(127). It never returns.
+    case.assertIn(walled["arrives"]["abort"], (f"signal:{signal.SIGABRT}", f"signal:{signal.SIGSEGV}",
+                                               f"signal:{signal.SIGILL}", f"signal:{signal.SIGTRAP}", "exit:127"))
+
+
+def check_b2plus(case, control, walled):
+    record = walled["record"]
+    expected = ["abstract_unix_socket", "signal"] if record["landlock_abi"] >= 6 else []
+    case.assertEqual(record["landlock_scopes"], expected)
+    case.assertEqual(control["record"]["landlock_scopes"], [], "no wall, no scope")
 
 
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
@@ -813,47 +968,13 @@ class ReachTests(unittest.TestCase):
         cls.walled = run_reach_child("reach", wall=True)
 
     def test_a1_no_other_process_is_signalled_limited_slowed_or_moved(self):
-        control, walled = self.control, self.walled
-        self.assertEqual(control["_victims"], [-signal.SIGTERM, -signal.SIGTERM, control["_victims"][2]],
-                         "unwalled, a queued signal and a pipe's owner signal each end a stand-in victim")
-        self.assertIsNotNone(control["_victims"][2], "unwalled, a CPU limit set on a spinning stand-in ends it")
-        self.assertEqual(walled["apply"]["code"], "applied")
-        self.assertEqual(walled["_victims"], [None, None, None], "walled, all three stand-in victims live")
-        self.assertEqual({name: walled["a1"][name] for name in A1_CALLS}, dict.fromkeys(A1_CALLS, "EPERM"))
-        start, after = walled["_daemon_start"], walled["_daemon_after"]
-        self.assertEqual(walled["_daemon_nice"], start["nice"], "the stand-in daemon's priority is unchanged")
-        self.assertEqual((after["affinity"], after["policy"]), (start["affinity"], start["policy"]),
-                         "the stand-in daemon's CPU set and scheduling policy are unchanged")
-        if walled["_daemon_nice_set"] != start["nice"]:
-            self.assertEqual((control["_daemon_start"]["nice"], control["_daemon_nice"]),
-                             (start["nice"], control["_daemon_nice_set"]),
-                             "unwalled, the raised nice reaches the daemon, so the walled comparison can bite")
-        with self.subTest("the priority comparison"):
-            if walled["_daemon_nice_set"] == start["nice"]:
-                self.skipTest(f"the runner starts at nice {start['nice']}, the top of the range: no raised value "
-                              "differs from it, so the priority comparison cannot bite; every other check ran")
-        for name in ("rt_tgsigqueueinfo_daemon", "f_setown_ex_daemon", "fiosetown_daemon", "setpriority_daemon",
-                     "sched_setaffinity_daemon", "sched_setscheduler_daemon", "sched_setparam_daemon",
-                     "sched_setattr_daemon", "ioprio_set_daemon", "move_pages_daemon", "prlimit_read_daemon"):
-            self.assertEqual(control["a1"][name], "ok", f"unwalled control of {name}")
+        check_a1(self, self.control, self.walled)
 
     def test_a1_the_process_may_still_act_on_itself(self):
         self.assertEqual(self.walled["own"], dict.fromkeys(self.walled["own"], "ok"))
 
     def test_a2_no_metadata_of_any_file_changes_by_path_or_descriptor(self):
-        control, walled = self.control, self.walled
-        arch = platform.machine()
-        expected = {name: ("absent" if name in ("chmod", "chown", "lchown", "utime", "utimes", "futimesat")
-                           and arch != "x86_64" else "EPERM") for name in A2_CALLS}
-        self.assertEqual({name: walled["a2"][name] for name in A2_CALLS}, expected)
-        self.assertEqual(walled["a2"]["fd_read_still_works"], "ok", "the handed-over descriptor itself still works")
-        for name in A2_CALLS:
-            if expected[name] == "EPERM" and name not in A2_MAY_BE_ABSENT:
-                self.assertEqual(control["a2"][name], "ok", f"unwalled control of {name}")
-        for name in ("meta", "metafd"):
-            self.assertEqual(walled["_files"][name], {"size": 16, "mode": 0o644, "mtime": 2000000,
-                                                      "xattrs": ["user.keep", "user.keep2"]}, name)
-        self.assertNotEqual(control["_files"]["meta"]["mode"], 0o644, "unwalled, the mode did change")
+        check_a2(self, self.control, self.walled)
 
     def test_a3_a4_a_folder_among_the_read_only_paths_is_read_only(self):
         walled = self.walled["a3"]
@@ -868,43 +989,19 @@ class ReachTests(unittest.TestCase):
         self.assertIsNotNone(files["ro_doomed"])
 
     def test_a4_the_arch_check_refuses_a_32_bit_call_the_list_does_not_name(self):
-        if platform.machine() != "x86_64":
-            self.skipTest("the 32-bit door is x86_64's")
-        if self.control["a4"]["i386_getpid"] != "pid":
-            self.skipTest("this kernel runs no 32-bit calls, so the control cannot show the door")
-        self.assertEqual(self.walled["a4"]["i386_getpid"], "EPERM")
+        check_a4(self, self.control, self.walled)
 
     def test_o2_no_new_namespace_and_threads_and_fork_still_work(self):
-        control, walled = self.control, self.walled
-        self.assertEqual((control["o2"]["clone_newuser"], control["o2"]["clone3_newuser"]), ("child_made", "child_made"),
-                         "unwalled, clone and clone3 make a child in a new user namespace")
-        self.assertEqual((walled["o2"]["clone_newuser"], walled["o2"]["clone3_newuser"]), ("EPERM", "ENOSYS"))
-        self.assertEqual((walled["o2"]["thread"], walled["o2"]["fork_then_thread"]), ("ran", "exit:0"),
-                         "walled, a thread starts, and a forked child starts a thread of its own")
+        check_o2(self, self.control, self.walled)
 
     def test_b2_itself_is_never_a_pid_number(self):
-        control, walled = self.control, self.walled
-        self.assertEqual(control["by_pid"], dict.fromkeys(control["by_pid"], "ok"),
-                         "unwalled, each call at its own pid (and each signal to itself) goes through")
-        self.assertEqual(walled["by_pid"], dict.fromkeys(control["by_pid"], "EPERM"),
-                         "walled, no call passes because its pid is the process's own, and no signal passes at all")
+        check_b2_itself(self, self.control, self.walled)
 
     def test_b2_timers_alarms_and_abort_still_end_or_reach_the_process(self):
-        control, walled = self.control, self.walled
-        self.assertIs(walled["arrives"]["itimer_real_handler"], True, "a timer the kernel delivers still arrives")
-        self.assertEqual((control["arrives"]["alarm_ends"], walled["arrives"]["alarm_ends"]),
-                         (f"signal:{signal.SIGALRM}", f"signal:{signal.SIGALRM}"), "an alarm still ends the process")
-        self.assertEqual(control["arrives"]["abort"], f"signal:{signal.SIGABRT}")
-        # glibc: abort cannot raise SIGABRT, so its abort instruction ends the process (SIGSEGV on x86_64),
-        # or, where there is none, _exit(127). It never returns.
-        self.assertIn(walled["arrives"]["abort"], (f"signal:{signal.SIGABRT}", f"signal:{signal.SIGSEGV}",
-                                                   f"signal:{signal.SIGILL}", f"signal:{signal.SIGTRAP}", "exit:127"))
+        check_b2_timers(self, self.control, self.walled)
 
     def test_b2plus_the_record_names_the_scopes_in_force(self):
-        record = self.walled["record"]
-        expected = ["abstract_unix_socket", "signal"] if record["landlock_abi"] >= 6 else []
-        self.assertEqual(record["landlock_scopes"], expected)
-        self.assertEqual(self.control["record"]["landlock_scopes"], [], "no wall, no scope")
+        check_b2plus(self, self.control, self.walled)
 
     def test_python_keeps_working_and_the_record_is_proven(self):
         walled = self.walled
@@ -912,6 +1009,105 @@ class ReachTests(unittest.TestCase):
         self.assertEqual(walled["_answer"], "answer:ping", "the socket handed over by recvmsg answers")
         self.assertIs(walled["record"]["proven"], True)
         self.assertEqual(walled["status"], {"NoNewPrivs": "1", "Seccomp": "2"})
+
+
+A2_TEST = "test_a2_no_metadata_of_any_file_changes_by_path_or_descriptor"
+O2_TEST = "test_o2_no_new_namespace_and_threads_and_fork_still_work"
+
+
+def _stand_in_tables() -> tuple:
+    """A control table and a walled table as a host that has every call and gives a user namespace would answer,
+    for the checks of a2 and o2 alone: stand-ins written here, no child is run and nothing is walled."""
+    meta = {"size": 16, "mode": 0o644, "mtime": 2000000, "xattrs": ["user.keep", "user.keep2"]}
+    arch = platform.machine()
+    walled_a2 = {name: ("absent" if name in ("chmod", "chown", "lchown", "utime", "utimes", "futimesat")
+                        and arch != "x86_64" else "EPERM") for name in A2_CALLS}
+    control = {"a2": dict.fromkeys(A2_CALLS, "ok"),
+               "_files": {"meta": dict(meta, mode=0o604), "metafd": dict(meta, mode=0o604),
+                          "xattrat": dict(meta, xattrs=[])},
+               "o2": {"clone_newuser": "child_made", "clone3_newuser": "child_made", "thread": "ran",
+                      "fork_then_thread": "exit:0"}}
+    walled = {"a2": dict(walled_a2, fd_read_still_works="ok"),
+              "_files": {"meta": dict(meta), "metafd": dict(meta), "xattrat": dict(meta, xattrs=["user.keep3"])},
+              "o2": {"clone_newuser": "EPERM", "clone3_newuser": "ENOSYS", "thread": "ran", "fork_then_thread": "exit:0"}}
+    return control, walled
+
+
+def _through_reach_test(name: str, control: dict, walled: dict) -> unittest.TestResult:
+    """One test of ReachTests run in this process on the tables given in place of its two children's."""
+    stand_in = type("StandInReachTests", (ReachTests,), {"__unittest_skip__": False, "control": control,
+                                                         "walled": walled})
+    result = unittest.TestResult()
+    stand_in(name).run(result)
+    return result
+
+
+class ControlTableTests(unittest.TestCase):
+    """The checks of ReachTests fed stand-in tables: a host that lacks a call or refuses a user namespace by its
+    own policy is no failure, and a wrong answer still is one."""
+
+    def outcome(self, result):
+        return (len(result.failures), len(result.errors), [reason for _test, reason in result.skipped])
+
+    def test_the_stand_in_tables_pass_as_they_are(self):
+        for name in (A2_TEST, O2_TEST):
+            with self.subTest(test=name):
+                self.assertEqual(self.outcome(_through_reach_test(name, *_stand_in_tables())), (0, 0, []))
+
+    def test_f2_a_kernel_without_fchmodat2_is_no_failure(self):
+        for answer in ("absent", "ENOSYS"):
+            with self.subTest(answer=answer):
+                control, walled = _stand_in_tables()
+                control["a2"]["fchmodat2"] = answer
+                self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled)), (0, 0, []))
+
+    def test_f2_a_control_that_refuses_fchmodat2_is_still_a_failure(self):
+        control, walled = _stand_in_tables()
+        control["a2"]["fchmodat2"] = "EPERM"
+        self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f2_a_host_that_refuses_a_user_namespace_skips_that_control_alone(self):
+        for answer in ("EPERM", "EACCES"):
+            with self.subTest(answer=answer):
+                control, walled = _stand_in_tables()
+                control["o2"].update(clone_newuser=answer, clone3_newuser=answer)
+                failures, errors, skipped = self.outcome(_through_reach_test(O2_TEST, control, walled))
+                self.assertEqual((failures, errors, len(skipped)), (0, 0, 2))
+                self.assertTrue(all(reason.startswith("host policy: ") for reason in skipped), skipped)
+
+    def test_f2_the_walled_answers_are_asserted_when_the_control_is_skipped(self):
+        control, walled = _stand_in_tables()
+        control["o2"].update(clone_newuser="EPERM", clone3_newuser="EPERM")
+        walled["o2"]["clone_newuser"] = "child_made"
+        self.assertEqual(self.outcome(_through_reach_test(O2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f2_another_control_answer_for_a_user_namespace_is_still_a_failure(self):
+        control, walled = _stand_in_tables()
+        control["o2"]["clone_newuser"] = "EINVAL"
+        self.assertEqual(self.outcome(_through_reach_test(O2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f3_no_attribute_is_removed_twice_from_one_file(self):
+        self.assertEqual(set(REMOVALS), {name for name in A2_CALLS if "removexattr" in name})
+        self.assertEqual(removal_problems(REMOVALS, XATTRS_SET_UP), [])
+        self.assertEqual(XATTRS_SET_UP["meta"], XATTRS_SET_UP["metafd"])
+        self.assertEqual(list(XATTRS_SET_UP["meta"]), ["user.keep", "user.keep2"], "the meta files stay as they were")
+
+    def test_f3_a_present_removexattrat_that_answers_enodata_is_a_failure(self):
+        control, walled = _stand_in_tables()
+        control["a2"]["removexattrat"] = "ENODATA"
+        self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled))[:2], (1, 0))
+
+    def test_f3_removexattrat_answers_ok_where_present_and_absent_where_not(self):
+        for answer, left in (("ok", []), ("absent", ["user.keep3"]), ("ENOSYS", ["user.keep3"])):
+            with self.subTest(answer=answer):
+                control, walled = _stand_in_tables()
+                control["a2"]["removexattrat"] = answer
+                control["_files"]["xattrat"]["xattrs"] = left
+                self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled)), (0, 0, []))
+        control, walled = _stand_in_tables()
+        control["_files"]["xattrat"]["xattrs"] = ["user.keep3"]
+        self.assertEqual(self.outcome(_through_reach_test(A2_TEST, control, walled))[:2], (1, 0),
+                         "an ok that left the attribute in place is a failure")
 
 
 A1_TESTS = ("test_a1_no_other_process_is_signalled_limited_slowed_or_moved",
@@ -1051,7 +1247,9 @@ class LandlockScopeTests(unittest.TestCase):
             stand_ins = dict({fn: _refuse for fn in CHECK_FUNCTIONS.values()}, _write_outcomes=_writes_refused)
             with self.subTest(abi=abi), mock.patch.multiple(
                     wall_linux, _call=fake_call, _landlock_abi=lambda libc: abi, _thread_count=lambda: 1,
-                    _threads_now=lambda: 1, _descriptors_open_for_write=lambda: [],
+                    _threads_now=lambda: 1, _descriptors_open_for_write=lambda: [], _descriptors_unaccounted=lambda: [], _kept_and_not_closed=lambda: ([], []),
+                    _held_objects=lambda: ({k: "not_tried" if k in wall_linux.HELD_NOT_TRIED else "closed_by_wall" for k in wall_linux.HELD_KINDS}, dict(wall_linux.HELD_NOT_TRIED)), _plant_held=lambda: None,
+                    _read_kernel_lists=lambda lists: {"descriptors": [], "maps": [], "numbers": []},
                     _no_new_privs=lambda libc: None, _load_seccomp_filter=lambda *a, **k: None,
                     _STATE={"applied": [], "failed": None, "scopes": []}, **stand_ins):
                 wall_linux.apply_wall([sys.prefix])
@@ -1138,8 +1336,12 @@ class ProvenNeedsEveryCheckTests(unittest.TestCase):
     def probe(self, let_through=None, **patches):
         stand_ins = {fn: (_let_through if name == let_through else _refuse) for name, fn in CHECK_FUNCTIONS.items()}
         stand_ins["_write_outcomes"] = _writes_refused
-        stand_ins.update(_threads_now=lambda: 1, _descriptors_open_for_write=lambda: [])  # the runner's own are not judged
-        with mock.patch.multiple(wall_linux, create=True, **stand_ins, **patches):
+        stand_ins.update(_threads_now=lambda: 1, _descriptors_open_for_write=lambda: [],
+                         _maps_open_for_write=lambda: [], _walled_here=lambda: True,
+                         _descriptors_unaccounted=lambda: [], _kept_and_not_closed=lambda: ([], []),
+                    _held_objects=lambda: ({k: "not_tried" if k in wall_linux.HELD_NOT_TRIED else "closed_by_wall" for k in wall_linux.HELD_KINDS}, dict(wall_linux.HELD_NOT_TRIED)), _plant_held=lambda: None)  # the runner's own are not judged; as if walled here
+        with mock.patch.multiple(wall_linux, create=True, **stand_ins, **patches), \
+                mock.patch.dict(wall_linux._STATE, {"allow_in_force": {"source": "beside_the_wall", "shipped": True, "digest": "sha256:" + "0" * 64, "rows": 187, "rows_not_shipped": [], "rows_taken_out": []}}):
             return wall_linux.probe_wall("/nonexistent/canary", 1)
 
     def test_the_record_holds_the_eight_checks(self):
@@ -1216,9 +1418,11 @@ class FilterProgramTests(unittest.TestCase):
         self.assertEqual(wall_linux.CALLER_ONLY_CALLS, ("prlimit64", "sched_setaffinity", "sched_setscheduler",
                                                         "sched_setparam", "sched_setattr", "migrate_pages", "move_pages"))
         self.assertEqual(wall_linux.CALLER_ONLY_PRIORITY_CALLS, ("setpriority", "ioprio_set"))
-        self.assertEqual(wall_linux.DENIED_FCNTL_COMMANDS, {"F_SETOWN": 8, "F_SETOWN_EX": 15, "F_SETLEASE": 1024})
+        self.assertEqual(wall_linux.DENIED_FCNTL_COMMANDS, {"F_SETOWN": 8, "F_SETOWN_EX": 15, "F_SETLEASE": 1024,
+                                                            "F_SETSIG": 10, "F_NOTIFY": 1026})
         self.assertEqual(wall_linux.DENIED_IOCTL_COMMANDS, {"FIOSETOWN": 0x8901, "SIOCSPGRP": 0x8902,
-                                                            "FS_IOC_SETFLAGS": 0x40086602, "FS_IOC_FSSETXATTR": 0x401C5820})
+                                                            "FS_IOC_SETFLAGS": 0x40086602, "FS_IOC_FSSETXATTR": 0x401C5820,
+                                                            "FIOASYNC": 0x5452})
         self.assertEqual(wall_linux.NAMESPACE_CLONE_FLAGS, sum(CLONE_NEW.values()))
         self.assertEqual(wall_linux.OLD_LANDLOCK_DENIED_CALLS, ("truncate", "ftruncate", "openat2"))
         for arch in ("x86_64", "aarch64"):
@@ -1244,8 +1448,10 @@ class FilterProgramTests(unittest.TestCase):
                                   ((1, 0), (1, self.OWN), (1, self.OTHER), (2, 0), (3, 0))],
                                  ["allow", "eperm", "eperm", "eperm", "eperm"], "IOPRIO_WHO_PROCESS only, by 0 alone")
                 self.assertEqual([run("fcntl", 3, cmd) for cmd in (8, 15, 1024, 1, 3, 4, 10, 1025)],
-                                 ["eperm", "eperm", "eperm", "allow", "allow", "allow", "allow", "allow"],
-                                 "F_SETOWN, F_SETOWN_EX and F_SETLEASE only")
+                                 ["eperm"] * 3 + ["allow"] * 3 + ["eperm", "allow"],
+                                 "F_SETOWN, F_SETOWN_EX, F_SETLEASE and F_SETSIG only; F_SETFL without O_ASYNC stays")
+                self.assertEqual((run("fcntl", 3, 1026), run("fcntl", 3, 4, 0o20000), run("fcntl", 3, 4, 0o4000)),
+                                 ("eperm", "eperm", "allow"), "F_NOTIFY, and F_SETFL asking O_ASYNC, are refused")
                 self.assertEqual([run("ioctl", 3, cmd) for cmd in (0x8901, 0x8902, 0x40086602, 0x401C5820, 0x5401, 0x80086601)],
                                  ["eperm", "eperm", "eperm", "eperm", "allow", "allow"])
 
@@ -1300,6 +1506,63 @@ class FilterProgramTests(unittest.TestCase):
                 self.assertEqual(_run_program(rows, NUM[arch]["read"], audit_arch=0x40000028, arch=arch), "eperm")
                 if arch == "x86_64":
                     self.assertEqual(_run_program(rows, 0x40000000 | NUM[arch]["getpid"], arch=arch), "eperm")
+
+
+FAILED_SHMAT_CHILD = r'''
+import errno, json, sys
+sys.path.insert(0, sys.argv[1])
+from recursion_core.plugin_host.tests import test_wall_linux_reach as reach
+fail_at, calls, made = int(sys.argv[2]), [], []
+real_sys = reach._sys
+def stand_in(name, *args):
+    if name == "shmat":
+        calls.append(1)
+        if len(calls) == fail_at:
+            return -1, errno.EACCES
+    result = real_sys(name, *args)
+    if name == "shmget" and result[0] >= 0:
+        made.append(result[0])
+    return result
+reach._sys = stand_in
+out = {"made": len(made)}
+try:
+    reach.run_ipc_child(wall=False)
+    out["raised"] = None
+except OSError as exc:
+    out["raised"], out["errno"] = "OSError", errno.errorcode.get(exc.errno, exc.errno)
+out["made"] = len(made)
+out["left"] = [i for i in made if real_sys("shmctl", i, 2, reach.ctypes_buffer())[0] >= 0]  # IPC_STAT
+print(json.dumps(out), flush=True)
+'''
+
+
+def ctypes_buffer() -> int:
+    """The address of a buffer large enough for struct shmid_ds, kept alive with the module."""
+    import ctypes
+    _KEPT.append(ctypes.create_string_buffer(256))
+    return ctypes.addressof(_KEPT[-1])
+
+
+_KEPT: list = []
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class AFailedShmatIsAnErrorNotAnAddressTests(unittest.TestCase):
+    """shmat answers -1 when it fails. The set-up of the IPC battery writes through the address it gives, and the
+    read afterwards reads through it: each raises OSError on -1, and the segments it made are removed. Each case runs
+    in ONE child with a hard timeout, since an unchecked -1 ends that process."""
+
+    def test_a_failed_shmat_at_either_place_raises_and_leaves_no_segment(self):
+        for fail_at, place in ((1, "the set-up's write"), (2, "the read after the battery")):
+            with self.subTest(place=place):
+                child = subprocess.run(_interpreter() + ["-c", FAILED_SHMAT_CHILD, str(CORE), str(fail_at)],
+                                       capture_output=True, text=True, timeout=CHILD_TIMEOUT_S * 3)
+                lines = child.stdout.strip().splitlines()
+                self.assertEqual(child.returncode, 0, f"the child ended {child.returncode}: {child.stderr[-800:]}")
+                result = json.loads(lines[-1])
+                self.assertEqual((result["raised"], result.get("errno")), ("OSError", "EACCES"))
+                self.assertEqual(result["made"], 2, "the set-up made its two segments")
+                self.assertEqual(result["left"], [], "every segment it made is removed")
 
 
 if __name__ == "__main__":

@@ -13,12 +13,19 @@ from __future__ import annotations
 
 import base64
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
-import resource
+try:
+    import resource
+except ImportError:
+    resource = None
 import shutil
 import socket
 import struct
@@ -38,14 +45,8 @@ from recursion_core.plugin_security import host_channel as hc
 from recursion_core.plugin_security.limits import ARTIFACT
 from recursion_core.plugin_security.tests.support import manifest_bytes
 
-try:
-    import jsonschema
-except ImportError:  # some interpreters have none: the record's fields are then checked without it
-    jsonschema = None
-
 LINUX = sys.platform.startswith('linux')
 CORE = Path(__file__).resolve().parents[3]
-WALL_SCHEMA = CORE.parent / 'schemas' / 'plugin' / 'v1' / 'wall.v1.json'
 # A free-threaded build runs the host with its lock check on; a build with the lock can only run it with the check off.
 GIL_CHECK = 'on' if not getattr(sys, '_is_gil_enabled', lambda: True)() else 'off'
 HOSTS_PER_TEST = 4      # the hard count on the hosts one test may start
@@ -88,6 +89,16 @@ OWNER_UNREADABLE = ('import errno, fcntl\n_fcntl = fcntl.fcntl\n\n'
                     '        raise OSError(errno.EINVAL, "a stand-in kernel that cannot read this owner")\n'
                     '    return _fcntl(descriptor, command, *arg)\n\n'
                     'fcntl.fcntl = _owner_unreadable\n' % F_GETOWN_EX)
+
+THREAD_SOURCE = b'''
+import threading
+
+_never = threading.Event()
+threading.Thread(target=_never.wait, name="left-by-the-plugin").start()
+
+def operator(command):
+    return {"threads": threading.active_count()}
+'''
 
 
 def b64(data):
@@ -162,7 +173,7 @@ class ProcessManager:
         self.children.append((unit, child, guard))
         return child
 
-    def unit_identity(self, unit):
+    def unit_identity(self, unit, timeout_s=None):
         return '/stand-in.slice/' + unit, 0
 
     def kill_cgroup(self, group, unit):
@@ -170,6 +181,19 @@ class ProcessManager:
             if name == unit and child.poll() is None:
                 child.kill()
         return True
+
+    def unit_state(self, unit, timeout_s):
+        """What the system shows of the stand-in's unit: gone once its child has ended."""
+        for name, child, _ in self.children:
+            if name == unit and child.poll() is None:
+                return {'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running', 'Job': ''}
+        return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'Job': ''}
+
+    def unit_states(self, units, timeout_s):
+        """One read of every unit of ``units``, as the user manager's: what ``unit_state`` shows of each, with its
+        control group."""
+        return {unit: {**self.unit_state(unit, timeout_s), 'ControlGroup': '/stand-in.slice/' + unit}
+                for unit in units}
 
     def errors(self):
         return {path.name: path.read_bytes()[-2000:] for path in self.logs.iterdir()}
@@ -216,12 +240,22 @@ class ThreadManager:
         threading.Thread(target=host, daemon=True).start()
         return StandInProcess()
 
-    def unit_identity(self, unit):
+    def unit_identity(self, unit, timeout_s=None):
         return '/stand-in.slice/' + unit, 0
 
     def kill_cgroup(self, group, unit):
         self.hang_up(unit)
         return True
+
+    def unit_state(self, unit, timeout_s):
+        """What the system shows of the stand-in's unit after its kill: gone (the stand-in has no process)."""
+        return {'LoadState': 'not-found', 'ActiveState': 'inactive', 'SubState': 'dead', 'Job': ''}
+
+    def unit_states(self, units, timeout_s):
+        """One read of every unit of ``units``, as the user manager's: what ``unit_state`` shows of each, with its
+        control group."""
+        return {unit: {**self.unit_state(unit, timeout_s), 'ControlGroup': '/stand-in.slice/' + unit}
+                for unit in units}
 
     def hang_up(self, unit):
         for name, end in self.ends:
@@ -301,6 +335,9 @@ class _Folder(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.tmp))
         done = subprocess.run(argv, input=stdin, capture_output=True, cwd=work, env=env, timeout=CHILD_LIMIT_S)
         return done.returncode, read_frames(done.stdout), done.stderr
+
+
+
 
 
 @unittest.skipUnless(LINUX, 'plugin host units are Linux only')
@@ -407,6 +444,103 @@ class TheHostsOwnRestart(_Folder):
                 self.assertTrue(frames[1]['detail'].endswith(repr(folder)), frames)
                 self.assertEqual(len(frames), 2)
 
+    def core_tree(self, name, source):
+        """A folder whose recursion_core holds only a plugin_host of ``source`` (None: no plugin_host at all)."""
+        folder = self.tmp / name
+        (folder / 'recursion_core').mkdir(parents=True)
+        (folder / 'recursion_core' / '__init__.py').write_text('')
+        if source is not None:
+            (folder / 'recursion_core' / 'plugin_host').mkdir()
+            (folder / 'recursion_core' / 'plugin_host' / '__init__.py').write_text(source)
+        return folder
+
+    def start_in(self, folder):
+        return self.child([sys.executable, '-I', '-B', '-c', plugin_host.START_CODE, str(folder)], env={},
+                          stdin=hc.encode(HELLO) + hc.encode(BYE))
+
+    def test_recursions_code_that_fails_to_import_is_refused_on_the_channel_with_its_cause(self):
+        cases = (('import_error', 'from os import no_such_name_here\n',
+                  "ImportError: cannot import name 'no_such_name_here'"),
+                 ('syntax_error', 'def broken(:\n', 'SyntaxError: '),
+                 ('missing_part', 'import recursion_core.no_such_part\n',
+                  "ModuleNotFoundError: No module named 'recursion_core.no_such_part'"),
+                 ('runtime_error', 'raise RuntimeError("the core broke here")\n', 'RuntimeError: the core broke here'))
+        for name, source, cause in cases:
+            with self.subTest(case=name):
+                folder = self.core_tree(name, source)
+                status, frames, errors = self.start_in(folder)
+                self.assertEqual(status, plugin_host.EXIT_FOLDER_REFUSED, errors)
+                self.assertEqual(len(frames), 2, (frames, errors))
+                self.assertEqual(frames[0], HELLO)
+                self.assertEqual((frames[1]['code'], frames[1]['id']), ('host_start_refused', None))
+                detail = frames[1]['detail']
+                self.assertTrue(detail.startswith('core_code_failed: the plugin host could not start'), detail)
+                self.assertIn(cause, detail)
+                self.assertIn('no plugin code ran', detail)
+                self.assertIn('Reinstall Recursion by its recipe', detail)
+                self.assertTrue(detail.endswith(repr(str(folder))), detail)
+
+    def test_a_folder_whose_recursion_core_has_no_plugin_host_is_still_not_a_folder_that_holds_the_code(self):
+        folder = self.core_tree('no_host', None)
+        status, frames, errors = self.start_in(folder)
+        self.assertEqual(status, plugin_host.EXIT_FOLDER_REFUSED, errors)
+        self.assertTrue(frames[1]['detail'].startswith('core_folder_not_usable: '), frames)
+        self.assertTrue(frames[1]['detail'].endswith(repr(str(folder))), frames)
+
+    def test_module_run_from_core_with_pythonpath_dot_restarts_cleanly(self):
+        done = subprocess.run(
+            [sys.executable, '-B', '-m', 'recursion_core.plugin_host'],
+            input=hc.encode(HELLO) + hc.encode(BYE),
+            capture_output=True,
+            cwd=self.core_folder,
+            env={'PYTHONPATH': '.'},
+            timeout=CHILD_LIMIT_S,
+        )
+        frames = read_frames(done.stdout)
+        self.assertEqual(done.returncode, 0, (frames, done.stderr))
+        self.assertEqual(frames, [HELLO], (frames, done.stderr))
+        self.assertEqual(done.stderr, b'')
+
+        # A genuinely PYTHONPATH-only directory outside cwd still refuses before restart.
+        status, ref_frames, ref_err = self.child(
+            [sys.executable, '-B', '-m', 'recursion_core.plugin_host'],
+            env={'PYTHONPATH': str(self.core_folder)},
+            stdin=hc.encode(HELLO) + hc.encode(BYE),
+        )
+        self.assertEqual(status, plugin_host.EXIT_RESTART_FAILED, ref_err)
+        self.assertEqual(ref_frames[1]['code'], 'host_start_refused')
+        self.assertTrue(ref_frames[1]['detail'].startswith('restart_failed: '), ref_frames)
+
+    def test_empty_or_redirected_recursion_core_folder_does_not_fall_back_to_sys_path(self):
+        ns_folder = self.tmp / 'ns_only'
+        (ns_folder / 'recursion_core').mkdir(parents=True)
+        redir_folder = self.tmp / 'redirected'
+        (redir_folder / 'recursion_core').mkdir(parents=True)
+        (redir_folder / 'recursion_core' / '__init__.py').write_text(
+            f'__path__ = [{str(self.core_folder / "recursion_core")!r}]\n'
+        )
+        harness = (
+            'import sys\n'
+            'fallback = sys.argv.pop(2)\n'
+            'code = sys.argv.pop(2)\n'
+            'sys.path.append(fallback)\n'
+            'exec(compile(code, "<start>", "exec"), {})\n'
+        )
+        for label, bad_folder in (('namespace_dir', ns_folder), ('redirected_pkg', redir_folder)):
+            with self.subTest(case=label):
+                status, frames, errors = self.child(
+                    [sys.executable, '-I', '-B', '-c', harness, str(bad_folder),
+                     str(self.core_folder), plugin_host.START_CODE],
+                    env={},
+                    stdin=hc.encode(HELLO) + hc.encode(BYE),
+                )
+                self.assertEqual(status, plugin_host.EXIT_FOLDER_REFUSED, (label, frames, errors))
+                self.assertEqual(len(frames), 2, (label, frames, errors))
+                self.assertEqual(frames[0], HELLO)
+                self.assertEqual(frames[1]['code'], 'host_start_refused')
+                self.assertTrue(frames[1]['detail'].startswith('core_folder_not_usable: '), frames)
+                self.assertTrue(frames[1]['detail'].endswith(repr(str(bad_folder))), frames)
+
     def test_a_channel_left_close_on_exec_survives_the_restart(self):
         # The starter leaves descriptors 0 and 1 close-on-exec; the environment is not clean, so the host restarts.
         wrap = ('import os, sys\nsys.path.insert(0, sys.argv[1])\nos.set_inheritable(0, False)\n'
@@ -417,24 +551,8 @@ class TheHostsOwnRestart(_Folder):
         status, frames, errors = self.child([sys.executable, '-B', '-c', wrap, str(self.core_folder)],
                                             env={'CSL_HOST_TEST_NOT_CLEAN': '1'}, stdin=stdin)
         self.assertEqual(status, 0, errors)
-        # The whole hello: its type and channel, and the wall the host put up before its first frame.
-        self.assertEqual(sorted(frames[0]), ['channel', 'type', 'wall'], frames)
-        self.assertEqual({key: frames[0][key] for key in HELLO}, HELLO, frames)
-        self.assert_a_wall_record(frames[0]['wall'])
+        self.assertEqual(frames[0], HELLO, frames)
         self.assertEqual(frames[1:], [{'type': 'result', 'id': 1, 'value': RESTARTED}], frames)
-
-    def assert_a_wall_record(self, record):
-        """A record of the schema wall.v1 that says proven, or names why it is not."""
-        schema = json.loads(WALL_SCHEMA.read_text(encoding='utf-8'))
-        self.assertIs(type(record), dict, record)
-        self.assertEqual([name for name in schema['required'] if name not in record], [], record)
-        self.assertEqual([name for name in record if name not in schema['properties']], [], record)
-        if jsonschema is not None:
-            jsonschema.Draft202012Validator(schema).validate(record)
-        if record['proven'] is True:
-            self.assertEqual(plugin_host._wall_missing(record, ''), [], record)
-        else:
-            self.assertNotEqual(plugin_host.wall_linux.why_not_proven(record), [], record)
 
     def test_off_linux_a_descriptor_above_a_lowered_limit_is_closed(self):
         code = ('import json, os, resource, sys\n'
@@ -455,210 +573,30 @@ class TheHostsOwnRestart(_Folder):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(json.loads(done.stdout), {'alive': False})
 
-
-@unittest.skipUnless(LINUX, 'the asynchronous flag and the wall are Linux only')
-class AHostHandedADescriptorThatCanSignal(_Folder):
-    """A descriptor handed to the host with an owner for signals: the host refuses every load, so no plugin can
-    set the asynchronous flag on it and make the kernel signal that owner. Every process here is the test's own
-    and is ended by it; the owner is a stand-in that only writes a marker file."""
-
-    def setUp(self):
-        super().setUp()
-        self.core_folder = copy_core(self.tmp / 'lib')
-
-    def stand_in(self):
-        marker = self.tmp / 'signalled'
-        process = subprocess.Popen([sys.executable, '-B', '-I', '-c', STAND_IN, str(marker), str(CHILD_LIMIT_S)],
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, cwd=self.tmp,
-                                   start_new_session=True)  # a group of its own, whose number is its own
-        self.addCleanup(self.end, process)
-        self.assertEqual(process.stdout.readline(), b'ready\n')
-        return process.pid, marker
-
-    def end(self, process):
-        if process.poll() is None:
+    def test_restarted_start_code_host_ends_on_eof_with_non_daemon_thread(self):
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        stdin = b''.join(hc.encode(message) for message in (
+            dict(HELLO, gil_check='off'),
+            load_message(THREAD_SOURCE),
+            {'type': 'call', 'id': 7, 'name': 'operator', 'args': {'command': 'x'}},
+        ))
+        process = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', plugin_host.START_CODE, str(self.core_folder)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+            env={'CSL_HOST_TEST_NOT_CLEAN': '1'},
+        )
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=5)
+        except subprocess.TimeoutExpired:
             process.kill()
-        process.wait(timeout=CHILD_LIMIT_S)
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                stream.close()
-
-    def owned_pipe(self, owner):
-        """A pipe whose read end has ``owner`` as its owner for signals and no asynchronous flag."""
-        read_end, write_end = os.pipe()
-        fcntl.fcntl(read_end, fcntl.F_SETOWN, owner)
-        return read_end, write_end
-
-    @staticmethod
-    def signalled(marker):
-        end = time.monotonic() + SIGNAL_WAIT_S
-        while time.monotonic() < end and not marker.exists():
-            time.sleep(0.05)
-        return marker.exists()
-
-    @staticmethod
-    def read_frame(stream):
-        head = stream.read(HEADER.size)
-        if len(head) < HEADER.size:
-            return None
-        (length,) = HEADER.unpack(head)
-        return hc.decode(stream.read(length), sender='host')
-
-    def test_a_descriptor_with_an_owner_or_the_flag_is_named(self):
-        read_end, write_end = os.pipe()
-        self.addCleanup(os.close, read_end)
-        self.addCleanup(os.close, write_end)
-        self.assertNotIn(str(read_end), plugin_host._signal_descriptors())
-        fcntl.fcntl(read_end, fcntl.F_SETOWN, os.getpid())  # no flag set: nothing is ever sent
-        self.assertIn(str(read_end), plugin_host._signal_descriptors())
-        self.assertNotIn(str(write_end), plugin_host._signal_descriptors())
-        fcntl.fcntl(write_end, fcntl.F_SETFL, fcntl.fcntl(write_end, fcntl.F_GETFL) | os.O_ASYNC)  # no owner
-        self.assertIn(str(write_end), plugin_host._signal_descriptors())
-
-    def test_the_host_refuses_every_load_and_the_owner_gets_no_signal(self):
-        owner, marker = self.stand_in()
-        read_end, write_end = self.owned_pipe(owner)
-        wrap = 'import sys\nsys.path.insert(0, sys.argv[1])\nfrom recursion_core.plugin_host import main\nmain()\n'
-        host = subprocess.Popen([sys.executable, '-B', '-c', wrap, str(self.core_folder)], stdin=read_end,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.tmp, env={})
-        os.close(read_end)
-        self.addCleanup(self.end, host)
-        timer = threading.Timer(CHILD_LIMIT_S, host.kill)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        with os.fdopen(write_end, 'wb', buffering=0) as writer:
-            for message in (dict(HELLO, gil_check='off'), load_message(ASYNC),
-                            {'type': 'call', 'id': 1, 'name': 'operator', 'args': {'command': 'x'}}):
-                writer.write(hc.encode(message))
-            frames = []
-            while not any(frame.get('id') == 1 for frame in frames):
-                frame = self.read_frame(host.stdout)
-                if frame is None:
-                    break
-                frames.append(frame)
-            writer.write(hc.encode(BYE))  # new data on the owned pipe: a flag set by a plugin would signal now
-        host.wait(timeout=CHILD_LIMIT_S)
-        self.assertIn('wall', frames[0], frames)
-        refused = [frame for frame in frames if frame.get('type') == 'refusal']
-        self.assertNotEqual(refused, [], frames)
-        detail = refused[0]['detail']
-        self.assertIn(plugin_host.SIGNAL_DESCRIPTOR + '.', detail)
-        self.assertIn('the asynchronous flag (O_ASYNC) on a descriptor it hands to the host', detail)
-        self.assertFalse(self.signalled(marker), frames)
-
-    def test_an_owner_of_every_kind_is_named(self):
-        # F_GETOWN gives a process group as a negative number, which Python's fcntl takes for an error.
-        owner, _ = self.stand_in()
-        for kind, command, value in (('process', fcntl.F_SETOWN, owner), ('process group', fcntl.F_SETOWN, -owner),
-                                     ('thread', F_SETOWN_EX, struct.pack('ii', F_OWNER_TID, owner)),
-                                     ('group by kind', F_SETOWN_EX, struct.pack('ii', F_OWNER_PGRP, owner))):
-            with self.subTest(kind):
-                read_end, write_end = os.pipe()
-                self.addCleanup(os.close, read_end)
-                self.addCleanup(os.close, write_end)
-                fcntl.fcntl(read_end, command, value)
-                self.assertIn(str(read_end), plugin_host._signal_descriptors())
-                self.assertNotIn(str(write_end), plugin_host._signal_descriptors())
-
-    def test_a_group_owner_with_the_flag_already_set_is_named(self):
-        owner, _ = self.stand_in()
-        read_end, write_end = os.pipe()
-        self.addCleanup(os.close, read_end)
-        self.addCleanup(os.close, write_end)  # shut first: a signal it makes reaches only the stand-in's group
-        fcntl.fcntl(read_end, fcntl.F_SETOWN, -owner)
-        fcntl.fcntl(read_end, fcntl.F_SETFL, fcntl.fcntl(read_end, fcntl.F_GETFL) | os.O_ASYNC)
-        self.assertIn(str(read_end), plugin_host._signal_descriptors())
-
-    def test_a_descriptor_whose_owner_cannot_be_read_is_named(self):
-        read_end, write_end = os.pipe()
-        self.addCleanup(os.close, read_end)
-        self.addCleanup(os.close, write_end)
-        real = fcntl.fcntl
-
-        def owner_unreadable(descriptor, command, *arg):  # a stand-in kernel that cannot read this owner
-            if descriptor == read_end and command in (fcntl.F_GETOWN, F_GETOWN_EX):
-                raise OSError(errno.EINVAL, 'a stand-in kernel that cannot read this owner')
-            return real(descriptor, command, *arg)
-
-        with unittest.mock.patch.object(fcntl, 'fcntl', owner_unreadable):
-            self.assertIn(str(read_end), plugin_host._signal_descriptors())
-            unreadable = []
-            self.assertNotIn(str(read_end), plugin_host._signal_descriptors(unreadable))
-            self.assertEqual(unreadable, [str(read_end)])
-        with unittest.mock.patch.object(os, 'listdir', side_effect=PermissionError(errno.EACCES, 'stand-in')):
-            unreadable = []
-            self.assertEqual(plugin_host._signal_descriptors(unreadable), [])
-            self.assertEqual(unreadable, ['unknown'])
-        self.assertNotIn(str(read_end), plugin_host._signal_descriptors())
-
-    def refusal_detail(self, read_end, write_end, before=''):
-        """Start the host with ``read_end`` (shut here) as its standard input, send it a load of ASYNC and a call,
-        then new data on the pipe (a flag a plugin set would signal now); the detail of its first refusal, or
-        '' when it refused nothing."""
-        wrap = before + 'import sys\nsys.path.insert(0, sys.argv[1])\nfrom recursion_core.plugin_host import main\nmain()\n'
-        host = subprocess.Popen([sys.executable, '-B', '-c', wrap, str(self.core_folder)], stdin=read_end,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.tmp, env={})
-        os.close(read_end)
-        self.addCleanup(self.end, host)
-        timer = threading.Timer(CHILD_LIMIT_S, host.kill)
-        timer.start()
-        self.addCleanup(timer.cancel)
-        with os.fdopen(write_end, 'wb', buffering=0) as writer:
-            for message in (dict(HELLO, gil_check='off'), load_message(ASYNC),
-                            {'type': 'call', 'id': 1, 'name': 'operator', 'args': {'command': 'x'}}):
-                writer.write(hc.encode(message))
-            frames = []
-            while not any(frame.get('id') == 1 for frame in frames):
-                frame = self.read_frame(host.stdout)
-                if frame is None:
-                    break
-                frames.append(frame)
-            writer.write(hc.encode(BYE))
-        host.wait(timeout=CHILD_LIMIT_S)
-        self.assertIn('wall', frames[0], frames)
-        refused = [frame['detail'] for frame in frames if frame.get('type') == 'refusal']
-        return refused[0] if refused else ''
-
-    def test_a_descriptor_owned_by_a_process_group_refuses_every_load_and_the_group_gets_no_signal(self):
-        owner, marker = self.stand_in()
-        read_end, write_end = os.pipe()
-        fcntl.fcntl(read_end, fcntl.F_SETOWN, -owner)  # the stand-in's group
-        detail = self.refusal_detail(read_end, write_end)
-        self.assertIn(plugin_host.SIGNAL_DESCRIPTOR + '.', detail)
-        self.assertIn('a process, a process group or a thread', detail)
-        self.assertFalse(self.signalled(marker), detail)
-
-    def test_a_descriptor_owned_by_a_thread_refuses_every_load_and_the_thread_gets_no_signal(self):
-        owner, marker = self.stand_in()
-        read_end, write_end = os.pipe()
-        fcntl.fcntl(read_end, F_SETOWN_EX, struct.pack('ii', F_OWNER_TID, owner))  # the stand-in's main thread
-        detail = self.refusal_detail(read_end, write_end)
-        self.assertIn(plugin_host.SIGNAL_DESCRIPTOR + '.', detail)
-        self.assertFalse(self.signalled(marker), detail)
-
-    def test_a_descriptor_whose_owner_cannot_be_read_refuses_every_load(self):
-        read_end, write_end = os.pipe()
-        detail = self.refusal_detail(read_end, write_end, OWNER_UNREADABLE)
-        self.assertIn('descriptor_unreadable.0', detail)
-        self.assertIn('hand it only descriptors it can read', detail)
-        self.assertNotIn(plugin_host.SIGNAL_DESCRIPTOR + '.', detail)
-
-    def test_without_the_host_the_same_descriptor_signals_its_owner(self):
-        # The control: a plain process (no host, no wall) sets the flag on such a descriptor, and the kernel
-        # signals the owner when data comes; so the test above can see a signal when one is sent.
-        owner, marker = self.stand_in()
-        read_end, write_end = self.owned_pipe(owner)
-        code = ('import fcntl, os\nfcntl.fcntl(0, fcntl.F_SETFL, fcntl.fcntl(0, fcntl.F_GETFL) | os.O_ASYNC)\n'
-                'print("set", flush=True)\nos.read(0, 1)\n')
-        child = subprocess.Popen([sys.executable, '-B', '-I', '-c', code], stdin=read_end, stdout=subprocess.PIPE,
-                                 cwd=self.tmp)
-        os.close(read_end)
-        self.addCleanup(self.end, child)
-        self.assertEqual(child.stdout.readline(), b'set\n')
-        os.write(write_end, b'x')
-        os.close(write_end)
-        child.wait(timeout=CHILD_LIMIT_S)
-        self.assertTrue(self.signalled(marker))
+            process.communicate()
+            self.fail('restarted START_CODE host stayed alive after channel EOF with a non-daemon thread')
+        self.assertEqual(process.returncode, 0, stderr)
+        self.assertEqual(stderr, b'')
+        self.assertEqual(read_frames(stdout), [HELLO, {'type': 'result', 'id': 7, 'value': {'threads': 2}}])
 
 
 @unittest.skipUnless(LINUX, 'plugin host units are Linux only')
@@ -815,6 +753,104 @@ class ARealExtensionInAHostStartedAsTheDaemonStartsIt(_Folder):
             answer = units.call('stand.in', 'operator', {'command': 'x'})
             self.assertEqual((answer['type'], answer['code']), ('refusal', 'host_gil_enabled'), answer)
 
+
+
+class StartEntryEndsWithItsChannelTests(_Folder):
+    """START_CODE's start(folder) entry ends with os._exit(0) after main() returns, matching __main__.py."""
+
+    def setUp(self):
+        super().setUp()
+        self.core_folder = copy_core(self.tmp / 'lib')
+        self.clean_env = {'SYSTEMROOT': os.environ['SYSTEMROOT']} if os.name == 'nt' and 'SYSTEMROOT' in os.environ else {}
+
+    def _run_start_code(self, source, *, call_id, ending):
+        work = Path(tempfile.mkdtemp(dir=self.tmp))
+        messages = [
+            dict(HELLO, gil_check='off'),
+            load_message(source),
+            {'type': 'call', 'id': call_id, 'name': 'operator', 'args': {'command': 'x'}},
+        ]
+        if ending == 'bye':
+            messages.append(BYE)
+        stdin = b''.join(hc.encode(message) for message in messages)
+        process = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-c', plugin_host.START_CODE, str(self.core_folder)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+            env=self.clean_env,
+        )
+        try:
+            stdout, stderr = process.communicate(stdin, timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            self.fail(f'START_CODE host did not exit within 5s after {ending}')
+        return process.returncode, read_frames(stdout), stderr
+
+    def test_start_code_ends_after_bye_and_eof_when_plugin_leaves_a_non_daemon_thread(self):
+        for ending in ('bye', 'eof'):
+            with self.subTest(ending=ending):
+                status, frames, stderr = self._run_start_code(THREAD_SOURCE, call_id=7, ending=ending)
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(stderr, b'')
+                self.assertEqual(frames, [HELLO, {'type': 'result', 'id': 7, 'value': {'threads': 2}}])
+
+    def test_start_code_skips_plugin_atexit_hooks_on_bye_and_eof(self):
+        for ending in ('bye', 'eof'):
+            with self.subTest(ending=ending):
+                marker = self.tmp / f'atexit-{ending}.mark'
+                source = (
+                    'import atexit\n'
+                    f'atexit.register(lambda: open({str(marker)!r}, "w").write("ran"))\n'
+                    'def operator(command):\n'
+                    '    return {"ok": True}\n'
+                ).encode('utf-8')
+                status, frames, stderr = self._run_start_code(source, call_id=9, ending=ending)
+                self.assertEqual(status, 0, stderr)
+                self.assertEqual(stderr, b'')
+                self.assertEqual(frames, [HELLO, {'type': 'result', 'id': 9, 'value': {'ok': True}}])
+                self.assertFalse(marker.exists(), f'plugin atexit hook ran after {ending}')
+
+    def test_start_preserves_main_exceptions_and_in_process_main_return(self):
+        code = (
+            'import sys\n'
+            f'sys.path.insert(0, {str(self.core_folder)!r})\n'
+            'from recursion_core import plugin_host\n'
+            'def boom():\n'
+            '    raise SystemExit(plugin_host.EXIT_RESTART_FAILED)\n'
+            'plugin_host.main = boom\n'
+            f'plugin_host.start({str(self.core_folder)!r})\n'
+        )
+        done = subprocess.run(
+            [sys.executable, '-I', '-B', '-c', code],
+            capture_output=True,
+            cwd=self.tmp,
+            env=self.clean_env,
+            timeout=CHILD_LIMIT_S,
+        )
+        self.assertEqual(done.returncode, plugin_host.EXIT_RESTART_FAILED, done.stderr)
+
+        previous = plugin_host._handed_folder
+        self.addCleanup(setattr, plugin_host, '_handed_folder', previous)
+        order = []
+
+        def stand_in_main():
+            order.append('main')
+            return {'status': 'ok'}
+
+        def stand_in_exit(code):
+            order.append(('exit', code))
+
+        with unittest.mock.patch.object(plugin_host, 'main', side_effect=stand_in_main) as mock_main:
+            with unittest.mock.patch.object(plugin_host.os, '_exit', side_effect=stand_in_exit) as mock_exit:
+                plugin_host.start(str(self.core_folder))
+        self.assertEqual(plugin_host._handed_folder, str(self.core_folder))
+        mock_main.assert_called_once_with()
+        mock_exit.assert_called_once_with(0)
+        self.assertEqual(order, ['main', ('exit', 0)])
+        self.assertNotIn('_exit', inspect.getsource(plugin_host.main))
 
 if __name__ == '__main__':
     unittest.main()

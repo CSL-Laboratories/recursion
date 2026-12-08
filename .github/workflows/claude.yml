@@ -338,6 +338,10 @@ jobs:
         run: |
           python3 -X utf8 -B tools/test_claude_fixer_guard.py
           python3 -X utf8 -B tools/test_claude_fixer_publish.py
+          python3 -X utf8 -B tools/test_claude_publish_share_0.py
+          python3 -X utf8 -B tools/test_claude_publish_share_1.py
+          python3 -X utf8 -B tools/test_claude_publish_share_2.py
+          python3 -X utf8 -B tools/test_claude_publish_share_3.py
           python3 -X utf8 -B tools/test_fixer_failure_escalation.py
           python3 -X utf8 -B tools/test_fixer_failure_watcher.py
       - name: Codex gate tests

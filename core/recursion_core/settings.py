@@ -131,6 +131,9 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("daemon.control_listen_backlog", int, 4096,
             "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the "
             "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535),
+    Setting("tui.close_stop_wait_ms", int, 2000,
+            "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
+            floor=0),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
 

@@ -139,7 +139,9 @@ def refuse_remote_bind(address: object) -> str:
     if address.startswith("unix://"):
         address = address[len("unix://"):]
     if _HOST_PORT.match(address) or _is_host(address):
-        raise RemoteBindRefused(_network_address(shown_address("//" + address)))
+        # A bare IPv6 literal is framed in brackets first, so its host is shown and its zone id is not.
+        shown = shown_address("//[" + address + "]" if _is_bare_ipv6(address) else "//" + address)
+        raise RemoteBindRefused(_network_address(shown))
     if not address or address.startswith("\0"):
         raise InsecureSocketPath("abstract or empty socket names are refused; use a 0700 directory")
     if "\0" in address:
@@ -178,6 +180,16 @@ def _is_host(address: str) -> bool:
     except ValueError:
         return False
     return True
+
+
+def _is_bare_ipv6(address: str) -> bool:
+    """True for an IPv6 literal given without brackets (``::1``, ``fe80::1%zone``)."""
+    if not address.startswith("[") and ":" in address:
+        try:
+            return isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
+        except ValueError:
+            return False
+    return False
 
 
 def ensure_private_dir(directory: str) -> None:

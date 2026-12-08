@@ -62,6 +62,34 @@ class RemoteBindShownTests(unittest.TestCase):
             with self.subTest(address=address):
                 self.assertIn(shown, str(self.refusal(address)))
 
+    def test_a_bare_ipv6_address_is_shown_in_brackets_without_its_zone_id(self) -> None:
+        bracketed = {
+            "::1": "//[::1]",
+            "2001:db8::1": "//[2001:db8::1]",
+            "2001:db8::abcd": "//[2001:db8::abcd]",
+            "::ffff:127.0.0.1": "//[::ffff:127.0.0.1]",
+            "unix://::1": "//[::1]",
+        }
+        for address, shown in bracketed.items():
+            with self.subTest(address=address):
+                exc = self.refusal(address)
+                self.assertIn(f"remote_bind_refused: {shown} is a network address", str(exc))
+        zone = "//[fe80::1] <zone id not shown>"
+        odd = "<an address with white space or a character that cannot be printed inside it; the address is not shown>"
+        frame = "<an address with a [ or ] that does not frame an IPv6 host; the address is not shown>"
+        hidden = {
+            f"fe80::1%{S}": zone,
+            f"unix://fe80::1%{S}": zone,
+            f"fe80::1%{S}\nmore": odd,
+            f"fe80::1%a@{S}": frame,
+        }
+        for address, shown in hidden.items():
+            with self.subTest(address=address):
+                exc = self.refusal(address)
+                self.assertNotIn(S, str(exc))
+                self.assertNotIn(S, repr(exc.args))
+                self.assertIn(f"remote_bind_refused: {shown} is a network address", str(exc))
+
 
 if __name__ == "__main__":
     unittest.main()

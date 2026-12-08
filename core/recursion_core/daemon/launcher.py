@@ -51,7 +51,7 @@ import time
 from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env
 from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
-from recursion_core.control.registry import EMPTY, POPULATED, TIMEOUT, UNKNOWN
+from recursion_core.control.registry import EMPTY, POPULATED, REMOVED, TIMEOUT, UNKNOWN
 from recursion_core.routes import contract as c
 from recursion_core.routes.launch import ReadTimeout
 
@@ -68,6 +68,9 @@ SEND_TIMEOUT_S = 30.0
 # systemd-run expands $VAR, ${VAR} and $$ in the command line unless told not to, and it can be
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
 VERBATIM_ARGV_MIN_SYSTEMD = 254
+# systemd's message id for "A process of this unit has been killed by the OOM killer." (sd-messages.h,
+# SD_MESSAGE_UNIT_OUT_OF_MEMORY). Part of systemd's journal format, so not a setting of ours.
+OOM_MESSAGE_ID = 'fe6faa94e7774663a0da52717891d8ef'
 _PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
 
 _current = threading.local()
@@ -431,6 +434,74 @@ class EngineUnitManager(SystemdUserManager):
             return None
         return fd
 
+    def read_end(self, unit):
+        """How the run's unit ended: systemd's Result, the main process's exit, and how many processes of
+        the run the kernel ended for lack of memory (``memory_kills``).
+
+        The daemon reads this once, when it first sees the end. A run whose main process exited has no
+        cgroup left by then (systemd removes it as the main process ends), so the count comes from two
+        places and the larger is kept: ``memory.events`` of the unit's cgroup (``oom_kill``, and
+        ``oom_group_kill`` where present) while that cgroup still stands, and systemd's own record. The
+        user manager reads that same file when it handles the main process's exit and each time the
+        kernel changes it, before it removes the cgroup, and writes one journal entry
+        (``OOM_MESSAGE_ID``) each time it sees the count rise; that entry outlives the cgroup and a
+        restart of this daemon. A journal that holds no entry of this unit at all, or one that cannot be
+        read, gives no count: ``memory_kills`` is None and ``memory_kills_unknown`` says why. What this
+        cannot see: a kill whose entry the journal dropped (a rate limit on the user manager's messages)
+        while it kept the run's other entries, after the cgroup is gone.
+        """
+        end = {'unit_result': None, 'exit': None, 'memory_kills': None, 'memory_kills_unknown': None}
+        try:
+            text = self._call(['systemctl', '--user', 'show', '--property=LoadState,Result,ExecMainCode,'
+                               'ExecMainStatus,ControlGroup', '--', unit])
+            props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+        except (OSError, subprocess.SubprocessError):
+            props = {}
+        if props.get('LoadState') == 'loaded':  # a unit systemd no longer knows shows defaults, not its end
+            end['unit_result'] = props.get('Result') or None
+            end['exit'] = _main_exit(props.get('ExecMainCode', ''), props.get('ExecMainStatus', ''))
+        kernel = self._cgroup_kills(props.get('ControlGroup', ''))
+        counts = [] if kernel is None else [kernel]
+        journal, why = self._journal_kills(unit)
+        if journal is not None:
+            counts.append(journal)
+        if counts:
+            end['memory_kills'] = max(counts)
+        else:
+            end['memory_kills_unknown'] = why
+        return end
+
+    def _cgroup_kills(self, group):
+        """The kernel's kill count in ``group``'s ``memory.events``; None when the cgroup is gone or unread."""
+        if not group or not group.startswith('/') or '..' in Path(group).parts:
+            return None
+        try:
+            text = (self.cgroup_root / group.lstrip('/') / 'memory.events').read_text()
+            fields = dict(line.split() for line in text.splitlines() if line.strip())
+            return max(int(fields.get('oom_kill', '0')), int(fields.get('oom_group_kill', '0')))
+        except (OSError, ValueError):
+            return None
+
+    def _journal_kills(self, unit):
+        """``(count, '')`` of systemd's memory kill entries for ``unit``, or ``(None, why)``."""
+        if not UNIT.fullmatch(unit):
+            return None, 'the unit name is not a run unit'
+        base = ['journalctl', '--user', '--no-pager', '--quiet', '--output=cat', 'USER_UNIT=' + unit]
+        try:
+            if not self._call([*base, '--lines=1']).strip():
+                return None, 'the journal holds no entry of this run'
+            text = self._call([*base, 'MESSAGE_ID=' + OOM_MESSAGE_ID])
+        except (OSError, subprocess.SubprocessError) as exc:
+            return None, f'the journal could not be read ({type(exc).__name__})'
+        return sum(1 for line in text.splitlines() if line.strip()), ''
+
+
+def _main_exit(code, status):
+    """The main process's exit as systemd shows it: '0' for an exit code, 'signal 9' for a signal."""
+    if not status.isdigit():
+        return None
+    return {'1': status, '2': f'signal {status}', '3': f'signal {status}, core dumped'}.get(code)
+
 
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
@@ -730,8 +801,9 @@ class UnitKillTree:
         self._daemon.stop(self.run_id_of(cgroup), cgroup=cgroup)
 
     def confirm(self, cgroup, timeout_s):
-        """``EMPTY`` only when the run's row is ``terminated`` and ``cgroup`` itself, walked in this
-        call, is absent or empty.
+        """``REMOVED`` when this Stop removed the cgroup directory after an empty walk.
+        ``EMPTY`` when the row is ``terminated`` and the directory was already absent, or is still
+        on disk with no live process. Anything else is not an attested stop.
 
         The row alone is not enough. It ends on what was seen of the unit and of the cgroup on the
         control record, and a sweep or a fence can end it for a run whose record carries no cgroup
@@ -745,7 +817,13 @@ class UnitKillTree:
             if run.state == 'terminated':
                 clear = self._daemon.cgroup_clear(run_id, cgroup)
                 if clear is True:
-                    return EMPTY  # attested: the unit ended, and this cgroup read absent or empty just now
+                    remove = getattr(self._daemon, 'remove_cleared_cgroup', None)
+                    outcome = remove(run_id, cgroup) if callable(remove) else 'absent'
+                    if outcome == 'removed':
+                        return REMOVED
+                    if outcome == 'populated':
+                        return POPULATED
+                    return EMPTY  # absent, still on disk, or this daemon does not remove
             if run.state == 'lost_reboot':
                 return UNKNOWN  # nothing saw the tree end; the registry does not call that terminated
             if self._clock() >= deadline:

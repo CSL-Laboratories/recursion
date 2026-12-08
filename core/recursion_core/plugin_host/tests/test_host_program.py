@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import base64
 import importlib.util
+import inspect
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import unittest.mock
 import venv
@@ -131,6 +134,73 @@ def venv_python(env: Path) -> Path:
     return windows if windows.is_file() else env / "bin/python"
 
 
+def _canonical_parent(path: str | os.PathLike[str]) -> str:
+    """Canonicalize symlinks in the parent folder without following the leaf filename."""
+    text = os.fspath(path)
+    parent, name = os.path.split(text)
+    if not parent:
+        return text
+    return os.path.join(os.path.realpath(parent), name)
+
+
+def _expected_restarted_argv0(
+    python_path: str | os.PathLike[str],
+    *,
+    platform: str | None = None,
+    orig_argv0: str | None = None,
+) -> set[str]:
+    """Return allowed canonical-parent argv[0] paths for a restarted host."""
+    active_platform = sys.platform if platform is None else platform
+    allowed = {_canonical_parent(python_path)}
+    if active_platform != "darwin":
+        return allowed
+    # On macOS Framework Python installers, venv/bin/python is a Mach-O launcher stub
+    # (__PYVENV_LAUNCHER__) that re-execs the Framework Python.app binary; sys.orig_argv[0]
+    # reports that binary while sys.executable and sys.prefix remain inside the venv.
+    active_orig = (sys.orig_argv[0] if sys.orig_argv else "") if orig_argv0 is None else orig_argv0
+    if active_orig and os.path.isabs(active_orig):
+        allowed.add(_canonical_parent(active_orig))
+        allowed.add(os.path.realpath(active_orig))
+    if os.path.isabs(os.fspath(python_path)):
+        allowed.add(os.path.realpath(python_path))
+    return allowed
+
+
+# child_env's simulated-Windows pass (child_env/tests/test_simulated_windows.py) runs this file on a POSIX host
+# with os.name "nt" and sys.platform "win32". A host child that HostProgramTests starts is still this host's own
+# interpreter there: venv lays out a Windows environment this host cannot run, and the Windows launch options
+# (msvcrt, STARTUPINFO) are not present. A real Windows CPython always has msvcrt; the simulation never does.
+SIMULATED_WINDOWS = os.name == "nt" and importlib.util.find_spec("msvcrt") is None
+REAL_HOST_CHILD = ("starts a host child with the Windows launch options, which a POSIX host cannot make under "
+                   "the simulated-Windows pass (child_env/tests/test_simulated_windows.py)")
+
+
+def host_child_tests(cls) -> set:
+    """The names of the tests of ``cls`` whose code, a nested function's included, calls ``exchange``."""
+    found = set()
+    for name in dir(cls):
+        member = getattr(cls, name)
+        if not (name.startswith("test_") and callable(member)):
+            continue
+        while hasattr(member, "__wrapped__"):
+            member = member.__wrapped__
+        codes = [member.__code__]
+        while codes:
+            code = codes.pop()
+            if "exchange" in code.co_names:
+                found.add(name)
+                break
+            codes.extend(const for const in code.co_consts if inspect.iscode(const))
+    return found
+
+
+def skip_host_children(cls, simulated=SIMULATED_WINDOWS):
+    """Skip each test of ``cls`` that starts a host child through ``exchange``, under the simulated pass only."""
+    for name in host_child_tests(cls):
+        setattr(cls, name, unittest.skipIf(simulated, REAL_HOST_CHILD)(getattr(cls, name)))
+    return cls
+
+
 class HostTestHelperTests(unittest.TestCase):
     def test_require_proc_skips_only_when_a_path_is_missing(self):
         def sample():
@@ -169,6 +239,193 @@ class HostTestHelperTests(unittest.TestCase):
                 chosen_windows = venv_python(windows_env)
             self.assertEqual(chosen_windows, windows_python)
             self.assertTrue(chosen_windows.is_file())
+
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_canonical_parent_matches_across_symlinked_parent_folder(self):
+        # Stand in for macOS /var -> /private/var where tempfile paths cross a symlinked ancestor
+        # folder while the venv interpreter itself remains a symlink to the base interpreter.
+        class _NoSubTest:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            base = Path(os.path.realpath(raw_tmp))
+            real_env = base / "real" / "python"
+            real_bin = real_env / "bin"
+            real_bin.mkdir(parents=True)
+            real_python = real_bin / "python"
+            base_interpreter = os.path.realpath(sys.executable)
+            os.symlink(base_interpreter, real_python)
+            alias_root = base / "alias"
+            os.symlink(base / "real", alias_root)
+            alias_python = alias_root / "python" / "bin" / "python"
+            other_bin = base / "other" / "python" / "bin"
+            other_bin.mkdir(parents=True)
+            other_python = other_bin / "python"
+            os.symlink(base_interpreter, other_python)
+
+            # Parent symlink canonicalizes identically without following the venv leaf symlink.
+            self.assertEqual(_canonical_parent(alias_python), str(real_python))
+            self.assertEqual(_canonical_parent(real_python), str(real_python))
+            self.assertNotEqual(_canonical_parent(alias_python), os.path.realpath(alias_python))
+            self.assertNotEqual(_canonical_parent(alias_root / "python" / "bin" / "python3"), str(real_python))
+            self.assertNotEqual(_canonical_parent(other_python), str(real_python))
+            self.assertEqual(_canonical_parent("python"), "python")
+
+            def run_with(reported_exec: str, reported_argv0: str) -> None:
+                case = HostProgramTests("test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment")
+
+                def fake_exchange(*messages, **kwargs):
+                    case.starts = 2
+                    if len(messages) == 2:
+                        return [], 0, 0, None
+                    value = {
+                        "prefix": str(real_env),
+                        "executable": reported_exec,
+                        "argv": [reported_argv0, "-X", "gil=0", "-I", "-m",
+                                 "recursion_core.plugin_host", RESTARTED],
+                        "proc": MARKER + "=1\0",
+                    }
+                    return [result(7, value)], 0, 1, None
+
+                with unittest.mock.patch.object(case, "python", alias_python, create=True), \
+                     unittest.mock.patch.object(case, "exchange", fake_exchange), \
+                     unittest.mock.patch.object(case, "subTest", lambda **_: _NoSubTest()):
+                    case.test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment()
+
+            # Both canonical and alias argv[0] pass when the canonical parent folder and leaf match.
+            run_with(str(real_python), str(real_python))
+            run_with(str(real_python), str(alias_python))
+
+            # Following the venv leaf symlink to the base interpreter, bare names, another venv,
+            # or another basename must still fail the restart contract.
+            for label, bad_exec, bad_argv0 in (
+                ("system_interpreter", base_interpreter, str(real_python)),
+                ("bare_argv0", str(real_python), "python"),
+                ("other_venv", str(other_python), str(other_python)),
+                ("other_basename", str(real_bin / "python3"), str(real_python)),
+            ):
+                with self.subTest(rejected=label):
+                    with self.assertRaises(AssertionError):
+                        run_with(bad_exec, bad_argv0)
+
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_restarted_argv0_allows_macos_framework_launcher_on_darwin_only(self):
+        class _NoSubTest:
+            def __enter__(self):
+                return self
+            def __exit__(self, *exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            base = Path(os.path.realpath(raw_tmp))
+            real_env = base / "real" / "python"
+            real_bin = real_env / "bin"
+            real_bin.mkdir(parents=True)
+            real_python = real_bin / "python"
+            base_interpreter = os.path.realpath(sys.executable)
+            os.symlink(base_interpreter, real_python)
+            alias_root = base / "alias"
+            os.symlink(base / "real", alias_root)
+            alias_python = alias_root / "python" / "bin" / "python"
+            other_bin = base / "other" / "python" / "bin"
+            other_bin.mkdir(parents=True)
+            other_python = other_bin / "python"
+            os.symlink(base_interpreter, other_python)
+            framework_python = (
+                "/Library/Frameworks/Python.framework/Versions/3.12"
+                "/Resources/Python.app/Contents/MacOS/Python"
+            )
+            unrelated_python = "/usr/local/bin/unrelated-python"
+
+            # Direct helper contract: non-darwin stays strictly _canonical_parent(python_path).
+            non_darwin = _expected_restarted_argv0(
+                alias_python, platform="linux", orig_argv0=framework_python,
+            )
+            self.assertEqual(non_darwin, {str(real_python)})
+            self.assertNotIn(framework_python, non_darwin)
+
+            # Direct helper contract: darwin allows both venv python and Framework orig_argv0,
+            # while rejecting unrelated paths and bare names.
+            darwin_allowed = _expected_restarted_argv0(
+                alias_python, platform="darwin", orig_argv0=framework_python,
+            )
+            self.assertIn(str(real_python), darwin_allowed)
+            self.assertIn(framework_python, darwin_allowed)
+            self.assertNotIn(unrelated_python, darwin_allowed)
+            self.assertNotIn("python", darwin_allowed)
+            self.assertNotIn(str(other_python), darwin_allowed)
+
+            # Bare or relative orig_argv0 must never enter the allowed set even on darwin.
+            darwin_bare_orig = _expected_restarted_argv0(
+                alias_python, platform="darwin", orig_argv0="python",
+            )
+            self.assertNotIn("python", darwin_bare_orig)
+
+            def run_on(platform_name: str, reported_exec: str, reported_argv0: str) -> None:
+                case = HostProgramTests("test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment")
+
+                def fake_exchange(*messages, **kwargs):
+                    case.starts = 2
+                    if len(messages) == 2:
+                        return [], 0, 0, None
+                    value = {
+                        "prefix": str(real_env),
+                        "executable": reported_exec,
+                        "argv": [reported_argv0, "-X", "gil=0", "-I", "-m",
+                                 "recursion_core.plugin_host", RESTARTED],
+                        "proc": MARKER + "=1\0",
+                    }
+                    return [result(7, value)], 0, 1, None
+
+                with unittest.mock.patch.object(sys, "platform", platform_name), \
+                     unittest.mock.patch.object(sys, "orig_argv", [framework_python, "-m", "unittest"]), \
+                     unittest.mock.patch.object(case, "python", alias_python, create=True), \
+                     unittest.mock.patch.object(case, "exchange", fake_exchange), \
+                     unittest.mock.patch.object(case, "subTest", lambda **_: _NoSubTest()):
+                    case.test_n1_a_host_started_by_bare_name_restarts_into_the_same_environment()
+
+            # (a) Non-darwin accepts only _canonical_parent(self.python) and rejects Framework Python.app.
+            run_on("linux", str(real_python), str(real_python))
+            run_on("linux", str(real_python), str(alias_python))
+            with self.assertRaises(AssertionError):
+                run_on("linux", str(real_python), framework_python)
+
+            # (b) Darwin accepts both venv python and Framework orig_argv0 while keeping executable
+            # strict and rejecting unrelated paths or bare names.
+            run_on("darwin", str(real_python), str(real_python))
+            run_on("darwin", str(real_python), str(alias_python))
+            run_on("darwin", str(real_python), framework_python)
+            for label, bad_exec, bad_argv0 in (
+                ("unrelated_argv0", str(real_python), unrelated_python),
+                ("bare_argv0", str(real_python), "python"),
+                ("relative_argv0", str(real_python), "bin/python"),
+                ("other_venv_argv0", str(real_python), str(other_python)),
+                ("framework_exec", framework_python, framework_python),
+            ):
+                with self.subTest(rejected=label):
+                    with self.assertRaises(AssertionError):
+                        run_on("darwin", bad_exec, bad_argv0)
+
+    def test_under_the_simulated_pass_exactly_the_tests_that_start_a_host_child_are_skipped(self):
+        names = {name for name in dir(HostProgramTests) if name.startswith("test_")}
+        children = host_child_tests(HostProgramTests)
+        self.assertEqual(names - children, {
+            "test_h3_t4_the_schema_and_two_fixtures_say_both_words_and_the_detail_stays_a_string",
+            "test_h3_not_run_is_said_of_the_message_and_nothing_refused_is_sent_again",
+            "test_h3_the_newest_changes_entry_of_host_v1_names_the_draft_number_the_file_carries",
+            "test_schema_names_the_optional_hello_field",
+        })
+        copy = skip_host_children(type("HostProgramCopy", (HostProgramTests,), {}), simulated=True)
+        for name in names:
+            with self.subTest(name=name):
+                why = getattr(getattr(copy, name), "__unittest_skip_why__", None)
+                self.assertEqual(why == REAL_HOST_CHILD, name in children)
+                # This run's own class: skipped for that reason under the simulated pass only.
+                why = getattr(getattr(HostProgramTests, name), "__unittest_skip_why__", None)
+                self.assertEqual(why == REAL_HOST_CHILD, SIMULATED_WINDOWS and name in children)
 
 
     @staticmethod
@@ -225,6 +482,7 @@ class HostTestHelperTests(unittest.TestCase):
             self.assertEqual(reason, "requires /proc/self/cmdline")
 
 
+@skip_host_children
 class HostProgramTests(unittest.TestCase):
     counter = __import__("itertools").count()
 
@@ -233,6 +491,8 @@ class HostProgramTests(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory()
         cls.addClassCleanup(scratch.cleanup)
         cls.root = Path(scratch.name)
+        if SIMULATED_WINDOWS:
+            return  # no environment can be made there, and every test that needs one is skipped there
         env = cls.root / "python"
         venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt").create(env)
         cls.python = venv_python(env)
@@ -244,7 +504,7 @@ class HostProgramTests(unittest.TestCase):
         )
 
     def exchange(self, *messages, states=(False,), real=False, extra=None, secret=False, environ=None,
-                 standin=None, code=0, bare=False):
+                 standin=None, code=0, bare=False, prelude=""):
         # Isolated Python runs venv .pth files but ignores PYTHONPATH. This shim passes a probe to
         # main and writes its returned status to a file in the host's working folder, because the
         # host points its own stderr at the null device. The host may start itself again once with a
@@ -302,6 +562,7 @@ class HostProgramTests(unittest.TestCase):
             +
             "from recursion_core import plugin_host\n"
             "from recursion_core.plugin_security.tests.support import FakeGilProbe\n"
+            + prelude
             + bootstrap
             + textwrap.dedent(f"""
                 main = plugin_host.main
@@ -367,7 +628,7 @@ class HostProgramTests(unittest.TestCase):
         command = {"command": "positions", "terms": [1, False, None]}
         replies, _, reads, _ = self.exchange(HELLO, load(), call(7, command=command), BYE)
         self.assertEqual(replies, [result(7, plugin.module.operator(command))])
-        self.assertEqual(reads, 2)
+        self.assertEqual(reads, 3)
 
     def test_t2_plugin_has_no_file_and_reads_package_bytes(self):
         package = b"\x00\xff{}\r\n"
@@ -409,13 +670,13 @@ class HostProgramTests(unittest.TestCase):
         daemon_gil = daemon_probe() if daemon_probe is not None else None
         replies, status, reads, _ = self.exchange(
             HELLO, load(), call(7, command={}), call(8, command={}), load(), BYE,
-            states=(False, True),
+            states=(False, False, True),
         )
         self.assertEqual(len(replies), 3)
         for reply, id_ in zip(replies, (7, 8, None)):
             self.assert_refusal(reply, id_, "host_gil_enabled")
         self.assertEqual(status, {"gil_check": "on", "gil": "enabled", "accepting_work": False})
-        self.assertEqual(reads, 2)
+        self.assertEqual(reads, 3)
         self.assertIs(getattr(sys, "_is_gil_enabled", None), daemon_probe)
         if daemon_probe is not None:
             self.assertEqual(daemon_probe(), daemon_gil)
@@ -423,11 +684,11 @@ class HostProgramTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(sys, "_is_gil_enabled"), "this CPython build has no sys._is_gil_enabled")
     def test_t4_real_probe_uses_the_child_sys_function(self):
         replies, status, reads, _ = self.exchange(
-            dict(HELLO, gil_check="on"), load(), call(7, command={}), BYE, states=(False, True), real=True,
+            dict(HELLO, gil_check="on"), load(), call(7, command={}), BYE, states=(False, False, True), real=True,
         )
         self.assertEqual(len(replies), 1)
         self.assert_refusal(replies[0], 7, "host_gil_enabled")
-        self.assertEqual((status["gil"], reads), ("enabled", 2))
+        self.assertEqual((status["gil"], reads), ("enabled", 3))
 
     def test_t4_probe_follows_failed_loads_and_failed_calls(self):
         failure = b"def operator(command):\n    raise SystemExit('private detail')\n"
@@ -443,6 +704,331 @@ class HostProgramTests(unittest.TestCase):
                 self.assert_refusal(replies[0], id_, "host_gil_enabled")
                 self.assertFalse(status["accepting_work"])
                 self.assertEqual(reads, len(states))
+
+    # A host_gil_enabled refusal says in its detail whether the load or call it answers ran in this host
+    # (host.v1.json x-refusal-codes): "ran" or "not_run". This plugin sends one core request each time its
+    # load or its operator runs, so the frames it sends count what ran; asked to, its own call turns on the
+    # stand-in probe that this test's host reads, in the host's own process.
+    FLIP = "sys.modules['_recursion_host_test_startup'].probe.states[:] = [True]"
+    COUNTED = textwrap.dedent("""
+        import sys
+
+        def bind_core(client):
+            global core_call
+            core_call = client
+            client(b'load ran')
+
+        def operator(command):
+            core_call(b'call ran')
+            if command == 'turn the lock on':
+                %s
+            return command
+        """ % FLIP).encode()
+
+    def test_h3_t1_a_call_after_which_the_lock_is_on_is_answered_ran(self):
+        replies, status, _, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command="turn the lock on"), core(1, b""), BYE,
+        )
+        self.assertEqual(replies[:2], [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 3)
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "ran")
+        self.assertEqual((status["gil"], status["accepting_work"]), ("enabled", False))
+
+    def test_h3_t2_the_next_call_is_answered_not_run_and_does_not_run(self):
+        replies, _, _, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command="turn the lock on"), core(1, b""),
+            call(8, command={}), core(2, b""), BYE,
+        )
+        # Had call 8 run, the host would have sent core 2 before its answer; the daemon's core 2 then finds no
+        # request waiting and is refused.
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"],
+                         [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 5)
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[3], 8, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 2, "message_invalid")
+
+    def test_h3_t3_a_load_is_answered_ran_and_the_work_after_it_not_run(self):
+        replies, _, reads, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command={}), load(self.COUNTED), core(1, b""), BYE,
+            states=(True,),
+        )
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"], [core(0, b"load ran")])
+        self.assertEqual(len(replies), 5)
+        self.assert_refusal(replies[1], None, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[2], 7, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[3], None, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 1, "message_invalid")
+        self.assertEqual(reads, 1)
+
+    def test_h3_t4_the_schema_and_two_fixtures_say_both_words_and_the_detail_stays_a_string(self):
+        root = CORE.parent / "schemas/plugin/v1"
+        schema = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))
+        self.assertEqual((hc.GIL_WORK_RAN, hc.GIL_WORK_NOT_RUN), ("ran", "not_run"))
+        text = schema["x-refusal-codes"]["host_gil_enabled"]
+        for words in ("'ran'", "'not_run'", "never sends such work again by itself"):
+            self.assertIn(words, text)
+        index = json.loads((root / "fixtures/index.json").read_text(encoding="utf-8"))["fixtures"]
+        details = {}
+        for row in index:
+            if row["file"].startswith("good/host.v1/"):
+                message = json.loads((root / "fixtures" / row["file"]).read_text(encoding="utf-8"))
+                if message.get("code") == "host_gil_enabled":
+                    self.assertEqual(hc.check_message(message, receiver="daemon"), message)
+                    details[message["detail"]] = row["file"]
+        self.assertEqual(sorted(details), ["not_run", "ran"])
+        # The detail's form is not narrowed: a newer peer may say more, and its refusal is still read.
+        newer = {"type": "refusal", "id": 7, "code": "host_gil_enabled", "detail": "ran; and words of a newer peer"}
+        self.assertEqual(hc.check_message(newer, receiver="daemon"), newer)
+        self.assertEqual(schema["$defs"]["refusal"]["properties"]["detail"], {"type": "string", "maxLength": 1000})
+
+    def test_h3_a_lock_turned_on_between_calls_is_charged_to_no_call(self):
+        # The stand-in reads off after the load, at call 7's start and at its end, and on at call 8's start: the
+        # lock turned on between the two calls. Call 7 keeps its result; call 8 does not run.
+        replies, status, reads, _ = self.exchange(
+            HELLO, load(self.COUNTED), core(0, b""), call(7, command={}), core(1, b""),
+            call(8, command={}), core(2, b""), BYE, states=(False, False, False, True),
+        )
+        self.assertEqual([reply for reply in replies if reply["type"] == "core"],
+                         [core(0, b"load ran"), core(1, b"call ran")])
+        self.assertEqual(len(replies), 5)
+        self.assertEqual(replies[2], result(7, {}))
+        self.assert_refusal(replies[3], 8, "host_gil_enabled", "not_run")
+        self.assert_refusal(replies[4], 2, "message_invalid")
+        self.assertEqual(status, {"gil_check": "on", "gil": "enabled_between_calls", "accepting_work": False})
+        self.assertEqual(reads, 4)
+
+    def test_h3_no_start_read_before_the_first_load(self):
+        # Before the first load no plugin code has run: a lock found on is read at the load's end only, and the
+        # load, which ran, says so.
+        replies, status, reads, _ = self.exchange(HELLO, load(), BYE, states=(True,))
+        self.assertEqual(len(replies), 1)
+        self.assert_refusal(replies[0], None, "host_gil_enabled", "ran")
+        self.assertEqual((status["gil"], reads), ("enabled", 1))
+
+    def test_h3_no_start_read_with_the_check_off(self):
+        replies, status, reads, _ = self.exchange(
+            dict(HELLO, gil_check="off"), load(), call(7, command="first"), call(8, command="second"), BYE,
+            states=(False, True),
+        )
+        self.assertEqual([reply["type"] for reply in replies], ["result", "result"])
+        self.assertEqual((status["gil"], status["accepting_work"], reads), ("enabled", True, 3))
+
+    def test_h3_work_refused_before_any_plugin_code_ran_is_answered_not_run(self):
+        # The lock is found on after work that the channel's own checks refused before any plugin code ran:
+        # that work did not run. A function that turned the lock on and then failed, or tried to end the host,
+        # did run.
+        def failing(raised):
+            return ("import sys\ndef operator(command):\n    %s\n    raise %s('private detail')\n"
+                    % (self.FLIP, raised)).encode()
+
+        source = failing("RuntimeError")
+        cases = (
+            (source, call(7, "unknown"), 7, "not_run", (False, True)),
+            (source, call(7, "net.request"), 7, "not_run", (False, True)),
+            (source, call(7), 7, "not_run", (False, True)),
+            (source, call(7, "registry"), 7, "not_run", (False, True)),
+            (source, load(source, plugin_id="other.plugin"), None, "not_run", (False, True)),
+            (source, call(7, command={}), 7, "ran", (False,)),
+            (failing("SystemExit"), call(7, command={}), 7, "ran", (False,)),
+        )
+        for plugin, work, id_, word, states in cases:
+            with self.subTest(work=work.get("name", work["type"]), plugin=plugin):
+                replies, status, _, _ = self.exchange(HELLO, load(plugin), work, BYE, states=states)
+                self.assertEqual(len(replies), 1)
+                self.assert_refusal(replies[0], id_, "host_gil_enabled", word)
+                self.assertFalse(status["accepting_work"])
+
+    def test_h3_a_load_that_does_not_compile_is_refused_invalid_and_call_failed_means_ran(self):
+        # No plugin code runs for an artifact that does not compile: the load is refused as a load that cannot be
+        # taken, the host stays up, and a load that compiles is taken after it.
+        for artifact in (b"def (", b"x = 1\0\n"):
+            with self.subTest(artifact=artifact):
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), load(), call(7, command="after"), BYE)
+                self.assert_refusal(replies[0], None, "message_invalid", "load: the artifact does not compile")
+                self.assertEqual(len(replies), 2)
+                self.assertEqual(replies[1]["type"], "result", replies[1])
+                self.assertTrue(status["accepting_work"])
+        # With the lock found on after it, such a load did not run.
+        replies, _, _, _ = self.exchange(HELLO, load(b"def ("), BYE, states=(True,))
+        self.assert_refusal(replies[0], None, "host_gil_enabled", "not_run")
+        # The control: a module that raises at its top level ran, and stays call_failed.
+        replies, _, _, _ = self.exchange(HELLO, load(b"raise RuntimeError('private detail')\n"), BYE)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        schema = json.loads((CORE.parent / "schemas/plugin/v1/host.v1.json").read_text(encoding="utf-8"))
+        codes = schema["x-refusal-codes"]
+        self.assertNotIn("compilation", codes["call_failed"])
+        self.assertIn("The work it answers ran", codes["call_failed"])
+        self.assertIn("a load whose artifact does not compile", codes["message_invalid"])
+
+    def test_h3_not_run_is_said_of_the_message_and_nothing_refused_is_sent_again(self):
+        root = CORE.parent / "schemas/plugin/v1"
+        text = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))["x-refusal-codes"]["host_gil_enabled"]
+        changes = " ".join((root / "CHANGES.md").read_text(encoding="utf-8").split())
+        for words in ("'not_run' is said of that load or call only", "the host did not enter the plugin's code for it",
+                      "it does not say that no plugin code ran in the host at that time",
+                      "sends again no load or call this host refused, 'not_run' work included",
+                      "a new host would load the plugin again"):
+            self.assertIn(words, text)
+        for words in ("`not_run` is said of that load or call only", "`not_run` work included"):
+            self.assertIn(words, changes)
+
+    # Artifacts for which compile itself raises something other than SyntaxError or ValueError, on CPython 3.12 and
+    # 3.14t: an expression nested too deep for the compiler (RecursionError) and one too deep for the parser's
+    # stack (MemoryError). No plugin code runs for either.
+    TOO_DEEP = (b"x = 1" + b"+1" * 300000 + b"\n", b"x = " + b"-" * 200000 + b"1\n")
+
+    def test_h3_whatever_compile_raises_the_load_is_refused_invalid_and_not_answered_as_work_that_ran(self):
+        for artifact in self.TOO_DEEP:
+            with self.subTest(artifact=artifact[:8], lock="off"):
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), load(), call(7, command="after"), BYE)
+                self.assert_refusal(replies[0], None, "message_invalid", "load: the artifact does not compile")
+                self.assertEqual(len(replies), 2)
+                self.assertEqual(replies[1]["type"], "result", replies[1])
+                self.assertTrue(status["accepting_work"])
+            with self.subTest(artifact=artifact[:8], lock="on"):
+                # With the lock found on after it, such a load did not run.
+                replies, status, _, _ = self.exchange(HELLO, load(artifact), BYE, states=(True,))
+                self.assertEqual(len(replies), 1)
+                self.assert_refusal(replies[0], None, "host_gil_enabled", "not_run")
+                self.assertFalse(status["accepting_work"])
+
+    # compile raises KeyboardInterrupt or SystemExit at the plugin's own artifact (a stand-in for an interrupt
+    # that arrives inside it); every other compile is the interpreter's own.
+    INTERRUPTED = textwrap.dedent("""
+        import builtins
+        def _compile(source, filename, *args, **kwargs):
+            if filename.startswith("<plugin "):
+                raise %s
+            return builtins.compile(source, filename, *args, **kwargs)
+        plugin_host.compile = _compile
+        """)
+
+    def test_h3_an_interrupt_or_an_exit_inside_compile_ends_the_host_and_answers_nothing_for_the_load(self):
+        # No plugin code exists yet at the first load, so such an exception is the host's own end: the host sends
+        # nothing for the load (no answer that says it ran) and its process ends with that exception.
+        interrupted = 0xC000013A if os.name == "nt" else -signal.SIGINT
+        for raised, code in (("KeyboardInterrupt", interrupted), ("SystemExit(3)", 3)):
+            for states in ((False,), (True,)):
+                with self.subTest(raised=raised, states=states):
+                    replies, _, _, _ = self.exchange(
+                        HELLO, load(), call(7, command={}), BYE, states=states, code=code,
+                        prelude=self.INTERRUPTED % raised)
+                    self.assertEqual(replies, [])
+
+    # A first load that leaves plugin code behind in the host (a profile function that raises %s when the host next
+    # calls compile) and then raises at its top level: such a load may be retried, so the next load reaches compile
+    # after plugin code ran in this host.
+    LEFT_BEHIND = textwrap.dedent("""
+        import sys
+
+        def _profile(frame, event, arg):
+            if event == "c_call" and getattr(arg, "__name__", "") == "compile":
+                sys.setprofile(None)
+                raise %s
+
+        sys.setprofile(_profile)
+        raise RuntimeError("private detail")
+        """)
+
+    def test_h4_after_plugin_code_ran_an_error_inside_a_later_compile_is_call_failed(self):
+        # The host cannot tell the compiler from plugin code there: the load, whose artifact compiles, is not answered
+        # as one that does not compile, and the safer word is that the work may have run.
+        first = load((self.LEFT_BEHIND % "RuntimeError('mine')").encode())
+        replies, status, _, _ = self.exchange(HELLO, first, load(), call(7, command="after"), BYE)
+        self.assertEqual(len(replies), 3, replies)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[1], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[2], 7, "call_not_offered")
+        self.assertTrue(status["accepting_work"])
+        # With the lock found on after that load, it is answered ran.
+        replies, status, _, _ = self.exchange(HELLO, first, load(), BYE, states=(False, False, True))
+        self.assertEqual(len(replies), 2, replies)
+        self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+        self.assert_refusal(replies[1], None, "host_gil_enabled", "ran")
+        self.assertFalse(status["accepting_work"])
+
+    def test_h4_after_plugin_code_ran_an_interrupt_or_an_exit_inside_a_later_compile_is_call_failed_and_the_host_stays_up(self):
+        # As far as the host can tell, plugin code raised it, as from any plugin function: the load is answered
+        # call_failed and the host takes the next load and call.
+        for raised, name in (("KeyboardInterrupt", "KeyboardInterrupt"), ("SystemExit(5)", "SystemExit")):
+            with self.subTest(raised=raised):
+                replies, status, _, _ = self.exchange(
+                    HELLO, load((self.LEFT_BEHIND % raised).encode()), load(), load(), call(7, command="after"), BYE)
+                self.assertEqual(len(replies), 3, replies)
+                self.assert_refusal(replies[0], None, "call_failed", "RuntimeError")
+                self.assert_refusal(replies[1], None, "call_failed", name)
+                self.assertEqual(replies[2]["type"], "result", replies[2])
+                self.assertEqual(replies[2]["value"]["command"], "after")
+                self.assertTrue(status["accepting_work"])
+
+    def test_h4_before_any_plugin_code_ran_artifacts_too_deep_stay_message_invalid_also_when_retried(self):
+        # An artifact that did not compile ran no plugin code, so a load retried after it is still a load before any
+        # plugin code ran in this host.
+        replies, status, _, _ = self.exchange(
+            HELLO, load(self.TOO_DEEP[0]), load(self.TOO_DEEP[1]), load(), call(7, command="after"), BYE)
+        self.assertEqual(len(replies), 3, replies)
+        for reply in replies[:2]:
+            self.assert_refusal(reply, None, "message_invalid", "load: the artifact does not compile")
+        self.assertEqual(replies[2]["type"], "result", replies[2])
+        self.assertTrue(status["accepting_work"])
+
+    def test_h3_a_profile_function_the_plugin_set_runs_while_the_call_after_the_latch_is_not_run(self):
+        # A pin of what 'not_run' may claim (host.v1.json): the host did not enter call 8, yet plugin code (a profile
+        # function the plugin set at its load) ran in the host while call 8 was refused. The plugin writes its two
+        # counters when the host's handling of call 8 returns.
+        seen = self.root / ("profiled-%d.json" % next(self.counter))
+        source = textwrap.dedent("""
+            import json
+            import sys
+
+            seen = {"handler": 0, "profile": 0}
+            inside = []
+
+            def save():
+                with open(%r, "w") as out:
+                    out.write(json.dumps(seen))
+
+            def profile(frame, event, arg):
+                if event == "call" and frame.f_code.co_name == "_work":
+                    message = frame.f_locals.get("message")
+                    if isinstance(message, dict) and message.get("id") == 8:
+                        inside.append(frame)
+                if inside:
+                    seen["profile"] += 1
+                    if event == "return" and frame is inside[0]:
+                        inside.clear()
+                        save()
+
+            def bind_core(client):
+                sys.setprofile(profile)
+
+            def operator(command):
+                if command == "turn the lock on":
+                    %s
+                else:
+                    seen["handler"] += 1
+                    save()
+                return command
+            """) % (str(seen), self.FLIP)
+        replies, status, _, _ = self.exchange(
+            HELLO, load(source.encode()), call(7, command="turn the lock on"), call(8, command={}), BYE)
+        self.assertEqual(len(replies), 2)
+        self.assert_refusal(replies[0], 7, "host_gil_enabled", "ran")
+        self.assert_refusal(replies[1], 8, "host_gil_enabled", "not_run")
+        self.assertFalse(status["accepting_work"])
+        counters = json.loads(seen.read_text(encoding="utf-8"))
+        self.assertEqual(counters["handler"], 0)
+        self.assertGreater(counters["profile"], 0)
+
+    def test_h3_the_newest_changes_entry_of_host_v1_names_the_draft_number_the_file_carries(self):
+        # CHANGES.md: while a schema is 1.0-draft.N, any change bumps N and is listed there with what it breaks.
+        root = CORE.parent / "schemas/plugin/v1"
+        version = json.loads((root / "host.v1.json").read_text(encoding="utf-8"))["x-version"]
+        headings = [line for line in (root / "CHANGES.md").read_text(encoding="utf-8").splitlines()
+                    if line.startswith("## `host.v1.json`")]
+        self.assertIn("`%s`" % version, headings[0])
+        self.assertNotIn("the draft number stays", headings[0])
 
     def test_t5_daemon_can_disable_enforcement_at_hello_only(self):
         replies, status, reads, _ = self.exchange(
@@ -566,7 +1152,7 @@ class HostProgramTests(unittest.TestCase):
         self.assert_refusal(replies[1], 19, "message_invalid")
         self.assertEqual(replies[2:], [core(1, b"\xfe call\r\n"), result(7, [first.hex(), second.hex()]),
                                        result(8, {})])
-        self.assertEqual(reads, 3)
+        self.assertEqual(reads, 5)
 
     def test_eof_and_bye_while_waiting_for_core_end_without_a_result(self):
         source = b"def bind_core(client):\n    client(b'pending')\n"
@@ -627,8 +1213,8 @@ class HostProgramTests(unittest.TestCase):
             """).encode()
         replies, _, _, _ = self.exchange(HELLO, load(source), call(7, "registry"), call(8, command={}),
                                          call(9, "surfaces"), BYE)
-        self.assert_refusal(replies[0], 7, "call_failed", "TypeError")
-        self.assert_refusal(replies[1], 8, "call_failed", "TypeError")
+        self.assertEqual(replies[0], result(7, [1, 2]))
+        self.assertEqual(replies[1], result(8, {"1": "integer key"}))
         self.assertEqual(replies[2:], [result(9, ["ok"])])
 
     def test_schema_names_the_optional_hello_field(self):
@@ -702,7 +1288,7 @@ class HostProgramTests(unittest.TestCase):
         self.assert_refusal(replies[1], 7, "message_invalid", "expected hello")
         self.assertEqual(replies[2:], [result(8, replies[2]["value"])])
         self.assertEqual(replies[2]["value"]["command"], "after")
-        self.assertEqual(reads, 2)  # only the load and call after hello were worked
+        self.assertEqual(reads, 3)  # only the load and call after hello were worked (the call: at its start and end)
 
     def test_a4_a_host_takes_one_plugin_id_and_one_load(self):
         failing = b"raise RuntimeError('private')\n"
@@ -838,10 +1424,18 @@ class HostProgramTests(unittest.TestCase):
                 self.assertEqual(len(replies), 1, replies)
                 self.assertEqual(replies[0]["type"], "result", replies[0])
                 value = replies[0]["value"]
+                expected_executable = _canonical_parent(self.python)
+                allowed_argv0 = _expected_restarted_argv0(self.python)
                 self.assertEqual(os.path.realpath(value["prefix"]), expected)
-                self.assertEqual(value["executable"], str(self.python))
-                self.assertEqual(value["argv"], [str(self.python), "-X", "gil=0", "-I", "-m",
-                                                 "recursion_core.plugin_host", RESTARTED])
+                self.assertTrue(os.path.isabs(value["executable"]), value["executable"])
+                self.assertEqual(_canonical_parent(value["executable"]), expected_executable)
+                self.assertTrue(value["argv"] and os.path.isabs(value["argv"][0]), value["argv"])
+                self.assertIn(_canonical_parent(value["argv"][0]), allowed_argv0)
+                self.assertEqual(
+                    value["argv"][1:],
+                    ["-X", "gil=0", "-I", "-m",
+                     "recursion_core.plugin_host", RESTARTED],
+                )
                 if value["proc"] is not None:
                     self.assertEqual(value["proc"], MARKER + "=1\0")
 
@@ -873,6 +1467,19 @@ class HostProgramTests(unittest.TestCase):
             standin="dirty+norecord", code=EXIT_ENVIRONMENT_NOT_CLEAN)
         self.assert_refusal(replies[0], None, "host_start_refused", "environment_not_clean")
         self.assertEqual(self.starts, 2)
+
+    @unittest.skipIf(os.name == "nt", "the restart is POSIX only")
+    def test_n1_on_macos_the_name_the_platform_writes_into_each_image_does_not_refuse_the_start(self):
+        # A Mac has no kernel record to read, and its platform writes __CF_USER_TEXT_ENCODING into the
+        # environment of every image, the restarted one too. Both are stood in for here, in each image.
+        prelude = "sys.platform = 'darwin'\nos.environ.setdefault('__CF_USER_TEXT_ENCODING', '0x1F5:0x0:0x0')\n"
+        plugin = b"import os\ndef registry():\n    return dict(os.environ)\n"
+        for environ in ({}, {MARKER: "1"}, {CANARY_NAME: CANARY}):
+            with self.subTest(environ=environ):
+                replies, _, _, _ = self.exchange(HELLO, load(plugin), call(7, "registry"), BYE, environ=environ,
+                                                 standin="norecord", prelude=prelude)
+                self.assertEqual(self.starts, 2)
+                self.assertEqual(replies, [result(7, {})])
 
 
 class _StandInChannel:
@@ -1086,3 +1693,224 @@ class OneRuleAndArrivingRefusalTests(unittest.TestCase):
             return channel.sent
 
         self.assertEqual(self.bounded(scenario), [core(0, b"from-handler"), result(7, "handler-answer")])
+
+
+class _AnsweringChannel:
+    """A stand-in daemon for a whole serve: the real codec on every frame sent. A core request sent and not yet
+    answered is answered at the next receive (``answer-<id>``), after ``delay`` seconds; else the next message
+    comes. A wait unwound inside that delay leaves its answer owed, so it arrives at a later receive."""
+
+    def __init__(self, incoming, delay=0.0):
+        self.incoming, self.sent, self.delay, self.answered = list(incoming), [], delay, set()
+
+    def receive(self):
+        owed = [m["id"] for m in self.sent if m["type"] == "core" and m["id"] not in self.answered]
+        if owed:
+            if self.delay:
+                time.sleep(self.delay)
+            self.answered.add(owed[-1])
+            return core(owed[-1], b"answer-%d" % owed[-1])
+        return self.incoming.pop(0) if self.incoming else None
+
+    def send(self, message):
+        hc.encode(hc.check_message(message, receiver="daemon"))
+        self.sent.append(message)
+
+
+def serve_stand_in(source, *calls, delay=0.0):
+    """Serve hello, a load of ``source``, ``calls`` and a bye over ``_AnsweringChannel``: the frames sent after hello."""
+    from recursion_core.plugin_host import _Program
+
+    channel = _AnsweringChannel([dict(HELLO, gil_check="off"), load(source), *calls, BYE], delay)
+    _Program(channel, FakeGilProbe((False,))).serve()
+    return [m for m in channel.sent if m["type"] != "hello"]
+
+
+STALE_FLAG_SOURCE = textwrap.dedent("""
+    import sys
+    relay = None
+
+    def bind_core(given):
+        global relay
+        relay = given
+
+    def operator(command):
+        line = command.get("line")
+        if line is None:
+            return {"later": relay(b"later").decode()}
+        code, fired = relay.__func__.__code__, []
+
+        def local(frame, event, arg):
+            if event == "line" and frame.f_lineno == line and not fired:
+                fired.append(line)
+                raise TimeoutError("raised by the plugin's own trace function")
+            return local
+
+        sys.settrace(lambda frame, event, arg: local if frame.f_code is code else None)
+        try:
+            try:
+                first = relay(b"first").decode()
+            except TimeoutError:
+                first = "raised"
+        finally:
+            sys.settrace(None)
+        return {"fired": bool(fired), "first": first, "again": relay(b"again").decode()}
+    """).encode()
+
+
+class StaleNestingFlagTests(unittest.TestCase):
+    """A core request is refused as nested only while another one of this program really waits on this thread. A
+    plugin's trace function that raises at the first or the last line of a wait (the line of its ``try``, or the
+    reset in its ``finally``) leaves neither a later request of the same call nor one of a later call refused."""
+
+    @staticmethod
+    def line_of(text, after=None):
+        """The line in the module of the first line of ``_relay_core`` that reads ``text`` (after the line that reads
+        ``after``, when given): found by the source text, so the test follows the code when its lines move."""
+        from recursion_core.plugin_host import _Program
+
+        lines, first = inspect.getsourcelines(_Program._relay_core)
+        texts = [line.strip() for line in lines]
+        start = texts.index(after) + 1 if after is not None else 0
+        return first + texts.index(text, start)
+
+    def assert_served(self, line, sent_first):
+        sent = serve_stand_in(STALE_FLAG_SOURCE, call(7, command={"line": line}), call(8, command={}))
+        self.assertEqual(sent, [*sent_first, core(1, b"again"),
+                                result(7, {"fired": True, "first": "raised", "again": "answer-1"}),
+                                core(2, b"later"), result(8, {"later": "answer-2"})])
+
+    def test_a_trace_that_raises_at_the_line_of_the_waits_try_leaves_no_later_request_refused(self):
+        self.assert_served(self.line_of("try:"), [])
+
+    def test_a_trace_that_raises_at_the_reset_in_the_waits_finally_leaves_no_later_request_refused(self):
+        self.assert_served(self.line_of("self._core_pending = False", after="finally:"), [core(0, b"first")])
+
+
+class NestingWordsTests(unittest.TestCase):
+    def test_the_words_say_when_the_outer_request_gets_its_answer_and_what_happens_on_the_other_road(self):
+        from recursion_core.plugin_host import _Program
+
+        words = " ".join(_Program._relay_core.__doc__.split())
+        self.assertIn('the request the thread was busy with still gets its own answer when the handler or trace function that made the nested request catches its refusal', words)
+        self.assertIn("A refusal that a signal handler or a trace function lets escape unwinds the waiting request, as any exception raised there does: the waiting request raises it, the call is answered ``call_failed`` unless the plugin's own code catches it, the daemon's answer that arrives after it is refused ``message_invalid`` (detail ``core: no pending request``), and the host goes on.", words)
+
+
+SIGNAL_SOURCE = textwrap.dedent("""
+    import signal
+    relay = None
+
+    def bind_core(given):
+        global relay
+        relay = given
+
+    def operator(command):
+        def handler(signum, frame):
+            relay(b"inner")  # refused as nested; the handler lets the refusal escape
+
+        signal.signal(signal.SIGALRM, handler)
+        signal.setitimer(signal.ITIMER_REAL, command["after"])
+        try:
+            return {"outer": relay(b"outer").decode()}
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+    def registry():
+        return {"next": relay(b"next").decode()}
+    """).encode()
+
+
+@unittest.skipUnless(hasattr(signal, "setitimer"), "POSIX only: a SIGALRM made by setitimer")
+class EscapedNestingRefusalTests(unittest.TestCase):
+    """A nested request's refusal that a signal handler lets escape unwinds the outer wait, as any exception raised
+    there does: the call is answered call_failed, the daemon's answer that comes after it is refused, the host goes on."""
+
+    def test_a_refusal_a_signal_handler_lets_escape_fails_the_call_and_the_late_answer_is_refused(self):
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.getsignal(signal.SIGALRM))
+        self.addCleanup(signal.setitimer, signal.ITIMER_REAL, 0)
+        # The alarm comes while the outer request waits (0.05 s into a wait of 0.5 s), in this main thread.
+        sent = serve_stand_in(SIGNAL_SOURCE, call(7, command={"after": 0.05}), call(8, "registry"), delay=0.5)
+        self.assertEqual(sent, [
+            core(0, b"outer"),
+            {"type": "refusal", "id": 7, "code": "call_failed", "detail": "ChannelReentered"},
+            {"type": "refusal", "id": 0, "code": "message_invalid", "detail": "core: no pending request"},
+            core(1, b"next"),
+            result(8, {"next": "answer-1"}),
+        ])
+
+
+class EnvironmentNamesThePlatformWritesTests(unittest.TestCase):
+    """Without the kernel's record, the name macOS itself writes into a restarted image is set aside there only, and
+    only with a value of the form it writes; anything else still leaves the image not clean."""
+
+    NAME, WRITTEN = "__CF_USER_TEXT_ENCODING", "0x1F5:0x0:0x0"
+
+    def clean(self, environ, platform="darwin", restarted=True):
+        from unittest import mock
+
+        from recursion_core import plugin_host
+
+        def no_record(name, *args, **kwargs):
+            raise OSError("no record of %s" % name)
+
+        argv = [sys.executable, "-m", "recursion_core.plugin_host"] + ([RESTARTED] if restarted else [])
+        with mock.patch.object(plugin_host, "open", no_record, create=True), \
+                mock.patch.object(sys, "orig_argv", argv), mock.patch.object(sys, "platform", platform), \
+                mock.patch.dict(os.environ, environ, clear=True):
+            return plugin_host._environment_is_clean()
+
+    def test_on_macos_the_name_the_platform_writes_is_set_aside_with_its_own_form_only(self):
+        for value in (self.WRITTEN, "0x1F5:0:0", "0x0:0x8000100:0xE"):
+            with self.subTest(value=value):
+                self.assertTrue(self.clean({MARKER: "1", self.NAME: value}))
+                self.assertTrue(self.clean({self.NAME: value}))
+                self.assertTrue(self.clean({MARKER: "1", self.NAME: value, "LC_CTYPE": "UTF-8"}))
+        for value in ("", "stand-in", "0x1F5:0x0", "0x1F5:0x0:0x0:0x0", self.WRITTEN + "\n", " " + self.WRITTEN,
+                      "1F5:0:0", "0x1F5:0x0:0x0;" + CANARY):
+            with self.subTest(value=value):
+                self.assertFalse(self.clean({MARKER: "1", self.NAME: value}))
+        with self.subTest(platform="linux"):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN}, platform="linux"))
+        with self.subTest(restarted=False):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN}, restarted=False))
+        with self.subTest(another_name=True):
+            self.assertFalse(self.clean({MARKER: "1", self.NAME: self.WRITTEN, CANARY_NAME: CANARY}))
+        with self.subTest(another_marker=True):
+            self.assertFalse(self.clean({MARKER: "0", self.NAME: self.WRITTEN}))
+
+
+class HostEndsWithItsChannelTests(unittest.TestCase):
+    """A real host child ends with status 0 once its channel has ended, also when its plugin left a thread running."""
+
+    # A bound of the test's own: on the build host a host with no plugin thread ends within 0.016 s of the bye.
+    BOUND = 10
+
+    THREAD_SOURCE = (b"import threading\n_never = threading.Event()\n"
+                     b"threading.Thread(target=_never.wait, name='left-by-the-plugin').start()\n"
+                     b"def operator(command):\n    return {'threads': threading.active_count()}\n")
+    PLAIN_SOURCE = b"import threading\ndef operator(command):\n    return {'threads': threading.active_count()}\n"
+
+    def end_after_bye(self, source):
+        stdin = b"".join(hc.encode(m) for m in (dict(HELLO, gil_check="off"), load(source), call(7, command={}), BYE))
+        # As the host keeps it: SYSTEMROOT is passed on only where the starter has it.
+        env = {"SYSTEMROOT": os.environ["SYSTEMROOT"]} if os.name == "nt" and "SYSTEMROOT" in os.environ else {}
+        process = subprocess.Popen([sys.executable, "-B", "-m", "recursion_core.plugin_host"], cwd=CORE, env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with process:
+            try:
+                stdout, stderr = process.communicate(stdin, timeout=self.BOUND)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                self.fail("the host was still running %d s after its channel ended" % self.BOUND)
+        self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+        return list(frames(stdout))
+
+    def test_a_host_whose_plugin_left_a_thread_running_ends_after_the_bye(self):
+        replies = self.end_after_bye(self.THREAD_SOURCE)
+        self.assertEqual(replies, [HELLO, result(7, {"threads": 2})])
+
+    def test_a_host_whose_plugin_left_no_thread_ends_after_the_bye_as_before(self):
+        replies = self.end_after_bye(self.PLAIN_SOURCE)
+        self.assertEqual(replies, [HELLO, result(7, {"threads": 1})])

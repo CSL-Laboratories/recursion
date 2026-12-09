@@ -19,6 +19,7 @@ import signal
 import threading
 
 from recursion_core import settings
+from recursion_core.control import accept_risk
 from . import (Daemon, Registry, SystemdUserManager, UserLock, check_operator_linger,
                refuse_engine_user, require_free_threaded, require_posix)
 
@@ -63,6 +64,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
         loaded = settings.load(os.environ)
         log.info('settings file: %s', loaded.path or 'none')
         for line in settings.lines(loaded):
+            (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
+        for line in accept_risk.start_lines(loaded, os.environ):  # a locked or ignored policy, the line while on
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
         injected = client is not None or door is not None
         daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())

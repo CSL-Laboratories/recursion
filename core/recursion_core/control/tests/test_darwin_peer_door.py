@@ -2,8 +2,9 @@
 
 The server must read a peer uid from LOCAL_PEERCRED (getsockopt(0, 1, n) -> xucred) when
 SO_PEERCRED is absent. A foreign uid is peer_refused and shut unread, the owner is served,
-a wrong cr_version or a short xucred is refused, and a socket path over 104 bytes is refused
-before bind. Windows still refuses to serve. Nothing here opens a Mac kernel credential.
+a wrong cr_version or a short xucred is refused, a 103-byte socket path binds and a 104-byte
+one is refused before any directory is made. Windows still refuses to serve. Only
+RealDarwinPeerCredTest, on a Mac, opens a kernel credential.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import struct
 import sys
 import tempfile
@@ -91,10 +93,29 @@ def _exchange(path: str, payload: bytes) -> dict:
 
 @contextmanager
 def _darwin_without_so_peercred():
-    """Darwin has AF_UNIX and uids, and no SO_PEERCRED. This host has the constant, so clear it."""
+    """Darwin has AF_UNIX and uids, and no SO_PEERCRED: the module holds its LOCAL_PEERCRED stand-in there."""
 
-    with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(transport, "_SO_PEERCRED", None):
+    with mock.patch.object(transport, "_SO_PEERCRED", transport._LOCAL):
         yield
+
+
+class InlineXucredTest(unittest.TestCase):
+    def test_the_inline_read_matches_the_transport_reader(self) -> None:
+        self.assertEqual(
+            (transport._SOL_LOCAL, transport._LOCAL_PEERCRED, transport._XUCRED_SIZE, transport._XUCRED_VERSION),
+            (peercred._SOL_LOCAL, peercred._LOCAL_PEERCRED, peercred._XUCRED_SIZE, peercred.XUCRED_VERSION))
+        self.assertEqual(transport._XUCRED.format, peercred._XUCRED_PREFIX.format)
+
+    def test_the_inline_read_takes_local_peercred_and_refuses_a_bad_xucred(self) -> None:
+        foreign = 4242
+        with _darwin_without_so_peercred():
+            fake = FakeSocket(pack_xucred(foreign))
+            self.assertEqual(transport._peer_uid(fake), foreign)
+            self.assertEqual(fake.calls, [(0, 1, peercred._XUCRED_SIZE)])
+            for payload in (pack_xucred(foreign, version=1), pack_xucred(foreign)[:8],
+                            pack_xucred(foreign)[:peercred._XUCRED_SIZE - 1]):
+                with self.subTest(size=len(payload)), self.assertRaises(OSError):
+                    transport._peer_uid(FakeSocket(payload))
 
 
 @unittest.skipUnless(HAVE_UNIX, "darwin peer-uid decisions are simulated on a POSIX host with AF_UNIX")
@@ -266,10 +287,21 @@ class DarwinPeerDoorTest(unittest.TestCase):
         self.assertEqual(reply["code"], "peer_refused")
         self.assertEqual(calls, [])
 
-    def test_socket_path_over_104_bytes_is_refused_before_bind(self) -> None:
-        path = _path_of_length(self.base, 105)
-        self.assertGreater(len(os.fsencode(path)), 104)
-        self.assertLessEqual(len(os.fsencode(path)), 107)  # Linux can bind this; darwin must not try
+    def test_a_103_byte_socket_path_binds_on_darwin(self) -> None:
+        path = _path_of_length(self.base, 103)
+        self.assertEqual(103, len(os.fsencode(path)))
+        server = OperatorReadsServer(OperatorReads(), path)
+        try:
+            with _darwin_without_so_peercred():
+                server.start()
+            self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
+        finally:
+            if server._listener is not None:
+                server.close()
+
+    def test_a_104_byte_socket_path_is_refused_before_any_directory(self) -> None:
+        path = _path_of_length(self.base, 104)
+        self.assertEqual(104, len(os.fsencode(path)))
         binds: list[object] = []
         real_bind = socket.socket.bind
 
@@ -279,15 +311,17 @@ class DarwinPeerDoorTest(unittest.TestCase):
 
         server = OperatorReadsServer(OperatorReads(), path)
         try:
-            with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(socket.socket, "bind", bind):
+            with _darwin_without_so_peercred(), mock.patch.object(socket.socket, "bind", bind):
                 with self.assertRaises(SocketUnsafe) as caught:
                     server.start()
         finally:
             if server._listener is not None:
                 server.close()
-        self.assertIn("104", str(caught.exception))
+        self.assertEqual("the socket path is 104 bytes; a macOS socket address holds 103 usable bytes",
+                         str(caught.exception))
         self.assertEqual(binds, [])
-        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(os.path.dirname(path)))  # _secure_dir never ran
+        self.assertFalse(os.path.exists(path + ".lock"))
 
     def test_windows_still_refuses_to_serve(self) -> None:
         binds: list[object] = []
@@ -299,7 +333,8 @@ class DarwinPeerDoorTest(unittest.TestCase):
 
         server = OperatorReadsServer(OperatorReads(), self.path)
         try:
-            with mock.patch.object(sys, "platform", "win32"), mock.patch.object(socket.socket, "bind", bind):
+            with mock.patch.object(sys, "platform", "win32"), mock.patch.object(socket.socket, "bind", bind), \
+                    mock.patch.object(transport, "_SO_PEERCRED", None), mock.patch.object(transport, "fcntl", None):
                 with self.assertRaises(PlatformNotSupported):
                     server.start()
         finally:
@@ -307,6 +342,24 @@ class DarwinPeerDoorTest(unittest.TestCase):
                 server.close()
         self.assertEqual(binds, [])
         self.assertFalse(os.path.exists(self.path))
+
+
+# A macOS kernel, not only sys.platform: the simulated-darwin runs patch the platform string on Linux.
+MAC_KERNEL = sys.platform == "darwin" and hasattr(os, "uname") and os.uname().sysname == "Darwin"
+
+
+@unittest.skipUnless(MAC_KERNEL, "the real LOCAL_PEERCRED read needs a macOS kernel")
+class RealDarwinPeerCredTest(unittest.TestCase):
+    def test_a_socketpair_names_this_uid_through_local_peercred(self) -> None:
+        self.assertEqual(transport._LOCAL, transport._SO_PEERCRED)
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with left, right:
+            raw = left.getsockopt(transport._SOL_LOCAL, transport._LOCAL_PEERCRED, transport._XUCRED_SIZE)
+            self.assertEqual(os.getuid(), transport._peer_uid(left))
+            self.assertEqual(os.getuid(), transport._peer_uid(right))
+            self.assertEqual(os.getuid(), get_peer_cred(left).uid)
+        self.assertEqual(transport._XUCRED_SIZE, len(raw))
+        self.assertEqual((transport._XUCRED_VERSION, os.getuid()), transport._XUCRED.unpack_from(raw))
 
 
 def _path_of_length(base: str, n: int) -> str:

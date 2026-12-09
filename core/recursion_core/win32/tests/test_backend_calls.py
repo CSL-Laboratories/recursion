@@ -374,7 +374,8 @@ class LockTests(_Backend):
         again = self.world.opens[0]
         self.assertEqual((9, ""), (again["root"], again["name"]))
         self.assertEqual(self.module.GENERIC_READ | self.module.SYNCHRONIZE, again["access"])
-        self.assertEqual(SHARE_ALL, again["share"])
+        self.assertEqual(self.module.FILE_SHARE_READ | self.module.FILE_SHARE_WRITE, again["share"])
+        self.assertEqual(0, again["share"] & self.module.FILE_SHARE_DELETE)
         self.assertEqual(0, again["attributes"] & OBJ_INHERIT)
         self.assertTrue(again["options"] & self.module.FILE_NON_DIRECTORY_FILE)
         locks = self.world.named("LockFileEx")
@@ -403,6 +404,20 @@ class LockTests(_Backend):
             with self.subTest(device=device):
                 self.world.device = device
                 self.assertIs(local, self.api.local_volume(9))
+
+    def test_only_the_held_lock_omits_file_share_delete(self) -> None:
+        root = self.api.open_root("C:\\")
+        folder = self.api.open_dir(root, "Recursion")
+        created = self.api.create_dir(root, "Made", self.sddl)
+        opened = self.api.open_lock(folder, "recursion-daemon.lock", self.sddl)
+        self.api.apply_handle(opened, self.sddl)
+        held = self.api.lock(opened)
+        for handle in (held, opened, created, folder, root):
+            self.api.release_handle(handle)
+        shares = [entry["share"] for entry in self.world.opens]
+        self.assertEqual([SHARE_ALL, SHARE_ALL, SHARE_ALL, SHARE_ALL, SHARE_ALL,
+                          self.module.FILE_SHARE_READ | self.module.FILE_SHARE_WRITE], shares)
+        self.assertEqual(0, shares[-1] & self.module.FILE_SHARE_DELETE)
 
     def test_a_whole_acquire_never_asks_for_write_owner(self) -> None:
         root = self.api.open_root("C:\\")

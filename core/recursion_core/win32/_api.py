@@ -16,7 +16,8 @@ Imported only when ``os.name == 'nt'`` and a caller asks for the real backend.
   never asks for ``WRITE_OWNER`` and never writes the owner, which is set once,
   in the descriptor an object is created with.
 * The daemon lock (``lock``) opens the lock file again with ``GENERIC_READ``,
-  sharing read, write and delete, and takes an exclusive byte lock with
+  sharing read and write (not delete, so the lock file cannot be renamed or
+  deleted out from under the holder), and takes an exclusive byte lock with
   ``LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)``.
   ``ERROR_LOCK_VIOLATION`` is ``SharingViolation``. The system drops the lock
   when that handle is closed or its process ends.
@@ -67,6 +68,7 @@ FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
 FILE_SHARE_DELETE = 0x00000004
 FILE_SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+FILE_SHARE_NO_DELETE = FILE_SHARE_READ | FILE_SHARE_WRITE
 OPEN_EXISTING = 3
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
@@ -349,10 +351,11 @@ def _one_name(name: str) -> str:
 
 
 def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
-             sd: object = None, attributes: int = 0) -> tuple[int, int | None]:
+             sd: object = None, attributes: int = 0, share: int = FILE_SHARE_ALL) -> tuple[int, int | None]:
     """``NtCreateFile`` of ``name`` relative to the handle ``root`` (no name: ``root`` itself again).
 
-    Returns ``(NTSTATUS, handle or None)``. The handle shares read, write and delete and is not inheritable.
+    Returns ``(NTSTATUS, handle or None)``. The handle shares ``share`` (read, write and delete by default) and
+    is not inheritable.
     """
 
     buffer = ctypes.create_unicode_buffer(name)
@@ -368,7 +371,7 @@ def _nt_open(root: object, name: str, access: int, disposition: int, options: in
     handle = wintypes.HANDLE()
     status = _ntdll.NtCreateFile(
         ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
-        attributes, FILE_SHARE_ALL, disposition, options, None, 0,
+        attributes, share, disposition, options, None, 0,
     )
     if status >= 0x80000000:
         return status, None
@@ -490,7 +493,10 @@ class Api:
         return info.DeviceType == FILE_DEVICE_DISK
 
     def lock(self, handle: object) -> object:
-        held = self._again(handle, _LOCK_ACCESS, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | _NOFOLLOW)
+        held = self._again(
+            handle, _LOCK_ACCESS, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | _NOFOLLOW,
+            share=FILE_SHARE_NO_DELETE,
+        )
         try:
             overlapped = _OVERLAPPED()
             if not _kernel32.LockFileEx(held, _LOCK_FLAGS, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped)):
@@ -511,10 +517,10 @@ class Api:
             _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
         _release(handle)
 
-    def _again(self, handle: object, access: int, options: int) -> int:
+    def _again(self, handle: object, access: int, options: int, *, share: int = FILE_SHARE_ALL) -> int:
         """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
 
-        status, again = _nt_open(handle, "", access, FILE_OPEN, options)
+        status, again = _nt_open(handle, "", access, FILE_OPEN, options, share=share)
         if again is None:
             raise _status_error(status, "NtCreateFile (open again)")
         return again

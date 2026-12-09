@@ -2,8 +2,8 @@
 
 The lock file is opened relative to the held handle of the state directory
 (``paths.open_state_dir``), never by its full path, without following a
-reparse point at its name, on a handle that shares read, write and delete and
-is not inherited by a child process. The hold is an exclusive byte lock taken
+reparse point at its name, and is not inherited by a child process; the held
+lock handle shares read and write without delete so the file stays in place. The hold is an exclusive byte lock taken
 without waiting (``LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY``), not
 the open itself: a second taker fails ``already_running``, and when the holder
 releases the handle or its process ends, for any reason, the system drops the

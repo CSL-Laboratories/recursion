@@ -227,6 +227,27 @@ class NativeWindowsTests(unittest.TestCase):
         finally:
             self.api.release_handle(folder)
 
+    def test_renaming_or_deleting_the_held_lock_fails_and_blocks_a_second_holder(self) -> None:
+        from recursion_core.win32.lock import LOCK_NAME, UserLock
+
+        held = UserLock(self.api).acquire()
+        lock_path = os.path.join(self.local, "Recursion", LOCK_NAME)
+        renamed = lock_path + ".moved"
+        try:
+            with self.assertRaises(PermissionError):
+                os.rename(lock_path, renamed)
+            with self.assertRaises(PermissionError):
+                os.remove(lock_path)
+            self.assertTrue(os.path.isfile(lock_path))
+            self.assertFalse(os.path.exists(renamed))
+            out, err = self._child("once").communicate(timeout=60)
+            self.assertEqual("refused already_running", out.strip(), err)
+        finally:
+            held.release()
+        os.rename(lock_path, renamed)
+        self.assertTrue(os.path.isfile(renamed))
+        os.remove(renamed)
+
 
 if __name__ == "__main__":
     unittest.main()

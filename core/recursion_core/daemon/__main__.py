@@ -17,6 +17,8 @@ import os
 from pathlib import Path
 import signal
 import threading
+
+from recursion_core import settings
 from . import (Daemon, Registry, SystemdUserManager, UserLock, check_operator_linger,
                refuse_engine_user, require_free_threaded, require_posix)
 
@@ -27,20 +29,40 @@ from .launcher import EngineUnitManager
 log = logging.getLogger('recursion_core.daemon')
 
 
+def state_dir(environ):
+    """The daemon's state folder, from the installer's one resolver (``daemon_install.layout.state_folder``):
+    ``$XDG_STATE_HOME/recursion``, or ``~/.local/state/recursion`` when it is unset or empty. A relative
+    value is refused before any lock, state, socket or GUI: one line, ``state_home_relative``."""
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.layout import state_folder
+
+    try:
+        return Path(state_folder(str(Path.home()), environ.get('XDG_STATE_HOME')))
+    except InstallRefused as exc:
+        raise SystemExit(f'recursion daemon refused to start: {exc.kind}: {exc.detail}') from None
+
+
 def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep_seconds=5):
     """``plugins`` are plain registries an embedding caller already holds (tests); ``plugin_dirs``
     are installed plugin directories, which only the composed daemon loads, through the loader."""
     require_posix()  # Windows: typed PlatformUnsupported before any lock, state, socket or GUI
     require_free_threaded()
-    logging.basicConfig(level=logging.INFO, format='%(levelname)s %(name)s: %(message)s')
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(process)d] %(levelname)s %(name)s: %(message)s')
     refuse_engine_user(os.environ)
     check_operator_linger(getpass.getuser())
     runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
-    state = Path(os.environ.get('XDG_STATE_HOME') or str(Path.home() / '.local/state')) / 'recursion'
+    state = state_dir(os.environ)
     stopped = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     signal.signal(signal.SIGINT, lambda *_: stopped.set())
     with UserLock(runtime):
+        # Read at daemon start in this build; a later reload may call settings.load again. Nothing at this
+        # head uses the values before the lock, so they are read and recorded only by the daemon that holds
+        # it: a start refused with AlreadyRunning leaves no record of a file no running daemon holds.
+        loaded = settings.load(os.environ)
+        log.info('settings file: %s', loaded.path or 'none')
+        for line in settings.lines(loaded):
+            (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
         injected = client is not None or door is not None
         daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())
         gui = composed = None

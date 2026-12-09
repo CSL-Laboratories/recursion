@@ -1,0 +1,6 @@
+{
+  "type": "refusal",
+  "id": null,
+  "code": "plugin_wall_unproven",
+  "detail": "The plugin was not loaded. Missing: landlock_unavailable, proven"
+}

@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -508,6 +509,104 @@ class TheListIsReadAfreshTests(unittest.TestCase):
                 self.assertEqual(wall_linux.load_allow_list(path)["added"], ["kcmp"])
                 self.assertLessEqual(len(wall_linux._ALLOW_SEEN), wall_linux._ALLOW_SEEN_MAX)
         self.assertEqual(len(wall_linux._ALLOW_SEEN), wall_linux._ALLOW_SEEN_MAX)
+
+    def test_concurrent_readers_on_same_path_do_not_poison_cache(self):
+        shipped = _shipped()
+        self.assertGreaterEqual(len(shipped["prctl_options"]), 2)
+        self.assertGreaterEqual(len(shipped["futex_operations"]), 2)
+        original_bytes = json.dumps(shipped, separators=(",", ":")).encode("utf-8")
+        with open(wall_linux.ALLOW_LIST_FILE, "rb") as handle:
+            self.assertNotEqual(original_bytes, handle.read())
+        alternate = dict(
+            shipped,
+            rows=shipped["rows"] + [PLANTED],
+            prctl_options=shipped["prctl_options"][:-1],
+            futex_operations=shipped["futex_operations"][:-1],
+        )
+        alternate_bytes = json.dumps(alternate, separators=(",", ":")).encode("utf-8")
+
+        def by_call(loaded, name):
+            return next(row for row in loaded["rows"] if row["call"] == name)
+
+        with tempfile.TemporaryDirectory() as top:
+            path = os.path.join(top, "allow.json")
+            with open(path, "wb") as handle:
+                handle.write(original_bytes)
+            expected = wall_linux.load_allow_list(path)
+            expected_state = _state(path)
+            expected_options = by_call(expected, "prctl")["options"]
+            expected_operations = by_call(expected, "futex")["operations"]
+            self.assertTrue(expected["shipped"])
+
+            with open(path, "wb") as handle:
+                handle.write(alternate_bytes)
+            alt_loaded = wall_linux.load_allow_list(path)
+            self.assertNotEqual(by_call(alt_loaded, "prctl")["options"], expected_options)
+            self.assertNotEqual(by_call(alt_loaded, "futex")["operations"], expected_operations)
+            self.assertNotEqual(alt_loaded["digest"], expected["digest"])
+
+            with open(path, "wb") as handle:
+                handle.write(original_bytes)
+
+            reader_a_ident = [None]
+            paused_once = [False]
+            a_paused = threading.Event()
+            b_finished = threading.Event()
+            wait_ok = [False]
+
+            class PausingSeen(dict):
+                def __len__(self):
+                    if reader_a_ident[0] is not None and threading.get_ident() == reader_a_ident[0] and not paused_once[0]:
+                        paused_once[0] = True
+                        a_paused.set()
+                        wait_ok[0] = b_finished.wait(timeout=10.0)
+                    return super().__len__()
+
+            pausing_seen = PausingSeen()
+            reader_a_out = []
+            reader_a_err = []
+
+            def reader_a():
+                try:
+                    reader_a_ident[0] = threading.get_ident()
+                    reader_a_out.append(wall_linux.load_allow_list(path))
+                except BaseException as exc:
+                    reader_a_err.append(exc)
+
+            with mock.patch.object(wall_linux, "_ALLOW_SEEN", pausing_seen):
+                # Warm ALLOW_LIST_FILE first so reader A only misses on ``path``.
+                wall_linux.load_allow_list()
+                thread_a = threading.Thread(target=reader_a)
+                thread_a.start()
+                self.assertTrue(a_paused.wait(timeout=10.0), "reader A did not pause before cache insert")
+                try:
+                    with open(path, "wb") as handle:
+                        handle.write(alternate_bytes)
+                    during_b = wall_linux.load_allow_list(path)
+                    self.assertFalse(during_b["shipped"])
+                    self.assertEqual(during_b["digest"], alt_loaded["digest"])
+                finally:
+                    b_finished.set()
+                thread_a.join(timeout=10.0)
+                self.assertFalse(thread_a.is_alive())
+                self.assertTrue(wait_ok[0])
+                self.assertEqual(reader_a_err, [])
+                self.assertEqual(len(reader_a_out), 1)
+
+                # Restore original bytes and verify later single-threaded reads are unpoisoned.
+                with open(path, "wb") as handle:
+                    handle.write(original_bytes)
+                after = wall_linux.load_allow_list(path)
+                self.assertTrue(after["shipped"])
+                self.assertEqual((after["added"], after["removed"]), ([], []))
+                self.assertEqual(after["digest"], expected["digest"])
+                self.assertEqual(by_call(after, "prctl")["options"], expected_options)
+                self.assertEqual(by_call(after, "futex")["operations"], expected_operations)
+                self.assertEqual(_state(path), expected_state)
+                self.assertTrue(reader_a_out[0]["shipped"])
+                self.assertEqual(reader_a_out[0]["digest"], expected["digest"])
+                self.assertEqual(by_call(reader_a_out[0], "prctl")["options"], expected_options)
+                self.assertEqual(by_call(reader_a_out[0], "futex")["operations"], expected_operations)
 
 
 if __name__ == "__main__":

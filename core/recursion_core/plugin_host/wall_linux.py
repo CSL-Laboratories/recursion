@@ -892,10 +892,11 @@ def _allow_tables_digest(refused: set, by_name: dict) -> str:
     return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()
 
 
-def _read_allow_list(path: str) -> tuple:
-    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault.
-    The file is read on every call; bytes already checked whole against the same tables (``_ALLOW_SEEN``) are not
-    checked again, and their rows are parsed afresh from the bytes just read, so no caller holds a row of another."""
+def _read_allow_list_parts(path: str) -> tuple:
+    """The rows of the allow list at ``path``, each checked, with their prctl options, futex operations and row digests;
+    ``wall_allow_list_refused`` naming the first fault. The file is read on every call; bytes already checked whole
+    against the same tables (``_ALLOW_SEEN``) are not checked again, and their rows are parsed afresh from the bytes
+    just read, so no caller holds a row of another."""
     def refuse(problem):
         raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(path=path, problem=problem))
     try:
@@ -909,8 +910,9 @@ def _read_allow_list(path: str) -> tuple:
     seen = _ALLOW_SEEN.get(seen_key)
     if seen is not None:
         data = json.loads(raw.decode("utf-8"))
-        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = seen[0], seen[1], dict(seen[2])
-        return tuple(data["rows"])
+        allow_options, allow_futex, allow_digests = seen[0], seen[1], dict(seen[2])
+        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+        return tuple(data["rows"]), allow_options, allow_futex, allow_digests
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -1010,16 +1012,22 @@ def _read_allow_list(path: str) -> tuple:
         if operation in seen_operations:
             refuse(f"{where} names an operation an entry above names already")
         seen_operations.add(operation)
-    _ALLOW_OPTIONS[path] = tuple(entry["option"] for entry in options)
-    _ALLOW_FUTEX[path] = tuple(entry["operation"] for entry in operations)
-    _ALLOW_DIGESTS[path] = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
+    allow_options = tuple(entry["option"] for entry in options)
+    allow_futex = tuple(entry["operation"] for entry in operations)
+    allow_digests = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
     while len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX:  # the oldest first; another thread taking one too is no fault
         try:
             del _ALLOW_SEEN[next(iter(_ALLOW_SEEN))]
         except (StopIteration, KeyError, RuntimeError):
             break
-    _ALLOW_SEEN[seen_key] = (_ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], tuple(_ALLOW_DIGESTS[path].items()))
-    return tuple(data["rows"])
+    _ALLOW_SEEN[seen_key] = (allow_options, allow_futex, tuple(allow_digests.items()))
+    _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+    return tuple(data["rows"]), allow_options, allow_futex, allow_digests
+
+
+def _read_allow_list(path: str) -> tuple:
+    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault."""
+    return _read_allow_list_parts(path)[0]
 
 
 def _row_digest(row: dict, options=(), operations=()) -> str:
@@ -1045,14 +1053,12 @@ def load_allow_list(path=None) -> dict:
     changed in any part), ``removed`` (the pinned calls it holds no row for) and ``digest`` (of its rows, see
     ``_list_digest``). ``path`` None reads the list beside the wall (``ALLOW_LIST_FILE``), which is read in every case.
     ``wall_allow_list_refused`` where either cannot be used, naming the fault."""
-    rows = _read_allow_list(ALLOW_LIST_FILE)
+    rows, options, operations, digests = _read_allow_list_parts(ALLOW_LIST_FILE)
     file = ALLOW_LIST_FILE if path is None else os.fspath(path)
     if path is not None:
-        rows = _read_allow_list(file)
-    options, digests = _ALLOW_OPTIONS[file], _ALLOW_DIGESTS[file]
+        rows, options, operations, digests = _read_allow_list_parts(file)
     added = sorted(call for call, digest in digests.items() if _SHIPPED_ALLOW_ROWS.get(call) != digest)
     removed = sorted(call for call in _SHIPPED_ALLOW_ROWS if call not in digests)
-    operations = _ALLOW_FUTEX[file]
     rows = tuple(dict(row, options=options) if row["call"] == "prctl"
                  else dict(row, operations=operations) if row["call"] == "futex" else row for row in rows)
     return {"file": file, "rows": rows, "shipped": not added and not removed, "added": added, "removed": removed,

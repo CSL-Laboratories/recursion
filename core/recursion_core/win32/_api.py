@@ -1,11 +1,30 @@
 """ctypes declarations for the Windows state directory and the daemon lock.
 
 Imported only when ``os.name == 'nt'`` and a caller asks for the real backend.
-Every open of an existing object uses ``FILE_FLAG_OPEN_REPARSE_POINT``, and a
-reparse point is returned as such without a security write. The state
-directory's DACL is the protected SDDL from ``paths.protected_sddl``. A lock
-file is opened with share mode 0; ``ERROR_SHARING_VIOLATION`` is
-``SharingViolation``.
+
+* ``open_root`` opens a drive root by its path (``CreateFileW`` with
+  ``FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT``). Every other
+  object is opened by ``NtCreateFile`` with ``OBJECT_ATTRIBUTES.RootDirectory``
+  set to a held handle and ``ObjectName`` set to one name, or to no name to
+  open the same object again: a full path is never resolved again. Each such
+  open passes ``FILE_OPEN_REPARSE_POINT``, so a reparse point at the name is
+  opened as itself and never followed, and none passes ``OBJ_INHERIT``, so no
+  handle is inherited by a child process.
+* A repair (``apply_handle``) opens the same object again with
+  ``READ_CONTROL | WRITE_DAC`` and writes the DACL alone
+  (``DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION``). It
+  never asks for ``WRITE_OWNER`` and never writes the owner, which is set once,
+  in the descriptor an object is created with.
+* The daemon lock (``lock``) opens the lock file again with ``GENERIC_READ``,
+  sharing read, write and delete, and takes an exclusive byte lock with
+  ``LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)``.
+  ``ERROR_LOCK_VIOLATION`` is ``SharingViolation``. The system drops the lock
+  when that handle is closed or its process ends.
+* ``links`` is ``nNumberOfLinks`` (``GetFileInformationByHandle``), and
+  ``local_volume`` reads the device of the handle's volume
+  (``NtQueryVolumeInformationFile``, ``FileFsDeviceInformation``): true only
+  for a disk that is neither remote nor removable, the volumes
+  ``GetDriveType`` reports as ``DRIVE_FIXED``.
 """
 from __future__ import annotations
 
@@ -17,6 +36,7 @@ from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused
 
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+_ntdll = ctypes.WinDLL("ntdll")
 
 _INVALID = ctypes.c_void_p(-1).value
 
@@ -24,9 +44,8 @@ TOKEN_QUERY = 0x0008
 TokenUser = 1
 ERROR_FILE_NOT_FOUND = 2
 ERROR_PATH_NOT_FOUND = 3
-ERROR_SHARING_VIOLATION = 32
+ERROR_LOCK_VIOLATION = 33
 ERROR_INSUFFICIENT_BUFFER = 122
-ERROR_ALREADY_EXISTS = 183
 
 FILE_READ_ATTRIBUTES = 0x00000080
 FILE_ATTRIBUTE_DIRECTORY = 0x00000010
@@ -34,34 +53,60 @@ FILE_ATTRIBUTE_NORMAL = 0x00000080
 FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
 READ_CONTROL = 0x00020000
 WRITE_DAC = 0x00040000
-WRITE_OWNER = 0x00080000
+SYNCHRONIZE = 0x00100000
 GENERIC_READ = 0x80000000
-GENERIC_WRITE = 0x40000000
 FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
 FILE_SHARE_DELETE = 0x00000004
 FILE_SHARE_ALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 OPEN_EXISTING = 3
-OPEN_ALWAYS = 4
 FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
 FILE_ATTRIBUTE_TAG_INFO = 9
+
+# NtCreateFile
+FILE_OPEN = 1
+FILE_CREATE = 2
+FILE_OPEN_IF = 3
+FILE_DIRECTORY_FILE = 0x00000001
+FILE_SYNCHRONOUS_IO_NONALERT = 0x00000020
+FILE_NON_DIRECTORY_FILE = 0x00000040
+FILE_OPEN_REPARSE_POINT = 0x00200000
+OBJ_CASE_INSENSITIVE = 0x00000040
+STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034
+STATUS_OBJECT_NAME_COLLISION = 0xC0000035
+STATUS_OBJECT_PATH_NOT_FOUND = 0xC000003A
+STATUS_FILE_IS_A_DIRECTORY = 0xC00000BA
+STATUS_NOT_A_DIRECTORY = 0xC0000103
+
+# NtQueryVolumeInformationFile
+FileFsDeviceInformation = 4
+FILE_DEVICE_DISK = 0x00000007
+FILE_REMOVABLE_MEDIA = 0x00000001
+FILE_REMOTE_DEVICE = 0x00000010
+
+# LockFileEx: one byte at offset 0 stands for the whole file
+LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_LOCK_FLAGS = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+_LOCK_BYTES = (1, 0)
 
 SE_FILE_OBJECT = 1
 OWNER_SECURITY_INFORMATION = 0x00000001
 DACL_SECURITY_INFORMATION = 0x00000004
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 SDDL_REVISION_1 = 1
-_ATTR_SHARE = FILE_SHARE_ALL
-_NOFOLLOW = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
 
-
-class _SECURITY_ATTRIBUTES(ctypes.Structure):
-    _fields_ = [
-        ("nLength", wintypes.DWORD),
-        ("lpSecurityDescriptor", ctypes.c_void_p),
-        ("bInheritHandle", wintypes.BOOL),
-    ]
+# A folder on the walk, the state directory, and the lock file before its lock: attributes and security read.
+# Only rights an object we own grants us whatever its DACL says: READ_CONTROL (and WRITE_DAC for a repair) as
+# its owner, FILE_READ_ATTRIBUTES through the list right of the folder above. So a read-only or inherit-only DACL
+# can still be read and replaced. No SYNCHRONIZE, so no synchronous I/O flag: these handles do no I/O.
+_FOLDER_ACCESS = FILE_READ_ATTRIBUTES | READ_CONTROL
+_FILE_ACCESS = FILE_READ_ATTRIBUTES | READ_CONTROL
+# The second handle a repair writes the DACL through, and the one that holds the byte lock (after the repair).
+_REPAIR_ACCESS = READ_CONTROL | WRITE_DAC
+_LOCK_ACCESS = GENERIC_READ | SYNCHRONIZE
+_NOFOLLOW = FILE_OPEN_REPARSE_POINT
 
 
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
@@ -76,6 +121,54 @@ class _FILE_ATTRIBUTE_TAG_INFO(ctypes.Structure):
     _fields_ = [("FileAttributes", wintypes.DWORD), ("ReparseTag", wintypes.DWORD)]
 
 
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [("Length", ctypes.c_ushort), ("MaximumLength", ctypes.c_ushort), ("Buffer", ctypes.c_void_p)]
+
+
+class _OBJECT_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [
+        ("Length", ctypes.c_ulong),
+        ("RootDirectory", wintypes.HANDLE),
+        ("ObjectName", ctypes.POINTER(_UNICODE_STRING)),
+        ("Attributes", ctypes.c_ulong),
+        ("SecurityDescriptor", ctypes.c_void_p),
+        ("SecurityQualityOfService", ctypes.c_void_p),
+    ]
+
+
+class _IO_STATUS_BLOCK(ctypes.Structure):
+    _fields_ = [("Status", ctypes.c_void_p), ("Information", ctypes.c_void_p)]
+
+
+class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("dwVolumeSerialNumber", wintypes.DWORD),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("nNumberOfLinks", wintypes.DWORD),
+        ("nFileIndexHigh", wintypes.DWORD),
+        ("nFileIndexLow", wintypes.DWORD),
+    ]
+
+
+class _FILE_FS_DEVICE_INFORMATION(ctypes.Structure):
+    _fields_ = [("DeviceType", ctypes.c_ulong), ("Characteristics", ctypes.c_ulong)]
+
+
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_void_p),
+        ("InternalHigh", ctypes.c_void_p),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
+
+
 def _prototypes() -> None:
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.GetCurrentProcess.argtypes = []
@@ -83,8 +176,6 @@ def _prototypes() -> None:
     _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     _kernel32.LocalFree.restype = ctypes.c_void_p
     _kernel32.LocalFree.argtypes = [ctypes.c_void_p]
-    _kernel32.CreateDirectoryW.restype = wintypes.BOOL
-    _kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
     _kernel32.CreateFileW.restype = wintypes.HANDLE
     _kernel32.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
@@ -94,6 +185,29 @@ def _prototypes() -> None:
     _kernel32.GetFileInformationByHandleEx.argtypes = [
         wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
     ]
+    _kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.GetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION)]
+    _kernel32.LockFileEx.restype = wintypes.BOOL
+    _kernel32.LockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(_OVERLAPPED),
+    ]
+    _kernel32.UnlockFileEx.restype = wintypes.BOOL
+    _kernel32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED),
+    ]
+    _ntdll.NtCreateFile.restype = ctypes.c_ulong
+    _ntdll.NtCreateFile.argtypes = [
+        ctypes.POINTER(wintypes.HANDLE), ctypes.c_ulong, ctypes.POINTER(_OBJECT_ATTRIBUTES),
+        ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong,
+    ]
+    _ntdll.NtQueryVolumeInformationFile.restype = ctypes.c_ulong
+    _ntdll.NtQueryVolumeInformationFile.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int,
+    ]
+    _ntdll.RtlNtStatusToDosError.restype = ctypes.c_ulong
+    _ntdll.RtlNtStatusToDosError.argtypes = [ctypes.c_ulong]
     _advapi32.OpenProcessToken.restype = wintypes.BOOL
     _advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
     _advapi32.GetTokenInformation.restype = wintypes.BOOL
@@ -123,10 +237,6 @@ def _prototypes() -> None:
         wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
     ]
-    _advapi32.GetSecurityDescriptorOwner.restype = wintypes.BOOL
-    _advapi32.GetSecurityDescriptorOwner.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
-    ]
     _advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
     _advapi32.GetSecurityDescriptorDacl.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p),
@@ -138,10 +248,11 @@ _prototypes()
 
 
 def _last_error(action: str, path: str | None = None) -> OSError:
-    err = ctypes.get_last_error()
-    if err == ERROR_SHARING_VIOLATION:
-        return SharingViolation(err, action, path)
-    return OSError(err, action, path)
+    return OSError(ctypes.get_last_error(), action, path)
+
+
+def _status_error(status: int, action: str) -> OSError:
+    return OSError(_ntdll.RtlNtStatusToDosError(status), f"{action} failed (NTSTATUS 0x{status:08X})")
 
 
 def _sid_string(psid: object) -> str:
@@ -180,8 +291,46 @@ def _release(handle: object) -> None:
         _kernel32.CloseHandle(handle)
 
 
+def _one_name(name: str) -> str:
+    """A single name below a held folder: no separator, no NUL, not ``.`` or ``..``."""
+
+    if not isinstance(name, str) or name in ("", ".", "..") or any(ch in name for ch in "\\/\0"):
+        raise Win32Refused("path_refused")
+    return name
+
+
+def _nt_open(root: object, name: str, access: int, disposition: int, options: int,
+             sd: object = None, attributes: int = 0) -> tuple[int, int | None]:
+    """``NtCreateFile`` of ``name`` relative to the handle ``root`` (no name: ``root`` itself again).
+
+    Returns ``(NTSTATUS, handle or None)``. The handle shares read, write and delete and is not inheritable.
+    """
+
+    buffer = ctypes.create_unicode_buffer(name)
+    unit = ctypes.sizeof(ctypes.c_wchar)
+    text = _UNICODE_STRING((len(buffer) - 1) * unit, len(buffer) * unit, ctypes.addressof(buffer))
+    attrs = _OBJECT_ATTRIBUTES()
+    attrs.Length = ctypes.sizeof(_OBJECT_ATTRIBUTES)
+    attrs.RootDirectory = root
+    attrs.ObjectName = ctypes.pointer(text)
+    attrs.Attributes = OBJ_CASE_INSENSITIVE
+    attrs.SecurityDescriptor = sd
+    status_block = _IO_STATUS_BLOCK()
+    handle = wintypes.HANDLE()
+    status = _ntdll.NtCreateFile(
+        ctypes.byref(handle), access, ctypes.byref(attrs), ctypes.byref(status_block), None,
+        attributes, FILE_SHARE_ALL, disposition, options, None, 0,
+    )
+    if status >= 0x80000000:
+        return status, None
+    return status, handle.value
+
+
 class Api:
-    """Real Windows backend. One instance talks to kernel32 and advapi32."""
+    """Real Windows backend. One instance talks to kernel32, advapi32 and ntdll."""
+
+    def __init__(self) -> None:
+        self._locked: set[int] = set()
 
     def current_user_sid(self) -> str:
         token = wintypes.HANDLE()
@@ -206,75 +355,56 @@ class Api:
             raise Win32Refused("localappdata_missing")
         return value
 
-    def stat(self, path: str) -> Probe | None:
-        try:
-            handle = self._open_existing(path, FILE_READ_ATTRIBUTES, _ATTR_SHARE)
-        except FileNotFoundError:
-            return None
-        try:
-            return self._attributes(handle)
-        finally:
-            _release(handle)
-
-    def security(self, path: str) -> Probe:
-        handle = self._open_existing(path, FILE_READ_ATTRIBUTES | READ_CONTROL, _ATTR_SHARE)
-        try:
-            attrs = self._attributes(handle)
-            if attrs.is_reparse:
-                return attrs
-            owner, dacl = self._read_security(handle)
-            return Probe(attrs.is_dir, False, owner, dacl)
-        finally:
-            _release(handle)
-
-    def create_directory(self, path: str, sddl: str) -> None:
-        sd = _sddl_to_sd(sddl)
-        try:
-            sa = _SECURITY_ATTRIBUTES()
-            sa.nLength = ctypes.sizeof(sa)
-            sa.lpSecurityDescriptor = sd
-            sa.bInheritHandle = False
-            if _kernel32.CreateDirectoryW(path, ctypes.byref(sa)):
-                return
-            err = ctypes.get_last_error()
-            if err == ERROR_ALREADY_EXISTS:
-                raise FileExistsError(path)
-            raise OSError(err, "CreateDirectoryW failed", path)
-        finally:
-            _kernel32.LocalFree(sd)
-
-    def apply_security(self, path: str, sddl: str) -> None:
-        handle = self._open_existing(
-            path, FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER, _ATTR_SHARE,
+    def open_root(self, path: str) -> object:
+        handle = _kernel32.CreateFileW(
+            path, _FOLDER_ACCESS, FILE_SHARE_ALL, None, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
-        try:
-            attrs = self._attributes(handle)
-            if attrs.is_reparse:
-                raise Win32Refused("reparse_point")
-            self._write_security(handle, sddl)
-        finally:
-            _release(handle)
+        if handle in (None, 0, _INVALID):
+            err = ctypes.get_last_error()
+            if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
+                raise FileNotFoundError(err, "drive root not found", path)
+            raise OSError(err, "CreateFileW failed", path)
+        return handle
 
-    def open_exclusive(self, path: str, sddl: str) -> object:
+    def open_dir(self, parent: object, name: str) -> object | None:
+        status, handle = _nt_open(parent, _one_name(name), _FOLDER_ACCESS, FILE_OPEN, FILE_DIRECTORY_FILE | _NOFOLLOW)
+        if handle is not None:
+            return handle
+        if status in (STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND):
+            return None
+        if status == STATUS_NOT_A_DIRECTORY:
+            raise Win32Refused("path_refused")
+        raise _status_error(status, "NtCreateFile (open folder)")
+
+    def create_dir(self, parent: object, name: str, sddl: str) -> object:
         sd = _sddl_to_sd(sddl)
         try:
-            sa = _SECURITY_ATTRIBUTES()
-            sa.nLength = ctypes.sizeof(sa)
-            sa.lpSecurityDescriptor = sd
-            sa.bInheritHandle = False
-            access = GENERIC_READ | GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER
-            handle = _kernel32.CreateFileW(
-                path, access, 0, ctypes.byref(sa), OPEN_ALWAYS,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, None,
+            status, handle = _nt_open(
+                parent, _one_name(name), _FOLDER_ACCESS, FILE_CREATE, FILE_DIRECTORY_FILE | _NOFOLLOW, sd=sd,
             )
         finally:
             _kernel32.LocalFree(sd)
-        if handle in (None, 0, _INVALID):
-            err = ctypes.get_last_error()
-            if err == ERROR_SHARING_VIOLATION:
-                raise SharingViolation(err, "lock file is already open", path)
-            raise OSError(err, "CreateFileW failed", path)
-        return handle
+        if handle is not None:
+            return handle
+        if status == STATUS_OBJECT_NAME_COLLISION:
+            raise FileExistsError(name)
+        raise _status_error(status, "NtCreateFile (create folder)")
+
+    def open_lock(self, parent: object, name: str, sddl: str) -> object:
+        sd = _sddl_to_sd(sddl)
+        try:
+            status, handle = _nt_open(
+                parent, _one_name(name), _FILE_ACCESS, FILE_OPEN_IF, FILE_NON_DIRECTORY_FILE | _NOFOLLOW,
+                sd=sd, attributes=FILE_ATTRIBUTE_NORMAL,
+            )
+        finally:
+            _kernel32.LocalFree(sd)
+        if handle is not None:
+            return handle
+        if status == STATUS_FILE_IS_A_DIRECTORY:
+            raise Win32Refused("path_refused")
+        raise _status_error(status, "NtCreateFile (open lock file)")
 
     def describe(self, handle: object) -> Probe:
         attrs = self._attributes(handle)
@@ -284,24 +414,61 @@ class Api:
         return Probe(attrs.is_dir, False, owner, dacl)
 
     def apply_handle(self, handle: object, sddl: str) -> None:
-        attrs = self._attributes(handle)
-        if attrs.is_reparse:
+        if self._attributes(handle).is_reparse:
             raise Win32Refused("reparse_point")
-        self._write_security(handle, sddl)
+        writer = self._again(handle, _REPAIR_ACCESS, _NOFOLLOW)
+        try:
+            self._write_security(writer, sddl)
+        finally:
+            _release(writer)
+
+    def links(self, handle: object) -> int:
+        info = _BY_HANDLE_FILE_INFORMATION()
+        if not _kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            raise _last_error("GetFileInformationByHandle")
+        return int(info.nNumberOfLinks)
+
+    def local_volume(self, handle: object) -> bool:
+        info = _FILE_FS_DEVICE_INFORMATION()
+        status_block = _IO_STATUS_BLOCK()
+        status = _ntdll.NtQueryVolumeInformationFile(
+            handle, ctypes.byref(status_block), ctypes.byref(info), ctypes.sizeof(info), FileFsDeviceInformation,
+        )
+        if status >= 0x80000000:
+            raise _status_error(status, "NtQueryVolumeInformationFile")
+        if info.Characteristics & (FILE_REMOTE_DEVICE | FILE_REMOVABLE_MEDIA):
+            return False
+        return info.DeviceType == FILE_DEVICE_DISK
+
+    def lock(self, handle: object) -> object:
+        held = self._again(handle, _LOCK_ACCESS, FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | _NOFOLLOW)
+        try:
+            overlapped = _OVERLAPPED()
+            if not _kernel32.LockFileEx(held, _LOCK_FLAGS, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped)):
+                err = ctypes.get_last_error()
+                if err == ERROR_LOCK_VIOLATION:
+                    raise SharingViolation(err, "the daemon lock is held")
+                raise OSError(err, "LockFileEx failed")
+            self._locked.add(held)
+        except BaseException:
+            _release(held)
+            raise
+        return held
 
     def release_handle(self, handle: object) -> None:
+        if handle in self._locked:
+            self._locked.discard(handle)
+            overlapped = _OVERLAPPED()
+            _kernel32.UnlockFileEx(handle, 0, _LOCK_BYTES[0], _LOCK_BYTES[1], ctypes.byref(overlapped))
         _release(handle)
 
-    def _open_existing(self, path: str, access: int, share: int) -> object:
-        handle = _kernel32.CreateFileW(path, access, share, None, OPEN_EXISTING, _NOFOLLOW, None)
-        if handle in (None, 0, _INVALID):
-            err = ctypes.get_last_error()
-            if err in (ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND):
-                raise FileNotFoundError(err, path)
-            if err == ERROR_SHARING_VIOLATION:
-                raise SharingViolation(err, "open failed", path)
-            raise OSError(err, "CreateFileW failed", path)
-        return handle
+    def _again(self, handle: object, access: int, options: int) -> int:
+        """The object behind ``handle`` opened once more, by the handle and no name: no path is resolved."""
+
+        status, again = _nt_open(handle, "", access, FILE_OPEN, options)
+        if again is None:
+            raise _status_error(status, "NtCreateFile (open again)")
+        return again
 
     def _attributes(self, handle: object) -> Probe:
         info = _FILE_ATTRIBUTE_TAG_INFO()
@@ -334,10 +501,6 @@ class Api:
     def _write_security(self, handle: object, sddl: str) -> None:
         sd = _sddl_to_sd(sddl)
         try:
-            owner = ctypes.c_void_p()
-            defaulted = wintypes.BOOL()
-            if not _advapi32.GetSecurityDescriptorOwner(sd, ctypes.byref(owner), ctypes.byref(defaulted)):
-                raise _last_error("GetSecurityDescriptorOwner")
             present = wintypes.BOOL()
             dacl = ctypes.c_void_p()
             dacl_defaulted = wintypes.BOOL()
@@ -348,9 +511,8 @@ class Api:
             if not present:
                 raise Win32Refused("dacl_refused")
             err = _advapi32.SetSecurityInfo(
-                handle, SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                owner, None, dacl, None,
+                handle, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None, None, dacl, None,
             )
             if err:
                 raise OSError(err, "SetSecurityInfo failed")

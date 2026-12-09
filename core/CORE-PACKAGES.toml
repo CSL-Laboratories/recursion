@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 12
+for_owner_max = 13
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -208,6 +208,15 @@ section = "for_owner"
 what = "A terminal client that fills the screen and talks to the control API."
 builds_it = [
   { kind = "lane", ref = "G8", contract = "pinned" },
+]
+
+[[package]]
+name = "win32"
+section = "for_owner"
+what = "The Windows state folder kept to its user by an access list, and the lock that lets one daemon run for that user."
+builds_it = [
+  { kind = "lane", ref = "P2", contract = "pinned" },
+  { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]

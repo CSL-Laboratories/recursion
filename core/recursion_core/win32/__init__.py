@@ -7,6 +7,6 @@ Windows DLL.
 from __future__ import annotations
 
 from .lock import UserLock
-from .paths import Win32Refused, ensure_state_dir
+from .paths import Win32Refused, ensure_state_dir, open_state_dir
 
-__all__ = ["UserLock", "Win32Refused", "ensure_state_dir"]
+__all__ = ["UserLock", "Win32Refused", "ensure_state_dir", "open_state_dir"]

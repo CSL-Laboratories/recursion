@@ -73,17 +73,21 @@ def _assert_user_only(case: unittest.TestCase, sddl: str, sid: str) -> None:
 
 
 class _InterruptAfterOpen:
-    """Hands the handle back, then raises on the next read, as a cancelled caller would."""
+    """Hands the lock file's handle back, then raises on the next read of it, as a cancelled caller would."""
 
     def __init__(self, inner: object, exc: BaseException) -> None:
         self.inner = inner
         self.exc = exc
+        self.opened: object | None = None
 
-    def open_exclusive(self, path: str, sddl: str) -> object:
-        return self.inner.open_exclusive(path, sddl)
+    def open_lock(self, parent: object, name: str, sddl: str) -> object:
+        self.opened = self.inner.open_lock(parent, name, sddl)
+        return self.opened
 
     def describe(self, handle: object) -> object:
-        raise self.exc
+        if handle == self.opened:
+            raise self.exc
+        return self.inner.describe(handle)
 
     def release_handle(self, handle: object) -> None:
         self.inner.release_handle(handle)
@@ -100,13 +104,13 @@ class StateDirectoryTests(unittest.TestCase):
         fake = RecordingFake(user_sid=USER, local_appdata=LOCAL)
         path = ensure_state_dir(fake)
         self.assertEqual(STATE, path)
-        created = [call for call in fake.calls if call[0] == "create_directory"]
+        created = [call for call in fake.calls if call[0] == "create_dir"]
         self.assertEqual(1, len(created))
         self.assertEqual(STATE, created[0][1])
         sddl = created[0][2]
         self.assertEqual(protected_sddl(USER), sddl)
         _assert_user_only(self, sddl, USER)
-        stored = fake.security(STATE)
+        stored = fake.objects[STATE]
         self.assertEqual(sddl, stored.dacl)
         self.assertEqual(USER, stored.owner)
         self.assertFalse(stored.is_reparse)
@@ -122,8 +126,8 @@ class StateDirectoryTests(unittest.TestCase):
             ensure_state_dir(fake)
         self.assertEqual("owner_mismatch", caught.exception.reason)
         names = [call[0] for call in fake.calls]
-        self.assertNotIn("create_directory", names)
-        self.assertNotIn("apply_security", names)
+        self.assertNotIn("create_dir", names)
+        self.assertNotIn("apply_handle", names)
         self.assertEqual(planted, fake.objects[STATE].dacl)
         self.assertEqual(OTHER, fake.objects[STATE].owner)
 
@@ -139,9 +143,11 @@ class StateDirectoryTests(unittest.TestCase):
                     ensure_state_dir(fake)
                 self.assertEqual("reparse_point", caught.exception.reason)
                 names = [call[0] for call in fake.calls]
-                self.assertNotIn("create_directory", names)
-                self.assertNotIn("apply_security", names)
-                self.assertNotIn("security", names)
+                self.assertNotIn("create_dir", names)
+                self.assertNotIn("apply_handle", names)
+                self.assertEqual([], [call for call in fake.calls
+                                      if call[0] in ("open_dir", "create_dir") and call[1].startswith(where + "\\")])
+                self.assertEqual([], fake.open_handles())
 
     def test_a_junction_state_directory_is_refused(self) -> None:
         from recursion_core.win32.fake import RecordingFake
@@ -153,9 +159,11 @@ class StateDirectoryTests(unittest.TestCase):
             ensure_state_dir(fake)
         self.assertEqual("reparse_point", caught.exception.reason)
         names = [call[0] for call in fake.calls]
-        self.assertNotIn("create_directory", names)
-        self.assertNotIn("apply_security", names)
-        self.assertNotIn("security", names)
+        self.assertNotIn("create_dir", names)
+        self.assertNotIn("apply_handle", names)
+        self.assertEqual([], [call for call in fake.calls
+                              if call[0] in ("open_dir", "create_dir") and call[1].startswith(STATE + "\\")])
+        self.assertEqual([], fake.open_handles())
 
     def test_everyone_and_inherited_aces_are_replaced_when_we_own_the_directory(self) -> None:
         from recursion_core.win32.fake import RecordingFake
@@ -169,8 +177,8 @@ class StateDirectoryTests(unittest.TestCase):
         fake.plant(STATE, owner=USER, dacl=bad, is_dir=True)
         path = ensure_state_dir(fake)
         self.assertEqual(STATE, path)
-        applied = [call for call in fake.calls if call[0] == "apply_security"]
-        self.assertEqual([("apply_security", STATE, protected_sddl(USER))], applied)
+        applied = [call for call in fake.calls if call[0] == "apply_handle"]
+        self.assertEqual([("apply_handle", STATE, protected_sddl(USER))], applied)
         _assert_user_only(self, fake.objects[STATE].dacl, USER)
         self.assertNotIn("WD", fake.objects[STATE].dacl)
         self.assertNotIn("AU", fake.objects[STATE].dacl)
@@ -269,7 +277,7 @@ class StateDirectoryTests(unittest.TestCase):
         self.assertEqual(foreign, fake.objects[LOCK].dacl)
         self.assertNotIn("apply_handle", [call[0] for call in fake.calls])
 
-    def test_a_junction_lock_file_is_refused_before_it_is_opened(self) -> None:
+    def test_a_junction_lock_file_is_refused_before_it_is_locked(self) -> None:
         from recursion_core.win32.fake import RecordingFake
         from recursion_core.win32.lock import UserLock
         from recursion_core.win32.paths import Win32Refused, protected_sddl
@@ -281,7 +289,9 @@ class StateDirectoryTests(unittest.TestCase):
         with self.assertRaises(Win32Refused) as caught:
             held.acquire()
         self.assertEqual("reparse_point", caught.exception.reason)
-        self.assertNotIn("open_exclusive", [call[0] for call in fake.calls])
+        self.assertNotIn("lock", [call[0] for call in fake.calls])
+        self.assertNotIn("apply_handle", [call[0] for call in fake.calls])
+        self.assertEqual([], fake.open_handles())
         self.assertFalse(fake.objects[LOCK].exclusive)
 
     def test_context_exit_releases_the_handle_and_does_not_swallow(self) -> None:

@@ -4,8 +4,18 @@ The directory is created with a protected DACL that grants the current user SID
 only. An existing directory is kept only when its owner SID is that user; a
 different owner is ``owner_mismatch`` and is not rewritten. Any reparse point
 on the chain (a junction or any other link) is refused before a create or a
-security write, so the call does not follow the link. Decisions live here. The
-Windows calls live in ``_api`` and are loaded only for a real Windows backend.
+security write, so the call does not follow the link.
+
+The chain is walked by handle. The drive root is opened by its path, and each
+later name is opened relative to the handle of the folder above it, never by a
+full path again, and without following a reparse point at that name. The state
+directory is created relative to the held handle of its parent, and its DACL is
+read and repaired through its own handle. A folder swapped for a link after it
+was checked therefore cannot redirect a later step. A repair writes the DACL
+only: the owner is set when the object is created, never rewritten after.
+
+Decisions live here. The Windows calls live in ``_api`` and are loaded only for
+a real Windows backend; ``fake.RecordingFake`` has the same methods.
 """
 from __future__ import annotations
 
@@ -17,6 +27,9 @@ STATE_NAME = "Recursion"
 _SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
 _ACE = re.compile(r"\(([^)]*)\)")
 _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
+# FILE_ALL_ACCESS, the rights of the one ACE: its SDDL code, and the number an SDDL string may spell instead.
+FULL_ACCESS_CODE = "FA"
+FULL_ACCESS_MASK = 0x1F01FF
 
 
 class Win32Refused(Exception):
@@ -28,15 +41,15 @@ class Win32Refused(Exception):
 
 
 class SharingViolation(OSError):
-    """An exclusive, share-mode-0 open found the file already held."""
+    """The lock file is already held: its byte lock is taken through another handle."""
 
 
 @dataclass(frozen=True)
 class Probe:
-    """What a path is, without following a reparse point.
+    """What an opened object is, read through its handle, never following a reparse point.
 
-    ``owner`` and ``dacl`` are ``None`` when the caller did not read security
-    (a reparse point, or a stat that only needed the attributes).
+    ``owner`` and ``dacl`` are ``None`` when security was not read (a reparse
+    point is reported as such without a security read).
     """
 
     is_dir: bool
@@ -50,7 +63,8 @@ def protected_sddl(sid: str) -> str:
 
     ``P`` stops inheritance. The ACE carries no inherit flags and no inherited
     flag, so a parent ACE cannot remain and this ACE is not itself inherited.
-    The account is the SID text only, which blocks an SDDL breakout.
+    The account is the SID text only, which blocks an SDDL breakout. The owner
+    here is used when an object is created; a repair writes the DACL alone.
     """
 
     if _SID.fullmatch(sid) is None:
@@ -124,6 +138,15 @@ def chain(path: str) -> list[str]:
     return out
 
 
+def split_root(path: str) -> tuple[str, list[str]]:
+    """``(drive root, names below it)`` of a normalized path: the root is opened by path, each name by handle."""
+
+    extended = path.startswith("\\\\?\\")
+    body = path[4:] if extended else path
+    root = ("\\\\?\\" if extended else "") + body[:3]
+    return root, [part for part in body[3:].split("\\") if part]
+
+
 def _join(parent: str, name: str) -> str:
     if parent.endswith("\\"):
         return parent + name
@@ -162,8 +185,24 @@ def _flag_codes(flags: str) -> set[str]:
     return {flags[index:index + 2] for index in range(0, len(flags), 2)}
 
 
+def _full_access(rights: str) -> bool:
+    """True for exactly ``FA`` or the number ``0x1f01ff`` (hex digits in any case); anything else is not."""
+
+    if rights.upper() == FULL_ACCESS_CODE:
+        return True
+    if re.fullmatch(r"0[xX][0-9a-fA-F]{1,8}", rights) is None:
+        return False
+    return int(rights, 16) == FULL_ACCESS_MASK
+
+
 def user_only_dacl(sddl: str | None, sid: str) -> bool:
-    """True when the DACL is protected and its only ACE is an allow for ``sid`` that is not inherited."""
+    """True when the DACL is protected and its only ACE allows ``sid`` full access on this object itself.
+
+    The ACE must be an allow (``A``) for ``sid``, not inherited (``ID``), not
+    inherit-only (``IO``, which grants nothing on this object), and its rights
+    must be exactly full access (``FA`` or ``0x1f01ff``). A read-only or any
+    narrower ACE is not user-only in this sense and is repaired.
+    """
 
     if not sddl or _SID.fullmatch(sid) is None:
         return False
@@ -176,11 +215,13 @@ def user_only_dacl(sddl: str | None, sid: str) -> bool:
     parts = aces[0].split(";")
     if len(parts) != 6:
         return False
-    ace_type, ace_flags, _rights, _object, _inherit, account = parts
+    ace_type, ace_flags, rights, _object, _inherit, account = parts
     if ace_type != "A":
         return False
     codes = _flag_codes(ace_flags)
-    if "ID" in codes or "BAD" in codes:
+    if "ID" in codes or "IO" in codes or "BAD" in codes:
+        return False
+    if not _full_access(rights):
         return False
     if _sid_key(account) in _BANNED_ACCOUNTS:
         return False
@@ -202,14 +243,49 @@ def backend(api: object | None = None) -> object:
     return _api.Api()
 
 
-def ensure_state_dir(api: object | None = None) -> str:
-    """Return the user-only state directory, creating it when it is missing.
+def check_owned(real: object, handle: object, sid: str, sddl: str) -> None:
+    """Hold an opened object to the user: not a reparse point, owned by ``sid``, and a user-only DACL.
 
-    Refuses ``localappdata_missing`` when an ancestor of the state directory is
-    absent, ``reparse_point`` when any existing component is a reparse point,
-    ``owner_mismatch`` when the owner SID is not the current user (and does not
-    rewrite that directory), and ``dacl_refused`` when a directory we own still
-    does not read back as a protected user-only DACL after the write.
+    A DACL that is not user-only is replaced through ``handle`` (the DACL only,
+    never the owner) and read back. ``owner_mismatch`` writes nothing.
+    """
+
+    seen = real.describe(handle)
+    if seen.is_reparse:
+        raise Win32Refused("reparse_point")
+    if _sid_key(seen.owner) != _sid_key(sid):
+        raise Win32Refused("owner_mismatch")
+    if user_only_dacl(seen.dacl, sid):
+        return
+    real.apply_handle(handle, sddl)
+    seen = real.describe(handle)
+    if seen.is_reparse:
+        raise Win32Refused("reparse_point")
+    if _sid_key(seen.owner) != _sid_key(sid):
+        raise Win32Refused("owner_mismatch")
+    if not user_only_dacl(seen.dacl, sid):
+        raise Win32Refused("dacl_refused")
+
+
+def _folder(real: object, handle: object) -> None:
+    seen = real.describe(handle)
+    if seen.is_reparse:
+        raise Win32Refused("reparse_point")
+    if not seen.is_dir:
+        raise Win32Refused("path_refused")
+
+
+def open_state_dir(api: object | None = None) -> tuple[str, object]:
+    """``(path, handle)`` of the user-only state directory, creating it when it is missing.
+
+    The caller owns the handle and gives it back with ``release_handle``. Refuses
+    ``localappdata_missing`` when a folder above the state directory is absent,
+    ``reparse_point`` when any component is a reparse point, ``path_refused``
+    when one is not a folder, ``owner_mismatch`` when the state directory's
+    owner SID is not the current user (and does not rewrite it), and
+    ``dacl_refused`` when a directory we own still does not read back as a
+    protected user-only DACL after the write. Every handle opened here and not
+    returned is released, on a refusal too.
     """
 
     real = backend(api)
@@ -218,44 +294,43 @@ def ensure_state_dir(api: object | None = None) -> str:
     raw_root = real.local_appdata()
     if not isinstance(raw_root, str) or raw_root == "":
         raise Win32Refused("localappdata_missing")
-    root = normalize_windows_path(raw_root)
-    state = _join(root, STATE_NAME)
-    for prefix in chain(state):
-        info = real.stat(prefix)
-        if info is None:
-            if prefix != state:
+    state = _join(normalize_windows_path(raw_root), STATE_NAME)
+    root, names = split_root(state)
+    handle = real.open_root(root)
+    try:
+        _folder(real, handle)
+        for name in names[:-1]:
+            child = real.open_dir(handle, name)
+            real.release_handle(handle)
+            handle = child
+            if handle is None:
                 raise Win32Refused("localappdata_missing")
-            break
-        if info.is_reparse:
-            raise Win32Refused("reparse_point")
-        if prefix != state and not info.is_dir:
-            raise Win32Refused("path_refused")
-    info = real.stat(state)
-    if info is None:
+            _folder(real, handle)
+        parent, handle = handle, None
         try:
-            real.create_directory(state, sddl)
-        except FileExistsError:
-            pass
-        info = real.stat(state)
-        if info is None:
-            raise Win32Refused("path_refused")
-    if info.is_reparse:
-        raise Win32Refused("reparse_point")
-    if not info.is_dir:
-        raise Win32Refused("path_refused")
-    sec = real.security(state)
-    if sec.is_reparse:
-        raise Win32Refused("reparse_point")
-    if _sid_key(sec.owner) != _sid_key(sid):
-        raise Win32Refused("owner_mismatch")
-    if user_only_dacl(sec.dacl, sid):
-        return state
-    real.apply_security(state, sddl)
-    sec = real.security(state)
-    if sec.is_reparse:
-        raise Win32Refused("reparse_point")
-    if _sid_key(sec.owner) != _sid_key(sid):
-        raise Win32Refused("owner_mismatch")
-    if not user_only_dacl(sec.dacl, sid):
-        raise Win32Refused("dacl_refused")
+            handle = real.open_dir(parent, names[-1])
+            if handle is None:
+                try:
+                    handle = real.create_dir(parent, names[-1], sddl)
+                except FileExistsError:
+                    handle = real.open_dir(parent, names[-1])
+                if handle is None:
+                    raise Win32Refused("path_refused")
+        finally:
+            real.release_handle(parent)
+        _folder(real, handle)
+        check_owned(real, handle, sid, sddl)
+        held, handle = handle, None
+        return state, held
+    finally:
+        if handle is not None:
+            real.release_handle(handle)
+
+
+def ensure_state_dir(api: object | None = None) -> str:
+    """Return the user-only state directory, creating it when it is missing (``open_state_dir``, handle released)."""
+
+    real = backend(api)
+    state, handle = open_state_dir(real)
+    real.release_handle(handle)
     return state

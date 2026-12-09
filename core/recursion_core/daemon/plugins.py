@@ -79,7 +79,7 @@ from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth,
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
 from recursion_core.plugin_security.manifest import parse_manifest
-from recursion_core.plugin_security.signing import backend_available
+from recursion_core.plugin_security.signing import backend_available, unavailable_reason
 
 from .breaker import STORE_DIR
 from .gui import _snapshot
@@ -911,17 +911,19 @@ class PluginHost:
         self._operators = {}
         self._panels = []
         self.authority_state = 'not configured'
-        available = backend_available() if verification_available is None else verification_available()
-        self.verification = 'available' if available else f'unavailable: {CRYPTOGRAPHY_MISSING}'
+        resolved = backend_available()  # resolves the backend now, before any plugin load window opens
+        available = resolved if verification_available is None else verification_available()
+        other = unavailable_reason() if not available and verification_available is None else None
+        why = CRYPTOGRAPHY_MISSING if other is None else f'{other}; see crypto.verifier_backend'
+        self.verification = 'available' if available else f'unavailable: {why}'
         sources = self._sources(plugin_dirs)
         if not sources:
             return
         if not available:
             # No signature can be checked. Loading anyway, even as "unsigned", would be an
             # unverified load: refuse every plugin and say why.
-            log.error('%s: %s; %d plugin(s) refused, none loaded', VERIFICATION_UNAVAILABLE, CRYPTOGRAPHY_MISSING,
-                      len(sources))
-            self._refuse_all(sources, VERIFICATION_UNAVAILABLE, CRYPTOGRAPHY_MISSING)
+            log.error('%s: %s; %d plugin(s) refused, none loaded', VERIFICATION_UNAVAILABLE, why, len(sources))
+            self._refuse_all(sources, VERIFICATION_UNAVAILABLE, why)
             return
         try:
             if self._install_dir_refusal is not None:

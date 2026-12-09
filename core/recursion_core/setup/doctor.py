@@ -813,21 +813,23 @@ def _probe_plugins():
         return []
     import recursion_core.daemon.plugins as plugins
     from recursion_core.plugin_security import CoreHealth, PluginLoader, Refused, TrustStore, parse_manifest
-    from recursion_core.plugin_security.signing import backend_available, key_id
+    from recursion_core.plugin_security.signing import backend_available, key_id, unavailable_reason
 
     rev_path, rev_kind, rev_detail, rev_step = _revocation()
     if rev_kind == "fail":
         return _refused_rows(names, f"refused: {rev_detail}", rev_step)
     sources = [os.path.join(folder, name) for name in names]
     if not backend_available():
+        other = unavailable_reason()
+        why = plugins.CRYPTOGRAPHY_MISSING if other is None else f"{other}; see crypto.verifier_backend"
         rows = []
         for source in sources:
             plugin_id, version = _peek_plugin(source, plugins, parse_manifest, Refused)
             rows.append(_body(
                 "fail",
                 "refused: plugin_verification_unavailable: "
-                f"{plugins.CRYPTOGRAPHY_MISSING}; version {version}",
-                _VERIFY_STEP,
+                f"{why}; version {version}",
+                _VERIFY_STEP if other is None else "check crypto.verifier_backend in settings.toml",
                 plugin_id,
             ))
         return rows

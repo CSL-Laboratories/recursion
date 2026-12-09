@@ -13,6 +13,9 @@ method; the TUI has the same command.
 (``tui.protocol.list_all_runs``), so every run is read even when the daemon pages the list to fit its frame
 (ADV1-5). A list that fits one page prints exactly what the daemon answered.
 
+``--version`` as the first argument prints the installed csl-recursion version and exits 0. It is answered
+before the arguments are parsed and before the API factory runs, so it needs no daemon and no socket.
+
 Exit codes: 0 ok/started/stopped, 3 pending (stop not confirmed), 4 run_unknown, 1 other API error,
 2 usage error.
 """
@@ -59,6 +62,11 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
     """Run one command against ``api`` (anything with ``call(method, params) -> dict``)."""
 
     out, err = out or sys.stdout, err or sys.stderr
+    if list(argv[:1]) == ["--version"]:
+        import recursion_core
+
+        print(recursion_core.__version__, file=out)
+        return EXIT_OK
     try:
         ns = _parser().parse_args(argv)
     except _Usage as exc:
@@ -88,6 +96,8 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
 def run(argv: list[str], api_factory: Callable[[], object] | None) -> int:
     """Entry point for a packaged command: the daemon client factory is injected by the caller."""
 
+    if list(argv[:1]) == ["--version"]:  # before the factory: no socket is named or reached
+        return main(argv, None)
     if api_factory is None:
         print(json.dumps({"code": "control_api_unavailable"}), file=sys.stdout)
         return EXIT_ERROR

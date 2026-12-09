@@ -287,12 +287,14 @@ class WriteOutcomeTests(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(taken)), ["made-file", "remove-me", "remove-me.d", "write-me"])
 
 
-def _record(writes: dict) -> dict:
+def _record(writes: dict, *, abi: int = 6, scopes=None) -> dict:
     stand_ins = {fn: _refuse for fn in ("_read_root", "_read_canary", "_start_program", "_open_sockets",
                                          "_signal_other", "_reach_other", "_change_mode", "_kernel_surface")}
-    with mock.patch.multiple(wall_linux, _write_outcomes=lambda *_a, **_k: dict(writes), _landlock_abi=lambda libc: 6,
+    if scopes is None:
+        scopes = list(wall_linux.EXPECTED_SCOPES_ABI6) if abi >= 6 else []
+    with mock.patch.multiple(wall_linux, _write_outcomes=lambda *_a, **_k: dict(writes), _landlock_abi=lambda libc: abi,
                              **dict(stand_ins, **ALONE)), \
-            mock.patch.dict(wall_linux._STATE, {"failed": None, "allow_in_force": SHIPPED_IN_FORCE}):
+            mock.patch.dict(wall_linux._STATE, {"failed": None, "allow_in_force": SHIPPED_IN_FORCE, "scopes": scopes}):
         return wall_linux.probe_wall("/nonexistent/canary", 1)
 
 
@@ -315,8 +317,20 @@ class ProvenNeedsEveryWriteKindTests(unittest.TestCase):
     """In this process, with every check and every write kind replaced by a stand-in: nothing is walled."""
 
     def test_every_kind_refused_by_the_part_that_holds_it_is_proven(self):
-        writes = dict(dict.fromkeys(KINDS, "refused_by_landlock"), truncate="refused_by_filter")
-        self.assertIs(_record(writes)["proven"], True)
+        writes_abi2 = dict(dict.fromkeys(KINDS, "refused_by_landlock"), truncate="refused_by_filter")
+        self.assertIs(_record(writes_abi2, abi=2)["proven"], True)
+        self.assertIs(_record(writes_abi2, abi=6)["proven"], False)
+        writes_abi6 = dict.fromkeys(KINDS, "refused_by_landlock")
+        self.assertIs(_record(writes_abi6, abi=6)["proven"], True)
+
+    def test_probe_wall_rejects_mismatched_scopes_or_write_attribution(self):
+        all_landlock = dict.fromkeys(KINDS, "refused_by_landlock")
+        self.assertIs(_record(all_landlock, abi=6, scopes=[])["proven"], False)
+        self.assertIs(_record(all_landlock, abi=6, scopes=["signal", "signal"])["proven"], False)
+        self.assertIs(_record(all_landlock, abi=3, scopes=["signal"])["proven"], False)
+        self.assertIs(_record(all_landlock, abi=2, scopes=[])["proven"], False)
+        bad_open_abi2 = dict(all_landlock, truncate="refused_by_filter", open_for_write="refused_by_filter")
+        self.assertIs(_record(bad_open_abi2, abi=2, scopes=[])["proven"], False)
 
     def test_any_one_kind_not_refused_by_the_wall_is_not_proven(self):
         for kind in KINDS:
@@ -729,7 +743,10 @@ class RoundSchemaTests(unittest.TestCase):
 
     def test_a_proven_record_credits_only_truncation_to_the_filter(self):
         h01 = _fixture("h01-a-proven-wall.json")
-        self.assertEqual(_schema_errors(dict(h01, writes=dict(h01["writes"], truncate="refused_by_filter"))), [])
+        h09 = _fixture("h09-below-abi-3-the-filter-refuses-truncation.json")
+        self.assertEqual(_schema_errors(h09), [])
+        self.assertNotEqual(_schema_errors(dict(h01, writes=dict(h01["writes"], truncate="refused_by_filter"))), [])
+        self.assertNotEqual(_schema_errors(dict(h09, writes=dict(h09["writes"], truncate="refused_by_landlock"))), [])
         for kind in KINDS:
             if kind != "truncate":
                 with self.subTest(kind=kind):

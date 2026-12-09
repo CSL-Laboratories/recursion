@@ -54,7 +54,7 @@ API-key routes (`anthropic`, `openai`) launch.
 
 ## Subscription sign-ins (2026-11-08 briefing)
 
-Lucas's 2026-11-08 briefing: allow a subscription sign-in only where the provider names that
+The owner's 2026-11-08 briefing: allow a subscription sign-in only where the provider names that
 harness. A profile asks for one with `auth: "subscription"` and a `method`, and both are
 checked against `SUBSCRIPTION_SIGN_INS`:
 
@@ -91,9 +91,9 @@ checked against `SUBSCRIPTION_SIGN_INS`:
   holds without reading it, which it does not do. So a present own store is flagged in
   `RouteDecision.flags` as `own_login_store_not_inspected:<entry>`: it could hold a login
   `hermes auth` adopted or an OpenCode Claude provider plugin. Reading those stores (provider
-  entry presence only) or refusing them is open for Lucas.
+  entry presence only) or refusing them is open for the owner.
 
-## Own-loop routes: Copilot and Nous (Lucas, 2026-11-08)
+## Own-loop routes: Copilot and Nous (the owner, 2026-11-08)
 
 PRODUCT.md `055cc7a5` section 3.3. `own_loop.py`, checked before any spawn or request, fail closed:
 
@@ -134,7 +134,7 @@ PRODUCT.md `055cc7a5` section 3.3. `own_loop.py`, checked before any spawn or re
 
 ## Antigravity CLI is the Google route; the Gemini CLI route was dropped
 
-Owner call (Lucas, 2026-11-09): the Gemini CLI route is dropped entirely and Antigravity CLI
+Owner call (2026-11-09): the Gemini CLI route is dropped entirely and Antigravity CLI
 (`agy`) replaces it. `gemini_cli.py`, `check_gemini_cli_sign_in` and `GeminiCliRefused` are
 gone: importing `recursion_core.subscription_routes.gemini_cli` raises `ModuleNotFoundError`,
 and `gemini` is not an engine (`check_route("gemini", ...)` refuses `unknown_engine`). There
@@ -159,7 +159,7 @@ landed on recursion #323. It is not repeated here.
 
 ## Wrapper pins (Pi, Hermes, Cursor)
 
-Lucas, 2026-11-09: Pi, Hermes and Cursor run as beta when the launcher script and the
+The owner, 2026-11-09: Pi, Hermes and Cursor run as beta when the launcher script and the
 installed package files match a pin. `measure_package_pin(launcher_path, install_root, *,
 allowed_link_targets=(), full_access_acknowledged=False)` hashes the launcher and every file
 under the install root and returns a `PackagePin`. Pass it in a `WrapperInstall` as
@@ -296,7 +296,7 @@ How the switch is written:
 Secure defaults first. What a user or a plugin configures comes in as explicit inputs to
 the check and guard functions. This package reads no file, environment variable or keyring
 for them and never prompts: the driver owns prompts and saved configuration, and passes
-the saved values in on each run. These are Lucas's 2026-11-09 owner calls on recursion #321,
+the saved values in on each run. These are the 2026-11-09 owner calls on recursion #321,
 under CSLR-D-011 and PRODUCT.md `055cc7a5c793b7135e5d0565dc4198cf96230531` (SHA-256
 `e64783152f6d67d4ede774dc41d112fe46c2d7536d53cb2c04e71a3566044daf`; "the user should be
 able to customize this or add plugins to configure this", grill Q20).
@@ -378,7 +378,21 @@ What it never relaxes:
 `launch_option_denied` now also covers `engine_config` and `model`.
 `hermes_config_blocks_adopt_override` now means a `config.yaml` that is not exactly
 Recursion's own, or a switch that could not be put in place without replacing something
-(the staging rename found `.hermes` filled, or the link into `.hermes` failed). No refusal text or `repr` here carries a key, a token or an env value.
+(the staging rename found `.hermes` filled, or the link into `.hermes` failed). No refusal text or `repr` here carries a key, a token or an env value, except one used as an address's
+host name (below).
+An address (the proxy's `base_url`) is put into words only as `recursion_core.shown_address.shown_address`
+builds it: the scheme only when it is http or https, the host (an IPv6 zone id left out) and the port;
+fixed words for a sign-in, a path, a query and a fragment; an address with white space or an unprintable
+character inside it, or one that does not parse, is described, not shown. A user name or a password is
+shown nowhere. A path is shown in one place only, the doctor's `address` for an address the route takes,
+and only a plain one (letters, digits, `/`, `-`, `_`, `.`), so a secret written as a plain path of a
+taken address is shown there, to the person who ran the doctor. A secret used as a host name is shown
+wherever the host is, since nothing tells it from a name. A decision's `base_url` keeps the address as
+given, the value the run works with.
+The route takes and refuses the same addresses as before; a user name or a password in the authority is
+refused first, as `recursion_holds_no_token`. The doctor's `address` is that shown form; a decision's `repr` shows no path and its child environment by
+names only. A structure test of the product tree (`shown_address/tests/test_shown_address.py`) holds
+every place to it.
 
 ## Tests
 

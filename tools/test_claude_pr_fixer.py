@@ -1889,5 +1889,23 @@ class ClaudeCodeInstallerPinTests(unittest.TestCase):
                 self.assertIn("DISABLE_UPDATES", inputs)
 
 
+
+class EventPathsPublishSharesTests(unittest.TestCase):
+    """CSL-946: event-paths runs the publish entrypoint and all four publish shares."""
+
+    def test_push_guard_tests_step_runs_publish_entrypoint_and_all_four_shares(self) -> None:
+        event_paths = job_block(WORKFLOW_PATH.read_text(encoding="utf-8"), "event-paths")
+        marker = "      - name: Push guard tests\n"
+        self.assertIn(marker, event_paths)
+        after = event_paths.split(marker, maxsplit=1)[1]
+        step = after.split("\n      - ", maxsplit=1)[0]
+        run_lines = [line.strip() for line in step.splitlines()]
+        expected = [
+            "python3 -X utf8 -B tools/test_claude_fixer_publish.py",
+            *(f"python3 -X utf8 -B tools/test_claude_publish_share_{i}.py" for i in range(4)),
+        ]
+        for command in expected:
+            self.assertIn(command, run_lines)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

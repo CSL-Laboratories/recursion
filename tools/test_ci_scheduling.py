@@ -327,7 +327,7 @@ class WorkflowShapeTests(unittest.TestCase):
         tests = job_block("linux-tests")
         self.assertIn("name: Linux tests\n", tests)
         self.assertIn("runs-on: ubuntu-24.04", tests)
-        self.assertIn("timeout-minutes: 15\n", tests)
+        self.assertIn("timeout-minutes: 25\n", tests)
         self.assertEqual(job_needs(tests), ["preflight", "settle"])
         for needle in ("fetch-depth: 0", "tools/ci_gate.py --force", "tools/perf_ci.py", "::warning::"):
             self.assertIn(needle, tests)
@@ -339,7 +339,7 @@ class WorkflowShapeTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 20\n", windows)
         self.assertIn("core.longpaths true", windows)
         self.assertIn("runs-on: macos-latest", macos)
-        self.assertIn("timeout-minutes: 15\n", macos)
+        self.assertIn("timeout-minutes: 25\n", macos)
         pip = 'python -P -m pip install --only-binary=:all: -r "$REQUIREMENTS_CI"'
         for block in (tests, windows, macos):
             self.assertIn("working-directory: ${{ runner.temp }}", block)
@@ -380,10 +380,11 @@ class WorkflowShapeTests(unittest.TestCase):
     def test_full_matrix_pip_matches_ci_isolation(self) -> None:
         matrix = (ROOT / ".github" / "workflows" / "ci-full-matrix.yml").read_text(encoding="utf-8")
         pip = 'python -P -m pip install --only-binary=:all: -r "$REQUIREMENTS_CI"'
-        self.assertEqual(matrix.count(pip), 2)
-        self.assertEqual(matrix.count("working-directory: ${{ runner.temp }}"), 2)
-        self.assertEqual(matrix.count("REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt"), 2)
-        self.assertEqual(matrix.count("shell: bash"), 2)
+        # windows, macos, and the two informing free-threaded legs.
+        self.assertEqual(matrix.count(pip), 4)
+        self.assertEqual(matrix.count("working-directory: ${{ runner.temp }}"), 4)
+        self.assertEqual(matrix.count("REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt"), 4)
+        self.assertEqual(matrix.count("shell: bash"), 4)
         self.assertNotIn("python -m pip install", matrix)
         self.assertNotIn("cache: pip", matrix)
         self.assertNotIn("cache-dependency-path:", matrix)

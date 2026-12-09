@@ -12,12 +12,14 @@ plugin code runs. A plugin the loader refuses stays out, its typed refusal and f
 and the daemon runs without it. Nothing here is a containment boundary: a loaded plugin is
 ordinary Python in the daemon's process and uid (``plugin_security/README.md``).
 
-Install layout, all operator-owned and not group- or other-writable::
+Install layout, all operator-owned and not group- or other-writable, and every folder on the way to it, up to
+the root, owned by this user or by root and not group- or other-writable (``plugin_directory_verdict``)::
 
     $XDG_CONFIG_HOME/recursion/plugins/install.json      trusted keys, grants, reserved effects
     $XDG_CONFIG_HOME/recursion/plugins/<name>/manifest.json   canonical csl-plugin-manifest/vNext bytes
     $XDG_CONFIG_HOME/recursion/plugins/<name>/manifest.sig    hex Ed25519 signature (absent: unsigned)
     $XDG_CONFIG_HOME/recursion/plugins/<name>/plugin.py       the artifact the manifest's digest names
+    $XDG_CONFIG_HOME/recursion/plugins/<name>/<listed path>   csl-plugin-manifest/1: every other listed file, nothing else
 
 ``install.json``::
 
@@ -64,16 +66,23 @@ import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import stat
 import sys
+import sysconfig
 import threading
 import time
+import weakref
 
 from recursion_core.gui.client import ACTIONS, READS
 from recursion_core.gui.panels import panel_registry
 from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth, CoreService, GilProbe, Grant,
-                                            PERMISSIONS, PluginLoader, Refused, ReservedEffects, TrustStore)
+                                            PluginLoader, Refused, ReservedEffects, TrustStore,
+                                            create_revocation_store)
+from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
+from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
+from recursion_core.plugin_security.manifest import parse_manifest
 from recursion_core.plugin_security.signing import backend_available
 
 from .breaker import STORE_DIR
@@ -84,10 +93,10 @@ log = logging.getLogger(__name__)
 
 PLUGINS_DIR = 'plugins'                 # $XDG_CONFIG_HOME/recursion/plugins
 INSTALL_FILE = 'install.json'
-MANIFEST, SIGNATURE, ARTIFACT = 'manifest.json', 'manifest.sig', 'plugin.py'
+MANIFEST, SIGNATURE = 'manifest.json', 'manifest.sig'   # ARTIFACT: plugin_security/limits.py
 REVOCATION_FILE = 'revoked.sqlite3'     # <state dir>/plugin-security/
 LEDGER_FILE = 'ledger.sqlite3'          # installer-created; never created here
-MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES, MAX_INSTALL_BYTES = 64 * 1024, 8 * 1024 * 1024, 1024 * 1024
+MAX_INSTALL_BYTES = 1024 * 1024        # MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES: plugin_security/limits.py
 VERIFICATION_UNAVAILABLE = 'plugin_verification_unavailable'
 CRYPTOGRAPHY_MISSING = 'cryptography missing; install recipe in plugin_security/README.md'
 EFFECT_PERMISSIONS = {'order': 'order'}
@@ -97,10 +106,27 @@ _LABELS = frozenset({'verified', 'non_verified'})
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _GRANT_KEYS = frozenset({'plugin_id', 'artifact_sha256', 'signer_key_id', 'permissions', 'unsigned_order_acknowledged',
                          'order_after_revoked_key', 'order_after_revocation_generation', 'developer_key_id'})
-# The schema's key id: "ed25519:" and 32 lower-case hex digits. fullmatch, not a trailing "$": a "$" matches
-# before a newline, and a value that is not this whole text is refused.
-_INSTALL_KEY_ID = re.compile(r'ed25519:[0-9a-f]{32}')
 _SAFE_ID = re.compile(r'[^A-Za-z0-9_.-]')
+# The registry label a plugin row shows. A refused row whose label could not be read says so and why,
+# never "unlisted", which would claim the installer's map was looked up for these bytes.
+_SHOWN = {'verified': 'verified', 'non_verified': 'non-verified', 'unlisted': 'unlisted'}
+NOT_READ_DIRECTORY = 'not read (the plugin directory was refused, so nothing in it was opened)'
+NOT_READ_MANIFEST = 'not read (manifest.json was refused)'
+NOT_READ_INSTALL = 'not read (install.json or its directory was refused)'
+_NOT_READ = frozenset({NOT_READ_DIRECTORY, NOT_READ_MANIFEST, NOT_READ_INSTALL})
+# A refused directory is remembered for the run, so what a row says it found is what the first look found.
+DIRECTORY_REREAD = ('what was found is what the first look found; a directory repaired after the daemon started '
+                    'is read again only after a restart of the daemon')
+# install.json is not read while its directory is refused, so nothing it may hold can be checked: no plugin loads.
+INSTALL_NOT_READ = ('install.json was not read: the install directory %s %s; so the reserved effects, grants and '
+                    'trusted keys written in it could not be checked, and no plugin is loaded while it is so; %s, then '
+                    'restart the daemon')
+# Said once by the run itself, at the daemon's start and in its status, while install.json is not read for its directory.
+INSTALL_UNREAD_RUN = ('install.json was not read, so no plugin was loaded: the install directory %s %s; %s, then '
+                      'restart the daemon')
+# The modes a repair command can change. Any other finding (a link, another owner, not a directory) gets words only.
+_MODE_ONLY = frozenset({'group-writable', 'other-writable'})
+_UNREAD = object()
 # O7 reads (ADV2-3). Uncalibrated defaults: a plugin call that has not answered by its deadline is
 # answered 504 and the plugin is marked degraded; a read that finds another one running waits this
 # long for its turn, then answers busy. A timed-out call cannot be stopped in-process, so while it
@@ -108,9 +134,29 @@ _SAFE_ID = re.compile(r'[^A-Za-z0-9_.-]')
 OPERATOR_DEADLINE_S = 10.0
 OPERATOR_TURN_WAIT_S = 1.5
 OPERATOR_TIMED_OUT = 'unavailable: operator plugin timed out'
-# ADV2-7 (owner call Nov 11 2:20am PST): a load-time finding, not a refusal. Only plugin.py's
-# bytes are digest- and signature-checked; whatever else it imports runs under the same grant.
+# ADV2-7 (owner call Nov 11 2:20am PST): a load-time finding, not a refusal. It reads module names. For a
+# signed csl-plugin-manifest/1 package every listed file is checked before plugin code runs (the record's
+# ``verified``), but Python reads a file again when the plugin imports it, and whatever it imports runs under
+# the same grant.
 UNVERIFIED_IMPORTS = 'plugin_imported_unverified_modules'
+# What the loader checked of a loaded plugin's files, in the record's ``verified`` field.
+VERIFIED_PACKAGE = ('every file the signed manifest lists matched its SHA-256 before plugin code ran, read with no '
+                    'link followed and each the daemon user\'s alone, and nothing unlisted stood in the folder; a file '
+                    'the plugin imports itself is read again by Python after that check')
+VERIFIED_ENTRY_SIGNED = ('plugin.py matched the SHA-256 of a manifest signed by a trusted key; that manifest lists no '
+                         'other file, so no other file of the folder was checked')
+VERIFIED_ENTRY_UNSIGNED = ('plugin.py matched the SHA-256 its manifest names; the manifest is not signed by a trusted '
+                           'key, so no other file of the folder was checked')
+# The same, in the row a person reads of a loaded plugin (``route_records``): from the record, no second read.
+ROW_CHECKED = {
+    VERIFIED_PACKAGE: ('files checked: every file its signed manifest lists, before any of its code ran (Python reads '
+                       'a file again when the plugin imports it, after that check)'),
+    VERIFIED_ENTRY_SIGNED: 'files checked: plugin.py only, as its signed manifest lists no other file',
+    VERIFIED_ENTRY_UNSIGNED: 'files checked: plugin.py only, as its manifest is not signed by a trusted key'}
+ROW_UNCHECKED_IMPORTS = 'modules it imported that no check covered: %s'
+# A listed file of a package whose every listed file was checked, imported by the plugin itself (Python read it
+# again after the check): an info finding, apart from UNVERIFIED_IMPORTS, and not named in the row.
+LISTED_IMPORTS = 'plugin_imported_listed_files'
 # Not reported: the daemon's own package and its signature backend, whose submodules the host's
 # own signature check can import for the first time while a plugin loads.
 _HOST_PACKAGES = frozenset({'recursion_core', 'cryptography'})
@@ -119,69 +165,600 @@ _HOST_PACKAGES = frozenset({'recursion_core', 'cryptography'})
 class PluginRefused(Exception):
     """A typed refusal from the daemon's side of plugin loading (files, configuration)."""
 
-    def __init__(self, code, detail=''):
+    def __init__(self, code, detail='', repair=None):
         super().__init__(f'{code}: {detail}' if detail else code)
-        self.code, self.detail = code, detail
+        # repair: what to do, where the verdict worked it out (a folder on the way); else _repair says it.
+        self.code, self.detail, self.repair = code, detail, repair
 
 
 def _finding(code, severity, detail=''):
     return {'stage': 'daemon', 'code': code, 'severity': severity, 'detail': detail}
 
 
+_UNREADABLE = object()
+
+
+def _norm_path(path):
+    return os.path.normcase(os.path.realpath(os.fspath(path)))
+
+
+def _stdlib_roots():
+    roots = set()
+    try:
+        paths = sysconfig.get_paths()
+    except Exception:
+        paths = {}
+    for key in ('stdlib', 'platstdlib'):
+        value = paths.get(key)
+        if isinstance(value, str) and value:
+            roots.add(_norm_path(value))
+    os_origin = getattr(os, '__file__', None)
+    if isinstance(os_origin, str) and os_origin:
+        roots.add(_norm_path(os.path.dirname(os_origin)))
+    return frozenset(roots)
+
+
+_STDLIB_ROOTS = _stdlib_roots()
+
+
+def _module_attr(module, attr):
+    try:
+        mapping = object.__getattribute__(module, '__dict__')
+        if not isinstance(mapping, dict):
+            return _UNREADABLE
+        return mapping.get(attr)
+    except Exception:
+        return _UNREADABLE
+
+
+def _under_roots(path, roots):
+    try:
+        raw = os.fspath(path)
+    except Exception:
+        return False
+    if not isinstance(raw, str) or not raw:
+        return False
+    try:
+        norm = _norm_path(raw)
+    except Exception:
+        return False
+    for root in roots:
+        if norm == root:
+            return True
+        prefix = root if root.endswith(os.sep) else root + os.sep
+        if norm.startswith(prefix):
+            return True
+    return False
+
+
+def _is_real_stdlib(name, module):
+    top = name.partition('.')[0]
+    if top not in sys.stdlib_module_names:
+        return False
+    origin = _module_attr(module, '__file__')
+    if origin is _UNREADABLE:
+        return False
+    if name in sys.builtin_module_names or top in sys.builtin_module_names:
+        if origin is not None:
+            return _under_roots(origin, _STDLIB_ROOTS)
+        return True
+    spec = _module_attr(module, '__spec__')
+    if spec is _UNREADABLE:
+        return False
+    if spec is not None:
+        try:
+            spec_origin = getattr(spec, 'origin', None)
+        except Exception:
+            return False
+        if spec_origin in ('built-in', 'frozen'):
+            return True
+    if origin is not None:
+        return _under_roots(origin, _STDLIB_ROOTS)
+    mpath = _module_attr(module, '__path__')
+    if mpath is _UNREADABLE or mpath is None:
+        return False
+    try:
+        entries = list(mpath)
+    except Exception:
+        return False
+    return bool(entries) and all(_under_roots(entry, _STDLIB_ROOTS) for entry in entries)
+
+
+def _fresh_imports(before, own=None):
+    """Uncollapsed non-stdlib modules in ``sys.modules`` now that were not in ``before``."""
+    return {
+        name for name, module in list(sys.modules.items())
+        if name not in before and module is not None and module is not own
+        and name.partition('.')[0] not in _HOST_PACKAGES
+        and not _is_real_stdlib(name, module)
+    }
+
+
+def _collapse_imports(names):
+    return sorted(name for name in names
+                  if not any(name[:i] in names for i, char in enumerate(name) if char == '.'))
+
+
+def _safe_module_name(name):
+    try:
+        name.encode('utf-8')
+        return name
+    except UnicodeEncodeError:
+        return ''.join(ascii(ch)[1:-1] if 0xD800 <= ord(ch) <= 0xDFFF else ch for ch in name)
+
+
 def _first_imports(before, own=None):
     """Non-stdlib modules in ``sys.modules`` now that were not in ``before``, sorted.
 
-    Left out: the standard library (top-level name in ``sys.stdlib_module_names``), the host's
-    packages (``_HOST_PACKAGES``), the plugin's own module object ``own`` under any name, and a
-    submodule whose parent package is itself listed (the package's entry covers it). A module that
-    was already imported before the load is not listed: its code did not first run for this plugin.
-
-    A finding, not a control: it reads names. A module named like a standard-library one, an import
-    the plugin removes from ``sys.modules`` again, and an import made later inside a call are not
-    seen, and an import made by another daemon thread during the load is attributed to this plugin.
+    Left out: genuine standard-library modules (built-in, frozen, or originating under
+    ``sysconfig`` stdlib roots), the host's packages (``_HOST_PACKAGES``), the plugin's own
+    module object ``own`` under any name, and a submodule whose parent package is itself listed.
+    A module already imported before the load is not listed: its code did not first run for
+    this plugin.
     """
-    fresh = {name for name, module in list(sys.modules.items())
-             if name not in before and module is not None and module is not own
-             and name.partition('.')[0] not in sys.stdlib_module_names
-             and name.partition('.')[0] not in _HOST_PACKAGES}
-    return sorted(name for name in fresh
-                  if not any(name[:i] in fresh for i, char in enumerate(name) if char == '.'))
+    return _collapse_imports(_fresh_imports(before, own))
 
 
-def _read_owned(path, limit, *, missing_ok=False):
-    """Bytes of an operator-owned regular file nobody else can write, or a typed refusal."""
+def _listed_paths(source, manifest):
+    """The files a manifest lists, as normalized real paths under ``source``: on a checked package, the checked files."""
+    folder = os.path.realpath(source)
+    return frozenset(_norm_path(os.path.join(folder, *path.split('/'))) for path, _ in parse_manifest(manifest).files)
+
+
+def _is_listed_module(module, listed_norm, listed_dirs):
+    if not listed_norm or module is None:
+        return False
+    origin = _module_attr(module, '__file__')
+    if origin is _UNREADABLE:
+        return False
+    if origin is not None:
+        try:
+            raw = os.fspath(origin)
+        except Exception:
+            return False
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            return _norm_path(raw) in listed_norm
+        except Exception:
+            return False
+    if not listed_dirs:
+        return False
+    mpath = _module_attr(module, '__path__')
+    if mpath is _UNREADABLE or mpath is None:
+        return False
+    try:
+        entries = list(mpath)
+    except Exception:
+        return False
+    if not entries:
+        return False
+    for entry in entries:
+        try:
+            raw = os.fspath(entry)
+        except Exception:
+            return False
+        if not isinstance(raw, str) or not raw:
+            return False
+        try:
+            if _norm_path(raw) not in listed_dirs:
+                return False
+        except Exception:
+            return False
+    return True
+
+
+# What ``lstat`` found where a plugin file or directory was expected, in the words a refused row shows.
+_KINDS = ((stat.S_ISLNK, 'a symbolic link (links are not followed)'), (stat.S_ISFIFO, 'a FIFO (named pipe)'),
+          (stat.S_ISSOCK, 'a socket'), (stat.S_ISCHR, 'a character device'), (stat.S_ISBLK, 'a block device'),
+          (stat.S_ISDIR, 'a directory'), (stat.S_ISREG, 'a regular file'))
+DIRECTORY_REFUSED = 'must be an operator-owned directory, not group/other writable'
+
+
+def _kind(mode):
+    return next((words for test, words in _KINDS if test(mode)), 'not a regular file')
+
+
+# A folder on the way to a plugin directory that another user could change: the words of its refusal say which
+# folder, what it must be and, after '; found: ', what was found there.
+WAY_REFUSED = ('lies under a folder another user can change: the folder %s must be a directory owned by you or by '
+               'root that group and other cannot write (or, with the sticky bit set, one whose next folder down is '
+               'your own)')
+# The repair where the folder that failed is not the person's own (another user's or root's): it is never theirs to
+# change, so the words say to leave it and to move the directory that lies under it.
+MOVE_REPAIR = 'leave %s as it is, since it is not yours (it belongs to %s): move %s to a folder of your own'
+INSTALL_MOVED = ('; the daemon looks for the install directory in $XDG_CONFIG_HOME/recursion/plugins, so start it with '
+                 'XDG_CONFIG_HOME set to a folder of your own that holds recursion/plugins')
+PLUGIN_MOVED = ' and name its new place with --plugin'
+# The repair where the directory itself is another user's or root's: never the person's to change, so the words say to
+# leave it and to put what it holds in a folder of the person's own (then where the daemon finds it, as above).
+OWN_MOVE_REPAIR = ('leave %s as it is, since it is not yours (it belongs to %s): put what it holds in a folder of '
+                   'your own')
+# A directory of the person's own that they cannot list (no read permission) or enter (no search permission).
+DIRECTORY_UNREADABLE = 'must be a directory you can list and enter'
+CHANGED_WHILE_READ = 'it changed between the look and the open, so nothing in it was read'
+CHANGED_REPAIR = 'make sure nothing moves or replaces it while the daemon starts'
+REMOVED_WHILE_READ = 'it was removed while the daemon started, so what it held could not be read'
+# A folder on the way whose next entry this user cannot look at (no search permission): the folder is named.
+WAY_UNSEARCHABLE = 'lies under a folder you cannot search: the folder %s must let you look inside it'
+NOT_SEARCHABLE = 'not searchable by you'
+REMOVED_REPAIR = 'find out what removed it and put it back'
+# The value of ``limit`` with which the one opener opens a plugin directory itself rather than a file in it.
+OPEN_DIRECTORY = object()
+# The value of ``judged`` and ``opened`` that means "not judged by the caller: judge the way here".
+_LOOK = object()
+
+
+class PluginDirectory:
+    """A plugin directory the one verdict accepted, opened once (``O_DIRECTORY``, ``O_NOFOLLOW``) by the one opener
+    and found to be the very directory that was judged (``st_dev``, ``st_ino``). Every entry in it is looked at
+    relative to ``fd``, never by a path string."""
+
+    __slots__ = ('path', 'fd', 'identity', '__weakref__')
+
+    def __init__(self, path, fd, identity):
+        self.path, self.fd, self.identity = Path(path), fd, identity
+
+    def gone(self):
+        """True when the directory was removed after it was opened: no name refers to it any more."""
+        try:
+            return self.fd is None or os.fstat(self.fd).st_nlink == 0
+        except OSError:
+            return True
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+
+def _close_all(opened):
+    for directory in list(opened.values()):
+        if directory is not None:
+            directory.close()
+
+
+def _components(text):
+    return [part for part in text.split('/') if part not in ('', '.')]
+
+
+def _own_findings(info):
+    """The plugin directory itself: a real directory (not a link) owned by this user that group and other cannot write."""
+    if not stat.S_ISDIR(info.st_mode):
+        return [_kind(info.st_mode)]
+    return [words for wrong, words in ((info.st_uid != os.geteuid(), 'owned by another user'),
+                                       (info.st_mode & 0o020, 'group-writable'),
+                                       (info.st_mode & 0o002, 'other-writable')) if wrong]
+
+
+def _folder_findings(info, entry):
+    """A folder above a plugin directory, judged with ``entry``, the ``lstat`` of the next entry down on the way
+    (None: nothing is there). Owned by this user or by root, and neither group nor other can write it, unless it has
+    the sticky bit and the next entry down is this user's own."""
+    found = ['owned by another user'] if info.st_uid not in (os.geteuid(), 0) else []
+    if info.st_mode & 0o022:
+        if not info.st_mode & stat.S_ISVTX:
+            found += [words for bit, words in ((0o020, 'group-writable'), (0o002, 'other-writable'))
+                      if info.st_mode & bit]
+        elif entry is None:
+            found.append('writable by others with the sticky bit set, and the next folder down is missing, so '
+                         'another user could make it')
+        elif entry.st_uid != os.geteuid():
+            found.append('writable by others with the sticky bit set, and the next folder down is not your own')
+    return found
+
+
+def _whose(uid):
+    return 'root' if uid == 0 else 'another user'
+
+
+def _moving(repair):
+    """True for the words of ``MOVE_REPAIR``: the folder that failed is not the person's own."""
+    return repair.startswith('leave ') and 'since it is not yours' in repair
+
+
+def _way_refusal(path, folder, below, found, owner, next_owner):
+    """The refusal of the plugin directory ``path`` for the folder ``folder`` above it, owned by ``owner``; ``below``
+    is the next folder down, owned by ``next_owner`` (None: missing).
+
+    The repair never tells the person to change a folder that is not their own. Where that folder is another user's
+    or root's, the words name it, say to leave it as it is, and say to move ``path`` to a folder of the person's own.
+    The ``chmod`` command is given only for a folder of the person's own whose mode alone is wrong, and making the
+    missing next folder of a sticky folder is making a folder of one's own."""
+    detail = '%s; found: %s' % (WAY_REFUSED % folder, ', '.join(found))
+    if 'owned by another user' in found:
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)
+    elif any('next folder down is missing' in words for words in found):
+        repair = 'make %s, the next folder down, a directory of your own' % below
+    elif any('next folder down is not your own' in words for words in found):
+        repair = MOVE_REPAIR % (below, _whose(next_owner), path)
+    elif owner != os.geteuid():
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)  # root's folder with a loose mode
+    else:
+        repair = _repair(folder, detail, whose='owned by you or by root')
+    return PluginRefused('plugin_directory_untrusted', detail, repair=repair)
+
+
+def _unsearchable(path, folder, owner):
+    """The refusal of the plugin directory ``path`` for the folder ``folder`` above it that this user cannot search."""
+    detail = '%s; found: %s' % (WAY_UNSEARCHABLE % folder, NOT_SEARCHABLE)
+    if owner != os.geteuid():
+        repair = MOVE_REPAIR % (folder, _whose(owner), path)
+    else:
+        text = os.fsdecode(folder)
+        repair = 'give yourself search permission on %s' % folder
+        if any(ord(char) < 32 or ord(char) == 127 for char in text):
+            repair += (' (its path holds a line break or another control character, so no command is printed: add '
+                       'the search permission of its owner)')
+        else:
+            repair += ' (only its mode is wrong: chmod u+x -- %s)' % shlex.quote(text)
+    return PluginRefused('plugin_directory_untrusted', detail, repair=repair)
+
+
+def _unreadable(path, info):
+    """The refusal of the directory ``path`` (``info``: its ``lstat``) that this user owns but cannot list or enter, by
+    the owner's bits of its mode: what was found and the one command that gives the permission back. None where it
+    can be listed and entered, or where it is not this user's (the verdict says so), or for root, whom no mode binds."""
+    if os.geteuid() == 0 or info.st_uid != os.geteuid():
+        return None
+    missing = [(letter, words) for bit, letter, words in ((0o100, 'x', 'cannot be entered by you'),
+                                                          (0o400, 'r', 'cannot be listed by you'))
+               if not info.st_mode & bit]
+    if not missing:
+        return None
+    text = os.fsdecode(os.fspath(path))
+    repair = 'give yourself permission to list and enter %s' % text
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        repair += (' (its path holds a line break or another control character, so no command is printed: add the '
+                   'read and search permission of its owner)')
+    else:
+        letters = ''.join(sorted(letter for letter, _ in missing))
+        repair += ' (only its mode is wrong: chmod u+%s -- %s)' % (letters, shlex.quote(text))
+    found = ', '.join(words for _, words in missing)
+    return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_UNREADABLE, found), repair=repair)
+
+
+def plugin_directory_verdict(path, *, absent_ok=False, judged=None, within=None):
+    """Whether any file under the plugin directory ``path`` may be read at all.
+
+    ``None`` when it may. Otherwise the ``PluginRefused`` (``plugin_directory_untrusted``) whose words say what was
+    found and where. It looks with ``lstat`` only and opens nothing. Every reader of a plugin file goes through it:
+    ``_read_owned`` asks it about the file's own directory when it was not handed that directory open, and
+    ``PluginHost`` asks it (through ``_directory_refusal``, which remembers each verdict for the rest of the run)
+    before the loader, a plugin row or the label lookup reads anything there.
+
+    THE RULE OF THE WAY. The directory itself must be a real directory (not a link), owned by this user, that
+    neither group nor other can write. Every folder above it, up to the root, must be a directory owned by this user
+    or by root that neither group nor other can write, so that nobody else can rename, remove or replace anything on
+    the way to it. The one exception is a folder with the sticky bit set (as ``/tmp``) whose next entry down is owned
+    by this user: in such a folder only the entry's owner, the folder's owner or root may rename or remove it. A link
+    on the way is followed only after the folder that holds it has passed, and the folders of its target are judged
+    by the same rule from there (from the root for an absolute target); the directory itself is never a link, and a
+    loop of links is refused. A folder whose next entry this user cannot look at is refused by its own name. This is
+    the walk of OpenSSH's ``safe_path()`` (``misc.c``, behind ``StrictModes``),
+    carried on to the root and with the sticky exception. Left out: access control lists (only the mode bits are
+    read), what root or a user with root's rights can do, and a file system mounted with other owners.
+
+    ABSENCE. With ``absent_ok``, nothing at ``path`` is accepted (``None``) only when the nearest folder that exists
+    passes the rule, so nobody else can have removed the directory or anything above it. A sticky folder whose next
+    folder down is missing does not pass: another user could make that folder.
+
+    ``judged``, a dict, receives ``identity``: ``(st_dev, st_ino)`` of the directory that was judged, which the one
+    opener must find again when it opens it, or None for an accepted absence; and ``way``: the directory's path as
+    this walk reached it, every link on the way followed and every '..' taken, which the one opener walks again from
+    the root, one folder at a time, by descriptor. ``within``: an opened
+    ``PluginDirectory`` that holds ``path``; its way was judged when it was opened, so only the directory's own rule
+    is applied, to the entry ``path.name`` looked at relative to its descriptor.
+    """
+    def accepted(info, where=None):
+        if judged is not None:
+            judged['identity'] = None if info is None else (info.st_dev, info.st_ino)
+            judged['way'] = where
+        return None
+
+    def refused(found, info=None):
+        # ``info``: the directory itself. Where it is not the person's own, the repair says to leave it as it is.
+        repair = None
+        if info is not None and info.st_uid != os.geteuid():
+            repair = OWN_MOVE_REPAIR % (os.fsdecode(os.fspath(path)), _whose(info.st_uid))
+        return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED, found), repair=repair)
+
+    try:
+        if within is not None:
+            try:
+                info = os.lstat(Path(path).name, dir_fd=within.fd)
+            except FileNotFoundError:
+                return refused('nothing at that path')
+            found = _own_findings(info)
+            return refused(', '.join(found), info) if found else accepted(info)
+        text = os.fsdecode(os.fspath(path))
+        if not text.startswith('/'):
+            text = os.path.join(os.getcwd(), text)
+        todo = collections.deque(_components(text))
+        way = [('/', os.lstat('/'))]  # the folders judged so far, each reached from the one before it by its name
+        links = set()
+        while todo:
+            name = todo.popleft()
+            if name == '..':
+                if len(way) > 1:
+                    way.pop()
+                continue
+            folder, info = way[-1]
+            below = os.path.join(folder, name)
+            try:
+                entry = os.lstat(below)
+            except (FileNotFoundError, NotADirectoryError):
+                entry = None
+            except PermissionError:
+                return _unsearchable(text, folder, info.st_uid)  # nothing below this folder can be looked at
+            found = _folder_findings(info, entry)
+            if entry is None or (todo and not stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode)):
+                # Nothing is at the path from here down. That is trusted only where this folder passes the rule.
+                if found:
+                    return _way_refusal(text, folder, below, found, info.st_uid, None)
+                return accepted(None) if absent_ok else refused('nothing at that path')
+            if found:
+                return _way_refusal(text, folder, below, found, info.st_uid, entry.st_uid)
+            if not todo:
+                found = _own_findings(entry)  # the directory itself
+                return refused(', '.join(found), entry) if found else accepted(entry, below)
+            if stat.S_ISLNK(entry.st_mode):
+                if (entry.st_dev, entry.st_ino) in links:
+                    return refused('a loop of symbolic links on the way to it')
+                links.add((entry.st_dev, entry.st_ino))
+                target = os.readlink(below)
+                if target.startswith('/'):
+                    del way[1:]
+                todo.extendleft(reversed(_components(target)))
+                continue
+            way.append((below, entry))
+        found = _own_findings(way[-1][1])  # the path ended at the root or in '..': the folder reached is the directory
+        return refused(', '.join(found), way[-1][1]) if found else accepted(way[-1][1], way[-1][0])
+    except OSError as exc:
+        return refused(type(exc).__name__)
+
+
+def _check_owned(name, info, limit):
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise PluginRefused('plugin_file_untrusted',
+                            f'{name}: must be an operator-owned regular file, not group/other writable')
+    if info.st_size > limit:
+        raise PluginRefused('plugin_file_too_large', f'{name}: {info.st_size} bytes, over the {limit}-byte limit; '
+                                                     'nothing was read')
+
+
+def _changed():
+    return PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED, CHANGED_WHILE_READ),
+                         repair=CHANGED_REPAIR)
+
+
+def _read_owned(path, limit, *, missing_ok=False, within=None, judged=_LOOK, way=None):
+    """Bytes of an operator-owned regular file nobody else can write, or a typed refusal. It never waits.
+
+    The one function that opens anything at or under a plugin directory. The file's directory must pass
+    ``plugin_directory_verdict`` first: when the caller hands it the directory open (``within``, a
+    ``PluginDirectory``), that directory passed it when it was opened; otherwise it is asked here, the way to the
+    directory judged and the directory opened for this one read. Then the entry is looked at relative to the
+    directory's descriptor without following a link (``lstat`` with ``dir_fd``): a FIFO, a socket, a device, a
+    directory or a link is refused and never opened, and so is a file another user owns or can write, or one
+    larger than ``limit``. The open is made by the entry's name relative to that same descriptor (``dir_fd``),
+    never by its whole path: whatever a folder on the way leads to after the look, the file is opened in the judged
+    directory, so nothing outside it (a FIFO, a file on a file system whose open never answers) is ever opened. The
+    open adds ``O_NONBLOCK``, and the file that was opened must be the entry that was looked at (``st_dev`` and
+    ``st_ino``) before a byte is read: an entry replaced in the judged directory between the look and the open is
+    refused, never read. A file that is missing is no file only while its directory is still in place.
+
+    With ``limit`` ``OPEN_DIRECTORY`` it opens the plugin directory ``path`` itself, once (``O_DIRECTORY``,
+    ``O_NOFOLLOW``), and returns the ``PluginDirectory``: it must be the directory the verdict judged (``judged``,
+    its ``st_dev`` and ``st_ino``), else it is refused as changed. ``within`` then holds it, as for a plugin
+    directory inside the install directory. ``judged`` None: an absence the verdict accepted; nothing is opened.
+
+    A directory is never opened by its whole path. Its way is walked again by descriptor: from the root, each folder
+    is looked at (``lstat``) and opened by its name relative to the folder above it, along ``way``, the path the
+    verdict reached it by (its links followed, its '..' taken; the caller's path where none is given), or by its
+    one name in ``within``. A folder of the way that is a link now, or anything but a directory, is refused as
+    changed and never followed, so whatever a folder on the way leads to after the look is never entered. The
+    folders above are opened only to pass through them (``O_PATH`` where the system has it, which needs no read
+    permission); only the root itself is opened by a path.
+    """
     # Same shape as subscription_routes.policy._check_home: a typed refusal before any
     # file is opened. Windows has no O_NOFOLLOW; a no-follow open for it is not this round,
     # so install refuses instead of dropping the guard (no default of 0, no open without it).
     if os.name == 'nt' or not hasattr(os, 'O_NOFOLLOW'):
         raise PluginRefused('platform_unsupported', 'O_NOFOLLOW is missing; no plugin file is read')
+    if not hasattr(os, 'O_NONBLOCK') or not hasattr(os, 'O_DIRECTORY'):
+        raise PluginRefused('platform_unsupported', 'O_NONBLOCK or O_DIRECTORY is missing; no plugin file is read')
+    path = Path(path)
+    opening = limit is OPEN_DIRECTORY
+    own = None  # the directory opened here for this one read, closed before this returns
+    if within is None or opening:
+        folder = path if opening else path.parent
+        if judged is _LOOK:
+            found = {}
+            refusal = plugin_directory_verdict(folder, absent_ok=missing_ok, judged=found, within=within)
+            if refusal is not None:
+                raise refusal
+            judged, way = found['identity'], found.get('way')
+        if judged is None:
+            return None  # nothing there, and the nearest folder above passes the rule of the way
+        if within is not None:
+            names, parent = [folder.name], within.fd
+        else:
+            text = os.fsdecode(way if way is not None else folder)
+            names, parent = ['/'] + _components(text if text.startswith('/') else os.path.join(os.getcwd(), text)), None
+        passing = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, 'O_PATH', os.O_RDONLY)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        held, seen = [], None
+        try:
+            for index, name in enumerate(names):
+                seen = os.lstat(name, dir_fd=parent)
+                last = index == len(names) - 1
+                if not stat.S_ISDIR(seen.st_mode) or (last and (seen.st_dev, seen.st_ino) != judged):
+                    seen = None  # a link or anything else where the way had a folder, or another directory
+                    break
+                refusal = _unreadable(folder, seen) if last else None
+                if refusal is not None:
+                    raise refusal  # nothing in it can be read: said so, never 'changed'
+                held.append(os.open(name, flags if last else passing, dir_fd=parent))
+                parent = held[-1]
+        except OSError:
+            seen = None
+        finally:
+            fd = held.pop() if seen is not None and len(held) == len(names) else None
+            for each in held:
+                os.close(each)
+        if fd is None:
+            raise _changed()
+        opened = PluginDirectory(folder, fd, judged)
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            info = None
+        if info is None or (info.st_dev, info.st_ino) != judged:
+            opened.close()
+            raise _changed()
+        if opening:
+            return opened
+        own = within = opened
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except FileNotFoundError:
-        if missing_ok:
-            return None
-        raise PluginRefused('plugin_file_missing', Path(path).name) from None
-    except OSError as exc:
-        raise PluginRefused('plugin_file_unreadable', f'{Path(path).name}: {type(exc).__name__}') from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        name = path.name
+        try:
+            seen = os.lstat(name, dir_fd=within.fd)
+        except FileNotFoundError:
+            if within.gone():
+                raise PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED, REMOVED_WHILE_READ),
+                                    repair=REMOVED_REPAIR) from None
+            if missing_ok:
+                return None
+            raise PluginRefused('plugin_file_missing', name) from None
+        except OSError as exc:
+            raise PluginRefused('plugin_file_unreadable', f'{name}: {type(exc).__name__}') from None
+        if stat.S_ISLNK(seen.st_mode):
+            # The code a no-follow open has always given a link; the words now say what was found.
+            raise PluginRefused('plugin_file_unreadable', f'{name}: {_kind(seen.st_mode)}; it was not opened')
+        if not stat.S_ISREG(seen.st_mode):
             raise PluginRefused('plugin_file_untrusted',
-                                f'{Path(path).name}: must be an operator-owned regular file, not group/other writable')
-        if info.st_size > limit:
-            raise PluginRefused('plugin_file_too_large', Path(path).name)
-        with os.fdopen(os.dup(fd), 'rb') as handle:
-            return handle.read(limit + 1)
+                                f'{name}: {_kind(seen.st_mode)}, not a regular file; it was not opened')
+        _check_owned(name, seen, limit)
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=within.fd)
+        except OSError:
+            # It was there in the judged directory a moment ago: that entry is no longer what the look found.
+            raise PluginRefused('plugin_file_untrusted',
+                                f'{name}: changed between the look and the open; nothing was read') from None
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != (seen.st_dev, seen.st_ino):
+                raise PluginRefused('plugin_file_untrusted',
+                                    f'{name}: changed between the look and the open; nothing was read')
+            _check_owned(name, info, limit)
+            with os.fdopen(os.dup(fd), 'rb') as handle:
+                return handle.read(limit + 1)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
-
-
-def _owned_directory(path):
-    try:
-        info = os.lstat(path)
-    except OSError:
-        return False
-    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+        if own is not None:
+            own.close()
 
 
 def _registry_labels(value):
@@ -197,17 +774,55 @@ def _registry_labels(value):
     return labels
 
 
-def read_install(directory):
+def _no_install():
+    """What an install with no install.json gives: no trusted key, no grant, no reserved effect, no anchor, no label."""
+    return {'trusted_keys': {}, 'grants': {}, 'reserved': ReservedEffects(), 'authority_anchor': None,
+            'registry_labels': {}}
+
+
+def _repair(path, detail, whose='of your own (not a link)'):
+    """What to do about the refused directory ``path`` whose refusal says ``detail``.
+
+    A shell command is given only where it is exact: when the mode alone is wrong, as
+    ``chmod go-w -- <path quoted for a POSIX shell>``, so a space stays inside the one argument and a
+    leading dash is not read as an option. A path with a line break or another control character
+    would not stay one line, so it gets plain words and no command.
+    """
+    words = 'make %s a directory %s that group and other cannot write' % (path, whose)
+    found = set(detail.rpartition('; found: ')[2].split(', '))
+    if not found <= _MODE_ONLY:
+        return words
+    text = os.fsdecode(path)
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        return words + (' (its path holds a line break or another control character, so no command is printed: '
+                        'take the write permission of group and other off that directory)')
+    return words + ' (only its mode is wrong: chmod go-w -- %s)' % shlex.quote(text)
+
+
+def _repair_for(path, refusal):
+    """What to do about a refusal of the install directory ``path``: what its verdict worked out (a folder on the
+    way), else ``_repair``'s; where the folder that failed is not the person's own, where the daemon looks for it."""
+    repair = refusal.repair or _repair(path, refusal.detail)
+    return repair + INSTALL_MOVED if _moving(repair) else repair
+
+
+def read_install(directory, *, opened=_LOOK):
     """Parse ``install.json``. With no file: no trusted key, no grant and no label.
 
-    A grant may name ``developer_key_id`` as null or as ``ed25519:`` and 32 lower-case hex digits. Any other
-    shape is refused. The id is checked here and is not copied onto the grant, and it is not a second binding:
-    the grant stays bound to the artifact digest and ``signer_key_id``.
+    ``opened``: the install directory as this start judged and opened it (a ``PluginDirectory``), or None when the
+    start found no install directory and the rule of the way trusts that. Without it the way is judged here.
+
+    ``developer_key_id`` and ``order_after_revoked_key`` are each null or ``ed25519:`` plus 32 lower-case hex; a grant
+    may name the five version-1 permissions.
+    A manual grant is bound to that developer key, as ``plugin_security.manifest`` binds it: an unbound manual
+    grant that asks for permissions is refused ``grant_unbound`` before plugin code runs.
     """
-    raw = _read_owned(Path(directory) / INSTALL_FILE, MAX_INSTALL_BYTES, missing_ok=True)
+    if opened is None:
+        return _no_install()
+    raw = _read_owned(Path(directory) / INSTALL_FILE, MAX_INSTALL_BYTES, missing_ok=True,
+                      within=None if opened is _LOOK else opened)
     if raw is None:
-        return {'trusted_keys': {}, 'grants': {}, 'reserved': ReservedEffects(), 'authority_anchor': None,
-                'registry_labels': {}}
+        return _no_install()
     try:
         data = json.loads(raw.decode('utf-8'))
     except (ValueError, RecursionError):
@@ -227,21 +842,19 @@ def read_install(directory):
             raise PluginRefused('plugin_install_config_invalid', 'grant fields')
         perms, signer = item['permissions'], item.get('signer_key_id')
         generation = item.get('order_after_revocation_generation')
-        developer_key_id = item.get('developer_key_id')
-        developer_key_ok = developer_key_id is None or (
-            type(developer_key_id) is str and _INSTALL_KEY_ID.fullmatch(developer_key_id) is not None)
         if (not isinstance(item['plugin_id'], str) or not isinstance(item['artifact_sha256'], str)
-                or not isinstance(perms, list) or any(p not in PERMISSIONS for p in perms)
+                or not isinstance(perms, list) or any(p not in PERMISSIONS_V1 for p in perms)
                 or not (signer is None or isinstance(signer, str))
                 or type(item.get('unsigned_order_acknowledged', False)) is not bool
-                or not (item.get('order_after_revoked_key') is None or isinstance(item['order_after_revoked_key'], str))
+                or not developer_key_id_ok(item.get('order_after_revoked_key'))
                 or not (generation is None or type(generation) is int)
-                or not developer_key_ok
+                or not developer_key_id_ok(item.get('developer_key_id'))
                 or item['plugin_id'] in grants):
             raise PluginRefused('plugin_install_config_invalid', 'grant value')
         grants[item['plugin_id']] = Grant(item['plugin_id'], item['artifact_sha256'], signer, tuple(perms),
                                           item.get('unsigned_order_acknowledged', False),
-                                          item.get('order_after_revoked_key'), generation)
+                                          item.get('order_after_revoked_key'), generation,
+                                          developer_key_id=item.get('developer_key_id'))
     reserved = data.get('reserved', {})
     hosts = reserved.get('hosts', []) if isinstance(reserved, dict) else None
     prefixes = reserved.get('credential_prefixes', []) if isinstance(reserved, dict) else None
@@ -278,6 +891,27 @@ class PluginHost:
         self.health = CoreHealth()
         self.loader = self.core = self.gate = self.authority = self._trust = None
         self._labels = {}
+        # A plugin directory refused once is never read again in this run: str(path) -> (code, detail, repair).
+        self._refused_dirs = {}
+        # One verdict per directory per start: str(path) -> (st_dev, st_ino) judged, or None for a trusted absence.
+        self._judged = {}
+        # The way each judged directory was reached by, for the one opener's walk: str(path) -> path text, or None.
+        self._ways = {}
+        # Each judged directory opened once in this run: str(path) -> PluginDirectory, or None (absent). close() and
+        # the host's collection close them.
+        self._opened = {}
+        weakref.finalize(self, _close_all, self._opened)
+        # The install directory as this start opened it (None: absent), and its refusal when it was refused.
+        self._install_dir = self._install_dir_refusal = None
+        self._dirs_lock = threading.Lock()
+        # install.json as read for the rows when the constructor did not read it, keyed by its lstat marker.
+        self._install_refusal = None
+        # The refusal of the install directory when install.json was not read because of it, else None.
+        self._install_unread = None
+        self._install_view, self._install_marker = ({}, False), _UNREAD
+        # The run's own sentence while install.json is not read because its directory is refused, else None.
+        self.install_file = None
+        self._install_lock = threading.Lock()
         self.records, self.registries = [], ()
         self.pending_approvals = collections.deque(maxlen=64)  # (approval id, digest) drawn, newest last
         self._operators = {}
@@ -296,7 +930,26 @@ class PluginHost:
             self._refuse_all(sources, VERIFICATION_UNAVAILABLE, CRYPTOGRAPHY_MISSING)
             return
         try:
-            install = read_install(self._config)
+            if self._install_dir_refusal is not None:
+                raise self._install_dir_refusal  # the one verdict of this start; install.json is not looked at again
+            install = read_install(self._config, opened=self._install_dir)
+        except PluginRefused as exc:
+            self._install_refusal = exc.code
+            detail = exc.detail
+            if exc.code == 'plugin_directory_untrusted':
+                # The one opener refused install.json's own directory, so the file was not opened. The reserved
+                # effects, grants and trusted keys it may hold cannot be checked, so no plugin is loaded, wherever
+                # its own directory lies, and none of its code runs: each row says why and what to do.
+                self._install_unread = exc
+                detail = self._install_words(exc)
+                self._say_install_unread(exc)
+            else:
+                log.error('no plugin can load: %s: %s', exc.code, detail)
+            self._refuse_all(sources, exc.code, detail)
+            return
+        # The label is not a gate: it is on the host before the trust store can refuse below.
+        self._labels = install['registry_labels']
+        try:
             self._trust = TrustStore(install['trusted_keys'], revocation_store=self._revocation_store())
         except (PluginRefused, Refused) as exc:
             log.error('no plugin can load: %s', exc)
@@ -306,7 +959,6 @@ class PluginHost:
             log.error('no plugin can load: revocation_store_invalid: %s', type(exc).__name__)
             self._refuse_all(sources, 'revocation_store_invalid', type(exc).__name__)
             return
-        self._labels = install['registry_labels']
         self.loader = PluginLoader(self._trust, install['grants'], install['reserved'], self.health, self._gil)
         self._compose_core(install, breaker)
         for source in sources:
@@ -316,20 +968,95 @@ class PluginHost:
     # -- discovery ------------------------------------------------------------------------------
     def _sources(self, plugin_dirs):
         found = []
-        explicit = [Path(p) for p in plugin_dirs]
-        if self._config.is_dir():
-            if not _owned_directory(self._config):
-                # DL-50 D4: an untrusted plugin config folder refuses every plugin,
-                # including folders named with --plugin. Skipping only this folder
-                # would still load those.
-                log.error('plugin directory %s is not operator-owned or is group/other writable; every plugin is refused',
-                          self._config)
+        refusal = self._directory_refusal(self._config, absent_ok=True)
+        names = []
+        if refusal is None:
+            try:
+                self._install_dir = self._open(self._config, absent_ok=True)
+                # Listed by its descriptor: the directory judged and opened, wherever its path leads now.
+                names = sorted(os.listdir(self._install_dir.fd)) if self._install_dir is not None else []
+            except PluginRefused as exc:
+                refusal = exc
+            except OSError as exc:
+                refusal = PluginRefused('plugin_directory_untrusted', '%s; found: %s' % (DIRECTORY_REFUSED,
+                                                                                         type(exc).__name__))
+        self._install_dir_refusal = refusal
+        if refusal is not None:
+            if plugin_dirs or os.path.lexists(self._config):
+                self._say_install_unread(refusal)
+            if os.path.isdir(self._config):  # never raises (pathlib's is_dir does on 3.12)
                 self.records.append({'source': str(self._config), 'plugin_id': None, 'state': 'refused',
-                                     'code': 'plugin_directory_untrusted', 'detail': 'install directory', 'findings': []})
-                self._refuse_all(explicit, 'plugin_directory_untrusted', 'install directory')
-                return []
-            found += sorted(p for p in self._config.iterdir() if p.is_dir() or p.is_symlink())
-        return found + explicit
+                                     'code': 'plugin_directory_untrusted',
+                                     'detail': 'install directory %s %s; neither its install.json nor any plugin '
+                                     'in it was read, and no plugin is loaded while it is so; %s, then restart the '
+                                     'daemon' % (self._config, refusal.detail, _repair_for(self._config, refusal)),
+                                     'findings': []})
+            names = []
+        for name in names:
+            try:
+                kind = os.lstat(name, dir_fd=self._install_dir.fd).st_mode
+            except OSError:
+                kind = None  # listed, then gone: loading it is a refusal with words
+            if kind is None or stat.S_ISDIR(kind) or stat.S_ISLNK(kind):
+                found.append(self._config / name)
+        return found + [Path(p) for p in plugin_dirs]
+
+    def _say_install_unread(self, refusal):
+        """The run says it once, at the start and in its status: install.json was not read, so no plugin was
+        loaded, the install directory by its whole path, what was found and the repair."""
+        if self.install_file is None:
+            self.install_file = INSTALL_UNREAD_RUN % (self._config, refusal.detail, _repair_for(self._config, refusal))
+            log.error('%s', self.install_file)
+
+    def _holder(self, path):
+        """The opened install directory when ``path`` is an entry of it, else None."""
+        if self._install_dir is not None and Path(path).parent == self._config:
+            return self._install_dir
+        return None
+
+    def _directory_refusal(self, path, absent_ok=False):
+        """``plugin_directory_verdict`` for this run: one verdict per directory per start. A directory refused once
+        stays refused, and one accepted once stays accepted: no row, status or label lookup of this run judges it
+        again, whatever it looks like later. An entry of the opened install directory is judged relative to it."""
+        key = str(path)
+        with self._dirs_lock:
+            known = self._refused_dirs.get(key)
+            if known is None and key in self._judged:
+                return None
+        if known is None:
+            judged = {}
+            refusal = plugin_directory_verdict(path, absent_ok=absent_ok, judged=judged, within=self._holder(path))
+            with self._dirs_lock:
+                if refusal is None:
+                    self._judged.setdefault(key, judged.get('identity'))
+                    self._ways.setdefault(key, judged.get('way'))
+                    return None
+                known = self._refused_dirs.setdefault(key, (refusal.code, refusal.detail, refusal.repair))
+        return PluginRefused(*known)
+
+    def _open(self, path, absent_ok=False):
+        """The directory ``path`` as this start judged it, opened once (None: absent, and the rule of the way trusts
+        that); raises its refusal. A directory that fails to open as judged is refused for the rest of the run."""
+        refusal = self._directory_refusal(path, absent_ok)
+        if refusal is not None:
+            raise refusal
+        key = str(path)
+        with self._dirs_lock:
+            if key in self._opened:
+                return self._opened[key]
+            identity, way = self._judged[key], self._ways.get(key)
+        try:
+            opened = (None if identity is None else
+                      _read_owned(path, OPEN_DIRECTORY, judged=identity, within=self._holder(path), way=way))
+        except PluginRefused as exc:
+            with self._dirs_lock:
+                known = self._refused_dirs.setdefault(key, (exc.code, exc.detail, exc.repair))
+            raise PluginRefused(*known) from None
+        with self._dirs_lock:
+            kept = self._opened.setdefault(key, opened)
+        if kept is not opened and opened is not None:
+            opened.close()
+        return kept
 
     def _refuse_all(self, sources, code, detail):
         for source in sources:
@@ -375,16 +1102,18 @@ class PluginHost:
         # that appear between here and the end of this load were first imported for this plugin.
         before = set(sys.modules)
         try:
-            if not _owned_directory(source):
-                raise PluginRefused('plugin_directory_untrusted',
-                                    'must be an operator-owned directory, not group/other writable')
-            manifest = _read_owned(source / MANIFEST, MAX_MANIFEST_BYTES)
-            artifact = _read_owned(source / ARTIFACT, MAX_ARTIFACT_BYTES)
-            signature = _read_owned(source / SIGNATURE, 4096, missing_ok=True)
+            refusal = self._directory_refusal(source)
+            if refusal is not None:
+                raise refusal
+            directory = self._open(source)
+            manifest = _read_owned(source / MANIFEST, MAX_MANIFEST_BYTES, within=directory)
+            artifact = _read_owned(source / ARTIFACT, MAX_ARTIFACT_BYTES, missing_ok=True, within=directory)
+            signature = _read_owned(source / SIGNATURE, 4096, missing_ok=True, within=directory)
             signature = None if signature is None else signature.decode('ascii', 'replace').strip()
             # The label is for these manifest bytes. Any other digest is not this manifest's label.
             label = self._labels.get(hashlib.sha256(manifest).hexdigest())
-            loaded = self.loader.load(manifest, signature, artifact, registry_label=label)
+            # The loader is handed the judged folder itself (its descriptor), never its path.
+            loaded = self.loader.load(manifest, signature, artifact, registry_label=label, package_dir=directory.fd)
         except (PluginRefused, Refused) as exc:
             findings = list(self.loader.last_findings) if isinstance(exc, Refused) else []
             record.update(code=exc.code, detail=exc.detail,
@@ -393,23 +1122,41 @@ class PluginHost:
             manifest_ok = next((f for f in findings if f.get('code') == 'manifest_ok'), None)
             if manifest_ok is not None:
                 record['plugin_id'] = manifest_ok.get('detail')
-            log.error('plugin at %s refused: %s; the daemon runs without it', source, exc)
+            repair = getattr(exc, 'repair', None)
+            log.error('plugin at %s refused: %s%s; the daemon runs without it', source, exc,
+                      '; %s%s, then restart the daemon' % (repair, PLUGIN_MOVED if _moving(repair) else '') if repair
+                      else '')
             return record
         record.update(plugin_id=loaded.plugin_id, state='loaded', code=None, trust=loaded.trust,
                       signer_key_id=loaded.signer_key_id, registry_label=loaded.registry_label,
                       permissions=list(loaded.permissions), artifact_sha256=loaded.artifact_sha256,
-                      findings=list(loaded.findings), provides=[], containment='in process, same uid: not contained')
+                      findings=list(loaded.findings), provides=[], containment='in process, same uid: not contained',
+                      verified=(VERIFIED_PACKAGE if loaded.package_verified else
+                                VERIFIED_ENTRY_SIGNED if loaded.trust == 'signed' else VERIFIED_ENTRY_UNSIGNED))
         self._attach(loaded, record)
         # After registry() and bind_core(), which are plugin code too. The plugin stays loaded.
-        record['findings'] += self._import_findings(before, loaded.module)
+        record['findings'] += self._import_findings(
+            before, loaded.module, _listed_paths(source, manifest) if loaded.package_verified else ())
         log.info('plugin %s loaded through the plugin loader: trust=%s permissions=%s provides=%s',
                  loaded.plugin_id, loaded.trust, ','.join(loaded.permissions) or '-', ','.join(record['provides']) or '-')
         return record
 
     @staticmethod
-    def _import_findings(before, own=None):
-        names = _first_imports(before, own)
-        return [_finding(UNVERIFIED_IMPORTS, 'warn', ','.join(names))] if names else []
+    def _import_findings(before, own=None, listed=()):
+        fresh = _fresh_imports(before, own)
+        listed_norm = frozenset(_norm_path(path) for path in listed)
+        listed_dirs = frozenset(_norm_path(os.path.dirname(path)) for path in listed_norm)
+        checked_raw = set()
+        unchecked_raw = set()
+        for name in fresh:
+            if _is_listed_module(sys.modules.get(name), listed_norm, listed_dirs):
+                checked_raw.add(name)
+            else:
+                unchecked_raw.add(name)
+        checked = [_safe_module_name(name) for name in _collapse_imports(checked_raw)]
+        unchecked = [_safe_module_name(name) for name in _collapse_imports(unchecked_raw)]
+        return ([_finding(LISTED_IMPORTS, 'info', ','.join(checked))] if checked else []) + (
+            [_finding(UNVERIFIED_IMPORTS, 'warn', ','.join(unchecked))] if unchecked else [])
 
     @property
     def _registries(self):
@@ -495,13 +1242,23 @@ class PluginHost:
                 item['permissions'] = list(self.loader.permissions(item['plugin_id']))  # after a revoke or a poison
                 item.update(self._degraded_fields(item['plugin_id']))
             plugins.append(item)
-        return {'plugins': plugins, 'verification': self.verification, 'core_poisoned': self.health.poisoned,
-                'authority_profile': self.authority_state, 'approvals_drawn': len(self.pending_approvals),
-                'approval_surface': 'none: no surface can approve or veto yet, so no effect is authorized',
-                'containment': 'none: plugins run in the daemon process and uid'}
+        answer = {'plugins': plugins, 'verification': self.verification, 'core_poisoned': self.health.poisoned,
+                  'authority_profile': self.authority_state, 'approvals_drawn': len(self.pending_approvals),
+                  'approval_surface': 'none: no surface can approve or veto yet, so no effect is authorized',
+                  'containment': 'none: plugins run in the daemon process and uid'}
+        if self.install_file is not None:
+            answer['install_file'] = self.install_file  # present only while install.json is not read for its directory
+        return answer
 
     def route_records(self):
-        """The plugin rows of the GUI's inventory: what loaded, what was refused and why."""
+        """The plugin rows of the GUI's inventory: what loaded, what was refused and why.
+
+        Each row names the registry label as text: verified, non-verified or unlisted,
+        and says it is a label, not a gate. The core writes that text. The label is
+        not a permission and does not decide whether the plugin loaded. A refused row
+        whose label could not be read says it was not read and why. Nothing here reads
+        a file in a directory that was refused, and nothing here can wait on a file.
+        """
         rows = []
         for record in self.records:
             name = record['plugin_id'] or Path(record['source']).name
@@ -509,15 +1266,105 @@ class PluginHost:
                 note = 'loaded %s; permissions: %s; provides: %s; in process, not contained' % (
                     record['trust'], ', '.join(self.loader.permissions(record['plugin_id'])) or 'none',
                     ', '.join(record['provides']) or 'nothing')
+                if record.get('verified') in ROW_CHECKED:
+                    note += '; ' + ROW_CHECKED[record['verified']]
+                unchecked = [name for f in record['findings'] if f['code'] == UNVERIFIED_IMPORTS
+                             for name in f['detail'].split(',')]
+                if unchecked:
+                    note += '; ' + ROW_UNCHECKED_IMPORTS % ', '.join(unchecked)
                 degraded = self._degraded_fields(record['plugin_id'])
                 if degraded:
                     note += '; degraded: ' + degraded['degraded']
             else:
                 note = 'refused: %s%s' % (record['code'], ': ' + record['detail'] if record['detail'] else '')
+            stored = record.get('registry_label')
+            if stored not in _SHOWN and stored not in _NOT_READ:
+                stored = self._refused_row_label(record)
+            shown = stored if stored in _NOT_READ else _SHOWN.get(stored, 'unlisted')
+            note += self._not_read_words(record, shown)
+            note += '; registry label: %s; a label, not a gate' % shown
             rows.append({'id': 'plugin:' + _SAFE_ID.sub('_', name)[:80], 'class': 'plugin', 'sign_in': '',
                          'configured': record['state'] == 'loaded', 'maturity': 'beta', 'beta': True, 'bars': {},
                          'blocker': note})
         return rows
+
+    def _not_read_words(self, record, shown):
+        """Why a row's label was not read, where the row does not already say it, and what to do.
+        Nothing is opened: the directory refusals are the remembered ones."""
+        words, detail = '', record.get('detail', '')
+        if shown == NOT_READ_DIRECTORY:
+            refusal = self._directory_refusal(Path(record['source']))
+            if (refusal is not None and (record.get('code'), detail) != (refusal.code, refusal.detail)
+                    and '%s %s' % (record['source'], refusal.detail) not in detail):
+                words = '; the plugin directory %s %s' % (record['source'], refusal.detail)
+            if refusal is not None and refusal.repair:
+                words += '; %s%s, then restart the daemon' % (refusal.repair,
+                                                              PLUGIN_MOVED if _moving(refusal.repair) else '')
+            words += '; ' + DIRECTORY_REREAD
+        if record.get('source') == str(self._config):
+            return words  # the install directory's own row already says what was not read and what to do
+        refusal = self._install_unread
+        if refusal is None and shown in (NOT_READ_DIRECTORY, NOT_READ_INSTALL) and os.path.lexists(self._config):
+            refusal = self._directory_refusal(self._config)
+        if refusal is not None and refusal.code == 'plugin_directory_untrusted':
+            install = self._install_words(refusal)
+            if install not in detail:
+                words += '; ' + install
+        return words
+
+    def _install_words(self, refusal):
+        """The words of every plugin row while install.json is not read because its directory is refused."""
+        return INSTALL_NOT_READ % (self._config, refusal.detail, _repair_for(self._config, refusal))
+
+    def _refused_row_label(self, record):
+        """The label of a row that does not carry the loader's: ``verified``, ``non_verified``, ``None``
+        (unlisted) or a not-read phrase. The words come from the installer's map for these manifest
+        bytes, never from the plugin, and only after the row's directory passed the one verdict."""
+        source = record.get('source')
+        if not isinstance(source, str):
+            return None
+        if self._install_dir_refusal is not None and Path(source).parent == self._config:
+            return NOT_READ_INSTALL  # inside the refused install directory: not blamed on its own directory
+        if self._directory_refusal(Path(source)) is not None:
+            return NOT_READ_DIRECTORY
+        labels, refused = self._row_labels()
+        if refused:
+            return NOT_READ_INSTALL
+        if not labels:
+            return None
+        try:
+            manifest = _read_owned(Path(source) / MANIFEST, MAX_MANIFEST_BYTES, within=self._open(Path(source)))
+        except PluginRefused:
+            return NOT_READ_MANIFEST
+        return labels.get(hashlib.sha256(manifest).hexdigest())
+
+    def _row_labels(self):
+        """``(labels, refused)`` for the rows. Read only when a row needs a label, and at most once
+        per change of install.json (its ``lstat`` marker), never once per request."""
+        if self.verification == 'available' or self._install_refusal is not None:
+            # The constructor read install.json, or tried and was refused.
+            return self._labels, self._install_refusal is not None
+        # Verification is unavailable, so the constructor did not read the file: read it for display only, in the
+        # install directory as this start judged and opened it.
+        try:
+            install = self._open(self._config, absent_ok=True)
+        except PluginRefused:
+            return {}, True
+        if install is None:
+            return {}, False
+        try:
+            seen = os.lstat(INSTALL_FILE, dir_fd=install.fd)
+            marker = (seen.st_dev, seen.st_ino, seen.st_size, seen.st_mtime_ns, seen.st_ctime_ns, seen.st_mode)
+        except OSError:
+            marker = None
+        with self._install_lock:
+            if marker != self._install_marker:
+                try:
+                    view = (read_install(self._config, opened=install)['registry_labels'], False)
+                except PluginRefused:
+                    view = ({}, True)
+                self._install_view, self._install_marker = view, marker
+            return self._install_view
 
     def _degraded_fields(self, plugin_id):
         with self._turn:
@@ -614,3 +1461,4 @@ class PluginHost:
         for item in (self.authority, self._trust):
             if item is not None:
                 item.close()
+        _close_all(self._opened)

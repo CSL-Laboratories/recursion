@@ -18,6 +18,12 @@ Port B wires the publisher and outbox into claude.yml; Port C wires them into th
 conflict writer (claude-conflict-writer.yml), called by conflict-scan.yml.
 WorkflowWiringTests read the workflows with a small standard-library loader
 (WorkflowYaml), checked against every workflow here.
+
+The publish test cases run across ``SHARES`` sibling files,
+``tools/test_claude_publish_share_<k>.py``, so no single file nears the
+180 s per-file limit in ``tools/ci_gate.py``. Running this file directly
+executes ``ShareCompletenessTests``, which verifies that the shares cover
+every publish test method exactly once with no gaps or duplicates.
 """
 from __future__ import annotations
 
@@ -35,6 +41,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -4366,6 +4373,201 @@ class TrustedPublisherLoadTests(unittest.TestCase):
         self.assertIn("refusing to load the publisher from the PR head", result.output)
         self.assertNotIn("contents/", calls)
 
+
+
+# The publish test methods run across SHARES sibling files,
+# tools/test_claude_publish_share_0.py through share_3.py, so no single file
+# nears tools/ci_gate.py's 180 s per-file limit on slower runners (CSL-935).
+# Naming the shares test_claude_publish_share_<k>.py keeps every share under
+# PROTECTED_TEST_PREFIXES ("tools/test_claude_") while leaving the X1 inventory
+# pin on tools/test_claude_fixer_* untouched.
+SHARES = 4
+SHARE_FILE = re.compile(r"test_claude_publish_share_(\d+)\.py")
+# WorkflowWiringTests holds the single ~8 s package-status test (a third of the
+# whole suite), so share 0 runs WorkflowWiringTests plus lightweight pure-Python
+# classes while shares 1..3 split all other test methods deterministically by
+# CRC-32 of ClassName.method_name.
+SHARE_ZERO_CLASSES = frozenset({"WorkflowWiringTests", "PublishFlowTests", "ProtectedPathTests"})
+_SUITE_CACHE_KEY = "_claude_fixer_publish_suite"
+
+
+def share_of(test_id: str) -> int:
+    """The one share in 0..SHARES-1 that runs a test method, from ClassName.method_name alone."""
+    cls_name = test_id.partition(".")[0]
+    if cls_name in SHARE_ZERO_CLASSES:
+        return 0
+    return 1 + (zlib.crc32(test_id.encode("utf-8")) % (SHARES - 1))
+
+
+def share_index_from_path(share_file: str | Path) -> int:
+    """Parse the integer share index from a share file path."""
+    name = Path(share_file).name
+    match = SHARE_FILE.fullmatch(name)
+    if match is None:
+        raise ValueError(f"unexpected share filename: {name!r}")
+    index = int(match.group(1))
+    if not 0 <= index < SHARES:
+        raise ValueError(f"share index {index} out of range 0..{SHARES - 1}")
+    return index
+
+
+def _publish_test_cases(loader: unittest.TestLoader | None = None) -> list[tuple[type[unittest.TestCase], str, str]]:
+    """Every (TestCase subclass, method_name, 'Class.method') in this module, excluding completeness checks."""
+    loader = loader or unittest.defaultTestLoader
+    items: list[tuple[type[unittest.TestCase], str, str]] = []
+    for obj in list(globals().values()):
+        if (
+            isinstance(obj, type)
+            and issubclass(obj, unittest.TestCase)
+            and obj is not unittest.TestCase
+            and obj is not ShareCompletenessTests
+            and obj.__module__ == __name__
+        ):
+            for method_name in loader.getTestCaseNames(obj):
+                items.append((obj, method_name, f"{obj.__name__}.{method_name}"))
+    items.sort(key=lambda item: item[2])
+    return items
+
+
+def share_suite(index: int, loader: unittest.TestLoader | None = None) -> unittest.TestSuite:
+    """Build the unittest.TestSuite for share ``index``."""
+    if not 0 <= index < SHARES:
+        raise ValueError(f"share index {index} out of range 0..{SHARES - 1}")
+    suite = unittest.TestSuite()
+    for cls, method_name, test_id in _publish_test_cases(loader):
+        if share_of(test_id) == index:
+            suite.addTest(cls(method_name))
+    return suite
+
+
+def _suite_test_ids(suite: unittest.TestSuite) -> list[str]:
+    """Flatten a unittest.TestSuite into deterministic 'ClassName.method_name' IDs."""
+    ids: list[str] = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            ids.extend(_suite_test_ids(item))
+        else:
+            ids.append(f"{item.__class__.__name__}.{item._testMethodName}")
+    return ids
+
+
+def verify_share_partition(expected_ids: list[str], share_to_ids: dict[int, list[str]]) -> None:
+    """Assert that share_to_ids covers expected_ids exactly once across shares 0..SHARES-1."""
+    expected_shares = list(range(SHARES))
+    if sorted(share_to_ids) != expected_shares:
+        raise AssertionError(f"share indices {sorted(share_to_ids)} != {expected_shares}")
+    seen: dict[str, int] = {}
+    duplicates: list[str] = []
+    for index in expected_shares:
+        ids = share_to_ids[index]
+        if not ids:
+            raise AssertionError(f"share {index} is empty")
+        for test_id in ids:
+            if test_id in seen:
+                duplicates.append(f"{test_id} (shares {seen[test_id]} and {index})")
+            else:
+                seen[test_id] = index
+    if duplicates:
+        raise AssertionError("duplicate test IDs across shares: " + ", ".join(duplicates))
+    expected_set = set(expected_ids)
+    actual_set = set(seen)
+    missing = sorted(expected_set - actual_set)
+    extra = sorted(actual_set - expected_set)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append(f"missing ({len(missing)}): {missing[:5]}")
+        if extra:
+            parts.append(f"extra ({len(extra)}): {extra[:5]}")
+        raise AssertionError("share partition mismatch: " + "; ".join(parts))
+
+
+class ShareCompletenessTests(unittest.TestCase):
+    """Verify the four share files cover every publish test method once with no gaps or duplicates."""
+
+    def test_share_files_on_disk_match_shares_count(self):
+        tools_dir = Path(__file__).resolve().parent
+        found = sorted(path for path in tools_dir.iterdir() if SHARE_FILE.fullmatch(path.name))
+        expected = [tools_dir / f"test_claude_publish_share_{k}.py" for k in range(SHARES)]
+        self.assertEqual(found, expected)
+        self.assertTrue(p.is_protected("tools/test_claude_fixer_publish.py"))
+        for path in expected:
+            rel = path.relative_to(ROOT).as_posix()
+            with self.subTest(path=rel):
+                self.assertTrue(p.is_protected(rel))
+
+    def test_shares_cover_every_publish_test_exactly_once_and_balanced(self):
+        tools_dir = Path(__file__).resolve().parent
+        expected_ids = [test_id for _, _, test_id in _publish_test_cases()]
+        self.assertGreaterEqual(len(expected_ids), 189)
+        self.assertEqual(len(expected_ids), len(set(expected_ids)))
+        share_to_ids: dict[int, list[str]] = {}
+        for index in range(SHARES):
+            path = tools_dir / f"test_claude_publish_share_{index}.py"
+            self.assertTrue(path.is_file(), f"missing share file: {path.name}")
+            mod_name = f"_verify_publish_share_{index}"
+            spec = importlib.util.spec_from_file_location(mod_name, path)
+            share_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(share_mod)
+            self.assertEqual(share_mod.SHARE, index)
+            suite = unittest.defaultTestLoader.loadTestsFromModule(share_mod)
+            share_to_ids[index] = _suite_test_ids(suite)
+        verify_share_partition(expected_ids, share_to_ids)
+        counts = [len(share_to_ids[index]) for index in range(SHARES)]
+        self.assertGreater(min(counts), 0)
+        self.assertLessEqual(max(counts) - min(counts), 20, f"unbalanced share counts: {counts}")
+
+    def test_share_index_from_path_rejects_bad_names_and_indices(self):
+        for k in range(SHARES):
+            self.assertEqual(share_index_from_path(f"tools/test_claude_publish_share_{k}.py"), k)
+        for bad in (f"tools/test_claude_publish_share_{SHARES}.py", "tools/test_claude_fixer_publish.py", "share_0.py"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    share_index_from_path(bad)
+
+    def test_verify_share_partition_catches_missing_duplicate_extra_empty_and_wrong_keys(self):
+        expected = [f"Case.test_{i}" for i in range(SHARES * 2)]
+        valid = {k: [f"Case.test_{k}", f"Case.test_{k + SHARES}"] for k in range(SHARES)}
+        verify_share_partition(expected, valid)
+
+        dropped = {k: list(v) for k, v in valid.items()}
+        dropped[0].pop()
+        with self.assertRaisesRegex(AssertionError, "missing"):
+            verify_share_partition(expected, dropped)
+
+        duplicated = {k: list(v) for k, v in valid.items()}
+        duplicated[1].append(duplicated[0][0])
+        with self.assertRaisesRegex(AssertionError, "duplicate"):
+            verify_share_partition(expected, duplicated)
+
+        extra = {k: list(v) for k, v in valid.items()}
+        extra[0].append("Case.test_unexpected")
+        with self.assertRaisesRegex(AssertionError, "extra"):
+            verify_share_partition(expected, extra)
+
+        empty = {k: list(v) for k, v in valid.items()}
+        empty[SHARES - 1] = []
+        with self.assertRaisesRegex(AssertionError, "empty"):
+            verify_share_partition(expected, empty)
+
+        wrong_keys = {k: list(v) for k, v in valid.items() if k != SHARES - 1}
+        with self.assertRaisesRegex(AssertionError, "share indices"):
+            verify_share_partition(expected, wrong_keys)
+
+    def test_load_tests_only_runs_completeness_suite_in_root_file(self):
+        suite = load_tests(unittest.defaultTestLoader, unittest.TestSuite(), None)
+        ids = _suite_test_ids(suite)
+        self.assertTrue(ids)
+        for test_id in ids:
+            self.assertTrue(test_id.startswith("ShareCompletenessTests."), test_id)
+
+
+def load_tests(loader, standard_tests, pattern):
+    return loader.loadTestsFromTestCase(ShareCompletenessTests)
+
+
+if __name__ in sys.modules:
+    sys.modules.setdefault(_SUITE_CACHE_KEY, sys.modules[__name__])
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

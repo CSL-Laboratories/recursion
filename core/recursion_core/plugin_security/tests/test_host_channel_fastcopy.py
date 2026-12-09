@@ -269,6 +269,44 @@ class CutProofTests(unittest.TestCase):
             hc._as_json({"a": [CountingDict(b=1)]})
             self.assertEqual(full.call_count, 1)
 
+    def test_heavily_shared_dag_before_unsupported_value_does_not_expand_exponentially(self):
+        shared: list = []
+        for _ in range(18):
+            shared = [shared, shared]
+        value = [shared, object()]
+        with mock.patch.object(hc, "_exact_copy", wraps=hc._exact_copy) as spy:
+            with self.assertRaises(hc._NotExact):
+                hc._exact_copy(value)
+        # 19 distinct list nodes + 1 root + 18 memoized second references + 1 object() = 39 calls (vs 524,289 unmemoized).
+        self.assertLessEqual(spy.call_count, 64)
+        self.assertEqual(hc._as_json(value), ("object", b""))
+        message = {"type": "call", "id": 9, "name": "registry", "args": {}}
+        got = hc.answer_call(message, {"registry": lambda: value})
+        self.assertEqual(got["type"], "refusal")
+        self.assertEqual(got["code"], "call_failed")
+        with mock.patch.object(hc, "_as_json", reference_as_json):
+            want = hc.answer_call(message, {"registry": lambda: value})
+        self.assertEqual(hc.encode(got), hc.encode(want))
+
+    def test_heavily_shared_dict_dag_and_cycle_short_circuit_without_expansion(self):
+        shared: dict = {}
+        for _ in range(18):
+            shared = {"l": shared, "r": shared}
+        value = {"dag": shared, "bad": object()}
+        with mock.patch.object(hc, "_exact_copy", wraps=hc._exact_copy) as spy:
+            with self.assertRaises(hc._NotExact):
+                hc._exact_copy(value)
+        self.assertLessEqual(spy.call_count, 64)
+        self.assertEqual(hc._as_json(value), ("object", b""))
+
+        cyclic: list = []
+        cyclic.append(cyclic)
+        with mock.patch.object(hc, "_exact_copy", wraps=hc._exact_copy) as spy:
+            with self.assertRaises(hc._NotExact):
+                hc._exact_copy(cyclic)
+        self.assertLessEqual(spy.call_count, 4)
+        self.assertEqual(hc._as_json(cyclic), reference_as_json(cyclic))
+
 
 @unittest.skipUnless(os.environ.get("RECURSION_BENCH") == "1", "set RECURSION_BENCH=1 to time both paths")
 class BenchmarkTests(unittest.TestCase):

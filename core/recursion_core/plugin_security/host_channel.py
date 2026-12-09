@@ -650,29 +650,57 @@ class _NotExact(Exception):
     """``_exact_copy`` met a value it does not copy itself; ``_plain_copy`` copies the whole value instead."""
 
 
-def _exact_copy(value: object, depth: int = 0) -> object:
+_EXACT_IN_PROGRESS = object()
+
+
+def _exact_copy(value: object, depth: int = 0, seen: dict[int, object] | None = None,
+                keep: list[object] | None = None) -> object:
     """The copy ``_plain_copy`` makes, for a value built only of exact ``dict`` (every key an exact ``str``),
     ``list``, ``tuple``, ``str``, ``int``, ``float``, ``bool`` and ``None``, nested at most ``_EXACT_DEPTH`` deep.
-    Anything else raises ``_NotExact`` before any code of it runs: a subclass, another key or type, deeper
-    nesting (a value that holds itself ends there too). Types are compared by identity only, so no code of a
-    class or of its metaclass runs. A container met twice is copied twice; the JSON text is the same."""
+    Anything else raises ``_NotExact`` before any code of it runs: a subclass, another key or type, a cycle, or
+    deeper nesting. Types are compared by identity only, so no code of a class or of its metaclass runs. Shared
+    containers are memoized by identity (matching ``_plain_copy``) while kept alive for the call, so a shared DAG
+    copies each distinct container once instead of expanding exponentially."""
     kind = type(value)
     if kind is dict:
         if depth >= _EXACT_DEPTH:
             raise _NotExact
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
         copy = {}
         for key, item in dict.items(value):
             if type(key) is not str:
                 raise _NotExact
             held = type(item)
             copy[key] = (item if held is str or held is int or held is float or held is bool or item is None
-                         else _exact_copy(item, depth + 1))
+                         else _exact_copy(item, depth + 1, seen, keep))
+        seen[vid] = copy
         return copy
     if kind is list or kind is tuple:
         if depth >= _EXACT_DEPTH:
             raise _NotExact
-        return [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
-                else _exact_copy(item, depth + 1) for item in value]
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
+        copy = [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
+                else _exact_copy(item, depth + 1, seen, keep) for item in value]
+        seen[vid] = copy
+        return copy
     if kind is str or kind is int or kind is float or kind is bool or value is None:
         return value
     raise _NotExact

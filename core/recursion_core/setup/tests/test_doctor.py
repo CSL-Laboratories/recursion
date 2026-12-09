@@ -29,6 +29,9 @@ REPO = Path(__file__).resolve().parents[4]
 SCHEMA_DIR = REPO / "schemas" / "control" / "v1"
 METHODS_PATH = SCHEMA_DIR / "methods.v1.json"
 FIXTURE_PATH = SCHEMA_DIR / "fixtures" / "good" / "methods.v1" / "h15-doctor.json"
+# A real Windows host: its path module is ntpath. The simulated-Windows step keeps this host's POSIX
+# paths and file modes (only os.name and sys.platform say Windows there), so it takes the POSIX branch.
+_WINDOWS_HOST = os.sep == "\\"
 
 _ID = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$")
 _TIMESTAMP = re.compile(
@@ -141,6 +144,69 @@ def _check(report, check_id, subject=None):
     if len(found) != 1:
         raise AssertionError(f"{check_id} subject {subject!r}: {found!r}")
     return found[0]
+
+
+@contextlib.contextmanager
+def account_untouched(asked):
+    """Record, and refuse, each way a doctor run asks this account.
+
+    The unit probe asks the password database for the home, the linger probe asks
+    loginctl and the user-manager probe asks systemctl. A run given a root made by the
+    test asks none of them. Each such call is appended to ``asked`` and raises.
+
+    What it covers: ``subprocess.run`` and ``subprocess.Popen`` (so ``check_output``,
+    ``call`` and a direct ``Popen`` too) given loginctl or systemctl as the first item of
+    an argument list; ``recursion_core.daemon.check_operator_linger``; ``pwd.getpwuid``
+    where ``pwd`` imports. What it does not see: a command given as one string,
+    ``os.system``, ``os.posix_spawn``, ``pwd.getpwnam`` and ``getpass``. The doctor's probes
+    call none of those today; a probe that starts to needs a guard here first.
+    """
+
+    import subprocess
+
+    import recursion_core.daemon as daemon_module
+
+    real_subprocess_run = subprocess.run
+    real_popen = subprocess.Popen
+
+    def refuse(name):
+        def call(*_args, **_kwargs):
+            asked.append(name)
+            raise AssertionError(f"{name} was called")
+        return call
+
+    def account_command(args, kwargs):
+        command = args[0] if args else kwargs.get("args", ())
+        if isinstance(command, (list, tuple)) and command:
+            name = os.path.basename(str(command[0]))
+            if name in ("loginctl", "systemctl"):
+                return name
+        return None
+
+    def guarded(*args, **kwargs):
+        name = account_command(args, kwargs)
+        if name is not None:
+            return refuse(name)()
+        return real_subprocess_run(*args, **kwargs)
+
+    class GuardedPopen(real_popen):
+        def __init__(self, *args, **kwargs):
+            name = account_command(args, kwargs)
+            if name is not None:
+                refuse(name)()
+            super().__init__(*args, **kwargs)
+
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch("subprocess.run", guarded))
+        stack.enter_context(mock.patch("subprocess.Popen", GuardedPopen))
+        stack.enter_context(mock.patch.object(daemon_module, "check_operator_linger", refuse("check_operator_linger")))
+        try:
+            import pwd
+        except ImportError:
+            pwd = None
+        if pwd is not None:
+            stack.enter_context(mock.patch.object(pwd, "getpwuid", refuse("pwd.getpwuid")))
+        yield asked
 
 
 class DoctorReportTests(unittest.TestCase):
@@ -260,15 +326,26 @@ class DoctorReportTests(unittest.TestCase):
                         handle.write(_CANARY)
             runtime = os.path.join(home, "run")
             os.makedirs(runtime, 0o700)
+            scratch = os.path.join(home, "tmp")
+            os.makedirs(scratch, 0o700)
+            empty_path = os.path.join(home, "bin")  # no engine binary is found, so none is run
+            os.makedirs(empty_path, 0o700)
             env = {
                 "HOME": home,
+                "XDG_CONFIG_HOME": os.path.join(home, ".config"),
                 "XDG_STATE_HOME": os.path.join(home, ".local", "state"),
                 "XDG_RUNTIME_DIR": runtime,
-                "PATH": os.environ.get("PATH", ""),
+                "PATH": empty_path,
+                "TMPDIR": scratch,
             }
             before = len(_OPENED)
-            with mock.patch.dict(os.environ, env, clear=False):
-                report = doctor.run(None)
+            asked = []
+            # The root is the home this test made: the unit, linger and user-manager
+            # probes read it and do not ask this account.
+            with mock.patch.dict(os.environ, env, clear=False), \
+                    mock.patch.object(tempfile, "tempdir", scratch), account_untouched(asked):
+                report = doctor.run(None, root=home)
+            self.assertEqual(asked, [])
             for raw in _OPENED[before:]:
                 if isinstance(raw, int):
                     # A file descriptor names no path: the deny check refuses it by its type.

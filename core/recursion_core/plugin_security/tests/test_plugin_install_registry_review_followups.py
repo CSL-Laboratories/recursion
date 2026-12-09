@@ -7,18 +7,24 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import hashlib
 import io
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
 import urllib.parse
 
+from recursion_core.plugin_security.tests.support import Key, needs_crypto
 from recursion_core.plugin_security.tests.test_plugin_cli_install import LINUX, LINUX_ONLY
 from recursion_core.plugin_security.tests.test_plugin_install_from_registry import RegistryCase
+from recursion_core.plugin_security.tests.test_plugin_install_quarantine import NEXT_SOURCE, _asking, _QuarantineCase
 
 _PLUGIN = "fixture.unsigned"
 _COMMIT = "a" * 40
@@ -310,6 +316,216 @@ class WithdrawnAdviceTests(unittest.TestCase):
         withdrawn = _release("1.1.0", "withdrawn")
         text = _words([_release("1.0.0", "withdrawn"), withdrawn], withdrawn)
         self.assertIn("none can be taken in its place", text)
+
+
+# A git step that writes far past any figure, then stays alive: read to its end, it would be held whole.
+_FLOOD = ("import os, sys, time\n"
+          "fd = 1 if sys.argv[1] == 'out' else 2\n"
+          "chunk = b'x' * 65536\n"
+          "for _ in range(512):\n"
+          "    os.write(fd, chunk)\n"
+          "time.sleep(60)\n")
+# Seconds a bounded read may take to end such a step; the patched step limit is well past it.
+_PROMPT = 4
+_STEP_LIMIT = 9
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class BoundedGitOutputTests(unittest.TestCase):
+    """A git step's output and error text are read as they come and the step is ended at its figure."""
+
+    def setUp(self):
+        from recursion_core.plugin_security import git_source
+
+        self.git_source = git_source
+        self.scratch = git_source._make_scratch()
+        self.addCleanup(git_source._remove_tree, self.scratch)
+        self.started = []
+        real = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            self.started.append(real(*args, **kwargs))
+            return self.started[-1]
+
+        for patch in (mock.patch.object(git_source.subprocess, "Popen", side_effect=spawn),
+                      mock.patch.object(git_source, "_STEP_SECONDS", _STEP_LIMIT)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_step(self, code, *args, limit=4096, over="registry_too_large"):
+        began = time.monotonic()
+        with self.assertRaises(self.git_source.SourceRefused) as caught:
+            self.git_source._run([sys.executable, "-c", code, *args], self.scratch, limit=limit, over=over)
+        return caught.exception.code, time.monotonic() - began
+
+    def assert_ended(self):
+        (proc,) = self.started
+        self.assertIsNotNone(proc.returncode, "the step was left running")
+        self.assertTrue(proc.stdout.closed and proc.stderr.closed)
+
+    def test_an_output_past_its_figure_ends_the_step_at_the_figure_and_names_the_figure(self):
+        code, took = self.run_step(_FLOOD, "out")
+        self.assertEqual("registry_too_large", code)
+        self.assertLess(took, _PROMPT, "the output was read past its figure, to the step's end")
+        self.assert_ended()
+
+    def test_an_error_text_past_its_figure_ends_the_step_at_once(self):
+        code, took = self.run_step(_FLOOD, "err")
+        self.assertEqual("source_unavailable", code)
+        self.assertLess(took, _PROMPT, "the error text was read past its figure, to the step's end")
+        self.assert_ended()
+
+    def test_no_more_than_one_byte_past_the_figure_is_held(self):
+        taken = []
+        real_read = os.read
+
+        def read(fd, size):
+            data = real_read(fd, size)
+            taken.append(len(data))
+            return data
+
+        with mock.patch.object(self.git_source.os, "read", side_effect=read):
+            code, _took = self.run_step(_FLOOD, "out", limit=100000)
+        self.assertEqual("registry_too_large", code)
+        self.assertLessEqual(sum(taken), 100001)
+
+    def test_a_step_within_its_figures_gives_its_whole_output(self):
+        out = self.git_source._run([sys.executable, "-c", "import sys; sys.stdout.write('y' * 5000)"],
+                                   self.scratch, limit=5000)
+        self.assertEqual(b"y" * 5000, out)
+
+    def test_a_step_that_fails_within_its_figures_is_source_unavailable(self):
+        code, _took = self.run_step("import sys; sys.stderr.write('no'); sys.exit(3)")
+        self.assertEqual("source_unavailable", code)
+        self.assert_ended()
+
+
+def _bare_repository(root: Path, commits) -> tuple[Path, list]:
+    """A local bare repository whose default branch holds ``commits`` (each a dict of name to bytes), in turn."""
+    work, bare = root / "work", root / "registry.git"
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.invalid", "LC_ALL": "C"}
+
+    def git(*args, cwd=work):
+        return subprocess.run(["/usr/bin/git", *args], cwd=cwd, env=env, check=True, capture_output=True).stdout
+
+    work.mkdir()
+    git("init", "-q", "-b", "main")
+    ids = []
+    for number, files in enumerate(commits):
+        for name, data in files.items():
+            target = work / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        git("add", "-A")
+        git("commit", "-q", "-m", f"commit {number}")
+        ids.append(git("rev-parse", "HEAD").decode("ascii").strip())
+    git("clone", "-q", "--bare", str(work), str(bare), cwd=root)
+    return bare, ids
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class FetchSizeTests(unittest.TestCase):
+    """A fetch is measured in the source before it starts, and one over its figure brings nothing."""
+
+    def setUp(self):
+        from recursion_core.plugin_security import git_source
+
+        self.git_source = git_source
+        holder = tempfile.TemporaryDirectory(prefix="rc-fetch-size-")
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.big = os.urandom(3 * 1024 * 1024)  # random, so the source stores all of it
+
+    def fetches(self):
+        """Patch ``_git`` to note each git step; return the list of their argument lists."""
+        seen = []
+        real = self.git_source._git
+
+        def noting(scratch, *args, **kwargs):
+            seen.append(args)
+            return real(scratch, *args, **kwargs)
+
+        patch = mock.patch.object(self.git_source, "_git", side_effect=noting)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return seen
+
+    def test_a_registry_commit_over_the_fetch_figure_is_refused_before_any_fetch(self):
+        bare, (commit,) = _bare_repository(self.root, [{"registry/big.bin": self.big}])
+        seen = self.fetches()
+        with mock.patch.object(self.git_source, "_MAX_FETCH_BYTES", 1024 * 1024):
+            with self.assertRaises(self.git_source.SourceRefused) as caught:
+                with self.git_source.registry_checkout(str(bare), commit):
+                    self.fail("a tree was written")
+        self.assertEqual("registry_too_large", caught.exception.code)
+        self.assertEqual([], [args for args in seen if "fetch" in args])
+
+    def test_a_published_ref_that_brings_more_than_the_figure_is_refused_before_its_fetch(self):
+        bare, (small, _later) = _bare_repository(self.root, [{"registry/a.txt": b"a\n"},
+                                                             {"registry/big.bin": self.big}])
+        seen = self.fetches()
+        with mock.patch.object(self.git_source, "_MAX_FETCH_BYTES", 1024 * 1024):
+            with self.assertRaises(self.git_source.SourceRefused) as caught:
+                with self.git_source.registry_checkout(str(bare), small):
+                    self.fail("a tree was written")
+        self.assertEqual("registry_too_large", caught.exception.code)
+        self.assertEqual(1, len([args for args in seen if "fetch" in args]), "only the commit itself was fetched")
+
+    def test_a_plugin_source_over_the_fetch_figure_is_refused_before_any_fetch(self):
+        bare, (commit,) = _bare_repository(self.root, [{"plugin.py": b"X = 1\n", "big.bin": self.big}])
+        seen = self.fetches()
+        with mock.patch.object(self.git_source, "_MAX_FETCH_BYTES", 1024 * 1024):
+            with self.assertRaises(self.git_source.SourceRefused) as caught:
+                self.git_source.fetch_plugin_source(str(bare), commit, "plugin.py",
+                                                    expected_sha256=hashlib.sha256(b"X = 1\n").hexdigest())
+        self.assertEqual("source_unavailable", caught.exception.code)
+        self.assertEqual([], [args for args in seen if "fetch" in args])
+
+    def test_a_registry_within_the_figure_is_still_written(self):
+        bare, (_small, later) = _bare_repository(self.root, [{"registry/a.txt": b"a\n"},
+                                                             {"registry/big.bin": self.big}])
+        with self.git_source.registry_checkout(str(bare), later) as tree:
+            self.assertEqual(self.big, (tree / "registry" / "big.bin").read_bytes())
+
+
+@unittest.skipUnless(LINUX, LINUX_ONLY)
+class HeldWithdrawnWordsTests(_QuarantineCase):
+    """A withdrawn update that asks for more is held: its words never say it was installed."""
+
+    @needs_crypto
+    def test_a_held_withdrawn_update_is_said_not_installed_and_the_running_release_live(self):
+        signer = Key()
+        self.signed_install(signer)
+        self.release("more", key=signer, signature="real", source=NEXT_SOURCE,
+                     manifest=_asking(signer.public), version="1.1.0",
+                     release_over={"status": "withdrawn", "status_reason": "A made-up reason to withdraw."})
+        seen = []
+        result = self.install(version="1.1.0", report_kept=seen.append)
+        self.assertEqual("quarantined", result.get("result"), result)
+        words = result["withdrawn"]
+        self.assertNotIn("It is installed", words)
+        self.assertIn("it was not installed", words)
+        self.assertIn("held in quarantine and the running release stays live", words)
+        self.assertIn("was not installed", result["next"])
+        self.assertIn("running release stays live", result["next"])
+        self.assertEqual(words, seen[-1], "the person is not told the release was held")
+        self.assertEqual("1.0.0", self.listed()["plugins"][0]["version"])
+
+    def test_the_held_words_keep_the_reason_and_the_replacement(self):
+        withdrawn = _release("1.1.0", "withdrawn")
+        from recursion_core.plugin_security.install import _Road, _withdrawn_words
+
+        road = _Road("1.1.0", None, "plain", "/r/folder", Path("/nowhere/config"), None, None)
+        text = _withdrawn_words(withdrawn, types.SimpleNamespace(checked=[_release("1.0.0", "active"), withdrawn]),
+                                road, installed=False, held=True)
+        self.assertTrue(text.startswith("WITHDRAWN: the release 1.1.0 of fixture.one"), text)
+        self.assertIn("who give this reason: A made-up reason. It went on because you named it by its version, "
+                      "but it was not installed", text)
+        self.assertIn("that is not withdrawn is 1.0.0; to install it run:", text)
+        self.assertNotIn("It is installed", text)
+        self.assertNotIn("Nothing was installed", text)
 
 
 if __name__ == "__main__":

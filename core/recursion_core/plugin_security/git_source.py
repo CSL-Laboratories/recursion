@@ -16,6 +16,12 @@ What this refuses, before any byte is returned for the profile:
 - for a registry: a symbolic link or a submodule anywhere in the tree
 
 The scratch directory is mode 0700 and is removed on success and on failure.
+Every git step is read as it runs, to at most its figure: a step whose output
+passes its figure, or whose error text passes ``_MAX_STDERR``, is ended there
+(its process group is killed) and refused, so no output is held past a figure.
+Before each fetch the objects it would bring are measured in the source with
+``git rev-list --disk-usage``, and a fetch over ``_MAX_FETCH_BYTES`` is refused
+before any object is copied.
 Nothing in the fetched tree is executed. The file bytes are the git object,
 read with ``git cat-file``. The work tree is not checked out, so a filter or
 a hook in the tree has nothing to run. The scratch repository's HEAD is the
@@ -39,10 +45,12 @@ from pathlib import Path
 import posixpath
 import re
 import secrets
+import selectors
 import shlex
 import signal
 import stat
 import subprocess
+import time
 import urllib.parse
 
 __all__ = ["SourceRefused", "fetch_plugin_source", "registry_address", "registry_checkout"]
@@ -66,6 +74,11 @@ _INSTALL_SCRIPT_NAMES = frozenset({
 _MAX_BLOB = 8 * 1024 * 1024
 _MAX_LISTING = 2 * 1024 * 1024
 _MAX_STDERR = 64 * 1024
+# The most bytes, as the source stores them, one fetch may bring into the scratch repository (the commit and
+# its history, or a published ref beyond it). Measured in the source before the fetch starts.
+_MAX_FETCH_BYTES = 1024 * 1024 * 1024
+# Bytes taken from a git step's pipe at one read.
+_READ_CHUNK = 64 * 1024
 # Seconds one git step may take before it is ended and the fetch is refused.
 _STEP_SECONDS = 30
 # Seconds to wait for an ended git step to go.
@@ -219,11 +232,29 @@ def _require_published(scratch: Path, source: str, commit: str) -> None:
     for position, ref in enumerate(_PUBLISHED_REFS):
         target = f"refs/published/{position}"
         specs.append(f"+{ref}:{target}/*" if ref.endswith("/*") else f"+{ref}:{target}")
+    # A published ref brings what the commit does not already hold: measured before that fetch as well.
+    globs = [f"--glob={ref}" for ref in _PUBLISHED_REFS if ref.endswith("/*")]
+    names = [ref for ref in _PUBLISHED_REFS if not ref.endswith("/*")]
+    _require_fetch_size(scratch, source, [*names, f"^{commit}"], "registry_too_large", globs)
     _git(scratch, "fetch", "--upload-pack", _upload(scratch), "--no-tags", "--no-recurse-submodules", "--",
          source, *specs)
     holding = _git(scratch, "for-each-ref", "--contains", commit, "--format=%(refname)", "refs/published/")
     if not holding.strip():
         raise SourceRefused("registry_commit_not_published")
+
+
+def _require_fetch_size(scratch: Path, source: str, revisions: list, over: str, globs: list = ()) -> None:
+    """Refuse ``over`` when the objects ``revisions`` reach in the bare ``source`` pass ``_MAX_FETCH_BYTES``.
+
+    ``revisions`` are full commit ids (``^`` marks one left out) and fixed ref names, never a person's text;
+    ``globs`` are ``--glob=`` options for ref patterns. A source that cannot answer refuses
+    ``source_unavailable``, as the fetch itself would."""
+    used = _git(scratch, "--git-dir", source, "rev-list", "--objects", "--disk-usage", *globs,
+                "--end-of-options", *revisions, limit=64)
+    if not used.strip().isdigit():
+        raise SourceRefused("source_unavailable")
+    if int(used) > _MAX_FETCH_BYTES:
+        raise SourceRefused(over)
 
 
 def _upload(scratch: Path) -> str:
@@ -328,25 +359,66 @@ def _run(args: list[str], scratch: Path, *, cwd: Path | None = None, limit: int 
     except OSError:
         raise SourceRefused("source_unavailable") from None
     try:
-        out, err = proc.communicate(timeout=_STEP_SECONDS)
-    except (subprocess.TimeoutExpired, OSError):
+        out = _read_step(proc, limit, over)
+    except OSError:  # a pipe that failed while it was read
         _kill(proc)
         raise SourceRefused("source_unavailable") from None
-    if proc.returncode == 0 and len(out) > limit:
-        # An output over its figure: ``over`` names it (a registry says it is too large, not unreachable).
-        raise SourceRefused(over)
-    if proc.returncode != 0 or len(err) > _MAX_STDERR:
+    except BaseException:
+        _kill(proc)
+        raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            stream.close()
+    if proc.returncode != 0:
         raise SourceRefused("source_unavailable")
     return out
 
 
+def _read_step(proc: subprocess.Popen, limit: int, over: str) -> bytes:
+    """The step's output, read as it comes: at most ``limit`` bytes of it and ``_MAX_STDERR`` of its error text.
+
+    One byte past a figure refuses at once (``over`` for the output: a registry says it is too large, not
+    unreachable; ``source_unavailable`` for the error text), and so does a step still running after
+    ``_STEP_SECONDS``. The caller ends the step on any refusal. Nothing past a figure is ever held."""
+    deadline = time.monotonic() + _STEP_SECONDS
+    figures = {proc.stdout.fileno(): limit, proc.stderr.fileno(): _MAX_STDERR}
+    held = {fd: bytearray() for fd in figures}
+    with selectors.DefaultSelector() as watch:
+        for fd in figures:
+            watch.register(fd, selectors.EVENT_READ)
+        while watch.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise SourceRefused("source_unavailable")
+            for key, _events in watch.select(left):
+                # Never more than one byte past the figure: that byte is what proves the step went over.
+                chunk = os.read(key.fd, min(_READ_CHUNK, figures[key.fd] + 1 - len(held[key.fd])))
+                if not chunk:
+                    watch.unregister(key.fd)
+                    continue
+                held[key.fd] += chunk
+                if len(held[key.fd]) > figures[key.fd]:
+                    raise SourceRefused(over if key.fd == proc.stdout.fileno() else "source_unavailable")
+    try:
+        proc.wait(timeout=max(deadline - time.monotonic(), 0))
+    except subprocess.TimeoutExpired:
+        raise SourceRefused("source_unavailable") from None
+    return bytes(held[proc.stdout.fileno()])
+
+
 def _kill(proc: subprocess.Popen) -> None:
+    """End the step's process group and close its pipes; its output is not read any further."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except OSError:
         pass
+    for stream in (proc.stdout, proc.stderr):
+        try:
+            stream.close()
+        except OSError:
+            pass
     try:
-        proc.communicate(timeout=_END_WAIT_SECONDS)
+        proc.wait(timeout=_END_WAIT_SECONDS)
     except (subprocess.TimeoutExpired, OSError):
         pass
 
@@ -368,6 +440,7 @@ def _pin(scratch: Path, source: str, commit: str, *, over: str = "source_unavail
     bare_text = _git(scratch, "--git-dir", source, "rev-parse", "--is-bare-repository")
     if bare_text != b"true\n":
         raise SourceRefused("source_not_local")
+    _require_fetch_size(scratch, source, [commit], over)
     _git(scratch, "fetch", "--upload-pack", _upload(scratch), "--no-tags", "--no-recurse-submodules", "--",
          source, commit)
     fetched = _git(scratch, "rev-parse", "--verify", "FETCH_HEAD")

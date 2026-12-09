@@ -816,10 +816,16 @@ class GitPathOSErrorTests(unittest.TestCase):
         return self.gs.fetch_plugin_source(
             str(self.bare), "a" * 40, "plugin.py", expected_sha256="0" * 64)
 
-    def child(self, *outcomes):
-        """A stand-in for the git child whose ``communicate`` gives ``outcomes`` in turn."""
+    def child(self, *, readable=False):
+        """A stand-in for the git child with real pipes, read as ``git_source`` reads a step; ``readable`` puts
+        one byte in its output pipe, so a read is made at once."""
         proc = unittest.mock.Mock(pid=object(), returncode=None)
-        proc.communicate.side_effect = list(outcomes)
+        for name in ("stdout", "stderr"):
+            read_end, write_end = os.pipe()
+            setattr(proc, name, os.fdopen(read_end, "rb", buffering=0))
+            self.addCleanup(os.close, write_end)
+            if readable and name == "stdout":
+                os.write(write_end, b"x")
         return proc
 
     def no_group_signal(self, **kwargs):
@@ -859,9 +865,10 @@ class GitPathOSErrorTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.parent), [])
 
     def test_a_pipe_error_from_the_git_child_refuses_typed(self):
-        proc = self.child(OSError(errno.EIO, "Input/output error"), OSError(errno.EIO, "Input/output error"))
+        proc = self.child(readable=True)
         killpg = self.no_group_signal()
-        with patch.object(self.gs.subprocess, "Popen", return_value=proc):
+        with patch.object(self.gs.subprocess, "Popen", return_value=proc), \
+                patch.object(self.gs.os, "read", side_effect=OSError(errno.EIO, "Input/output error")):
             with self.assertRaises(self.gs.SourceRefused) as caught:
                 self.fetch()
         self.assertEqual(caught.exception.code, "source_unavailable")
@@ -869,9 +876,9 @@ class GitPathOSErrorTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.parent), [])
 
     def test_a_group_kill_that_fails_after_a_timeout_refuses_typed(self):
-        proc = self.child(subprocess.TimeoutExpired("git", 30), (b"", b""))
+        proc = self.child()
         killpg = self.no_group_signal(side_effect=OSError(errno.EIO, "Input/output error"))
-        with patch.object(self.gs.subprocess, "Popen", return_value=proc):
+        with patch.object(self.gs.subprocess, "Popen", return_value=proc), patch.object(self.gs, "_STEP_SECONDS", 0.2):
             with self.assertRaises(self.gs.SourceRefused) as caught:
                 self.fetch()
         self.assertEqual(caught.exception.code, "source_unavailable")

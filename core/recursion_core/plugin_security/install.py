@@ -366,9 +366,10 @@ def install_plugin(config: os.PathLike | str, registry_root: os.PathLike | str, 
         raise InstallRefused("plugin_not_in_registry")
     if version is not None and type(version) is not str:
         raise InstallRefused("release_not_in_registry")
-    chosen, said, not_needed = _installable(_select(report, plugin_id, version), report, _Road(
-        version, allow_withdrawn, registry_kind, os.fspath(registry_root) if registry_name is None else registry_name,
-        config_path, state, git_repository))
+    road = _Road(version, allow_withdrawn, registry_kind,
+                 os.fspath(registry_root) if registry_name is None else registry_name, config_path, state,
+                 git_repository)
+    chosen, said, not_needed = _installable(_select(report, plugin_id, version), report, road)
     told = said if said is not None else not_needed
     if told is not None and report_kept is not None:
         # Said before anything is fetched or written, in words that cannot be missed.
@@ -390,6 +391,12 @@ def install_plugin(config: os.PathLike | str, registry_root: os.PathLike | str, 
     finally:
         os.close(fd)
     if said is not None:
+        if result.get("result") == "quarantined":
+            # Held, not installed: the running release stays live, so the words say that, as the held result's
+            # next step does, and the person is told at once (the words said before the install could not know).
+            said = _withdrawn_words(chosen, report, road, installed=False, held=True)
+            if report_kept is not None:
+                report_kept(said)
         # A withdrawn release went on: the result says so, installed or held, and how it was let through.
         result.update(status=chosen.status, status_reason=chosen.status_reason, withdrawn=said,
                       withdrawn_by=("allow_withdrawn" if allow_withdrawn is not None else "named_version"))
@@ -864,8 +871,11 @@ def _install_command(road: _Road, plugin_id: str, version: str | None, allow: st
     return printable(_command(road.config, *words))
 
 
-def _withdrawn_words(chosen, report, road: _Road, *, installed: bool) -> str:
-    """That the release is withdrawn, by whom and why, what is newer, and what the person can do next."""
+def _withdrawn_words(chosen, report, road: _Road, *, installed: bool, held: bool = False) -> str:
+    """That the release is withdrawn, by whom and why, what is newer, and what the person can do next.
+
+    ``held``: the release went on but asks for more than the running release, so ``_hold`` kept it in
+    quarantine; the words say it was not installed and that the running release stays live."""
     from .registry_source import _reason_sentence, printable
 
     plugin_id, version = printable(chosen.plugin_id), printable(chosen.version)
@@ -880,9 +890,12 @@ def _withdrawn_words(chosen, report, road: _Road, *, installed: bool) -> str:
                    f"to install it run: {_install_command(road, chosen.plugin_id, newest.version, release=newest)}")
     head = (f"WITHDRAWN: the release {version} of {plugin_id} was withdrawn by the keepers of the registry "
             f"{printable(road.registry)}, who give this reason: {reason}")
+    how = ("you allowed it for this one install with --allow-withdrawn" if road.allow_withdrawn is not None
+           else "you named it by its version")
+    if held:
+        return (f"{head} It went on because {how}, but it was not installed: it asks for more than the running "
+                f"release, so it is held in quarantine and the running release stays live. {instead}")
     if installed:
-        how = ("you allowed it for this one install with --allow-withdrawn" if road.allow_withdrawn is not None
-               else "you named it by its version")
         return f"{head} It is installed because {how}. {instead}"
     # Each printed command ends its line: nothing follows it, so it can be copied as printed.
     return (f"{head} Nothing was installed. {instead}\nTo install {version} anyway, at your own risk and for "

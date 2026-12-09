@@ -288,7 +288,7 @@ class SocketAttackTest(ComposedBase):
                                stdout=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (hog.kill(), hog.wait()))
         self.assertEqual(hog.stdout.readline().strip(), 'held')
-        # Every ordinary slot is really held (the hog got in before anything called it an engine).
+        # Every connection of the hog is taken in (before anything called it an engine); none holds a slot.
         self.assertTrue(wait_for(lambda: composed.server.accepted == accepted + MAX_CONNECTIONS, 10))
         engine_pids = {hog.pid}
         real = adapter.peer_is_engine
@@ -296,10 +296,9 @@ class SocketAttackTest(ComposedBase):
         with mock.patch.object(adapter, 'peer_is_engine', side_effect=lambda pid: pid in engine_pids or real(pid)):
             time.sleep(0.3)
             receipt = SocketAPI(composed.server.path, timeout_s=10).call('run.stop', {'run_id': run_id})
-            # Anything but Stop on a reserved connection is "busy, not delivered", as over the cap before.
+            # The hog's connections send nothing, so they hold no slot: a run.list is served too.
             listed = SocketAPI(composed.server.path, timeout_s=10).call('run.list')
-            self.assertEqual((listed['code'], listed.get('delivered'), listed.get('detail')),
-                             ('control_api_unavailable', False, 'busy'), listed)
+            self.assertEqual(listed['code'], 'ok', listed)
             again = SocketAPI(composed.server.path, timeout_s=10).call('run.stop', {'run_id': run_id})
         self.assertNotEqual(receipt.get('detail'), 'busy', receipt)
         self.assertEqual(receipt['code'], 'stopped', receipt)

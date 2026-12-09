@@ -1,0 +1,68 @@
+"""CSL-969: the structure scan of ``test_shown_address`` takes a local that holds only shown forms for clean.
+
+A local named for an address (``shown_url``) and bound in its function only to ``shown_address(...)``, a constant,
+another such local, or a choice between those shows no address. Every other binding of such a name stays raw.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+from recursion_core.shown_address.tests import test_shown_address as structure
+
+
+class CleanLocalTests(unittest.TestCase):
+    def test_a_local_that_holds_only_shown_forms_is_not_a_raw_address(self) -> None:
+        cleaned = {
+            "the shown form": "def f(url):\n    shown_url = shown_address(url)\n    raise ValueError(shown_url)\n",
+            "a choice": ("def f(base_url):\n    safe_endpoint = shown_address(base_url) if base_url else ''\n"
+                         "    log.warning(f'at {safe_endpoint}')\n"),
+            "passed on": ("def f(url):\n    shown_url = shown_address(url)\n    note_url = shown_url\n"
+                          "    raise E(note_url)\n"),
+            "set twice": ("def f(proxy, x):\n    shown_proxy = ''\n    if x:\n"
+                          "        shown_proxy = shown_address(proxy)\n    return {'proxy': shown_proxy}\n"),
+            "annotated": "def f(url):\n    shown_url: str = shown_address(url)\n    print(shown_url)\n",
+            "a walrus": "def f(url):\n    if (shown_url := shown_address(url)):\n        raise E(shown_url)\n",
+            "in a method": ("class C:\n    def m(self, origin):\n        shown_origin = shown_address(origin)\n"
+                            "        raise E(f'{shown_origin!r}')\n"),
+        }
+        for kind, source in cleaned.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(structure.scan_source(source, "x.py"), [], source)
+
+    def test_a_name_the_scan_cannot_prove_clean_is_still_seen(self) -> None:
+        still = {
+            "a parameter given a new value": "def f(url):\n    url = shown_address(url)\n    raise E(url)\n",
+            "also the raw value": ("def f(url, x):\n    shown_url = shown_address(url)\n    if x:\n"
+                                   "        shown_url = url\n    raise E(shown_url)\n"),
+            "a call result": "def f(base_url):\n    conn_url = open_at(base_url)\n    raise E(conn_url)\n",
+            "a with target": "def f(base_url):\n    with open_at(base_url) as conn_url:\n        print(conn_url)\n",
+            "a loop target": "def f(urls):\n    for shown_url in map(shown_address, urls):\n        print(shown_url)\n",
+            "an added part": ("def f(url):\n    shown_url = shown_address(url)\n    shown_url += url\n"
+                              "    raise E(shown_url)\n"),
+            "a joined part": "def f(url):\n    shown_url = shown_address(url) + url\n    raise E(shown_url)\n",
+            "a tuple target": "def f(url):\n    shown_url, other = shown_address(url), url\n    raise E(shown_url)\n",
+            "a global": "def f(v):\n    global proxy_url\n    proxy_url = shown_address(v)\n    raise E(proxy_url)\n",
+            "a nonlocal": ("def g():\n    proxy_url = ''\n    def f(v):\n        nonlocal proxy_url\n"
+                           "        proxy_url = shown_address(v)\n        raise E(proxy_url)\n    return f\n"),
+            "an import": ("def f():\n    from cfg import base_url\n    base_url = shown_address(base_url)\n"
+                          "    raise E(base_url)\n"),
+            "an except name": ("def f(v):\n    try:\n        g(v)\n    except ValueError as url_error:\n"
+                               "        raise E(url_error)\n"),
+            "a module name": "shown_url = shown_address(X)\nprint(shown_url)\n",
+            "a class name": "class C:\n    shown_url = shown_address(X)\n    print(shown_url)\n",
+            "a nested def": "def f(v):\n    def base_url():\n        return v\n    raise E(base_url)\n",
+            "a lambda parameter": ("def f(url):\n    shown_url = shown_address(url)\n"
+                                   "    return lambda shown_url: print(shown_url)\n"),
+            "an outer local": ("def f(url):\n    shown_url = shown_address(url)\n    def g():\n"
+                               "        raise E(shown_url)\n    return g\n"),
+            "a match capture": ("def f(v):\n    match v:\n        case {'u': shown_url}:\n"
+                                "            raise E(shown_url)\n    shown_url = shown_address(v)\n"),
+        }
+        for kind, source in still.items():
+            with self.subTest(kind=kind):
+                self.assertNotEqual(structure.scan_source(source, "x.py"), [], source)
+
+
+if __name__ == "__main__":
+    unittest.main()

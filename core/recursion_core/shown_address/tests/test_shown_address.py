@@ -316,8 +316,10 @@ def _word_key(node: ast.expr) -> bool:
             and address_word(node.value, constant_too=True))
 
 
-def raw_parts(node: ast.AST | None, tainted: frozenset[str] | set[str]) -> list[ast.AST]:
-    """The parts of ``node`` that are addresses not passed through ``shown_address``."""
+def raw_parts(node: ast.AST | None, tainted: frozenset[str] | set[str],
+              clean: frozenset[str] = frozenset()) -> list[ast.AST]:
+    """The parts of ``node`` that are addresses not passed through ``shown_address``. A name of ``clean`` holds
+    only shown forms (``_cleaned``): its address word does not make it one."""
 
     if node is None:
         return []
@@ -332,27 +334,27 @@ def raw_parts(node: ast.AST | None, tainted: frozenset[str] | set[str]) -> list[
         args = [*node.args, *(keyword.value for keyword in node.keywords)]
         found: list[ast.AST] = []
         if isinstance(node.func, ast.Name) and name in _TEXT_OF:
-            found = [part for arg in args for part in raw_parts(arg, tainted)]
+            found = [part for arg in args for part in raw_parts(arg, tainted, clean)]
         elif isinstance(node.func, ast.Attribute):
-            found = raw_parts(node.func.value, tainted)  # a method of the value itself
+            found = raw_parts(node.func.value, tainted, clean)  # a method of the value itself
             if name in _TEXT_METHODS:
-                found += [part for arg in args for part in raw_parts(arg, tainted)]
+                found += [part for arg in args for part in raw_parts(arg, tainted, clean)]
         return found
     if isinstance(node, ast.Compare) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
         return []  # a truth value shows nothing of the text
     if isinstance(node, ast.IfExp):
-        return raw_parts(node.body, tainted) + raw_parts(node.orelse, tainted)
+        return raw_parts(node.body, tainted, clean) + raw_parts(node.orelse, tainted, clean)
     if isinstance(node, ast.Name):
-        return [node] if node.id in tainted or address_word(node.id) else []
+        return [node] if node.id in tainted or (address_word(node.id) and node.id not in clean) else []
     if isinstance(node, ast.Attribute):
-        return [node] if address_word(node.attr) else raw_parts(node.value, tainted)
+        return [node] if address_word(node.attr) else raw_parts(node.value, tainted, clean)
     if isinstance(node, ast.Subscript) and _word_key(node.slice):
         return [node]
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
         return []
     found = []
     for child in ast.iter_child_nodes(node):
-        found += raw_parts(child, tainted)
+        found += raw_parts(child, tainted, clean)
     return found
 
 
@@ -388,7 +390,7 @@ def _target_names(target: ast.AST) -> list[str]:
     return []
 
 
-def _tainted(nodes: list[ast.AST]) -> set[str]:
+def _tainted(nodes: list[ast.AST], clean: frozenset[str] = frozenset()) -> set[str]:
     pairs: list[tuple[list[str], ast.AST | None]] = []
     for node in nodes:
         if isinstance(node, ast.Assign):
@@ -407,11 +409,76 @@ def _tainted(nodes: list[ast.AST]) -> set[str]:
                     pairs.append(([handler.name], ast.Name(id="url")))
     tainted: set[str] = set()
     for _ in range(len(pairs) + 1):
-        grown = {name for names, value in pairs if raw_parts(value, tainted) for name in names}
+        grown = {name for names, value in pairs if raw_parts(value, tainted, clean) for name in names}
         if grown <= tainted:
             break
         tainted |= grown
     return tainted
+
+
+_UNPROVEN = object()  # a binding whose value the scan cannot tie to one name (a tuple target, say)
+
+
+def _params(args: ast.arguments) -> set[str]:
+    named = [*args.posonlyargs, *args.args, *args.kwonlyargs, *(a for a in (args.vararg, args.kwarg) if a is not None)]
+    return {a.arg for a in named}
+
+
+def _sanitized(value: ast.AST, clean: frozenset[str] | set[str]) -> bool:
+    """True when ``value`` holds a shown form or no text: a ``shown_address(...)`` call, a constant, a name already
+    taken as clean, or a choice between such values."""
+
+    if isinstance(value, ast.Call):
+        return _call_name(value.func) == _SHOWN
+    if isinstance(value, ast.Constant):
+        return True
+    if isinstance(value, ast.Name):
+        return value.id in clean
+    if isinstance(value, ast.IfExp):
+        return _sanitized(value.body, clean) and _sanitized(value.orelse, clean)
+    return False
+
+
+def _cleaned(nodes: list[ast.AST], nested: list[ast.AST], params: set[str]) -> frozenset[str]:
+    """The names of one function that hold only shown forms (CSL-969): an address word bound in the function, only
+    by ``=``, an annotated ``=`` or ``:=`` to one name, each value ``_sanitized``; never a parameter, and bound no
+    other way (a loop, ``with``, ``+=``, an import, ``except``, ``global``, ``nonlocal``, a match capture, a def, a
+    lambda parameter). The scan does not follow the flow of statements, so a parameter given a shown form
+    (``url = shown_address(url)``) is still raw."""
+
+    barred = set(params) | {node.name for node in nested}
+    values: dict[str, list] = {}
+    for node in nodes:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                for name in _target_names(target):
+                    values.setdefault(name, []).append(node.value if isinstance(target, ast.Name) else _UNPROVEN)
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name):
+            values.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor, ast.comprehension)):
+            barred.update(_target_names(node.target))
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            barred.update(_target_names(node.optional_vars))
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            barred.update((alias.asname or alias.name).split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            barred.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            barred.update(node.names)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+            barred.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            barred.add(node.rest)
+        elif isinstance(node, ast.Lambda):  # its body is read with this scope, its parameters are not locals
+            barred.update(_params(node.args))
+    clean = {name for name in values if address_word(name) and name not in barred}
+    while True:
+        kept = {name for name in clean
+                if all(value is not _UNPROVEN and (value is None or _sanitized(value, clean))
+                       for value in values[name])}
+        if kept == clean:
+            return frozenset(clean)
+        clean = kept
 
 
 def _dataclass(node: ast.ClassDef) -> bool:
@@ -448,20 +515,21 @@ def _sinks(nodes: list[ast.AST]) -> list[tuple[ast.AST, str]]:
     return sinks
 
 
-def _sink_raw(node: ast.AST, tainted: set[str]) -> list[ast.AST]:
+def _sink_raw(node: ast.AST, tainted: set[str], clean: frozenset[str] = frozenset()) -> list[ast.AST]:
     if isinstance(node, ast.Raise):
         exc = node.exc
         if isinstance(exc, ast.Call):  # the words given to the exception made here
-            parts = [p for a in [*exc.args, *(k.value for k in exc.keywords)] for p in raw_parts(a, tainted)]
+            parts = [p for a in [*exc.args, *(k.value for k in exc.keywords)] for p in raw_parts(a, tainted, clean)]
         else:
-            parts = raw_parts(exc, tainted)
-        return parts + raw_parts(node.cause, tainted)
+            parts = raw_parts(exc, tainted, clean)
+        return parts + raw_parts(node.cause, tainted, clean)
     if isinstance(node, ast.Call):
-        return [p for a in [*node.args, *(k.value for k in node.keywords)] for p in raw_parts(a, tainted)]
+        return [p for a in [*node.args, *(k.value for k in node.keywords)] for p in raw_parts(a, tainted, clean)]
     if isinstance(node, ast.JoinedStr):
-        return [p for v in node.values if isinstance(v, ast.FormattedValue) for p in raw_parts(v.value, tainted)]
+        return [p for v in node.values if isinstance(v, ast.FormattedValue)
+                for p in raw_parts(v.value, tainted, clean)]
     if isinstance(node, ast.Dict):
-        return [p for v in node.values for p in raw_parts(v, tainted)]
+        return [p for v in node.values for p in raw_parts(v, tainted, clean)]
     return []
 
 
@@ -471,11 +539,12 @@ def scan_source(source: str, path: str) -> list[tuple[str, str, int, str]]:
     findings: set[tuple[str, str, int, str]] = set()
     tree = ast.parse(source, filename=path)
 
-    def scope(body: list[ast.stmt], qual: str, klass: ast.ClassDef | None) -> None:
+    def scope(body: list[ast.stmt], qual: str, klass: ast.ClassDef | None, params: set[str] | None = None) -> None:
         nodes, nested = _scope_nodes(body)
-        tainted = _tainted(nodes)
+        clean = frozenset() if params is None else _cleaned(nodes, nested, params)  # functions only
+        tainted = _tainted(nodes, clean)
         for node, kind in _sinks(nodes):
-            for part in _sink_raw(node, tainted):
+            for part in _sink_raw(node, tainted, clean):
                 findings.add((path, qual, getattr(part, "lineno", node.lineno), f"{kind}: {ast.unparse(part)}"))
         if klass is not None and _dataclass(klass):
             has_repr = any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "__repr__"
@@ -486,7 +555,10 @@ def scan_source(source: str, path: str) -> list[tuple[str, str, int, str]]:
                     findings.add((path, qual, stmt.lineno, f"dataclass repr: {stmt.target.id}"))
         for node in nested:
             name = f"{qual}.{node.name}" if qual else node.name
-            scope(node.body, name, node if isinstance(node, ast.ClassDef) else None)
+            if isinstance(node, ast.ClassDef):
+                scope(node.body, name, node)
+            else:
+                scope(node.body, name, None, _params(node.args))
 
     scope(tree.body, "", None)
     return sorted(findings)

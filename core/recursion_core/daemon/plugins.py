@@ -80,6 +80,7 @@ from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, 
 from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
 from recursion_core.plugin_security.manifest import parse_manifest
 from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+from recursion_core.plugin_security import stores
 
 from .breaker import STORE_DIR
 from .gui import _snapshot
@@ -1061,9 +1062,33 @@ class PluginHost:
 
     def _revocation_store(self):
         path = private_dir(self._state / STORE_DIR) / REVOCATION_FILE
-        if not os.path.lexists(path):
-            create_revocation_store(str(path))
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            if self._store_was_made(path):
+                # A store existed here: a new empty file would drop every key it had revoked, and those
+                # plugins would load. PermissionError is not this case: it refuses as revocation_store_invalid.
+                log.error('revocation store %s is missing and a store existed; recursiond install creates it',
+                          path)
+                raise Refused('revocation_store_missing') from None
+            # A profile with no store yet (install.json by hand, or none): made as before, but atomically
+            # (temporary name, exclusive link, folder fsync), so a kill mid-create leaves no empty store.
+            log.warning('revocation store %s was missing: created empty', path)
+            stores.create_revocation_store(str(path))
         return str(path)
+
+    def _store_was_made(self, path):
+        """True when the profile shows a store existed: a side file the store left beside its path.
+        A look that fails counts as True, so a missing store is refused rather than made empty."""
+        for marker in (Path(str(path) + '-wal'), Path(str(path) + '-shm'), Path(str(path) + '-journal')):
+            try:
+                os.lstat(marker)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     def _compose_core(self, install, breaker):
         # The core draws every approval (4.2). No surface can show or decide one yet, so the

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -171,6 +172,7 @@ class OneTableOfKeyIdFieldsTests(unittest.TestCase):
 
 
 @POSIX
+@unittest.skipUnless(sys.platform == "linux", "PluginHost requires Linux")
 class AMalformedSignerRunsNoCodeTests(unittest.TestCase):
     """End to end through the daemon: the whole install file is refused and no plugin code runs."""
 

@@ -33,8 +33,9 @@ argument: by default the folder this daemon's own code was imported from.
   both rows, until the window has passed or the plugin is started again.
 * The daemon's own time on a message of the host (a slow core request, say) does not count against the call's
   deadline: the deadline moves on by that time, up to a bound of its own (plugin_host.call_daemon_time_max_s): past it
-  the call ends ``timed_out`` and says that row. And before a call is said to have timed out, a frame the host had
-  already written is read without waiting and taken, so a host that answered in time is never ended as timed out.
+  the call ends ``timed_out`` and says that row, also while a core request of the host is still running: the
+  request then goes on alone in a thread of its own and its answer is dropped (CSL-942). And before a call is said
+  to have timed out, a frame the host had already written is read without waiting and taken, so a host that answered in time is never ended as timed out.
 * A call whose own message the channel refuses (an argument name it does not take, say) is not sent: it fails with
   ``CallRefused`` (``call_invalid``), and the host is not touched. ``ended`` is said only of what the host's end
   does; an answer of the daemon's that the channel refuses (a core answer over the frame limit, say) reaches the
@@ -71,6 +72,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
+import functools
 import itertools
 import logging
 import math
@@ -163,6 +165,44 @@ ROWS = {'call_deadline_s': 'plugin_host.call_deadline_s', 'start_deadline_s': 'p
         'restarts_max': 'plugin_host.restarts_max', 'restarts_window_s': 'plugin_host.restarts_window_s'}
 # What a person reads when a call got no answer from its host, by the reason.
 _NO_ANSWER = {TIMED_OUT: 'did not answer the call by its deadline', ENDED: 'ended during the call'}
+
+
+def _daemon_time_words(most):
+    """What a call ended at its bound on the daemon's own time says (plugin_host.call_daemon_time_max_s)."""
+    return (f"the daemon's own time on this host's requests passed its bound of {most:g} s "
+            f"({ROWS['call_daemon_time_max_s']}); the call was not answered and may be sent again")
+
+
+def _within(work, seconds):
+    """``(True, work())`` when ``work`` returns within ``seconds``, else ``(False, None)``: then ``work`` goes on
+    alone in a daemon thread of its own, which ends when ``work`` returns, and what it returns is dropped. ``seconds``
+    None is no bound: ``work`` runs in this thread, as it always did. A bound already spent (0 or less) runs nothing.
+    What ``work`` raises in time is raised here. The wait is on the monotonic clock, and a wait longer than the
+    platform's longest is waited in slices of it."""
+    if seconds is None:
+        return True, work()
+    if seconds <= 0:
+        return False, None
+    end = time.monotonic() + seconds
+    box, done = {}, threading.Event()
+
+    def run():
+        try:
+            box['value'] = work()
+        except BaseException as exc:  # noqa: BLE001 - raised again in the caller's thread
+            box['error'] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name='recursion-host-core-request', daemon=True).start()
+    while not done.is_set():
+        left = end - time.monotonic()
+        if left <= 0:
+            return False, None
+        done.wait(min(left, _LONGEST_WAIT_S))
+    if 'error' in box:
+        raise box.pop('error')
+    return True, box.get('value')
 
 
 def _deadline(name, value):
@@ -887,6 +927,7 @@ class PluginHostUnits:
         core on the way."""
         daemon_time = 0.0
         most = self._call_daemon_time_max_s
+        bounded = most is not None and most != math.inf  # a bound no clock reaches is waited as none
         try:
             host.send_frame(frame, deadline)
             while True:
@@ -907,12 +948,17 @@ class PluginHostUnits:
                         host.refusals_dropped += 1
                     daemon_time += time.monotonic() - began
                     if most is not None and daemon_time > most:
-                        raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
-                                            f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "
-                                            'and may be sent again')
+                        raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
                     continue
                 began = time.monotonic()
-                reply = host.end.receive(received)
+                if kind == 'core' and bounded:
+                    # A core request runs within what is left of the bound on the daemon's time, not past it: the
+                    # core client takes bytes only, so no deadline can be handed down to it (CSL-942).
+                    answered, reply = _within(functools.partial(host.end.receive, received), most - daemon_time)
+                    if not answered:
+                        raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
+                else:  # no bound to hold, or no core request: answered in this thread, as always
+                    reply = host.end.receive(received)
                 reply = None if reply is None else _reply_frame(received, reply)
                 took = time.monotonic() - began
                 daemon_time += took
@@ -921,9 +967,7 @@ class PluginHostUnits:
                     # call's deadline moves on by it, so a host is never ended for the daemon's slowness.
                     deadline += took
                 if most is not None and daemon_time > most:
-                    raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
-                                        f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "
-                                        'and may be sent again')
+                    raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
                 if reply is not None:
                     host.send_frame(reply, deadline)
         except TimeoutError:

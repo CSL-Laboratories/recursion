@@ -597,5 +597,79 @@ class FilesystemErrorNotesTests(unittest.TestCase):
             self.assertIn(f" This run could not remove what it made at {paths.store_dir}", answer["detail"])
             self.assertIn("then run the command again.", answer["detail"])
 
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
+class SetupFilesystemWarningsTests(unittest.TestCase):
+    """Non-fatal store-ground and profile-lock warnings in ``Plan.filesystem`` appear in ``setup.run`` and
+    ``setup.provision`` JSON output, while a clean install omits the key."""
+
+    def test_unreadable_mount_table_warnings_appear_in_setup_run_and_provision_json(self):
+        import importlib
+
+        install_module = importlib.import_module("recursion_core.daemon_install.install")
+        with tempfile.TemporaryDirectory(prefix="setup-fs-warn-") as tmp:
+            root = os.path.realpath(tmp)
+            os.chmod(root, 0o700)
+            home = os.path.join(root, "home")
+            os.mkdir(home, 0o700)
+            missing = os.path.join(root, "no-such-mountinfo")
+
+            # Clean install omits "filesystem"
+            clean_out = io.StringIO()
+            clean_code = setup.run("install", out=clean_out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                   probe=_probe(), environ={}, err=io.StringIO())
+            clean_answer = json.loads(clean_out.getvalue())
+            self.assertEqual((clean_code, clean_answer["code"]), (0, "ok"))
+            self.assertNotIn("filesystem", clean_answer)
+
+            # Unreadable mountinfo on upgrade surfaces Plan.filesystem warnings in JSON
+            with mock.patch.object(install_module, "_MOUNTINFO", missing):
+                up_out = io.StringIO()
+                up_code = setup.run("upgrade", out=up_out, roots=Roots(home=home), interpreter=PY_NEXT, package=PACKAGE,
+                                    probe=_probe(), environ={}, err=io.StringIO())
+            up_answer = json.loads(up_out.getvalue())
+            self.assertEqual((up_code, up_answer["code"]), (0, "ok"))
+            self.assertIn("filesystem", up_answer)
+            self.assertIsInstance(up_answer["filesystem"], list)
+            self.assertTrue(any("was not read" in line for line in up_answer["filesystem"]), up_answer["filesystem"])
+
+            # Fresh home with unreadable mountinfo on install and provision
+            home2 = os.path.join(root, "home2")
+            os.mkdir(home2, 0o700)
+            with mock.patch.object(install_module, "_MOUNTINFO", missing):
+                in_out = io.StringIO()
+                in_code = setup.run("install", out=in_out, roots=Roots(home=home2), interpreter=PY, package=PACKAGE,
+                                    probe=_probe(), environ={}, err=io.StringIO())
+                prov_out = io.StringIO()
+                prov_code = setup.provision(prov_out, roots=Roots(home=home2), interpreter=PY, package=PACKAGE,
+                                            probe=_probe(), environ={})
+            in_answer = json.loads(in_out.getvalue())
+            prov_answer = json.loads(prov_out.getvalue())
+            self.assertEqual((in_code, in_answer["code"]), (0, "ok"))
+            self.assertTrue(any("was not read" in line for line in in_answer.get("filesystem", ())), in_answer)
+            self.assertEqual((prov_code, prov_answer["code"]), (0, "ok"))
+            self.assertTrue(any("was not read" in line for line in prov_answer.get("filesystem", ())), prov_answer)
+
+    def test_profile_lock_warning_appears_in_setup_run_json(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory(prefix="setup-lock-warn-") as tmp:
+            root = os.path.realpath(tmp)
+            os.chmod(root, 0o700)
+            home = os.path.join(root, "home")
+            os.mkdir(home, 0o700)
+
+            def no_locks(fd, op):
+                raise OSError(errno.ENOLCK, "No locks available")
+
+            out = io.StringIO()
+            with mock.patch.object(fcntl, "flock", no_locks):
+                code = setup.run("install", out=out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                 probe=_probe(), environ={}, err=io.StringIO())
+            answer = json.loads(out.getvalue())
+            self.assertEqual((code, answer["code"]), (0, "ok"))
+            self.assertIn("filesystem", answer)
+            self.assertTrue(any("ENOLCK" in line for line in answer["filesystem"]), answer["filesystem"])
+
 if __name__ == "__main__":
     unittest.main()

@@ -164,6 +164,8 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
             answer["state"] = plan.state
             if plan.left:
                 answer["stores_left"] = plan.left
+        if plan.filesystem:
+            answer["filesystem"] = list(plan.filesystem)
     _print(out, answer)
     return EXIT_OK
 
@@ -328,5 +330,7 @@ def provision(out, *, roots: Roots, interpreter: str, package: str, probe=None, 
         "homes": {"root": paths.homes, "created": (not homes_before) and os.path.lexists(paths.homes)},
         "next": [list(command) for command in plan.commands],
     }
+    if plan.filesystem:
+        answer["filesystem"] = list(plan.filesystem)
     _print(out, answer)
     return EXIT_OK

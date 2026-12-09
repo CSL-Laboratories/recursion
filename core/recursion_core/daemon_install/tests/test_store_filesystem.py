@@ -35,7 +35,7 @@ from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDown
 from recursion_core.plugin_security import stores
 from recursion_core.plugin_security.signing import backend_available
 
-LINUX = os.name == "posix" and POSIX_PATHS
+LINUX = sys.platform.startswith("linux") and POSIX_PATHS
 INSTALL = importlib.import_module("recursion_core.daemon_install.install")
 LAYOUT = importlib.import_module("recursion_core.daemon_install.layout")
 CLAUSE = "or run it with XDG_STATE_HOME set to an absolute folder on a local disk"
@@ -273,6 +273,7 @@ class StoreFilesystemTests(unittest.TestCase):
 class MountTableStandInTests(unittest.TestCase):
     """Every test module that runs the installer reads the stand-in table, also where / is overlay."""
 
+    @unittest.skipUnless(LINUX, "the installer is Linux-only")
     def test_each_module_that_runs_the_installer_puts_the_stand_in_over_an_overlay_root(self):
         with tempfile.TemporaryDirectory(prefix="overlay-table-") as folder:
             overlay = mount_stub.write_table(folder, "20 1 0:20 / / rw,relatime shared:1 - overlay overlay rw\n")

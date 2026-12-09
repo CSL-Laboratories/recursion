@@ -227,6 +227,71 @@ class EvidenceInstalledTests(unittest.TestCase):
                     c11 = [c for c in ev.checks if c['check'].startswith('11 ')][0]
                     self.assertEqual(c11['ok'], post_restart_running, c11)
 
+    def _starts_of_one_invocation(self, out, **kwargs):
+        """The (prompt, client key) pairs one main() passes to start_run, every other call faked (nothing is started)."""
+        ev = self.m.InstalledHarness(out=out, venv='/v', wheel='/w.whl', **kwargs)
+        ev.prepare = lambda: None
+        ev.checks = [{'check': 'preconditions', 'ok': True, 'detail': ''}]
+        ev.cli = lambda *argv: (0, {'code': 'ok', 'runs': []}, 0.0)
+        ev.recursiond = lambda *argv: (0, {'code': 'ok', 'checks': []}, '')
+        ev.daemon_unit = lambda: {}
+        ev.unit_props = lambda unit: {}
+        ev.status = lambda rid: {}
+        ev.cgroup_pids = lambda group: []
+        ev.pid_exists = lambda pid: True
+        ev.cleanup_view = lambda *a: {}
+        ev.is_clean = lambda view: True
+        ev.run = lambda argv, **kw: mock.Mock(returncode=0, stdout='', stderr='')
+        ev.wait_for = lambda fn, seconds: fn()
+        starts = []
+
+        def fake_start(prompt, key):
+            starts.append((prompt, key))
+            return 0, {'code': 'started'}, 0.0, f'r{len(starts)}', f'/g/r{len(starts)}'
+
+        ev.start_run = fake_start
+        with mock.patch.object(self.m.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+            ev.main()
+        return starts
+
+    def _start_keys_of_one_invocation(self, out, **kwargs):
+        return [key for _prompt, key in self._starts_of_one_invocation(out, **kwargs)]
+
+    def test_two_invocations_never_meet_in_the_durable_start_state(self):
+        # A rerun on the same host reaches the same daemon registry, where start keys are durable per tenant.
+        from recursion_core.control import api as control_api
+        from recursion_core.control.registry import InMemoryRunRegistry
+        from recursion_core.control.tests.fakes import FakeKillTree, FakeStarter
+
+        first, second = self._starts_of_one_invocation('out-a'), self._starts_of_one_invocation('out-b')
+        self.assertEqual((len(first), len(second)), (3, 3), (first, second))
+        registry, kill, starter = InMemoryRunRegistry(), FakeKillTree(), FakeStarter()
+        answers = []
+        for clock, starts in ((1000.0, first), (2000.0, second)):
+            api = control_api.ControlAPI(registry, kill, starter, clock=lambda c=clock: c)  # a restart between the two
+            for prompt, key in starts:
+                answers.append(api.call('run.start', {'tenant': self.m.TENANT, 'engine': 'claude_code',
+                                                      'prompt': prompt, 'client_key': key}))
+        seen = [(answer.get('code'), answer.get('duplicate')) for answer in answers]
+        self.assertEqual(seen, [(control_api.STARTED, False)] * 6, (first, second, answers))
+        self.assertEqual(len({answer['run']['run_id'] for answer in answers}), 6, answers)
+        self.assertEqual(len(starter.calls), 6)
+        self.assertEqual(sorted(rec['start_key']['client_key'] for rec in registry.list()),
+                         sorted(key for _prompt, key in first + second))
+        self.assertEqual({key for _p, key in first} & {key for _p, key in second}, set(), (first, second))
+
+    def test_start_keys_are_ship6_one_run_tag_then_the_step_number(self):
+        import re
+
+        keys = self._start_keys_of_one_invocation('out-c')
+        hits = [re.fullmatch(r'ship6-([0-9a-f]{12})-([0-9]+)', key) for key in keys]
+        self.assertTrue(hits and all(hits), keys)
+        self.assertEqual(len({hit.group(1) for hit in hits}), 1, keys)
+        self.assertEqual([hit.group(2) for hit in hits], ['1', '2', '3'], keys)
+        self.assertNotEqual(self._start_keys_of_one_invocation('out-d'), keys)
+        self.assertEqual(self._start_keys_of_one_invocation('out-e', run_tag='t0'),
+                         ['ship6-t0-1', 'ship6-t0-2', 'ship6-t0-3'])
+
 
 if __name__ == '__main__':
     unittest.main()

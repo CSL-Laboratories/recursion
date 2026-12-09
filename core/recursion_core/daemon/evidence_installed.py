@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import posixpath
+import secrets
 import shutil
 import sys
 import time
@@ -38,6 +39,11 @@ E2E_SPEC = 'PRODUCT.md d84cdd26 (CSLR-D-012)'
 E2E_TITLE = 'composed daemon, end to end (S12 steps 1 and 2, S34 steps 3 and 4)'
 ENGINE_LINE, PLUGINS_LINE = '- engine: ', '- plugins: '
 STANDIN_PROMPTS = ('stream until stopped', 'ticks=3')
+
+
+def new_run_tag():
+    """One id per invocation. Start keys are durable per tenant: a rerun that reused them would get the old run back."""
+    return secrets.token_hex(6)
 
 
 def _load_e2e():
@@ -110,13 +116,18 @@ def relabel(text, spec, engine):
 
 class InstalledHarness(e2e.Harness):
     def __init__(self, out, venv, wheel, engine_binary=None, model='stand-in-model',
-                 long_prompt=STANDIN_PROMPTS[0], short_prompt=STANDIN_PROMPTS[1], end_bound_s=60.0):
+                 long_prompt=STANDIN_PROMPTS[0], short_prompt=STANDIN_PROMPTS[1], end_bound_s=60.0, run_tag=None):
         self.bin_dir = posixpath.join(str(venv), 'bin')
         super().__init__(Path(out).resolve(), posixpath.join(self.bin_dir, 'python'), linger_stubbed=False)
         self.venv, self.wheel, self.engine_binary, self.model = str(venv), wheel, engine_binary, model
         self.long_prompt, self.short_prompt, self.end_bound_s = long_prompt, short_prompt, end_bound_s
+        self.run_tag = run_tag or new_run_tag()
         self.config = Path.home() / '.config' / 'recursion'
         self.installed = {}
+
+    def start_key(self, n):
+        """``ship6-<run tag>-<n>``: the client key of this invocation's n-th start."""
+        return f'{TENANT}-{self.run_tag}-{n}'
 
     def cli(self, *argv):
         """One ``recursion-control`` process, the console script. Returns (exit code, answer, seconds)."""
@@ -182,7 +193,7 @@ class InstalledHarness(e2e.Harness):
         self.step('doctor', exit=d_code, fails=fails, checks=report.get('checks'))
         self.check('2 recursiond doctor after up: exit 0, no check is fail', d_code == 0 and not fails, str(fails))
 
-        code, answer, took, run1, group1 = self.start_run(self.long_prompt, 'ship6-1')
+        code, answer, took, run1, group1 = self.start_run(self.long_prompt, self.start_key(1))
         unit1 = f'recursion-run-{run1}.service'
         props = self.unit_props(unit1) if run1 else {}
         daemon_group = self.daemon_unit().get('ControlGroup', '')
@@ -224,7 +235,7 @@ class InstalledHarness(e2e.Harness):
         self.check('8 stop again: still stopped, marked repeat, the unit holds no process',
                    code == 0 and again.get('repeat') is True and self.is_clean(view), json.dumps(again))
 
-        _, _, _, run2, _ = self.start_run(self.short_prompt, 'ship6-2')
+        _, _, _, run2, _ = self.start_run(self.short_prompt, self.start_key(2))
         ended = self.wait_for(lambda: (lambda s: s if s.get('state') == 'ended' else None)(self.status(run2)),
                               self.end_bound_s) or self.status(run2)
         self.step('ends_by_itself', run_id=run2, status={k: ended.get(k) for k in ('state', 'recorded_state', 'observed', 'result')})
@@ -232,7 +243,7 @@ class InstalledHarness(e2e.Harness):
                    bool(run2) and ended.get('state') == 'ended' and (ended.get('observed') or {}).get('state') == 'terminated',
                    json.dumps({k: ended.get(k) for k in ('state', 'observed', 'result')}))
 
-        _, _, _, run3, group3 = self.start_run(self.long_prompt, 'ship6-3')
+        _, _, _, run3, group3 = self.start_run(self.long_prompt, self.start_key(3))
         time.sleep(1.0)
         pids3 = self.cgroup_pids(group3) or []
         before = self.daemon_unit()

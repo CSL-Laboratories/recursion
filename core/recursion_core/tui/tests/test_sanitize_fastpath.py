@@ -161,6 +161,29 @@ class CutProofTests(unittest.TestCase):
             sanitize.OutputSanitizer().feed("x" * 1000 + "\u00e9" + "y" * 1000)
             self.assertEqual(marked.call_count, 1)
 
+    def test_dense_non_ascii_never_invokes_the_ascii_skip_regex(self):
+        real = sanitize._OUTSIDE_PRINTABLE_ASCII
+        calls = 0
+
+        class CountingPattern:
+            def search(self, text, pos=0):
+                nonlocal calls
+                calls += 1
+                return real.search(text, pos)
+
+        with mock.patch.object(sanitize, "_OUTSIDE_PRINTABLE_ASCII", CountingPattern()):
+            for sample in ("\u4e2d\u6587" * 512, "\u00e9" * 512):
+                calls = 0
+                self.assertEqual(sanitize.OutputSanitizer().feed(sample), sample)
+                self.assertEqual(calls, 0)
+            calls = 0
+            self.assertEqual(sanitize.OutputSanitizer().feed("x" * 65536), "x" * 65536)
+            self.assertEqual(calls, 1)
+            calls = 0
+            mixed = "a" * 100 + "\u4e2d\u6587" * 100 + "b" * 100
+            self.assertEqual(sanitize.OutputSanitizer().feed(mixed), mixed)
+            self.assertEqual(calls, 2)
+
     def test_an_ascii_line_is_wrapped_without_measuring_a_cell(self):
         with mock.patch.object(sanitize, "cell_width", wraps=sanitize.cell_width) as width:
             self.assertEqual(sanitize.wrap("x" * 8192, 80), ["x" * 80] * 102 + ["x" * 32])
@@ -195,6 +218,14 @@ class BenchmarkTests(unittest.TestCase):
             ratio = self.best(slow) / self.best(fast)
             print(f"\n{name}: {ratio:.1f}x", end="")
             self.assertGreater(ratio, 1.5, name)
+        non_ascii_cases = {
+            "feed 64 KiB CJK": ("\u4e2d\u6587" * 32768),
+            "feed 64 KiB accented Latin": ("\u00e9" * 65536),
+        }
+        for name, sample in non_ascii_cases.items():
+            ratio = self.best(lambda s=sample: run([s], True)) / self.best(lambda s=sample: run([s], False))
+            print(f"\n{name}: {ratio:.2f}x", end="")
+            self.assertGreater(ratio, 0.90, name)
 
 
 if __name__ == "__main__":

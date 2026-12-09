@@ -84,12 +84,16 @@ def _next_marked(text: str, start: int) -> int:
     n = len(text)
     i = start
     search = _OUTSIDE_PRINTABLE_ASCII.search
+    marked = _marked
     while i < n:
-        found = search(text, i)
-        if found is None:
-            return n
-        i = found.start()
-        if _marked(text[i]):
+        ch = text[i]
+        if ch <= "~" and ch >= " ":
+            found = search(text, i)
+            if found is None:
+                return n
+            i = found.start()
+            ch = text[i]
+        if marked(ch):
             return i
         i += 1
     return n

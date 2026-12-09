@@ -4,7 +4,7 @@ Both bind 127.0.0.1 on a port the system picks (port 0), so two different origin
 name lookup. Each server appends one JSON line per request to its own file before it answers, so a
 test that has an answer in hand can already read the line. The log is written by the server alone:
 nothing a client sends and nothing a test records can add, change or hide a line. The files live in
-a temporary folder that ``close`` removes.
+a temporary folder that ``close`` removes, once every request still being served has ended.
 """
 
 from __future__ import annotations
@@ -13,10 +13,12 @@ import hashlib
 import json
 import pathlib
 import shutil
+import socket
 import tempfile
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer as _StandardThreadingHTTPServer
 
 from . import pages
 
@@ -35,6 +37,19 @@ class _Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         """Nothing goes to stderr: the server's own log is the one record."""
+
+    def handle(self):
+        """A peer that goes away, or a connection the site shuts as it stops, ends the connection quietly."""
+        try:
+            super().handle()
+        except OSError:
+            self.close_connection = True
+
+    def finish(self):
+        try:
+            super().finish()
+        except OSError:
+            pass
 
     def __getattr__(self, name):
         """A method outside METHODS is served too, so it is logged. http.server answers a method that has
@@ -142,6 +157,62 @@ for _method in METHODS:
     setattr(_Handler, 'do_' + _method, _Handler._serve)
 
 
+class ThreadingHTTPServer(_StandardThreadingHTTPServer):
+    """The standard threading server, knowing each request it is serving: the thread and the client socket.
+
+    ``daemon_threads`` keeps a stalled request from holding the interpreter open, and with it
+    ``server_close`` waits for no request thread. ``drain`` does that wait: it shuts every client
+    socket still open, so a handler blocked on a read wakes at once, and joins its thread."""
+
+    daemon_threads = True
+
+    def __init__(self, *args, **kwargs):
+        self._active_lock = threading.Lock()
+        self._active = {}
+        self._draining = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        thread = threading.Thread(target=self.process_request_thread, args=(request, client_address),
+                                  name='computer-site-request', daemon=True)
+        with self._active_lock:
+            if not self._draining:
+                self._active[thread] = request
+                try:
+                    thread.start()
+                except BaseException:
+                    del self._active[thread]
+                    raise
+                return
+        self.shutdown_request(request)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._active_lock:
+                self._active.pop(threading.current_thread(), None)
+
+    def drain(self, wait_s):
+        """End every request still being served, then wait up to ``wait_s`` for their threads."""
+        with self._active_lock:
+            self._draining = True
+            active = list(self._active.items())
+        for _thread, request in active:
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        deadline = time.monotonic() + wait_s
+        for thread, _request in active:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        for _thread, request in active:
+            try:
+                request.close()
+            except OSError:
+                pass
+
+
 class SiteServer:
     """One server of the site: an origin, a log and the routes it serves."""
 
@@ -161,7 +232,6 @@ class SiteServer:
             # A server that cannot bind keeps no log file open behind it.
             self._log.close()
             raise
-        self.httpd.daemon_threads = True
         self.httpd.owner = self
         self.address = self.httpd.server_address
         self.port = self.address[1]
@@ -192,7 +262,8 @@ class SiteServer:
         }
         data = (json.dumps(line, sort_keys=True) + '\n').encode('utf-8')
         with self._lock:
-            self._log.write(data)
+            if not self._log.closed:  # a request that outlived teardown has no log left to add to
+                self._log.write(data)
 
     def read_log(self):
         """Return the log's lines as dicts, oldest first. Only a server that is still open has a log."""
@@ -210,7 +281,10 @@ class SiteServer:
             self.httpd.shutdown()
             self._thread.join(JOIN_S)
         self.httpd.server_close()
-        self._log.close()
+        # A request still being read or answered ends before its log is shut and its folder removed.
+        self.httpd.drain(JOIN_S)
+        with self._lock:
+            self._log.close()
 
 
 class ComputerSite:

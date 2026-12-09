@@ -672,5 +672,53 @@ class InterruptedBodyTests(unittest.TestCase):
             self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
             self.assertEqual(line['body_len'], 0)
 
+
+class CloseDuringRequestTests(unittest.TestCase):
+    """A site torn down while a request is still being read waits for that request to end before its log goes."""
+
+    def test_close_with_a_body_still_arriving_ends_the_handler_before_the_log_is_closed(self):
+        io_timeout_s = 3.0
+        site = ComputerSite(io_timeout_s=io_timeout_s).start()
+        errors = []
+        reading = threading.Event()
+        handler_class = site.first.httpd.RequestHandlerClass
+        read_body = handler_class._read_body
+
+        def noted_read_body(handler, length):
+            reading.set()
+            return read_body(handler, length)
+
+        def noted_error(request, client_address):
+            errors.append(repr(sys.exc_info()[1]))
+
+        def noted_hook(args):
+            errors.append(repr(args.exc_value))
+
+        handler_class._read_body = noted_read_body
+        site.first.httpd.handle_error = noted_error
+        before = set(threading.enumerate())
+        sock = None
+        try:
+            with mock.patch.object(threading, 'excepthook', noted_hook):
+                sock = socket.create_connection(site.first.address, timeout=CALL_S)
+                sock.sendall(b'POST /submit HTTP/1.1\r\n'
+                             b'Host: 127.0.0.1:%d\r\n'
+                             b'Content-Length: 100\r\n\r\nabcd' % site.first.port)
+                self.assertTrue(reading.wait(CALL_S), 'the server never began to read the body')
+                handlers = [thread for thread in threading.enumerate() if thread not in before]
+                self.assertTrue(handlers, 'no request thread was seen')
+                started = time.monotonic()
+                site.close()
+                elapsed = time.monotonic() - started
+                alive = [thread.name for thread in handlers if thread.is_alive()]
+                for thread in handlers:  # a handler left behind is waited for here, so its error is seen
+                    thread.join(io_timeout_s + JOIN_S)
+        finally:
+            if sock is not None:
+                sock.close()
+            site.close()
+        self.assertLess(elapsed, io_timeout_s / 2)
+        self.assertEqual({'alive after teardown': alive, 'errors': errors}, {'alive after teardown': [], 'errors': []})
+
 if __name__ == '__main__':
     unittest.main()

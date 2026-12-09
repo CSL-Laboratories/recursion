@@ -1,4 +1,4 @@
-"""CSL-941, CSL-942: the plugin's turn and the bound on the daemon's own time.
+"""CSL-941, CSL-942, CSL-943: the plugin's turn, the bound on the daemon's own time, and the names a long life keeps.
 
 * CSL-941: a call that ends its host gives the kill under the plugin's turn and proves the end once that turn is let
   go: the plugin's next call is answered while the proof still reads the system, and the call that ended the host
@@ -7,6 +7,8 @@
   row's words, and the thread of that request ends once it returns; with no bound (or one no clock reaches) the
   request runs in the call's own thread, as before. ``_within`` itself: a value or an exception in time is handed
   back, a bound already spent runs nothing.
+* CSL-943: a unit the system has shown ended is no longer kept as this life's; a running one, and one whose Stop is
+  unconfirmed, are kept until the system shows them ended.
 
 Every host here is a thread of the test on a copy of the host's end of the channel; no unit, no process and no
 plugin code is started. Everything lives in one temporary folder of the test's own.
@@ -20,6 +22,7 @@ import unittest
 
 from recursion_core.daemon import host_units
 from recursion_core.daemon.tests import test_host_start as hs
+from recursion_core.daemon.tests import test_host_stop_proof as sp
 from recursion_core.daemon.tests import test_host_unit_calls as tc
 
 JOIN_S = hs.JOIN_S
@@ -170,6 +173,47 @@ class TheBoundedWait(unittest.TestCase):
         go.set()
         ran[0].join(JOIN_S)
         self.assertFalse(ran[0].is_alive(), 'the thread of the dropped work did not end once it returned')
+
+
+@unittest.skipUnless(hs.LINUX, 'plugin host units are Linux only')
+class TheNamesALongLifeKeeps(hs._Folder):
+    def units(self, system, **options):
+        options.setdefault('stop_confirm_s', sp.SHORT)
+        options.setdefault('stop_confirm_poll_s', sp.POLL)
+        units = host_units.PluginHostUnits(system, self.state, hs.StandInCore(), python='/stand-in/python', **options)
+        self.addCleanup(units.close)
+        return units
+
+    def test_a_unit_shown_ended_is_no_longer_kept_as_this_lifes(self):
+        system = sp.FakeSystem(self)
+        units = self.units(system)
+        made = []
+        for _ in range(3):
+            made.append(units.start('stand.in', *hs.package(hs.POLITE)).unit)
+            units.stop('stand.in')
+        self.assertEqual(len(set(made)), 3)
+        self.assertEqual(units._made, set())
+
+    def test_a_running_unit_and_an_unconfirmed_one_are_kept_until_shown_ended(self):
+        system = sp.FakeSystem(self, after_kill=sp.RESTARTING, after_stop=sp.RESTARTING)
+        units = self.units(system)
+        host = units.start('stand.in', *hs.package(hs.POLITE))
+        self.assertEqual(units._made, {host.unit})  # running: a sweep leaves it alone
+        with self.assertLogs(host_units.log, logging.ERROR):
+            units.stop('stand.in')
+        self.assertEqual(units._made, {host.unit})  # not shown ended: still left alone
+        system.states[host.unit] = sp.GONE
+        units.status()
+        self.assertEqual(units._made, set())
+
+    def test_a_sweep_after_the_unit_was_shown_ended_stops_nothing_of_it(self):
+        system = sp.FakeSystem(self)
+        units = self.units(system)
+        unit = units.start('stand.in', *hs.package(hs.POLITE)).unit
+        units.stop('stand.in')
+        system.listed = [unit]
+        self.assertEqual(units.sweep_strays(), [])
+        self.assertEqual(system.stops, [])
 
 
 if __name__ == '__main__':

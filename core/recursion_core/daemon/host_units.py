@@ -551,7 +551,9 @@ class PluginHostUnits:
         self._closed = False
         self.degraded = {}     # plugin id -> calls that ended with no answer since the last answer
         self._lives = {}       # plugin id -> its latest HostUnit, whose life status shows
-        self._made = set()     # the unit of every host started in this life: sweep_strays leaves these alone
+        self._made = set()     # the unit of every host started in this life and not yet shown ended: sweep_strays
+        # leaves these alone. A unit the system has shown ended is taken out (CSL-943), so a daemon that runs for
+        # months keeps one name per host still alive or unproven, never one per host it ever started.
         self.unconfirmed = {}  # unit -> HostUnit whose Stop the system has not confirmed (status reads it again)
         self.stops_unconfirmed = {}  # plugin id -> how many of its hosts' Stops were not confirmed within the bound
         self.strays = []       # words of every host unit of an earlier life that sweep_strays found and stopped
@@ -747,6 +749,7 @@ class PluginHostUnits:
                     host.life, host.stop_words = LIFE_ENDED, ''
                     self.unconfirmed.pop(host.unit, None)
                     self._ending.pop(host.unit, None)
+                    self._made.discard(host.unit)  # shown ended: no longer this life's to leave alone
         with self._lock:
             plugins = {}
             for plugin_id in set(self._lives) | set(self.degraded) | set(self.stops_unconfirmed):
@@ -1195,6 +1198,7 @@ class PluginHostUnits:
                         host.life, host.stop_words = LIFE_ENDED, ''  # said only from what the system shows
                         self._ending.pop(host.unit, None)
                         self.unconfirmed.pop(host.unit, None)
+                        self._made.discard(host.unit)  # shown ended: no longer this life's to leave alone
                     pending.remove(host)
             left = deadline - time.monotonic()
             if not pending or left <= 0:

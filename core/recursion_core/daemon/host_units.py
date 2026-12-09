@@ -88,7 +88,8 @@ from recursion_core.control_transport.framing import HEADER
 from recursion_core.plugin_host import DEFAULT_GIL_CHECK, START_CODE, START_REFUSED
 from recursion_core.plugin_security import host_channel as hc
 
-from .launcher import _unit_path_ok, check_piped_properties, private_dir, require_launcher_platform, unit_shows_ended
+from .launcher import (_COMPACT_BYTES, _unit_path_ok, check_piped_properties, private_dir, require_launcher_platform,
+                       unit_shows_ended)
 from .plugins import OPERATOR_DEADLINE_S
 
 log = logging.getLogger(__name__)
@@ -300,7 +301,10 @@ class HostUnit:
         self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
         self.refusals_dropped = 0  # unsolicited refusals discarded once self.refusals reaches _REFUSALS_MAX
         self._sock, self._process = sock, process
-        self._buffer = b''
+        # What the host wrote that no read has taken yet is self._buffer[self._cursor:]: a frame taken moves the cursor
+        # instead of copying the rest, so a read costs the frame's own length, not the buffer's.
+        self._buffer = bytearray()
+        self._cursor = 0
         self._at_end = False  # the end of the channel was read by a read that did not wait
         self._io_lock = threading.Lock()
         self._io_users = 0
@@ -342,14 +346,13 @@ class HostUnit:
             self._io_users += 1
         try:
             while True:
-                if len(self._buffer) >= HEADER.size:
-                    (length,) = HEADER.unpack_from(self._buffer)
+                held = len(self._buffer) - self._cursor
+                if held >= HEADER.size:
+                    (length,) = HEADER.unpack_from(self._buffer, self._cursor)
                     if length > hc.frame_limit('host'):
                         raise hc.ChannelRefusal('message_invalid', 'frame_too_large')
-                    if len(self._buffer) >= HEADER.size + length:
-                        body = self._buffer[HEADER.size:HEADER.size + length]
-                        self._buffer = self._buffer[HEADER.size + length:]
-                        return hc.decode(body, sender='host')
+                    if held >= HEADER.size + length:
+                        return hc.decode(self._take(length), sender='host')
                 if self._at_end:
                     return self._end_of_channel()
                 if deadline is not None and not _ready(self._sock, False, deadline):
@@ -364,19 +367,38 @@ class HostUnit:
         finally:
             self._io_done()
 
+    def _take(self, length):
+        """The body of the whole frame at the cursor, as bytes; the cursor moves past it.
+
+        The buffer is dropped once all of it is taken, and its taken front is cut once that front is at least
+        ``_COMPACT_BYTES`` and at least half of it, so memory stays bounded by what is still held."""
+        begin = self._cursor + HEADER.size
+        after = begin + length
+        body = bytes(self._buffer[begin:after])
+        if after >= len(self._buffer):
+            self._buffer = bytearray()
+            after = 0
+        elif after >= _COMPACT_BYTES and 2 * after >= len(self._buffer):
+            del self._buffer[:after]
+            after = 0
+        self._cursor = after
+        return body
+
     def _end_of_channel(self):
         """None at the end of the channel; a frame cut short there is refused as ``frame_truncated``."""
-        if self._buffer:
-            left, self._buffer = len(self._buffer), b''
+        left = len(self._buffer) - self._cursor
+        if left:
+            self._buffer, self._cursor = bytearray(), 0
             raise hc.ChannelRefusal('message_invalid', f'frame_truncated: the channel ended {left} bytes into a frame')
         return None
 
     def _read_written(self):
         """Read what the host has already written, without waiting, up to one whole frame. True if one is ready."""
         while True:
-            if len(self._buffer) >= HEADER.size:
-                (length,) = HEADER.unpack_from(self._buffer)
-                if length > hc.frame_limit('host') or len(self._buffer) >= HEADER.size + length:
+            held = len(self._buffer) - self._cursor
+            if held >= HEADER.size:
+                (length,) = HEADER.unpack_from(self._buffer, self._cursor)
+                if length > hc.frame_limit('host') or held >= HEADER.size + length:
                     return True  # one whole frame (or one too large to read): receive takes it from here
             try:
                 chunk = self._sock.recv(1 << 16, socket.MSG_DONTWAIT)
@@ -396,19 +418,19 @@ class HostUnit:
                 self._buffer += chunk
         except OSError:
             pass
-        view = self._buffer
-        while len(view) >= HEADER.size:
-            (length,) = HEADER.unpack_from(view)
-            if length > hc.frame_limit('host') or len(view) < HEADER.size + length:
+        view, at = self._buffer, self._cursor
+        while len(view) - at >= HEADER.size:
+            (length,) = HEADER.unpack_from(view, at)
+            if length > hc.frame_limit('host') or len(view) - at < HEADER.size + length:
                 return None
             try:
-                message = hc.decode(view[HEADER.size:HEADER.size + length], sender='host')
+                message = hc.decode(bytes(view[at + HEADER.size:at + HEADER.size + length]), sender='host')
             except hc.ChannelRefusal:
                 return None
             if (type(message) is dict and message.get('type') == 'refusal' and message.get('code') == START_REFUSED
                     and type(message.get('detail')) is str):
                 return message
-            view = view[HEADER.size + length:]
+            at += HEADER.size + length
         return None
 
     def wake(self):

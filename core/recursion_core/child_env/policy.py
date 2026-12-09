@@ -636,12 +636,25 @@ def _posix_supported() -> bool:
     return os.name != "nt" and hasattr(os, "geteuid")
 
 
+def _nt_parts(path: str) -> list[str]:
+    """The names of ``path`` after its drive, split at ``os.path.sep`` and ``os.path.altsep`` by string.
+
+    No ``pathlib`` here: ``os.path`` is the module the host reads paths with (``ntpath`` on Windows), so
+    the split and ``os.path.isabs`` never disagree on what a separator is.
+    """
+
+    rest = os.path.splitdrive(path)[1]
+    if os.path.altsep:
+        rest = rest.replace(os.path.altsep, os.path.sep)
+    return [part for part in rest.split(os.path.sep) if part]
+
+
 def _nt_home_ok(home: str) -> bool:
     """Structural route-home check for Windows. Owner bits are not available without ``os.geteuid``."""
 
     if not isinstance(home, str) or not home or "\0" in home or not os.path.isabs(home):
         return False
-    if ".." in Path(home).parts:
+    if ".." in _nt_parts(home):
         return False
     entry = _lexical_dir(home)
     # A final ".." names no entry of its own, and a root is not a route home.
@@ -1387,8 +1400,17 @@ def _lexical_dir(path: str) -> str:
     (Devin r4508023438), so ``link`` and ``link/`` have to name the same entry. ``Path``
     does that lexically and does not collapse ``..``, which would drop an intermediate symlink.
     A path that still ends in ``..`` names no entry of its own; ``_private_dir`` refuses it.
+    On Windows (``os.name == "nt"``) the same is done by string with ``os.path``: the drive and
+    the root are kept, and the names are joined by ``os.path.sep`` with empty and ``.`` names left out.
     """
 
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(path)
+        if os.path.altsep:
+            rest = rest.replace(os.path.altsep, os.path.sep)
+        root = os.path.sep if rest.startswith(os.path.sep) else ""
+        names = [part for part in _nt_parts(path) if part != "."]
+        return (drive + root + os.path.sep.join(names)) or "."
     return str(Path(path))
 
 

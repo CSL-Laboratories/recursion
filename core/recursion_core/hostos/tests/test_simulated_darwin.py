@@ -30,14 +30,53 @@ from unittest import mock
 
 _FLAG = "--simulate-darwin"
 _MARK = "SIMULATED_DARWIN_RESULT "
-_SCRATCH = Path("/var/tmp/grok-hostos-dispatch")
 _LAUNCH_AGENT = "run as the Recursion LaunchAgent"
-_RUNTIME = "runtime directory must be a private 0700 path of at most 60 bytes"
+_RUNTIME = "runtime directory must be a private 0700 path"
 _LAUNCHER = ("platform_unsupported: the engine launcher needs Linux "
              "(FIFO stdio, FIONREAD, pidfd, systemd user units)")
 _LABEL = "com.recursion.agent"
 HERE = Path(__file__).resolve().parent
 CORE = HERE.parents[2]
+# One private scratch folder per run, made in setUpModule and removed in tearDownModule.
+_RUN: tempfile.TemporaryDirectory | None = None
+# A fresh interpreter that imports one module and prints what that import added to sys.modules.
+_FRESH = ("import sys\nsys.path.insert(0, sys.argv[1])\nbefore = set(sys.modules)\n"
+          "import {module}\nprint(' '.join(sorted(set(sys.modules) - before)))\n")
+
+
+def _short_tmp() -> str:
+    # The scratch stands in as a runtime folder, so it stays within 60 bytes and a socket under it
+    # binds on every host (macOS sun_path is 104). The macOS temp folder (/var/folders/...) is long.
+    root = tempfile.gettempdir()
+    return root if len(os.fsencode(root)) <= 24 else "/tmp"
+
+
+def setUpModule() -> None:  # noqa: N802  unittest's module fixture
+    global _RUN
+    if os.name != "nt":
+        _RUN = tempfile.TemporaryDirectory(prefix="rh-", dir=_short_tmp())
+        os.chmod(_RUN.name, 0o700)
+
+
+def tearDownModule() -> None:  # noqa: N802  unittest's module fixture
+    global _RUN
+    if _RUN is not None:
+        _RUN.cleanup()
+        _RUN = None
+
+
+def _scratch() -> Path:
+    if _RUN is None:
+        raise AssertionError("the per-run scratch folder is made in setUpModule")
+    return Path(_RUN.name)
+
+
+def _fresh_import(module: str) -> set:
+    proc = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", _FRESH.format(module=module), str(CORE)],
+                          capture_output=True, text=True, timeout=60, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"fresh import of {module} failed:\n{proc.stderr[-4000:]}")
+    return set(proc.stdout.split())
 
 
 def _apply() -> None:
@@ -92,8 +131,7 @@ def _launchctl(path: Path) -> None:
 def simulate(mode: str, *, launch_agent: bool) -> dict:
     """Run one child under the simulation. ``mode`` is ``--probe`` or ``--main``."""
 
-    _SCRATCH.mkdir(mode=0o700, exist_ok=True)
-    scratch = Path(tempfile.mkdtemp(prefix="d", dir=str(_SCRATCH)))
+    scratch = Path(tempfile.mkdtemp(prefix="d", dir=str(_scratch())))
     os.chmod(scratch, 0o700)
     if len(os.fsencode(scratch)) > 60:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -164,8 +202,7 @@ class SimulatedDarwinTests(unittest.TestCase):
 
 
 def _short_dir(prefix: str) -> Path:
-    _SCRATCH.mkdir(mode=0o700, exist_ok=True)
-    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(_SCRATCH)))
+    path = Path(tempfile.mkdtemp(prefix=prefix, dir=str(_scratch())))
     os.chmod(path, 0o700)
     if len(os.fsencode(path)) > 60:
         shutil.rmtree(path, ignore_errors=True)
@@ -191,11 +228,14 @@ class StartPathHookTests(unittest.TestCase):
         return str(path)
 
     def test_this_host_selects_linux_and_keeps_today_s_calls(self) -> None:
+        import recursion_core.hostos as hostos
         from recursion_core.hostos import LinuxHooks, select
 
-        hooks = select()
+        # Named explicitly, so a macOS host runs the same assertions as a Linux one.
+        hooks = select("linux")
         self.assertIsInstance(hooks, LinuxHooks)
-        self.assertIsInstance(select("linux"), LinuxHooks)
+        with mock.patch.object(hostos.sys, "platform", "linux"):
+            self.assertIsInstance(select(), LinuxHooks)
         self.assertIsInstance(select("linux2"), LinuxHooks)
         # A platform the start path does not name keeps today's calls.
         self.assertIsInstance(select("freebsd"), LinuxHooks)
@@ -220,7 +260,9 @@ class StartPathHookTests(unittest.TestCase):
     def test_linger_keeps_the_loginctl_read_unless_the_platform_is_darwin(self) -> None:
         import recursion_core.daemon as daemon
 
-        for platform in ("linux", "win32"):
+        # An injected call is the loginctl read on every host, darwin included: master's daemon
+        # tests pass one and also run on the macOS jobs.
+        for platform in ("linux", "win32", "darwin"):
             with self.subTest(platform=platform):
                 seen = {}
 
@@ -236,14 +278,24 @@ class StartPathHookTests(unittest.TestCase):
                 )
                 self.assertNotIn("enable-linger", seen["argv"])
 
+    def test_linger_with_no_call_on_darwin_is_the_launch_agent_read(self) -> None:
+        import recursion_core.daemon as daemon
+
+        with mock.patch.dict(os.environ), mock.patch.object(daemon.sys, "platform", "darwin"):
+            os.environ.pop("XPC_SERVICE_NAME", None)
+            with self.assertRaisesRegex(RuntimeError, f"^{_LAUNCH_AGENT}$"):
+                daemon.check_operator_linger("operator")
+
     def test_client_socket_directory_stays_on_today_s_linux_path(self) -> None:
+        import recursion_core.hostos as hostos
         from recursion_core.control.client import socket_directory
 
         uid = os.getuid()
-        self.assertEqual(socket_directory({}), f"/run/user/{uid}/recursion")
-        self.assertEqual(socket_directory({"XDG_RUNTIME_DIR": ""}), f"/run/user/{uid}/recursion")
-        self.assertEqual(socket_directory({"XDG_RUNTIME_DIR": "/run/user/4242"}),
-                         "/run/user/4242/recursion")
+        with mock.patch.object(hostos.sys, "platform", "linux"):
+            self.assertEqual(socket_directory({}), f"/run/user/{uid}/recursion")
+            self.assertEqual(socket_directory({"XDG_RUNTIME_DIR": ""}), f"/run/user/{uid}/recursion")
+            self.assertEqual(socket_directory({"XDG_RUNTIME_DIR": "/run/user/4242"}),
+                             "/run/user/4242/recursion")
 
     def test_darwin_launch_agent_read_accepts_only_a_running_service(self) -> None:
         from recursion_core.hostos import DarwinHooks, select
@@ -287,28 +339,19 @@ class StartPathHookTests(unittest.TestCase):
                     select("darwin").check_operator(
                         "operator", call, environ={"XPC_SERVICE_NAME": _LABEL})
 
-    def test_darwin_runtime_directory_is_private_and_at_most_60_bytes(self) -> None:
-        from recursion_core.hostos import MAX_RUNTIME_DIR_BYTES, select
+    def test_darwin_runtime_directory_is_private(self) -> None:
+        from recursion_core.hostos import select
 
-        self.assertEqual(60, MAX_RUNTIME_DIR_BYTES)
         path = self._dir("rt")
         os.chmod(path, 0o755)
         got = select("darwin").runtime_dir({"XDG_RUNTIME_DIR": path})
         self.assertEqual(path, got)
-        self.assertLessEqual(len(os.fsencode(got)), 60)
         self.assertEqual(0o700, stat.S_IMODE(os.lstat(got).st_mode))
         self.assertEqual(os.geteuid(), os.lstat(got).st_uid)
         self.assertFalse(os.path.islink(got))
 
-    def test_darwin_runtime_directory_refuses_a_long_relative_or_linked_path(self) -> None:
+    def test_darwin_runtime_directory_refuses_a_relative_or_linked_path(self) -> None:
         from recursion_core.hostos import select
-
-        long_path = "/tmp/" + ("z" * 56)
-        self.assertEqual(61, len(os.fsencode(long_path)))
-        self.assertFalse(os.path.exists(long_path))
-        with self.assertRaisesRegex(RuntimeError, f"^{_RUNTIME}$"):
-            select("darwin").runtime_dir({"XDG_RUNTIME_DIR": long_path})
-        self.assertFalse(os.path.exists(long_path))
 
         with self.assertRaisesRegex(RuntimeError, f"^{_RUNTIME}$"):
             select("darwin").runtime_dir({"XDG_RUNTIME_DIR": "relative/runtime"})
@@ -366,6 +409,59 @@ class StartPathHookTests(unittest.TestCase):
         self.assertEqual(str(Path(path) / "recursion"), got)
         self.assertEqual(0o700, stat.S_IMODE(os.lstat(path).st_mode))
 
+    def test_darwin_client_check_never_creates_or_chmods(self) -> None:
+        from recursion_core.hostos import RuntimeDirRefused, select
+
+        self.assertTrue(issubclass(RuntimeDirRefused, RuntimeError))
+        hooks = select("darwin")
+        missing = os.path.join(self._dir("vm"), "absent")
+        self.assertEqual(missing, hooks.runtime_dir({"XDG_RUNTIME_DIR": missing}, create=False))
+        self.assertFalse(os.path.lexists(missing))
+        loose = self._dir("vl")
+        os.chmod(loose, 0o755)
+        with self.assertRaisesRegex(RuntimeDirRefused, f"^{_RUNTIME}$"):
+            hooks.runtime_dir({"XDG_RUNTIME_DIR": loose}, create=False)
+        self.assertEqual(0o755, stat.S_IMODE(os.lstat(loose).st_mode))
+        parent = Path(self._dir("vs"))
+        (parent / "target").mkdir(mode=0o700)
+        (parent / "link").symlink_to(parent / "target")
+        with self.assertRaisesRegex(RuntimeDirRefused, f"^{_RUNTIME}$"):
+            hooks.runtime_dir({"XDG_RUNTIME_DIR": str(parent / "link")}, create=False)
+        self.assertTrue((parent / "link").is_symlink())
+        for bad in ("relative/runtime", "/tmp/../tmp", "/"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeDirRefused, f"^{_RUNTIME}$"):
+                hooks.runtime_dir({"XDG_RUNTIME_DIR": bad}, create=False)
+
+    def test_darwin_takes_a_private_folder_longer_than_60_bytes(self) -> None:
+        # The shape of a macOS temp folder (/var/folders/.../T/tmpXXXXXXXX/runtime, about 68 bytes) that
+        # master's daemon and TUI tests hand the start path on the macOS jobs.
+        from recursion_core.hostos import select
+
+        deep = Path(self._dir("vd")) / ("d" * 40)
+        deep.mkdir(mode=0o700)
+        self.assertGreater(len(os.fsencode(str(deep))), 60)
+        self.assertEqual(str(deep), select("darwin").runtime_dir({"XDG_RUNTIME_DIR": str(deep)}, create=False))
+        self.assertEqual(str(deep), select("darwin").runtime_dir({"XDG_RUNTIME_DIR": str(deep)}))
+        self.assertEqual(0o700, stat.S_IMODE(os.lstat(deep).st_mode))
+
+    def test_socket_api_answers_runtime_dir_refused_and_connects_nothing(self) -> None:
+        import recursion_core.hostos as hostos
+        from recursion_core.control.client import UNAVAILABLE, SocketAPI
+
+        loose = self._dir("va")
+        os.chmod(loose, 0o755)
+
+        def connect(*_args, **_kwargs):
+            raise AssertionError("the client connected")
+
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": loose}), \
+                mock.patch.object(hostos.sys, "platform", "darwin"):
+            api = SocketAPI(connect=connect)
+        self.assertIsNone(api.path)
+        self.assertEqual({"code": UNAVAILABLE, "delivered": False, "detail": "runtime_dir_refused"},
+                         api.call("run.list"))
+        self.assertEqual(0o755, stat.S_IMODE(os.lstat(loose).st_mode))
+
     def test_win32_hooks_raise_the_daemon_refusal_text(self) -> None:
         from recursion_core.daemon import PlatformUnsupported, require_posix
         from recursion_core.hostos import Win32Hooks, select
@@ -383,6 +479,21 @@ class StartPathHookTests(unittest.TestCase):
                 with self.assertRaises(PlatformUnsupported) as caught:
                     call()
                 self.assertEqual(expected, str(caught.exception))
+
+
+@unittest.skipIf(os.name == "nt", "a fresh POSIX interpreter; the simulated-Windows run patches os.name in process")
+class StartupCostTests(unittest.TestCase):
+    """The CLI imports the control client, which imports hostos: neither may load subprocess."""
+
+    def test_importing_hostos_loads_no_subprocess(self) -> None:
+        added = _fresh_import("recursion_core.hostos")
+        self.assertIn("recursion_core.hostos", added)
+        self.assertNotIn("subprocess", added)
+
+    def test_importing_the_control_client_loads_no_subprocess(self) -> None:
+        added = _fresh_import("recursion_core.control.client")
+        self.assertIn("recursion_core.hostos", added)
+        self.assertNotIn("subprocess", added)
 
 
 if __name__ == "__main__":

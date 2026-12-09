@@ -1828,7 +1828,7 @@ class SystemdUserManager:
         return {line.split()[0] for line in text.splitlines() if line.split()}
 
 
-def check_operator_linger(user, call=subprocess.run):
+def check_operator_linger(user, call=None):
     """Read-only B9 check for the operator only; never enables or disables lingering.
 
     Operator Linger=yes keeps the operator's user manager, and so this daemon and its
@@ -1837,16 +1837,17 @@ def check_operator_linger(user, call=subprocess.run):
     leaf (owner-reported host evidence on CSL-728/CSL-738, Nov 7), so the future
     cross-uid path requires the engine user to have no user manager during runs.
 
-    Linux runs that loginctl read. Darwin runs the LaunchAgent read instead.
-    Every other platform keeps the loginctl read. On win32, main refuses in
-    require_posix before it calls this, with the same text as before.
+    A caller that passes ``call`` passes the loginctl read, and gets that read on
+    every host. With no ``call``, Darwin runs the LaunchAgent read and every other
+    platform the loginctl read. On win32, main refuses in require_posix before it
+    calls this, with the same text as before.
     """
     from recursion_core.hostos import select
 
-    # The direct callers, including the simulated-Windows run of the daemon
-    # tests, still pass this function the loginctl read. Only Darwin replaces it.
-    if sys.platform == 'darwin':
-        return select('darwin').check_operator(user, call)
+    # main and the doctor pass no call. The daemon tests pass a loginctl stand in and
+    # run on the macOS jobs too, so an injected read is never swapped for launchctl.
+    if call is None and sys.platform == 'darwin':
+        return select('darwin').check_operator(user)
     return select('linux').check_operator(user, call)
 
 

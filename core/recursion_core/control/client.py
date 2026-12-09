@@ -16,7 +16,9 @@ d84cdd26, CSLR-D-012, section 3.4 S6 line 888):
   been carried out; read the run's status before retrying.
 
 On a platform without the Unix transport (Windows) every call answers ``control_api_unavailable``
-with ``delivered: false`` and ``detail: "platform_unsupported"``; nothing is connected.
+with ``delivered: false`` and ``detail: "platform_unsupported"``; nothing is connected. On macOS a
+runtime folder that is not the daemon's private 0700 one answers the same with
+``detail: "runtime_dir_refused"``; the client only checks it, and never makes or chmods it.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from pathlib import Path
 from recursion_core.control_transport import (FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
                                               TransportRefused, UnixControlClient)
 from recursion_core.control_transport.framing import encode_frame
-from recursion_core.hostos import select
+from recursion_core.hostos import RuntimeDirRefused, select
 
 SOCKET_DIR = "recursion"  # $XDG_RUNTIME_DIR/recursion/control.sock
 UNAVAILABLE = "control_api_unavailable"
@@ -43,7 +45,7 @@ def socket_directory(environ=None) -> str:
         raise PlatformNotSupported(
             "platform_unsupported: the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)"
         )
-    runtime = select().runtime_dir(environ)
+    runtime = select().runtime_dir(environ, create=False)  # check only: the daemon makes it
     return str(Path(runtime) / SOCKET_DIR)
 
 
@@ -53,15 +55,18 @@ def socket_path(environ=None) -> str:
 
 class SocketAPI:
     def __init__(self, path: str | None = None, *, timeout_s: float = DEFAULT_TIMEOUT_S, connect=UnixControlClient) -> None:
+        self._unavailable = "platform_unsupported"
         try:
             self.path = path if path is not None else socket_path()
         except PlatformNotSupported:  # Windows: there is no socket to name; every call answers the typed refusal
             self.path = None
+        except RuntimeDirRefused:  # macOS: the runtime folder is not the daemon's private one; nothing connects
+            self.path, self._unavailable = None, "runtime_dir_refused"
         self._timeout_s, self._connect = timeout_s, connect
 
     def call(self, method: str, params: dict | None = None) -> dict:
         if self.path is None:
-            return {"code": UNAVAILABLE, "delivered": False, "detail": "platform_unsupported"}
+            return {"code": UNAVAILABLE, "delivered": False, "detail": self._unavailable}
         if params is not None and not isinstance(params, Mapping):
             # The params are an object on the wire. Anything else is refused here, typed and before anything
             # is connected (the reads of #377 and #385 by DeepSeek V4.1 Flash, F9 and F6).

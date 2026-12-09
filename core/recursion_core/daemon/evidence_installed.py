@@ -112,7 +112,7 @@ class InstalledHarness(e2e.Harness):
     def __init__(self, out, venv, wheel, engine_binary=None, model='stand-in-model',
                  long_prompt=STANDIN_PROMPTS[0], short_prompt=STANDIN_PROMPTS[1], end_bound_s=60.0):
         self.bin_dir = posixpath.join(str(venv), 'bin')
-        super().__init__(out, posixpath.join(self.bin_dir, 'python'), linger_stubbed=False)
+        super().__init__(Path(out).resolve(), posixpath.join(self.bin_dir, 'python'), linger_stubbed=False)
         self.venv, self.wheel, self.engine_binary, self.model = str(venv), wheel, engine_binary, model
         self.long_prompt, self.short_prompt, self.end_bound_s = long_prompt, short_prompt, end_bound_s
         self.config = Path.home() / '.config' / 'recursion'
@@ -139,7 +139,7 @@ class InstalledHarness(e2e.Harness):
             engine = Path(self.engine_binary)
         else:
             (self.work / 'bin').mkdir(mode=0o700)
-            engine = self.work / 'bin' / 'claude'
+            engine = (self.work / 'bin' / 'claude').resolve()
             shutil.copyfile(e2e.STANDIN, engine)
             os.chmod(engine, 0o700)
         routes, path = routes_for(engine, self.model), self.config / 'routes.json'
@@ -258,9 +258,10 @@ class InstalledHarness(e2e.Harness):
         first = self.status(run1)
         self.step('listed_after_restart', list_exit=code_l, run_ids=sorted(i for i in ids if i), run3_reads_running=bool(settled),
                   run1={k: first.get(k) for k in ('state', 'stop_attestation')})
-        self.check('11 after the restart every earlier run is listed and the first Stop receipt is unchanged',
-                   code_l == 0 and {run1, run2, run3} <= ids and first.get('state') == 'stopped'
-                   and (first.get('stop_attestation') or {}).get('proof') == attestation.get('proof'))
+        self.check('11 after the restart every earlier run is listed, the survivor reads running, and the first Stop receipt is unchanged',
+                   bool(settled) and code_l == 0 and {run1, run2, run3} <= ids and first.get('state') == 'stopped'
+                   and (first.get('stop_attestation') or {}).get('proof') == attestation.get('proof'),
+                   json.dumps({'run3_reads_running': bool(settled), 'run_ids': sorted(i for i in ids if i)}))
         code, receipt3, took3 = self.cli('stop', run3)
         view3 = self.wait_for(lambda: (lambda v: v if self.is_clean(v) else None)(
             self.cleanup_view(run3, group3, pids3)), 10) or self.cleanup_view(run3, group3, pids3)

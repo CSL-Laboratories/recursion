@@ -113,6 +113,120 @@ class EvidenceInstalledTests(unittest.TestCase):
         self.assertTrue(any(fnmatch.fnmatch('core/recursion_core/daemon/evidence_installed.py', p)
                             for p in build['source-exclude']))
 
+    def test_relative_out_writes_an_absolute_standin_binary_path_in_routes(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheel = root / 'csl_recursion.whl'
+            wheel.write_bytes(b'wheel')
+            (root / 'home').mkdir()
+            cfg = root / 'home' / '.config' / 'recursion'
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                ev = self.m.InstalledHarness(out='rel-out', venv=root / 'venv', wheel=wheel)
+                ev.out.mkdir(parents=True, exist_ok=True)
+                ev.work.mkdir(parents=True)
+                ev.config = cfg
+                ev.run = lambda argv, **_kw: mock.Mock(
+                    returncode=0,
+                    stdout=f'{root}/venv/lib/recursion_core/__init__.py\n0.1.0\nFalse\n',
+                    stderr='',
+                )
+                ev.systemctl = lambda *_a: 'running'
+                with contextlib.redirect_stdout(io.StringIO()):
+                    ev.prepare()
+                written = json.loads((cfg / 'routes.json').read_text(encoding='utf-8'))
+                binary = written['routes']['claude_code']['binary']
+                self.assertTrue(Path(binary).is_absolute(), binary)
+                self.assertTrue(ev.work.is_absolute(), str(ev.work))
+                self.assertTrue(ev.out.is_absolute(), str(ev.out))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_check_11_fails_when_the_restarted_session_is_not_running(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wheel = root / 'csl_recursion.whl'
+            wheel.write_bytes(b'wheel')
+            for post_restart_running in (False, True):
+                with self.subTest(post_restart_running=post_restart_running):
+                    ev = self.m.InstalledHarness(out=root / f'out-{post_restart_running}', venv=root / 'venv', wheel=wheel)
+                    ev.prepare = lambda: None
+                    ev.checks = [{'check': 'preconditions', 'ok': True, 'detail': ''}]
+                    cli_calls = {'list': 0, 'stop': 0}
+
+                    def fake_cli(*argv):
+                        cmd = argv[0]
+                        if cmd == 'list':
+                            cli_calls['list'] += 1
+                            if cli_calls['list'] == 1:
+                                return 1, {'code': 'control_api_unavailable'}, 0.01
+                            return 0, {'runs': [{'run_id': 'r1'}, {'run_id': 'r2'}, {'run_id': 'r3'}]}, 0.01
+                        if cmd == 'conditions':
+                            return 0, {'code': 'ok'}, 0.01
+                        if cmd == 'status':
+                            return 4, {'code': 'run_not_found'}, 0.01
+                        if cmd == 'stop':
+                            cli_calls['stop'] += 1
+                            if cli_calls['stop'] == 2:
+                                return 0, {'code': 'stopped', 'repeat': True}, 0.01
+                            return 0, {'code': 'stopped'}, 0.01
+                        return 0, {'code': 'ok'}, 0.01
+
+                    ev.cli = fake_cli
+                    ev.recursiond = lambda *argv: (0, {'code': 'ok', 'checks': []}, '')
+                    unit_calls = {'n': 0}
+
+                    def fake_unit():
+                        unit_calls['n'] += 1
+                        if unit_calls['n'] <= 3:
+                            return {'ActiveState': 'active', 'MainPID': '100', 'NRestarts': '0',
+                                    'ControlGroup': '/user.slice/recursion-daemon.service'}
+                        return {'ActiveState': 'active', 'MainPID': '200', 'NRestarts': '1',
+                                'ControlGroup': '/user.slice/recursion-daemon.service'}
+
+                    ev.daemon_unit = fake_unit
+                    started_n = {'n': 0}
+
+                    def fake_start(_prompt, _label):
+                        started_n['n'] += 1
+                        rid = f'r{started_n["n"]}'
+                        return 0, {'code': 'started', 'run': {'state': 'running'}}, 0.01, rid, f'/user.slice/recursion-run-{rid}.service'
+
+                    ev.start_run = fake_start
+                    ev.unit_props = lambda unit: {'ActiveState': 'active', 'ControlGroup': f'/user.slice/{unit}'}
+                    stream_bytes = iter([10, 20, 30, 40])
+
+                    def fake_status(rid):
+                        if rid == 'r1':
+                            try:
+                                b = next(stream_bytes)
+                                return {'state': 'running', 'output': {'bytes': b}}
+                            except StopIteration:
+                                return {'state': 'stopped',
+                                        'stop_attestation': {'proof': 'empty', 'cgroup': '/user.slice/recursion-run-r1.service'},
+                                        'observed': {'state': 'terminated'}}
+                        if rid == 'r2':
+                            return {'state': 'ended', 'recorded_state': 'ended', 'observed': {'state': 'terminated'}, 'result': {}}
+                        return {'state': 'running' if post_restart_running else 'ended'}
+
+                    ev.status = fake_status
+                    ev.cgroup_pids = lambda _g: [1234]
+                    ev.pid_exists = lambda _p: True
+                    ev.cleanup_view = lambda *_a: {'clean': True}
+                    ev.is_clean = lambda _v: True
+                    ev.run = lambda _argv, **_kw: mock.Mock(returncode=0, stdout='', stderr='')
+                    ev.wait_for = lambda fn, _t: fn()
+                    with mock.patch.object(self.m.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+                        ev.main()
+                    c11 = [c for c in ev.checks if c['check'].startswith('11 ')][0]
+                    self.assertEqual(c11['ok'], post_restart_running, c11)
+
 
 if __name__ == '__main__':
     unittest.main()

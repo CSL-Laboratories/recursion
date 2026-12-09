@@ -69,6 +69,7 @@ class StoreAndConfigTrustTests(unittest.TestCase):
         fx.write_plugin(self.plugins / 'inside', _source(self.inside), plugin_id='fixture.inside')
         explicit = self.tmp / 'explicit'
         fx.write_plugin(explicit, _source(self.outside), plugin_id='fixture.outside')
+        (self.config / 'plugin-generations').mkdir(mode=0o700)  # plugin install published here
         path = self.plant_store()
         os.unlink(path)
         for suffix in ('-wal', '-shm'):
@@ -94,6 +95,35 @@ class StoreAndConfigTrustTests(unittest.TestCase):
                          ['revocation_store_missing', 'revocation_store_missing'])
         self.assertFalse(self.outside.exists())
 
+    def test_a_profile_plugin_install_never_published_gets_its_store_made_as_before(self):
+        fx.write_install(self.config, grants=[fx.grant_for(fx.OPERATOR_SOURCE)])
+        fx.write_plugin(self.plugins / 'fixture')
+        path = self.state / 'plugin-security' / 'revoked.sqlite3'
+        self.assertFalse(path.exists())
+        host = self.host()
+        record, = host.records
+        self.assertEqual((record['state'], record['plugin_id']), ('loaded', 'fixture.operator'))
+        self.assertTrue(path.is_file())
+
+    def test_a_store_leftover_refuses_a_missing_store_with_no_generation(self):
+        # No plugin-generations folder, but the store's write-ahead log is still there:
+        # a store existed in this profile, so it is not made again empty.
+        fx.write_install(self.config, grants=[fx.grant_for(fx.OPERATOR_SOURCE)])
+        fx.write_plugin(self.plugins / 'fixture')
+        path = self.plant_store()
+        os.unlink(path)
+        for suffix in ('-wal', '-shm'):
+            leftover = Path(str(path) + suffix)
+            if leftover.exists():
+                leftover.unlink()
+        Path(str(path) + '-wal').write_bytes(b'')
+        with self.assertLogs('recursion_core.daemon.plugins', 'ERROR') as logs:
+            host = self.host()
+        self.assertTrue(any('revocation_store_missing' in line for line in logs.output))
+        self.assertFalse(path.exists())
+        self.assertEqual([record['code'] for record in host.records], ['revocation_store_missing'])
+        self.assertIsNone(host.loader)
+
     def test_an_untrusted_config_folder_refuses_explicit_plugin_folders(self):
         # The config folder is group-writable. A separate operator-owned folder is named
         # with plugin_dirs. The store is present, so the only reason to refuse is the
@@ -111,12 +141,13 @@ class StoreAndConfigTrustTests(unittest.TestCase):
         os.chmod(self.plugins, 0o770)
         with self.assertLogs('recursion_core.daemon.plugins', 'ERROR') as logs:
             host = self.host(plugin_dirs=[str(explicit)])
-        self.assertTrue(any('every plugin is refused' in line for line in logs.output))
+        self.assertTrue(any('install.json was not read, so no plugin was loaded' in line for line in logs.output))
         by_source = {Path(record['source']).name: record for record in host.records}
         self.assertEqual(by_source['plugins']['code'], 'plugin_directory_untrusted')
         self.assertEqual(by_source['explicit']['state'], 'refused')
         self.assertEqual(by_source['explicit']['code'], 'plugin_directory_untrusted')
-        self.assertEqual(by_source['explicit']['detail'], 'install directory')
+        self.assertIn('install.json was not read: the install directory %s' % self.plugins,
+                      by_source['explicit']['detail'])
         self.assertNotIn('inside', by_source)
         self.assertFalse(self.inside.exists())
         self.assertFalse(self.outside.exists())

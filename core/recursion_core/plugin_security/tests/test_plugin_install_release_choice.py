@@ -137,10 +137,13 @@ class ReleaseChoiceTests(ProfileCase):
     # (P10) the result's order field.
 
     def test_a_kept_manual_order_grant_gives_order_granted(self):
+        from recursion_core.plugin_security.signing import key_id
+
         self.write_registry(permissions=("read", "order"))
         self.write_live_install({"grants": [{
             "plugin_id": "fixture.unsigned", "artifact_sha256": _sha(PLUGIN_SOURCE), "signer_key_id": None,
             "permissions": ["read", "order"], "unsigned_order_acknowledged": True,
+            "developer_key_id": key_id("11" * 32),  # bound: the loader refuses an unbound manual grant
         }]})
         result = self.install()
         self.assertEqual("granted", result["order"])

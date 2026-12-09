@@ -95,6 +95,7 @@ PLUGINS_DIR = 'plugins'                 # $XDG_CONFIG_HOME/recursion/plugins
 INSTALL_FILE = 'install.json'
 MANIFEST, SIGNATURE = 'manifest.json', 'manifest.sig'   # ARTIFACT: plugin_security/limits.py
 REVOCATION_FILE = 'revoked.sqlite3'     # <state dir>/plugin-security/
+GENERATIONS_DIR = 'plugin-generations'  # <config>/; written only by plugin install (install.py _first_install)
 LEDGER_FILE = 'ledger.sqlite3'          # installer-created; never created here
 MAX_INSTALL_BYTES = 1024 * 1024        # MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES: plugin_security/limits.py
 VERIFICATION_UNAVAILABLE = 'plugin_verification_unavailable'
@@ -1068,12 +1069,31 @@ class PluginHost:
         try:
             os.lstat(path)
         except FileNotFoundError:
-            # The installer creates this file. A new empty file here would drop
-            # every key the missing file had revoked, and those plugins would load.
             # PermissionError is not this case: os.path.lexists hides it, and an
             # unusable folder must still refuse as the operating system's error.
-            raise Refused('revocation_store_missing') from None
+            if self._store_was_made(path):
+                # plugin install made this file before its first generation. A new empty file
+                # here would drop every key the missing file had revoked, and those plugins would load.
+                raise Refused('revocation_store_missing') from None
+            # No generation was ever published in this profile (install.json by hand, or none):
+            # the store is made empty, as before the installer existed.
+            log.warning('revocation store %s was missing and plugin install never published here: created empty',
+                        path)
+            create_revocation_store(str(path))
         return str(path)
+
+    def _store_was_made(self, path):
+        """True when the profile shows a store existed: a published generation or a store leftover.
+        A look that fails counts as True, so a missing store is refused rather than made empty."""
+        for marker in (self._config.parent / GENERATIONS_DIR, Path(str(path) + '-wal'), Path(str(path) + '-shm')):
+            try:
+                os.lstat(marker)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     def _compose_core(self, install, breaker):
         # The core draws every approval (4.2). No surface can show or decide one yet, so the

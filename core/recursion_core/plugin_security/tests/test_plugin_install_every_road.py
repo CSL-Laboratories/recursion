@@ -285,9 +285,12 @@ def road_faults(sources: dict) -> list:
     for path, text in sources.items():
         if path == "install.py":
             continue
-        for node, where in _enclosing(ast.parse(text)):
+        tree = ast.parse(text)
+        # A module's own top-level function of the same name (handover.py has its own _hold) is not install.py's.
+        own = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for node, where in _enclosing(tree):
             name = node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else None
-            if name in _INSIDE:
+            if name in _INSIDE and not (isinstance(node, ast.Name) and name in own):
                 faults.append(f"{path}:{node.lineno}: {name} is used outside install.py")
             if name == "install_plugin" and isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and not (
                     path.endswith("registry_source.py") and where == "_checked_install"):
@@ -330,6 +333,11 @@ class StructureTests(unittest.TestCase):
         other["plugin_security/_entrypoints.py"] = other.get("plugin_security/_entrypoints.py", "") + (
             "\n\ndef _around(config, root):\n    return install_plugin(config, root, 'x')\n")
         self.assertNotEqual([], road_faults(other))
+        borrowed = dict(sources)
+        borrowed["plugin_security/_entrypoints.py"] = borrowed.get("plugin_security/_entrypoints.py", "") + (
+            "\n\nfrom recursion_core.plugin_security.install import _hold\n\n\ndef _around(sock):\n"
+            "    return _hold(sock)\n")
+        self.assertNotEqual([], road_faults(borrowed))
 
 
 

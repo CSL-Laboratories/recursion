@@ -1303,9 +1303,14 @@ def _wants_grant(write_grant: bool | None, confirm, manifest) -> bool:
 
 
 def _grant_for_release(manifest, signer: str | None) -> Grant:
-    """One grant: requested permissions except ``order``, bound to digest and signer."""
+    """One grant: requested permissions except ``order``, bound to digest and signer.
+
+    A grant with no signer is also bound to the manifest's developer key (``developer_key_id``):
+    the loader refuses an unbound manual grant that asks for permissions (``grant_unbound``).
+    """
     permissions = tuple(perm for perm in manifest.permissions if perm != "order")
-    return Grant(manifest.plugin_id, manifest.artifact_sha256, signer, permissions)
+    developer = key_id(manifest.developer_key) if signer is None else None
+    return Grant(manifest.plugin_id, manifest.artifact_sha256, signer, permissions, developer_key_id=developer)
 
 
 def _grants_kept(grants: dict, manifest, signer: str | None) -> dict:
@@ -2424,7 +2429,8 @@ def _parse_grant(item: object) -> Grant:
             or not _plugin_id_ok(item["plugin_id"])):
         raise InstallRefused("install_unreadable")
     return Grant(item["plugin_id"], item["artifact_sha256"], signer, tuple(perms),
-                 item.get("unsigned_order_acknowledged", False), item.get("order_after_revoked_key"), generation)
+                 item.get("unsigned_order_acknowledged", False), item.get("order_after_revoked_key"), generation,
+                 developer_key_id=developer)
 
 
 def _write_profile(directory: Path, snapshot: Snapshot) -> None:
@@ -2476,7 +2482,9 @@ def _grant_json(grant: Grant, developer_key_ids: dict) -> dict:
         "order_after_revoked_key": grant.order_after_revoked_key,
         "order_after_revocation_generation": grant.order_after_revocation_generation,
     }
-    if grant.plugin_id in developer_key_ids:
+    if grant.developer_key_id is not None:
+        data["developer_key_id"] = grant.developer_key_id
+    elif grant.plugin_id in developer_key_ids:
         data["developer_key_id"] = developer_key_ids[grant.plugin_id]
     return data
 

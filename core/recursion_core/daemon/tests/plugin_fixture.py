@@ -102,7 +102,8 @@ def write_install(config_dir, *, trusted=None, grants=(), **extra):
 def ensure_revocation_store(state_dir):
     """Create the installer's revocation store when this test has not prepared one.
 
-    The daemon refuses ``revocation_store_missing`` rather than creating the file.
+    Once plugin install has published a generation the daemon refuses ``revocation_store_missing``;
+    before that it creates the file.
     A directory the test already made unusable is left alone, so that test still
     sees the daemon's own refusal. Returns the store path, or None when left alone.
     """

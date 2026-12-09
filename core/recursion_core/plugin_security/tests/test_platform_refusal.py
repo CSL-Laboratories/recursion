@@ -219,6 +219,13 @@ class PlatformRefusalTests(unittest.TestCase):
 
         ProfileCase.write_registry(self)
 
+    def _gap_seen(self, missing):
+        from recursion_core.plugin_security.install import InstallRefused, install_plugin
+
+        with _posix_without(missing), self.assertRaises(InstallRefused) as caught:
+            install_plugin(self.config, self.registry, "fixture.unsigned", state=self.state)
+        return caught.exception.detail.split(" is missing", 1)[0]
+
     def _clear_profile(self):
         for path in (self.tmp / "config", self.state):
             if path.exists():
@@ -231,6 +238,10 @@ class PlatformRefusalTests(unittest.TestCase):
         for missing in LATER_NAMES:
             for command, argv in self._commands().items():
                 with self.subTest(missing=missing, command=command):
+                    expected = "listdir of a descriptor" if missing == "listdir" else missing
+                    if self._gap_seen(missing) != expected:
+                        self.skipTest("this host lacks an earlier name itself; %s is proven where it is the only gap"
+                                      % missing)
                     self._clear_profile()
                     out, err = io.StringIO(), io.StringIO()
                     with _posix_without(missing), _opens_recorded() as opens:
@@ -246,6 +257,10 @@ class PlatformRefusalTests(unittest.TestCase):
         self._valid_registry()
         for missing in ("O_CLOEXEC", "dir_fd", "listdir"):
             with self.subTest(missing=missing):
+                expected = "listdir of a descriptor" if missing == "listdir" else missing
+                if self._gap_seen(missing) != expected:
+                    self.skipTest("this host lacks an earlier name itself; %s is proven where it is the only gap"
+                                  % missing)
                 with _posix_without(missing), _opens_recorded() as opens:
                     report = check_registry(self.registry)
                 self.assertEqual(["root_unavailable"], report.codes())

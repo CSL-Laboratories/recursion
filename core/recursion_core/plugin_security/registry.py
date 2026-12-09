@@ -28,6 +28,7 @@ import stat
 from dataclasses import dataclass, field
 
 from .errors import Refused
+from .limits import MAX_MANIFEST_BYTES
 from .manifest import MANIFEST_SCHEMA, parse_manifest
 from .signing import backend_available, key_id, verify
 
@@ -65,7 +66,6 @@ TIER_RUNTIMES = {"trusted_in_process": ("python-inprocess",)}
 SIGNATURE_FORMATS = ("ed25519-hex",)
 MAX_ENTRY_BYTES = 256 * 1024
 MAX_INDEX_BYTES = 8 * 1024 * 1024
-MAX_MANIFEST_BYTES = 64 * 1024
 MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
 MAX_SIGNATURE_BYTES = 4096
 NAME_MAX, SUMMARY_MAX, PUBLISHER_NAME_MAX, REASON_MAX, URL_MAX = 80, 300, 80, 300, 200

@@ -82,8 +82,11 @@ class HandEditStaysTests(LiveCase):
 
     def _hand_edited(self):
         self.roots = self.registries()
+        from recursion_core.plugin_security.signing import key_id
+
+        # Bound to the fixture's developer key: the loader refuses an unbound manual grant (grant_unbound).
         grant = {"plugin_id": "fixture.unsigned", "artifact_sha256": _sha(PLUGIN_SOURCE), "signer_key_id": None,
-                 "permissions": ["read", "panel"]}
+                 "permissions": ["read", "panel"], "developer_key_id": key_id("11" * 32)}
         self.write_live({"trusted_keys": {"first": KEY_FIRST}, "grants": [grant],
                          "reserved": {"hosts": ["one.example"], "credential_prefixes": []}})
         self.install_from(self.roots["a"])

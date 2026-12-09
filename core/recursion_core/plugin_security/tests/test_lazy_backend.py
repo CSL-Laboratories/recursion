@@ -124,6 +124,34 @@ class ColdImportTests(unittest.TestCase):
         self.assertIn(("plugin_security/signing.py", "_load_cryptography"), function_local)
 
 
+LIVE_CODE = (
+    "import json, sys\n"
+    "try:\n"
+    "    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey\n"
+    "    has_mldsa = True\n"
+    "except ImportError:\n"
+    "    has_mldsa = False\n"
+    "from recursion_core.plugin_security import signing\n"
+    "from recursion_core.plugin_security.errors import Refused\n"
+    "avail = signing.backend_available()\n"
+    "report = signing.backend_report()\n"
+    "priv_cls, ser = signing.signing_backend()\n"
+    "try:\n"
+    "    mldsa = signing.mldsa65_verifier()\n"
+    "    mldsa_refusal = None\n"
+    "except Refused as exc:\n"
+    "    mldsa, mldsa_refusal = None, exc.code\n"
+    "before = set(m for m in sys.modules if m.split('.')[0] == 'cryptography')\n"
+    "v1 = signing.verify(signing._KAT_KEY.hex(), signing._KAT_SIG.hex(), b'')\n"
+    "v2 = None if mldsa is None else mldsa(bytes(signing._MLDSA65_KEY_BYTES), bytes(signing._MLDSA65_SIG_BYTES), b'')\n"
+    "after = set(m for m in sys.modules if m.split('.')[0] == 'cryptography')\n"
+    "print(json.dumps({'avail': avail, 'reason': signing.unavailable_reason(), 'report': report, "
+    "'priv': priv_cls.__name__, 'v1': v1, 'v2': v2, 'has_mldsa': has_mldsa, 'mldsa_refusal': mldsa_refusal, "
+    "'new_mods': sorted(after - before)}))\n"
+)
+NO_MLDSA = "import sys\nsys.modules['cryptography.hazmat.primitives.asymmetric.mldsa'] = None\n"
+
+
 class BackendMatrixTests(unittest.TestCase):
     def test_t2_missing_cryptography_refuses_and_never_falls_back(self) -> None:
         code = (
@@ -190,33 +218,33 @@ class BackendMatrixTests(unittest.TestCase):
         self.assertFalse(data["crypto_imported"])
         self.assertEqual(data["report"]["setting"], "stdlib_ed25519_verify_only")
 
-    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "requires cryptography installed")
-    def test_t2_pyca_live_and_43_to_47_simulation_and_inv5_preload(self) -> None:
-        code = (
-            "import json, sys\n"
-            "from recursion_core.plugin_security import signing\n"
-            "avail = signing.backend_available()\n"
-            "report = signing.backend_report()\n"
-            "priv_cls, ser = signing.signing_backend()\n"
-            "mldsa = signing.mldsa65_verifier()\n"
-            "before = set(m for m in sys.modules if m.split('.')[0] == 'cryptography')\n"
-            "v1 = signing.verify(signing._KAT_KEY.hex(), signing._KAT_SIG.hex(), b'')\n"
-            "v2 = mldsa(bytes(signing._MLDSA65_KEY_BYTES), bytes(signing._MLDSA65_SIG_BYTES), b'')\n"
-            "after = set(m for m in sys.modules if m.split('.')[0] == 'cryptography')\n"
-            "print(json.dumps({'avail': avail, 'reason': signing.unavailable_reason(), 'report': report, "
-            "'priv': priv_cls.__name__, 'v1': v1, 'v2': v2, 'new_mods': sorted(after - before)}))\n"
-        )
-        done = _run_py(code)
+    def _run_live(self, preamble: str = "") -> dict:
+        done = _run_py(preamble + LIVE_CODE)
         self.assertEqual(done.returncode, 0, done.stderr)
-        data = json.loads(done.stdout.strip())
+        return json.loads(done.stdout.strip())
+
+    def _assert_live(self, data: dict) -> str:
+        """Ed25519 checks always run; the ML-DSA checks follow the same import probe the product uses."""
         self.assertTrue(data["avail"])
         self.assertIsNone(data["reason"])
         self.assertEqual(data["priv"], "Ed25519PrivateKey")
         self.assertTrue(data["v1"])
-        self.assertFalse(data["v2"])
         self.assertEqual(data["new_mods"], [])
         self.assertEqual(data["report"]["signing"], "cryptography")
-        self.assertEqual(data["report"]["mldsa65_verify"], "cryptography")
+        self.assertTrue(data["report"]["ed25519_verify"].startswith("cryptography "))
+        if data["has_mldsa"]:
+            self.assertIsNone(data["mldsa_refusal"])
+            self.assertFalse(data["v2"])
+            self.assertEqual(data["report"]["mldsa65_verify"], "cryptography")
+            return "mldsa65_live"
+        self.assertEqual(data["mldsa_refusal"], "pqc_backend_unavailable")
+        self.assertIsNone(data["v2"])
+        self.assertIn("needs cryptography>=48", data["report"]["mldsa65_verify"])
+        return "mldsa65_refused"
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "requires cryptography installed")
+    def test_t2_pyca_live_and_43_to_47_simulation_and_inv5_preload(self) -> None:
+        self._assert_live(self._run_live())
 
         code_old = (
             "import json, sys\n"
@@ -237,6 +265,14 @@ class BackendMatrixTests(unittest.TestCase):
         self.assertTrue(old["avail"])
         self.assertEqual(old["mldsa"], "pqc_backend_unavailable")
         self.assertIn("needs cryptography>=48", old["report"]["mldsa65_verify"])
+
+    @unittest.skipUnless(HAS_CRYPTOGRAPHY, "requires cryptography installed")
+    def test_t2_pyca_live_without_mldsa65_capability_keeps_ed25519_and_takes_typed_refusal(self) -> None:
+        data = self._run_live(NO_MLDSA)
+        self.assertFalse(data["has_mldsa"])
+        self.assertEqual(self._assert_live(data), "mldsa65_refused")
+        self.assertTrue(data["v1"])
+        self.assertEqual(data["mldsa_refusal"], "pqc_backend_unavailable")
 
     def test_t3_configure_semantics_and_concurrent_single_build(self) -> None:
         code = (

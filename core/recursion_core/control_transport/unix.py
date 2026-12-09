@@ -49,7 +49,6 @@ from .errors import (FrameError, InsecureSocketPath, PeerNotAdmitted, PeerRefuse
 from .framing import HEADER, MAX_FRAME_BYTES, _recv_exact, decode_body, encode_frame, read_frame, write_frame
 from .handlers import Connection, Handler, Message
 from .peercred import PeerCred, get_peer_cred
-from ..shown_address import shown_address
 
 PeerCredGetter = Callable[[socket.socket], PeerCred]
 
@@ -135,12 +134,12 @@ def refuse_remote_bind(address: object) -> str:
     if not isinstance(address, str):
         raise RemoteBindRefused(f"remote_bind_refused: {type(address).__name__} is not an AF_UNIX path")
     if _URL_SCHEME.match(address) and not address.startswith("unix://"):
-        raise RemoteBindRefused(_network_address(shown_address(address)))
+        raise RemoteBindRefused(_network_address(_shown(address)))
     if address.startswith("unix://"):
         address = address[len("unix://"):]
     if _HOST_PORT.match(address) or _is_host(address):
         # A bare IPv6 literal is framed in brackets first, so its host is shown and its zone id is not.
-        shown = shown_address("//[" + address + "]" if _is_bare_ipv6(address) else "//" + address)
+        shown = _shown("//[" + address + "]" if _is_bare_ipv6(address) else "//" + address)
         raise RemoteBindRefused(_network_address(shown))
     if not address or address.startswith("\0"):
         raise InsecureSocketPath("abstract or empty socket names are refused; use a 0700 directory")
@@ -151,6 +150,23 @@ def refuse_remote_bind(address: object) -> str:
     if len(os.fsencode(address)) > _MAX_SUN_PATH:
         raise InsecureSocketPath("socket path is longer than sun_path allows")
     return address
+
+
+def __getattr__(name: str) -> Any:
+    # ``shown_address`` is imported the first time it is needed or asked for: only a refusal puts an address into
+    # words, so a socket path that is taken never imports it (nor urllib.parse with it). Once imported it is an
+    # attribute of this module as before, and ``_shown`` reads it from there, so a stand-in set there is used.
+    if name == "shown_address":
+        from ..shown_address import shown_address
+
+        globals()["shown_address"] = shown_address
+        return shown_address
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _shown(address: str) -> str:
+    show = globals().get("shown_address") or __getattr__("shown_address")
+    return show(address)
 
 
 def _network_address(shown: str) -> str:

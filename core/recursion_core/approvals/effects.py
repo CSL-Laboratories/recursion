@@ -38,6 +38,7 @@ import copy
 import decimal
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 from recursion_core.approvals.record import effect_problem
@@ -261,7 +262,38 @@ def _u_escape(point: int) -> str:
     return "\\u%04x" % point
 
 
+# Built once (as control/methods ``_TEXT``). Without ``display`` a str is CPython's text with ensure_ascii=False,
+# which writes exactly the escapes below; a lone surrogate stays raw there as it does here.
+_TEXT = json.JSONEncoder(ensure_ascii=False)
+
+
+def _ranges_class(ranges) -> str:
+    return "".join("\\U%08x" % first if first == last else "\\U%08x-\\U%08x" % (first, last) for first, last in ranges)
+
+
+# What ``display`` writes as an escape: the two printable short escapes, then every range of _NOT_SHOWN_RAW,
+# generated from the list so the two cannot drift. A control takes its short escape first, as below.
+_DISPLAY_ESCAPED = re.compile("[\\x22\\x5c" + _ranges_class(_NOT_SHOWN_RAW) + "]")
+
+
+def _display_escape(found) -> str:
+    point = ord(found.group())
+    short = _SHORT_ESCAPES.get(point)
+    return short if short is not None else _u_escape(point)
+
+
 def _string_text(text: str, display: bool) -> str:
+    if type(text) is not str:
+        return _string_text_by_character(text, display)
+    if not display:
+        return _TEXT.encode(text)
+    if _DISPLAY_ESCAPED.search(text) is None:
+        return '"' + text + '"'
+    return '"' + _DISPLAY_ESCAPED.sub(_display_escape, text) + '"'
+
+
+def _string_text_by_character(text: str, display: bool) -> str:
+    """A ``str`` subclass (a dict key may be one) is written as before, one character at a time."""
     out = ['"']
     for ch in text:
         point = ord(ch)

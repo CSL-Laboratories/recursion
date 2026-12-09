@@ -173,6 +173,10 @@ first = os.fork()
 if first == 0:
     if os.fork() == 0:  # the helper: started before the wall, no longer a child of the walled process, and wakes
         os.close(ready_r)  # every waiter of the same file page for a few seconds, then ends
+        _null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(_null, 1)
+        os.dup2(_null, 2)
+        os.close(_null)
         address = page_of_the_file()
         os.write(ready_w, b"w")
         end = time.time() + spec["wake_s"]

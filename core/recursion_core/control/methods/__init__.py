@@ -187,6 +187,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -357,7 +358,25 @@ def _number(number) -> str:
     return f"{sign}{digits[0]}{tail}e{'+' if power >= 0 else '-'}{abs(power)}"
 
 
+# A lone surrogate has no RFC 8785 text. Searched for only in text that is not ASCII (``str.isascii`` is O(1)).
+_SURROGATE = re.compile('[\ud800-\udfff]')
+# Built once: ``json.dumps`` builds a new encoder on every call that passes a non-default argument. With
+# ensure_ascii=False CPython writes RFC 8785's string escapes: the seven short ones, a lower-case u00xx escape
+# for every other control, and every other character as itself (DEL, U+2028 and U+2029 included). A test holds
+# the two equal over every code point.
+_TEXT = json.JSONEncoder(ensure_ascii=False)
+
+
 def _string(text: str) -> str:
+    if type(text) is not str:
+        return _string_by_character(text)
+    if not text.isascii() and _SURROGATE.search(text) is not None:
+        raise NoCanonicalText('surrogate')
+    return _TEXT.encode(text)
+
+
+def _string_by_character(text: str) -> str:
+    """A ``str`` subclass is written as before, one character at a time, in case it iterates otherwise."""
     out = ['"']
     for ch in text:
         point = ord(ch)

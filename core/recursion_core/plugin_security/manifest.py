@@ -36,10 +36,14 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
@@ -316,6 +320,13 @@ def parse_manifest(raw: bytes) -> Manifest:
 
 
 _REVOCATION_MAGIC = "csl-revocation-store/v0"
+_SNAPSHOT_SUFFIXES = ("", "-wal", "-journal")
+_SNAPSHOT_MAX_ATTEMPTS = 5
+_SNAPSHOT_RETRY_BASE_S = 0.005
+
+
+class _SnapshotChanged(Exception):
+    """Internal sentinel raised when live revocation store files change mid-snapshot."""
 
 
 def create_revocation_store(path: str) -> None:
@@ -364,27 +375,39 @@ class TrustStore:
     the SQLite write fails, ``revoke`` still revokes in memory but refuses
     ``revocation_not_durable`` (the SQLite error does not escape). The same-uid limit
     in ``authority.py`` applies: in-process plugin code can rewrite this file (B17).
+
+    ``read_only`` is the doctor's open. It reads a private snapshot of the store
+    and any existing regular side files inside a temporary directory, so it does
+    not create files, checkpoint a WAL, or run ``ALTER TABLE`` in the live store
+    directory. The default is false, which is the daemon's open.
     """
 
     def __init__(self, trusted_keys: dict[str, str], revoked_key_ids: frozenset = frozenset(),
-                 *, revocation_store: str | None = None):
+                 *, revocation_store: str | None = None, read_only: bool = False):
         keys = {}
         for label, hex_key in trusted_keys.items():
             keys[key_id(hex_key)] = (label, hex_key)
         self._keys = MappingProxyType(keys)
         self._lock = threading.Lock()
         self._store_path = revocation_store
-        self._db = None if revocation_store is None else self._open_store(revocation_store)
         generations = {}
-        if self._db is not None:
+        if revocation_store is None:
+            self._db = None
+        elif read_only:
+            self._db = None
+            generations = self._read_store_readonly(revocation_store)
+        else:
+            self._db = self._open_store(revocation_store)
             try:
                 rows = self._db.execute("SELECT key_id, generation FROM revoked").fetchall()
             except sqlite3.DatabaseError:
                 self._db.close()
+                self._db = None
                 raise Refused("revocation_store_invalid") from None
             for kid, generation in rows:
                 if type(generation) is not int or generation < 1:
                     self._db.close()
+                    self._db = None
                     raise Refused("revocation_store_invalid")
                 generations[kid] = generation
         for kid in revoked_key_ids:
@@ -419,6 +442,188 @@ class TrustStore:
                 db.close()
                 raise Refused("revocation_store_invalid") from None
         return db
+
+    @staticmethod
+    def _check_optional_regular_file(src: str) -> None:
+        try:
+            info = os.lstat(src)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise Refused("revocation_store_invalid") from None
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise Refused("revocation_store_invalid")
+
+    @staticmethod
+    def _read_regular_file(
+        src: str, dst: str | None = None, *, missing_ok: bool
+    ) -> tuple[int, int, int, int, int, bytes] | None:
+        read_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOINHERIT", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        if not hasattr(os, "O_NOFOLLOW"):
+            try:
+                info = os.lstat(src)
+            except FileNotFoundError:
+                if missing_ok:
+                    return None
+                raise Refused("revocation_store_missing") from None
+            except OSError:
+                raise Refused("revocation_store_invalid") from None
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise Refused("revocation_store_invalid")
+        try:
+            src_fd = os.open(src, read_flags)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise Refused("revocation_store_missing") from None
+        except OSError:
+            raise Refused("revocation_store_invalid") from None
+        try:
+            try:
+                st_before = os.fstat(src_fd)
+            except OSError:
+                raise Refused("revocation_store_invalid") from None
+            if not stat.S_ISREG(st_before.st_mode):
+                raise Refused("revocation_store_invalid")
+            digest = hashlib.sha256()
+            size = 0
+            dst_fd = None
+            if dst is not None:
+                write_flags = (
+                    os.O_WRONLY
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | getattr(os, "O_CLOEXEC", 0)
+                    | getattr(os, "O_NOINHERIT", 0)
+                    | getattr(os, "O_BINARY", 0)
+                )
+                dst_fd = os.open(dst, write_flags, 0o600)
+            try:
+                while True:
+                    try:
+                        chunk = os.read(src_fd, 65536)
+                    except OSError:
+                        raise Refused("revocation_store_invalid") from None
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if dst_fd is not None:
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(dst_fd, view)
+                            view = view[written:]
+            finally:
+                if dst_fd is not None:
+                    os.close(dst_fd)
+            try:
+                st_after = os.fstat(src_fd)
+            except OSError:
+                raise Refused("revocation_store_invalid") from None
+            if (
+                st_after.st_size != st_before.st_size
+                or st_after.st_mtime_ns != st_before.st_mtime_ns
+                or size != st_after.st_size
+            ):
+                raise _SnapshotChanged()
+            return (
+                st_after.st_dev,
+                st_after.st_ino,
+                size,
+                st_after.st_mtime_ns,
+                st_after.st_ctime_ns,
+                digest.digest(),
+            )
+        finally:
+            os.close(src_fd)
+
+    @staticmethod
+    def _copy_regular_file(
+        src: str, dst: str, *, missing_ok: bool
+    ) -> tuple[int, int, int, int, int, bytes] | None:
+        return TrustStore._read_regular_file(src, dst, missing_ok=missing_ok)
+
+    @staticmethod
+    def _read_store_readonly(path: str) -> dict[str, int]:
+        """Read an existing store from a verified private snapshot without touching the live directory.
+
+        Snapshots ``path`` and any existing durable journal side files (``-wal``,
+        ``-journal``) into a private ``0700`` temporary directory, validating ``-shm``
+        as a regular file via ``os.lstat`` without copying or hashing it, and verifies
+        a second read-only pass produces identical file metadata and SHA-256 digests.
+        Retries up to ``_SNAPSHOT_MAX_ATTEMPTS`` times if live files change mid-copy
+        and raises ``revocation_store_busy`` on exhaustion. A legacy store
+        (magic ``csl-revocation-store/v0``, table ``revoked(key_id)`` only) raises
+        ``revocation_store_legacy``.
+        """
+        if not os.path.isfile(path):
+            raise Refused("revocation_store_missing")
+        rows = None
+        for attempt in range(_SNAPSHOT_MAX_ATTEMPTS):
+            try:
+                with tempfile.TemporaryDirectory(prefix="csl-ro-store-") as tmpdir:
+                    if hasattr(os, "geteuid"):
+                        os.chmod(tmpdir, 0o700)
+                    snap_base = os.path.join(tmpdir, "revoked.sqlite3")
+                    TrustStore._check_optional_regular_file(path + "-shm")
+                    before = {}
+                    for suffix in _SNAPSHOT_SUFFIXES:
+                        before[suffix] = TrustStore._copy_regular_file(
+                            path + suffix,
+                            snap_base + suffix,
+                            missing_ok=bool(suffix),
+                        )
+                    after = {}
+                    for suffix in _SNAPSHOT_SUFFIXES:
+                        after[suffix] = TrustStore._read_regular_file(
+                            path + suffix,
+                            None,
+                            missing_ok=bool(suffix),
+                        )
+                    if after != before:
+                        raise _SnapshotChanged()
+                    db = None
+                    try:
+                        db = sqlite3.connect(
+                            snap_base, isolation_level=None, check_same_thread=False, timeout=30
+                        )
+                        db.execute("PRAGMA query_only=ON")
+                        meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
+                        columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
+                        if meta.get("magic") != _REVOCATION_MAGIC:
+                            raise Refused("revocation_store_invalid")
+                        if columns == ["key_id"]:
+                            raise Refused("revocation_store_legacy", "revoked has key_id only")
+                        if "generation" not in columns:
+                            raise Refused("revocation_store_invalid")
+                        rows = db.execute("SELECT key_id, generation FROM revoked").fetchall()
+                    except sqlite3.Error:
+                        raise Refused("revocation_store_invalid") from None
+                    finally:
+                        if db is not None:
+                            db.close()
+                break
+            except _SnapshotChanged:
+                if attempt + 1 < _SNAPSHOT_MAX_ATTEMPTS:
+                    time.sleep(_SNAPSHOT_RETRY_BASE_S * (attempt + 1))
+                    continue
+                raise Refused(
+                    "revocation_store_busy",
+                    "revocation store changed while reading snapshot",
+                ) from None
+        generations = {}
+        for kid, generation in rows:
+            if type(generation) is not int or generation < 1:
+                raise Refused("revocation_store_invalid")
+            generations[kid] = generation
+        return generations
 
     @property
     def revoked(self) -> frozenset:

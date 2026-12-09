@@ -1649,5 +1649,160 @@ class NtSharingRetryTests(unittest.TestCase):
                 self.assertEqual(calls["open"], 1)
                 self.assertEqual(slept.call_count, 0)
 
+
+class EnsureDirRaceTests(unittest.TestCase):
+    """_ensure_dir makes the record folders where no descriptor pinning is offered (Windows).
+
+    Another caller may make the same folder at any moment. The tests place that other caller at
+    the exact moments a look at the path can go stale, so the race is met every run."""
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="observe-ensure-")
+        self.addCleanup(root.cleanup)
+        self.root = root.name
+        self.target = os.path.join(self.root, "observe")
+        self.outside = os.path.join(self.root, "outside")
+        os.mkdir(self.outside, 0o700)
+        os.chmod(self.outside, 0o755)
+
+    def _ensure(self):
+        _observe()._ensure_dir(self.target, home=self.root, tighten=True, base=self.root)
+
+    def _symlink_or_skip(self, source, name):
+        try:
+            os.symlink(source, name, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"no symlink on this system ({type(exc).__name__})")
+
+    def _assert_tight_dir(self):
+        self.assertTrue(os.path.isdir(self.target))
+        self.assertFalse(os.path.islink(self.target))
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(self.target).st_mode), 0o700)
+
+    def _outside_untouched(self):
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(os.lstat(self.outside).st_mode), 0o755)
+
+    def test_a_folder_made_by_the_other_caller_right_before_the_non_folder_check_is_used(self):
+        """The other caller makes the folder in the window after _ensure_dir's own look finds
+        nothing and before it judges what is there. Both looks _ensure_dir may take of the path
+        (os.path.isdir, os.lstat) open that window once; a look made by a helper of os.path does
+        not count."""
+        observe = _observe()
+        target = self.target
+        real_isdir = os.path.isdir
+        real_lstat = os.lstat
+        made = []
+
+        def other_caller():
+            if not made:
+                made.append(True)
+                os.mkdir(target, 0o755)
+
+        def from_ensure_dir():
+            return sys._getframe(2).f_globals.get("__name__") == observe.__name__
+
+        def isdir(path):
+            answer = real_isdir(path)
+            if not answer and path == target and from_ensure_dir():
+                other_caller()
+            return answer
+
+        def lstat(path, *args, **kwargs):
+            try:
+                return real_lstat(path, *args, **kwargs)
+            except FileNotFoundError:
+                if path == target and not args and not kwargs and from_ensure_dir():
+                    other_caller()
+                raise
+
+        with mock.patch.object(os.path, "isdir", isdir), mock.patch.object(os, "lstat", lstat):
+            self._ensure()
+        self.assertEqual(made, [True], "the other caller never ran")
+        self._assert_tight_dir()
+
+    def _mkdir_lost_to(self, place):
+        target = self.target
+        real_mkdir = os.mkdir
+
+        def mkdir(path, mode=0o777, *args, **kwargs):
+            if path == target:
+                place()
+                raise FileExistsError(errno.EEXIST, "File exists", path)
+            return real_mkdir(path, mode, *args, **kwargs)
+
+        return mock.patch.object(os, "mkdir", mkdir)
+
+    def test_a_folder_made_by_the_other_caller_inside_mkdir_is_used_and_tightened(self):
+        real_mkdir = os.mkdir
+        with self._mkdir_lost_to(lambda: real_mkdir(self.target, 0o755)):
+            self._ensure()
+        self._assert_tight_dir()
+
+    def test_a_symlink_put_in_place_inside_mkdir_is_refused_as_a_link(self):
+        self._symlink_or_skip(self.outside, os.path.join(self.root, "probe-link"))
+        with self._mkdir_lost_to(lambda: os.symlink(self.outside, self.target, target_is_directory=True)):
+            with self.assertRaises(OSError) as caught:
+                self._ensure()
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertTrue(os.path.islink(self.target))
+        self._outside_untouched()
+
+    def test_a_file_put_in_place_inside_mkdir_is_refused_as_not_a_folder(self):
+        def place_file():
+            with open(self.target, "wb") as handle:
+                handle.write(b"x")
+
+        with self._mkdir_lost_to(place_file):
+            with self.assertRaises(NotADirectoryError) as caught:
+                self._ensure()
+        self.assertEqual(caught.exception.errno, errno.ENOTDIR)
+        self.assertTrue(os.path.isfile(self.target))
+
+    def test_what_is_already_at_the_path_is_judged_by_one_look(self):
+        os.mkdir(self.target, 0o755)
+        self._ensure()
+        self._assert_tight_dir()
+        os.rmdir(self.target)
+        with open(self.target, "wb") as handle:
+            handle.write(b"x")
+        with self.assertRaises(NotADirectoryError) as caught:
+            self._ensure()
+        self.assertEqual(caught.exception.errno, errno.ENOTDIR)
+        os.remove(self.target)
+        self._symlink_or_skip(self.outside, self.target)
+        with self.assertRaises(OSError) as caught:
+            self._ensure()
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self._outside_untouched()
+
+    def test_two_callers_at_once_without_descriptor_pinning_each_print_a_whole_record(self):
+        """The command on the folder path Windows takes: twenty rounds of two callers at once."""
+        observe = _observe()
+        with mock.patch.object(observe, "_supports_dir_fd", return_value=False):
+            for round_number in range(20):
+                base = os.path.join(self.root, f"round-{round_number}")
+                home, project, state = (os.path.join(base, name) for name in ("home", "project", "state"))
+                for folder in (base, home, project, state):
+                    os.mkdir(folder, 0o700)
+                results = []
+                barrier = threading.Barrier(2)
+
+                def call():
+                    out = io.StringIO()
+                    barrier.wait(timeout=5)
+                    code = observe.command(out, home=home, project=project, state_home=state, runner=_login_ok)
+                    results.append((code, out.getvalue()))
+
+                threads = [threading.Thread(target=call) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                self.assertEqual(len(results), 2)
+                for code, text in results:
+                    self.assertEqual((code, json.loads(text)["code"]), (0, "ok"), (round_number, text))
+
 if __name__ == "__main__":
     unittest.main()

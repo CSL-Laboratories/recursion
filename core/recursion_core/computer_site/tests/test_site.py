@@ -720,6 +720,42 @@ class CloseDuringRequestTests(unittest.TestCase):
         self.assertLess(elapsed, io_timeout_s / 2)
         self.assertEqual({'alive after teardown': alive, 'errors': errors}, {'alive after teardown': [], 'errors': []})
 
+    def test_simulated_windows_skips_base_socket_drop_while_real_ntpath_runs_it(self):
+        import socket as _socket
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from recursion_core.computer_site.tests.site import server as site_server
+
+        class _DoneThread:
+            def join(self, _timeout=None):
+                pass
+
+        for path_mod, expect_dropped in (('posixpath', False), ('ntpath', True)):
+            with self.subTest(path_mod=path_mod):
+                srv = site_server.ThreadingHTTPServer(('127.0.0.1', 0), site_server._Handler)
+                client = left = rfile = None
+                try:
+                    client = _socket.create_connection(srv.server_address, timeout=2.0)
+                    left, _ = srv.socket.accept()
+                    rfile = left.makefile('rb')
+                    srv._active[_DoneThread()] = left
+                    fake_os = SimpleNamespace(name='nt', path=SimpleNamespace(__name__=path_mod))
+                    with mock.patch.object(site_server, 'os', fake_os):
+                        srv.drain(0.1)
+                    if expect_dropped:
+                        self.assertEqual(left.fileno(), -1)
+                    else:
+                        self.assertNotEqual(left.fileno(), -1)
+                finally:
+                    srv.server_close()
+                    if rfile is not None:
+                        rfile.close()
+                    if left is not None:
+                        left.close()
+                    if client is not None:
+                        client.close()
+
 
 if __name__ == '__main__':
     unittest.main()

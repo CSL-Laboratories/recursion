@@ -212,9 +212,10 @@ class ThreadingHTTPServer(_StandardThreadingHTTPServer):
                 request.close()
             except OSError:
                 pass
-            if os.name == 'nt' and isinstance(request, socket.socket):
-                # On Windows Winsock2, shutdown() does not wake another thread blocked in recv(),
-                # and request.close() defers closesocket() while rfile holds an IO reference.
+            if os.name == 'nt' and os.path.__name__ == 'ntpath' and isinstance(request, socket.socket):
+                # On real Windows Winsock2 (not POSIX simulated-Windows where os.path is posixpath),
+                # shutdown() does not wake another thread blocked in recv(), and request.close()
+                # defers closesocket() while rfile holds an IO reference.
                 try:
                     super(socket.socket, request).close()
                 except OSError:

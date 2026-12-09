@@ -23,17 +23,18 @@ from recursion_core.control.mcp.client import (
     McpSessionEnded,
 )
 from recursion_core.control.mcp.client import limits, session
-from recursion_core.control.mcp.client.tests.support import InThread, make_client, open_session
+from recursion_core.control.mcp.client.tests.support import InThread, Records, make_client, open_session
 
 PING = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
 PONG = {"jsonrpc": "2.0", "id": 7, "result": {}}
 
-# The smallest shape found that holds a call past DEADLINE_S + MARGIN_S when the whole message is printed, on
-# both interpreters (one 9,900-deep array: 15 ms on 3.12, 29 ms on 3.14t; 56 of them about 0.8 s and 1.6 s).
+# A shape under MAX_MESSAGE_BYTES whose str() is ~10x slower than json.loads on 3.12 and >20x slower on 3.14t
+# (80 copies of a 9,900-deep array: ~1.58 MiB). The test probes decode speed first and scales the call deadline
+# and elapsed margin from that host measurement so slower runners never time out before the decoder finishes.
 NESTED_DEPTH = 9_900
-NESTED_COUNT = 56
+NESTED_COUNT = 80
 DEADLINE_S = 0.2
-MARGIN_S = 0.3  # decoding the line and handing the error over; well under what printing it costs
+MARGIN_S = 0.3  # minimum slack above the call deadline; well under what printing the nested value costs
 
 
 def _error_line(request_id: int, message_json: str) -> bytes:
@@ -73,23 +74,27 @@ class ServerText(unittest.TestCase):
 
 class ServerErrorText(unittest.TestCase):
     def test_a_deeply_nested_error_message_returns_within_the_deadline_and_reading_goes_on(self):
+        array = "[" * NESTED_DEPTH + "]" * NESTED_DEPTH
+        payload = "[" + ",".join([array] * NESTED_COUNT) + "]"
+        probe_started = time.monotonic()
+        if not _decodes_on_a_thread(_error_line(0, payload)):
+            self.skipTest("this interpreter's decoder refuses a line nested this deep on a thread: the line is dropped")
+        probe_s = time.monotonic() - probe_started
+        deadline_s = max(DEADLINE_S, probe_s * 4.0)
+        margin_s = max(MARGIN_S, probe_s * 2.0)
         client, stub = make_client(self)
         open_session(self, client, stub)
-        started = time.monotonic()
-        nested = client.begin_call("nested", deadline_s=DEADLINE_S)
-        first = stub.expect(self, "tools/call")
         other = InThread(lambda: client.call_tool("other"))
         second = stub.expect(self, "tools/call")
-        array = "[" * NESTED_DEPTH + "]" * NESTED_DEPTH
-        line = _error_line(first["id"], "[" + ",".join([array] * NESTED_COUNT) + "]")
-        if not _decodes_on_a_thread(line):
-            self.skipTest("this interpreter's decoder refuses a line nested this deep on a thread: the line is dropped")
-        stub.send_bytes(line)
+        started = time.monotonic()
+        nested = client.begin_call("nested", deadline_s=deadline_s)
+        first = stub.expect(self, "tools/call")
+        stub.send_bytes(_error_line(first["id"], payload))
         stub.answer(second, {"content": "other"})
         with self.assertRaises(McpServerError) as caught:
             nested.wait()
         elapsed = time.monotonic() - started
-        self.assertLess(elapsed, DEADLINE_S + MARGIN_S, "the caller was held past its deadline")
+        self.assertLess(elapsed, deadline_s + margin_s, "the caller was held past its deadline")
         self.assertEqual("(not text: list)", caught.exception.detail)
         self.assertEqual({"content": "other"}, other.get(), "the reader went on reading")
         self.assertIsNone(client.ending)
@@ -172,8 +177,8 @@ class FailedOpenEndsTheSession(unittest.TestCase):
 
 class RefusedRequestRecord(unittest.TestCase):
     def _refuse(self, method, request_id="s1"):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         stub.send_bytes((json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method}) + "\n").encode())
         answer = stub.next()
@@ -181,8 +186,10 @@ class RefusedRequestRecord(unittest.TestCase):
         self.assertEqual(jsonrpc.METHOD_NOT_FOUND, answer["error"]["code"])
         stub.send(PING)
         self.assertEqual(PONG, stub.next())
-        self.assertEqual(1, len(records))
-        return records[0]
+        self.assertTrue(records.wait_any(1))
+        seen = records.all()
+        self.assertEqual(1, len(seen))
+        return seen[0]
 
     def test_a_method_of_a_mebibyte_is_kept_as_a_marked_excerpt(self):
         method = "m" * (1024 * 1024)

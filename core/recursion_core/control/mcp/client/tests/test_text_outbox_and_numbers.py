@@ -4,14 +4,13 @@ is handled after the session's ending, what is written is what the caller sent a
 that is not finite is refused.
 
 Every server here is the stub of ``support`` over pipes in the test's own process: no file, no folder, no
-process. A test that has to hold the client's writer inside a write (``_Jam``) stops the stub reading for a
+process. A test that has to hold the client's writer inside a write (``JamStub``) stops the stub reading for a
 while and lets it read again before the test ends.
 """
 
 from __future__ import annotations
 
 import ast
-import json
 import math
 import pathlib
 import threading
@@ -39,7 +38,8 @@ from recursion_core.control.mcp.client.tests.support import (
     HANG_GUARD_S,
     SHORT,
     InThread,
-    StubServer,
+    JamStub,
+    Records,
     make_client,
     open_session,
 )
@@ -50,10 +50,10 @@ PING = {"jsonrpc": "2.0", "id": "p1", "method": "ping"}
 PONG = {"jsonrpc": "2.0", "id": "p1", "result": {}}
 
 
-def _answered(test, records: list | None = None, result: dict | None = None) -> dict:
+def _answered(test, records: Records | None = None, result: dict | None = None) -> dict:
     """One ``tools/call`` answered with ``result`` on a fresh open session; the result the caller got."""
 
-    client, stub = make_client(test, **({} if records is None else {"on_record": records.append}))
+    client, stub = make_client(test, **({} if records is None else {"on_record": records}))
     open_session(test, client, stub)
     call = InThread(lambda: client.call_tool("read"))
     stub.answer(stub.expect(test, "tools/call"), result)
@@ -62,28 +62,31 @@ def _answered(test, records: list | None = None, result: dict | None = None) -> 
 
 class ResultText(unittest.TestCase):
     def test_an_embedded_text_resource_is_cut_and_marked(self):
-        records: list = []
+        records = Records()
         resource = {"uri": "memo://notes", "mimeType": "text/plain", "text": "A" * MIB}
         result = _answered(self, records, {"content": [{"type": "resource", "resource": resource}]})
         kept = result["content"][0]["resource"]
         self.assertEqual(LIMIT, len(kept["text"].encode("utf-8")))
         self.assertEqual("memo://notes", kept["uri"])
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, result["_meta"][RESULT_CUT])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
     def test_an_item_whose_type_is_spelled_otherwise_is_cut_and_marked(self):
-        records: list = []
+        records = Records()
         result = _answered(self, records, {"content": [{"type": "Text", "text": "A" * MIB}]})
         self.assertEqual(LIMIT, len(result["content"][0]["text"]))
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, result["_meta"][RESULT_CUT])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
     def test_a_text_with_no_type_is_cut_and_marked(self):
-        records: list = []
+        records = Records()
         result = _answered(self, records, {"content": [{"text": "A" * MIB}]})
         self.assertEqual(LIMIT, len(result["content"][0]["text"]))
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, result["_meta"][RESULT_CUT])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
     def test_texts_of_every_shape_share_one_budget(self):
         half = "B" * (LIMIT // 2)
@@ -97,11 +100,11 @@ class ResultText(unittest.TestCase):
         self.assertEqual(LIMIT + 10, result["_meta"][RESULT_CUT]["text_bytes"])
 
     def test_what_is_not_text_is_not_cut_here(self):
-        records: list = []
+        records = Records()
         image = {"type": "image", "data": "A" * (2 * LIMIT), "mimeType": "image/png"}
         sent = {"content": [image], "structuredContent": {"blob": "S" * (LIMIT // 2)}}  # the image is not counted
         self.assertEqual(sent, _answered(self, records, sent))
-        self.assertEqual([], records)
+        self.assertEqual([], records.all())
 
     def test_the_servers_own_meta_is_kept_beside_the_mark(self):
         result = _answered(self, None, {"content": [{"type": "text", "text": "short"}],
@@ -209,45 +212,14 @@ class SlowRecord(unittest.TestCase):
         self.assertIn(RESULT_CUT, result["_meta"])
 
 
-class _Jam(StubServer):
-    """A stub that can stop reading for a while, so the client's writer stays inside one large write."""
-
-    def __init__(self) -> None:
-        self._go = threading.Event()
-        self._go.set()
-        super().__init__()
-
-    def _read(self) -> None:
-        while True:
-            self._go.wait(HANG_GUARD_S)
-            line = self._from_client.readline()
-            if not line:
-                self._lines.put(None)
-                return
-            self._lines.put(json.loads(line))
-
-    def jam(self, test, client) -> None:
-        """Stop reading; one small call is read, then a call of 1 MiB fills the pipe and holds the writer."""
-
-        self._go.clear()
-        test.addCleanup(self._go.set)
-        client.begin_call("first")
-        test.assertEqual("first", self.expect(test, "tools/call")["params"]["name"])
-        client.begin_call("jam", {"blob": "x" * MIB})
-
-    def resume(self, test) -> None:
-        self._go.set()
-        test.assertEqual("jam", self.expect(test, "tools/call")["params"]["name"])
-
-
 def _jammed(test) -> tuple:
-    stub = _Jam()
+    stub = JamStub()
     client = session.McpClient(stub.client_in, stub.client_out)
     test.addCleanup(stub.close)
     test.addCleanup(stub.end_output)
     test.addCleanup(client.close)
     open_session(test, client, stub)
-    stub.jam(test, client)
+    stub.jam(test, client, blob_bytes=MIB, wait_writer=True)
     return client, stub
 
 

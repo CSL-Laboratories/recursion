@@ -8,13 +8,13 @@ from unittest import mock
 
 from recursion_core.control.mcp.client import SERVER_START_TIMEOUT, McpSessionEnded
 from recursion_core.control.mcp.client import session
-from recursion_core.control.mcp.client.tests.support import InThread, make_client
+from recursion_core.control.mcp.client.tests.support import InThread, Records, make_client
 
 
 class StartEnding(unittest.TestCase):
     def test_a_deadline_equal_to_the_start_bound_ends_with_the_start_ending_and_its_record(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         with mock.patch.object(session, "INITIALIZE_DEADLINE_S", 0.3):
             opening = InThread(lambda: client.open(deadline_s=0.3))
             stub.expect(self, "initialize")  # never answered
@@ -22,7 +22,8 @@ class StartEnding(unittest.TestCase):
                 opening.get()
         self.assertEqual(SERVER_START_TIMEOUT, caught.exception.code)
         self.assertEqual(SERVER_START_TIMEOUT, client.ending)
-        self.assertEqual([{"record": SERVER_START_TIMEOUT, "limit_s": 0.3}], records)
+        self.assertTrue(records.wait(SERVER_START_TIMEOUT))
+        self.assertEqual([{"record": SERVER_START_TIMEOUT, "limit_s": 0.3}], records.all())
         self.assertIsNone(stub.next(), "no cancel for initialize; the client shut the server's input")
 
 

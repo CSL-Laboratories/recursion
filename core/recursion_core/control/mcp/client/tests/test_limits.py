@@ -30,7 +30,7 @@ from recursion_core.control.mcp.client import (
     McpSessionEnded,
 )
 from recursion_core.control.mcp.client import limits, session
-from recursion_core.control.mcp.client.tests.support import SHORT, InThread, make_client, open_session
+from recursion_core.control.mcp.client.tests.support import SHORT, InThread, Records, make_client, open_session
 
 KIB = 1024
 MIB = 1024 * 1024
@@ -62,8 +62,8 @@ class FirstValues(unittest.TestCase):
 
 class Start(unittest.TestCase):
     def test_a_server_that_answers_initialize_after_ten_seconds_is_given_up_at_five(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         started = time.monotonic()
         opening = InThread(client.open)
         request = stub.expect(self, "initialize")
@@ -77,7 +77,8 @@ class Start(unittest.TestCase):
         self.assertEqual(SERVER_START_TIMEOUT, caught.exception.code)
         self.assertEqual(SERVER_START_TIMEOUT, client.ending)
         self.assertIsNone(client.protocol_version)
-        self.assertEqual([SERVER_START_TIMEOUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(SERVER_START_TIMEOUT))
+        self.assertEqual([SERVER_START_TIMEOUT], [r["record"] for r in records.all()])
         self.assertIsNone(stub.next(), "no cancel for initialize; the client shut the server's input")
         with self.assertRaises(McpSessionEnded) as after:
             client.list_tools()
@@ -106,8 +107,8 @@ class Start(unittest.TestCase):
 
 class ToolResult(unittest.TestCase):
     def test_a_one_mebibyte_result_is_cut_at_256_kib_and_marked(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         call = InThread(lambda: client.call_tool("big"))
         request = stub.expect(self, "tools/call")
@@ -116,7 +117,8 @@ class ToolResult(unittest.TestCase):
         self.assertEqual(256 * KIB, len(_text(result).encode()))
         self.assertEqual({"limit_bytes": 256 * KIB, "text_bytes": MIB}, result["_meta"][RESULT_CUT])
         self.assertFalse(result["isError"])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
         self.assertIsNone(client.ending)
 
     def test_a_result_at_the_limit_is_untouched(self):
@@ -144,8 +146,8 @@ class ToolResult(unittest.TestCase):
 
 class ToolList(unittest.TestCase):
     def test_a_list_of_600_tools_is_listed_to_512_typed(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         listing = InThread(client.list_tools)
         stub.answer(stub.expect(self, "tools/list"), {"tools": _tools(600)})
@@ -153,7 +155,8 @@ class ToolList(unittest.TestCase):
         self.assertEqual(_tools(512), tools)
         self.assertEqual(TOOL_LIST_CUT, tools.cut)
         self.assertEqual(_tools(512), client.tools)
-        self.assertEqual([{"record": TOOL_LIST_CUT, "limit": 512, "listed": 600}], records)
+        self.assertTrue(records.wait(TOOL_LIST_CUT))
+        self.assertEqual([{"record": TOOL_LIST_CUT, "limit": 512, "listed": 600}], records.all())
         self.assertIsNone(client.ending)
 
     def test_no_page_is_asked_for_past_the_limit(self):
@@ -185,16 +188,18 @@ class CutOff(unittest.TestCase):
         return call.get()
 
     def _timed_out(self, client, stub) -> McpClientError:
-        """One call past the client's own deadline (lowered here to 0.1 s), a breach; its request is read."""
+        """One call past the client's own deadline (lowered here to 0.5 s), a breach; its request is read."""
 
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.1), self.assertRaises(McpClientError) as caught:
-            InThread(lambda: client.call_tool("slow")).get()
-        stub.expect(self, "tools/call")
+        with mock.patch.object(session, "CALL_DEADLINE_S", 0.5):
+            call = InThread(lambda: client.call_tool("slow"))
+            stub.expect(self, "tools/call")
+            with self.assertRaises(McpClientError) as caught:
+                call.get()
         return caught.exception
 
     def test_a_third_breach_cuts_the_server_off_for_the_rest_of_the_session(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         for _ in range(2):
             self._timed_out(client, stub)
@@ -203,8 +208,10 @@ class CutOff(unittest.TestCase):
         third = self._timed_out(client, stub)
         self.assertEqual(CALL_TIMEOUT, third.code, "the third breach still reaches its caller, typed")
         self.assertEqual(SERVER_CUT_OFF, client.ending)
-        self.assertEqual([CALL_TIMEOUT] * 3 + [SERVER_CUT_OFF], [r["record"] for r in records])
-        self.assertEqual({"record": SERVER_CUT_OFF, "breaches": 3}, records[-1])
+        self.assertTrue(records.wait(SERVER_CUT_OFF))
+        seen_records = records.all()
+        self.assertEqual([CALL_TIMEOUT] * 3 + [SERVER_CUT_OFF], [r["record"] for r in seen_records])
+        self.assertEqual({"record": SERVER_CUT_OFF, "breaches": 3}, seen_records[-1])
         stub.expect(self, "notifications/cancelled")  # sent for the third call before the session ended
         self.assertIsNone(stub.next(), "the client shut the server's input")
         with self.assertRaises(McpSessionEnded) as caught:
@@ -215,17 +222,21 @@ class CutOff(unittest.TestCase):
         client, stub = make_client(self)
         open_session(self, client, stub)
         for _ in range(MAX_BREACHES):
-            with self.assertRaises(McpClientError) as caught:
-                InThread(lambda: client.call_tool("slow", deadline_s=0.1)).get()
-            self.assertEqual(CALL_TIMEOUT, caught.exception.code)
+            call = InThread(lambda: client.call_tool("slow", deadline_s=0.5))
             stub.expect(self, "tools/call")
+            with self.assertRaises(McpClientError) as caught:
+                call.get()
+            self.assertEqual(CALL_TIMEOUT, caught.exception.code)
             stub.expect(self, "notifications/cancelled")
         self.assertIsNone(client.ending)
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.1):
+        with mock.patch.object(session, "CALL_DEADLINE_S", 0.5):
             for number in range(MAX_BREACHES):
+                call = InThread(lambda: client.call_tool("slow"))
+                stub.expect(self, "tools/call")
                 with self.assertRaises(McpClientError) as caught:
-                    InThread(lambda: client.call_tool("slow")).get()
+                    call.get()
                 self.assertEqual(CALL_TIMEOUT, caught.exception.code)
+                stub.expect(self, "notifications/cancelled")
                 if number < MAX_BREACHES - 1:
                     self.assertIsNone(client.ending)
         self.assertEqual(SERVER_CUT_OFF, client.ending)
@@ -274,8 +285,8 @@ class CutOff(unittest.TestCase):
 
 class Message(unittest.TestCase):
     def test_a_message_over_two_mebibytes_is_refused_as_before_and_recorded(self):
-        records: list = []
-        client, stub = make_client(self, on_record=records.append)
+        records = Records()
+        client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         call = InThread(lambda: client.call_tool("big"))
         stub.expect(self, "tools/call")
@@ -283,7 +294,8 @@ class Message(unittest.TestCase):
         with self.assertRaises(McpSessionEnded) as caught:
             call.get()
         self.assertEqual(MESSAGE_TOO_LARGE, caught.exception.code)
-        self.assertEqual([{"record": MESSAGE_TOO_LARGE, "limit_bytes": MAX_MESSAGE_BYTES}], records)
+        self.assertTrue(records.wait(MESSAGE_TOO_LARGE))
+        self.assertEqual([{"record": MESSAGE_TOO_LARGE, "limit_bytes": MAX_MESSAGE_BYTES}], records.all())
 
 
 if __name__ == "__main__":

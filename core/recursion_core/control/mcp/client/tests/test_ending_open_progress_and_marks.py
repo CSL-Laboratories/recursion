@@ -7,13 +7,12 @@ Every server here is the stub of ``support`` over pipes in the test's own proces
 process. Each session here starts at most eight threads (the client's reader and writer, the stub's reader, at
 most four waiting calls and one reporter), a test makes at most four sessions, and every wait gives up after
 ``HANG_GUARD_S``. A test that has to hold the
-client's writer inside a write (``_Jam``) stops the stub reading for a while and lets it read again before the
+client's writer inside a write (``JamStub``) stops the stub reading for a while and lets it read again before the
 test ends.
 """
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 import unittest
@@ -33,7 +32,7 @@ from recursion_core.control.mcp.client import (
     McpSessionEnded,
 )
 from recursion_core.control.mcp.client import session
-from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, InThread, StubServer, make_client, open_session
+from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, InThread, JamStub, Records, StubServer, make_client, open_session
 
 MIB = 1024 * 1024
 LIMIT = MAX_TOOL_RESULT_TEXT_BYTES
@@ -48,49 +47,14 @@ def _until(test, condition, what: str) -> None:
         time.sleep(0.01)
 
 
-class _Jam(StubServer):
-    """A stub that can stop reading and read again: ``jam`` holds the client's writer inside a write."""
-
-    def __init__(self) -> None:
-        self._go = threading.Event()
-        self._go.set()
-        super().__init__()
-
-    def _read(self) -> None:
-        while True:
-            self._go.wait(HANG_GUARD_S)
-            line = self._from_client.readline()
-            if not line:
-                self._lines.put(None)
-                return
-            self._lines.put(json.loads(line))
-
-    def jam(self, test, client) -> None:
-        """Stop reading; one small call is read, then a call of 1 MiB fills the pipe and holds the writer."""
-
-        self._go.clear()
-        test.addCleanup(self._go.set)
-        client.begin_call("first")
-        test.assertEqual("first", self.expect(test, "tools/call")["params"]["name"])
-        client.begin_call("jam", {"blob": "x" * MIB})
-        # the writer has taken it: its write is under way, whatever ends the session next
-        _until(test, lambda: not client._outbox, "the writer did not take the jam")
-
-    def resume(self, test) -> None:
-        """Read again: the rest of the write under way comes first."""
-
-        self._go.set()
-        test.assertEqual("jam", self.expect(test, "tools/call")["params"]["name"])
-
-
 def _jammed(test) -> tuple:
-    stub = _Jam()
+    stub = JamStub()
     client = McpClient(stub.client_in, stub.client_out)
     test.addCleanup(stub.close)
     test.addCleanup(stub.end_output)
     test.addCleanup(client.close)
     open_session(test, client, stub)
-    stub.jam(test, client)
+    stub.jam(test, client, blob_bytes=MIB, wait_writer=True)
     return client, stub
 
 
@@ -286,8 +250,8 @@ class OnlyASoundReportGivesTime(unittest.TestCase):
 
 
 def _answered(test, result: dict) -> tuple:
-    records: list = []
-    client, stub = make_client(test, on_record=records.append)
+    records = Records()
+    client, stub = make_client(test, on_record=records)
     open_session(test, client, stub)
     call = InThread(lambda: client.call_tool("read"))
     stub.answer(stub.expect(test, "tools/call"), result)
@@ -306,13 +270,15 @@ class EveryTextOfAnItemSharesTheBudget(unittest.TestCase):
                 self.assertEqual("memo://a", kept["uri"])
                 self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB + (1 if key != "name" else 0)},
                                  got["_meta"][RESULT_CUT])
-                self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+                self.assertTrue(records.wait(RESULT_CUT))
+                self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
     def test_a_bare_string_item_is_cut_and_marked_and_left_out_once_the_budget_is_spent(self):
         got, records = _answered(self, {"content": ["S" * MIB]})
         self.assertEqual(["S" * LIMIT], got["content"])
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, got["_meta"][RESULT_CUT])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
         got, _records = _answered(self, {"content": [{"type": "text", "text": "T" * LIMIT}, "late"]})
         self.assertEqual([{"type": "text", "text": "T" * LIMIT}], got["content"])
         self.assertEqual(LIMIT + 4, got["_meta"][RESULT_CUT]["text_bytes"])
@@ -326,13 +292,14 @@ class EveryTextOfAnItemSharesTheBudget(unittest.TestCase):
         self.assertEqual({"type": "text", "text": "short"}, got["content"][0])
         self.assertEqual({"uri": "memo://a", "blob": "AAAA"}, got["content"][1]["resource"])
         self.assertEqual({RESULT_CUT: {"limit_bytes": LIMIT, "text_bytes": 5, "left_out": ["_meta"]}}, got["_meta"])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
     def test_a_small_items_meta_and_a_short_bare_string_pass_whole_and_unmarked(self):
         sent = {"content": [{"type": "text", "text": "short", "_meta": {"k": 1}}, "plain"]}
         got, records = _answered(self, sent)
         self.assertEqual(sent, got)
-        self.assertEqual([], records)
+        self.assertEqual([], records.all())
 
 
 class OnlyTheClientWritesItsMark(unittest.TestCase):
@@ -342,13 +309,14 @@ class OnlyTheClientWritesItsMark(unittest.TestCase):
                                         "_meta": {RESULT_CUT: forged, "k": 1}})
         self.assertNotIn(RESULT_CUT, got["_meta"])
         self.assertEqual(1, got["_meta"]["k"], "the server's other keys are kept")
-        self.assertEqual([], records)
+        self.assertEqual([], records.all())
 
     def test_a_servers_own_cut_mark_in_a_cut_result_is_replaced_by_the_clients(self):
         got, records = _answered(self, {"content": [{"type": "text", "text": "x" * MIB}],
                                         "_meta": {RESULT_CUT: {"limit_bytes": 1, "text_bytes": 2}}})
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, got["_meta"][RESULT_CUT])
-        self.assertEqual([RESULT_CUT], [r["record"] for r in records])
+        self.assertTrue(records.wait(RESULT_CUT))
+        self.assertEqual([RESULT_CUT], [r["record"] for r in records.all()])
 
 
 if __name__ == "__main__":

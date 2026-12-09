@@ -217,6 +217,7 @@ class WhatCounts(unittest.TestCase):
                                  _call(self, client, stub, {"content": [{"type": "text", "text": "ok"}]}))
             big = _call(self, client, stub, {"content": [{"type": "text", "text": "x" * (LIMIT + 1)}]})
             self.assertEqual({"limit_bytes": LIMIT, "text_bytes": LIMIT + 1}, big["_meta"][RESULT_CUT])
+        self.assertTrue(records.wait(RESULT_CUT, 3))
         self.assertEqual(3, len(records.named(RESULT_CUT)))
         self.assertEqual([], records.named(SERVER_CUT_OFF))
         self.assertIsNone(client.ending, "a cut result is marked and recorded, not counted")
@@ -229,6 +230,7 @@ class WhatCounts(unittest.TestCase):
             for _ in range(3):
                 _timeout(self, client)
         self.assertEqual(SERVER_CUT_OFF, client.ending)
+        self.assertTrue(records.wait(SERVER_CUT_OFF, 1))
         self.assertEqual([{"record": SERVER_CUT_OFF, "breaches": 3}], records.named(SERVER_CUT_OFF))
 
     def test_a_breach_older_than_the_window_no_longer_counts(self):
@@ -300,6 +302,7 @@ class Progress(unittest.TestCase):
         self.assertEqual(CALL_TIMEOUT, caught.exception.code)
         self.assertGreaterEqual(took, 1.45, "the reports kept it past its 0.5 s deadline")
         self.assertLess(took, 1.5 + MARGIN_S, "the ceiling of 1.5 s ended it")
+        self.assertTrue(records.wait(CALL_TIMEOUT, 1))
         self.assertEqual([{"record": CALL_TIMEOUT, "request": request["id"], "reason": session.CALL_CUT_CEILING}],
                          records.named(CALL_TIMEOUT))
         self.assertIsNone(client.ending, "one breach")
@@ -358,6 +361,7 @@ class OneBudget(unittest.TestCase):
         got, records, client = _answered(self, result)
         mark = got["_meta"][RESULT_CUT]
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": 5, "left_out": [part]}, mark)
+        self.assertTrue(records.wait(RESULT_CUT, 1))
         self.assertEqual([{"record": RESULT_CUT, **mark}], records.named(RESULT_CUT))
         self.assertIsNone(client.ending, "a part left out is recorded once and not counted")
         self.assertEqual("short", got["content"][0]["text"], "the text is whole")
@@ -412,6 +416,7 @@ class ContentThatIsNotAList(unittest.TestCase):
         got, records, client = _answered(self, {"content": "x" * MIB})
         self.assertEqual("x" * LIMIT, got["content"])
         self.assertEqual({"limit_bytes": LIMIT, "text_bytes": MIB}, got["_meta"][RESULT_CUT])
+        self.assertTrue(records.wait(RESULT_CUT, 1))
         self.assertEqual(1, len(records.named(RESULT_CUT)))
         self.assertIsNone(client.ending)
 

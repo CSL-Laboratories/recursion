@@ -606,14 +606,17 @@ def _persist(state_home: str, home: str, report: dict) -> str:
 
 def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None) -> None:
     _refuse_linked_component(path, base=base)
-    if os.path.islink(path):
-        raise OSError(errno.ELOOP, "link", path)
-    if os.path.isdir(path):
+    # One lstat tells a link, a folder and anything else apart in the same look, so a folder
+    # another caller makes meanwhile is never taken for something that is not a folder.
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        _refuse_unless_dir(path, info)
         if tighten:
             os.chmod(path, 0o700)
         return
-    if os.path.lexists(path):
-        raise NotADirectoryError(errno.ENOTDIR, "not a directory", path)
     parent = os.path.dirname(path)
     parent_at_or_above_base = (
         base is not None
@@ -627,11 +630,22 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
         _ensure_dir(parent, home=home, tighten=False, base=base)
     try:
         os.mkdir(path, 0o700)
-    except FileExistsError:
-        # The other caller created this directory. A symlink is still refused.
-        if os.path.islink(path) or not os.path.isdir(path):
-            raise
+    except FileExistsError as exc:
+        # The other caller made something here first. One lstat judges it: only a folder that
+        # is no link is used; a symlink is still refused.
+        try:
+            info = os.lstat(path)
+        except OSError:
+            raise exc from None
+        _refuse_unless_dir(path, info, cause=exc)
     os.chmod(path, 0o700)
+
+
+def _refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(errno.ELOOP, "link", path) from cause
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "not a directory", path) from cause
 
 
 def _real_dir(path: str) -> bool:

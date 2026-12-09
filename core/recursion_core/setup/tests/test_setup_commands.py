@@ -20,6 +20,7 @@ import recursion_core
 from recursion_core import _entrypoints as entry
 from recursion_core.control.commands import setup
 from recursion_core.daemon_install import UNIT_NAME, Roots, service_fields
+from recursion_core.plugin_security.signing import backend_available
 
 PY = "/opt/recursion/venv/bin/python3.14t"
 PY_NEXT = "/opt/recursion/venv-2/bin/python3.14t"
@@ -41,7 +42,7 @@ def _refusing_probe(interpreter):
     raise AssertionError("uninstall must not start the interpreter")
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class CommandTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="setup-cmd-")
@@ -65,9 +66,16 @@ class CommandTests(unittest.TestCase):
         store_dir = os.path.join(self.home, ".local", "state", "recursion", "plugin-security")
         stores = [{"kind": "breaker_store", "path": os.path.join(store_dir, "breaker.sqlite3"), "created": True},
                   {"kind": "revocation_store", "path": os.path.join(store_dir, "revoked.sqlite3"), "created": True}]
+        # The install's own authority key is made and the ledger bound to it; with no cryptography in this
+        # interpreter no key can be made, and the detail says so.
+        ledger = ({"kind": "ledger", "path": os.path.join(store_dir, "ledger.sqlite3"), "created": True,
+                   "detail": ""} if backend_available() else
+                  {"kind": "ledger", "path": os.path.join(store_dir, "ledger.sqlite3"), "created": False,
+                   "detail": "needs the cryptography package to make this install's authority key "
+                             "(csl-recursion[plugins])"})
         self.assertEqual(answer, {
             "code": "ok", "action": "install", "changed": True, "unit": self.unit, "interpreter": PY,
-            "stores": stores,
+            "stores": stores, "ledger": ledger,
             "next": [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", UNIT_NAME]]})
         with open(self.unit, encoding="utf-8") as handle:
             first = handle.read()
@@ -318,17 +326,18 @@ class CommandTests(unittest.TestCase):
                 self.assertEqual((code, answer["code"]), (0, "ok"))
 
     # The S6 integration sweep, F1 on #410 (P1), by this command's environment: a daemon started with
-    # XDG_STATE_HOME keeps its state there, and the unit puts it in ~/.local/state/recursion.
-    def test_a_state_home_elsewhere_is_refused_by_install_and_upgrade(self):
+    # XDG_STATE_HOME keeps its state there. The owner answered that a person may choose the state folder
+    # through XDG_STATE_HOME: install and upgrade refuse a relative one (test_chosen_state_home.py has the rest).
+    def test_a_relative_state_home_is_refused_by_install_and_upgrade(self):
         custom = os.path.join(self._tmp.name, "custom-state")
-        for value in (custom, "relative/state"):
-            for action in ("install", "upgrade"):
-                with self.subTest(value=value, action=action):
-                    code, answer = self.run_action(action, probe=_refusing_probe, environ={"XDG_STATE_HOME": value})
-                    self.assertEqual((code, answer["code"], answer["action"]), (1, "state_home_elsewhere", action))
-                    self.assertIn(f"in {value}/recursion", answer["detail"])
-                    self.assertIn(f"`env -u XDG_STATE_HOME recursiond {action}`", answer["detail"])
-                    self.assertEqual(os.listdir(self.home), [])
+        value = "relative/state"
+        for action in ("install", "upgrade"):
+            with self.subTest(value=value, action=action):
+                code, answer = self.run_action(action, probe=_refusing_probe, environ={"XDG_STATE_HOME": value})
+                self.assertEqual((code, answer["code"], answer["action"]), (1, "state_home_relative", action))
+                self.assertIn(f"XDG_STATE_HOME is {value}", answer["detail"])
+                self.assertIn("absolute path, or unset it", answer["detail"])
+                self.assertEqual(os.listdir(self.home), [])
         code, answer = self.run_action("uninstall", environ={"XDG_STATE_HOME": custom})  # it touches no state
         self.assertEqual((code, answer["code"], answer["changed"]), (0, "ok", False))
         state = os.path.join(self.home, ".local", "state")
@@ -426,6 +435,72 @@ class RealProbeTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(answer["code"], {"not_installed", "interpreter_not_free_threaded"})
             self.assertEqual(os.listdir(home), [])
+
+    def test_the_probe_argv_is_the_warning_vector_without_gil(self):
+        # Isolated, RuntimeWarning is an error, and -X gil=0 is absent: that flag would hide an
+        # extension that switches the GIL on. The vector is the whole argument list.
+        seen = {}
+
+        def capture(argv, **kwargs):
+            seen["argv"] = list(argv)
+            return mock.Mock(returncode=0, stdout=json.dumps(
+                {"implementation": "cpython", "version": [3, 14], "free_threaded_build": True, "package": None}))
+
+        interpreter = "python3.14t"
+        with mock.patch.object(setup.subprocess, "run", side_effect=capture):
+            setup.probe_interpreter(interpreter)
+        self.assertEqual(seen["argv"], [
+            interpreter, "-I", "-W", "error::RuntimeWarning", "-c", setup._PROBE])
+        self.assertNotIn("-X", seen["argv"])
+        self.assertNotIn("gil=0", seen["argv"])
+
+    def test_a_probe_script_that_emits_a_runtime_warning_is_a_typed_failure(self):
+        # The same script prints an answer after the warning. With the flag the warning fails the
+        # process first, so install is interpreter_unknown and not ok, and it writes nothing.
+        script = (
+            "import json, warnings\n"
+            "warnings.warn('extension switched the GIL on', RuntimeWarning)\n"
+            "print(json.dumps({'implementation': 'cpython', 'version': [3, 14], "
+            "'free_threaded_build': True, 'package': 'x'}))\n"
+        )
+        with mock.patch.object(setup, "_PROBE", script), tempfile.TemporaryDirectory() as home:
+            with self.assertRaises(setup.InstallRefused) as caught:
+                setup.probe_interpreter(sys.executable)
+            self.assertEqual(caught.exception.kind, "interpreter_unknown")
+            self.assertIn("exit 1", caught.exception.detail)
+            out = io.StringIO()
+            code = setup.run("install", out=out, roots=Roots(home=home), interpreter=sys.executable,
+                             package=PACKAGE, environ={})
+            answer = json.loads(out.getvalue())
+            self.assertEqual((code, answer["code"], answer["action"]), (1, "interpreter_unknown", "install"))
+            self.assertNotEqual(answer["code"], "ok")
+            self.assertEqual(os.listdir(home), [])
+
+    def test_the_real_probe_with_the_warning_flag_reports_ok(self):
+        # This interpreter, for real: the new flag is on the argument list and the probe answers.
+        recorded = {}
+        real_run = subprocess.run
+
+        def wrapped(argv, **kwargs):
+            recorded["argv"] = list(argv)
+            done = real_run(argv, **kwargs)
+            recorded["returncode"] = done.returncode
+            recorded["stderr"] = done.stderr
+            return done
+
+        with mock.patch.object(setup.subprocess, "run", side_effect=wrapped):
+            try:
+                info = setup.probe_interpreter(sys.executable)
+            except setup.InstallRefused as exc:
+                self.fail(f"{exc.kind}: {exc.detail}\n{recorded.get('stderr')}")
+        self.assertEqual(recorded["argv"], [
+            sys.executable, "-I", "-W", "error::RuntimeWarning", "-c", setup._PROBE])
+        self.assertNotIn("-X", recorded["argv"])
+        self.assertNotIn("gil=0", recorded["argv"])
+        self.assertEqual(recorded["returncode"], 0, recorded.get("stderr"))
+        self.assertEqual(info["implementation"], sys.implementation.name)
+        self.assertEqual(info["version"], list(sys.version_info[:2]))
+        self.assertEqual(info["free_threaded_build"], bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
 
 
 class CommandFamilyShapeTests(unittest.TestCase):

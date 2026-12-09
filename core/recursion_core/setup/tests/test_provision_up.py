@@ -91,7 +91,7 @@ def _guard_systemctl():
     return mock.patch("subprocess.run", run)
 
 
-@unittest.skipUnless(os.name == "posix", "the installer is Linux-only")
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
 class ProvisionTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="provision-")
@@ -118,6 +118,7 @@ class ProvisionTests(unittest.TestCase):
         with mock.patch.object(entry, "_linux", return_value=True), \
                 mock.patch.object(setup, "default_roots", return_value=self.roots), \
                 mock.patch.object(setup, "probe_interpreter", _probe()), \
+                mock.patch.dict(os.environ, {}, clear=True), \
                 _guard_systemctl():
             code, out, err = _main(["provision"])
         self.assertNotEqual(code, 2, f"provision is still an unknown command\n{err}\n{out}")
@@ -214,20 +215,7 @@ class ProvisionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.run_provision(probe=leave)
 
-    def test_off_linux_provision_refuses_before_it_writes(self):
-        with mock.patch.object(entry, "_linux", return_value=False), \
-                mock.patch.object(setup, "provision") as provision:
-            code, out, _ = _main(["provision"])
-        self.assertEqual(code, 1)
-        self.assertEqual(json.loads(out)["code"], "platform_unsupported")
-        provision.assert_not_called()
-
-    def test_help_lists_provision(self):
-        code, out, _ = _main(["--help"])
-        self.assertEqual(code, 0)
-        self.assertIn("provision", out)
-
-
+@unittest.skipUnless(sys.platform.startswith("linux"), "up is Linux-only")
 class UpTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="up-sock-")
@@ -392,6 +380,37 @@ class UpTests(unittest.TestCase):
         self.assertEqual((code, answer["code"]), (1, "doctor_failed"))
         self.assertEqual(self.calls, [])
 
+
+class ProvisionAndUpOffLinuxTests(unittest.TestCase):
+    """Cross-platform refusal, CLI help, and runner allowlist checks that run on every OS."""
+
+    def test_off_linux_provision_refuses_before_it_writes(self):
+        with mock.patch.object(entry, "_linux", return_value=False), \
+                mock.patch.object(setup, "provision") as provision:
+            code, out, _ = _main(["provision"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["code"], "platform_unsupported")
+        provision.assert_not_called()
+
+    def test_provision_command_itself_refuses_off_linux(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                out = io.StringIO()
+                with mock.patch.object(setup.sys, "platform", platform), \
+                        mock.patch.object(setup, "default_roots") as roots, \
+                        mock.patch.object(setup, "provision") as provision:
+                    code = setup.provision_command(out=out)
+                answer = json.loads(out.getvalue())
+                self.assertEqual((code, answer["code"], answer["action"]), (1, "platform_unsupported", "provision"))
+                self.assertIn(platform, answer["detail"])
+                roots.assert_not_called()
+                provision.assert_not_called()
+
+    def test_help_lists_provision(self):
+        code, out, _ = _main(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("provision", out)
+
     def test_the_default_runner_is_systemctl_with_those_arguments_only(self):
         import recursion_core.setup.up as up
 
@@ -432,12 +451,20 @@ class UpTests(unittest.TestCase):
     def test_up_itself_refuses_off_linux_before_the_runner(self):
         import recursion_core.setup.up as up
 
-        with mock.patch.object(up.sys, "platform", "darwin"):
-            out = io.StringIO()
-            code = up.command(out=out, runner=self._runner, report=_report(), socket_wait=lambda *_: True)
-        self.assertEqual(code, 1)
-        self.assertEqual(json.loads(out.getvalue())["code"], "platform_unsupported")
-        self.assertEqual(self.calls, [])
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                calls = []
+                out = io.StringIO()
+                with mock.patch.object(up.sys, "platform", platform):
+                    code = up.command(
+                        out=out,
+                        runner=lambda args: calls.append(list(args)) or 0,
+                        report=_report(),
+                        socket_wait=lambda *_: True,
+                    )
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out.getvalue())["code"], "platform_unsupported")
+                self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

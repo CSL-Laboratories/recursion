@@ -64,6 +64,8 @@ ENGINE_EXEC = Path(__file__).with_name('engine_exec.py')
 # The #916 procedure as unit properties (PRODUCT.md d84cdd26 section 11.3, lines 3039-3041).
 STOP_PROPERTIES = ('KillSignal=SIGINT', 'TimeoutStopSec=2s', 'SendSIGKILL=yes')
 MAX_LINE_BYTES = 16 * 1024 * 1024
+# How far a stdout read cursor may run into its buffer before the taken front is cut away.
+_COMPACT_BYTES = 64 * 1024
 SEND_TIMEOUT_S = 30.0
 # systemd-run expands $VAR, ${VAR} and $$ in the command line unless told not to, and it can be
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
@@ -511,7 +513,10 @@ class UnitEngineProcess:
         self._daemon, self.run_id = daemon, run_id
         self._stdin, self._pidfd, self._poll_s = stdin_fd, pidfd, poll_s
         self._out = os.open(stdout_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        self._buffer = b''
+        # Read stdout not yet returned is self._buffer[self._cursor:]; self._buffer[self._cursor:self._scan]
+        # holds no newline, so each find starts at the new bytes and a line costs its own length, not the buffer's.
+        self._buffer = bytearray()
+        self._cursor = self._scan = 0
         self._liveness_at = 0.0
         self._ended_seen = False
         self.fenced = []
@@ -558,14 +563,29 @@ class UnitEngineProcess:
             log.exception('liveness read for %s failed', self.run_id)
         return self._ended_seen
 
+    def _take(self, end, after):
+        """The held bytes up to ``end``, as bytes; the next read starts at ``after``.
+
+        The buffer is dropped once all of it is taken, and its taken front is cut once that front is at
+        least ``_COMPACT_BYTES`` and at least half of it, so memory stays bounded by what is still held."""
+        line = bytes(self._buffer[self._cursor:end])
+        if after >= len(self._buffer):
+            self._buffer = bytearray()
+            after = 0
+        elif after >= _COMPACT_BYTES and 2 * after >= len(self._buffer):
+            del self._buffer[:after]
+            after = 0
+        self._cursor = self._scan = after
+        return line
+
     def read_line(self, timeout_s):
         deadline = time.monotonic() + timeout_s
         while True:
-            cut = self._buffer.find(b'\n')
+            cut = self._buffer.find(b'\n', self._scan)
             if cut >= 0:
-                line, self._buffer = self._buffer[:cut], self._buffer[cut + 1:]
-                return line.decode('utf-8', 'replace')
-            if len(self._buffer) > MAX_LINE_BYTES:
+                return self._take(cut, cut + 1).decode('utf-8', 'replace')
+            self._scan = len(self._buffer)
+            if self._scan - self._cursor > MAX_LINE_BYTES:
                 raise OSError(errno.EMSGSIZE, 'engine stdout line is too long')
             ended = self._ended()  # read liveness first, so output written before the exit is not missed
             chunk = os.read(self._out, 65536)
@@ -573,9 +593,8 @@ class UnitEngineProcess:
                 self._buffer += chunk
                 continue
             if ended:
-                if self._buffer:
-                    line, self._buffer = self._buffer, b''
-                    return line.decode('utf-8', 'replace')
+                if self._scan > self._cursor:
+                    return self._take(self._scan, self._scan).decode('utf-8', 'replace')
                 return None
             left = deadline - time.monotonic()
             if left <= 0:

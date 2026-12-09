@@ -1341,7 +1341,7 @@ class ProvenNeedsEveryCheckTests(unittest.TestCase):
                          _descriptors_unaccounted=lambda: [], _kept_and_not_closed=lambda: ([], []),
                     _held_objects=lambda: ({k: "not_tried" if k in wall_linux.HELD_NOT_TRIED else "closed_by_wall" for k in wall_linux.HELD_KINDS}, dict(wall_linux.HELD_NOT_TRIED)), _plant_held=lambda: None)  # the runner's own are not judged; as if walled here
         with mock.patch.multiple(wall_linux, create=True, **stand_ins, **patches), \
-                mock.patch.dict(wall_linux._STATE, {"allow_in_force": {"source": "beside_the_wall", "shipped": True, "digest": "sha256:" + "0" * 64, "rows": 187, "rows_not_shipped": [], "rows_taken_out": []}}):
+                mock.patch.dict(wall_linux._STATE, {"allow_in_force": {"source": "beside_the_wall", "shipped": True, "digest": "sha256:" + "0" * 64, "rows": 187, "rows_not_shipped": [], "rows_taken_out": []}, "scopes": wall_linux._ruleset_attr(wall_linux._landlock_abi(wall_linux._libc()))[1]}):
             return wall_linux.probe_wall("/nonexistent/canary", 1)
 
     def test_the_record_holds_the_eight_checks(self):

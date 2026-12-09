@@ -43,6 +43,7 @@ import shlex
 import signal
 import stat
 import subprocess
+import urllib.parse
 
 __all__ = ["SourceRefused", "fetch_plugin_source", "registry_address", "registry_checkout"]
 
@@ -50,7 +51,11 @@ _GIT = "/usr/bin/git"
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
+# A file name in a registry's tree: a release folder may hold "+" (registry.py _VERSION_DIR allows it).
+_REGISTRY_SEGMENT = re.compile(r"[A-Za-z0-9._+-]+")
 _ABS = re.compile(r"/[A-Za-z0-9._/-]+")
+# A registry's local path may also hold a space (a mirror under "Plugin Registries").
+_REGISTRY_ABS = re.compile(r"/[A-Za-z0-9._/ -]+")
 _HTTPS = re.compile(r"https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._-]+)+")
 _INSTALL_SCRIPT_NAMES = frozenset({
     "install", "install.sh", "install.py", "install.bash", "install.cmd",
@@ -118,14 +123,15 @@ def fetch_plugin_source(repository: str, commit: str, path: str, *, expected_sha
 def registry_address(address: object) -> tuple[str, str]:
     """``(kind, value)`` for a registry address: ``local`` with a folder path, or ``https`` with the URL.
 
-    A ``file://`` address is its folder path. Every other scheme, a ``git@`` path, a URL with a user,
+    A ``file://`` address is its folder path, percent-decoded. Every other scheme, a ``git@`` path, a URL with a user,
     a query or a fragment, and a relative path refuse ``registry_address_refused``.
     """
     if type(address) is not str or not address or "\x00" in address or "\n" in address:
         raise SourceRefused("registry_address_refused")
     lowered = address.lower()
     if lowered.startswith("file://"):
-        return "local", address[len("file://"):]
+        # A file:// address is percent-encoded ("%20" is a space); the decoded path is checked as any other.
+        return "local", urllib.parse.unquote(address[len("file://"):])
     if lowered.startswith("https://"):
         if address.startswith("https://") and _HTTPS.fullmatch(address) is not None:
             return "https", address
@@ -149,7 +155,7 @@ def registry_checkout(address: str, commit: str):
     kind, value = registry_address(address)
     if kind != "local":
         raise SourceRefused("registry_transport_unproven")
-    source = str(_require_local(value))
+    source = str(_require_local(value, _REGISTRY_ABS))
     scratch = _make_scratch()
     try:
         records = _pin(scratch, source, commit, over="registry_too_large", bad_name="source_path_escapes")
@@ -158,7 +164,12 @@ def registry_checkout(address: str, commit: str):
         _write_registry_tree(scratch, tree, records)
         yield tree
     finally:
-        _remove_tree(scratch)
+        try:
+            _remove_tree(scratch)
+        except OSError:
+            # A removal that fails never replaces the refusal being raised, and never turns an install that
+            # went on into a refusal. The scratch folder is private (0700) under TMPDIR.
+            pass
 
 
 def _write_registry_tree(scratch: Path, tree: Path, records: dict) -> None:
@@ -174,7 +185,7 @@ def _write_registry_tree(scratch: Path, tree: Path, records: dict) -> None:
     total = 0
     for name, (mode, _sha) in sorted(chosen.items()):
         try:
-            _require_path(name)
+            _require_path(name, _REGISTRY_SEGMENT)
         except SourceRefused:
             raise SourceRefused("source_path_escapes", name) from None
         if mode not in ("100644", "100755"):
@@ -229,22 +240,22 @@ def _require_commit(commit: object) -> None:
         raise SourceRefused("source_commit_refused")
 
 
-def _require_path(path: object) -> None:
+def _require_path(path: object, segment: re.Pattern = _SEGMENT) -> None:
     if type(path) is not str or not path or len(path) > 512 or "\\" in path or path.startswith("/"):
         raise SourceRefused("source_path_escapes")
     parts = path.split("/")
-    if any(_SEGMENT.fullmatch(part) is None or part in (".", "..") for part in parts):
+    if any(segment.fullmatch(part) is None or part in (".", "..") for part in parts):
         raise SourceRefused("source_path_escapes")
 
 
-def _require_local(repository: object) -> Path:
+def _require_local(repository: object, pattern: re.Pattern = _ABS) -> Path:
     if type(repository) is not str or not repository or "\x00" in repository or "\n" in repository:
         raise SourceRefused("source_not_local")
     lowered = repository.lower()
     if ("://" in repository or lowered.startswith("git@") or lowered.startswith("ssh:")
             or lowered.startswith("http:") or lowered.startswith("https:")):
         raise SourceRefused("source_network_refused")
-    if (not repository.startswith("/") or repository.startswith("-") or _ABS.fullmatch(repository) is None
+    if (not repository.startswith("/") or repository.startswith("-") or pattern.fullmatch(repository) is None
             or "/../" in repository + "/" or "/./" in repository + "/"):
         raise SourceRefused("source_not_local")
     current = Path("/")

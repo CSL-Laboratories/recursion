@@ -21,7 +21,7 @@ import re
 from recursion_core.shown_address import holds_sign_in, shown_address
 
 from .git_source import SourceRefused, registry_address, registry_checkout
-from .install import InstallRefused, _refuse_by_arguments, install_plugin
+from .install import InstallRefused, _refuse_by_arguments, _require_platform, _typed_refusals, install_plugin
 
 __all__ = ["install_from_registry", "list_not_wired", "registry_words", "shown_lines", "split_registry"]
 
@@ -30,6 +30,8 @@ __all__ = ["install_from_registry", "list_not_wired", "registry_words", "shown_l
 _MAX_FINDINGS_SHOWN = 20
 # A registry's name in the list (registry_list.py): a short lowercase word with no slash.
 _LIST_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
+# A full commit: what follows the "@" of <address>@<full commit>.
+_FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 def list_not_wired(what: str) -> InstallRefused:
@@ -158,13 +160,19 @@ def split_registry(value: object) -> tuple[str, str, str | None]:
 
     ``kind`` is ``pinned`` for ``<address>@<full commit>`` and ``folder`` for a folder on disk. An address
     with a scheme or a ``git@`` form and no full commit, and an ``@`` followed by anything but a full
-    commit, refuse ``registry_commit_refused``.
+    commit, refuse ``registry_commit_refused``. A folder on disk named by its path (starting ``/``, ``./``
+    or ``../``) whose ``@`` is followed by no full commit is that folder.
     """
     if type(value) is not str or not value:
         raise _refused("registry_not_named")
     head, sep, tail = value.rpartition("@")
     networked = "://" in value or value.lower().startswith("git@")
     if sep and head and tail and "/" not in tail and ":" not in tail:
+        if (not networked and _FULL_COMMIT.fullmatch(tail) is None and value.startswith(("/", "./", "../"))
+                and os.path.isdir(value)):
+            # A folder named by its path that holds "@" (./plugins@work) is that folder: what follows its "@"
+            # is no full commit, and a name of the list is never written with a path.
+            return "folder", value, None
         # The commit is proven to be a full commit by the fetch itself, before git starts.
         return "pinned", head, tail
     if networked:
@@ -194,6 +202,7 @@ def _checked_install(config, root, plugin_id, given, commit, kind, **options) ->
         raise InstallRefused(exc.code, exc.codes, detail="\n".join(lines), show_detail=True) from None
 
 
+@_typed_refusals
 def install_from_registry(config: os.PathLike | str, plugin_id: str, *, registry: str | None = None,
                           version: str | None = None, state: os.PathLike | str | None = None,
                           plain_folder: bool = False, **install_options) -> dict:
@@ -213,6 +222,9 @@ def install_from_registry(config: os.PathLike | str, plugin_id: str, *, registry
                                   else "folder", version=version, state=state, **install_options)
         result["registry"] = {"given": registry, "kind": "local", "address": target, "commit": None}
         return result
+    # Refused here, as install_plugin refuses, before any git step or scratch folder: on a platform it does
+    # not support, a pinned install says platform_unsupported, never a registry error.
+    _require_platform()
     try:
         resolved = registry_address(target)[1]
     except SourceRefused:

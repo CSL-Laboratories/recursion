@@ -841,13 +841,19 @@ def _installable(chosen, report, road: _Road):
     return chosen, _withdrawn_words(chosen, report, road, installed=True), None
 
 
-def _install_command(road: _Road, plugin_id: str, version: str | None, allow: str | None = None) -> str:
-    """The exact command that installs ``version`` of ``plugin_id`` from the road's registry, printable."""
+def _install_command(road: _Road, plugin_id: str, version: str | None, allow: str | None = None,
+                     release=None) -> str:
+    """The exact command that installs ``version`` of ``plugin_id`` from the road's registry, printable.
+
+    ``--git`` is carried over only for a ``release`` with a source commit and path: a bundled release is
+    installed from its checked bytes, and ``--git`` would force a fetch that refuses it ``source_unavailable``.
+    """
     from ._entrypoints import _state_dir  # the one rule for the default state folder
     from .registry_source import printable
 
     words = ["install", plugin_id, "--registry", shlex.quote(road.registry)]
-    if road.git_repository is not None:
+    if road.git_repository is not None and (release is None or (release.source_commit is not None
+                                                                and release.source_path is not None)):
         words += ["--git", shlex.quote(os.fspath(road.git_repository))]
     if version is not None:
         words += ["--version", shlex.quote(version)]
@@ -864,12 +870,14 @@ def _withdrawn_words(chosen, report, road: _Road, *, installed: bool) -> str:
 
     plugin_id, version = printable(chosen.plugin_id), printable(chosen.version)
     reason = _reason_sentence(chosen.status_reason)
-    newest = _newest_active(_releases(report, chosen.plugin_id))
+    # A command that names --version may take a deprecated release: the replacement is the last not withdrawn.
+    standing = [item for item in _releases(report, chosen.plugin_id) if item.status != "withdrawn"]
+    newest = standing[-1] if standing else None
     if newest is None:
         instead = f"No release of {plugin_id} in that registry is active, so none can be taken in its place."
     else:
         instead = (f"The newest release of {plugin_id} there that is not withdrawn is {printable(newest.version)}; "
-                   f"to install it run: {_install_command(road, chosen.plugin_id, newest.version)}")
+                   f"to install it run: {_install_command(road, chosen.plugin_id, newest.version, release=newest)}")
     head = (f"WITHDRAWN: the release {version} of {plugin_id} was withdrawn by the keepers of the registry "
             f"{printable(road.registry)}, who give this reason: {reason}")
     if installed:
@@ -878,7 +886,8 @@ def _withdrawn_words(chosen, report, road: _Road, *, installed: bool) -> str:
         return f"{head} It is installed because {how}. {instead}"
     # Each printed command ends its line: nothing follows it, so it can be copied as printed.
     return (f"{head} Nothing was installed. {instead}\nTo install {version} anyway, at your own risk and for "
-            f"this one install only, run: {_install_command(road, chosen.plugin_id, chosen.version, chosen.version)}")
+            f"this one install only, run: "
+            f"{_install_command(road, chosen.plugin_id, chosen.version, chosen.version, release=chosen)}")
 
 
 def _unmatched_words(chosen, report, road: _Road) -> str:

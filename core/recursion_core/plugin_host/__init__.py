@@ -14,6 +14,18 @@ do not trust.
 ``wall_linux``: the wall a host applies to itself on Linux (Landlock and one seccomp filter, through
 ``ctypes`` and ``os``) and the probe that proves it from inside and returns the record ``wall.v1``.
 Nothing here imports the daemon, and importing this package walls nothing: only a call does.
+
+The wall. Before it reads its first load, the host walls itself in (``wall_linux.apply_wall``, with the
+Python install as the only path it may read) and proves that wall from inside (``wall_linux.probe_wall``,
+with a canary file it writes in its own working folder just before the wall and its starter as the other
+process); its hello carries the record (``wall.v1``). The probe also tries each kind of write on that canary and in a
+write folder made beside it for the purpose; both are gone again before any plugin byte runs, and a host that finds
+either still there after its helper ended refuses every load.
+A host whose record is not proven, or whose wall was refused, answers every load with
+``plugin_wall_unproven`` naming what is missing, loads nothing and runs no plugin byte. Nothing on
+the channel, in a manifest, in a file or in a setting reaches that step: it runs once, before the host
+reads any message, and nothing here offers a way around it. Outside Linux there is no wall, so no load
+is ever taken there.
 """
 
 from __future__ import annotations
@@ -34,6 +46,8 @@ from recursion_core.control_transport.framing import HEADER
 from recursion_core.plugin_security import host_channel as hc
 from recursion_core.plugin_security.limits import ARTIFACT
 from recursion_core.plugin_security.runtime import GilProbe
+
+from . import wall_linux
 
 # This becomes a setting in the person's own settings file. The daemon alone passes it.
 DEFAULT_GIL_CHECK = "on"
@@ -158,6 +172,291 @@ START_CODE = "\n".join((
     "",
 ))
 _handed_folder = None  # the folder START_CODE was given; None when the host was started another way
+
+# A host whose own wall is not proven answers every load with this refusal and runs no plugin byte.
+WALL_UNPROVEN = "plugin_wall_unproven"
+
+
+def _install_paths():
+    """The Python install this host runs from: the only paths its wall lets it read (the environment's
+    own folder and the install it was made from, real paths resolved; one folder when they are the same)."""
+    return sorted({os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix)})
+
+
+# The probe's canary: a regular file this host writes in its own working folder just before the wall, named
+# for this process. The probe must find it unreadable behind the wall, so a wall that leaves file reads open
+# is never proven (a folder alone would not show that). It holds nothing of anyone's: one line of its own.
+# Beside it, the write folder (the same name with WRITE_FOLDER_SUFFIX) is made for the probe's write kinds;
+# the probe also tries the writes on the canary itself.
+CANARY_PREFIX = ".csl-plugin-host-canary-"
+WRITE_FOLDER_SUFFIX = ".d"
+
+
+def _canary(close_in_helper=()):
+    """(canary path, write folder path, remove call, helper pid, write pipe fd), or ('', '', None, None, None).
+
+    Uses a random-suffixed name, keeps pinned directory descriptors in the cleanup helper (closed in the parent
+    before the wall), removes only known flat probe entries via dir_fd with device/inode verification (zero
+    recursion, zero shutil.rmtree), shuts inherited channel descriptors in the helper, and exits the helper
+    via os._exit inside try/finally."""
+    cwd_fd = folder_fd = None
+    canary_name = folder_name = ""
+    canary_id = folder_id = None
+    try:
+        cwd = os.getcwd()
+        cwd_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        canary_name = f"{CANARY_PREFIX}{os.getpid()}-{os.urandom(8).hex()}"
+        folder_name = canary_name + WRITE_FOLDER_SUFFIX
+        made = os.open(
+            canary_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=cwd_fd,
+        )
+    except OSError:
+        if cwd_fd is not None:
+            os.close(cwd_fd)
+        return "", "", None, None, None
+    path = os.path.join(cwd, canary_name)
+    folder = os.path.join(cwd, folder_name)
+    try:
+        try:
+            st = os.fstat(made)
+            canary_id = (st.st_dev, st.st_ino)
+            os.write(made, b"canary\n")
+        finally:
+            os.close(made)
+        os.mkdir(folder_name, 0o700, dir_fd=cwd_fd)
+        folder_fd = os.open(
+            folder_name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=cwd_fd,
+        )
+        fst = os.fstat(folder_fd)
+        folder_id = (fst.st_dev, fst.st_ino)
+        lst = os.lstat(folder_name, dir_fd=cwd_fd)
+        if (lst.st_dev, lst.st_ino) != folder_id:
+            raise OSError("write folder changed during setup")
+        wall_linux.prepare_write_folder(folder)
+        read_end, write_end = os.pipe()
+    except (OSError, ValueError):
+        _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+        return "", "", None, None, None
+    try:
+        helper = os.fork()
+    except OSError:
+        os.close(read_end)
+        os.close(write_end)
+        _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+        return "", "", None, None, None
+    if helper == 0:
+        exit_code = 1
+        try:
+            os.close(write_end)
+            for fd in close_in_helper:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            os.read(read_end, 1)
+            os.close(read_end)
+            _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id)
+            exit_code = 0
+        except BaseException:
+            exit_code = 1
+        finally:
+            os._exit(exit_code)
+    os.close(read_end)
+    os.close(folder_fd)
+    os.close(cwd_fd)
+
+    def remove():
+        os.close(write_end)
+        _, status = os.waitpid(helper, 0)
+        left = [os.path.basename(name) for name in (path, folder) if os.path.lexists(name)]
+        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+            left.append("helper")
+        return left
+
+    return path, folder, remove, helper, write_end
+
+
+def _remove_probe_files(cwd_fd, canary_name, canary_id, folder_fd, folder_name, folder_id):
+    """Remove only the known probe entries through the pinned directory descriptors (no recursion, no rmtree),
+    checking device and inode identity before unlinking the canary or removing the empty write folder."""
+    try:
+        if folder_fd is not None:
+            for name in wall_linux.PROBE_FILES:
+                try:
+                    os.unlink(name, dir_fd=folder_fd)
+                except OSError:
+                    pass
+            for name in wall_linux.PROBE_DIRS:
+                try:
+                    os.rmdir(name, dir_fd=folder_fd)
+                except OSError:
+                    pass
+            os.close(folder_fd)
+            folder_fd = None
+        if cwd_fd is not None and canary_name and canary_id is not None:
+            try:
+                st = os.lstat(canary_name, dir_fd=cwd_fd)
+                if (st.st_dev, st.st_ino) == canary_id:
+                    os.unlink(canary_name, dir_fd=cwd_fd)
+            except OSError:
+                pass
+        if cwd_fd is not None and folder_name and folder_id is not None:
+            try:
+                st = os.lstat(folder_name, dir_fd=cwd_fd)
+                if (st.st_dev, st.st_ino) == folder_id:
+                    os.rmdir(folder_name, dir_fd=cwd_fd)
+            except OSError:
+                pass
+    finally:
+        if folder_fd is not None:
+            try:
+                os.close(folder_fd)
+            except OSError:
+                pass
+        if cwd_fd is not None:
+            try:
+                os.close(cwd_fd)
+            except OSError:
+                pass
+
+
+# The fcntl command that reads a descriptor's owner for signals together with its kind (struct f_owner_ex: the
+# kind, then the id, which is 0 when no owner is set). A number of the kernel's interface, not a setting. F_GETOWN
+# is not used: it gives a process group as a negative number, which Python's fcntl takes for an error.
+_F_GETOWN_EX = 16
+
+
+def _signal_descriptors(unreadable=None):
+    """The descriptors this process holds that would let the kernel send a signal for it, by number: those with
+    an owner for signals of any kind (a process, a process group or a thread, read with F_GETOWN_EX) or with the
+    asynchronous flag (O_ASYNC) set. Linux only, and read before the wall from /proc/self/fd, the kernel's own
+    list of them, so a descriptor of any number is seen. A descriptor whose flags or owner cannot be read, and
+    "unknown" when the descriptors cannot be listed, go into ``unreadable`` when a list is given, else among the
+    others: either way the start is refused, never taken on trust. The owner is a property of the open file, so
+    whoever shares it (the starter, the other end of a pipe) may have set it; a walled process that sets the
+    asynchronous flag on such a descriptor makes the kernel signal that owner when the descriptor is ready."""
+    import errno
+    import fcntl
+    import struct
+
+    found, cannot = [], []
+    try:
+        listed = sorted(int(name) for name in os.listdir("/proc/self/fd"))
+    except OSError:
+        listed, cannot = [], ["unknown"]
+    for descriptor in listed:
+        try:
+            if fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ASYNC:
+                found.append(str(descriptor))
+                continue
+            _kind, owner = struct.unpack("ii", fcntl.fcntl(descriptor, _F_GETOWN_EX, bytes(8)))
+        except OSError as exc:
+            if exc.errno != errno.EBADF:  # EBADF: the listing's own descriptor, already shut
+                cannot.append(str(descriptor))
+            continue
+        if owner != 0:
+            found.append(str(descriptor))
+    if unreadable is None:
+        return found + cannot
+    unreadable.extend(cannot)
+    return found
+
+
+def _wall(channel=None):
+    """Wall this process in, then probe the wall from inside: (the wall.v1 record or None, the refusal).
+
+    Runs once, before the host reads any message. Keeps standard null descriptors, channel descriptors, and the
+    canary helper pipe across apply_wall, allows only the single canary cleanup helper pid in _children, and
+    closes the helper pipe and reaps the helper in finally before returning."""
+    channel_fds = channel.descriptors() if channel is not None else ()
+    if sys.platform.startswith("linux"):
+        canary, folder, remove, helper, write_end = _canary(close_in_helper=channel_fds)
+    else:
+        canary, folder, remove, helper, write_end = "", "", None, None, None
+    refused, left = "", []
+    unreadable = []
+    signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
+    keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
+    try:
+        try:
+            wall_linux.apply_wall(_install_paths(), keep_descriptors=keep, _canary_helper_pid=helper)
+        except wall_linux.WallRefused as exc:
+            refused = exc.code
+        except Exception as exc:  # a path that cannot be opened, or any other failure: no wall is in place
+            refused = "apply_wall_" + type(exc).__name__
+        try:
+            record = wall_linux.probe_wall(canary, os.getppid(), write_file=canary or None,
+                                           write_folder=folder or None)
+        except Exception:  # wall_system_unsupported, or a probe that cannot run: nothing is proven
+            record = None
+    finally:
+        if remove is not None:
+            try:
+                left = remove()
+            except OSError:
+                left = ["unknown"]
+    if signals or unreadable:  # a descriptor through which the walled host could (or might) make the kernel signal
+        refused = ", ".join(filter(None, [refused] + [SIGNAL_DESCRIPTOR + "." + name for name in signals]
+                                   + [UNREADABLE_DESCRIPTOR + "." + name for name in unreadable]))
+    if left:  # the canary or the write folder is still there: a plugin would not find its folder as it was
+        refused = ", ".join(filter(None, [refused, CANARY_LEFT]))
+    return record, refused
+
+
+# The refusal named when the canary or the write folder is still there after the helper ended.
+CANARY_LEFT = "canary_left"
+# The refusal named, with the descriptor's number after a dot, for a descriptor held at the wall that could
+# make the kernel signal another process (see _signal_descriptors).
+SIGNAL_DESCRIPTOR = "descriptor_signals"
+# The refusal named, with the descriptor's number after a dot ("unknown" when the descriptors cannot be listed),
+# for a descriptor held at the wall whose owner for signals or flags cannot be read.
+UNREADABLE_DESCRIPTOR = "descriptor_unreadable"
+_SIGNAL_TEXT = (
+    "The plugin host held a descriptor ({descriptors}) that can make the kernel send a signal to another "
+    "process (an owner for signals or the asynchronous flag was set on it before the host shut itself in), "
+    "and the sandbox does not keep a plugin from using it, so nothing was loaded. What you can do: start the "
+    "plugin host as the daemon does; whatever starts it must not set an owner for signals of any kind (a "
+    "process, a process group or a thread: F_SETOWN or F_SETOWN_EX) or the asynchronous flag (O_ASYNC) on a "
+    "descriptor it hands to the host.")
+_UNREADABLE_TEXT = (
+    "The plugin host could not read who gets the signals of a descriptor it held ({descriptors}), or its flags, "
+    "so it could not tell whether a plugin could make the kernel send a signal to another process through it, "
+    "and nothing was loaded. What you can do: start the plugin host as the daemon does, on a Linux kernel that "
+    "reads a descriptor's owner with its kind (F_GETOWN_EX, Linux 2.6.32 and later); whatever starts it must "
+    "hand it only descriptors it can read.")
+_FILTER_ONLY_TEXT = (
+    "The wall's record says that its filter, not Landlock, refused {what}, on a kernel whose Landlock (ABI "
+    "{abi}) refuses that by itself, so the record shows the filter and not the part of the sandbox that holds "
+    "files, and nothing was loaded. What you can do: start the plugin host again; if it is still refused, keep "
+    "this message, as the host's own proof never gives such a record.")
+
+
+def _wall_missing(record, refused):
+    """What keeps the wall from being proven: the refusal, then each check of the record that the kernel
+    did not refuse, then any write or scope attribution mismatch, then 'proven'. Empty only for a proven wall."""
+    missing = [refused] if refused else []
+    if type(record) is not dict:
+        return missing + ["no_record"]
+    missing += [name for name in wall_linux.RECORD_CHECKS if record.get(name) is not True]
+    writes = record.get("writes") if isinstance(record.get("writes"), dict) else {}
+    abi = record.get("landlock_abi")
+    missing += ["writes." + kind for kind in wall_linux.WRITE_KINDS
+                if writes.get(kind) not in _refused_by_wall(kind, abi)]
+    if not wall_linux.scopes_ok(record.get("landlock_scopes"), abi):
+        missing.append("landlock_scopes")
+    if record.get("proven") is not True:
+        missing.append("proven")
+    return missing
+
+
+def _refused_by_wall(kind, abi):
+    """The single write outcome that shows this wall refused ``kind`` at Landlock ABI ``abi``."""
+    return (wall_linux.expected_write_outcome(kind, abi),)
 
 
 def _environment_is_clean():
@@ -306,6 +605,9 @@ class _Channel:
     def __init__(self, reader, writer):
         self._reader, self._writer = reader, writer
 
+    def descriptors(self) -> tuple[int, int]:
+        return (self._reader.fileno(), self._writer.fileno())
+
     @classmethod
     @contextmanager
     def from_stdio(cls):
@@ -409,8 +711,10 @@ _NESTED = ("core requests do not nest: an earlier core request of this plugin is
 
 
 class _Program:
-    def __init__(self, channel, probe):
+    def __init__(self, channel, probe, wall=(None, "wall_not_applied")):
         self._channel, self._probe = channel, probe
+        self._wall_record, refused = wall
+        self._wall_missing = _wall_missing(self._wall_record, refused)
         self._handlers = {}
         self._end = hc.HostEnd(self._handlers)
         self._deferred = deque()
@@ -434,7 +738,10 @@ class _Program:
         daemon's hello and while a core request waits: the host then sends nothing more (its own
         hello is already out), reads no later frame and returns, so nothing after a bye is taken.
         """
-        self._channel.send({"type": "hello", "channel": hc.CHANNEL})
+        hello = {"type": "hello", "channel": hc.CHANNEL}
+        if type(self._wall_record) is dict:
+            hello["wall"] = self._wall_record
+        self._channel.send(hello)
         while not self._closed:
             message = self._deferred.popleft() if self._deferred else self._read_peer()
             if message is not None:
@@ -490,6 +797,9 @@ class _Program:
         self._module = None
 
     def _work(self, message):
+        if message["type"] == "load" and self._wall_missing:
+            self._channel.send(self._wall_refusal(message))
+            return
         # The lock found on at the START: it turned on between calls (a thread of the plugin, say), so this work
         # is not charged with it: it does not run and is answered not_run, and the record says between calls.
         between = self._read_gil_at_start()
@@ -523,6 +833,10 @@ class _Program:
                 self._channel.send(answer)
             except (FrameError, RecursionError, TypeError, ValueError) as exc:
                 self._channel.send(self._failed(message, exc))
+
+    def _wall_refusal(self, message):
+        return hc.refusal(message, hc.ChannelRefusal(WALL_UNPROVEN, _unproven_detail(self._wall_record,
+                                                                                      self._wall_missing)))
 
     @staticmethod
     def _gil_refusal(message, word):
@@ -638,6 +952,52 @@ class _Program:
         return False
 
 
+
+def _unproven_detail(record, missing):
+    """The detail of a load refused for the wall: the sentences a person reads (wall_linux.WORDS), as many as
+    fit, then the names of what is missing, which always fit and come last."""
+    prefixes = (UNREADABLE_DESCRIPTOR + ".", SIGNAL_DESCRIPTOR + ".")
+    parts = [part for item in missing for part in item.split(", ") if part]
+    descriptor_parts = [part for part in parts if part.startswith(prefixes)]
+    ordered_missing = descriptor_parts + [part for part in parts if not part.startswith(prefixes)]
+    if type(record) is not dict:  # no record at all (no Linux, or a probe that could not run): the short form
+        return ("the wall around this host is not proven, so it loads nothing and runs no plugin code; "
+                "missing: " + ", ".join(ordered_missing))
+    words = wall_linux.why_not_proven(record) or [wall_linux.WORDS["not_loaded"]]
+    if CANARY_LEFT in parts:
+        words.insert(1, wall_linux.WORDS["canary_left"])
+    descriptor_words = []
+    for code, text in ((UNREADABLE_DESCRIPTOR, _UNREADABLE_TEXT), (SIGNAL_DESCRIPTOR, _SIGNAL_TEXT)):
+        named = [name.split(".", 1)[1] for name in descriptor_parts if name.startswith(code + ".")]
+        if named:
+            descriptor_words.append(text.format(descriptors=", ".join(named)))
+    writes = record.get("writes") if isinstance(record.get("writes"), dict) else {}
+    filtered = [kind for kind in wall_linux.WRITE_KINDS
+                if "writes." + kind in parts and writes.get(kind) == "refused_by_filter"]
+    if filtered:
+        what = (wall_linux.WORDS[filtered[0]] if len(filtered) == 1
+                else "%d kinds of write, each named at the end" % len(filtered))
+        words.insert(1, _FILTER_ONLY_TEXT.format(what=what, abi=record.get("landlock_abi")))
+    if descriptor_words:
+        words = descriptor_words + words
+    tail = " Missing: " + ", ".join(ordered_missing)
+    room = _DETAIL_MAX - len(tail)
+    kept = []
+    for i, line in enumerate(words):
+        rest = len(words) - i - 1
+        cost = len(" ".join(kept + [line]))
+        if cost + (len(" " + wall_linux.WORDS["more"]) if rest else 0) > room:
+            if not kept and cost <= room:
+                kept.append(line)
+            else:
+                kept.append(wall_linux.WORDS["more"])
+            break
+        kept.append(line)
+    text = " ".join(kept)
+    return (text[:room] + tail)[-_DETAIL_MAX:] if len(text) > room else text + tail
+
+
+
 def start(folder):
     """The entry of START_CODE: run the host with Recursion's own code taken from ``folder``.
 
@@ -659,6 +1019,9 @@ def main(*, gil_probe: GilProbe | None = None) -> dict:
     os.environ.clear()
     os.environ.update(keep)
     with _Channel.from_stdio() as channel:
-        program = _Program(channel, GilProbe() if gil_probe is None else gil_probe)
+        # The wall comes after the inherited descriptors are shut and the standard ones point at the null
+        # device, and before the first message is read or sent: nothing the daemon sends reaches it.
+        wall = _wall(channel)
+        program = _Program(channel, GilProbe() if gil_probe is None else gil_probe, wall)
         program.serve()
     return program.status()

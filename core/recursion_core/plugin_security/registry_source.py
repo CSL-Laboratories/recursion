@@ -18,6 +18,8 @@ from __future__ import annotations
 import os
 import re
 
+from recursion_core.shown_address import holds_sign_in, shown_address
+
 from .git_source import SourceRefused, registry_address, registry_checkout
 from .install import InstallRefused, _refuse_by_arguments, install_plugin
 
@@ -130,10 +132,20 @@ def shown_lines(result: dict, *, status_only: bool = False) -> list:
     return lines
 
 
+def _shown_word(key: str, value: object) -> str:
+    text = str(value)
+    if key in ("given", "address") and holds_sign_in(text):
+        head, sep, tail = text.rpartition("@")
+        if sep and head and tail and "/" not in tail and ":" not in tail and holds_sign_in(head):
+            return f"{shown_address(head, schemes=('https',), plain_path=True)}@{printable(tail)}"
+        return shown_address(text, schemes=("https",), plain_path=True)
+    return printable(text)
+
+
 def registry_words(code: str, **values: str) -> str:
     """The sentence a person reads for ``code``, with the values filled in."""
     filled = {"given": "", "address": "", "commit": "", "path": ""}
-    filled.update({key: printable(str(value)) for key, value in values.items() if value is not None})
+    filled.update({key: _shown_word(key, value) for key, value in values.items() if value is not None})
     return _WORDS[code].format(**filled)
 
 
@@ -195,18 +207,18 @@ def install_from_registry(config: os.PathLike | str, plugin_id: str, *, registry
     """
     # The id and the version first, from the arguments alone: no registry is named, fetched or read for them.
     _refuse_by_arguments(plugin_id, version)
-    kind, address, commit = split_registry(registry)
+    kind, target, commit = split_registry(registry)
     if kind == "folder":
-        result = _checked_install(config, address, plugin_id, registry, None, "plain" if plain_folder is True
+        result = _checked_install(config, target, plugin_id, registry, None, "plain" if plain_folder is True
                                   else "folder", version=version, state=state, **install_options)
-        result["registry"] = {"given": registry, "kind": "local", "address": address, "commit": None}
+        result["registry"] = {"given": registry, "kind": "local", "address": target, "commit": None}
         return result
     try:
-        resolved = registry_address(address)[1]
+        resolved = registry_address(target)[1]
     except SourceRefused:
         raise _refused("registry_address_refused", given=registry) from None
     try:
-        with registry_checkout(address, commit) as root:
+        with registry_checkout(target, commit) as root:
             result = _checked_install(config, root, plugin_id, registry, commit, "pinned", version=version,
                                       state=state, **install_options)
     except SourceRefused as exc:

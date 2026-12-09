@@ -178,5 +178,31 @@ class NotWiredTests(unittest.TestCase):
             self.assertIn("neither read nor changed", err)
 
 
+class ShownAddressSafetyTests(ListCase):
+    def test_repr_and_as_given_hide_sign_in_and_query(self):
+        secret = "https://alice:SECRETSTANDIN@example.invalid/reg?tok=SECRETTOKEN"
+        item = Registry("r0", "published", secret, _C1)
+        for text in (repr(item), item.as_given()):
+            self.assertNotIn("SECRETSTANDIN", text)
+            self.assertNotIn("SECRETTOKEN", text)
+            self.assertIn("<sign-in hidden>", text)
+            self.assertIn("<query not shown>", text)
+
+    def test_a_registry_entry_with_a_sign_in_is_refused(self):
+        value = load(self.store, shipped=[])
+        secret = "https://alice:SECRETSTANDIN@example.invalid/reg"
+        code, detail = self.code(lambda: value.add(Registry("r0", "published", secret, _C1)))
+        self.assertEqual(code, "registry_list_damaged")
+        self.assertNotIn("SECRETSTANDIN", detail)
+
+    def test_registry_words_hides_sign_in_in_given_address(self):
+        from recursion_core.plugin_security.registry_source import registry_words
+
+        secret = "https://alice:SECRETSTANDIN@example.invalid/reg@" + _C1
+        shown = registry_words("registry_address_refused", given=secret)
+        self.assertNotIn("SECRETSTANDIN", shown)
+        self.assertIn("<sign-in hidden>", shown)
+
+
 if __name__ == "__main__":
     unittest.main()

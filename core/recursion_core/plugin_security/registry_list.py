@@ -27,6 +27,8 @@ import json
 import re
 from pathlib import Path
 
+from recursion_core.shown_address import holds_sign_in, shown_address
+
 from .install import InstallRefused
 
 __all__ = ["READ_SHAPE", "Registry", "RegistryList", "choose", "load", "save", "shipped_registries"]
@@ -49,9 +51,18 @@ class Registry:
     commit: str | None
     shipped: bool = False
 
+    def __repr__(self) -> str:
+        shown = shown_address(self.address, schemes=("https",), plain_path=True)
+        return (f"Registry(name={self.name!r}, kind={self.kind!r}, address={shown!r}, "
+                f"commit={self.commit!r}, shipped={self.shipped!r})")
+
     def as_given(self) -> str:
-        """The registry as the install reads it: ``<address>@<commit>``, or the folder."""
-        return self.address if self.commit is None else f"{self.address}@{self.commit}"
+        """The registry as shown to a person: ``<shown address>@<commit>``, or the local folder."""
+        if self.commit is None:
+            return self.address if "://" not in self.address else shown_address(
+                self.address, schemes=("https",), plain_path=True)
+        shown = shown_address(self.address, schemes=("https",), plain_path=True)
+        return f"{shown}@{self.commit}"
 
 
 @dataclasses.dataclass
@@ -113,7 +124,10 @@ def _checked_entry(item: object, *, shipped: bool = False) -> Registry:
     if type(item) is not dict or set(item) - {"shipped"} != _ENTRY_KEYS:
         raise _refused("registry_list_damaged", "A registry in the list does not have exactly name, kind, "
                        "address and commit. Correct it in your settings, or remove it and add it again.")
-    name, kind, address, commit = item["name"], item["kind"], item["address"], item["commit"]
+    name = item["name"]
+    kind = item["kind"]
+    address = item["address"]
+    commit = item["commit"]
     if type(name) is not str or _NAME.fullmatch(name) is None:
         raise _refused("registry_list_damaged", "A registry's name is not a short lowercase name.")
     if kind not in KINDS:
@@ -121,6 +135,8 @@ def _checked_entry(item: object, *, shipped: bool = False) -> Registry:
                        "are official, published and local.")
     if type(address) is not str or not address:
         raise _refused("registry_list_damaged", f"The registry {name} has no address.")
+    if holds_sign_in(address):
+        raise _refused("registry_list_damaged", f"The registry {name} carries a sign-in in its address.")
     if commit is None:
         if kind != "local":
             raise _refused("registry_list_damaged", f"The registry {name} has no full commit; only a "
@@ -200,7 +216,9 @@ def _shipped_changes(seen: list, shipped: list) -> list:
 def save(store, value: RegistryList) -> None:
     """Write the person's part and the shipped list as read now, in the newest shape. Order is kept."""
     def entry(item: Registry) -> dict:
-        return {"address": item.address, "commit": item.commit, "kind": item.kind, "name": item.name}
+        stored = dataclasses.asdict(item)
+        stored.pop("shipped", None)
+        return stored
 
     text = {"shape": READ_SHAPE, "registries": [entry(item) for item in value.own],
             "pins": dict(sorted(value.pins.items())), "shipped_seen": [entry(item) for item in value.shipped]}

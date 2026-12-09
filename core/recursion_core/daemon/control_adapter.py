@@ -1071,6 +1071,8 @@ class DaemonControl:
             return
         for rec in records:
             run_id = rec['run_id']
+            if rec.get('state') == 'stopped':
+                continue  # _reconcile_one returns for a stopped record on every path: its row is not read
             try:
                 self._reconcile_one(rec, self._row(run_id))
             except StaleGeneration:

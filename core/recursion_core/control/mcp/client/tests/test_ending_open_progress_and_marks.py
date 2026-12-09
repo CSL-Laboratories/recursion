@@ -19,7 +19,7 @@ import time
 import unittest
 from unittest import mock
 
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     CALL_TIMEOUT,
     CLIENT_SHUT,
     LEGACY_PROTOCOL,
@@ -32,8 +32,8 @@ from recursion_core.mcp.client import (
     McpClientError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import session
-from recursion_core.mcp.client.tests.support import HANG_GUARD_S, InThread, StubServer, make_client, open_session
+from recursion_core.control.mcp.client import session
+from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, InThread, StubServer, make_client, open_session
 
 MIB = 1024 * 1024
 LIMIT = MAX_TOOL_RESULT_TEXT_BYTES

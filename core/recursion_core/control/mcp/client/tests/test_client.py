@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.control.mcp import jsonrpc
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     BAD_ANSWER,
     CALL_ABANDONED,
     CALL_DEADLINE_S,
@@ -27,8 +27,8 @@ from recursion_core.mcp.client import (
     McpServerError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import session
-from recursion_core.mcp.client.tests.support import HANG_GUARD_S, InThread, make_client, open_session
+from recursion_core.control.mcp.client import session
+from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, InThread, make_client, open_session
 
 REFUSED_METHODS = ("sampling/createMessage", "elicitation/create", "roots/list", "vendor/unknown-method")
 

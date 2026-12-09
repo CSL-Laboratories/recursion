@@ -31,7 +31,7 @@ from typing import Any
 
 from . import server, socket_check
 from .stdio import FdReader, FdWriter
-from recursion_core.std_fds import occupy_standard_fds
+from recursion_core.control.mcp.std_fds import occupy_standard_fds
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE, EXIT_INTERNAL, EXIT_INTERRUPTED = 0, 1, 2, 3, 130
 

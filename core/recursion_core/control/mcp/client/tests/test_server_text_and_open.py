@@ -11,7 +11,7 @@ import unittest
 
 from recursion_core.control.mcp import jsonrpc
 from recursion_core.control.mcp.framing import decode_line
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     BAD_ANSWER,
     CALL_TIMEOUT,
     LATEST_PROTOCOL,
@@ -22,8 +22,8 @@ from recursion_core.mcp.client import (
     McpServerError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import limits, session
-from recursion_core.mcp.client.tests.support import InThread, make_client, open_session
+from recursion_core.control.mcp.client import limits, session
+from recursion_core.control.mcp.client.tests.support import InThread, make_client, open_session
 
 PING = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
 PONG = {"jsonrpc": "2.0", "id": 7, "result": {}}
@@ -50,7 +50,7 @@ def _decodes_on_a_thread(line: bytes) -> bool:
 
 class ServerText(unittest.TestCase):
     def test_the_bound_is_one_named_constant_in_the_limits_module(self):
-        import recursion_core.mcp.client as client_package
+        import recursion_core.control.mcp.client as client_package
 
         self.assertEqual(200, limits.MAX_SERVER_TEXT_CHARS)
         self.assertIs(limits.MAX_SERVER_TEXT_CHARS, MAX_SERVER_TEXT_CHARS)

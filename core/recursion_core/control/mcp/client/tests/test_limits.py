@@ -13,7 +13,7 @@ import time
 import unittest
 from unittest import mock
 
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     CALL_DEADLINE_S,
     CALL_TIMEOUT,
     INITIALIZE_DEADLINE_S,
@@ -29,8 +29,8 @@ from recursion_core.mcp.client import (
     McpClientError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import limits, session
-from recursion_core.mcp.client.tests.support import SHORT, InThread, make_client, open_session
+from recursion_core.control.mcp.client import limits, session
+from recursion_core.control.mcp.client.tests.support import SHORT, InThread, make_client, open_session
 
 KIB = 1024
 MIB = 1024 * 1024

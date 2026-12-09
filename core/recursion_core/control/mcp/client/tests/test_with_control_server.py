@@ -10,14 +10,14 @@ import unittest
 
 from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import server
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     CLIENT_SHUT,
     LATEST_PROTOCOL,
     LEGACY_PROTOCOL,
     McpClient,
     McpServerError,
 )
-from recursion_core.mcp.client.tests.support import HANG_GUARD_S
+from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S
 
 
 class RecordingAPI:

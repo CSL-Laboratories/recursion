@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.control.mcp.framing import encode
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     ANSWERS_DROPPED,
     CALL_TIMEOUT,
     LIST_CUT_PAGES,
@@ -28,8 +28,8 @@ from recursion_core.mcp.client import (
     McpClient,
     McpClientError,
 )
-from recursion_core.mcp.client import limits, session
-from recursion_core.mcp.client.tests.support import (
+from recursion_core.control.mcp.client import limits, session
+from recursion_core.control.mcp.client.tests.support import (
     HANG_GUARD_S,
     SHORT,
     InThread,

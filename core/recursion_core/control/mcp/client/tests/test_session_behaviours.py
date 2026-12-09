@@ -8,7 +8,7 @@ import queue
 import threading
 import unittest
 
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     BAD_ANSWER,
     CALL_ABANDONED,
     CLIENT_SHUT,
@@ -18,8 +18,8 @@ from recursion_core.mcp.client import (
     McpClientError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import session
-from recursion_core.mcp.client.tests.support import SHORT, InThread, make_client, open_session
+from recursion_core.control.mcp.client import session
+from recursion_core.control.mcp.client.tests.support import SHORT, InThread, make_client, open_session
 
 PING = {"jsonrpc": "2.0", "id": 7, "method": "ping"}
 PONG = {"jsonrpc": "2.0", "id": 7, "result": {}}
@@ -176,13 +176,13 @@ class SessionBehaviours(unittest.TestCase):
 
 class PublicNames(unittest.TestCase):
     def test_server_error_and_tool_call_are_exported(self):
-        from recursion_core.mcp.client import SERVER_ERROR, ToolCall
+        from recursion_core.control.mcp.client import SERVER_ERROR, ToolCall
 
         self.assertIs(session.SERVER_ERROR, SERVER_ERROR)
         self.assertIs(session.ToolCall, ToolCall)
 
     def test_every_name_of_all_is_present(self):
-        import recursion_core.mcp.client as client_package
+        import recursion_core.control.mcp.client as client_package
 
         self.assertTrue(client_package.__all__)
         for name in client_package.__all__:

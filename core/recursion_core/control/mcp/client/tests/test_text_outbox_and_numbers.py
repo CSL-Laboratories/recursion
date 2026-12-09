@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.control.mcp.framing import NOT_JSON, decode_line
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     BAD_ANSWER,
     CLIENT_SHUT,
     LEGACY_PROTOCOL,
@@ -34,8 +34,8 @@ from recursion_core.mcp.client import (
     McpClientError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import limits, session
-from recursion_core.mcp.client.tests.support import (
+from recursion_core.control.mcp.client import limits, session
+from recursion_core.control.mcp.client.tests.support import (
     HANG_GUARD_S,
     SHORT,
     InThread,

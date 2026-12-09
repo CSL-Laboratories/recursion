@@ -14,7 +14,7 @@ import queue
 import threading
 from typing import Any, Callable
 
-from recursion_core.mcp.client import LEGACY_PROTOCOL, McpClient
+from recursion_core.control.mcp.client import LEGACY_PROTOCOL, McpClient
 
 # A cut run may shorten it (MCP_CLIENT_TEST_HANG_GUARD_S); a broken cut then fails sooner, never a correct run.
 HANG_GUARD_S = float(os.environ.get("MCP_CLIENT_TEST_HANG_GUARD_S", "30"))

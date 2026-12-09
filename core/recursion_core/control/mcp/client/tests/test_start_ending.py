@@ -6,9 +6,9 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from recursion_core.mcp.client import SERVER_START_TIMEOUT, McpSessionEnded
-from recursion_core.mcp.client import session
-from recursion_core.mcp.client.tests.support import InThread, make_client
+from recursion_core.control.mcp.client import SERVER_START_TIMEOUT, McpSessionEnded
+from recursion_core.control.mcp.client import session
+from recursion_core.control.mcp.client.tests.support import InThread, make_client
 
 
 class StartEnding(unittest.TestCase):

@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.control.mcp.framing import encode
-from recursion_core.mcp.client import (
+from recursion_core.control.mcp.client import (
     ANSWERS_DROPPED,
     BAD_ANSWER,
     CALL_TIMEOUT,
@@ -25,8 +25,8 @@ from recursion_core.mcp.client import (
     McpClientError,
     McpSessionEnded,
 )
-from recursion_core.mcp.client import session
-from recursion_core.mcp.client.tests.support import HANG_GUARD_S, SHORT, InThread, StubServer, make_client, open_session
+from recursion_core.control.mcp.client import session
+from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, SHORT, InThread, StubServer, make_client, open_session
 
 
 class _Records:

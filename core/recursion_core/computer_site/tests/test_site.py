@@ -720,5 +720,6 @@ class CloseDuringRequestTests(unittest.TestCase):
         self.assertLess(elapsed, io_timeout_s / 2)
         self.assertEqual({'alive after teardown': alive, 'errors': errors}, {'alive after teardown': [], 'errors': []})
 
+
 if __name__ == '__main__':
     unittest.main()

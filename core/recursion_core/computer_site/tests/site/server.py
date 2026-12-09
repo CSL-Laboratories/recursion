@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import shutil
 import socket
@@ -44,11 +45,15 @@ class _Handler(BaseHTTPRequestHandler):
             super().handle()
         except OSError:
             self.close_connection = True
+        except ValueError:
+            if not getattr(self.server, '_draining', False):
+                raise
+            self.close_connection = True
 
     def finish(self):
         try:
             super().finish()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def __getattr__(self, name):
@@ -203,14 +208,20 @@ class ThreadingHTTPServer(_StandardThreadingHTTPServer):
                 request.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        deadline = time.monotonic() + wait_s
-        for thread, _request in active:
-            thread.join(max(0.0, deadline - time.monotonic()))
-        for _thread, request in active:
             try:
                 request.close()
             except OSError:
                 pass
+            if os.name == 'nt' and isinstance(request, socket.socket):
+                # On Windows Winsock2, shutdown() does not wake another thread blocked in recv(),
+                # and request.close() defers closesocket() while rfile holds an IO reference.
+                try:
+                    super(socket.socket, request).close()
+                except OSError:
+                    pass
+        deadline = time.monotonic() + wait_s
+        for thread, _request in active:
+            thread.join(max(0.0, deadline - time.monotonic()))
 
 
 class SiteServer:

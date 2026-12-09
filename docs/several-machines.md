@@ -7,10 +7,11 @@ No code at this head connects one machine's daemon to another's.
 ## List runs over SSH
 
 Make sure the daemon is running on each machine you want to check. The
-control command requires Python 3.11 or newer because it imports `tomllib`
-from the standard library through the terminal package (`recursion_core.tui`).
+control command needs Python 3.12 or newer, the floor `pyproject.toml`
+declares (`requires-python = ">=3.12"`).
 
-No package installs `recursion_core` at this head. From a checkout, run the
+The `csl-recursion` distribution (`pyproject.toml`) holds `recursion_core`
+and declares the `recursion-control` command. From a checkout, run the
 control command from the repository root with `PYTHONPATH=core` set. On a
 machine set up as in the daemon's README, the code is in
 `~/.local/lib/recursion/core`: run the venv's python,
@@ -37,9 +38,10 @@ If the daemon is down, the command returns `control_api_unavailable`
 and exits with status 1.
 
 The control parser names itself `recursion-control` and has the same
-subcommands (`list`, `status RUN`, `stop RUN`, `start`, `conditions`). No
-console command by that name is defined at this head. Whether a built package
-installs it as a command is pending. Use the `python -m` form shown above.
+subcommands (`list`, `status RUN`, `stop RUN`, `start`, `conditions`).
+`pyproject.toml` declares a `recursion-control` console command for it
+(`[project.scripts]`); where a built `csl-recursion` package is installed,
+`recursion-control list` runs the same parser as the `python -m` form above.
 
 ## Limits
 

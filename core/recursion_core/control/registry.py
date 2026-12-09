@@ -296,6 +296,24 @@ class InMemoryRunRegistry:
         with self._lock:
             return [copy.deepcopy(self._runs[k]) for k in sorted(self._runs)]
 
+    def list_page(self, after: str | None, limit: int):
+        """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
+        API pages ``list()`` where it is absent.
+
+        ``(True, runs)``: copies of at most ``limit + 1`` runs after ``after`` (from the first when None), in
+        ``list()`` order; a run past ``limit`` tells the caller a next page exists. ``(False, [])`` when
+        ``after`` is not a stored run. None from a subclass, or an instance, that replaces ``list``: it reads
+        its runs its own way, so the caller pages that ``list()``.
+        """
+        if type(self).list is not InMemoryRunRegistry.list or "list" in vars(self):
+            return None
+        with self._lock:
+            if after is not None and after not in self._runs:
+                return False, []
+            keys = sorted(self._runs)
+            start = 0 if after is None else keys.index(after) + 1
+            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
+
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.
 

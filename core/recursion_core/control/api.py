@@ -189,16 +189,38 @@ class ControlAPI:
             return {"code": REQUEST_INVALID, "detail": "limit"}
         if after is not None and (not isinstance(after, str) or not after):
             return {"code": REQUEST_INVALID, "detail": "after"}
-        runs = self._reg("list")
-        if after is not None:
-            at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
-            if at is None:
+        page = self._page(after, limit)
+        if page is not None:
+            known, runs = page
+            if not known:
                 return {"code": REQUEST_INVALID, "detail": "after_unknown"}
-            runs = runs[at + 1:]
+        else:
+            runs = self._reg("list")
+            if after is not None:
+                at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
+                if at is None:
+                    return {"code": REQUEST_INVALID, "detail": "after_unknown"}
+                runs = runs[at + 1:]
         if limit is not None and len(runs) > limit:
             runs = runs[:limit]
             return {"code": OK, "runs": runs, "next_after": runs[-1]["run_id"]}
         return {"code": OK, "runs": runs}
+
+    def _page(self, after, limit):
+        """``(after_known, runs)`` from a registry that pages itself (``list_page``): at most ``limit + 1`` runs,
+        so one more than ``limit`` still means a next page. None with no limit, or when the registry does not page
+        itself (it has only ``list``, or answers None): the caller pages ``list()`` as before. A failure is reported
+        as a failure of ``list``, the read this call stands for."""
+        pager = getattr(self._registry, "list_page", None) if limit is not None else None
+        if not callable(pager):
+            return None
+        try:
+            page = pager(after, limit)
+        except Exception as err:
+            raise _RegistryError(f"list:{type(err).__name__}") from err
+        if type(page) is not tuple or len(page) != 2 or type(page[1]) is not list:
+            return None
+        return page
 
     # -- start --------------------------------------------------------------------------------
     def start(self, params: Mapping) -> dict:

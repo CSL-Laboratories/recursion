@@ -141,7 +141,8 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
             require_daemon_interpreter(probe(interpreter), interpreter, package)
             step = install if action == "install" else upgrade
             chosen = Roots(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
-            # The key made now is told as soon as it is kept, before a later step can fail: one line, its path only.
+            # A key made now is told once it is kept (the step ended made, or the unit is at its name): one line, its
+            # path only. A failure before that removes the key with the ledger, and nothing is told.
             plan = step(chosen, daemon_exec_args(interpreter), make_anchor=True,
                         on_anchor_made=lambda path: _emit_anchor_made(err, path))
         else:

@@ -643,6 +643,41 @@ def _plain_copy(value: object) -> tuple[str | None, object]:
             parent[1].append(frame[1])
 
 
+_EXACT_DEPTH = 256  # the nesting _exact_copy takes; a deeper value is left to _plain_copy, which keeps its own stack
+
+
+class _NotExact(Exception):
+    """``_exact_copy`` met a value it does not copy itself; ``_plain_copy`` copies the whole value instead."""
+
+
+def _exact_copy(value: object, depth: int = 0) -> object:
+    """The copy ``_plain_copy`` makes, for a value built only of exact ``dict`` (every key an exact ``str``),
+    ``list``, ``tuple``, ``str``, ``int``, ``float``, ``bool`` and ``None``, nested at most ``_EXACT_DEPTH`` deep.
+    Anything else raises ``_NotExact`` before any code of it runs: a subclass, another key or type, deeper
+    nesting (a value that holds itself ends there too). Types are compared by identity only, so no code of a
+    class or of its metaclass runs. A container met twice is copied twice; the JSON text is the same."""
+    kind = type(value)
+    if kind is dict:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        copy = {}
+        for key, item in dict.items(value):
+            if type(key) is not str:
+                raise _NotExact
+            held = type(item)
+            copy[key] = (item if held is str or held is int or held is float or held is bool or item is None
+                         else _exact_copy(item, depth + 1))
+        return copy
+    if kind is list or kind is tuple:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        return [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
+                else _exact_copy(item, depth + 1) for item in value]
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    raise _NotExact
+
+
 def _encoder_fault(exc: BaseException) -> str | None:
     """The name of what the JSON writer itself could not write in a plain copy (``_plain_copy``), read from its
     own exception by its exact type and its own words (its arguments, never its ``str``), or None. No code of the
@@ -668,7 +703,10 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
     of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
     inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
-    problem, plain = _plain_copy(value)
+    try:  # the exact-type copy first; on anything it does not copy itself, the full copy from the top
+        problem, plain = None, _exact_copy(value)
+    except (_NotExact, RecursionError):
+        problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
     try:

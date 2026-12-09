@@ -523,5 +523,154 @@ class SealedTests(unittest.TestCase):
         self.assertEqual(outside, [])
 
 
+
+def _read_status(sock):
+    """Read an HTTP response until EOF and return its status code, or None if the server closed without answering."""
+    chunks = []
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    data = b''.join(chunks)
+    if not data:
+        return None
+    parts = data.split(b'\r\n', 1)[0].split(b' ', 2)
+    return int(parts[1]) if len(parts) >= 2 else None
+
+
+class InterruptedBodyTests(unittest.TestCase):
+    """A request whose declared Content-Length body is cut short, stalls past io_timeout_s, or errors mid-read is
+    recorded as a rejected non-changing request and never routed to /submit."""
+
+    def test_a_body_truncated_by_eof_is_refused_400_and_logged_as_no_change(self):
+        with ComputerSite(io_timeout_s=0.5) as site:
+            head = (b'POST /submit HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1:%d\r\n'
+                    b'Content-Length: 100\r\n\r\n' % site.first.port)
+            with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                sock.sendall(head + b'x')
+                sock.shutdown(socket.SHUT_WR)
+                status = _read_status(sock)
+            self.assertEqual(status, 400)
+            (line,) = site.first.read_log()
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
+            self.assertEqual((line['body_len'], line['body_sha256']), (1, hashlib.sha256(b'x').hexdigest()))
+            self.assertEqual(site.second.read_log(), [])
+
+    def test_a_body_that_stalls_past_io_timeout_is_refused_408_and_logged_as_no_change(self):
+        with ComputerSite(io_timeout_s=0.25) as site:
+            head = (b'POST /submit HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1:%d\r\n'
+                    b'Content-Length: 100\r\n\r\n' % site.first.port)
+            with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                sock.sendall(head + b'x')
+                status = _read_status(sock)
+            self.assertEqual(status, 408)
+            (line,) = site.first.read_log()
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
+            self.assertEqual((line['body_len'], line['body_sha256']), (1, hashlib.sha256(b'x').hexdigest()))
+            self.assertEqual(site.second.read_log(), [])
+
+    def test_a_read_error_mid_body_is_refused_400_and_logged_as_no_change(self):
+        class _FailMidBody:
+            def __init__(self, inner, first):
+                self._inner = inner
+                self._first = first
+                self._sent = False
+
+            def readline(self, *args, **kwargs):
+                return self._inner.readline(*args, **kwargs)
+
+            def read1(self, size=-1):
+                if not self._sent:
+                    self._sent = True
+                    return self._first
+                raise ConnectionResetError('peer reset mid-body')
+
+            def read(self, size=-1):
+                out = bytearray()
+                while size < 0 or len(out) < size:
+                    chunk = self.read1(-1 if size < 0 else size - len(out))
+                    if not chunk:
+                        break
+                    out.extend(chunk)
+                return bytes(out)
+
+            def close(self):
+                return self._inner.close()
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        orig_setup = site_server._Handler.setup
+
+        def wrapped_setup(handler_self):
+            orig_setup(handler_self)
+            handler_self.rfile = _FailMidBody(handler_self.rfile, b'z')
+
+        with ComputerSite(io_timeout_s=0.5) as site:
+            with mock.patch.object(site_server._Handler, 'setup', wrapped_setup):
+                head = (b'POST /submit HTTP/1.1\r\n'
+                        b'Host: 127.0.0.1:%d\r\n'
+                        b'Content-Length: 100\r\n\r\n' % site.first.port)
+                with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                    sock.sendall(head)
+                    status = _read_status(sock)
+            self.assertEqual(status, 400)
+            (line,) = site.first.read_log()
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
+            self.assertEqual((line['body_len'], line['body_sha256']), (1, hashlib.sha256(b'z').hexdigest()))
+
+    def test_a_peer_that_vanishes_mid_body_still_leaves_a_rejected_log_line(self):
+        with ComputerSite(io_timeout_s=0.5) as site:
+            head = (b'POST /submit HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1:%d\r\n'
+                    b'Content-Length: 100\r\n\r\n' % site.first.port)
+            with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                sock.sendall(head + b'q')
+            deadline = time.monotonic() + CALL_S
+            lines = []
+            while time.monotonic() < deadline:
+                lines = site.first.read_log()
+                if lines:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(lines), 1)
+            line = lines[0]
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
+            self.assertEqual((line['body_len'], line['body_sha256']), (1, hashlib.sha256(b'q').hexdigest()))
+
+    def test_a_complete_body_sent_in_two_writes_still_reaches_submit_and_logs_change(self):
+        with ComputerSite(io_timeout_s=1.0) as site:
+            head = (b'POST /submit HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1:%d\r\n'
+                    b'Content-Length: 6\r\n\r\n' % site.first.port)
+            with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                sock.sendall(head + b'no')
+                time.sleep(0.03)
+                sock.sendall(b'te=1')
+                status = _read_status(sock)
+            self.assertEqual(status, 200)
+            (line,) = site.first.read_log()
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', True))
+            self.assertEqual((line['body_len'], line['body_sha256']), (6, hashlib.sha256(b'note=1').hexdigest()))
+
+    def test_an_oversized_declared_body_that_stalls_is_refused_413_without_waiting(self):
+        with ComputerSite(body_cap=16, io_timeout_s=1.0) as site:
+            head = (b'POST /submit HTTP/1.1\r\n'
+                    b'Host: 127.0.0.1:%d\r\n'
+                    b'Content-Length: 500\r\n\r\n' % site.first.port)
+            started = time.monotonic()
+            with socket.create_connection(site.first.address, timeout=CALL_S) as sock:
+                sock.sendall(head + b'x')
+                status = _read_status(sock)
+            elapsed = time.monotonic() - started
+            self.assertEqual(status, 413)
+            self.assertLess(elapsed, 0.5)
+            (line,) = site.first.read_log()
+            self.assertEqual((line['method'], line['path'], line['change']), ('POST', '/submit', False))
+            self.assertEqual(line['body_len'], 0)
+
 if __name__ == '__main__':
     unittest.main()

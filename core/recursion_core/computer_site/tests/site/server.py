@@ -49,40 +49,93 @@ class _Handler(BaseHTTPRequestHandler):
         words = str(self.raw_requestline, 'iso-8859-1').rstrip('\r\n').split()
         return words[1] if len(words) >= 2 else self.path
 
+    def _read_body(self, length):
+        """Read exactly ``length`` body bytes within ``self.timeout``; return ``(received, failure)`` where
+        ``failure`` is None, ``'eof'``, ``'timeout'``, or ``'error'``."""
+        chunks = []
+        received = 0
+        read_step = getattr(self.rfile, 'read1', self.rfile.read)
+        deadline = None if self.timeout is None else time.monotonic() + self.timeout
+        try:
+            while received < length:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return b''.join(chunks), 'timeout'
+                    if getattr(self, 'connection', None) is not None:
+                        self.connection.settimeout(remaining)
+                chunk = read_step(length - received)
+                if not chunk:
+                    return b''.join(chunks), 'eof'
+                chunks.append(chunk)
+                received += len(chunk)
+        except TimeoutError:
+            return b''.join(chunks), 'timeout'
+        except OSError:
+            return b''.join(chunks), 'error'
+        finally:
+            if deadline is not None and getattr(self, 'connection', None) is not None:
+                try:
+                    self.connection.settimeout(self.timeout)
+                except OSError:
+                    pass
+        return b''.join(chunks), None
+
     def _serve(self):
         owner = self.server.owner
         body = b''
-        declared = self.headers.get('Content-Length')
+        declared_all = self.headers.get_all('Content-Length')
         if self.command not in METHODS:
+            self.close_connection = True
             reply = pages.Reply(501, pages.TEXT, b'This test site does not answer that method.\n')
         elif 'Transfer-Encoding' in self.headers:
             # The site reads no transfer coding. A body it did not read is never taken as an empty body.
-            if declared is None:
+            self.close_connection = True
+            if not declared_all:
                 reply = pages.Reply(411, pages.TEXT, b'Send the request body with a Content-Length.\n')
             else:
                 reply = pages.Reply(400, pages.TEXT, b'Transfer-Encoding and Content-Length were both sent.\n')
         else:
-            try:
-                length = int(declared) if declared else 0
-            except ValueError:
+            if not declared_all:
+                length = 0
+            elif len(declared_all) > 1:
                 length = -1
-            body = self.rfile.read(min(length, owner.body_cap)) if length > 0 else b''
+            else:
+                declared = declared_all[0].strip()
+                length = int(declared) if declared and declared.isascii() and declared.isdigit() else (-1 if declared else 0)
             if length < 0:
+                self.close_connection = True
                 reply = pages.Reply(400, pages.TEXT, b'The Content-Length header is not a number.\n')
             elif length > owner.body_cap:
+                self.close_connection = True
                 reply = pages.Reply(413, pages.TEXT, b'The request body is larger than this test site reads.\n')
             else:
-                reply = owner.routes(self.command, self.path, owner.peer_origin)
+                body, failure = self._read_body(length) if length > 0 else (b'', None)
+                if failure == 'eof':
+                    self.close_connection = True
+                    reply = pages.Reply(400, pages.TEXT, b'The request body ended before its Content-Length.\n')
+                elif failure == 'timeout':
+                    self.close_connection = True
+                    reply = pages.Reply(408, pages.TEXT, b'The request body timed out before its Content-Length.\n')
+                elif failure == 'error':
+                    self.close_connection = True
+                    reply = pages.Reply(400, pages.TEXT, b'The request body could not be read.\n')
+                else:
+                    reply = owner.routes(self.command, self.path, owner.peer_origin)
         owner.record(self.command, self._target(), self.headers, body, reply.change)
-        self.send_response(reply.status)
-        self.send_header('Content-Type', reply.content_type)
-        self.send_header('Content-Length', str(len(reply.body)))
-        self.send_header('Cache-Control', 'no-store')
-        for name, value in reply.headers:
-            self.send_header(name, value)
-        self.end_headers()
-        if self.command != 'HEAD':
-            self.wfile.write(reply.body)
+        try:
+            self.send_response(reply.status)
+            self.send_header('Content-Type', reply.content_type)
+            self.send_header('Content-Length', str(len(reply.body)))
+            self.send_header('Cache-Control', 'no-store')
+            for name, value in reply.headers:
+                self.send_header(name, value)
+            self.end_headers()
+            if self.command != 'HEAD':
+                self.wfile.write(reply.body)
+            self.wfile.flush()
+        except OSError:
+            self.close_connection = True
 
 
 for _method in METHODS:

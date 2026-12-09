@@ -812,6 +812,11 @@ class RouteStarter:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
+            finally:
+                os.close(folder)
         except (OSError, TypeError, ValueError) as exc:
             log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
             if opened:

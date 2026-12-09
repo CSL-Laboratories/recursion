@@ -443,17 +443,28 @@ def _cleaned(nodes: list[ast.AST], nested: list[ast.AST], params: set[str]) -> f
     """The names of one function that hold only shown forms (CSL-969): an address word bound in the function, only
     by ``=``, an annotated ``=`` or ``:=`` to one name, each value ``_sanitized``; never a parameter, and bound no
     other way (a loop, ``with``, ``+=``, an import, ``except``, ``global``, ``nonlocal``, a match capture, a def, a
-    lambda parameter). The scan does not follow the flow of statements, so a parameter given a shown form
-    (``url = shown_address(url)``) is still raw."""
+    lambda parameter or a walrus inside a lambda body). The scan does not follow the flow of statements, so a
+    parameter given a shown form (``url = shown_address(url)``) is still raw."""
 
     barred = set(params) | {node.name for node in nested}
+    lambda_walrus: set[int] = set()
+    for node in nodes:
+        if isinstance(node, ast.Lambda):
+            # A lambda body has its own function scope; parameters and body walrus targets are not outer locals.
+            barred.update(_params(node.args))
+            for inner in ast.walk(node.body):
+                if isinstance(inner, ast.NamedExpr) and isinstance(inner.target, ast.Name):
+                    lambda_walrus.add(id(inner))
+                    barred.add(inner.target.id)
     values: dict[str, list] = {}
     for node in nodes:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 for name in _target_names(target):
                     values.setdefault(name, []).append(node.value if isinstance(target, ast.Name) else _UNPROVEN)
-        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and isinstance(node.target, ast.Name):
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            values.setdefault(node.target.id, []).append(node.value)
+        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name) and id(node) not in lambda_walrus:
             values.setdefault(node.target.id, []).append(node.value)
         elif isinstance(node, (ast.AugAssign, ast.For, ast.AsyncFor, ast.comprehension)):
             barred.update(_target_names(node.target))
@@ -469,8 +480,6 @@ def _cleaned(nodes: list[ast.AST], nested: list[ast.AST], params: set[str]) -> f
             barred.add(node.name)
         elif isinstance(node, ast.MatchMapping) and node.rest:
             barred.add(node.rest)
-        elif isinstance(node, ast.Lambda):  # its body is read with this scope, its parameters are not locals
-            barred.update(_params(node.args))
     clean = {name for name in values if address_word(name) and name not in barred}
     while True:
         kept = {name for name in clean

@@ -25,6 +25,22 @@ class CleanLocalTests(unittest.TestCase):
             "a walrus": "def f(url):\n    if (shown_url := shown_address(url)):\n        raise E(shown_url)\n",
             "in a method": ("class C:\n    def m(self, origin):\n        shown_origin = shown_address(origin)\n"
                             "        raise E(f'{shown_origin!r}')\n"),
+            "a comprehension walrus": (
+                "def f(urls):\n"
+                "    items = [shown_url for u in urls if (shown_url := shown_address(u))]\n"
+                "    print(shown_url)\n"
+            ),
+            "a lambda default walrus": (
+                "def f(url):\n"
+                "    make = lambda value=(shown_url := shown_address(url)): value\n"
+                "    print(shown_url)\n"
+            ),
+            "an unrelated lambda walrus": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    make = lambda: (other_url := shown_address(url))\n"
+                "    print(shown_url)\n"
+            ),
         }
         for kind, source in cleaned.items():
             with self.subTest(kind=kind):
@@ -58,6 +74,23 @@ class CleanLocalTests(unittest.TestCase):
                                "        raise E(shown_url)\n    return g\n"),
             "a match capture": ("def f(v):\n    match v:\n        case {'u': shown_url}:\n"
                                 "            raise E(shown_url)\n    shown_url = shown_address(v)\n"),
+            "a lambda walrus": ("def f():\n    make = lambda: (base_url := shown_address('example'))\n"
+                                "    print(base_url)\n"),
+            "a lambda comprehension walrus": (
+                "def f():\n"
+                "    make = lambda urls: [base_url for u in urls if (base_url := shown_address(u))]\n"
+                "    print(base_url)\n"
+            ),
+            "a nested lambda walrus": (
+                "def f():\n"
+                "    make = lambda: (lambda: (base_url := shown_address('example')))\n"
+                "    print(base_url)\n"
+            ),
+            "a lambda walrus shadowing a clean local": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    return lambda: (shown_url := url, print(shown_url))\n"
+            ),
         }
         for kind, source in still.items():
             with self.subTest(kind=kind):

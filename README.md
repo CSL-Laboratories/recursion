@@ -16,8 +16,13 @@ install from a checkout of this repository.
   `loginctl enable-linger "$USER"` (some systems ask for `sudo`).
 - Free-threaded CPython 3.14 (`python3.14t`). On such a build
   `python3.14t -c 'import sys; print(sys._is_gil_enabled())'` prints `False`.
-- An agent CLI on this machine, already signed in on this account: Claude Code (`claude`)
-  or Codex (`codex`). Recursion installs no engine and signs nothing in.
+- An agent CLI on this machine: Claude Code (`claude`) or Codex (`codex`). Recursion
+  installs no engine and signs nothing in. Each supervised engine runs with `HOME` set
+  to its own private home (`~/.local/state/recursion/homes/<engine>`, or under
+  `$XDG_STATE_HOME/recursion/homes/<engine>`) and with `CLAUDE_CONFIG_DIR` and
+  `CODEX_HOME` scrubbed, so a normal login under your account `$HOME` is not shared.
+  Before your first session, sign the engine in with `HOME` pointed at that private
+  home (for example `HOME="$HOME/.local/state/recursion/homes/claude_code" claude`).
 - Access to a package index for the build backend (`uv_build`) and for `cryptography`.
 
 ## Install

@@ -141,6 +141,12 @@ class ReadmeInstallTests(unittest.TestCase):
         self.assertEqual([line for line in self.text.splitlines()
                           if line.startswith(("License", "Classifier: License", "Requires-Dist:"))], [])
 
+    def test_it_documents_the_engine_private_home_signin(self):
+        self.assertIn("/ 'homes' / self.engine", _read("core/recursion_core/daemon/launcher.py"))
+        self.assertIn("recursion/homes/", self.text)
+        self.assertIn("CLAUDE_CONFIG_DIR", self.text)
+        self.assertIn("CODEX_HOME", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()

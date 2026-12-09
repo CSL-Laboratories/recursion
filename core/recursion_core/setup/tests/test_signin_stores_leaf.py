@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -84,7 +85,7 @@ class SigninStoresLeafTests(unittest.TestCase):
         self.assertEqual(got["same"], [True, True])
         self.assertEqual(got["alone"]["stores"], got["full"]["stores"])
         self.assertEqual(got["alone"]["entries"], got["full"]["entries"])
-        self.assertIn("/home/someone/.codex/auth.json", got["alone"]["denied"])
+        self.assertIn(os.path.abspath(os.path.join("/home/someone", ".codex", "auth.json")), got["alone"]["denied"])
 
 
 if __name__ == "__main__":

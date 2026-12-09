@@ -38,8 +38,11 @@ DEFAULT_TIMEOUT_S = 60.0
 def _joined(base, name: str) -> str:
     """``str(pathlib.Path(base) / name)`` on POSIX, without importing pathlib for one join: empty and ``.``
     names are dropped, so repeated and trailing slashes go, and a leading ``//`` (exactly two) is kept, as
-    pathlib keeps it."""
+    pathlib keeps it. On Windows the platform's own join, normalised: either separator, a drive and a share
+    are taken as ``ntpath`` takes them."""
     base = os.fspath(base)
+    if os.name == "nt":
+        return os.path.normpath(os.path.join(base, name))
     root = "//" if base.startswith("//") and not base.startswith("///") else "/" if base.startswith("/") else ""
     return root + "/".join([*(part for part in base.split("/") if part and part != "."), name])
 

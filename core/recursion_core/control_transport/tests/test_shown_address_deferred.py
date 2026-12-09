@@ -8,6 +8,7 @@ the module to being the one the refusals use, and, in a fresh interpreter, what 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -28,13 +29,15 @@ def fresh(code: str) -> dict:
 
 class ShownAddressDeferredTests(unittest.TestCase):
     def test_an_accepted_path_imports_neither_shown_address_nor_urllib(self):
+        # Absolute on this platform: on Windows a path from the root with no drive is not absolute from 3.13 on.
+        sample = os.path.abspath("/run/user/1000/recursion/control.sock")
         got = fresh("from recursion_core.control_transport import unix\n"
-                    "path = unix.refuse_remote_bind('/run/user/1000/recursion/control.sock')\n"
+                    "path = unix.refuse_remote_bind(%r)\n"
                     "print(json.dumps({'path': path, 'shown': 'recursion_core.shown_address' in sys.modules,\n"
                     "                  'urllib': 'urllib.parse' in sys.modules,\n"
-                    "                  'attr': 'shown_address' in vars(unix)}))")
-        self.assertEqual(got, {"path": "/run/user/1000/recursion/control.sock", "shown": False, "urllib": False,
-                               "attr": False})
+                    "                  'attr': 'shown_address' in vars(unix)}))" % (sample,))
+        self.assertEqual(got["path"], sample)
+        self.assertEqual(got, {"path": sample, "shown": False, "urllib": False, "attr": False})
 
     def test_a_refusal_imports_it_and_words_the_address_as_before(self):
         got = fresh(

@@ -8,19 +8,23 @@ attribute the package gave before is still there and is the same object, that na
 AttributeError that imports nothing, and, in a fresh interpreter, what the CLI's import leaves out.
 
 ``control/client.py`` joins the socket's folder and name with ``_joined`` in place of ``pathlib``; a test holds it to
-``str(pathlib.Path(base) / name)`` over set and generated folder spellings.
+``str(pathlib.Path(base) / name)`` over set and generated folder spellings, and another, with ``ntpath`` in place of
+``os.path``, to the Windows join.
 """
 from __future__ import annotations
 
 import importlib
 import json
+import ntpath
 import os
 import pathlib
+import posixpath
 import random
 import subprocess
 import sys
 import types
 import unittest
+from unittest import mock
 
 CORE = pathlib.Path(__file__).resolve().parents[3]
 # The names and the module each came from, as the package's import statements gave them before.
@@ -146,9 +150,10 @@ class ControlCliImportTests(unittest.TestCase):
             "import io, os, tempfile\n"
             "import recursion_core.control.__main__\n"
             "from recursion_core.control import cli, client\n"
-            "os.environ['XDG_RUNTIME_DIR'] = tempfile.mkdtemp()\n"
-            "out, err = io.StringIO(), io.StringIO()\n"
-            "code = cli.main(['list'], client.SocketAPI(), out=out, err=err)\n"
+            "with tempfile.TemporaryDirectory() as td:\n"
+            "    os.environ['XDG_RUNTIME_DIR'] = td\n"
+            "    out, err = io.StringIO(), io.StringIO()\n"
+            "    code = cli.main(['list'], client.SocketAPI(), out=out, err=err)\n"
             "print(json.dumps({'code': code, 'out': json.loads(out.getvalue() or 'null'),\n"
             "                  'pathlib': 'pathlib' in sys.modules}))")
         if os.name == "nt" or not hasattr(os, "getuid"):
@@ -159,10 +164,16 @@ class ControlCliImportTests(unittest.TestCase):
         self.assertFalse(got["pathlib"])
 
 
+def _platform(name: str, path) -> types.SimpleNamespace:
+    """A stand in for the client's ``os``: the named platform's ``os.name`` and ``os.path``, the host's ``fspath``."""
+    return types.SimpleNamespace(name=name, path=path, fspath=os.fspath)
+
+
 class ClientJoinTests(unittest.TestCase):
     def test_joined_is_what_pathlib_gives_for_every_spelling(self):
         from recursion_core.control import client
 
+        self.enterContext(mock.patch.object(client, "os", _platform("posix", posixpath)))
         cases = ["/run/user/1000", "/run/user/1000/", "/run//user///1000//", "//run/user", "///run/user", "////x",
                  "/", "//", "///", ".", "./", "./a", "a/./b", "a/../b", "/a/./../b/.", "relative", "relative/",
                  "a//b", " /a ", "/a/ /b", "..", "/..", "x/.", "./.", "/./", "//./x", "~/r"]
@@ -174,6 +185,26 @@ class ClientJoinTests(unittest.TestCase):
                 with self.subTest(base=base, name=name):
                     self.assertEqual(client._joined(base, name), str(pathlib.PurePosixPath(base) / name))
         self.assertEqual(client._joined(pathlib.PurePosixPath("/run/user/7"), "recursion"), "/run/user/7/recursion")
+        with self.assertRaises(TypeError):
+            client._joined(7, "recursion")
+
+    def test_joined_on_windows_is_the_windows_join(self):
+        from recursion_core.control import client
+
+        self.enterContext(mock.patch.object(client, "os", _platform("nt", ntpath)))
+        for base, name, want in (
+                ("C:\\Users\\alice\\AppData\\Local", "recursion", "C:\\Users\\alice\\AppData\\Local\\recursion"),
+                ("C:\\Users\\alice\\AppData\\Local\\", "recursion", "C:\\Users\\alice\\AppData\\Local\\recursion"),
+                ("C:/Users//alice/./Local/", "control.sock", "C:\\Users\\alice\\Local\\control.sock"),
+                ("C:", "recursion", "C:recursion"),
+                ("C:\\", "recursion", "C:\\recursion"),
+                ("\\\\server\\share\\dir", "control.sock", "\\\\server\\share\\dir\\control.sock"),
+                ("//server/share/", "recursion", "\\\\server\\share\\recursion"),
+                ("relative\\dir", "recursion", "relative\\dir\\recursion")):
+            with self.subTest(base=base, name=name):
+                self.assertEqual(client._joined(base, name), want)
+                self.assertEqual(client._joined(base, name), str(pathlib.PureWindowsPath(base) / name))
+        self.assertEqual(client._joined(pathlib.PureWindowsPath("C:/run/7"), "recursion"), "C:\\run\\7\\recursion")
         with self.assertRaises(TypeError):
             client._joined(7, "recursion")
 

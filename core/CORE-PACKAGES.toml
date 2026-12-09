@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 11
+for_owner_max = 12
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -192,6 +192,14 @@ section = "for_owner"
 what = "Setup and agent install, named by the hooks seam: today the tests of the recursiond command and its packaging."
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
+name = "shown_address"
+section = "for_owner"
+what = "One shown form for every address so no sign-in, query, fragment, or untrusted path is shown."
+builds_it = [
+  { kind = "section", ref = "3.3", contract = "pinned" },
 ]
 
 [[package]]

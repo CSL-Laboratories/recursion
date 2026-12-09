@@ -1036,6 +1036,7 @@ class Daemon:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, run_dir / END_RECORD)
+            _fsync_dir(run_dir)  # the rename is durable only once the run's folder is
         except (OSError, TypeError, ValueError) as exc:
             log.error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
 

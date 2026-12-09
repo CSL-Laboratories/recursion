@@ -3,26 +3,30 @@
 ``llms.txt`` is absent on the base, so the parse test fails before any command is built.
 Once the file exists, every step must name a real ``recursiond`` subcommand and name the
 JSON that command prints (a ``code``, the ``doctor_report`` object, or the Control MCP
-snippet). ``mcp-config --client codex`` prints ``codex_operator_snippet`` and nothing else.
-The command writes no client config.
+snippet), and every row of the ``recursiond`` subcommand table has a step. ``mcp-config
+--client codex`` prints ``codex_operator_snippet`` and nothing else. The command writes no
+client config.
 """
 
 from __future__ import annotations
 
 import contextlib
-import inspect
 import io
 import json
 import os
 import re
 import sys
+import tempfile
+import types
 import unittest
 from unittest import mock
 
+import recursion_core
 from recursion_core import _entrypoints as entry
 from recursion_core.control.codex_config import codex_operator_snippet
 from recursion_core.control.commands import setup
-from recursion_core.setup import up
+from recursion_core.daemon_install import Plan, Roots, plan_commands
+from recursion_core.setup import import_, observe, up
 
 # core/recursion_core/setup/tests/<this file> -> repository root
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
@@ -65,10 +69,15 @@ def _steps(text):
 
 def _required():
     gui = json.dumps({"code": "ok", "gui": up.GUI}, separators=(",", ":"))
+    proposal = '{"code":"ok","dry_run":true,"wrote":false}'
     return (
         ("doctor --json", "doctor_report"),
         ("provision", '{"code":"ok"}'),
         ("up", gui),
+        ("observe --json", '{"code":"ok"}'),
+        ("import --from codex --dry-run", proposal),
+        ("import --from claude --dry-run", proposal),
+        ("import --from cursor --dry-run", proposal),
         ("mcp-config --client codex", "snippet"),
         ("mcp-config --client claude", "snippet"),
         ("mcp-config --client cursor", "snippet"),
@@ -112,6 +121,13 @@ class LlmsTxtTests(unittest.TestCase):
                 at += 1
         self.assertEqual(at, len(required), "the install steps are missing or out of order")
 
+    def test_llms_txt_names_every_subcommand_row(self):
+        path = os.path.join(_ROOT, "llms.txt")
+        self.assertTrue(os.path.isfile(path), "llms.txt is absent")
+        named = {_subcommand(argv) for argv, _output in _steps(_text(path))}
+        missing = [row[0] for row in entry.SUBCOMMANDS if row[0] not in named]
+        self.assertEqual(missing, [], "llms.txt has no step for these recursiond commands")
+
     def test_named_json_is_what_the_command_prints(self):
         path = os.path.join(_ROOT, "llms.txt")
         self.assertTrue(os.path.isfile(path), "llms.txt is absent")
@@ -125,10 +141,27 @@ class LlmsTxtTests(unittest.TestCase):
         self.assertEqual(named["doctor --json"], "doctor_report")
 
         self.assertEqual(json.loads(named["provision"])["code"], "ok")
-        self.assertIn('"code": "ok"', inspect.getsource(setup.provision))
+        # provision itself, with a stand-in where the installer is: the object it prints holds each
+        # member the step names. No source text is read.
+        plan = Plan(action="install", changed=True, unit="/h/recursion-daemon.service",
+                    commands=plan_commands("install"))
+        info = {"implementation": "cpython", "version": [3, 14], "free_threaded_build": True,
+                "package": recursion_core.__file__}
+        buf = io.StringIO()
+        with mock.patch.object(setup, "install", return_value=plan), \
+                mock.patch.object(setup, "owned_paths", return_value=types.SimpleNamespace(homes="/h/homes")):
+            status = setup.provision(buf, roots=Roots(home="/h"), interpreter=sys.executable,
+                                     package=recursion_core.__file__, probe=lambda _interpreter: dict(info),
+                                     environ={})
+        printed = json.loads(buf.getvalue())
+        self.assertEqual(status, 0, printed)
+        for key, value in json.loads(named["provision"]).items():
+            self.assertEqual(printed[key], value)
 
         buf = io.StringIO()
-        with mock.patch("recursion_core.setup.up.socket_path", return_value="/no/such.sock"):
+        # up checks the platform itself (up.py), so the same answer is asked for on every OS.
+        with mock.patch.object(up.sys, "platform", "linux"), \
+                mock.patch("recursion_core.setup.up.socket_path", return_value="/no/such.sock"):
             status = up.command(out=buf, runner=lambda args: 0, report={"checks": []},
                                 socket_wait=lambda path, bound: True, environ={})
         printed = json.loads(buf.getvalue())
@@ -137,20 +170,40 @@ class LlmsTxtTests(unittest.TestCase):
         self.assertEqual(printed["gui"], json.loads(named["up"])["gui"])
         self.assertEqual(printed["gui"], up.GUI)
 
+        with tempfile.TemporaryDirectory(prefix="llms-") as root:
+            home, project, state = (os.path.join(root, name) for name in ("home", "project", "state"))
+            for folder in (home, project, state):
+                os.mkdir(folder, 0o700)
+            buf = io.StringIO()
+            status = observe.command(buf, home=home, project=project, state_home=state, runner=lambda argv: 0)
+            printed = json.loads(buf.getvalue())
+            self.assertEqual(status, 0, printed)
+            for key, value in json.loads(named["observe --json"]).items():
+                self.assertEqual(printed[key], value)
+            for source in ("codex", "claude", "cursor"):
+                buf = io.StringIO()
+                status = import_.command(buf, source=source, dry_run=True, home=home, environ={})
+                printed = json.loads(buf.getvalue())
+                self.assertEqual(status, 0, printed)
+                for key, value in json.loads(named[f"import --from {source} --dry-run"]).items():
+                    self.assertEqual(printed[key], value)
+
 
 class McpConfigTests(unittest.TestCase):
     def test_codex_prints_the_operator_snippet(self):
-        code, out, err = _main(["mcp-config", "--client", "codex"])
+        with mock.patch.object(entry, "_linux", return_value=True):
+            code, out, err = _main(["mcp-config", "--client", "codex"])
+            again, again_out, again_err = _main(["mcp-config", "--client", "codex"])
         self.assertEqual(code, 0, err)
         self.assertEqual(err, "")
         self.assertEqual(out, codex_operator_snippet(_SERVER_ID, sys.executable, _MCP_ARGS))
-        again, again_out, again_err = _main(["mcp-config", "--client", "codex"])
         self.assertEqual((again, again_out, again_err), (code, out, err))
 
     def test_claude_and_cursor_print_one_json_snippet(self):
         for client in ("claude", "cursor"):
             with self.subTest(client=client):
-                code, out, err = _main(["mcp-config", "--client", client])
+                with mock.patch.object(entry, "_linux", return_value=True):
+                    code, out, err = _main(["mcp-config", "--client", client])
                 self.assertEqual((code, err), (0, ""))
                 parsed = json.loads(out)
                 server = parsed["mcpServers"][_SERVER_ID]
@@ -161,8 +214,9 @@ class McpConfigTests(unittest.TestCase):
                 self.assertEqual(out, json.dumps(parsed, sort_keys=True) + "\n")
 
     def test_a_second_client_call_prints_the_same_snippet(self):
-        first = _main(["mcp-config", "--client", "cursor"])
-        second = _main(["mcp-config", "--client", "cursor"])
+        with mock.patch.object(entry, "_linux", return_value=True):
+            first = _main(["mcp-config", "--client", "cursor"])
+            second = _main(["mcp-config", "--client", "cursor"])
         self.assertEqual(first, second)
         self.assertEqual(first[0], 0)
 
@@ -171,9 +225,10 @@ class McpConfigTests(unittest.TestCase):
         _OPENS.clear()
         _WATCH = True
         try:
-            for client in ("codex", "claude", "cursor"):
-                code, _out, _err = _main(["mcp-config", "--client", client])
-                self.assertEqual(code, 0)
+            with mock.patch.object(entry, "_linux", return_value=True):
+                for client in ("codex", "claude", "cursor"):
+                    code, _out, _err = _main(["mcp-config", "--client", client])
+                    self.assertEqual(code, 0)
         finally:
             _WATCH = False
         for raw in _OPENS:

@@ -18,7 +18,15 @@ These steps run on Linux, once `recursiond` is the command. This page does not i
 
    Prints one JSON object. Success is `"code": "ok"` and `"gui"` is the address to open, `http://127.0.0.1:8765` (exit 0). Open that address. Any other `code` means the GUI is not open.
 
-4. One of `recursiond mcp-config --client codex`, `recursiond mcp-config --client claude` or `recursiond mcp-config --client cursor`
+4. `recursiond observe --json`
+
+   Prints one JSON object. Success is `"code": "ok"` (exit 0). `record` is the path of the owner-only record that run wrote under the state folder, and `sources` is what it read of the local Claude, Codex, Cursor and git setup. Secret values stay out of the object and out of the record.
+
+5. One of `recursiond import --from codex --dry-run`, `recursiond import --from claude --dry-run` or `recursiond import --from cursor --dry-run`
+
+   Prints one JSON object. Success is `"code": "ok"` with `"dry_run": true` and `"wrote": false` (exit 0). `proposal` is a proposed Recursion config read from that tool's local setup. Nothing is written. Without `--dry-run` the command refuses with `"code": "dry_run_required"`.
+
+6. One of `recursiond mcp-config --client codex`, `recursiond mcp-config --client claude` or `recursiond mcp-config --client cursor`
 
    Prints the Control MCP snippet for that client and does not write it. Codex prints TOML. Claude and Cursor each print one JSON object whose only key is `mcpServers`. Paste the snippet into the client yourself. The command does not write under `.codex`, `.claude` or `.cursor`.
 

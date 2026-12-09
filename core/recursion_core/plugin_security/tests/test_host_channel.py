@@ -548,8 +548,14 @@ class FixtureConformanceTests(unittest.TestCase):
         self.assertGreaterEqual(len(on_disk), 55)
         for file in sorted(on_disk):
             message = json.loads((FIXTURES / file).read_text(encoding="utf-8"))
-            senders = hc.MESSAGE_TYPES.get(message.get("type"), (frozenset({"daemon"}), None))[0]
-            receiver = "host" if "daemon" in senders else "daemon"
+            kind = message.get("type")
+            senders = hc.MESSAGE_TYPES.get(kind, (frozenset({"daemon"}), None))[0]
+            host_only = (hc.OPTIONAL_MESSAGE_FIELDS.get((kind, "host"), frozenset())
+                         - hc.OPTIONAL_MESSAGE_FIELDS.get((kind, "daemon"), frozenset()))
+            if file.startswith("good/") and "host" in senders and host_only & message.keys():
+                receiver = "daemon"
+            else:
+                receiver = "host" if "daemon" in senders else "daemon"
             with self.subTest(file=file):
                 if file.startswith("good/"):
                     self.assertEqual(hc.check_message(message, receiver=receiver), message)

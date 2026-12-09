@@ -50,13 +50,23 @@ def operator(command):
         os._exit(0)
     if command == "fds":
         found = []
-        for name in sorted(os.listdir("/proc/self/fd"), key=int):
+        try:
+            numbers = sorted(int(name) for name in os.listdir("/proc/self/fd"))
+        except OSError:
+            import resource
+            bounds = [limit for limit in resource.getrlimit(resource.RLIMIT_NOFILE) if limit != resource.RLIM_INFINITY]
             try:
-                info = os.fstat(int(name))
+                bounds.append(os.sysconf("SC_OPEN_MAX"))
+            except (OSError, ValueError):
+                pass
+            numbers = range(min(max(bounds, default=1024), 65536))
+        for number in numbers:
+            try:
+                info = os.fstat(number)
             except OSError:
                 continue
             if stat.S_ISSOCK(info.st_mode):
-                found.append([info.st_dev, info.st_ino, int(name)])
+                found.append([info.st_dev, info.st_ino, number])
         return found
     while True:
         try:

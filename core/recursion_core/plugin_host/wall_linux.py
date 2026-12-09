@@ -357,7 +357,9 @@ _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _X32_SYSCALL_BIT = 0x40000000  # x86_64 only: the x32 calls share the arch value and are denied whole
 _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1   # the `which` that names one process, for CALLER_ONLY_PRIORITY_CALLS
 _O_TRUNC = 0o1000                           # the same value on x86_64 and aarch64
-_TRUNCATE_ABI = 3                           # the Landlock ABI that first handles truncation
+TRUNCATE_ABI = 3                            # the Landlock ABI that first handles truncation
+_TRUNCATE_ABI = TRUNCATE_ABI
+EXPECTED_SCOPES_ABI6 = ["abstract_unix_socket", "signal"]
 _SCOPE_ABI = 6                              # the Landlock ABI that first scopes signals and abstract unix sockets
 
 _SYS_LANDLOCK_CREATE_RULESET, _SYS_LANDLOCK_ADD_RULE, _SYS_LANDLOCK_RESTRICT_SELF = 444, 445, 446
@@ -507,6 +509,46 @@ WRITE_FOLDER_NAMES = {"remove_file": "remove-me", "remove_folder": "remove-me.d"
                       "create_folder": "made-folder", "make_fifo": "made-fifo", "make_symlink": "made-symlink",
                       "make_link": "made-link", "make_char_device": "made-char", "make_block_device": "made-block",
                       "make_socket_node": "made-socket"}
+# Exact flat entry names inside the probe write folder (used for non-recursive FD-pinned cleanup).
+PROBE_FILES = (WRITE_FILE_NAME,) + tuple(
+    name for kind, name in WRITE_FOLDER_NAMES.items() if kind not in ("remove_folder", "create_folder")
+)
+PROBE_DIRS = (WRITE_FOLDER_NAMES["remove_folder"], WRITE_FOLDER_NAMES["create_folder"])
+
+
+def scopes_ok(scopes, abi) -> bool:
+    """True when ``scopes`` matches the exact Landlock scopes required at ``abi``."""
+    if type(abi) is not int or abi < _MIN_LANDLOCK_ABI:
+        return False
+    if type(scopes) is not list or not all(type(item) is str for item in scopes):
+        return False
+    if abi >= _SCOPE_ABI:
+        return sorted(scopes) == EXPECTED_SCOPES_ABI6
+    return scopes == []
+
+
+def expected_write_outcome(kind: str, abi) -> str:
+    """The single write outcome showing this wall refused ``kind`` at Landlock ABI ``abi``.
+
+    Landlock holds every kind except truncation below TRUNCATE_ABI, where the filter alone
+    holds truncation. An ABI that is not a plain int reads as one that handles truncation.
+    """
+    if kind == "truncate" and type(abi) is int and abi < TRUNCATE_ABI:
+        return "refused_by_filter"
+    return "refused_by_landlock"
+
+
+def attribution_ok(record: dict) -> bool:
+    """True when ``record``'s ``landlock_scopes`` and ``writes`` satisfy the rules for ``landlock_abi``."""
+    if type(record) is not dict:
+        return False
+    abi = record.get("landlock_abi")
+    if not scopes_ok(record.get("landlock_scopes"), abi):
+        return False
+    writes = record.get("writes")
+    if type(writes) is not dict or set(writes) != set(WRITE_KINDS):
+        return False
+    return all(writes.get(kind) == expected_write_outcome(kind, abi) for kind in WRITE_KINDS)
 _LANDLOCK_RIGHT = {"open_for_write": _FS_WRITE_FILE, "truncate": _FS_TRUNCATE, "create_file": _FS_MAKE_REG,
                    "create_folder": _FS_MAKE_DIR, "make_fifo": _FS_MAKE_FIFO, "make_symlink": _FS_MAKE_SYM,
                    "make_link": _FS_MAKE_REG, "make_char_device": _FS_MAKE_CHAR, "make_block_device": _FS_MAKE_BLOCK,
@@ -574,6 +616,9 @@ WORDS = {
                             "refuses the Landlock calls.",
     "other_arch": "The sandbox knows x86_64 and aarch64 machines only; this one is {arch}.",
     "partial": "A step of the sandbox failed while it was being put up, so the host loads nothing.",
+    "canary_left": "The test file or folder the host made for this test was still there after it should have "
+                   "been removed, so a plugin would not find the host's folder as it was.",
+    "more": "More did not hold than fits here; the record the host sent first names each part.",
     "second_thread": "The plugin host was not alone in its process when it shut itself in ({threads} threads "
                      "ran), and the sandbox holds only a process that runs alone, so nothing was loaded. What you "
                      "can do: start the plugin host as its own program, as the daemon does.",
@@ -800,7 +845,7 @@ def _stat_state(pid) -> tuple:
     return fields[0].decode("ascii", "replace"), int(fields[1])
 
 
-def _children() -> int:
+def _children(ignore_pid: int | None = None) -> int:
     """The live child processes of this process (a zombie, which can no longer act, is not counted), from the kernel's
     own list of each task's children; where the kernel keeps no such list, from the parent of every process.
     ``wall_children_running`` with the words of ``children_unknown`` where neither can be read (fail shut)."""
@@ -820,6 +865,8 @@ def _children() -> int:
                         continue
     except (OSError, ValueError) as exc:
         raise WallRefused("wall_children_running", WORDS["children_unknown"]) from exc
+    if type(ignore_pid) is int and ignore_pid > 0:
+        pids.discard(ignore_pid)
     live = 0
     for pid in pids:  # alive while ANY of its tasks is not a zombie: a main thread that ended alone shows Z
         try:
@@ -1325,7 +1372,7 @@ def _apply_landlock(libc, abi: int, opened: list[tuple[int, int]]) -> None:
         os.close(ruleset)
 
 
-def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT) -> None:
+def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT, *, _canary_helper_pid: int | None = None) -> None:
     """Wall this process in: Landlock (read and map only ``read_only_paths``), then the one seccomp filter.
 
     ``read_only_paths`` is read whole into a list before the threads are counted, so that reading it cannot
@@ -1366,7 +1413,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
     threads = _thread_count()
     if threads != 1:
         raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
-    children = _children()  # one thread: nothing but this call could start one before the wall
+    children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
     if children:
         raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
     abi = _landlock_abi(libc)
@@ -2424,8 +2471,7 @@ def probe_wall(canary_path, daemon_pid, write_file=None, write_folder=None) -> d
                                 or (held_objects[kind] == "not_tried" and held_not_tried.get(kind))
                                 for kind in HELD_KINDS)
                         and threads == 1 and held == [] and maps == []
-                        and all(record[name] for name in RECORD_CHECKS) and record["landlock_abi"] >= _MIN_LANDLOCK_ABI
-                        and all(record["writes"][kind] in _WRITE_REFUSED for kind in WRITE_KINDS)
+                        and all(record[name] for name in RECORD_CHECKS) and attribution_ok(record)
                         and record["arch"] in _NR and _STATE["failed"] is None
                         # nothing is proven without its limits named: the shared wait with its forms where one is let
                         # through, and what another process can still learn of this one

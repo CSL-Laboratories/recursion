@@ -918,7 +918,7 @@ class Daemon:
         wait = STOP_RESEND_BASE_S if held is None else min(held[1] * 2, STOP_RESEND_MAX_S)
         self._stop_resend[run_id] = (self.clock() + wait, wait)
 
-    def _reconcile(self, run, detail='', send_stop=False, cgroup=None):
+    def _reconcile(self, run, detail='', send_stop=False, cgroup=None, observed=None):
         if run.state in TERMINAL:
             self._stop_resend.pop(run.run_id, None)
             return
@@ -944,7 +944,11 @@ class Daemon:
             elif run.stop_requested:
                 # The last request failed and its wait is not over: only look, and keep saying why.
                 detail = detail or run.detail
-            observation = self.manager.observe(run.unit)
+            # The sweep's one read of every unit (``observed``) stands in only for a run with no recorded Stop,
+            # whose reconcile only looks; an answer that read did not decide is read here, as before.
+            observation = None if observed is None or run.stop_requested else observed.get(run.unit)
+            if observation not in ('running', 'empty', 'gone'):
+                observation = self.manager.observe(run.unit)
             ended_itself = observation == 'empty'  # the unit's own end, not one a Stop brought about
             # A gone (not-found) unit is terminated only with a recorded Stop and either
             # this reconcile's stop returning (systemctl stop waits for inactive, then
@@ -1094,13 +1098,30 @@ class Daemon:
             log.exception('termination attestation for %s failed', unit)
             return False
 
+    def _observe_many(self, runs):
+        """One read of the units the sweep will only look at, from a manager that offers ``observe_many``; {} from
+        any other (every stand-in) or when that read fails. A terminal run is not looked at, and a run with a
+        recorded Stop is left out: its reconcile sends the stop first and must look after it."""
+        many = getattr(self.manager, 'observe_many', None)
+        units = [run.unit for run in runs if run.state not in TERMINAL and not run.stop_requested]
+        if not callable(many) or not units:
+            return {}
+        try:
+            seen = many(units)
+        except Exception:  # noqa: BLE001 - each unit is then read on its own, as before
+            log.exception('reading the run units at once failed; each is read on its own')
+            return {}
+        return seen if isinstance(seen, dict) else {}
+
     def sweep(self):
         """Startup and periodic sweep: re-adopt, replay Stop, stop reserved-name orphans."""
         with self.lock:
             self._open()
-            for run in self.registry.all():
+            swept = self.registry.all()
+            observed = self._observe_many(swept)
+            for run in swept:
                 try:
-                    self._reconcile(run)
+                    self._reconcile(run, observed=observed)
                 except Exception:
                     log.exception('reconcile of %s failed', run.run_id)
             runs = self.registry.all()
@@ -1299,6 +1320,11 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
         if fields[2] == wanted and len(fields) > separator + 1 and fields[separator + 1] == b'cgroup2':
             return True
     return False
+
+
+# What ``observe`` reads of a unit, in the order its command line names them.
+_OBSERVED = ('LoadState', 'ActiveState', 'SubState', 'ControlGroup', 'Job', 'InvocationID',
+             'ExecMainStartTimestampMonotonic', 'MainPID')
 
 
 class SystemdUserManager:
@@ -1786,10 +1812,15 @@ class SystemdUserManager:
         is gone (garbage-collected or never launched).
         """
         try:
-            text = self._call(['systemctl', '--user', 'show', '--property=LoadState,'
-                               'ActiveState,SubState,ControlGroup,Job,InvocationID,'
-                               'ExecMainStartTimestampMonotonic,MainPID', '--', unit])
+            text = self._call(['systemctl', '--user', 'show', '--property=' + ','.join(_OBSERVED), '--', unit])
             props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'unknown'
+        return self._observed(props)
+
+    def _observed(self, props):
+        """What ``observe`` decides from systemd's view of one unit, read by it or by ``observe_many``."""
+        try:
             group = props.get('ControlGroup', '')
             if not group:
                 load, active = props.get('LoadState'), props.get('ActiveState')
@@ -1821,6 +1852,39 @@ class SystemdUserManager:
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return 'unknown'
+
+    def observe_many(self, units):
+        """``observe`` of each of ``units`` from ONE ``systemctl show``: a dict by unit of running, empty, gone or
+        unknown, each decided by ``observe``'s own code from the same eight properties.
+
+        Optional (``ServiceManager`` does not name it): the sweep asks for it by name. Only what the read showed
+        whole is answered. A unit missing from it, shown twice, or shown without one of the eight is left out,
+        and so is every unit when the read fails; the caller observes those one at a time, so one missing or
+        transient unit never turns the others unknown. A stand-in that scripts ``_call``, ``observe`` or
+        ``_observed`` (by subclass or on the instance) answers nothing here and is observed per unit, as before.
+        """
+        units = list(dict.fromkeys(units))
+        if not units or not self._reads_systemd_itself():
+            return {}
+        try:
+            text = self._call(['systemctl', '--user', 'show', '--property=Id,' + ','.join(_OBSERVED), '--', *units])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {}
+        wanted, shown, twice = set(units), {}, set()
+        for block in text.split('\n\n'):
+            props = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+            unit = props.pop('Id', '')
+            if unit in shown:
+                twice.add(unit)
+            elif unit in wanted and all(name in props for name in _OBSERVED):
+                shown[unit] = props
+        return {unit: self._observed(props) for unit, props in shown.items() if unit not in twice}
+
+    def _reads_systemd_itself(self):
+        cls = type(self)
+        return (cls._call is SystemdUserManager._call and cls.observe is SystemdUserManager.observe
+                and cls._observed is SystemdUserManager._observed
+                and not {'_call', 'observe', '_observed'} & set(vars(self)))
 
     def owned_units(self):
         text = self._call(['systemctl', '--user', 'list-units', '--all', '--plain',

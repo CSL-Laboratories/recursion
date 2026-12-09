@@ -26,6 +26,8 @@ This module reads names, resolved names and file identities. It opens nothing.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import os
 
 # Both stand in setup.signin_stores, which imports nothing; daemon.engine_user and subscription_routes.policy
@@ -35,12 +37,40 @@ from recursion_core.setup.signin_stores import ENGINE_STORE_ENTRIES, SIGNIN_STOR
 # Claude Code's credential file is not a confirmed store_path. It is still denied.
 _CLAUDE_CREDENTIALS = ".claude/.credentials.json"
 
+# The denied entries' paths, names and identities, read once inside one ``scope`` and dropped with it; None
+# outside every scope, where each call reads them afresh as before. A scope covers the checks of ONE file:
+# nothing that can create or retarget a sign-in store (a login CLI) runs inside one. The inspected path itself
+# is never kept: it is read afresh on every check.
+_SCOPE: contextvars.ContextVar = contextvars.ContextVar("recursion_deny_scope", default=None)
+
+
+@contextlib.contextmanager
+def scope():
+    token = _SCOPE.set({})
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+def _kept(key, read):
+    memo = _SCOPE.get()
+    if memo is None:
+        return read()
+    if key not in memo:
+        memo[key] = read()
+    return memo[key]
+
 
 def denied_paths(home: str) -> tuple[str, ...]:
     """Absolute paths under ``home`` that a check must not open, in a stable order."""
 
     if type(home) is not str or not home:
         return ()
+    return _kept(("paths", home), lambda: _denied_paths(home))
+
+
+def _denied_paths(home: str) -> tuple[str, ...]:
     root = _fold(os.path.abspath(home))
     found: list[str] = []
     seen: set[str] = set()
@@ -79,10 +109,7 @@ def is_denied(path, home: str) -> bool:
     names, given = _spellings(text)
     entries = denied_paths(home)
     for denied in entries:
-        try:
-            spellings = _names(denied)
-        except (TypeError, ValueError, OSError):
-            spellings = (denied,)
+        spellings = _kept(("names", denied), lambda: _entry_names(denied))
         for entry in spellings:
             for name in names:
                 if _within(name, entry):
@@ -95,6 +122,13 @@ def is_denied(path, home: str) -> bool:
 
 def _names(text: str) -> tuple[str, ...]:
     return _spellings(text)[0]
+
+
+def _entry_names(denied: str) -> tuple[str, ...]:
+    try:
+        return _names(denied)
+    except (TypeError, ValueError, OSError):
+        return (denied,)
 
 
 def _spellings(text: str) -> tuple[tuple[str, ...], str]:
@@ -137,7 +171,7 @@ def _identity(path: str):
 def _same_file(resolved: str, entries) -> bool:
     marks = set()
     for denied in entries:
-        mark = _identity(denied)
+        mark = _kept(("identity", denied), lambda: _identity(denied))
         if mark is not None:
             marks.add(mark)
     if not marks:

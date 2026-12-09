@@ -1224,7 +1224,46 @@ def _unsafe_proxy(value: str, schemes: tuple[str, ...] = ("http", "https")) -> s
     return None
 
 
+# One wrapper-pin walk's answers (path -> bool), set by ``owned_chain_scope`` for that walk only; None elsewhere.
+class _ChainScope(threading.local):
+    def get(self):
+        return getattr(self, "memo", None)
+
+
+_CHAIN_SCOPE = _ChainScope()
+
+
+class _OwnedChainScope:
+    """Context manager for ``owned_chain_scope`` (no extra module imports; ``child_env`` import gate stays intact)."""
+
+    def __init__(self) -> None:
+        self._previous = None
+
+    def __enter__(self) -> None:
+        self._previous = _CHAIN_SCOPE.get()
+        _CHAIN_SCOPE.memo = {}
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _CHAIN_SCOPE.memo = self._previous
+        self._previous = None
+
+
+def owned_chain_scope() -> _OwnedChainScope:
+    """Answer ``_owned_chain`` once per path inside the block, from a dict that ends with it: for one walk of a
+    tree this process only reads (``wrapper_pin._manifest``). Never held across a launch, never an lru_cache."""
+    return _OwnedChainScope()
+
+
 def _owned_chain(path: str) -> bool:
+    memo = _CHAIN_SCOPE.get()
+    if memo is None:
+        return _owned_chain_walk(path)
+    if path not in memo:
+        memo[path] = _owned_chain_walk(path)
+    return memo[path]
+
+
+def _owned_chain_walk(path: str) -> bool:
     """Every directory from / to ``path`` is root's or ours, and no one else can rename what is in it.
 
     A root-owned sticky directory above it (``/tmp``) may be world-writable: there only an entry's owner can

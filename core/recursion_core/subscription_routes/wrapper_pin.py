@@ -283,6 +283,18 @@ def _require_owned_path(path: str, *, directory: bool, detail: str) -> None:
 
 def _manifest(install_root: str, allowed: tuple[str, ...], full_access: bool,
               *, require_owned: bool = False) -> tuple[tuple[str, str], ...]:
+    if not require_owned:
+        return _manifest_walk(install_root, allowed, full_access, require_owned=False)
+    # One owned-chain scope per walk: a directory's chain is walked once for it and all its files, from a dict
+    # that ends with this call (never a cache that outlives it in the long-lived daemon).
+    from recursion_core.child_env.policy import owned_chain_scope
+
+    with owned_chain_scope():
+        return _manifest_walk(install_root, allowed, full_access, require_owned=True)
+
+
+def _manifest_walk(install_root: str, allowed: tuple[str, ...], full_access: bool,
+                   *, require_owned: bool = False) -> tuple[tuple[str, str], ...]:
     if not isinstance(install_root, str) or not os.path.isdir(install_root) or os.path.islink(install_root):
         raise WrapperPinRefused("wrapper_install_missing", "")
     real_root = os.path.realpath(install_root)

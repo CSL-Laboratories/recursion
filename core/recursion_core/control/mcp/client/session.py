@@ -559,7 +559,7 @@ class McpClient:
 
     def _abandon(self, request_id: int, code: str, *, due: bool = False) -> bool | None:
         """Answer the call with ``code`` now; whether this ended it (``None``: ``due`` and not yet due). A call
-        ended at its deadline before its request was written is taken out of the outbox and never sent, and
+        ended before its request was written is taken out of the outbox and never sent, and
         no cancel goes out for it; a timeout at the client's own deadline or at the ceiling is a breach."""
 
         with self._cond:
@@ -570,7 +570,7 @@ class McpClient:
                 return None
             del self._pending[request_id]
             ceiling = pending.method == "tools/call" and pending.deadline >= pending.ceiling
-            unsent = code == CALL_TIMEOUT and not pending.written
+            unsent = not pending.written
             if unsent:  # the server never saw it: nothing of it goes out
                 for index, entry in enumerate(self._outbox):
                     if entry[3] == request_id:
@@ -729,7 +729,8 @@ class McpClient:
 
     def _not_finite(self, message: Any) -> None:
         """A message holding a number that is not finite is dropped; one that answers a request in flight
-        fails that request ``BAD_ANSWER``, so its caller gets no value."""
+        fails that request ``BAD_ANSWER``, so its caller gets no value (a late reply past the call's
+        deadline still ends as a timeout)."""
 
         if not isinstance(jsonrpc.classify(message), jsonrpc.Response):
             return
@@ -737,7 +738,13 @@ class McpClient:
         if not jsonrpc.valid_id(request_id):
             return
         with self._cond:
-            pending = self._pending.pop(request_id, None)
+            pending = self._pending.get(request_id)
+            late = pending is not None and pending.cancel and pending.deadline <= time.monotonic()
+            if not late:
+                pending = self._pending.pop(request_id, None)
+        if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
+            self._time_out(request_id)
+            return
         if pending is not None:
             pending.failure = McpClientError(BAD_ANSWER, "a number that is not finite")
             pending.done.set()

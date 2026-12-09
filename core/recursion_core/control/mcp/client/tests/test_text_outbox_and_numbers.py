@@ -21,6 +21,7 @@ from unittest import mock
 from recursion_core.control.mcp.framing import NOT_JSON, decode_line
 from recursion_core.control.mcp.client import (
     BAD_ANSWER,
+    CALL_ABANDONED,
     CLIENT_SHUT,
     LEGACY_PROTOCOL,
     MAX_TOOL_RESULT_TEXT_BYTES,
@@ -260,6 +261,36 @@ class Outbox(unittest.TestCase):
             with self.subTest(value=repr(value)), self.assertRaises((TypeError, ValueError)):
                 client.begin_call("write_file", {"value": value})
         self.assertEqual({}, client._pending)
+        self.assertEqual([], _until_pong(self, stub))
+        self.assertIsNone(client.ending)
+
+    def test_an_abandoned_unsent_call_is_removed_from_the_outbox_and_neither_sent_nor_cancelled(self):
+        client, stub = _jammed(self)
+        handle = client.begin_call("never_send", {"side_effect": True})
+        with client._cond:
+            self.assertTrue(any(item[3] == handle._id for item in client._outbox))
+        handle.abandon()
+        with client._cond:
+            self.assertFalse(any(item[3] == handle._id for item in client._outbox))
+        with self.assertRaises(McpClientError) as caught:
+            InThread(handle.wait).get(timeout=2.0)
+        self.assertEqual(CALL_ABANDONED, caught.exception.code)
+        self.assertNotIsInstance(caught.exception, McpSessionEnded)
+        stub.resume(self)
+        self.assertEqual([], _until_pong(self, stub), "abandoned unsent request or cancel was sent")
+        self.assertIsNone(client.ending)
+
+    def test_abandoning_a_call_already_taken_by_the_writer_sends_cancellation(self):
+        client, stub = make_client(self)
+        open_session(self, client, stub)
+        handle = client.begin_call("already_taken", {"step": 1})
+        request = stub.expect(self, "tools/call")
+        handle.abandon()
+        with self.assertRaises(McpClientError) as caught:
+            InThread(handle.wait).get(timeout=2.0)
+        self.assertEqual(CALL_ABANDONED, caught.exception.code)
+        cancel = stub.expect(self, "notifications/cancelled")
+        self.assertEqual({"requestId": request["id"], "reason": CALL_ABANDONED}, cancel["params"])
         self.assertEqual([], _until_pong(self, stub))
         self.assertIsNone(client.ending)
 

@@ -205,6 +205,64 @@ class ProgressAfterTheDeadline(unittest.TestCase):
         self.assertEqual([], records.named(CALL_TIMEOUT), "a shorter deadline the caller asked for is not counted")
         self.assertIsNone(client.ending)
 
+    def test_a_late_non_finite_reply_past_the_deadline_times_out_and_records_the_breach(self):
+        records = _Records()
+        stub = StubServer()
+        out = _Metered(stub.client_out)
+        client = McpClient(stub.client_in, out, on_record=records)
+        self.addCleanup(stub.close)
+        self.addCleanup(stub.end_output)
+        self.addCleanup(client.close)
+        self.addCleanup(out.release)
+        open_session(self, client, stub)
+        with mock.patch.object(session, "CALL_DEADLINE_S", 0.25):
+            handle = client.begin_call("slow_non_finite")
+            request = stub.expect(self, "tools/call")
+            out.hold()
+            client.begin_call("jam")
+            _until(self, lambda: not client._outbox, "the writer did not take the jam")
+            time.sleep(0.25 + SHORT)
+            stub.send_bytes(('{"jsonrpc":"2.0","id":%d,"result":{"content":[],"structuredContent":{"n":1e999}}}\n'
+                             % request["id"]).encode())
+            _until(self, lambda: request["id"] not in client._pending, "the reader did not settle the call")
+            with self.assertRaises(McpClientError) as caught:
+                InThread(handle.wait).get(timeout=2.0)
+            self.assertEqual(CALL_TIMEOUT, caught.exception.code, "late non-finite reply bypassed deadline timeout")
+            self.assertNotIsInstance(caught.exception, McpSessionEnded)
+            _until(self, lambda: len(records.named(CALL_TIMEOUT)) == 1, "CALL_TIMEOUT record was not emitted")
+            self.assertEqual([{"record": CALL_TIMEOUT, "request": request["id"]}], records.named(CALL_TIMEOUT))
+            with client._cond:
+                self.assertEqual(1, len(client._breach_times))
+            self.assertIsNone(client.ending)
+
+    def test_a_late_non_finite_reply_at_the_breach_limit_still_cuts_off_the_session(self):
+        records = _Records()
+        stub = StubServer()
+        out = _Metered(stub.client_out)
+        client = McpClient(stub.client_in, out, on_record=records)
+        self.addCleanup(stub.close)
+        self.addCleanup(stub.end_output)
+        self.addCleanup(client.close)
+        self.addCleanup(out.release)
+        open_session(self, client, stub)
+        with mock.patch.object(session, "CALL_DEADLINE_S", 0.25), mock.patch.object(session, "MAX_BREACHES", 1):
+            handle = client.begin_call("slow_non_finite_cutoff")
+            request = stub.expect(self, "tools/call")
+            out.hold()
+            client.begin_call("jam")
+            _until(self, lambda: not client._outbox, "the writer did not take the jam")
+            time.sleep(0.25 + SHORT)
+            stub.send_bytes(('{"jsonrpc":"2.0","id":%d,"result":{"content":[],"structuredContent":{"n":-1e999}}}\n'
+                             % request["id"]).encode())
+            _until(self, lambda: request["id"] not in client._pending, "the reader did not settle the call")
+            with self.assertRaises(McpClientError) as caught:
+                InThread(handle.wait).get(timeout=2.0)
+            self.assertEqual(CALL_TIMEOUT, caught.exception.code)
+            self.assertNotIsInstance(caught.exception, McpSessionEnded)
+            _until(self, lambda: len(records.named(SERVER_CUT_OFF)) == 1, "SERVER_CUT_OFF record was not emitted")
+            self.assertEqual(SERVER_CUT_OFF, client.ending)
+            self.assertEqual([{"record": CALL_TIMEOUT, "request": request["id"]}], records.named(CALL_TIMEOUT))
+
 
 def _raw_call(test, client, stub, result_json: str):
     call = InThread(lambda: client.call_tool("number"))

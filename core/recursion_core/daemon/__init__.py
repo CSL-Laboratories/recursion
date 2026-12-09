@@ -1273,8 +1273,11 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
     newline and a field ends at an ASCII space. The kernel writes a space, tab, newline or
     backslash inside a name as an octal escape and every other byte as it is, so a mount
     point that holds a carriage return, a Unicode line break or a no-break space can start
-    no line and add no field.
+    no line and add no field. The table is read and split by the one shared reader
+    (``daemon_install.mountinfo``, CSL-973); no other product module parses it.
     """
+    from recursion_core.daemon_install.mountinfo import mount_lines, read_mountinfo
+
     major_of = getattr(os, 'major', None)
     minor_of = getattr(os, 'minor', None)
     if major_of is None or minor_of is None:
@@ -1284,21 +1287,10 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
         if not stat.S_ISDIR(info.st_mode):
             return False
         wanted = f'{major_of(info.st_dev)}:{minor_of(info.st_dev)}'.encode('ascii')
-        source = CGROUP2_MOUNTINFO if mountinfo is None else mountinfo
-        with open(source, 'rb') as handle:
-            raw = handle.read()
+        raw = read_mountinfo(CGROUP2_MOUNTINFO if mountinfo is None else mountinfo)
     except (OSError, ValueError, TypeError, OverflowError):
         return False
-    for line in raw.split(b'\n'):
-        # id parent major:minor root mount-point options [optional fields] - type source options
-        fields = line.split(b' ')
-        try:
-            separator = fields.index(b'-', 6)
-        except ValueError:
-            continue
-        if fields[2] == wanted and len(fields) > separator + 1 and fields[separator + 1] == b'cgroup2':
-            return True
-    return False
+    return any(line.device == wanted and line.fstype == b'cgroup2' for line in mount_lines(raw))
 
 
 class SystemdUserManager:

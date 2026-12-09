@@ -25,12 +25,18 @@ Imported only when ``os.name == 'nt'`` and a caller asks for the real backend.
   (``NtQueryVolumeInformationFile``, ``FileFsDeviceInformation``): true only
   for a disk that is neither remote nor removable, the volumes
   ``GetDriveType`` reports as ``DRIVE_FIXED``.
+* A DACL read back (``_read_security``) has each trustee that Windows wrote as
+  a two-letter SDDL alias (the built-in Administrator of this machine, RID 500,
+  comes back as ``LA``) turned into its numeric SID by ``ConvertStringSidToSidW``
+  and ``ConvertSidToStringSidW``, so the check compares SIDs with SIDs. An alias
+  Windows cannot convert is kept as it is, and the check refuses it.
 """
 from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
 import os
+import re
 
 from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused
 
@@ -39,6 +45,8 @@ _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 _ntdll = ctypes.WinDLL("ntdll")
 
 _INVALID = ctypes.c_void_p(-1).value
+# One ACE with no parenthesis inside it; a conditional ACE (which has one) is left as it is.
+_ACE_TEXT = re.compile(r"\(([^()]*)\)")
 
 TOKEN_QUERY = 0x0008
 TokenUser = 1
@@ -216,6 +224,8 @@ def _prototypes() -> None:
     ]
     _advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
     _advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    _advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    _advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
     _advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
@@ -263,6 +273,45 @@ def _sid_string(psid: object) -> str:
         return ctypes.wstring_at(raw.value)
     finally:
         _kernel32.LocalFree(raw)
+
+
+def _alias_sid(alias: str) -> str | None:
+    """The numeric SID of an SDDL alias such as ``LA`` or ``WD``, or None when Windows cannot convert it."""
+
+    psid = ctypes.c_void_p()
+    if not _advapi32.ConvertStringSidToSidW(alias, ctypes.byref(psid)):
+        return None
+    try:
+        return _sid_string(psid)
+    finally:
+        _kernel32.LocalFree(psid)
+
+
+def _expand_ace(match: re.Match) -> str:
+    parts = match.group(1).split(";")
+    if len(parts) != 6:
+        return match.group(0)
+    account = parts[5]
+    if not account or account.upper().startswith("S-"):
+        return match.group(0)
+    numeric = _alias_sid(account)
+    if numeric is None:
+        return match.group(0)
+    parts[5] = numeric
+    return "(" + ";".join(parts) + ")"
+
+
+def _expand_dacl_trustees(sddl: str) -> str:
+    """``sddl`` with each ACE trustee written as an alias replaced by its numeric SID.
+
+    ``ConvertSecurityDescriptorToStringSecurityDescriptorW`` writes a SID that has
+    an alias as the alias (``S-1-5-21-...-500`` as ``LA``, ``S-1-1-0`` as ``WD``),
+    while the owner comes back from ``ConvertSidToStringSidW`` as a number. A
+    trustee already numeric, an empty one, an ACE that does not have six fields,
+    and an alias that ``ConvertStringSidToSidW`` refuses are left unchanged.
+    """
+
+    return _ACE_TEXT.sub(_expand_ace, sddl)
 
 
 def _sddl_to_sd(sddl: str) -> ctypes.c_void_p:
@@ -494,7 +543,7 @@ class Api:
         if err:
             raise OSError(err, "GetSecurityInfo failed")
         try:
-            return _sid_string(owner), _sd_to_sddl(sd)
+            return _sid_string(owner), _expand_dacl_trustees(_sd_to_sddl(sd))
         finally:
             _kernel32.LocalFree(sd)
 

@@ -8,6 +8,9 @@ asks for, the flags of each security write, the name and parent handle of each
 open, the share mode of the lock file and the flags of its byte lock. A real
 Windows host runs the same backend in ``test_native_windows.py``.
 
+A DACL that Windows writes with an SDDL alias as its trustee (``LA`` for the
+built-in Administrator) is read back with that trustee as its numeric SID.
+
 A static check reads ``_api.py`` itself: ``WRITE_OWNER`` is named nowhere, and
 ``OWNER_SECURITY_INFORMATION`` only where the owner is read.
 """
@@ -156,8 +159,10 @@ class _World:
 
 
 class _Backend(unittest.TestCase):
+    world_class = _World
+
     def setUp(self) -> None:
-        self.world = _World()
+        self.world = self.world_class()
         for name, value in (("WinDLL", self.world.library), ("get_last_error", self.world.get_last_error)):
             patcher = mock.patch.object(ctypes, name, value, create=True)
             patcher.start()
@@ -212,6 +217,81 @@ class RepairTests(_Backend):
         reads = self.world.named("GetSecurityInfo")
         self.assertEqual(self.module.OWNER_SECURITY_INFORMATION | self.module.DACL_SECURITY_INFORMATION, reads[0][2])
         self.assertEqual([], self.world.named("SetSecurityInfo"))
+
+
+ADMIN = "S-1-5-21-111-222-333-500"
+EVERYONE = "S-1-1-0"
+# What ConvertStringSidToSidW answers for each alias: a SID pointer, which ConvertSidToStringSidW turns into text.
+ALIASES = {"LA": (0x1A00, ADMIN), "WD": (0x1A01, EVERYONE)}
+
+
+class _AliasWorld(_World):
+    """Windows that writes the DACL trustee as an SDDL alias, the way it does for the built-in Administrator."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dacl_text = "D:P(A;;FA;;;LA)"
+        self.owner_text = ADMIN
+
+    def on_ConvertSecurityDescriptorToStringSecurityDescriptorW(self, sd, revision, info, out, length):
+        out._obj.value = self._text(self.dacl_text)
+        return 1
+
+    def on_ConvertStringSidToSidW(self, text, out):
+        if text not in ALIASES:
+            return 0
+        out._obj.value = ALIASES[text][0]
+        return 1
+
+    def on_ConvertSidToStringSidW(self, sid, out):
+        value = getattr(sid, "value", sid)
+        by_pointer = {pointer: numeric for pointer, numeric in ALIASES.values()}
+        out._obj.value = self._text(by_pointer.get(value, self.owner_text))
+        return 1
+
+
+class AliasTrusteeTests(_Backend):
+    world_class = _AliasWorld
+
+    def test_an_alias_trustee_is_read_back_as_its_numeric_sid(self) -> None:
+        from recursion_core.win32.paths import user_only_dacl
+
+        seen = self.api.describe(7)
+        self.assertEqual((ADMIN, f"D:P(A;;FA;;;{ADMIN})"), (seen.owner, seen.dacl))
+        self.assertEqual([("LA",)], [args[:1] for args in self.world.named("ConvertStringSidToSidW")])
+        self.assertIn((0x1A00,), [(getattr(args[0], "value", args[0]),)
+                                  for args in self.world.named("ConvertSidToStringSidW")])
+        self.assertIn((0x1A00,), [(getattr(args[0], "value", args[0]),) for args in self.world.named("LocalFree")])
+        self.assertTrue(user_only_dacl(seen.dacl, ADMIN))
+        self.assertFalse(user_only_dacl(seen.dacl, USER))
+
+    def test_everyone_as_an_alias_is_still_refused(self) -> None:
+        from recursion_core.win32.paths import user_only_dacl
+
+        self.world.dacl_text = "D:P(A;;FA;;;WD)"
+        seen = self.api.describe(7)
+        self.assertEqual(f"D:P(A;;FA;;;{EVERYONE})", seen.dacl)
+        for sid in (ADMIN, USER, EVERYONE):
+            with self.subTest(sid=sid):
+                self.assertFalse(user_only_dacl(seen.dacl, sid))
+
+    def test_a_numeric_trustee_is_not_converted_and_an_unknown_alias_is_kept_and_refused(self) -> None:
+        from recursion_core.win32.paths import user_only_dacl
+
+        self.world.dacl_text = f"D:P(A;;FA;;;{ADMIN})"
+        self.assertEqual(f"D:P(A;;FA;;;{ADMIN})", self.api.describe(7).dacl)
+        self.assertEqual([], self.world.named("ConvertStringSidToSidW"))
+        self.world.dacl_text = "D:P(A;;FA;;;QQ)"
+        seen = self.api.describe(7)
+        self.assertEqual("D:P(A;;FA;;;QQ)", seen.dacl)
+        self.assertFalse(user_only_dacl(seen.dacl, ADMIN))
+
+    def test_each_ace_is_expanded_and_a_conditional_ace_is_left_alone(self) -> None:
+        expand = self.module._expand_dacl_trustees
+        self.assertEqual(f"D:PAI(A;;FA;;;{ADMIN})(A;OICI;FR;;;{EVERYONE})(A;;FA;;;)",
+                         expand("D:PAI(A;;FA;;;LA)(A;OICI;FR;;;WD)(A;;FA;;;)"))
+        conditional = '(XA;;FX;;;LA;(@User.Title=="PM"))'
+        self.assertEqual("D:P" + conditional, expand("D:P" + conditional))
 
 
 class AnchoredOpenTests(_Backend):

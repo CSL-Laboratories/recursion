@@ -7,8 +7,9 @@ imported inside the tests. ``_api.Api`` is used with ``local_appdata()``
 answering a ``TemporaryDirectory``, so the person's own state folder is never
 read or changed.
 
-Cases: the state directory is made and its DACL reads back user-only; a
-junction on the chain or at the state directory is refused; a second process
+Cases: the state directory is made and its DACL reads back user-only; the SDDL
+aliases ``LA`` and ``WD`` are read back as numeric SIDs (RID 500 and
+``S-1-1-0``); a junction on the chain or at the state directory is refused; a second process
 gets ``already_running``; the lock is taken again as soon as its holder is
 killed; and a state directory or lock file planted with a read-only or an
 inherit-only DACL, or a lock file planted read-only or write-only (a repair
@@ -117,6 +118,19 @@ class NativeWindowsTests(unittest.TestCase):
         self.assertEqual(self.sid.upper(), seen.owner.upper())
         self.assertTrue(user_only_dacl(seen.dacl, self.sid), seen.dacl)
         self.assertNotIn("(A;;FA;;;WD)", seen.dacl)
+
+    def test_sddl_aliases_are_expanded_to_numeric_sids(self) -> None:
+        from recursion_core.win32 import _api
+        from recursion_core.win32.paths import user_only_dacl
+
+        expanded = _api._expand_dacl_trustees("D:P(A;;FA;;;LA)(A;;FA;;;WD)")
+        first, second = expanded[len("D:P("):-1].split(")(")
+        admin = first.split(";")[5]
+        self.assertRegex(admin, r"^S-1-5-21-\d+-\d+-\d+-500$", expanded)
+        self.assertEqual("S-1-1-0", second.split(";")[5], expanded)
+        self.assertTrue(user_only_dacl(_api._expand_dacl_trustees("D:P(A;;FA;;;LA)"), admin))
+        self.assertFalse(user_only_dacl(_api._expand_dacl_trustees("D:P(A;;FA;;;WD)"), admin))
+        self.assertEqual(f"D:P(A;;FA;;;{self.sid})", _api._expand_dacl_trustees(f"D:P(A;;FA;;;{self.sid})"))
 
     def test_a_junction_on_the_chain_or_at_the_state_directory_is_refused(self) -> None:
         from recursion_core.win32.paths import Win32Refused, ensure_state_dir

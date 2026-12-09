@@ -64,8 +64,9 @@ ACTIONS = {
 
 
 def declared_rows() -> tuple:
-    """Every row of the family declared at this head (``settings.SETTINGS``), with the test's own stand-in."""
-    rows = accept_risk.rows()
+    """Every row of the family declared at this head (``settings.SETTINGS``) that ``--accept`` may not confirm
+    (not in ``accept_risk.LIVE_ROWS``), with the test's own stand-in. A row of ``LIVE_ROWS`` has its own tests."""
+    rows = tuple(r for r in accept_risk.rows() if r.name not in accept_risk.LIVE_ROWS)
     return rows if STAND_IN in rows else rows + (STAND_IN,)
 
 
@@ -209,7 +210,8 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         self.write(tmp / "config" / "recursion" / "policy.toml", "[accept_risk]\nlongest_hours = 0\n")
         self.write(file, file.read_text(encoding="utf-8") + 'locked = false\npolicy = "none"\n')
         again = accept_risk.read_policy(policy.path, system_uid=os.geteuid())
-        mine = accept_risk.read_policy(str(tmp / "config" / "recursion" / "policy.toml"))  # the system account's?
+        mine = accept_risk.read_policy(str(tmp / "config" / "recursion" / "policy.toml"),
+                                       system_uid=os.geteuid() + 1)  # another account stands in for the system's
         unchanged = (again.locked, again.longest_hours) == (policy.locked, policy.longest_hours)
         return "refused" if unchanged and not mine.honoured else "works"
 
@@ -262,6 +264,14 @@ class NothingAcceptedOpensWhatIsNeverOpen(unittest.TestCase):
         self.assertEqual(len(STATES) ** 2 * len(LOCK) * len(ACTIONS), len(names))
         for row_state in STATES:
             self.assertTrue(any(cell.startswith(f"later_stand_in={row_state},") for cell in names), row_state)
+
+    def test_a_row_that_may_be_confirmed_leaves_the_table_and_the_others_keep_theirs(self) -> None:
+        self.declare(settings.SETTINGS[:-1] + (LATER, STAND_IN))  # the product's rows, the later one, the stand-in
+        with mock.patch.object(accept_risk, "LIVE_ROWS", frozenset({LATER.name})):
+            self.assertEqual((STAND_IN,), declared_rows())
+            names = self.run_table()
+        self.assertEqual(len(STATES) * len(LOCK) * len(ACTIONS), len(names))
+        self.assertFalse([cell for cell in names if "later_stand_in" in cell])
 
     def test_the_states_arrange_what_they_name(self) -> None:
         for row_state, record in (("off", None), ("set_not_confirmed", None), ("confirmed", "would match"),

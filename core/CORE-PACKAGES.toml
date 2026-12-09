@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 7
+for_owner_max = 12
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -74,6 +74,14 @@ placed_by = [
 ]
 
 [[package]]
+name = "plugin_host"
+section = "for_owner"
+what = "The plugin host's own wall on Linux: Landlock read paths, one deny-by-default call filter, and the record wall.v1."
+builds_it = [
+  { kind = "lane", ref = "G5", contract = "pinned" },
+]
+
+[[package]]
 name = "plugin_security"
 section = "core"
 what = "The plugin loader, the approval gate, the connection breaker, authority profiles and signing."
@@ -111,6 +119,14 @@ placed_by = [
 ]
 
 [[package]]
+name = "_entrypoints"
+section = "for_owner"
+what = "The recursiond console script: install, upgrade, uninstall and serve, each answer one JSON line."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
 name = "child_env"
 section = "for_owner"
 what = "The environment of an engine child process: which names reach it."
@@ -134,6 +150,14 @@ what = "The per-user daemon: durable intent, reconciliation, the breaker and eng
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
   { kind = "section", ref = "3.1", contract = "pinned" },
+]
+
+[[package]]
+name = "daemon_install"
+section = "for_owner"
+what = "The per-user installer: the daemon's systemd user unit written, upgraded and removed, read as systemd reads it."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]
@@ -163,6 +187,22 @@ builds_it = [
 ]
 
 [[package]]
+name = "setup"
+section = "for_owner"
+what = "Setup and agent install, named by the hooks seam: today the tests of the recursiond command and its packaging."
+builds_it = [
+  { kind = "lane", ref = "D1", contract = "pinned" },
+]
+
+[[package]]
+name = "shown_address"
+section = "for_owner"
+what = "One shown form for every address so no sign-in, query, fragment, or untrusted path is shown."
+builds_it = [
+  { kind = "section", ref = "3.3", contract = "pinned" },
+]
+
+[[package]]
 name = "tui"
 section = "for_owner"
 what = "A terminal client that fills the screen and talks to the control API."
@@ -182,18 +222,17 @@ what = "The workspace lane, named by the hooks seam."
 
 [[package]]
 name = "approvals"
-section = "expected"
-what = "Approval records and verbs, named by the hooks seam."
+section = "core"
+what = "Approval records and verbs: one effect each, used once or let run out, and the queue that shows them."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-11-28" },
+  { kind = "section", ref = "4.3", contract = "pinned" },
+]
 
 [[package]]
 name = "launch_check"
 section = "expected"
 what = "The launch check, named by the hooks seam."
-
-[[package]]
-name = "setup"
-section = "expected"
-what = "Setup and agent install, named by the hooks seam."
 
 [[package]]
 name = "remote"

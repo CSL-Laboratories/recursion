@@ -438,6 +438,48 @@ class DirectionTests(unittest.TestCase):
     def test_net_connect_from_the_host_is_reserved(self):
         self.assert_reserved_from_the_host("net.connect")
 
+    def test_run_input_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("run.input")
+
+    def test_unit_stop_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("unit.stop")
+
+    def test_event_append_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("event.append")
+
+    def test_engine_register_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("engine.register")
+
+    def test_routine_propose_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("routine.propose")
+
+    def test_occurrence_report_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("occurrence.report")
+
+    def test_process_start_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("process.start")
+
+    def test_process_run_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("process.run")
+
+    def test_levers_read_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.read")
+
+    def test_levers_move_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.move")
+
+    def test_levers_propose_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.propose")
+
+    def test_levers_propose_rule_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("levers.propose_rule")
+
+    def test_prefs_put_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("prefs.put")
+
+    def test_prefs_get_from_the_host_is_reserved(self):
+        self.assert_reserved_from_the_host("prefs.get")
+
     def test_every_reserved_call_name_has_its_test_from_the_host(self):
         tested = {name[len("test_"):-len("_from_the_host_is_reserved")].replace("_", ".", 1)
                   for name in dir(self) if name.endswith("_from_the_host_is_reserved")}
@@ -506,8 +548,14 @@ class FixtureConformanceTests(unittest.TestCase):
         self.assertGreaterEqual(len(on_disk), 55)
         for file in sorted(on_disk):
             message = json.loads((FIXTURES / file).read_text(encoding="utf-8"))
-            senders = hc.MESSAGE_TYPES.get(message.get("type"), (frozenset({"daemon"}), None))[0]
-            receiver = "host" if "daemon" in senders else "daemon"
+            kind = message.get("type")
+            senders = hc.MESSAGE_TYPES.get(kind, (frozenset({"daemon"}), None))[0]
+            host_only = (hc.OPTIONAL_MESSAGE_FIELDS.get((kind, "host"), frozenset())
+                         - hc.OPTIONAL_MESSAGE_FIELDS.get((kind, "daemon"), frozenset()))
+            if file.startswith("good/") and "host" in senders and host_only & message.keys():
+                receiver = "daemon"
+            else:
+                receiver = "host" if "daemon" in senders else "daemon"
             with self.subTest(file=file):
                 if file.startswith("good/"):
                     self.assertEqual(hc.check_message(message, receiver=receiver), message)
@@ -859,6 +907,9 @@ class OrderTests(unittest.TestCase):
                 for message in self.later_messages(side):
                     with self.subTest(side=side, message=message):
                         answer = end.receive(message)
+                        if message == {"type": "refusal", "id": 0, "code": "call_unknown", "detail": ""}:
+                            self.assertIsNone(answer)  # a refusal after a bye is dropped: two ended ends fall silent
+                            continue
                         self.assertEqual((answer["type"], answer["code"]), ("refusal", "message_invalid"))
                         self.assertIn("ended with a bye", answer["detail"])
                         self.assertIn("open a new channel", answer["detail"])
@@ -949,6 +1000,17 @@ class ThreadTests(unittest.TestCase):
         sys.setswitchinterval(1e-6)  # switch threads as often as the interpreter allows: a race shows sooner
         self.addCleanup(sys.setswitchinterval, interval)
 
+    def write_the_frame_once(self):
+        """Each call these threads make is written as its frame by the end's own writer once, here, and that very
+        answer is handed back for every later call of the same message. The writer reads and changes nothing of the
+        end and runs before the lock, so the calls still pass the mark, the lock, the next id and the table of open
+        calls exactly as before; a call costs that work, not a frame's. A message of another form is written by the
+        end's own writer as always."""
+        real, message = hc._frame_of, {"type": "call", "id": hc.MAX_ID, "name": "registry", "args": {}}
+        written = real(dict(message))
+        hc._frame_of = lambda sent: written if sent == message else real(sent)
+        self.addCleanup(setattr, hc, "_frame_of", real)
+
     def run_together(self, work, count=2):
         barrier, errors = threading.Barrier(count), []
 
@@ -966,6 +1028,7 @@ class ThreadTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_two_threads_calling_on_one_end_get_400000_distinct_ids_in_each_of_three_trials(self):
+        self.write_the_frame_once()
         for trial in range(self.TRIALS):
             with self.subTest(trial=trial):
                 host, got = hc.HostEnd({}), [[], []]
@@ -981,6 +1044,7 @@ class ThreadTests(unittest.TestCase):
                 self.assertEqual(host._open, set(ids))
 
     def test_two_threads_answering_the_same_open_calls_take_each_answer_once(self):
+        self.write_the_frame_once()
         host = hc.HostEnd({})
         ids = [host.call("registry")["id"] for _ in range(self.CALLS // 2)]
         taken, refused = [0, 0], [0, 0]
@@ -1480,6 +1544,59 @@ class PlainFieldNameTests(unittest.TestCase):
         self.assertEqual([run for run in runs if run[0]], [], "a key's own code ran under the end's lock")
         self.assertEqual([run for run in runs if run[1] not in (None, "hash")], [], "a request outside it was refused")
         self.assertFalse(daemon._ended)
+
+
+
+class ArrivingRefusalTests(unittest.TestCase):
+    """A refusal that arrives is read as a refusal whatever its code; a refusal of ours keeps a listed code."""
+
+    LATER = {"type": "refusal", "id": 4, "code": "a_code_of_a_later_release", "detail": "newer words"}
+
+    def test_a_refusal_read_from_a_peer_keeps_a_code_this_release_does_not_list(self):
+        for receiver in ("daemon", "host"):
+            with self.subTest(receiver=receiver):
+                exc = hc._read_refusal(hc.check_message(dict(self.LATER), receiver=receiver))
+                self.assertIsInstance(exc, hc.ChannelRefusal)
+                self.assertEqual((exc.code, exc.detail, exc.known), ("a_code_of_a_later_release", "newer words", False))
+                self.assertNotIn(exc.code, hc.REFUSAL_CODES)
+
+    def test_a_refusal_read_with_a_listed_code_is_known(self):
+        exc = hc._read_refusal(hc.check_message(dict(self.LATER, code="call_failed"), receiver="host"))
+        self.assertEqual((exc.code, exc.known), ("call_failed", True))
+
+    def test_a_refusal_of_ours_is_made_only_with_a_listed_code(self):
+        with self.assertRaises(ValueError):
+            hc.ChannelRefusal("a_code_of_a_later_release")
+        self.assertTrue(hc.ChannelRefusal("call_failed").known)
+
+    def test_a_read_refusal_whose_code_is_not_listed_is_never_written_as_ours(self):
+        exc = hc._read_refusal(hc.check_message(dict(self.LATER), receiver="host"))
+        with self.assertRaises(ValueError) as caught:
+            hc.refusal(None, exc)
+        self.assertIn("a_code_of_a_later_release", str(caught.exception))
+        known = hc._read_refusal(hc.check_message(dict(self.LATER, code="call_failed"), receiver="host"))
+        self.assertEqual(hc.refusal(None, known)["code"], "call_failed")
+
+
+class InsideTests(unittest.TestCase):
+    """``_is_inside`` is true only for the thread inside the end's section, and never waits."""
+
+    def test_inside_only_for_the_thread_in_the_section(self):
+        end = hc.HostEnd({})
+        self.assertFalse(end._is_inside())
+        other = {}
+        end._inside.on = sys._getframe()  # this thread's mark, set as a section sets it: before its lock
+        try:
+            with end._lock:
+                self.assertTrue(end._is_inside())
+                worker = threading.Thread(target=lambda: other.setdefault("inside", end._is_inside()))
+                worker.start()
+                worker.join(10)
+                self.assertFalse(worker.is_alive())
+        finally:
+            end._inside.on = None
+        self.assertFalse(end._is_inside())
+        self.assertEqual(other, {"inside": False})
 
 
 if __name__ == "__main__":

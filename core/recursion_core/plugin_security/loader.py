@@ -24,6 +24,7 @@ any later spawn must use cgroup plus pidfd, never ``preexec_fn`` or ``PR_SET_PDE
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.machinery
 import os
@@ -60,6 +61,15 @@ PACKAGE_FILE_UNTRUSTED_TEXT = ("%s is not owned by the user the daemon runs as, 
 PACKAGE_FOLDER_UNREADABLE_TEXT = ("%s could not be read (%s), so the loader could not see that every file there is "
                                   "listed and checked; the plugin was not loaded and none of its code ran: make the "
                                   "folder readable by the user the daemon runs as, then load the plugin again.")
+PACKAGE_FILE_UNREADABLE_TEXT = ("%s is listed in the signed manifest but could not be read (%s), so the plugin was not "
+                                "loaded and none of its code ran: make it readable by the user the daemon runs as, or "
+                                "install the package again from its source, then load the plugin again.")
+PACKAGE_FOLDER_CHANGED_TEXT = ("%s was replaced by another folder while the loader checked the package, so the plugin was "
+                               "not loaded and none of its code ran: leave the plugin's folder as it is while the daemon "
+                               "loads it, then load the plugin again.")
+PACKAGE_OPEN_FILES_EXHAUSTED_TEXT = ("the daemon ran out of open files (%s) while the loader checked the plugin's folder, so "
+                                     "the plugin was not loaded and none of its code ran: raise the daemon's limit of open "
+                                     "files (ulimit -n), then load the plugin again.")
 PACKAGE_FILE_UNLISTED_TEXT = ("%s is in the plugin's folder but the signed manifest does not list it, and Python could "
                               "import it in place of a listed file, so the plugin was not loaded and none of its code "
                               "ran: remove it (a __pycache__ folder of compiled files too), or install the package "
@@ -127,10 +137,17 @@ _WALK_BY_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
                and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 
 
+def _refuse_out_of_files(exc: OSError) -> None:
+    """A walk step that failed because the process has no open file left is not a missing or unreadable file."""
+    if exc.errno in (errno.EMFILE, errno.ENFILE):
+        raise Refused("package_open_files_exhausted",
+                      PACKAGE_OPEN_FILES_EXHAUSTED_TEXT % errno.errorcode[exc.errno]) from None
+
+
 def _package_folder_present(directory: Path) -> bool:
     """True when the package folder itself is a folder, not a symbolic link."""
     try:
-        return stat.S_ISDIR(directory.lstat().st_mode)
+        return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
     except OSError:
         return False
 
@@ -146,7 +163,7 @@ def _package_file_present(directory: Path, path: str) -> bool:
     that is not group or other writable).
     """
     *parents, name = path.split("/")
-    if _WALK_BY_FD:
+    if _WALK_BY_FD or isinstance(directory, int):  # a held folder: by descriptor
         return _package_file_present_by_fd(directory, parents, name)
     if not _package_folder_present(directory):
         return False
@@ -165,11 +182,12 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
              | getattr(os, "O_NONBLOCK", 0))
     opened: list[int] = []
     try:
-        opened.append(os.open(directory, flags))
+        opened.append(os.dup(directory) if isinstance(directory, int) else os.open(directory, flags))  # held: a copy
         for part in parents:
             opened.append(os.open(part, flags, dir_fd=opened[-1]))
         return stat.S_ISREG(os.stat(name, dir_fd=opened[-1], follow_symlinks=False).st_mode)
-    except OSError:
+    except OSError as exc:
+        _refuse_out_of_files(exc)
         return False
     finally:
         for fd in opened:
@@ -213,20 +231,46 @@ def _named(rel: str) -> str:
 
 
 class _FolderTree:
-    """The package folder read one held folder at a time, following no link (see ``_package_file_present``)."""
+    """The package folder read one held folder at a time, following no link (see ``_package_file_present``).
+
+    ``root`` is the folder's path, or the descriptor of the folder already opened (then a copy of it is held
+    and the folder is never looked up by its path again).
+
+    Only the folder in use and the folders above it are held open, so the walk holds at most the tree's depth
+    plus two descriptors (the package folder, each folder on the path in use, and the file it reads), however
+    many folders the package has. A folder opened again is compared with the one first opened at that path
+    (device and inode): one replaced in between is refused ``package_folder_changed``, so every step still
+    reads the folders the first visit saw.
+    """
 
     def __init__(self, root: Path) -> None:
         self._root = root
         self._fds: dict[str, int] = {}
+        self._seen: dict[str, tuple] = {}
 
     def folder(self, rel: str) -> int:
         fd = self._fds.get(rel)
         if fd is None:
             parent, _, name = rel.rpartition("/")
-            if rel:
-                fd = os.open(name, _DIR_FLAGS, dir_fd=self.folder(parent))
-            else:
-                fd = os.open(self._root, _DIR_FLAGS)
+            try:
+                if rel:
+                    fd = os.open(name, _DIR_FLAGS, dir_fd=self.folder(parent))
+                else:
+                    fd = os.dup(self._root) if isinstance(self._root, int) else os.open(self._root, _DIR_FLAGS)
+            except OSError as exc:
+                _refuse_out_of_files(exc)
+                raise
+            try:
+                info = os.fstat(fd)
+            except OSError:
+                os.close(fd)
+                raise
+            if self._seen.setdefault(rel, (info.st_dev, info.st_ino)) != (info.st_dev, info.st_ino):
+                os.close(fd)
+                raise Refused("package_folder_changed", PACKAGE_FOLDER_CHANGED_TEXT % _named(rel))
+            # A new folder: let go of every held one that is not above it.
+            for held in [held for held in self._fds if held and not rel.startswith(held + "/")]:
+                os.close(self._fds.pop(held))
             self._fds[rel] = fd
         return fd
 
@@ -307,7 +351,7 @@ def _verify_package(directory: Path, files: tuple) -> None:
     """
     listed = dict(files)
     folders = {"/".join(path.split("/")[:depth]) for path in listed for depth in range(1, path.count("/") + 1)}
-    tree = _FolderTree(directory) if _LIST_BY_FD else _PathTree(directory)
+    tree = _FolderTree(directory) if _LIST_BY_FD or isinstance(directory, int) else _PathTree(directory)
     try:
         for path, digest in files:
             parts = path.split("/")
@@ -321,7 +365,8 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % _named(rel))
             try:
                 fd = tree.open_file(path)
-            except OSError:
+            except OSError as exc:
+                _refuse_out_of_files(exc)
                 raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path) from None
             try:
                 info = os.fstat(fd)
@@ -331,6 +376,9 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
                 with open(fd, "rb", closefd=False) as handle:
                     actual = hashlib.file_digest(handle, "sha256").hexdigest()
+            except OSError as exc:
+                raise Refused("package_file_unreadable",
+                              PACKAGE_FILE_UNREADABLE_TEXT % (path, type(exc).__name__)) from None
             finally:
                 os.close(fd)
             if actual != digest:
@@ -341,6 +389,7 @@ def _verify_package(directory: Path, files: tuple) -> None:
             try:
                 names = tree.names(rel)
             except OSError as exc:
+                _refuse_out_of_files(exc)
                 raise Refused("package_file_untrusted",
                               PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
             for name in names:
@@ -511,7 +560,9 @@ class PluginLoader:
         """Load an entry artifact and check signed manifests' listed files in package_dir.
 
         Entry bytes supply the entry file when no directory is given. package_dir itself must be
-        a folder, not a symbolic link, and no link inside it is followed. For a signed version 1
+        a folder, not a symbolic link, and no link inside it is followed. package_dir may be the open
+        descriptor of the folder (an int, the caller's to close): the presence check and the verification
+        then read through copies of it and never look the folder up by a path. For a signed version 1
         manifest every listed file must be there, unchanged and the operator's alone, and nothing
         unlisted may stand in the folder (``_verify_package``), and the interpreter may keep no compiled
         files outside it (``_compiled_file_prefix``). With a package folder the
@@ -564,8 +615,13 @@ class PluginLoader:
             failure = exc
         finally:
             for name in sorted(set(sys.modules) - before):
-                origin = getattr(sys.modules.get(name), "__file__", None) or ""
-                if origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
+                loaded_mod = sys.modules.get(name)
+                try:
+                    mapping = object.__getattribute__(loaded_mod, "__dict__")
+                    origin = mapping.get("__file__") if isinstance(mapping, dict) else None
+                except Exception:
+                    origin = None
+                if isinstance(origin, str) and origin.endswith(tuple(importlib.machinery.EXTENSION_SUFFIXES)):
                     findings.append(_finding("active", "extension_module_loaded", "warn", name))
             gil_on = self._gil_gate(manifest.plugin_id, findings)
             self.last_findings = tuple(findings)

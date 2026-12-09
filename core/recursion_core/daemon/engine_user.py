@@ -1,4 +1,4 @@
-"""Engine-user invariants for the later cross-uid path (CSL-738 B9, Lucas's Nov 8 call).
+"""Engine-user invariants for the later cross-uid path (CSL-738 B9, the owner's Nov 8 call).
 
 The engine user gets no linger and no systemd user manager; the operator keeps
 linger. Nothing here enables, disables, masks or starts anything: the probe only
@@ -18,6 +18,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+
+from recursion_core.setup.signin_stores import SIGNIN_STORES  # noqa: F401  re-exported by this name
 
 # What this package actually does today (PR #324). Recorded, not chosen here.
 SPAWN_PATH = {
@@ -121,24 +123,8 @@ def check_engine_no_user_manager(user, uid, *, operator_uid=None, call=subproces
     return evidence
 
 
-# Where each engine keeps its own CLI login when no session D-Bus (Secret Service) is
-# reachable. Recursion never opens, reads, copies, stores or ships these: the paths
-# are recorded only where repository evidence names them, otherwise "unconfirmed".
-SIGNIN_STORES = {
-    'claude_code': {
-        'store_path': 'unconfirmed',
-        'store_evidence': 'none in the repository',
-        'without_session_bus': 'unconfirmed',
-    },
-    'codex': {
-        'store_path': '~/.codex/auth.json',
-        'store_evidence': ('recursion #321 core/recursion_core/subscription_routes/policy.py '
-                           'ENGINE_STORE_ENTRIES (cites CSL-712 H3: Hermes imports '
-                           '~/.codex/auth.json)'),
-        'without_session_bus': 'unconfirmed (whether Codex prefers a keyring when one is '
-                               'reachable is not in repository evidence)',
-    },
-}
+# SIGNIN_STORES (imported above) is where each engine keeps its own CLI login when no session D-Bus is reachable;
+# it stands in setup.signin_stores, which imports nothing, so setup.deny reads it without this package.
 SIGNED_IN_RUN = 'pending founder-attended signed-in run (not performed; no provider call)'
 SESSION_BUS_NAMES = ('DBUS_SESSION_BUS_ADDRESS', 'DBUS_STARTER_ADDRESS', 'DBUS_STARTER_BUS_TYPE')
 

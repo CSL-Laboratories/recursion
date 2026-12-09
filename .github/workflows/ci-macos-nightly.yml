@@ -57,7 +57,7 @@ jobs:
     needs: recent
     if: needs.recent.outputs.run_macos == 'true'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:

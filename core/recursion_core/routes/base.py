@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
-from recursion_core.routes.launch import EngineProcess, Launcher, ReadTimeout
+from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
 
 # credentials(connection_id, env_name) -> secret value. Owned by the core's custody layer (A3), injected.
 Credentials = Callable[[str, str], str]
@@ -57,6 +57,9 @@ class RouteAdapter:
         except _Protocol as err:
             process.fence("protocol_error")
             return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+        except OutputLimit as err:
+            # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
+            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
         except OSError as err:
             # A child that exits before the request is written raises BrokenPipeError. That stays a
             # typed result, and the process is fenced, instead of escaping the route boundary.

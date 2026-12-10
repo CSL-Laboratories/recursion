@@ -53,7 +53,7 @@ from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
 from recursion_core.control.registry import EMPTY, POPULATED, REMOVED, TIMEOUT, UNKNOWN
 from recursion_core.routes import contract as c
-from recursion_core.routes.launch import ReadTimeout
+from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
 from .engine_exec import MAX_ENV_BYTES
@@ -67,6 +67,12 @@ MAX_LINE_BYTES = 16 * 1024 * 1024
 # How far a stdout read cursor may run into its buffer before the taken front is cut away.
 _COMPACT_BYTES = 64 * 1024
 SEND_TIMEOUT_S = 30.0
+# D47: how many bytes one run may write to each of stdout.jsonl and stderr.log, the default and the floor of the row
+# runs.max_output_bytes. The floor is four of the largest lines, so a line of the largest size always fits below it.
+MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
+MIN_OUTPUT_BYTES = 4 * MAX_LINE_BYTES
+OUTPUT_LIMIT_FILE = 'output.limit.json'
+STDERR_CHECK_S = 0.25  # how often a reader looks at the size of stderr.log, which nothing else reads
 # systemd-run expands $VAR, ${VAR} and $$ in the command line unless told not to, and it can be
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
 VERBATIM_ARGV_MIN_SYSTEMD = 254
@@ -505,11 +511,72 @@ def _main_exit(code, status):
     return {'1': status, '2': f'signal {status}', '3': f'signal {status}, core dumped'}.get(code)
 
 
+def freeze_cgroup(cgroup_root, group):
+    """Write 1 to ``group``'s cgroup.freeze (cgroup v2), so every task of the run stops writing at once. False where it
+    cannot be: no root or group, a path that is not a run unit's own, no such file (no cgroup v2), or refused. The fence
+    that follows ends the run either way, only later."""
+    if cgroup_root is None or not isinstance(group, str) or '\x00' in group or not group.startswith('/') \
+            or '..' in Path(group).parts or not UNIT.fullmatch(Path(group).name):
+        return False
+    try:
+        fd = os.open(Path(cgroup_root) / group.lstrip('/') / 'cgroup.freeze', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except (OSError, ValueError):                # ValueError: a path the file system cannot be given (a lone surrogate)
+        return False
+    try:
+        os.write(fd, b'1')
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def record_output_limit(run_dir, record):
+    """``run_dir``/output.limit.json, durably and once per run: an O_EXCL temp file, fsync, rename, then the folder's
+    fsync, as the end record is written. A record already there is kept: the first limit of a run is the one recorded.
+    False, and logged, when it could not be written; the fence that follows still records its own Stop intent."""
+    path = Path(run_dir) / OUTPUT_LIMIT_FILE
+    if os.path.lexists(path):
+        return True
+    tmp = Path(run_dir) / f'.{OUTPUT_LIMIT_FILE}.tmp-{os.getpid()}-{threading.get_ident()}'
+    data = json.dumps(record, sort_keys=True).encode('utf-8')
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        folder = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+        return True
+    except OSError:
+        log.exception('output.limit.json of %s could not be written', run_dir)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
 
-    def __init__(self, daemon, run_id, stdin_fd, stdout_path, pidfd, *, poll_s=0.05):
+    def __init__(self, daemon, run_id, stdin_fd, stdout_path, pidfd, *, poll_s=0.05, group=None, run_dir=None,
+                 cap=None, cgroup_root=None):
         require_launcher_platform()
+        # D47 runs.max_output_bytes: with ``cap``, stdout.jsonl and stderr.log may each hold ``cap`` bytes. Past it the
+        # run's cgroup ``group`` (under ``cgroup_root``) is frozen, ``run_dir``/output.limit.json is written and the run
+        # is fenced, once; read_line returns the whole lines below the cap, then raises OutputLimit, never None.
+        # ``cap=None``, as every caller but the launcher passes: no cap, as before.
+        if cap is not None and (type(cap) is not int or cap < 1):
+            raise ValueError('cap is a whole number of bytes, 1 or more')
         self._daemon, self.run_id = daemon, run_id
         self._stdin, self._pidfd, self._poll_s = stdin_fd, pidfd, poll_s
         self._out = os.open(stdout_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -521,6 +588,16 @@ class UnitEngineProcess:
         self._ended_seen = False
         self.fenced = []
         self._lock = threading.Lock()
+        self._cap, self._group, self._run_dir, self._cgroup_root = cap, group, run_dir, cgroup_root
+        self._read_total = 0               # stdout bytes read; never more than the cap
+        self._over = None                  # (stream, size when seen) once a stream passed the cap
+        self._err, self._err_checked = None, None
+        if cap is not None and run_dir is not None:
+            try:
+                self._err = os.open(Path(run_dir) / 'stderr.log', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except BaseException:
+                os.close(self._out)
+                raise
 
     def send(self, line):
         data = line.encode('utf-8') + b'\n'
@@ -586,12 +663,23 @@ class UnitEngineProcess:
                 return self._take(cut, cut + 1).decode('utf-8', 'replace')
             self._scan = len(self._buffer)
             if self._scan - self._cursor > MAX_LINE_BYTES:
+                if self._over is not None:
+                    raise OutputLimit(self._over[0], self._cap, self._over[1])
                 raise OSError(errno.EMSGSIZE, 'engine stdout line is too long')
+            if self._over is not None and self._read_total >= self._cap:
+                # Every byte below the cap was read and each whole line in it returned; no byte after the cap is read.
+                raise OutputLimit(self._over[0], self._cap, self._over[1])
             ended = self._ended()  # read liveness first, so output written before the exit is not missed
-            chunk = os.read(self._out, 65536)
+            chunk = os.read(self._out, 65536 if self._cap is None else min(65536, self._cap - self._read_total))
+            self._check_limits()
             if chunk:
                 self._buffer += chunk
+                self._read_total += len(chunk)
                 continue
+            if self._over is not None:
+                # Nothing more below the cap can arrive once a stream is over (the run is frozen and fenced): the line
+                # that runs past the cap, or one cut short by the freeze, is never returned.
+                raise OutputLimit(self._over[0], self._cap, self._over[1])
             if ended:
                 if self._scan > self._cursor:
                     return self._take(self._scan, self._scan).decode('utf-8', 'replace')
@@ -600,6 +688,34 @@ class UnitEngineProcess:
             if left <= 0:
                 raise ReadTimeout()
             time.sleep(min(self._poll_s, left))
+
+    def _check_limits(self):
+        """D47: one fstat of stdout per read, and of stderr once each STDERR_CHECK_S; past the cap, ``_limit`` at once,
+        even while this reader is still behind the cap, so the disk is bounded by when it is seen, not by delivery."""
+        if self._cap is None or self._over is not None:
+            return
+        size = os.fstat(self._out).st_size
+        if size > self._cap:
+            self._limit('stdout', size)
+            return
+        if self._err is not None:
+            now = time.monotonic()
+            if self._err_checked is None or now - self._err_checked >= STDERR_CHECK_S:
+                self._err_checked = now
+                size = os.fstat(self._err).st_size
+                if size > self._cap:
+                    self._limit('stderr', size)
+
+    def _limit(self, stream, size):
+        """A stream passed the cap: freeze the run (its writes stop at once), record output.limit.json, then fence,
+        which records the Stop intent durably and runs the #916 stop. A frozen task cannot run its SIGINT handler, so
+        that stop ends in SIGKILL after TimeoutStopSec=2s (D47 sub-choice S1). Once per process object."""
+        self._over = (stream, size)
+        frozen = freeze_cgroup(self._cgroup_root, self._group)
+        if self._run_dir is not None:
+            record_output_limit(self._run_dir, {'stream': stream, 'limit_bytes': self._cap, 'size_at_detect': size,
+                                                'detected_at': time.time(), 'frozen': frozen})
+        self.fence('output_limit:' + stream)
 
     def fence(self, reason):
         """End the run's whole tree: durable Stop intent, then the #916 stop of the unit's cgroup."""
@@ -611,7 +727,7 @@ class UnitEngineProcess:
 
     def close(self):
         self.close_stdin()
-        for name in ('_out', '_pidfd'):
+        for name in ('_out', '_pidfd', '_err'):
             fd = getattr(self, name)
             setattr(self, name, None)
             if fd is not None:
@@ -624,7 +740,8 @@ class UnitEngineProcess:
 class ProductionLauncher:
     """``launcher(argv, *, env, shell=False) -> EngineProcess`` for one engine's route adapter."""
 
-    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0):
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
         require_launcher_platform()
         if engine not in ENGINE_PROFILES:
             raise ValueError(engine)
@@ -632,6 +749,7 @@ class ProductionLauncher:
         self._state = Path(state_dir)
         self._python = python or sys.executable
         self._start_timeout_s = start_timeout_s
+        self._max_output_bytes = max_output_bytes  # D47; the row runs.max_output_bytes passes it (D47-PR2)
 
     # -- the pieces a test can check without systemd -------------------------------------------
     def child_environment(self, env):
@@ -740,7 +858,9 @@ class ProductionLauncher:
             if not group:
                 raise OSError(errno.ESRCH, 'unit has no control group after start')
             pidfd = self._manager.open_main_pidfd(group, main_pid)
-            process = UnitEngineProcess(self._daemon, ctx.run_id, stdin_fd, run_dir / 'stdout.jsonl', pidfd)
+            process = UnitEngineProcess(self._daemon, ctx.run_id, stdin_fd, run_dir / 'stdout.jsonl', pidfd,
+                                        group=group, run_dir=run_dir, cap=self._max_output_bytes,
+                                        cgroup_root=getattr(self._manager, 'cgroup_root', None))
             stdin_fd = None
             os.write(env_fd, b'%d\n' % len(payload) + payload)
             self._wait_env_read(env_fd)

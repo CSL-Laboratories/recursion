@@ -77,27 +77,38 @@ class EventLog:
         return event
 
     def __iter__(self) -> Iterator[Event]:
-        return iter(self._events)
+        with self._lock:
+            return iter(tuple(self._events))
 
     def __len__(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
     def since(self, seq: int) -> tuple[list[Event], int]:
         """Events after ``seq``, oldest first, and how many of them already left the bounded log."""
 
-        newer: list[Event] = []
-        for event in reversed(self._events):  # O(new events), not O(log)
-            if event.seq <= seq:
-                break
-            newer.append(event)
-        newer.reverse()
-        first = newer[0].seq if newer else self.last_seq + 1
-        return newer, max(0, first - seq - 1)
+        events, skipped, _ = self.since_cursor(seq)
+        return events, skipped
+
+    def since_cursor(self, seq: int) -> tuple[list[Event], int, int]:
+        """``since(seq)`` and ``last_seq``, read together under the lock: a reader that moves to that cursor
+        skips nothing appended meanwhile."""
+
+        with self._lock:
+            newer: list[Event] = []
+            for event in reversed(self._events):  # O(new events), not O(log)
+                if event.seq <= seq:
+                    break
+                newer.append(event)
+            newer.reverse()
+            first = newer[0].seq if newer else self.last_seq + 1
+            return newer, max(0, first - seq - 1), self.last_seq
 
     def latest(self, event_type: str) -> Event | None:
-        for event in reversed(self._events):
-            if event.event_type == event_type:
-                return event
+        with self._lock:
+            for event in reversed(self._events):
+                if event.event_type == event_type:
+                    return event
         return None
 
 

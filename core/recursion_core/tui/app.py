@@ -43,6 +43,51 @@ CONDITION_ROWS = 4
 _TRUNCATED = "⟦truncated⟧"
 _CURSOR = "▏"  # where the command line's cursor is, drawn only when it is not at the end
 SESSION_LIST = object()  # ``TuiApp.pane`` when the output pane shows the session list (review 1 of #405, Sol R1)
+_ERRORS_KEPT = 1000  # error lines a session keeps; older ones leave the list, the numbering goes on
+_OUTPUTS_KEPT = 64   # runs whose output a session keeps; the oldest one not attached leaves first
+
+
+def _row_end(text: str, start: int, width: int) -> int:
+    """Where the first row ``wrap(text[start:], width)`` makes ends, read only as far as that row."""
+    used, end, n = 0, start, len(text)
+    while end < n:
+        cells = cell_width(text[end])
+        if used + cells > width and end > start:
+            break
+        used += cells
+        end += 1
+    return end
+
+
+def _clip_row(text: str, w: int) -> str:
+    if not text or _row_end(text, 0, w) == len(text):
+        return text
+    return text[:_row_end(text, 0, w - 1)] + "\u2026" if w > 1 else "\u2026"
+
+
+def _clip_inline_row(text: str, w: int) -> str:
+    if w <= 0:
+        return ""
+    if not text or _row_end(text, 0, w) == len(text):
+        return text
+    return (text[:_row_end(text, 0, w - 1)] if w > 1 else "") + "\u2026"
+
+
+def _flow_rows(text: str, w: int, style: str | None) -> list[tuple[str, str | None]]:
+    pad = "  " if w > 2 else ""
+    out: list[tuple[str, str | None]] = []
+    pos, n = 0, len(text)
+    while pos < n or not out:
+        lead = pad if out else ""
+        chunk = text[pos:_row_end(text, pos, w - len(lead))]
+        cuts = [i for i, ch in enumerate(chunk) if ch == " " and chunk[:i].strip()]
+        if pos + len(chunk) < n and cuts and (out or chunk.startswith(" ") or " " in chunk[:cuts[-1]]):
+            chunk = chunk[:cuts[-1] + 1]
+        out.append(((lead + chunk).rstrip(" ") or lead + chunk, style))
+        pos += len(chunk)
+        while pos < n and text[pos] == " ":
+            pos += 1
+    return out
 
 
 def _fmt(params: Mapping) -> str:
@@ -82,6 +127,11 @@ class _Output:
         if was_cut and done:
             done[0] = _TRUNCATED + done[0]
         keep = PARTIAL_CAP - len(_TRUNCATED)
+        for index, line in enumerate(done):  # a finished line is held to the cap the unfinished one is
+            text = line[len(_TRUNCATED):] if index == 0 and was_cut else line
+            if len(text) > keep:
+                self.dropped += len(text) - keep
+                done[index] = _TRUNCATED + text[-keep:]
         if len(partial) > keep:
             self.dropped += len(partial) - keep
             partial = _TRUNCATED + partial[-keep:]
@@ -193,6 +243,7 @@ class TuiApp:
         self.shown: dict[tuple[str, str], tuple[str, str]] = {}  # conditions as last logged
         self._uncertain: dict[str, str] = {}  # per run, until the API lists that run with no unconfirmed Stop
         self.errors: list[str] = []
+        self._errors_trimmed = 0
         self.last_error: Event | None = None  # kept here too, so a bounded log cannot drop it
         self.mode, self.line, self.stop_target = "keys", "", None
         self.cursor = 0  # the command line's insertion point, 0..len(line)
@@ -666,6 +717,11 @@ class TuiApp:
                 return
             out = self.outputs.get(run_id)
             if out is None:
+                if len(self.outputs) >= _OUTPUTS_KEPT:
+                    for old in self.outputs:
+                        if old != self.attached:
+                            del self.outputs[old]
+                            break
                 out = self.outputs[run_id] = _Output(self._output_lines, run_id)
             before = out.partial
             chunk, done = out.feed(text)
@@ -933,7 +989,7 @@ class TuiApp:
         fold = pattern == pattern.lower()
         needle = pattern.lower() if fold else pattern
         n, w = len(src), self._pane_width()
-        counts = [len(wrap(line, w)) for line in src]
+        counts = out.counts(w)
         below = 0  # display rows under the pane's newest row
         shown = n - 1
         while shown > 0 and below + counts[shown] <= self.scroll:  # the line holding the pane's newest row
@@ -1127,28 +1183,12 @@ class TuiApp:
         w, h = self.width, self.height
 
         def clip(text: str) -> str:  # a clipped row ends in "…"; the transcript has it all
-            parts = wrap(text, w) if text else [""]
-            if len(parts) == 1:
-                return parts[0]
-            return wrap(text, w - 1)[0] + "…" if w > 1 else "…"
+            return _clip_row(text, w)
 
         def flow(text: str, style: str | None) -> list[tuple[str, str | None]]:
             # all of ``text`` on as many rows as it needs, broken at a space when one fits (later rows
             # indented): a run id is never cut off at the width
-            pad = "  " if w > 2 else ""
-            out, rest = [], text
-            while rest or not out:
-                lead = pad if out else ""
-                chunk = wrap(rest, w - len(lead))[0]
-                # break only at a space after a word, never inside leading indentation (a name row's "  "
-                # would otherwise become a blank row that spends the condition budget; bot review 4511719145)
-                cuts = [i for i, ch in enumerate(chunk) if ch == " " and chunk[:i].strip()]
-                if len(chunk) < len(rest) and cuts and (out or chunk.startswith(" ") or " " in chunk[:cuts[-1]]):
-                    # (the first row never breaks right after its "LABEL:", so the label keeps its text)
-                    chunk = chunk[:cuts[-1] + 1]
-                out.append(((lead + chunk).rstrip(" ") or lead + chunk, style))
-                rest = rest[len(chunk):].lstrip(" ")
-            return out
+            return _flow_rows(text, w, style)
 
         def names(label: str, found: list[tuple[str, str]]) -> list[tuple[str, str | None, int]]:
             # each subject (a run id, or "api"/"answer"/"view") whole, packed on indented rows;
@@ -1345,12 +1385,7 @@ class TuiApp:
 
         def clip(text: str) -> str:
             # strictly fewer cells than the terminal, even at widths 1 and 2 (bot review 4511540618)
-            if w <= 0:
-                return ""
-            parts = wrap(text, w) if text else [""]
-            if len(parts) == 1:
-                return parts[0]
-            return (wrap(text, w - 1)[0] if w > 1 else "") + "…"
+            return _clip_inline_row(text, w)
 
         labels = ",".join(dict.fromkeys(label for label, _ in self.shown.values())) or "none"
         mode = "watch_only" if self.watch_only else "live"
@@ -1419,7 +1454,12 @@ class TuiApp:
 
     def _error(self, line: str) -> None:
         self.errors.append(line)
-        self.last_error = self._emit("error", "recursion", f"error {len(self.errors)}: {line}")
+        number = len(self.errors) + self._errors_trimmed  # the same number the unbounded list gave
+        if len(self.errors) > _ERRORS_KEPT:
+            gone = len(self.errors) - _ERRORS_KEPT
+            del self.errors[:gone]
+            self._errors_trimmed += gone
+        self.last_error = self._emit("error", "recursion", f"error {number}: {line}")
 
 
 def call_api(api, method: str, params: dict) -> dict:
@@ -1556,11 +1596,10 @@ class Loop:
         deadline = time.monotonic() + self.drain_budget_s  # 3. engine output, time-sliced
         while time.monotonic() < deadline:
             with self._events_lock:
-                batch = [self._events.popleft() for _ in range(min(256, len(self._events)))]
-            if not batch:
+                event = self._events.popleft() if self._events else None
+            if event is None:
                 break
-            for event in batch:
-                app.on_event(event)
+            app.on_event(event)
             if not self._keys.empty():
                 break
         if self.dropped_events:

@@ -118,6 +118,7 @@ APPLICATION_ID = 0x52634576      # 'RcEv' in the file header: a file that is not
 SCHEMA_VERSION = 1               # of the helper's own tables (PRAGMA user_version)
 EVENT_SCHEMA = 'event.v1 1.0-draft.7 (SPINE #368 at c77aa2e0)'    # the envelope rules below are read from it
 MAX_DEPTH = 64                   # of a stored value
+_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 
 _HELPER_DDL = (
     'CREATE TABLE store_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
@@ -508,11 +509,11 @@ class EventStore:
     @staticmethod
     def _make_file(path: str) -> None:
         """The database file: made here, 0600, with its directory synced; or one that exists, that is a regular
-        file of this user, not a link, and open to nobody else, and so are the WAL and shared-memory files
+        file of this user, not a link, and open to nobody else, and so are the WAL, shared-memory and rollback-journal files
         beside it if they exist (SQLite gives those the database file's mode). A file open to others is
         refused, never quietly narrowed: what it held may already have been read. The sidecars are checked
         first, whether the database file exists or is about to be made: SQLite would open either."""
-        for suffix in ('-wal', '-shm'):
+        for suffix in ('-wal', '-shm', '-journal'):
             try:
                 info = os.lstat(path + suffix)
             except FileNotFoundError:
@@ -558,6 +559,7 @@ class EventStore:
                 raise StoreError('synchronous_not_set')
             conn.execute('PRAGMA foreign_keys=ON')
             conn.execute('PRAGMA trusted_schema=OFF')
+            conn.execute(f'PRAGMA journal_size_limit={_JOURNAL_SIZE_LIMIT}')  # a WAL that grew is cut back
             if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
                 raise StoreError('foreign_keys_not_set')
             if fresh:

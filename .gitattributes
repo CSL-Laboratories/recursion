@@ -1,24 +1,11 @@
-# Shell scripts must stay LF — they run on the Linux VPS (CRLF breaks the shebang).
+# Shell scripts must stay LF - they run on Linux (CRLF breaks the shebang).
 *.sh text eol=lf
-loop/supervisor/run.sh text eol=lf
-scripts/notify.sh text eol=lf
-scripts/install-cron.sh text eol=lf
-# Parser-read registry: the last column must not grow a CR on Windows checkouts.
-state/portfolio.tsv text eol=lf
-# This byte-exact Git patch intentionally contains the required single-space context markers.
-docs/audits/recursion-v2-phase0-live-dirty-canonical.patch text eol=lf -whitespace
-# Sealed receipt hashes are byte-level evidence and must survive cross-platform checkouts.
-docs/audits/recursion-v2-phase0-transition-receipts/*.json text eol=lf
-
-# Controller policy and provenance helpers are authenticated against Git blob bytes.
-scripts/validate-gate.py text eol=lf
-scripts/resolve-engine.py text eol=lf
-scripts/provider-egress-profiles.json text eol=lf
-scripts/capacity-pools.json text eol=lf
-scripts/engines/*.json text eol=lf
 
 # Dev-set task archives: their bytes are pinned by sha256 in eval/devset/suite.json, so no CRLF checkout.
 eval/**/*.txtar text eol=lf
+
+# The desktop window's sources are checked byte for byte as LF ASCII (desktop/tests/check_ui_static.py).
+desktop/ui/** text eol=lf
 
 # The public release program compares these files with the source commit's own by their raw
 # bytes, so every checkout must write them as committed, with LF, also with core.autocrlf=true.

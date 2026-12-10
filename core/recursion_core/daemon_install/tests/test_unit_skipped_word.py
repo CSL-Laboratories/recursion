@@ -23,6 +23,7 @@ from recursion_core.daemon_install import (
     upgrade,
 )
 from recursion_core.daemon_install.unit import _kept_words, state_elsewhere
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 
 PY = "/opt/recursion/venv/bin/python3.14t"
 POSIX_PATHS = os.path.isabs(PY)

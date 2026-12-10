@@ -37,6 +37,7 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
 import sqlite3
@@ -799,6 +800,10 @@ class TrustStore:
             return "unsigned", None, "signer_key_revoked"
         if kid not in self._keys:
             return "unsigned", None, "signer_not_on_trusted_list"
+        # The key id is a 128-bit truncation, so it only finds the stored key: trust needs the full trusted key
+        # to be the manifest's key, byte for byte (compared in constant time). Revocation stays by key id.
+        if not hmac.compare_digest(parse_public_key(self._keys[kid][1]), parse_public_key(manifest.developer_key)):
+            return "unsigned", None, "signer_key_id_collision"
         if not verify(manifest.developer_key, signature, manifest.raw):
             return "unsigned", None, "signature_invalid"
         return "signed", kid, "signature_valid_trusted_key"

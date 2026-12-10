@@ -17,6 +17,7 @@ from unittest import mock
 from recursion_core.daemon import control_adapter as adapter
 from recursion_core.daemon import plugins
 from recursion_core.daemon.tests import plugin_fixture as fx
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.plugin_security import stores
 from recursion_core.plugin_security.tests.support import FakeGilProbe
 

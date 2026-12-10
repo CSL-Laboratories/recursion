@@ -78,10 +78,18 @@ class AtOnceTest(unittest.TestCase):
             barrier.wait()
             return doctor._body("ok", binary, None, engine)
 
-        with mock.patch.object(doctor.shutil, "which", lambda name: "/opt/bin/" + name), \
+        searched = []
+
+        def which(name, path=None):  # the doctor passes path=: the PATH with its absolute folders only
+            searched.append(path)
+            return "/opt/bin/" + name
+
+        with mock.patch.dict(os.environ, {"PATH": "/opt/bin:relative/bin:"}), \
+                mock.patch.object(doctor.shutil, "which", which), \
                 mock.patch.object(doctor, "_version", version):
             rows = doctor._probe_engines()
         self.assertEqual([row["subject"] for row in rows], list(ENGINES))
+        self.assertEqual(searched, ["/opt/bin"] * len(ENGINES))
 
     def test_the_first_raise_in_order_wins(self):
         gate = threading.Event()

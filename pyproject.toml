@@ -1,8 +1,10 @@
 # Distribution csl-recursion: the import package recursion_core (from core/), the recursiond command and
 # the recursion-control command (the control client of a running daemon).
-# Lucas, Nov 11, 2026: "let's go with csl-recursion"; "recursiond works well, easy to type".
+# The owner, 2026-11-11: the distribution is csl-recursion and the daemon command is recursiond.
 # Nothing is published to any package index ("Do not publish anything to a registry").
-# The licence fields are left out on purpose until Lucas names the holder (lane RELEASE fills them).
+# The licence metadata fields are left out on purpose until the owner names the holder (lane RELEASE fills
+# them). LICENSE and NOTICE still go with every archive: the sdist takes the root files (source-include
+# below) and the wheel takes their byte-equal copies in core/recursion_core/.
 
 [build-system]
 # uv's own backend. The uv binary builds this project offline with it ("uv build"); pip and other
@@ -44,6 +46,8 @@ Repository = "https://github.com/CSL-Laboratories/recursion"
 [tool.uv.build-backend]
 module-root = "core"
 module-name = "recursion_core"
+# Apache-2.0 section 4(a) and 4(d): the License and NOTICE go with the source archive too.
+source-include = ["LICENSE", "NOTICE"]
 # Tests, test helpers, evidence harnesses, internal documents and the plugin requirements file stay
 # in the repository. Runtime data that ships: plugin_security/protocol.json.
 source-exclude = [

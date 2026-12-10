@@ -50,6 +50,7 @@ import tomllib
 
 from recursion_core.setup import value_rule
 from recursion_core.setup.deny import denied_paths, is_denied
+from recursion_core.setup.deny import scope as deny_scope
 from recursion_core.setup.open_guard import GateRefused, inside_root, read_regular_file
 
 _MAX_BYTES = 1024 * 1024
@@ -194,6 +195,14 @@ def _exit_code(runner, argv: list):
 
 
 def _inspect(path: str, kind: str, home: str, project: str, denied_ids: set) -> dict:
+    # One deny scope per file: the denied entries are read once for this file's checks (here and in
+    # read_regular_file) and never across files, so a login runner, which runs between one source's files and
+    # the next source's and may create or retarget a sign-in store, is never behind a kept answer.
+    with deny_scope():
+        return _inspect_file(path, kind, home, project, denied_ids)
+
+
+def _inspect_file(path: str, kind: str, home: str, project: str, denied_ids: set) -> dict:
     row = {
         "exists": False,
         "owner_only": None,

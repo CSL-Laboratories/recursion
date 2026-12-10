@@ -44,6 +44,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 from pathlib import Path
 
 # None: today's account probes. A string: those probes read this directory and
@@ -119,14 +120,64 @@ def run(probes=None, *, root=None) -> dict:
         _ROOT.reset(token)
 
 
+# The live probes that wait on a child process (systemctl, loginctl and each engine's --version). They read
+# nothing another probe writes and import nothing another imports, so they run at once; rows keep _IDS order.
+_AT_ONCE = ("systemd.user_manager", "systemd.linger", "engine.binary")
+
+
 def _collect(probes) -> dict:
+    early = {}
+    if probes is None:  # injected probes run one after another, in _IDS order, as before
+        early = dict(zip(_AT_ONCE, _at_once([lambda check_id=check_id: _invoke(check_id, None)
+                                             for check_id in _AT_ONCE])))
     checks = []
     for check_id in _IDS:
-        checks.extend(_invoke(check_id, probes))
+        checks.extend(early[check_id] if check_id in early else _invoke(check_id, probes))
     if probes is None:
         for check_id in _PLUGIN_IDS:
             checks.extend(_invoke(check_id, None))
     return {"generated_at": _now(), "checks": checks}
+
+
+def _at_once(calls) -> list:
+    """Each zero-argument call of ``calls`` on its own thread; their results in the order given.
+
+    Every call runs in its own copy of the caller's context, so the doctor root ``run`` set (``_ROOT``) is the
+    root each probe reads. A thread does not carry it by itself: a new thread starts with an empty context on
+    CPython 3.12 and 3.13 and with a copy only where threads inherit it (the free-threaded 3.14 default), so
+    without the copy a confined run would ask this account on one interpreter and not on the other. What a call
+    raises (any exception, an interrupt too) is raised here once the calls before it have finished, the first
+    in the given order, as running them in turn would raise it. The threads are daemon threads, so an interrupt
+    of the caller does not wait out a probe's child timeout. Where no thread can be started, the rest run here.
+    """
+    if len(calls) < 2:
+        return [call() for call in calls]
+    results = [None] * len(calls)
+    raised = [None] * len(calls)
+
+    def run_one(index, context, call):
+        try:
+            results[index] = context.run(call)
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller, in order
+            raised[index] = exc
+
+    threads = []
+    for index, call in enumerate(calls):
+        thread = threading.Thread(target=run_one, args=(index, contextvars.copy_context(), call),
+                                  name=f"recursion-doctor-{index}", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: this call and the rest run here, in turn
+            break
+        threads.append(thread)
+    for index, call in enumerate(calls):
+        if index < len(threads):
+            threads[index].join()
+        else:
+            run_one(index, contextvars.copy_context(), call)
+        if raised[index] is not None:
+            raise raised[index]
+    return results
 
 
 def _injected_home():
@@ -881,8 +932,10 @@ def _probe_engines():
         if not found or not os.path.isabs(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
-        rows.append(_version(engine, found))
-    return rows
+        rows.append(lambda engine=engine, found=found: _version(engine, found))
+    # Every --version runs at once with the others (one child process each); rows keep ENGINES order.
+    versions = iter(_at_once([row for row in rows if callable(row)]))
+    return [next(versions) if callable(row) else row for row in rows]
 
 
 def _version(engine: str, binary: str):

@@ -1318,10 +1318,20 @@ class OneReadingOfTheGroundTests(unittest.TestCase):
         for name, node in functions.items():
             names = self._names_in(node)
             with self.subTest(function=name):
-                if "_MOUNTINFO" in names:
+                if "_MOUNTINFO" in names or "read_mountinfo" in names or "mount_lines" in names:
                     self.assertEqual(name, "_mount_type")
                 if "_mount_type" in names or "_walk" in names or "_kernel_name" in names:
                     self.assertEqual(name, "store_ground")
+
+    def test_mount_type_reads_through_the_shared_mountinfo_reader(self):
+        fn = self._functions(self._install_tree())["_mount_type"]
+        called = {node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
+                  for node in ast.walk(fn) if isinstance(node, ast.Call)}
+        self.assertIn("read_mountinfo", called)
+        self.assertIn("mount_lines", called)
+        self.assertNotIn("open", called)
+        self.assertNotIn("split", called)
+        self.assertNotIn("index", called)
 
     def test_no_reader_of_the_ground_resolves_a_path_by_text(self):
         functions = self._functions(self._install_tree())
@@ -1356,9 +1366,10 @@ class OneReadingOfTheGroundTests(unittest.TestCase):
                 with open(path, encoding="utf-8") as source:
                     text = source.read()
                 relative = os.path.relpath(path, root).replace(os.sep, "/")
-                # the daemon's own cgroup2 mount check reads the table for its cgroup folder, not a store's
-                # ground (one reader for both is tracked in CSL-973); only "mountinfo" is allowed there
-                if relative == "daemon/__init__.py":
+                # daemon_install/mountinfo.py is the one shared raw-byte reader (CSL-973), which
+                # daemon/__init__.py uses for its cgroup2 mount check (not a store's ground); only
+                # "mountinfo" is allowed in those two
+                if relative in ("daemon/__init__.py", "daemon_install/mountinfo.py"):
                     text = text.replace("mountinfo", "")
                 if "mountinfo" in text or "filesystem_type(" in text or "_mount_type(" in text:
                     found.append(relative)

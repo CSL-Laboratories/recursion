@@ -48,6 +48,7 @@ from .layout import (BREAKER_FILE, LEDGER_FILE, REVOCATION_FILE, STATE_FOLDER, S
                      replace_regular, still_holds, still_names, unlink_regular, write_exclusive)
 from .layout import _MAX_LINKS, _existing_folder, _folders_below, _fsync_dir, _nearest_trusted
 from .unit import MARKER, UNIT_NAME, _expand_specifiers, render_unit, state_elsewhere
+from recursion_core.daemon_install.mountinfo import MOUNTINFO, mount_lines, read_mountinfo
 
 _UNIT_MODE = 0o644
 _DIR_MODE = 0o700
@@ -67,7 +68,7 @@ ANCHOR_MADE = ("Made this install's own authority key (owner-only, {path}); it s
 # same kinds as the doctor's store.filesystem row; append-only (a kind added later is appended in both places).
 REFUSED_FILESYSTEMS = ("9p", "v9fs", "drvfs", "overlay", "nfs", "nfs4", "cifs", "smb3")
 # The kernel's mount table the type is read from.
-_MOUNTINFO = "/proc/self/mountinfo"
+_MOUNTINFO = MOUNTINFO
 # The kernel's record of each open descriptor of this process, which names the mount the descriptor is on.
 _FDINFO = "/proc/self/fdinfo"
 # The values ``check_store_ground`` takes for a refused kind: refuse (the default) or go on, the risk accepted.
@@ -407,30 +408,28 @@ def _mount_type(where: str, mount_id: int | None = None, device: int | None = No
     hidden under another mount over a folder above it keeps its line in the table, and only the id tells it from
     the mount the kernel reaches. With no such line (no id read: not Linux; a table that is not this process's
     own), the LONGEST normalised mount point that holds ``where`` decides (of two equal ones the later line: a
-    mount over a mount). The table is read as bytes and split only where the kernel splits it: a line ends at a
-    newline byte alone and a field at a space byte alone, so no other character in a folder's name (a carriage
-    return, a no-break space, a line separator) can make a line or a field of its own."""
+    mount over a mount). The table is read as bytes and split only where the kernel splits it through the
+    shared ``daemon_install.mountinfo`` reader (CSL-973): a line ends at a newline byte alone and a field at a
+    space byte alone, so no other character in a folder's name (a carriage return, a no-break space, a line
+    separator) can make a line or a field of its own."""
 
     try:
-        with open(_MOUNTINFO, "rb") as table:
-            lines = table.read().split(b"\n")
+        raw = read_mountinfo(_MOUNTINFO)
     except (OSError, ValueError):
         return None
     best, kind, resolved = -1, None, None
-    for line in lines:
-        fields = [field.decode("utf-8", "surrogateescape") for field in line.split(b" ")]
-        try:
-            dash = fields.index("-", 6)
-            point, fstype = _point(fields[4]), fields[dash + 1]
-        except (ValueError, IndexError):
-            continue
+    wanted_id = None if mount_id is None else str(mount_id).encode("ascii")
+    for line in mount_lines(raw):
+        point = _point(line.mount_point.decode("utf-8", "surrogateescape"))
         if point is None:
             continue
         holds = point == "/" or where == point or where.startswith(point + "/")
         if not holds:
             continue
-        if mount_id is not None and fields[0] == str(mount_id) and (
-                fstype == "btrfs" or device is None or fields[2] == f"{os.major(device)}:{os.minor(device)}"):
+        fstype = line.fstype.decode("utf-8", "surrogateescape")
+        if wanted_id is not None and line.mount_id == wanted_id and (
+                fstype == "btrfs" or device is None
+                or line.device == f"{os.major(device)}:{os.minor(device)}".encode("ascii")):
             resolved = fstype
         if len(point) >= best:
             best, kind = len(point), fstype

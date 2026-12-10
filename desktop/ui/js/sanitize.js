@@ -7,11 +7,11 @@
 // Code points are written as numbers on purpose: no invisible character appears in this file.
 
 const MAX_SEQ = 4096;
-const EXTRA = new Set([0x034f, 0x115f, 0x3164]);
+const EXTRA = new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0]);
 const STRING_INTRO = new Map([["]", "OSC"], ["P", "DCS"], ["X", "SOS"], ["^", "PM"], ["_", "APC"]]);
 const C1_STRING = new Map([[0x9d, "OSC"], [0x90, "DCS"], [0x98, "SOS"], [0x9e, "PM"], [0x9f, "APC"]]);
 const NAMED = new Map([[0x07, "BEL"], [0x08, "BS"], [0x7f, "DEL"], [0x0b, "VT"], [0x0c, "FF"], [0x18, "CAN"], [0x1a, "SUB"]]);
-const INVISIBLE = /^[\p{Cf}\p{Co}\p{Cn}]$/u;
+const INVISIBLE = /^[\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}]$/u;
 const OPEN = String.fromCodePoint(0x27e6);
 const CLOSE = String.fromCodePoint(0x27e7);
 const ESC = 0x1b;

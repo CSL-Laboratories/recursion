@@ -472,8 +472,9 @@ def _default_runner(argv: list) -> int:
     wanted = tuple(argv)
     if wanted not in {("claude", "auth", "status"), ("codex", "login", "status")}:
         raise OSError(errno.EINVAL, "not a login status command")
-    binary = shutil.which(wanted[0])
-    if not binary:
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+    binary = shutil.which(wanted[0], path=search) if search else None
+    if not binary or not os.path.isabs(binary):
         raise FileNotFoundError(wanted[0])
     try:
         done = subprocess.run(
@@ -496,8 +497,13 @@ def _login_env() -> dict:
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"):
         value = os.environ.get(name)
         if type(value) is str:
-            kept[name] = value
+            kept[name] = _absolute_path(value) if name == "PATH" else value
     return kept
+
+
+def _absolute_path(value: str) -> str:
+    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
 
 
 def _extra_flag(name: str) -> int:

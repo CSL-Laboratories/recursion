@@ -861,6 +861,11 @@ def _probe_plugins():
         trust.close()
 
 
+def _absolute_path(value: str) -> str:
+    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
+
+
 def _probe_engines():
     from recursion_core.routes.contract import ENGINES
 
@@ -870,8 +875,9 @@ def _probe_engines():
         if command is None:
             rows.append(_body("unknown", "no command name is known for this engine", None, engine))
             continue
-        found = shutil.which(command)
-        if not found:
+        search = _absolute_path(os.environ.get("PATH", os.defpath))
+        found = shutil.which(command, path=search) if search else None
+        if not found or not os.path.isabs(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
         rows.append(_version(engine, found))
@@ -883,7 +889,7 @@ def _version(engine: str, binary: str):
     try:
         os.chmod(scratch, 0o700)
         env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": _absolute_path(os.environ.get("PATH", "")),
             "HOME": scratch,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",

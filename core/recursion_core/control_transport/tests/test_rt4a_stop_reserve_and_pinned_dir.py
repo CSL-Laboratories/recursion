@@ -188,5 +188,52 @@ class PinnedSocketFolderTests(_Case):
         self.assertEqual(os.lstat(path).st_ino, expected)  # the other socket is still there, not unlinked
 
 
+    def test_an_owner_only_dir_through_symlink_and_dotdot_starts_cleanly(self):
+        # Lexical abspath collapses link/.. to self.base/realdir (absent), whereas kernel
+        # path resolution resolves .. relative to link's target (self.base/a/b/c/.. == self.base/a/b).
+        real_parent = os.path.join(self.base, "a", "b")
+        real_sub = os.path.join(real_parent, "c")
+        real_dir = os.path.join(real_parent, "realdir")
+        sock_real = os.path.join(real_dir, "sock")
+        os.makedirs(real_sub, mode=0o700)
+        os.mkdir(real_dir, 0o700)
+        os.mkdir(sock_real, 0o700)
+        link = os.path.join(self.base, "link")
+        os.symlink(real_sub, link)
+        via_link = os.path.join(link, "..", "realdir", "sock")
+        self.assertFalse(os.path.lexists(os.path.join(self.base, "realdir")))
+        srv = UnixControlServer(via_link, ct.with_ping_health(self.handler))
+        self.addCleanup(srv.close)
+        srv.start()
+        self.assertTrue(os.path.exists(srv.path))
+
+    def test_a_writable_parent_reached_through_symlink_and_dotdot_is_refused(self):
+        # Lexical abspath collapses link/.. to self.base (0700), hiding bad_parent (0777).
+        bad_parent = os.path.join(self.base, "bad_parent")
+        os.mkdir(bad_parent)
+        os.chmod(bad_parent, 0o777)
+        sub = os.path.join(bad_parent, "sub")
+        sock_real = os.path.join(bad_parent, "sock")
+        os.mkdir(sub, 0o700)
+        os.mkdir(sock_real, 0o700)
+        link = os.path.join(self.base, "link_bad")
+        os.symlink(sub, link)
+        via_link = os.path.join(link, "..", "sock")
+        with self.assertRaises(InsecureSocketPath):
+            UnixControlServer(via_link, ct.with_ping_health(self.handler)).start()
+
+    def test_a_writable_dir_reached_through_symlink_and_dotdot_is_refused(self):
+        real_parent = os.path.join(self.base, "p")
+        real_sub = os.path.join(real_parent, "sub")
+        bad_dir = os.path.join(real_parent, "bad_dir")
+        os.makedirs(real_sub, mode=0o700)
+        os.mkdir(bad_dir)
+        os.chmod(bad_dir, 0o777)
+        link = os.path.join(self.base, "link_dir")
+        os.symlink(real_sub, link)
+        via_link = os.path.join(link, "..", "bad_dir")
+        with self.assertRaises(InsecureSocketPath):
+            UnixControlServer(via_link, ct.with_ping_health(self.handler)).start()
+
 if __name__ == "__main__":
     unittest.main()

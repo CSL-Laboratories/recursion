@@ -232,13 +232,18 @@ def ensure_private_dir(directory: str) -> None:
 def _check_socket_ancestors(directory: str) -> None:
     """Refuse a socket folder whose parents another user could change: each folder above it, from ``/``, is
     root's or ours and, where group or others may write it, sticky; a link on the way is root's or ours and is
-    followed (at most 40). The rule ``plugin_security.stores`` holds a store's folders to."""
+    followed (at most 40), with ``..`` stepped after symlinks as the kernel does. The rule
+    ``plugin_security.stores`` holds a store's folders to."""
     trusted = (0, os.geteuid())
-    names = [name for name in os.path.dirname(os.path.abspath(directory)).split("/") if name]
+    raw = directory if directory.startswith("/") else os.path.join(os.getcwd(), directory)
+    raw = raw.rstrip("/") or "/"
+    names = [name for name in os.path.dirname(raw).split("/") if name]
     current, links = "/", 0
     _trusted_parent("/", os.lstat("/"), trusted)
     while names:
-        candidate = os.path.join(current, names.pop(0))
+        # ``current`` holds no link, so ``current/..`` and ``current/.`` name what the kernel reaches there.
+        part = names.pop(0)
+        candidate = os.path.join(current, part)
         try:
             info = os.lstat(candidate)
         except OSError as exc:
@@ -255,12 +260,15 @@ def _check_socket_ancestors(directory: str) -> None:
                 raise InsecureSocketPath(f"{candidate} cannot be read: {type(exc).__name__}") from None
             if target.startswith("/"):
                 current = "/"
-            names[:0] = [part for part in target.split("/") if part]
+            names[:0] = [item for item in target.split("/") if item]
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise InsecureSocketPath(f"{candidate} is not a directory")
         _trusted_parent(candidate, info, trusted)
-        current = candidate
+        if part == "..":
+            current = os.path.dirname(current)
+        elif part != ".":
+            current = candidate
 
 
 def _trusted_parent(path: str, info: os.stat_result, trusted: tuple) -> None:

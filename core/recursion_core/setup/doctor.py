@@ -85,6 +85,7 @@ _TRUST_CODES = frozenset({
     "signature_invalid",
     "signer_not_on_trusted_list",
     "signer_key_revoked",
+    "signer_key_id_collision",
 })
 _FOLDER_STEP = "run `chmod go-w` on the plugin config folder"
 _FILE_STEP = "the plugin file must be this user's regular file and not writable by group or world"
@@ -272,6 +273,7 @@ def _probe_user_manager():
             ["systemctl", "--user", "is-system-running"],
             capture_output=True, text=True, timeout=_MANAGER_TIMEOUT_S,
             stdin=subprocess.DEVNULL, check=False,
+            env={**os.environ, "PATH": _absolute_path(os.environ.get("PATH", os.defpath))},
         )
     except FileNotFoundError:
         return _body("fail", "systemctl is not on PATH", "install systemd and start a user manager")
@@ -416,6 +418,8 @@ def _probe_store(filename: str, magic: str):
     if folder is None:
         return _body("unknown", "XDG_STATE_HOME is not an absolute path")
     path = os.path.join(folder, filename)
+    if _denied(folder) or _denied(path) or any(_denied(path + side) for side in ("-wal", "-shm", "-journal")):
+        return _body("unknown", "the store is not read: its path is a sign-in path")
     from recursion_core.plugin_security.errors import Refused
     from recursion_core.plugin_security.stores import check_store
     try:
@@ -446,7 +450,7 @@ def _denied(path) -> bool:
     try:
         home = str(Path.home())
     except (OSError, RuntimeError):
-        return False
+        return True
     from recursion_core.setup.deny import is_denied
 
     return is_denied(path, home)

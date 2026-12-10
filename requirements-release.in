@@ -1,0 +1,5 @@
+# The release tools of the package and release workflows (twine checks the archives, cyclonedx-bom writes the
+# CycloneDX SBOM). requirements-release.txt is this file resolved for CPython 3.12 on Linux x86_64, every
+# release pinned with the sha256 of each wheel the package index serves for it.
+twine
+cyclonedx-bom

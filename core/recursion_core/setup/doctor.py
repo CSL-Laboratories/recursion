@@ -85,6 +85,7 @@ _TRUST_CODES = frozenset({
     "signature_invalid",
     "signer_not_on_trusted_list",
     "signer_key_revoked",
+    "signer_key_id_collision",
 })
 _FOLDER_STEP = "run `chmod go-w` on the plugin config folder"
 _FILE_STEP = "the plugin file must be this user's regular file and not writable by group or world"

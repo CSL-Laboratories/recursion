@@ -40,6 +40,7 @@ import errno
 import hashlib
 import json
 import os
+import random
 import sys
 import shutil
 import stat
@@ -80,7 +81,7 @@ def run(*, home: str, project: str, runner=None) -> dict:
     denied_ids = _denied_ids(home)
     sources = []
     for source_id, specs in _specs(home, project):
-        files = [_inspect(path, kind, home, project, denied_ids) for path, kind in specs]
+        files = [_inspect(path, kind, root, home, denied_ids) for path, kind, root in specs]
         sources.append(_source(source_id, files, runner))
     return {"generated_at": _now(), "sources": sources}
 
@@ -149,25 +150,25 @@ def _require(home, project, state_home) -> None:
 def _specs(home: str, project: str):
     return (
         ("claude", (
-            (os.path.join(home, ".claude", "settings.json"), "json"),
-            (os.path.join(home, ".claude.json"), "sealed"),
-            (os.path.join(project, ".claude", "settings.json"), "json"),
+            (os.path.join(home, ".claude", "settings.json"), "json", home),
+            (os.path.join(home, ".claude.json"), "sealed", home),
+            (os.path.join(project, ".claude", "settings.json"), "json", project),
         )),
         ("codex", (
-            (os.path.join(home, ".codex", "config.toml"), "toml"),
+            (os.path.join(home, ".codex", "config.toml"), "toml", home),
         )),
         ("cursor", (
-            (os.path.join(home, ".cursor", "mcp.json"), "json"),
-            (os.path.join(project, ".cursor", "mcp.json"), "json"),
+            (os.path.join(home, ".cursor", "mcp.json"), "json", home),
+            (os.path.join(project, ".cursor", "mcp.json"), "json", project),
         )),
         ("git", (
-            (os.path.join(home, ".gitconfig"), "git"),
-            (os.path.join(home, ".config", "git", "config"), "git"),
-            (os.path.join(project, ".git", "config"), "git"),
+            (os.path.join(home, ".gitconfig"), "git", home),
+            (os.path.join(home, ".config", "git", "config"), "git", home),
+            (os.path.join(project, ".git", "config"), "git", project),
         )),
         ("project", (
-            (os.path.join(project, "AGENTS.md"), "hash"),
-            (os.path.join(project, "CLAUDE.md"), "hash"),
+            (os.path.join(project, "AGENTS.md"), "hash", project),
+            (os.path.join(project, "CLAUDE.md"), "hash", project),
         )),
     )
 
@@ -192,7 +193,7 @@ def _exit_code(runner, argv: list):
     return code
 
 
-def _inspect(path: str, kind: str, home: str, project: str, denied_ids: set) -> dict:
+def _inspect(path: str, kind: str, root: str, home: str, denied_ids: set) -> dict:
     row = {
         "exists": False,
         "owner_only": None,
@@ -220,7 +221,7 @@ def _inspect(path: str, kind: str, home: str, project: str, denied_ids: set) -> 
     if info.st_nlink != 1:
         row["state"] = "aliased"
         return row
-    if (info.st_dev, info.st_ino) in denied_ids or _path_blocked(path, home, project):
+    if (info.st_dev, info.st_ino) in denied_ids or _path_blocked(path, root, home):
         row["state"] = "unknown"
         row["detail"] = "not_opened"
         return row
@@ -231,7 +232,7 @@ def _inspect(path: str, kind: str, home: str, project: str, denied_ids: set) -> 
         return row
     try:
         data = read_regular_file(
-            path, root=_root_of(path, home, project), home=home,
+            path, root=root, home=home,
             max_bytes=_MAX_BYTES, denied_ids=denied_ids,
         )
     except GateRefused as refused:
@@ -269,14 +270,6 @@ def _inspect(path: str, kind: str, home: str, project: str, denied_ids: set) -> 
     return row
 
 
-def _root_of(path: str, home: str, project: str) -> str:
-    """The root this path was named under. A project path stays in the project."""
-
-    if _text_under(path, project):
-        return project
-    return home
-
-
 def _text_under(path: str, root: str) -> bool:
     if type(path) is not str or type(root) is not str or not root:
         return False
@@ -285,7 +278,7 @@ def _text_under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
-def _path_blocked(path: str, home: str, project: str) -> bool:
+def _path_blocked(path: str, root: str, home: str) -> bool:
     """True when the real path leaves its root or lands on a denied path.
 
     The open itself repeats this in ``read_regular_file``. This early check
@@ -294,7 +287,7 @@ def _path_blocked(path: str, home: str, project: str) -> bool:
 
     if is_denied(path, home):
         return True
-    if not inside_root(path, _root_of(path, home, project)):
+    if not inside_root(path, root):
         return True
     try:
         real = os.path.realpath(path)
@@ -528,6 +521,33 @@ def _supports_dir_fd() -> bool:
     )
 
 
+_POSIX_GETEUID = os.geteuid if hasattr(os, "geteuid") else None
+
+
+def _require_trusted_chain(path: str) -> None:
+    trusted = (0, _POSIX_GETEUID())
+    names = [name for name in os.path.abspath(path).split("/") if name]
+    current, links = "/", 0
+    while True:
+        info = os.lstat(current)
+        if info.st_uid not in trusted or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
+            raise PermissionError(errno.EACCES, "a folder above the state folder is not trusted", current)
+        if not names:
+            return
+        candidate = os.path.join(current, names.pop(0))
+        info = os.lstat(candidate)
+        if stat.S_ISLNK(info.st_mode):
+            links += 1
+            if info.st_uid not in trusted or links > 40:
+                raise PermissionError(errno.EACCES, "a link above the state folder is not trusted", candidate)
+            target = os.readlink(candidate)
+            if target.startswith("/"):
+                current = "/"
+            names[:0] = [part for part in target.split("/") if part]
+            continue
+        current = candidate
+
+
 def _open_pinned_dir(state_home: str, *, home: str, base: str) -> int:
     """Walk from the canonicalized trusted base into ``observe`` and return its pinned fd."""
 
@@ -550,6 +570,7 @@ def _open_pinned_dir(state_home: str, *, home: str, base: str) -> int:
     else:
         parent = os.path.dirname(norm_state)
         leaf = os.path.basename(norm_state)
+        _require_trusted_chain(parent)
         anchor = os.path.realpath(parent)
         steps = [(leaf, False), ("recursion", False), ("observe", True)]
 
@@ -566,6 +587,9 @@ def _open_pinned_dir(state_home: str, *, home: str, base: str) -> int:
                 except FileExistsError:
                     created = False
                 nxt = os.open(part, dir_flags, dir_fd=cur)
+            if os.fstat(nxt).st_uid != _POSIX_GETEUID():
+                os.close(nxt)
+                raise PermissionError(errno.EPERM, "not this user's folder", part)
             try:
                 if created or tighten:
                     os.fchmod(nxt, 0o700)
@@ -669,8 +693,9 @@ def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
         rel = os.path.relpath(norm_path, norm_base)
         parts = [] if rel == "." else [part for part in rel.split(os.sep) if part]
     else:
-        current = os.sep
-        parts = [part for part in norm_path.split(os.sep) if part]
+        drive, rest = os.path.splitdrive(norm_path)
+        current = drive + os.sep
+        parts = [part for part in rest.split(os.sep) if part]
     for part in parts:
         current = os.path.join(current, part)
         if os.path.islink(current):
@@ -691,8 +716,22 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
     return stat.S_ISLNK(info.st_mode)
 
 
-_NT_SHARE_RETRIES = 25
+_NT_SHARE_RETRIES = 30
 _NT_SHARE_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_NT_SHARE_FIRST_SLEEP = 0.002
+_NT_SHARE_MAX_SLEEP = 0.06
+_NT_SHARE_JITTER = 0.25
+_NT_SHARE_DEADLINE = 2.0
+
+
+def _nt_share_delay(attempt: int) -> float:
+    """Sleep after failed attempt ``attempt`` (0 based): doubling from 2 ms, capped, plus up to 25% jitter.
+
+    Without jitter the 29 sleeps of a full run add up to 1.502 s; with the most jitter, 1.8775 s.
+    """
+
+    base = min(_NT_SHARE_FIRST_SLEEP * 2**attempt, _NT_SHARE_MAX_SLEEP)
+    return base * (1.0 + _NT_SHARE_JITTER * random.random())
 
 
 def _retry_nt_sharing(action, *, before=None):
@@ -700,7 +739,9 @@ def _retry_nt_sharing(action, *, before=None):
 
     NTFS refuses a replace, chmod or open of a file another handle has open with
     ``PermissionError`` and winerror 5 or 32. Only that error is retried, only when
-    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts. On Windows ``before``
+    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts, sleeping
+    ``_nt_share_delay`` between them, and never sleeping past ``_NT_SHARE_DEADLINE``
+    seconds (``time.monotonic``) from the first attempt. On Windows ``before``
     runs ahead of every attempt, so a symlink put in place meanwhile is refused, never
     followed. Any other error is raised on the first attempt. Elsewhere ``action`` runs
     once, with no check added, no retry and no sleep.
@@ -708,6 +749,7 @@ def _retry_nt_sharing(action, *, before=None):
 
     if os.name != "nt":
         return action()
+    deadline = time.monotonic() + _NT_SHARE_DEADLINE
     attempt = 0
     while True:
         if before is not None:
@@ -720,7 +762,10 @@ def _retry_nt_sharing(action, *, before=None):
                 or attempt + 1 >= _NT_SHARE_RETRIES
             ):
                 raise
-        time.sleep(min(0.002 * (attempt + 1), 0.02))
+            delay = _nt_share_delay(attempt)
+            if time.monotonic() + delay > deadline:
+                raise
+        time.sleep(delay)
         attempt += 1
 
 
@@ -850,7 +895,7 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
         else:
             os.replace(tmp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
             os.fsync(dir_fd)
-    except OSError:
+    except BaseException:
         _unlink_regular(tmp_ref, dir_fd=dir_fd)
         raise
     if dir_fd is None and not os.path.islink(path):

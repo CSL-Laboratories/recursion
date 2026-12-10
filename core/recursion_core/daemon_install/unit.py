@@ -89,6 +89,12 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
     if state_home is None:
         shown, environment = f"%h/{STATE_HOME}", f"XDG_STATE_HOME=%h/{STATE_HOME}"
     elif type(state_home) is str and os.path.isabs(state_home):
+        if "\0" in state_home:
+            raise InstallRefused("state_home_invalid", "the unit's state folder holds a NUL character")
+        try:
+            state_home.encode("utf-8")
+        except UnicodeEncodeError:
+            raise InstallRefused("state_home_invalid", "the unit's state folder cannot be written as UTF-8") from None
         shown = _systemd_escaped(state_home)
         environment = f'"XDG_STATE_HOME={shown}"'
     else:

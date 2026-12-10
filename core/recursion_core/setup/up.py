@@ -14,6 +14,7 @@ fresh user is not decided here, so the address is the URL only.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -106,13 +107,20 @@ def blocking_fails(report):
     return failed
 
 
+def _systemctl_env() -> dict:
+    """The environment with PATH holding only absolute entries: an empty or relative one names the current folder."""
+    path = os.environ.get("PATH", os.defpath)
+    return {**os.environ, "PATH": os.pathsep.join(e for e in path.split(os.pathsep) if e and os.path.isabs(e))}
+
+
 def run_systemctl(args) -> int:
     """Run ``systemctl`` with one of the two lists ``up`` uses. Any other list is refused."""
 
     argv = tuple(args)
     if argv not in _COMMANDS:
         raise ValueError("up runs only daemon-reload and enable --now")
-    done = subprocess.run(["systemctl", *argv], check=False, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(["systemctl", *argv], check=False, capture_output=True, text=True, timeout=60,
+                          env=_systemctl_env())
     return int(done.returncode)
 
 

@@ -70,6 +70,7 @@ app-server daemon mode is ever used, its config must hold ``updater.autoUpdateEn
 from __future__ import annotations
 
 import json
+import math
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
@@ -164,7 +165,8 @@ class CodexAdapter(RouteAdapter):
             if limit is not None:
                 return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="limit before turn")
             thread = rpc.call("thread/start", {"model": model})
-            thread_id = thread.get("thread", {}).get("id") if isinstance(thread, dict) else None
+            thread_info = thread.get("thread") if isinstance(thread, dict) else None
+            thread_id = thread_info.get("id") if isinstance(thread_info, dict) else None
             if not isinstance(thread_id, str):
                 raise _Protocol("thread/start returned no thread id")
             rpc.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": request["prompt"]}]})
@@ -224,7 +226,9 @@ class _Rpc:
             msg = self._next()
             if msg.get("method") == "turn/completed":
                 self.end_usage()
-                turn = (msg.get("params") or {}).get("turn") or {}
+                params = msg.get("params")
+                turn = params.get("turn") if isinstance(params, dict) else None
+                turn = turn if isinstance(turn, dict) else {}
                 if turn.get("status") == "completed":
                     return c.result(rid, None, text="".join(self.text), events=self.events)
                 error = turn.get("error") if isinstance(turn.get("error"), dict) else {}
@@ -238,7 +242,8 @@ class _Rpc:
         return msg
 
     def _notification(self, msg: dict) -> None:
-        method, params = msg.get("method"), msg.get("params") or {}
+        method, params = msg.get("method"), msg.get("params")
+        params = params if isinstance(params, dict) else {}
         if "id" in msg and isinstance(method, str):  # a server request (e.g. an approval): not supported here
             self.process.send(json.dumps({"id": msg["id"], "error": {"code": -32601, "message": "unsupported"}}))
             self.events.append(c.event("server_request_refused", "codex.jsonrpc", {"method": method}))
@@ -249,7 +254,8 @@ class _Rpc:
             self.usage_seen = True
             self.events.append(token_usage_event(params, self.connection_id, self.model))
         elif method == "item/completed":
-            item = params.get("item") or {}
+            item = params.get("item")
+            item = item if isinstance(item, dict) else {}
             if item.get("type") == "agentMessage" and isinstance(item.get("text"), str):
                 self.text.append(item["text"])  # model payload: kept as the answer, never classified
 
@@ -266,7 +272,8 @@ def _exhausted(snapshot: object, source: str, events: list, translate) -> dict |
     hit = [w for w in windows.values() if isinstance(w.get("usedPercent"), (int, float)) and w["usedPercent"] >= 100]
     if not hit:
         return None
-    resets = [w["resetsAt"] for w in hit if isinstance(w.get("resetsAt"), (int, float))]
+    resets = [w["resetsAt"] for w in hit
+              if type(w.get("resetsAt")) in (int, float) and math.isfinite(w["resetsAt"])]
     reset_at = translate(max(resets)) if resets else None
     if isinstance(limit_id, str) and limit_id and limit_id != DEFAULT_LIMIT_ID:
         return c.limit_signal("model", source, model=limit_id, reset_at=reset_at)

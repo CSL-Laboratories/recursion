@@ -531,8 +531,11 @@ class EventStore:
             os.close(folder)
 
     def _open(self) -> None:
-        conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=0)
+        # A bounded busy wait, as the plugin-security stores use: another connection holding the write lock
+        # for a moment makes BEGIN IMMEDIATE wait for it instead of failing at once with 'database is locked'.
+        conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=30.0)
         try:
+            conn.execute('PRAGMA busy_timeout=30000')    # the same wait, said in SQL too; it changes nothing on disk
             # First, read only: a file that is not this store is refused before anything in it is changed (its
             # journal mode included).
             try:

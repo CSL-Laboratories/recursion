@@ -443,10 +443,18 @@ def _cleaned(nodes: list[ast.AST], nested: list[ast.AST], params: set[str]) -> f
     """The names of one function that hold only shown forms (CSL-969): an address word bound in the function, only
     by ``=``, an annotated ``=`` or ``:=`` to one name, each value ``_sanitized``; never a parameter, and bound no
     other way (a loop, ``with``, ``+=``, an import, ``except``, ``global``, ``nonlocal``, a match capture, a def, a
-    lambda parameter or a walrus inside a lambda body). The scan does not follow the flow of statements, so a
-    parameter given a shown form (``url = shown_address(url)``) is still raw."""
+    lambda parameter or a walrus inside a lambda body), and never named ``nonlocal`` in a nested scope. The scan
+    does not follow the flow of statements, so a parameter given a shown form (``url = shown_address(url)``) is
+    still raw."""
 
     barred = set(params) | {node.name for node in nested}
+    for node in nested:
+        # A function nested at any depth (a method of a nested class too) that names a local nonlocal can rebind
+        # it, and the nested scope is scanned on its own: that binding is never checked here, so the name is
+        # not clean. A nonlocal that reaches past this function bars a name it does not bind: no harm.
+        for inner in ast.walk(node):
+            if isinstance(inner, ast.Nonlocal):
+                barred.update(inner.names)
     lambda_walrus: set[int] = set()
     for node in nodes:
         if isinstance(node, ast.Lambda):

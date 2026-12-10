@@ -96,6 +96,99 @@ class CleanLocalTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertNotEqual(structure.scan_source(source, "x.py"), [], source)
 
+    def test_a_local_a_nested_scope_rewrites_through_nonlocal_is_still_seen(self) -> None:
+        # The nested scope is scanned on its own, so what it assigns through nonlocal is never checked as a
+        # binding of the enclosing function: the enclosing local cannot be proven to hold only shown forms.
+        rewritten = {
+            "a nested function": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    def g():\n"
+                "        nonlocal shown_url\n"
+                "        shown_url = url\n"
+                "    g()\n"
+                "    raise E(shown_url)\n"
+            ),
+            "a nested async function": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    async def g():\n"
+                "        nonlocal shown_url\n"
+                "        shown_url = url\n"
+                "    run(g())\n"
+                "    raise E(shown_url)\n"
+            ),
+            "two functions deep": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    def g():\n"
+                "        def h():\n"
+                "            nonlocal shown_url\n"
+                "            shown_url = url\n"
+                "        h()\n"
+                "    g()\n"
+                "    raise E(shown_url)\n"
+            ),
+            "a method of a nested class": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    class C:\n"
+                "        def m(self):\n"
+                "            nonlocal shown_url\n"
+                "            shown_url = url\n"
+                "    C().m()\n"
+                "    log.warning(f'at {shown_url}')\n"
+            ),
+            "a walrus after nonlocal": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    def g():\n"
+                "        nonlocal shown_url\n"
+                "        return (shown_url := url)\n"
+                "    g()\n"
+                "    print(shown_url)\n"
+            ),
+            "a clean local passed on": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    def g():\n"
+                "        nonlocal shown_url\n"
+                "        shown_url = url\n"
+                "    g()\n"
+                "    note_url = shown_url\n"
+                "    raise E(note_url)\n"
+            ),
+        }
+        for kind, source in rewritten.items():
+            with self.subTest(kind=kind):
+                self.assertNotEqual(structure.scan_source(source, "x.py"), [], source)
+
+    def test_a_nested_scope_that_leaves_the_local_alone_keeps_it_clean(self) -> None:
+        untouched = {
+            "nonlocal of another name": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    count = 0\n"
+                "    def g():\n"
+                "        nonlocal count\n"
+                "        count += 1\n"
+                "    g()\n"
+                "    raise E(shown_url)\n"
+            ),
+            "a nested local of the same name": (
+                "def f(url):\n"
+                "    shown_url = shown_address(url)\n"
+                "    def g(value):\n"
+                "        shown_url = value\n"
+                "        return len(shown_url)\n"
+                "    g(url)\n"
+                "    raise E(shown_url)\n"
+            ),
+        }
+        for kind, source in untouched.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(structure.scan_source(source, "x.py"), [], source)
+
 
 if __name__ == "__main__":
     unittest.main()

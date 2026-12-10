@@ -209,7 +209,7 @@ _CARRIED_ONLY_NAMES = frozenset({"CLAUDE_CODE_CLIENT_CERT"})
 _PERSPECTIVE = re.compile(r"^/(?:proc|dev/fd|dev/std(?:in|out|err))(?:/|$)")
 _PROXY_URL = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?P<userinfo>[^@/]*@)?"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?$"
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?\Z"
 )
 # A route base URL: http(s)://host[:port][/path]. No user name or password, no query, no fragment.
 _BASE_URL = re.compile(
@@ -713,6 +713,8 @@ def _build_nt_child_env(
     _nt_refuse_ambiguous(source)
     inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
     home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    # Windows names are one name in any case, so an override is held to the denied names in any case too.
+    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
     found: dict[str, object] = {}
     for name, value in source.items():
         canonical = inherited.get(name.casefold())
@@ -725,8 +727,7 @@ def _build_nt_child_env(
         _nt_refuse_ambiguous(overrides)
     for name, value in (overrides or {}).items():
         fold = name.casefold()
-        if (_DENIED.search(name) or name in _OVERRIDE_DENIED_NAMES or name in profile.scrub
-                or name in profile.passthrough or fold in ("home", "path") or fold in home_folds):
+        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
             raise EnvRefused(name, "override_denied")
         canonical = inherited.get(fold)
         if canonical is None:

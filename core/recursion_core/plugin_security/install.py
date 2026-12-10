@@ -633,15 +633,18 @@ def _confirmed(confirm, question: str) -> bool:
     return type(answer) is str and answer.strip() == "yes"
 
 
-def _command(config, *words: str) -> str:
+def _command(config, *words: str, state=None) -> str:
     """The command ``python -m recursion_core.plugin_security plugin <words>`` for the profile ``config``: with
-    ``--config`` and its absolute path, unless ``config`` is the default profile."""
-    from ._entrypoints import COMMAND, _config_dir  # the one rule for the default profile
+    ``--config`` and its absolute path unless ``config`` is the default profile, and ``--state`` and its absolute
+    path when a non-default ``state`` folder is given."""
+    from ._entrypoints import COMMAND, _config_dir, _state_dir  # the one rule for default profile folders
 
     line = " ".join([*COMMAND.split(), "plugin", *words])
-    if Path(config).absolute() == _config_dir(None).absolute():
-        return line
-    return f"{line} --config {_shown(config)}"
+    if Path(config).absolute() != _config_dir(None).absolute():
+        line = f"{line} --config {_shown(config)}"
+    if state is not None and Path(state).absolute() != _state_dir(None).absolute():
+        line = f"{line} --state {_shown(state)}"
+    return line
 
 
 def _next_pin(snapshot: Snapshot, manifest, trust_name: str, signer, reason: str, signature_text, confirm,
@@ -949,7 +952,7 @@ def _install_locked(config: Path, chosen, plugin_id: str, state, artifact: bytes
     if manifest.plugin_id in snapshot.pins and trust_name == "signed" and running is not None:
         asks = _asks_for_more(parse_manifest(running.manifest), manifest)
         if asks:
-            return _hold(config, chosen, manifest, asks, artifact)
+            return _hold(config, chosen, manifest, asks, artifact, state=state)
     pins = dict(snapshot.pins)
     pin = _next_pin(snapshot, manifest, trust_name, signer, reason, signature_text, confirm, config, grants)
     if pin is not None:
@@ -1143,7 +1146,7 @@ def _asks_for_more(running, release) -> list:
             for what in more]
 
 
-def _hold(config: Path, chosen, manifest, asks: list, artifact: bytes) -> dict:
+def _hold(config: Path, chosen, manifest, asks: list, artifact: bytes, state=None) -> dict:
     """Keep the checked files of a release that asks for more under ``plugin-quarantine/<id>/<version>/``.
 
     Nothing is installed and no generation is written. A release held before for this plugin is moved into a
@@ -1177,7 +1180,7 @@ def _hold(config: Path, chosen, manifest, asks: list, artifact: bytes) -> dict:
         _sync_dir(folder)
     step = (f"The release {version} of the plugin {plugin_id} was not installed: it is held at {held}, and the "
             f"running release stays live with its grant. To install it run: "
-            f"{_command(config, 'quarantine', 'accept', plugin_id)} (it asks a typed yes); to drop it run: "
+            f"{_command(config, 'quarantine', 'accept', plugin_id, state=state)} (it asks a typed yes); to drop it run: "
             f"{_command(config, 'quarantine', 'drop', plugin_id)}; to see what is held run: "
             f"{_command(config, 'quarantine', 'list')}")
     return _with_notes({"command": "install", "result": "quarantined", "plugin_id": plugin_id, "version": version,

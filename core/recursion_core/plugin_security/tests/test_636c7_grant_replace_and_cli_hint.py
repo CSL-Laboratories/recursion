@@ -141,6 +141,40 @@ class PrintedCommandTests(_PinCase):
         self.assertEqual(0, ran.returncode, ran.stderr)
         self.assertEqual({}, self.live_json()["pins"])
 
+    def test_the_command_builder_preserves_non_default_state_and_omits_default_state(self):
+        from recursion_core.plugin_security._entrypoints import _state_dir
+        from recursion_core.plugin_security.install import _command
+
+        with_state = _command(self.config, "quarantine", "accept", PLUGIN, state=self.state)
+        self.assertEqual([*MODULE, "plugin", "quarantine", "accept", PLUGIN,
+                          "--config", str(self.config.absolute()), "--state", str(self.state.absolute())],
+                         shlex.split(with_state))
+        default_state = _command(self.config, "quarantine", "accept", PLUGIN, state=_state_dir(None))
+        self.assertEqual([*MODULE, "plugin", "quarantine", "accept", PLUGIN,
+                          "--config", str(self.config.absolute())],
+                         shlex.split(default_state))
+
+    @needs_crypto
+    def test_a_printed_quarantine_accept_preserves_state_and_runs_as_printed(self):
+        from recursion_core.plugin_security.tests.test_plugin_install_quarantine import NEXT_SOURCE, _asking
+
+        signer = Key()
+        self.signed_install(signer)
+        self.release("more", key=signer, signature="real", source=NEXT_SOURCE,
+                     manifest=_asking(signer.public), version="1.1.0")
+        status, said, _out = self.main(self.install_argv())
+        self.assertEqual(0, status, said)
+        printed = shlex.split(said.split("To install it run: ", 1)[1].split(" (it asks", 1)[0])
+        self.assertEqual([*MODULE, "plugin", "quarantine", "accept", PLUGIN,
+                          "--config", str(self.config.absolute()), "--state", str(self.state.absolute())],
+                         printed)
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(CORE), os.environ.get("PYTHONPATH")))))
+        ran = subprocess.run([sys.executable, *printed[1:]], input="yes\n",
+                             capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(0, ran.returncode, ran.stderr)
+        self.assertNotIn("revocation_store_missing", ran.stderr)
+        self.assertEqual("1.1.0", self.live_json()["pins"][PLUGIN]["version"])
+
 
 if __name__ == "__main__":
     unittest.main()

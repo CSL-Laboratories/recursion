@@ -211,7 +211,7 @@ class ApprovalQueue:
         """Use this event store. Its tables are declared once per process (``register_tables``); a second
         queue on the same store in one process (a restart in a test) passes ``declare_tables=False``."""
         if declare_tables:
-            store.register_tables(rows.LANE, rows.VERSION, rows.DDL)
+            rows.declare(store)  # its tables, then its indexes where the store keeps them (D46)
         self._store = store
         with _ATTACHED_LOCK:
             _ATTACHED.add(self)  # a write another writer on this store settles wakes this queue's waiters

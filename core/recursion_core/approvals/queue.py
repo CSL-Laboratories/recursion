@@ -712,6 +712,8 @@ class ApprovalQueue:
             return refusal
         if type(params) is not dict or params.get("surface") not in SURFACES:
             return {"code": "request_invalid", "detail": "surface"}
+        if type(params.get("approval_id")) is not str:
+            return {"code": "request_invalid", "detail": "approval_id"}
         held = rows.load(tx, params["approval_id"])
         if held is None:
             return {"code": "approval_unknown", "approval_id": params["approval_id"]}
@@ -727,10 +729,16 @@ class ApprovalQueue:
         refusal = model.principal_refusal(principal)
         if refusal is not None:
             return refusal
+        if type(params) is not dict or type(params.get("approval_id")) is not str:
+            return {"code": "request_invalid", "detail": "approval_id"}
         held = rows.load(tx, params["approval_id"])
         if held is None:
             return {"code": "approval_unknown", "approval_id": params["approval_id"]}
         changed, answer = model.answer_prompt(held, principal, params, self.now())
+        if (held["state"] == "pending" and changed["state"] == "approved"
+                and changed.get("source") == "plugin_effect" and rows.vetoed(tx, changed["digest"])):
+            # A refusal of the same intent is final (plugin_security/approval.py, CSL-743): nothing is written.
+            return {"code": "conflict", "detail": "approval_vetoed", "approval_id": changed["approval_id"]}
         if changed["state"] != held["state"]:
             rows.save(tx, changed, answered=True)
             binding = rows.binding_of(tx, changed["approval_id"])

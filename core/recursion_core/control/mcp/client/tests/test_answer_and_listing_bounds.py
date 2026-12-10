@@ -377,5 +377,68 @@ class Relisting(unittest.TestCase):
         self.assertEqual([LIST_CUT_TIME], [r["reason"] for r in records if r["record"] == TOOL_LIST_CUT])
 
 
+class CutOffWithNoCallerToWake(unittest.TestCase):
+    """A third breach from a listing or a dropped answer stretch has no caller to wake: the session ends before any
+    record of that breach is handed to ``on_record``, so an ``on_record`` that does not return (a slow log or store)
+    never holds the cut-off server's session open."""
+
+    def _held_client(self, code: str, nth: int):
+        seen: list = []  # (record, the session's ending as that record is handed over)
+        entered, release = threading.Event(), threading.Event()
+        box: dict = {}
+
+        def on_record(record):
+            seen.append((record.get("record"), box["client"].ending))
+            if record.get("record") == code and sum(1 for name, _ending in seen if name == code) == nth:
+                entered.set()
+                release.wait(HANG_GUARD_S)  # a log or store that does not return
+
+        client, stub = make_client(self, on_record=on_record)
+        self.addCleanup(release.set)  # runs first: no held thread outlives the test
+        box["client"] = client
+        return client, stub, seen, entered, release
+
+    def test_a_third_listing_cut_ends_the_session_before_on_record_is_handed_its_record(self):
+        client, stub, seen, entered, release = self._held_client(TOOL_LIST_CUT, 3)
+        open_session(self, client, stub)
+        with mock.patch.object(session, "MAX_LIST_PAGES", 2):
+            _Pages(self, stub, _empty_page)
+            for listing in range(2):
+                tools = InThread(lambda: client.list_tools(deadline_s=2.5)).get()
+                self.assertEqual((TOOL_LIST_CUT, LIST_CUT_PAGES), (tools.cut, tools.reason))
+                self.assertIsNone(client.ending, f"listing {listing + 1}: one breach more, not three")
+            third = InThread(lambda: client.list_tools(deadline_s=2.5))
+            self.assertTrue(entered.wait(HANG_GUARD_S), "the third cut's record is handed to on_record")
+            self.assertEqual(SERVER_CUT_OFF, client.ending, "on_record holds the third cut's record: already ended")
+            self.assertFalse(third.finished(SHORT), "on_record still holds the listing's caller")
+            release.set()
+            self.assertEqual(LIST_CUT_PAGES, third.get().reason)
+        self.assertEqual([(TOOL_LIST_CUT, None), (TOOL_LIST_CUT, None), (TOOL_LIST_CUT, SERVER_CUT_OFF),
+                          (SERVER_CUT_OFF, SERVER_CUT_OFF)],
+                         [entry for entry in seen if entry[0] in (TOOL_LIST_CUT, SERVER_CUT_OFF)])
+
+    def test_a_third_breach_with_no_caller_fails_a_waiting_call_before_its_records(self):
+        client, stub, seen, entered, release = self._held_client(ANSWERS_DROPPED, 3)
+        open_session(self, client, stub)
+        detail = {"pending_bytes": 1, "limit_bytes": MAX_UNSENT_ANSWER_BYTES}
+        for _stretch in range(2):
+            client._breach(ANSWERS_DROPPED, detail)
+            self.assertIsNone(client.ending)
+        waiting = InThread(lambda: client.call_tool("waiting", deadline_s=HANG_GUARD_S))
+        stub.expect(self, "tools/call")  # sent and never answered
+        third = InThread(lambda: client._breach(ANSWERS_DROPPED, detail))
+        self.assertTrue(entered.wait(HANG_GUARD_S), "the third stretch's record is handed to on_record")
+        self.assertEqual(SERVER_CUT_OFF, client.ending, "on_record holds the third stretch's record: already ended")
+        with self.assertRaises(McpClientError) as caught:
+            waiting.get(timeout=SHORT * 5)
+        self.assertEqual(SERVER_CUT_OFF, caught.exception.code, "the waiting call is told while on_record holds")
+        self.assertFalse(third.finished(SHORT), "on_record still holds the record")
+        release.set()
+        third.get()
+        self.assertEqual([(ANSWERS_DROPPED, None), (ANSWERS_DROPPED, None), (ANSWERS_DROPPED, SERVER_CUT_OFF),
+                          (SERVER_CUT_OFF, SERVER_CUT_OFF)],
+                         [entry for entry in seen if entry[0] in (ANSWERS_DROPPED, SERVER_CUT_OFF)])
+
+
 if __name__ == "__main__":
     unittest.main()

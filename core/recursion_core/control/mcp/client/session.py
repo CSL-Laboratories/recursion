@@ -102,7 +102,8 @@ receives and a record ``{"record": <code>, ...}`` handed to ``on_record``; it to
   stretch of dropped answers count as one breach. A cut result and a list cut at ``MAX_TOOLS`` are marked
   and recorded and do not count. A breach older than ``BREACH_WINDOW_S`` (10 min) no longer counts; at
   ``MAX_BREACHES`` (3) within that window in this session the server is cut off: the breaching call still
-  gets its own typed result, then the session ends ``SERVER_CUT_OFF``. The client keeps the times of at most
+  gets its own typed result, and the session ends ``SERVER_CUT_OFF`` before any record of that breach is
+  handed to ``on_record`` (a slow ``on_record`` never holds it open). The client keeps the times of at most
   ``MAX_BREACHES`` recent breaches. The count belongs to this client session; a new session starts it again.
 
 A server given up or cut off is left out by the session's own ending: the client shuts the server's input
@@ -430,9 +431,10 @@ class McpClient:
 
     def _breach(self, code: str, detail: dict, wake: Callable[[], Any] | None = None) -> None:
         """Record a limit that fired and count it; at ``MAX_BREACHES`` within ``BREACH_WINDOW_S`` in this session
-        the server is cut off. Only the times of the newest ``MAX_BREACHES`` breaches are kept. ``wake``, when
-        given, wakes the breaching caller once the breach is counted (and a cut-off has ended the session) and
-        before any record is handed over, so a slow ``on_record`` never holds that caller."""
+        the server is cut off. Only the times of the newest ``MAX_BREACHES`` breaches are kept. A cut-off ends the
+        session first, with or without ``wake``, so a slow ``on_record`` never holds a cut-off session open.
+        ``wake``, when given, wakes the breaching caller once the breach is counted (and a cut-off has ended the
+        session) and before any record is handed over, so a slow ``on_record`` never holds that caller."""
 
         with self._cond:
             counted = self.ending is None
@@ -445,14 +447,14 @@ class McpClient:
                 while len(times) > MAX_BREACHES:
                     times.popleft()
             breaches = len(self._breach_times)
+        cut_off = counted and breaches >= MAX_BREACHES
+        if cut_off:  # before any callback: a listing or a dropped answer stretch has no caller to wake
+            self._end(SERVER_CUT_OFF)
         if wake is not None:
-            if counted and breaches >= MAX_BREACHES:
-                self._end(SERVER_CUT_OFF)
             wake()
         self._callback(self._on_record, {"record": code, **detail})
-        if counted and breaches >= MAX_BREACHES:
+        if cut_off:
             self._callback(self._on_record, {"record": SERVER_CUT_OFF, "breaches": breaches})
-            self._end(SERVER_CUT_OFF)
 
     # -- tools -------------------------------------------------------------------------------------------
     @property

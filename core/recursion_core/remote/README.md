@@ -129,8 +129,11 @@ the caller.
 
 Caps on the forwarded stream, each a setting on the same command line: `--max-frames N` frames in any
 `--window-s S` seconds (first values 300 and 60), `--max-frame-bytes N` (first value 1 MiB, the socket's
-own frame). `none` is no limit. A length over the frame cap is refused before its body is read.
-No frame the relay writes is above its own `--max-frame-bytes`, at any value: an answer of its own that
+own frame). `none` is no limit. A length over the frame cap is refused before its body is read, and the
+relay never reads a frame longer than the socket's own frame, whatever the setting (the socket could not
+carry it). No frame the relay writes is above its own `--max-frame-bytes`, at any value, but one: the
+answer to `relay_hello` that carries no id is written whole even where it is longer than the setting, so
+a small setting never refuses the handshake that every session starts with. An answer of its own that
 does not fit is written without the request's id (`;id_left_out`), then without its named fields, then
 with only its code, layer and delivered word, so that the delivered word always reaches the client.
 The least value is `RELAY_LEAST_FRAME_BYTES`, the bytes of the relay's longest code written that way (a
@@ -146,8 +149,9 @@ on the daemon's machine, owner-only, in `relay/` under the daemon's state folder
 Over a cap the frame is refused (`rate_limited`, or `bad_frame` for its size), not delivered. Every
 refusal of the rights and the caps is written to the record on the daemon's machine,
 `relay/refusals.jsonl` in the same folder: one JSON line each (what was refused and why, the key, its
-device and label, the client address, the time), newest last, at most `--record-max N` lines kept
-(first value 1000; older lines go first; `none` keeps every line; `0` keeps none). One line is also
+device and label, the client address, the time), newest last, at most `--record-max N` lines of each key
+kept (first value 1000; that key's older lines go first, and another key's lines are never trimmed by it;
+`none` keeps every line; `0` keeps none). One line is also
 written on stderr, which sshd hands to the client that was refused.
 
 Not yet: the relay still connects to the socket as the owner's uid. Until the daemon checks a paired

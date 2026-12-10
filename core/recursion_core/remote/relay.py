@@ -39,9 +39,9 @@ What it checks:
   on the command line) is no limit, a value a person may set; a frame above the socket's own frame size
   still cannot be read by the socket, and a length over the cap is refused before its body is read.
 * THE RECORD: every refusal the rights and the caps make is written to the record on the daemon's
-  machine (``relay/refusals.jsonl`` under the daemon's state folder), at most ``record_max`` lines kept,
-  newest last, and is also told to ``record`` (``main`` writes it on stderr, which sshd hands to the
-  client, never on stdout).
+  machine (``relay/refusals.jsonl`` under the daemon's state folder), at most ``record_max`` lines of each
+  key kept (a key trims only its own lines), newest last, and is also told to ``record`` (``main`` writes
+  it on stderr, which sshd hands to the client, never on stdout).
 * The key's window and the record are kept under POSIX file locks. On a host without them the start is
   refused by the control transport's own check (``PlatformNotSupported``, ``platform_unsupported``), for
   every setting, before the relay's folder is reached. The store refuses there on its own as well
@@ -91,6 +91,7 @@ from recursion_core.control_transport.errors import (FrameError, InsecureSocketP
                                                      TransportRefused)
 from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, encode_frame
 from recursion_core.control_transport.unix import UnixControlClient, refuse_remote_bind, require_unix_transport
+from recursion_core.shown_address import shown_address
 
 from .codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER, RELAY_OP_PREFIX,
                     RELAY_VERSION, UNAVAILABLE, Message, RefusedFrame, ascii_text, copyable_id, daemon_reply, fitted,
@@ -172,6 +173,21 @@ def _client_address(environ: Mapping[str, str]) -> str | None:
         return None
 
 
+def _shown_client(ip: str | None) -> str | None:
+    """The client address in the one shown form of an address (``shown_address``), for the hello and the record.
+
+    sshd's client ip, already read by ``ipaddress``, is framed as a host (``//ip``, an IPv6 one in brackets) and
+    shown; the host it shows is kept, so an ip reads as itself, and anything else reads as the words that say
+    it is not shown."""
+    if ip is None:
+        return None
+    shown = shown_address(f"//[{ip}]" if ":" in ip else f"//{ip}")
+    if not shown.startswith("//"):
+        return shown
+    host = shown[2:]
+    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+
 def _positive_number(value: object, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         raise ValueError(f"{name} must be a positive number")
@@ -217,7 +233,7 @@ class Relay:
     are the caps (``None`` is no limit); ``cap_scope`` says whether the window holds per key (shared by
     every session of the key) or per session; ``clock`` is the window's monotonic clock. Every refusal
     the caps and the rights make is written to the record on the daemon's machine, at most
-    ``record_max`` lines (``None``: no limit; ``0``: none), and told to ``record(event)`` (a dict; it may
+    ``record_max`` lines of this key (``None``: no limit; ``0``: none), and told to ``record(event)`` (a dict; it may
     not raise into the relay). ``state_dir`` is the daemon's state folder (default:
     ``control.client.state_directory(environ)``).
     """
@@ -280,6 +296,9 @@ class Relay:
         self.max_frame_bytes = max_frame_bytes
         # None is no limit of the relay's own: the socket's frame (a protocol figure) is still the most it reads.
         self._max_frame_bytes = MAX_FRAME_BYTES if max_frame_bytes is None else max_frame_bytes
+        # What serve reads of one frame: never more than the socket's own frame, whatever the setting, since the
+        # socket could not carry a longer one; a longer length is refused before its body is read.
+        self._read_bytes = min(self._max_frame_bytes, MAX_FRAME_BYTES)
         self.window_s = float(window_s)
         self._clock, self._record = clock, record
         self._window_lock = threading.Lock()
@@ -295,7 +314,11 @@ class Relay:
             if self.cap_scope == "key" and self.max_frames is not None:
                 self._key_window = KeyWindow(self.state_folder, self.key)
             if self.record_max != 0:
-                self._refusal_record = RefusalRecord(self.state_folder, self.record_max)
+                self._refusal_record = RefusalRecord(self.state_folder, self.record_max, key=self.key)
+        # The relay's own answer to the handshake, with no id, always fits the frame it is written in: a size
+        # setting below it would refuse every session before its first request (the hello stays bounded: a
+        # label, an address, the rights and the caps).
+        self._hello_bytes = len(encode_frame(self.hello())) - HEADER.size
 
     def grant(self) -> dict:
         """What this key reaches, for status: the device, its rights and the caps (``None`` is no limit)."""
@@ -307,7 +330,8 @@ class Relay:
         if self._refusal_record is not None:
             try:
                 self._refusal_record.add({**event, "at": time.time(), "key": self.key, "device": self.device_id,
-                                          "key_label": self.key_label, "client_address": self.client_address})
+                                          "key_label": self.key_label,
+                                          "client_address": _shown_client(self.client_address)})
             except Exception:  # noqa: BLE001 - a record that fails never changes an answer
                 pass
         if self._record is None:
@@ -344,7 +368,7 @@ class Relay:
                 "version": RELAY_VERSION,
                 "transport": self.transport,
                 "key_label": self.key_label,
-                "client_address": self.client_address,
+                "client_address": _shown_client(self.client_address),
             },
             "grant": self.grant(),
         }
@@ -437,7 +461,7 @@ class Relay:
         """Relay frames until stdin ends (``EXIT_OK``) or the stream breaks (``EXIT_STREAM``)."""
         while True:
             try:
-                request = read_message(stdin, max_bytes=self._max_frame_bytes)
+                request = read_message(stdin, max_bytes=self._read_bytes)
             except FrameError as exc:
                 # A frame that cannot be read leaves no trustworthy boundary for the next: answer once, end.
                 if str(exc) == "frame_too_large":
@@ -449,8 +473,11 @@ class Relay:
             if request is None:
                 return EXIT_OK
             reply, delivered = self._handle(request)
+            limit = self._max_frame_bytes
+            if reply.get("ok") is True and reply.get("op") == HELLO_OP:
+                limit = max(limit, self._hello_bytes)  # the handshake is never refused for the relay's own words
             try:
-                write_message(stdout, reply, max_bytes=self._max_frame_bytes)
+                write_message(stdout, reply, max_bytes=limit)
             except (FrameError, ValueError) as exc:
                 if not self._write_quietly(stdout, self._unframed(reply, request, delivered, exc)):
                     return EXIT_STREAM

@@ -267,14 +267,26 @@ def _kill(proc: Any) -> None:
 
 
 def _same_id(got: object, sent: object) -> bool:
-    """Whether a reply's id is the request's: of the same type and equal at every level (JSON values)."""
-    if type(got) is not type(sent):
-        return False
-    if isinstance(sent, dict):
-        return got.keys() == sent.keys() and all(_same_id(got[key], sent[key]) for key in sent)
-    if isinstance(sent, list):
-        return len(got) == len(sent) and all(_same_id(a, b) for a, b in zip(got, sent))
-    return got == sent
+    """Whether a reply's id is the request's: of the same type and equal at every level (JSON values).
+
+    Walked with a list of pairs, not by recursion, so an id nested as deep as JSON allows is compared and
+    never raises ``RecursionError``."""
+    pairs = [(got, sent)]
+    while pairs:
+        got, sent = pairs.pop()
+        if type(got) is not type(sent):
+            return False
+        if isinstance(sent, dict):
+            if got.keys() != sent.keys():
+                return False
+            pairs.extend((got[key], sent[key]) for key in sent)
+        elif isinstance(sent, list):
+            if len(got) != len(sent):
+                return False
+            pairs.extend(zip(got, sent))
+        elif got != sent:
+            return False
+    return True
 
 
 def _positive(value: object, name: str) -> float:

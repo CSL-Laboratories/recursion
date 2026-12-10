@@ -162,11 +162,16 @@ class KeyWindow:
 
 
 class RefusalRecord:
-    """The record of refusals on the daemon's machine, at most ``max_entries`` lines (``None``: no limit)."""
+    """The record of refusals on the daemon's machine, at most ``max_entries`` lines (``None``: no limit).
 
-    def __init__(self, folder: str, max_entries: int | None) -> None:
+    With ``key`` given, the limit is that key's: only its own lines (``"key"`` of the line) are counted and
+    trimmed, so a key set to keep fewer lines never deletes the lines of another key. With no key, every
+    line counts."""
+
+    def __init__(self, folder: str, max_entries: int | None, *, key: str | None = None) -> None:
         self.path = os.path.join(folder, RECORD_FILE)
         self.max_entries = max_entries
+        self.key = key
 
     def add(self, event: dict) -> None:
         if self.max_entries == 0:
@@ -179,11 +184,22 @@ class RefusalRecord:
                 return
             lines = _read_all(fd).splitlines(keepends=True)
             lines.append(line)
-            if len(lines) > self.max_entries:
-                _replace(fd, b"".join(lines[-self.max_entries:]))
+            own = [n for n, kept in enumerate(lines) if self.key is None or _key_of(kept) == self.key]
+            if len(own) > self.max_entries:
+                dropped = set(own[:len(own) - self.max_entries])
+                _replace(fd, b"".join(kept for n, kept in enumerate(lines) if n not in dropped))
             else:
                 os.lseek(fd, 0, os.SEEK_END)
                 _write_at_end(fd, line)
+
+
+def _key_of(line: bytes) -> object:
+    """The ``key`` a line of the record names; ``None`` for a line that is not a JSON object."""
+    try:
+        entry = json.loads(line)
+    except ValueError:
+        return None
+    return entry.get("key") if isinstance(entry, dict) else None
 
 
 def _write_at_end(fd: int, data: bytes) -> None:

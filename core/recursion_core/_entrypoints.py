@@ -8,6 +8,7 @@
                                                 print a proposed config and write nothing
     recursiond up                               start the user unit and print the GUI address
     recursiond serve [daemon options]           run the daemon in the foreground
+    recursiond tui [TUI options]                the terminal UI against the running daemon (options go to it)
     recursiond --version                        print the installed csl-recursion version
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
@@ -141,12 +142,16 @@ def main(argv=None) -> int:
         return _print_version()
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
         return _refuse("platform_unsupported", _platform_detail())
+    if argv[:1] == ["tui"]:  # like serve: everything after it is the TUI's own, untouched by this parser
+        return _tui(argv[1:])
     from recursion_core.control.commands import setup
 
     parser = _Parser(prog=PROG, description=_DESCRIPTION)
     commands = parser.add_subparsers(dest="command", metavar="command")
     setup.parser(commands)
     commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
+                        add_help=False)
+    commands.add_parser("tui", help="open the terminal UI against the running daemon; options after it go to the TUI",
                         add_help=False)
     handlers = {}
     for name, help_text, configure, handle in SUBCOMMANDS:
@@ -187,6 +192,12 @@ def serve(args) -> int:
     except OSError as exc:  # execv returns only by raising
         return _refuse("interpreter_unknown", f"{sys.executable} could not be started: {type(exc).__name__}: {exc}")
     return EXIT_REFUSED  # not reached: execv either replaces the process or raises
+
+
+def _tui(args) -> int:
+    import recursion_core.control.tui as tui_entry  # an ast.Import: the bootstrap's nested ImportFrom set is unchanged
+
+    return tui_entry.main(args)
 
 
 def _print_version() -> int:

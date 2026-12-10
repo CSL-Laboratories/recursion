@@ -184,5 +184,49 @@ class CutRefreshKeepsItsReason(unittest.TestCase):
         self.assertEqual((session.TOOL_LIST_CUT, session.LIST_CUT_PAGES), (client.tools.cut, client.tools.reason))
 
 
+
+class ExactMaxToolsPaginationStop(unittest.TestCase):
+    def test_exact_max_tools_with_next_cursor_stops_after_one_request_and_marks_cut(self):
+        records = Records()
+        client, stub = make_client(self, on_record=records)
+        open_session(self, client, stub)
+        listing = InThread(lambda: client.list_tools(deadline_s=2.0))
+        first = stub.expect(self, "tools/list")
+        stub.answer(first, {
+            "tools": [{"name": f"t{i}"} for i in range(session.MAX_TOOLS)],
+            "nextCursor": "page-2",
+        })
+        extra = None
+        try:
+            extra = stub.next(timeout=SHORT)
+        except queue.Empty:
+            pass
+        if extra is not None and extra.get("method") == "tools/list":
+            stub.answer(extra, {"tools": [{"name": "overflow"}]})
+        tools = listing.get()
+        self.assertIsNone(extra, f"sent an extra tools/list after reaching MAX_TOOLS: {extra}")
+        self.assertEqual(session.MAX_TOOLS, len(tools))
+        self.assertEqual(session.TOOL_LIST_CUT, tools.cut)
+        self.assertEqual(session.TOOL_LIST_CUT, client.tools.cut)
+        self.assertTrue(records.wait(session.TOOL_LIST_CUT))
+        self.assertEqual(
+            [{"record": session.TOOL_LIST_CUT, "limit": session.MAX_TOOLS, "listed": session.MAX_TOOLS}],
+            records.named(session.TOOL_LIST_CUT),
+        )
+
+    def test_exact_max_tools_without_next_cursor_stays_whole_and_uncut(self):
+        records = Records()
+        client, stub = make_client(self, on_record=records)
+        open_session(self, client, stub)
+        listing = InThread(client.list_tools)
+        first = stub.expect(self, "tools/list")
+        stub.answer(first, {"tools": [{"name": f"t{i}"} for i in range(session.MAX_TOOLS)]})
+        tools = listing.get()
+        self.assertEqual(session.MAX_TOOLS, len(tools))
+        self.assertIsNone(tools.cut)
+        self.assertIsNone(client.tools.cut)
+        self.assertEqual([], records.named(session.TOOL_LIST_CUT))
+
+
 if __name__ == "__main__":
     unittest.main()

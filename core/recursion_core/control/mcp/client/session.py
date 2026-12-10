@@ -505,6 +505,9 @@ class McpClient:
             digest = hashlib.sha256(cursor.encode("utf-8", "surrogatepass")).digest() if isinstance(cursor, str) else None
             if digest is None or digest in seen:
                 raise McpClientError(BAD_ANSWER, "tools/list: nextCursor is not a new string")
+            if len(tools) >= MAX_TOOLS:  # at the limit with another page announced; cut without asking for more
+                tools.cut = TOOL_LIST_CUT
+                break
             if pages >= MAX_LIST_PAGES:  # no further page is asked for
                 tools.reason = LIST_CUT_PAGES
                 break

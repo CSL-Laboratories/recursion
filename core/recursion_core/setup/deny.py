@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import os
 
-from recursion_core.daemon.engine_user import SIGNIN_STORES
-from recursion_core.subscription_routes.policy import ENGINE_STORE_ENTRIES
+# Both stand in setup.signin_stores, which imports nothing; daemon.engine_user and subscription_routes.policy
+# re-export the same objects. Read from there, a setup check imports neither the daemon nor the subscription routes.
+from recursion_core.setup.signin_stores import ENGINE_STORE_ENTRIES, SIGNIN_STORES
 
 # Claude Code's credential file is not a confirmed store_path. It is still denied.
 _CLAUDE_CREDENTIALS = ".claude/.credentials.json"

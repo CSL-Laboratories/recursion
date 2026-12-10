@@ -78,12 +78,12 @@ import weakref
 from recursion_core.gui.client import ACTIONS, READS
 from recursion_core.gui.panels import panel_registry
 from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth, CoreService, GilProbe, Grant,
-                                            PluginLoader, Refused, ReservedEffects, TrustStore,
-                                            create_revocation_store)
+                                            PluginLoader, Refused, ReservedEffects, TrustStore)
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
 from recursion_core.plugin_security.manifest import parse_manifest
 from recursion_core.plugin_security.signing import backend_available
+from recursion_core.plugin_security import stores
 
 from .breaker import STORE_DIR
 from .gui import _snapshot
@@ -1069,23 +1069,25 @@ class PluginHost:
         try:
             os.lstat(path)
         except FileNotFoundError:
-            # PermissionError is not this case: os.path.lexists hides it, and an
-            # unusable folder must still refuse as the operating system's error.
             if self._store_was_made(path):
-                # plugin install made this file before its first generation. A new empty file
-                # here would drop every key the missing file had revoked, and those plugins would load.
+                # A store existed here (a published generation or a store side file): a new empty file would
+                # drop every key it had revoked, and those plugins would load. PermissionError is not this
+                # case: it refuses as revocation_store_invalid.
+                log.error('revocation store %s is missing and a store existed; recursiond install creates it',
+                          path)
                 raise Refused('revocation_store_missing') from None
-            # No generation was ever published in this profile (install.json by hand, or none):
-            # the store is made empty, as before the installer existed.
+            # No store or generation was ever made in this profile (install.json by hand, or none): made
+            # atomically (temporary name, exclusive link, folder fsync), so a kill mid-create leaves no empty store.
             log.warning('revocation store %s was missing and plugin install never published here: created empty',
                         path)
-            create_revocation_store(str(path))
+            stores.create_revocation_store(str(path))
         return str(path)
 
     def _store_was_made(self, path):
-        """True when the profile shows a store existed: a published generation or a store leftover.
+        """True when the profile shows a store existed: a published generation or a store side file.
         A look that fails counts as True, so a missing store is refused rather than made empty."""
-        for marker in (self._config.parent / GENERATIONS_DIR, Path(str(path) + '-wal'), Path(str(path) + '-shm')):
+        for marker in (self._config.parent / GENERATIONS_DIR, Path(str(path) + '-wal'),
+                       Path(str(path) + '-shm'), Path(str(path) + '-journal')):
             try:
                 os.lstat(marker)
             except FileNotFoundError:

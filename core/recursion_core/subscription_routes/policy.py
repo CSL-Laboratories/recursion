@@ -74,6 +74,7 @@ try:
 except ImportError:  # Windows has no pwd; _check_home raises platform_unsupported instead
     pwd = None  # type: ignore[assignment]
 
+from recursion_core.setup.signin_stores import ENGINE_STORE_ENTRIES
 from recursion_core.subscription_routes.wrapper_pin import (
     AntigravityPin,
     WrapperInstall,
@@ -145,11 +146,8 @@ ENGINE_SELECTOR_ENV = (
 SAFE_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ", "TMPDIR")
 # Store entries under a home. Checked with lstat for presence only; never opened or read.
 CLAUDE_STORE_ENTRIES = (".claude", ".claude.json", ".config/claude")
-# Pi, Hermes and OpenCode state that can hold or point at a stored login. Pi's and Hermes's own auth files
-# are not named in the records, so their whole state dirs refuse: ~/.pi/agent (Pi frontier records),
-# ~/.hermes (Hermes frontier h2 records). OpenCode: ~/.local/share/opencode/auth.json (csl501 custody map)
-# and its config dir ~/.config/opencode. Hermes imports ~/.codex/auth.json (CSL-712 H3).
-ENGINE_STORE_ENTRIES = (".pi", ".hermes", ".local/share/opencode", ".config/opencode", ".codex/auth.json")
+# ENGINE_STORE_ENTRIES (imported above): Pi, Hermes and OpenCode state that can hold or point at a stored login. It
+# stands in setup.signin_stores, which imports nothing, so setup.deny reads it without the subscription routes.
 # Launch options a caller may not pass: each would replace the child env or widen the launch.
 _FORBIDDEN_LAUNCH = frozenset(
     {"env", "shell", "executable", "preexec_fn", "close_fds", "pass_fds", "user", "group", "extra_groups", "cwd_fd"}

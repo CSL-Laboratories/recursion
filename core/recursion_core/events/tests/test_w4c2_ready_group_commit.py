@@ -243,6 +243,176 @@ class GroupCommitTest(unittest.TestCase):
         self.assertEqual(store.commit_ready([stop_event(3), stop_event(4, 'run:other')]), (1, 1))
         self.assertEqual([event['payload']['i'] for event in store.events], [3, 4])
 
+    def test_a_nine_caller_log_burst_lets_an_arriving_stop_run_after_the_first_group(self) -> None:
+        store = self.store()
+        holder_done = threading.Event()
+        first_log_begun = threading.Event()
+        stop_waiting = threading.Event()
+        tx_log: list = []
+
+        class Recording:
+            def __init__(self, conn) -> None:
+                self._conn = conn
+                self._kinds: list = []
+
+            def execute(self, sql, *args):
+                if sql == 'BEGIN IMMEDIATE' and holder_done.is_set() and not first_log_begun.is_set():
+                    result = self._conn.execute(sql, *args)
+                    first_log_begun.set()
+                    stop_waiting.wait(BOUND_S)
+                    return result
+                if sql.startswith('INSERT INTO event_log') and args:
+                    text = args[0][2]
+                    self._kinds.append('stop' if '"kind":"stop"' in text else 'log')
+                elif sql == 'COMMIT':
+                    result = self._conn.execute(sql, *args)
+                    if self._kinds:
+                        tx_log.append((self._kinds[0], len(self._kinds)))
+                        self._kinds = []
+                    return result
+                return self._conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(self._conn, name)
+
+        class Gated:
+            """Lets the ninth queued LOG caller take the lock first so its own item sits in the second group."""
+            def __init__(self, lock) -> None:
+                self._lock = lock
+                self._changed = threading.Condition()
+                self.early_asked = 0
+                self.allow_early = threading.Event()
+                self.ninth_asking = threading.Event()
+                self.stop_asking = threading.Event()
+
+            def wait_early(self, count: int) -> bool:
+                with self._changed:
+                    return self._changed.wait_for(lambda: self.early_asked >= count, BOUND_S)
+
+            def acquire(self, *args, **kwargs):
+                name = threading.current_thread().name
+                if name.startswith('early-log-'):
+                    with self._changed:
+                        self.early_asked += 1
+                        self._changed.notify_all()
+                    self.allow_early.wait(BOUND_S)
+                elif name == 'ninth-log':
+                    self.ninth_asking.set()
+                elif name == 'arriving-stop':
+                    self.stop_asking.set()
+                return self._lock.acquire(*args, **kwargs)
+
+            def release(self):
+                self._lock.release()
+
+            def locked(self):
+                return self._lock.locked()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.release()
+                return False
+
+        store._conn = Recording(store._conn)
+        gated = Gated(store._lock)
+        store._lock = gated
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(stop_waiting.set)
+        self.addCleanup(gated.allow_early.set)
+
+        def holder():
+            with store.transaction():
+                entered.set()
+                release.wait(BOUND_S)
+                holder_done.set()
+
+        held = threading.Thread(target=holder, name='holder', daemon=True)
+        held.start()
+        self.assertTrue(entered.wait(BOUND_S))
+
+        results: dict = {}
+        errors: dict = {}
+
+        def log_caller(idx: int, name: str):
+            try:
+                ev = {'session_id': LOG, 'run_id': 'w4c2', 'turn_id': None, 'type': 'stop.requested',
+                      'source': 'core', 'trust': 'trusted', 'payload': {'kind': 'log', 'i': idx}}
+                results[name] = store.commit_ready([ev], priority='log')
+            except BaseException as exc:  # noqa: BLE001 - reported on test thread
+                errors[name] = exc
+
+        early_threads = []
+        for idx in range(D._GROUP_MAX):
+            name = f'early-log-{idx}'
+            t = threading.Thread(target=log_caller, args=(idx, name), name=name, daemon=True)
+            early_threads.append(t)
+            t.start()
+        self.assertTrue(gated.wait_early(D._GROUP_MAX))
+
+        ninth = threading.Thread(target=log_caller, args=(D._GROUP_MAX, 'ninth-log'), name='ninth-log', daemon=True)
+        ninth.start()
+        self.assertTrue(gated.ninth_asking.wait(BOUND_S))
+
+        def stop_caller():
+            try:
+                ev = {'session_id': LOG, 'run_id': 'w4c2', 'turn_id': None, 'type': 'stop.requested',
+                      'source': 'core', 'trust': 'trusted', 'payload': {'kind': 'stop', 'i': 99}}
+                results['arriving-stop'] = store.commit_ready([ev], priority='stop')
+            except BaseException as exc:  # noqa: BLE001 - reported on test thread
+                errors['arriving-stop'] = exc
+
+        release.set()
+        held.join(BOUND_S)
+        self.assertTrue(first_log_begun.wait(BOUND_S))
+        stop_thread = threading.Thread(target=stop_caller, name='arriving-stop', daemon=True)
+        stop_thread.start()
+        self.assertTrue(gated.stop_asking.wait(BOUND_S))
+        stop_waiting.set()
+        gated.allow_early.set()
+
+        for t in (*early_threads, ninth, stop_thread):
+            t.join(BOUND_S)
+            self.assertFalse(t.is_alive(), t.name)
+        self.assertEqual(errors, {})
+        self.assertEqual(len(results), D._GROUP_MAX + 2)
+        self.assertEqual(tx_log, [('log', D._GROUP_MAX), ('stop', 1), ('log', 1)])
+        self.assertEqual(store._waiting, [0, 0, 0])
+        self.assertFalse(store._lock.locked())
+
+    def test_an_interruption_right_after_group_begin_rolls_back_and_leaves_the_store_usable(self) -> None:
+        store = self.store()
+        real_conn = store._conn
+        armed = [True]
+
+        class InterruptAfterBegin:
+            def execute(self, sql, *args):
+                result = real_conn.execute(sql, *args)
+                if sql == 'BEGIN IMMEDIATE' and armed[0]:
+                    armed[0] = False
+                    raise KeyboardInterrupt('interrupt right after BEGIN')
+                return result
+
+            def __getattr__(self, name):
+                return getattr(real_conn, name)
+
+        store._conn = InterruptAfterBegin()
+        with self.assertRaises(KeyboardInterrupt):
+            store.commit_ready([stop_event(1)])
+        self.assertFalse(real_conn.in_transaction, 'open transaction left behind after BEGIN interruption')
+        self.assertEqual(store._open_count, 0)
+        self.assertFalse(store._lock.locked())
+        self.assertEqual(store._waiting, [0, 0, 0])
+        self.assertFalse(D.in_transaction())
+        self.assertEqual(store._ready[0], D.collections.deque())
+        # Next ready write and regular transaction both succeed without nested-transaction OperationalError.
+        self.assertEqual(store.commit_ready([stop_event(2)]), (1,))
+        with store.transaction() as tx:
+            self.assertEqual(tx.append(stop_event(3)), 2)
+
     def test_bad_input_is_refused_before_it_joins_a_group(self) -> None:
         store = D.FakeStore()
         self.addCleanup(store.close)

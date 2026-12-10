@@ -150,9 +150,14 @@ class UriTest(unittest.TestCase):
         with mock.patch.object(D.os, 'path', ntpath), mock.patch.object(D.os, 'sep', '\\'):
             self.assertEqual(D._reader_uri('C:\\Users\\a b\\events.sqlite3'),
                              'file:///C:/Users/a%20b/events.sqlite3?mode=ro')
+            self.assertEqual(D._reader_uri('C:\\Users\\a b\\e?#%-\u00e9.sqlite3'),
+                             'file:///C:/Users/a%20b/e%3F%23%25-%C3%A9.sqlite3?mode=ro')
 
     def test_sqlite_opens_the_quoted_uri_of_an_odd_folder(self) -> None:
-        folder = tempfile.mkdtemp(prefix='w4c2 uri ?#%-\u00e9')
+        # '?' is illegal in Windows NTFS folder names, so omit it on nt and still verify '?' quoting below.
+        prefix = 'w4c2 uri #%-\u00e9' if os.name == 'nt' else 'w4c2 uri ?#%-\u00e9'
+        folder = tempfile.mkdtemp(prefix=prefix)
+        self.assertIn('%3F', D._reader_uri(os.path.join(folder, 'q?.sqlite3')))
         self.addCleanup(shutil.rmtree, folder, True)
         path = os.path.join(folder, 'x.sqlite3')
         with sqlite3.connect(path) as conn:

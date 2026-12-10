@@ -891,37 +891,40 @@ class EventStore:
         with self._turns:
             queue.append(item)
         try:
-            self._admit(rank)
-        except BaseException:
-            self._withdraw(queue, item)
-            raise
-        try:
-            with self._guard:
-                refusal = None if item.done else ('store_closed' if self._closed else
-                                                  'store_failed' if self._failed is not None else None)
-                if refusal is None and not item.done:
-                    self._open_count += 1
-            if refusal is not None:
-                self._withdraw(queue, item)
-                raise StoreError(refusal)
-            if not item.done:
+            while True:
+                self._admit(rank)
+                done = False
                 try:
-                    while not item.done:
-                        with self._turns:
-                            group = [queue.popleft() for _ in range(min(_GROUP_MAX, len(queue)))]
-                        if not group:
-                            # Taken by a holder that was interrupted before it marked the outcome: the write may
-                            # or may not be in the log, and no one is left to say which.
-                            item.error, item.done = StoreError('ready_outcome_unknown'), True
-                            break
-                        self._commit_group(group)
-                finally:
                     with self._guard:
-                        self._open_count -= 1
-                    self._withdraw(queue, item)  # an interruption between groups leaves no stale write behind
-        finally:
-            self._lock.release()
-        self._publish()
+                        refusal = None if item.done else ('store_closed' if self._closed else
+                                                          'store_failed' if self._failed is not None else None)
+                        if refusal is None and not item.done:
+                            self._open_count += 1
+                    if refusal is not None:
+                        self._withdraw(queue, item)
+                        raise StoreError(refusal)
+                    if not item.done:
+                        try:
+                            with self._turns:
+                                group = [queue.popleft() for _ in range(min(_GROUP_MAX, len(queue)))]
+                            if not group:
+                                # Taken by a holder that was interrupted before it marked the outcome: the write may
+                                # or may not be in the log, and no one is left to say which.
+                                item.error, item.done = StoreError('ready_outcome_unknown'), True
+                            else:
+                                self._commit_group(group)
+                        finally:
+                            with self._guard:
+                                self._open_count -= 1
+                    done = item.done
+                finally:
+                    self._lock.release()
+                self._publish()
+                if done:
+                    break
+        except BaseException:
+            self._withdraw(queue, item)  # an interruption while waiting or between groups leaves no stale write
+            raise
         if item.error is not None:
             raise item.error
         return item.seqs
@@ -942,8 +945,10 @@ class EventStore:
             return
         _HELD.store = self
         try:
-            self._statement('BEGIN IMMEDIATE')
+            began = False
             try:
+                self._statement('BEGIN IMMEDIATE')
+                began = True
                 outcomes = []
                 for item in group:
                     seqs = []
@@ -961,7 +966,7 @@ class EventStore:
                         seqs.append(highest + 1)
                     outcomes.append(tuple(seqs))
             except BaseException:
-                self._rollback()
+                self._rollback(counted=began)
                 raise
             self._commit(tx)
         except BaseException as exc:

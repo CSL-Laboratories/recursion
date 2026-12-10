@@ -11,7 +11,7 @@ control API only sees these two interfaces, and tests fake them. A run record is
      "generation": <int>,
      "cgroup_marker": None | "<inode-like identity of that cgroup>",
      "members": [{"member_id", "pid"}],
-     "stop_attestation": None | {"proof": "empty", "cgroup", "cgroup_marker", "member_ids", "generation"}}
+     "stop_attestation": None | {"proof": "empty" | "removed", "cgroup", "cgroup_marker", "member_ids", "generation"}}
 
 ``start_key`` is stored with the record so start dedupe survives a daemon restart: a durable registry
 must persist it and answer ``find_start`` from what it persisted. A ``starting`` record is the launch
@@ -34,8 +34,12 @@ import threading
 from collections.abc import Callable
 from typing import Protocol
 
-# Answers from KillTree.confirm. Only EMPTY means the run's cgroup holds no process.
+# Answers from KillTree.confirm. EMPTY: the cgroup holds no process and this Stop did not remove
+# its directory. REMOVED: this Stop removed that directory after the empty walk. Only those two
+# attest a stop. POPULATED, TIMEOUT and UNKNOWN do not.
 EMPTY, POPULATED, TIMEOUT, UNKNOWN = "empty", "populated", "timeout", "unknown"
+REMOVED = "removed"
+ATTESTED_PROOFS = (EMPTY, REMOVED)
 
 
 class StaleGeneration(Exception):
@@ -47,10 +51,16 @@ class StaleGeneration(Exception):
 
 
 class StopUnattested(Exception):
-    """``stopped`` was written without proof that every current member is gone."""
+    """``stopped`` was written without proof that every current member is gone.
 
-    def __init__(self, run_id: str) -> None:
+    ``reason``, when the registry knows it, is the pending reason for that refusal:
+    ``member_alive``, ``cleanup_error:<type>`` for a process-table ``Exception``, or
+    ``cgroup_changed`` for an attestation mismatch. Callers that omit it leave ``None``.
+    """
+
+    def __init__(self, run_id: str, reason: str | None = None) -> None:
         self.run_id = run_id
+        self.reason = reason
         super().__init__(run_id)
 
 
@@ -147,12 +157,14 @@ class RunRegistry(Protocol):
 
 class KillTree(Protocol):
     """cgroup + pidfd cleanup. ``request_stop`` runs the #916 procedure (SIGINT to the run, drain, SIGKILL
-    whatever is left after the grace period, via ``cgroup.kill`` and pidfds); ``confirm`` reports whether
-    the run's cgroup is empty. Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
+    whatever is left after the grace period, via ``cgroup.kill`` and pidfds); ``confirm`` is not a
+    read-only check: it may end what is still in the run's cgroup before it answers (the daemon's
+    ``UnitKillTree`` does so through ``cgroup_clear``), with ``timeout_s`` as its deadline, and then
+    answers whether the cgroup is empty, or whether this Stop removed it. Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
 
     def request_stop(self, cgroup: str) -> None: ...
 
-    def confirm(self, cgroup: str, timeout_s: float) -> str: ...  # EMPTY | POPULATED | TIMEOUT | UNKNOWN
+    def confirm(self, cgroup: str, timeout_s: float) -> str: ...  # EMPTY | REMOVED | POPULATED | TIMEOUT | UNKNOWN
 
 
 class InMemoryRunRegistry:
@@ -175,6 +187,7 @@ class InMemoryRunRegistry:
         self.locks = OwnerLockTable()
         self._processes = processes
         self._marker = 0
+        self._member_refusal: str | None = None
         self.commit_gate: Callable[[dict], None] | None = None
         self._runs: dict[str, dict] = {}
         self._starts: dict[tuple[str, str], list[str]] = {}  # (tenant, client_key) -> run ids, first seen first
@@ -188,8 +201,10 @@ class InMemoryRunRegistry:
 
         A cgroup without a marker is given one. A stopped snapshot is rejected when its attestation
         names another cgroup, a generation newer than the record, or a membership that still lists
-        someone the proof does not cover or who is still alive. A proof older than the record, naming
-        members the row has already dropped, is kept.
+        someone the proof does not cover or who is still alive. A process-table ``Exception`` is not
+        proof a member is gone: that snapshot is refused with ``StopUnattested`` too, and the
+        exception does not leave ``__init__``. A proof older than the record, naming members the row
+        has already dropped, is kept.
         """
         rec.setdefault("generation", 1)
         rec.setdefault("members", [])
@@ -202,27 +217,32 @@ class InMemoryRunRegistry:
         if rec.get("state") != "stopped":
             return
         run_id = str(rec.get("run_id") or "")
-        if (not isinstance(attestation, dict) or attestation.get("proof") != "empty"
+        if (not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS
                 or attestation.get("cgroup") != rec.get("cgroup")):
-            raise StopUnattested(run_id)
+            raise StopUnattested(run_id, "cgroup_changed")
         marker = attestation.get("cgroup_marker")
         if marker is None:
             attestation["cgroup_marker"] = rec.get("cgroup_marker")
         elif marker != rec.get("cgroup_marker"):
-            raise StopUnattested(run_id)
+            raise StopUnattested(run_id, "cgroup_changed")
         proof_gen = attestation.get("generation")
         record_gen = rec.get("generation")
         if not isinstance(proof_gen, int) or not isinstance(record_gen, int) or proof_gen > record_gen:
-            raise StopUnattested(run_id)
+            raise StopUnattested(run_id, "cgroup_changed")
         member_ids = attestation.get("member_ids")
         if not isinstance(member_ids, list):
-            raise StopUnattested(run_id)
+            raise StopUnattested(run_id, "cgroup_changed")
         proved = set(member_ids)
+        checked: list[dict] = []
         for member in rec.get("members") or []:
-            # A member still on the row must be one the proof named, and must no longer be alive.
-            # A proof may name members the row has already dropped; that history stays valid.
-            if not isinstance(member, dict) or member.get("member_id") not in proved or self.process_alive(member.get("pid")):
-                raise StopUnattested(run_id)
+            # A member still on the row must be one the proof named. A proof may name members the
+            # row has already dropped; that history stays valid. Liveness goes through the same
+            # proof ``put`` uses, so a process-table Exception is a refusal, not an escape.
+            if not isinstance(member, dict) or member.get("member_id") not in proved:
+                raise StopUnattested(run_id, "cgroup_changed")
+            checked.append(member)
+        if not self._members_proved_gone(checked):
+            raise StopUnattested(run_id, self._member_refusal or "cgroup_changed")
 
     def process_alive(self, pid: int | None) -> bool:
         """True when ``pid`` is a member we cannot show is gone."""
@@ -276,13 +296,33 @@ class InMemoryRunRegistry:
         with self._lock:
             return [copy.deepcopy(self._runs[k]) for k in sorted(self._runs)]
 
+    def list_page(self, after: str | None, limit: int):
+        """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
+        API pages ``list()`` where it is absent.
+
+        ``(True, runs)``: copies of at most ``limit + 1`` runs after ``after`` (from the first when None), in
+        ``list()`` order; a run past ``limit`` tells the caller a next page exists. ``(False, [])`` when
+        ``after`` is not a stored run. None from a subclass, or an instance, that replaces ``list``: it reads
+        its runs its own way, so the caller pages that ``list()``.
+        """
+        if type(self).list is not InMemoryRunRegistry.list or "list" in vars(self):
+            return None
+        with self._lock:
+            if after is not None and after not in self._runs:
+                return False, []
+            keys = sorted(self._runs)
+            start = 0 if after is None else keys.index(after) + 1
+            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
+
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.
 
         An update that omits ``generation``, carries an older one, or would leave ``stopped``,
         raises ``StaleGeneration`` and leaves the stored record unchanged. A transition to
         ``stopped`` raises ``StopUnattested`` unless the attestation names this generation, the
-        cgroup path and its marker, and every current member is gone. Returns the stored copy.
+        cgroup path and its marker, and every current member is gone. An ``Exception`` from the
+        process table is not proof a member is gone, on ``put`` or when a stopped snapshot is
+        loaded. Returns the stored copy.
         """
         if self.commit_gate is None:
             with self._lock:
@@ -403,15 +443,15 @@ class InMemoryRunRegistry:
         stored.pop("generation", None)
         if current is not None and current.get("state") == "stopped":
             if stored.get("cgroup") != current.get("cgroup"):
-                raise StopUnattested(stored["run_id"])
+                raise StopUnattested(stored["run_id"], "cgroup_changed")
             supplied = stored.get("cgroup_marker")
             if supplied not in (None, current.get("cgroup_marker")):
-                raise StopUnattested(stored["run_id"])
+                raise StopUnattested(stored["run_id"], "cgroup_changed")
             attestation = current.get("stop_attestation")
-            if (not isinstance(attestation, dict) or attestation.get("proof") != "empty"
+            if (not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS
                     or attestation.get("cgroup") != current.get("cgroup")
                     or attestation.get("cgroup_marker") != current.get("cgroup_marker")):
-                raise StopUnattested(stored["run_id"])
+                raise StopUnattested(stored["run_id"], "cgroup_changed")
             stored["cgroup"] = current["cgroup"]
             stored["cgroup_marker"] = current["cgroup_marker"]
             stored["stop_attestation"] = copy.deepcopy(attestation)
@@ -431,7 +471,7 @@ class InMemoryRunRegistry:
                 attestation["cgroup_marker"] = stored.get("cgroup_marker")
                 stored["stop_attestation"] = attestation
             if not self._attestation_ok(stored, members, expected):
-                raise StopUnattested(stored.get("run_id", ""))
+                raise StopUnattested(stored.get("run_id", ""), self._member_refusal or "cgroup_changed")
             stored["members"] = []  # proved gone; a stopped run does not keep member rows
         else:
             stored["members"] = members
@@ -440,8 +480,9 @@ class InMemoryRunRegistry:
         return stored
 
     def _attestation_ok(self, record: dict, members: list[dict], expected: int) -> bool:
+        self._member_refusal = None
         attestation = record.get("stop_attestation")
-        if not isinstance(attestation, dict) or attestation.get("proof") != "empty":
+        if not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS:
             return False
         if attestation.get("generation") != expected or attestation.get("cgroup") != record.get("cgroup"):
             return False
@@ -450,7 +491,27 @@ class InMemoryRunRegistry:
         member_ids = attestation.get("member_ids")
         if member_ids != sorted(member["member_id"] for member in members):
             return False
-        return not any(self.process_alive(member.get("pid")) for member in members)
+        return self._members_proved_gone(members)
+
+    def _members_proved_gone(self, members: list[dict]) -> bool:
+        """True when every member's process is shown to be gone.
+
+        A process-table ``Exception`` is not that proof. ``put`` and ``_load_record`` then
+        refuse with ``StopUnattested`` instead of letting that exception leave. The pending
+        reason is left on ``_member_refusal``: ``member_alive``, or ``cleanup_error:<type>``
+        when the table raised. An interruption still propagates.
+        """
+        self._member_refusal = None
+        for member in members:
+            try:
+                alive = self.process_alive(member.get("pid"))
+            except Exception as err:
+                self._member_refusal = f"cleanup_error:{type(err).__name__}"
+                return False
+            if alive:
+                self._member_refusal = "member_alive"
+                return False
+        return True
 
     def _join_locked(self, run_id: str, expected_generation: int, member_id: str, pid: int,
                      *, store: bool = True) -> dict:

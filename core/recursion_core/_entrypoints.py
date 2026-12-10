@@ -1,0 +1,223 @@
+"""The ``recursiond`` console script (distribution ``csl-recursion``). Standard library only.
+
+    recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
+    recursiond provision                        unit, stores and the route homes' custody root
+    recursiond doctor [--json]                  report this machine; no daemon is required
+    recursiond observe [--json]                 local tool setup, owner-only record
+    recursiond import --from codex|claude|cursor --dry-run
+                                                print a proposed config and write nothing
+    recursiond up                               start the user unit and print the GUI address
+    recursiond serve [daemon options]           run the daemon in the foreground
+    recursiond --version                        print the installed csl-recursion version
+
+Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
+before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
+provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
+it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
+secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
+one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
+answer, 2 a usage error.
+
+``serve`` checks the build before it imports anything of the daemon's: the daemon needs
+free-threaded CPython 3.14 (``build_not_free_threaded`` otherwise). It then replaces this process
+with ``<this interpreter> -X gil=0 -m recursion_core.daemon <options>``, so the GIL is off from the
+interpreter's first line, whatever ``PYTHON_GIL`` says, and the daemon module runs as a module
+(review check.md, row C047). It re-executes into the daemon module, never into this one, so it
+cannot loop; the daemon checks the GIL again itself. The installed unit does not go through
+``serve``: it starts the daemon module directly (``daemon_install.unit.daemon_exec_args``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import sysconfig
+
+PROG = "recursiond"
+DAEMON_MODULE = "recursion_core.daemon"
+EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
+_IMPORT_SOURCES = ("codex", "claude", "cursor")
+_DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
+                "install, upgrade, uninstall and provision each print one JSON object. "
+                "doctor prints a report. observe and up each print one JSON object. "
+                "import prints a proposal and writes nothing. "
+                "--version prints the installed csl-recursion version.")
+
+
+def _configure_doctor(parser) -> None:
+    parser.add_argument("--json", action="store_true",
+                        help="print one doctor report; without this, print one line per check")
+
+
+def _handle_doctor(args) -> int:
+    import recursion_core.setup.doctor as doctor
+
+    report = doctor.run(None)
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        sys.stdout.write(doctor.text(report))
+    return doctor.exit_code(report)
+
+
+def _configure_observe(parser) -> None:
+    parser.add_argument("--json", action="store_true",
+                        help="print one observe report")
+
+
+def _handle_observe(args) -> int:
+    import recursion_core.setup.observe as observe
+
+    # One object either way. The flag is on the row so --help and --json agree.
+    if args.json not in (True, False):
+        print("usage error: --json", file=sys.stderr)
+        return EXIT_USAGE
+    return observe.command(sys.stdout, sys.stderr)
+
+
+def _configure_import(parser) -> None:
+    parser.add_argument("--from", dest="source", required=True, choices=_IMPORT_SOURCES,
+                        help="local tool to read: codex, claude or cursor")
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true",
+                        help="print the proposal and write nothing")
+
+
+def _handle_import(args) -> int:
+    import recursion_core.setup.import_ as import_
+
+    return import_.command(
+        sys.stdout, sys.stderr, source=args.source, dry_run=args.dry_run is True,
+    )
+
+
+def _configure_plain(parser) -> None:
+    """A subcommand with no options. The table's shape stays (name, help, configure, handle)."""
+
+
+def _handle_provision(_args) -> int:
+    import recursion_core.control.commands.setup as setup_commands
+
+    return setup_commands.provision_command()
+
+
+def _handle_up(_args) -> int:
+    import recursion_core.setup.up as up
+
+    return up.command()
+
+
+# Later cogs append a row: (name, help, configure, handle). configure adds that command's options.
+# This is the one SUBCOMMANDS table. Doctor owns it; a later draft appends its row here.
+SUBCOMMANDS = (
+    ("doctor", "report what is ok, warn, fail or unknown on this machine",
+     _configure_doctor, _handle_doctor),
+    ("observe", "report local tool setup into an owner-only record; secret values stay out",
+     _configure_observe, _handle_observe),
+    ("import", "print a proposed Recursion config and write nothing",
+     _configure_import, _handle_import),
+    ("provision", "create the stores, the route homes' custody root and the per-user unit",
+     _configure_plain, _handle_provision),
+    ("up", "start the per-user unit and print the GUI address when the socket answers",
+     _configure_plain, _handle_up),
+)
+
+
+class _Usage(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # a usage error is an exit status, as in recursion-control
+        raise _Usage(message)
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["serve"]:
+        return serve(argv[1:])
+    if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
+        return _print_version()
+    if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
+        return _refuse("platform_unsupported", _platform_detail())
+    from recursion_core.control.commands import setup
+
+    parser = _Parser(prog=PROG, description=_DESCRIPTION)
+    commands = parser.add_subparsers(dest="command", metavar="command")
+    setup.parser(commands)
+    commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
+                        add_help=False)
+    handlers = {}
+    for name, help_text, configure, handle in SUBCOMMANDS:
+        sub = commands.add_parser(name, help=help_text)
+        configure(sub)
+        handlers[name] = handle
+    try:
+        args = parser.parse_args(argv)
+    except _Usage as exc:
+        print(f"usage error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+    except SystemExit as exc:  # --help
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
+    if args.command is None:
+        parser.print_usage(sys.stderr)
+        print("usage error: a command is required", file=sys.stderr)
+        return EXIT_USAGE
+    if args.command in handlers:
+        return handlers[args.command](args)
+    args.out, args.err = sys.stdout, sys.stderr
+    return setup.dispatch(args, None)
+
+
+def serve(args) -> int:
+    """Run the daemon in this process's place, with the GIL off. Returns only on a refusal."""
+
+    if not _linux():
+        return _refuse("platform_unsupported", _platform_detail())
+    if not _daemon_build():
+        return _refuse("build_not_free_threaded",
+                       f"the daemon needs free-threaded CPython 3.14 (python3.14t); this is "
+                       f"{sys.implementation.name} {sys.version_info[0]}.{sys.version_info[1]}"
+                       f"{' free-threaded' if sysconfig.get_config_var('Py_GIL_DISABLED') else ' with the GIL'}")
+    if not sys.executable or not os.path.isabs(sys.executable):
+        return _refuse("interpreter_unknown", "this interpreter does not know its own path")
+    try:
+        os.execv(sys.executable, daemon_argv(sys.executable, args))
+    except OSError as exc:  # execv returns only by raising
+        return _refuse("interpreter_unknown", f"{sys.executable} could not be started: {type(exc).__name__}: {exc}")
+    return EXIT_REFUSED  # not reached: execv either replaces the process or raises
+
+
+def _print_version() -> int:
+    import recursion_core
+
+    print(recursion_core.__version__)
+    return EXIT_OK
+
+
+def daemon_argv(interpreter: str, args) -> list[str]:
+    return [interpreter, "-X", "gil=0", "-m", DAEMON_MODULE, *args]
+
+
+def _linux() -> bool:
+    return sys.platform.startswith("linux")
+
+
+def _daemon_build() -> bool:
+    return (sys.implementation.name == "cpython" and sys.version_info[:2] == (3, 14)
+            and bool(sysconfig.get_config_var("Py_GIL_DISABLED")))
+
+
+def _platform_detail() -> str:
+    return (f"recursiond runs on Linux (a systemd user service); this system is {sys.platform}. "
+            "Windows and macOS are not supported yet.")
+
+
+def _refuse(code: str, detail: str) -> int:
+    print(json.dumps({"code": code, "detail": detail}, sort_keys=True), file=sys.stdout)
+    return EXIT_REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

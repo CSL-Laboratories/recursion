@@ -127,6 +127,36 @@
       "text": "one\ntwo",
       "sanitize": "one\ntwo",
       "field": "one\u27e6LF\u27e7two"
+    },
+    {
+      "name": "a line separator (Zl)",
+      "text": "a\u2028b",
+      "sanitize": "a\u27e6U+2028\u27e7b",
+      "field": "a\u27e6U+2028\u27e7b"
+    },
+    {
+      "name": "a paragraph separator (Zp)",
+      "text": "a\u2029b",
+      "sanitize": "a\u27e6U+2029\u27e7b",
+      "field": "a\u27e6U+2029\u27e7b"
+    },
+    {
+      "name": "the Hangul jungseong filler",
+      "text": "a\u1160b",
+      "sanitize": "a\u27e6U+1160\u27e7b",
+      "field": "a\u27e6U+1160\u27e7b"
+    },
+    {
+      "name": "the halfwidth Hangul filler",
+      "text": "a\uffa0b",
+      "sanitize": "a\u27e6U+FFA0\u27e7b",
+      "field": "a\u27e6U+FFA0\u27e7b"
+    },
+    {
+      "name": "a lone high surrogate",
+      "text": "a\ud800b",
+      "sanitize": "a\u27e6U+D800\u27e7b",
+      "field": "a\u27e6U+D800\u27e7b"
     }
   ]
 }

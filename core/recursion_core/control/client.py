@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from pathlib import Path
 
 from recursion_core.control_transport import (FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
                                               TransportRefused, UnixControlClient)
@@ -37,6 +36,18 @@ UNAVAILABLE = "control_api_unavailable"
 DEFAULT_TIMEOUT_S = 60.0
 
 
+def _joined(base, name: str) -> str:
+    """``str(pathlib.Path(base) / name)`` on POSIX, without importing pathlib for one join: empty and ``.``
+    names are dropped, so repeated and trailing slashes go, and a leading ``//`` (exactly two) is kept, as
+    pathlib keeps it. On Windows the platform's own join, normalised: either separator, a drive and a share
+    are taken as ``ntpath`` takes them."""
+    base = os.fspath(base)
+    if os.name == "nt":
+        return os.path.normpath(os.path.join(base, name))
+    root = "//" if base.startswith("//") and not base.startswith("///") else "/" if base.startswith("/") else ""
+    return root + "/".join([*(part for part in base.split("/") if part and part != "."), name])
+
+
 def socket_directory(environ=None) -> str:
     environ = os.environ if environ is None else environ
     if os.name == "nt" or not hasattr(os, "getuid"):
@@ -44,11 +55,11 @@ def socket_directory(environ=None) -> str:
             "platform_unsupported: the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)"
         )
     runtime = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return str(Path(runtime) / SOCKET_DIR)
+    return _joined(runtime, SOCKET_DIR)
 
 
 def socket_path(environ=None) -> str:
-    return str(Path(socket_directory(environ)) / "control.sock")
+    return _joined(socket_directory(environ), "control.sock")
 
 
 def state_directory(environ=None) -> str:

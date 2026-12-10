@@ -1,6 +1,6 @@
 """Pins for wrapper routes (CSL-786, candidate).
 
-Lucas's 2026-11-09 call, beside the floor table on recursion #323 (CSL-732).
+The owner's 2026-11-09 call, beside the floor table on recursion #323 (CSL-732).
 That table's Measured help column already records which builds have a measured
 ``--help``; this module does not repeat it.
 
@@ -209,6 +209,11 @@ def verify_antigravity_pin(
         raise WrapperPinRefused("wrapper_pin_missing", "antigravity")
     _check_hex(pin.binary_sha256, "binary")
     _check_hex(pin.launcher_sha256, "launcher")
+    # The package pin's ownership rule (R3 finding 11), before hashing. A missing or malformed
+    # path keeps _hash_target's refusal, as _measure_package_pin keeps _hash_launcher's.
+    for path, detail in ((binary_path, "binary"), (launcher_path, "launcher")):
+        if isinstance(path, str) and path and os.path.lexists(path):
+            _require_owned_path(path, directory=False, detail=detail)
     measured = measure_antigravity_pin(version, binary_path, launcher_path)
     if measured.version != pin.version:
         raise WrapperPinRefused("wrapper_pin_mismatch", "version")

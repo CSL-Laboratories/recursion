@@ -469,13 +469,26 @@ class _Ready:
         self.records, self.done, self.seqs, self.error = records, False, (), None
 
 
-class _Reader:
-    """One thread's read-only connection; ``busy`` while a statement of that thread runs on it."""
+def _close_reader(conn) -> None:
+    """Close one reader's connection (its ``release``): run once, by ``close()``, by the reader's own thread, or when
+    the thread that held the reader has ended and the reader is gone."""
+    with contextlib.suppress(sqlite3.Error):
+        conn.close()
 
-    __slots__ = ('conn', 'busy')
+
+class _Reader:
+    """One thread's read-only connection; ``busy`` while a statement of that thread runs on it.
+
+    Only that thread's ``threading.local`` holds it; the store keeps a weak reference. When the thread ends the
+    reader goes, and ``release`` closes the connection, so a short-lived thread leaves no connection and no
+    descriptor behind."""
+
+    __slots__ = ('conn', 'busy', 'release', '__weakref__')
 
     def __init__(self, conn) -> None:
         self.conn, self.busy = conn, False
+        self.release = weakref.finalize(self, _close_reader, conn)
+        self.release.atexit = False
 
 
 def _reader_uri(path: str) -> str:
@@ -537,7 +550,7 @@ class EventStore:
         self._waiting = [0, 0, 0]                              # callers not admitted yet, by rank
         self._ready = (collections.deque(), collections.deque(), collections.deque())
         self._readers = threading.local()
-        self._reader_conns: list = []                          # every reader of this store, for close()
+        self._reader_conns: list = []                          # a weak reference to each reader, for close()
         self._sqlite_identity = None
 
     @staticmethod
@@ -1018,10 +1031,11 @@ class EventStore:
             slot = _Reader(self._reader_connect())
             with self._guard:
                 closed = self._closed
-                if not closed:
-                    self._reader_conns.append(slot)
+                if not closed:          # the reader of a thread that ended is gone: drop its reference
+                    self._reader_conns = [ref for ref in self._reader_conns if ref() is not None]
+                    self._reader_conns.append(weakref.ref(slot))
             if closed:
-                slot.conn.close()
+                slot.release()
                 raise StoreError('store_closed')
             self._readers.slot = slot
         with self._guard:
@@ -1037,10 +1051,9 @@ class EventStore:
                 slot.busy = False
                 gone = self._closed and slot.conn is not None
                 if gone:
-                    self._reader_conns = [other for other in self._reader_conns if other is not slot]
+                    self._reader_conns = [ref for ref in self._reader_conns if ref() not in (None, slot)]
             if gone:                            # a reader busy at close() is closed by its own thread
-                with contextlib.suppress(sqlite3.Error):
-                    slot.conn.close()
+                slot.release()
                 slot.conn = None
 
     def _refuse_closed_or_failed(self) -> None:
@@ -1222,11 +1235,11 @@ class EventStore:
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.close()
             with self._guard:         # a busy reader is closed by its own thread when its statement returns
-                idle = [slot for slot in self._reader_conns if not slot.busy]
-                self._reader_conns = [slot for slot in self._reader_conns if slot.busy]
+                live = [(ref, slot) for ref, slot in ((ref, ref()) for ref in self._reader_conns) if slot is not None]
+                idle = [slot for _, slot in live if not slot.busy]
+                self._reader_conns = [ref for ref, slot in live if slot.busy]
             for slot in idle:
-                with contextlib.suppress(sqlite3.Error):
-                    slot.conn.close()
+                slot.release()
                 slot.conn = None
             self._release_file_lock()
 

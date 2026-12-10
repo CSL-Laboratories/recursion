@@ -140,6 +140,60 @@ print(json.dumps(state))
 '''
 
 
+
+RAISE_DURING_BLOCK_CHILD = r"""
+import json, signal, sys
+spec = json.loads(sys.argv[1])
+sys.path.insert(0, spec["core"])
+from recursion_core.plugin_host import wall_linux as w
+
+def read_sigblk():
+    with open("/proc/self/status", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("SigBlk:"):
+                return line.split(":", 1)[1].strip()
+    raise AssertionError("SigBlk missing")
+
+signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGUSR2})
+prior_mask = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+prior_sigblk = read_sigblk()
+
+real_signal = w.signal
+block_calls = []
+
+class SignalProxy:
+    def __getattr__(self, name):
+        return getattr(real_signal, name)
+
+    def pthread_sigmask(self, how, mask):
+        prev = real_signal.pthread_sigmask(how, mask)
+        if how == real_signal.SIG_BLOCK and mask:
+            block_calls.append(len(mask))
+            # Mirrors CPython applying SIG_BLOCK in C and then raising inside PyErr_CheckSignals().
+            raise KeyboardInterrupt("pending signal raised during SIG_BLOCK")
+        return prev
+
+w.signal = SignalProxy()
+caught = None
+try:
+    w.apply_wall(spec["paths"])
+except BaseException as exc:
+    caught = type(exc).__name__
+finally:
+    w.signal = real_signal
+
+after_mask = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+after_sigblk = read_sigblk()
+print(json.dumps({
+    "caught": caught,
+    "block_calls": block_calls,
+    "mask_restored": after_mask == prior_mask,
+    "sigblk_restored": after_sigblk == prior_sigblk,
+    "prior_sigblk": prior_sigblk,
+    "after_sigblk": after_sigblk,
+}))
+"""
+
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
 class WallSignalMaskRaceTests(unittest.TestCase):
     """Signals arriving while apply_wall stands up the wall cannot run a handler before the wall holds."""
@@ -185,6 +239,19 @@ class WallSignalMaskRaceTests(unittest.TestCase):
             sig = getattr(signal, name, None)
             if sig is not None:
                 self.assertNotIn(sig, blocked, name)
+
+    def test_signal_mask_is_restored_when_handler_raises_inside_sig_block(self):
+        with tempfile.TemporaryDirectory() as top:
+            spec = {"core": str(CORE), "paths": sorted({sys.base_prefix, sys.prefix})}
+            child = subprocess.run(_interpreter() + ["-c", RAISE_DURING_BLOCK_CHILD, json.dumps(spec)],
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                   timeout=CHILD_TIMEOUT_S, cwd=top, env={"HOME": top, "TMPDIR": top})
+        self.assertEqual(child.returncode, 0, child.stderr[-1500:])
+        row = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertEqual(row.get("caught"), "KeyboardInterrupt", row)
+        self.assertTrue(row.get("block_calls"), row)
+        self.assertTrue(row.get("mask_restored"), f"signal mask leaked blocked after SIG_BLOCK raise: {row}")
+        self.assertTrue(row.get("sigblk_restored"), f"/proc/self/status SigBlk leaked: {row}")
 
 
 if __name__ == "__main__":

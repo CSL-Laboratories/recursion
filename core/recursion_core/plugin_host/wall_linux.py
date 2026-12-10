@@ -1462,10 +1462,11 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
                           "a wall is applied once, and a process walled in part must load nothing",
                           step=_STATE["failed"] or "already_walled")
     paths = list(read_only_paths)  # the whole argument, read before the threads are counted
-    # Hold deliverable signals until the wall and its post-wall checks finish, so a signal handler cannot
-    # start an unwalled thread between the initial thread count and landlock_restrict_self.
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _blockable_signals())
+    # Read the prior mask before try:, then install the block inside try:, so a Python signal handler raising
+    # from PyErr_CheckSignals inside SIG_BLOCK still runs finally: and leaves no signal blocked.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, _blockable_signals())
         threads = _thread_count()
         if threads != 1:
             raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))

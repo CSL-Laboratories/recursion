@@ -243,6 +243,45 @@ class AcceptTests(_QuarantineCase):
         self.assertEqual(("update_unsigned_over_signed", []), (refusal.code, asked))
         self.assertEqual(before, _tree(self.config))
 
+    @needs_crypto
+    def test_accept_after_unpin_and_untrust_binds_grant_to_developer_key_for_loader(self):
+        from recursion_core.daemon.plugins import read_install
+        from recursion_core.plugin_security import CoreHealth, PluginLoader, TrustStore
+        from recursion_core.plugin_security.tests.support import FakeGilProbe
+
+        signer = Key()
+        self.quarantined(signer)
+        self.install()
+        data = self.live_json()
+        data["pins"] = {}
+        data["trusted_keys"] = {}
+        self.write_live(data)
+
+        result = self.call("quarantine_accept", PLUGIN, confirm=lambda _question: "yes")
+        self.assertEqual(("unsigned", "1.1.0"), (result["trust"], result["version"]))
+        grants = self.live_json()["grants"]
+        self.assertEqual(1, len(grants))
+        self.assertIsNone(grants[0]["signer_key_id"])
+        self.assertEqual(key_id(signer.public), grants[0].get("developer_key_id"))
+
+        installed = read_install(self.config / "plugins")
+        trust = TrustStore(dict(installed["trusted_keys"]))
+        self.addCleanup(trust.close)
+        plugin_dir = self.config / "plugins" / PLUGIN
+        manifest_bytes = (plugin_dir / "manifest.json").read_bytes()
+        plugin_bytes = (plugin_dir / "plugin.py").read_bytes()
+        sig_path = plugin_dir / "manifest.sig"
+        sig_text = sig_path.read_text(encoding="ascii").strip() if sig_path.is_file() else None
+        loader = PluginLoader(trust, installed["grants"], installed["reserved"], CoreHealth(), FakeGilProbe())
+        findings = loader.doctor(manifest_bytes, sig_text, plugin_bytes)
+        self.assertNotIn("grant_unbound", [item["code"] for item in findings], findings)
+        loaded = loader.load(manifest_bytes, sig_text, plugin_bytes)
+        self.assertEqual(PLUGIN, loaded.plugin_id)
+        self.assertEqual("unsigned", loaded.trust)
+        self.assertIsNone(loaded.signer_key_id)
+        self.assertEqual(key_id(signer.public), loaded.developer_key_id)
+        self.assertEqual(("read", "panel", "network"), loaded.permissions)
+
     def test_accept_and_drop_with_nothing_held_write_nothing_and_name_the_list_command(self):
         self.release("unsigned")
         self.install()

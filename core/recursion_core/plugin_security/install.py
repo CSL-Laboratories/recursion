@@ -1072,7 +1072,7 @@ def quarantine_accept(config: os.PathLike | str, plugin_id: str, *, state: os.Pa
             raise NothingChanged(f"the release {manifest.version} of the plugin {plugin_id} stays held at {held}: "
                                  f"the answer was not yes, and nothing was written.")
         grants = dict(grants)
-        grants[plugin_id] = Grant(plugin_id, manifest.artifact_sha256, signer, granted)
+        grants[plugin_id] = _grant_for_release(manifest, signer)
         pins = dict(snapshot.pins)
         pin = _next_pin(snapshot, manifest, trust_name, signer, reason, signature_text, confirm, config_path, grants)
         if pin is not None:

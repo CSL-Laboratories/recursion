@@ -29,7 +29,6 @@ from recursion_core.control_transport import (FrameError, PeerNotAdmitted, Platf
 from recursion_core.control_transport.framing import encode_frame
 
 SOCKET_DIR = "recursion"  # $XDG_RUNTIME_DIR/recursion/control.sock
-STATE_DIR = "recursion"  # $XDG_STATE_HOME/recursion
 UNAVAILABLE = "control_api_unavailable"
 # A Stop waits for the #916 procedure (about 2 s of SIGINT grace, then SIGKILL) and its confirmation;
 # a start waits for the unit to launch. The reply deadline has to cover both.
@@ -63,20 +62,36 @@ def socket_path(environ=None) -> str:
 
 
 def state_directory(environ=None) -> str:
-    """The daemon's state folder: ``$XDG_STATE_HOME/recursion``, else ``~/.local/state/recursion``.
+    """The daemon's state folder, from the installer's one resolver (``daemon_install.layout.state_folder``):
+    ``$XDG_STATE_HOME/recursion``, or ``~/.local/state/recursion`` when it is unset or empty.
 
-    The one place this rule is written (the daemon and the relay both read it). With ``environ`` given,
-    ``HOME`` is read from it too, and a mapping with neither ``XDG_STATE_HOME`` nor ``HOME`` is refused
-    (``ValueError``): nothing then falls back to the home folder of the process.
+    The daemon's start reads the same resolver (``daemon/__main__.py`` ``state_dir``), so the relay and the
+    daemon name one folder. With ``environ`` given, ``HOME`` is read from it too, and a mapping with neither
+    ``XDG_STATE_HOME`` nor ``HOME`` is refused: nothing then falls back to the home folder of the process.
+    Every refusal is a ``ValueError`` that names the resolver's kind (``state_home_relative``,
+    ``folder_untrusted``, ``platform_unsupported``), so the relay's start prints it and exits refused.
     """
+    # Imported here, as daemon/__main__.py does: importing this module loads no installer code and no pathlib.
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.layout import state_folder
+
     if environ is None:
-        base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state")
+        home, value = os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME")
     else:
-        base = environ.get("XDG_STATE_HOME") or (str(Path(environ["HOME"]) / ".local/state")
-                                                 if environ.get("HOME") else None)
-        if base is None:
+        home, value = environ.get("HOME"), environ.get("XDG_STATE_HOME")
+        if not home and not value:
             raise ValueError("no state folder: neither XDG_STATE_HOME nor HOME is set")
-    return str(Path(base) / STATE_DIR)
+        if not home:
+            if not os.path.isabs(value):
+                raise ValueError(f"no state folder: state_home_relative: XDG_STATE_HOME is {value}, a relative "
+                                 "path, and HOME is not set: set XDG_STATE_HOME to an absolute path")
+            # No HOME in the mapping, so no default place to compare with: the chosen place stands as its own
+            # home, whose default (<chosen>/.local/state) is never the chosen place.
+            home = value
+    try:
+        return state_folder(home, value)
+    except InstallRefused as exc:
+        raise ValueError(f"no state folder: {exc.kind}: {exc.detail}") from None
 
 
 class SocketAPI:

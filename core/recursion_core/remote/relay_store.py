@@ -70,7 +70,15 @@ def relay_folder(state_dir: str, *, uid: int | None = None) -> str:
     require_file_locks()
     if not os.path.isabs(state_dir):
         raise RelayStateRefused(f"the state folder {state_dir!r} is not an absolute path")
-    os.makedirs(state_dir, mode=FOLDER_MODE, exist_ok=True)
+    missing, folder = [], state_dir
+    while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
+        missing.append(folder)
+        folder = os.path.dirname(folder)
+    for made in reversed(missing):  # every folder the relay makes itself is owner-only, whatever the umask
+        try:
+            os.mkdir(made, FOLDER_MODE)
+        except FileExistsError:
+            pass
     folder = os.path.join(state_dir, RELAY_STATE_DIR)
     try:
         os.mkdir(folder, FOLDER_MODE)

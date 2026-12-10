@@ -1146,6 +1146,29 @@ class RelayKeyWindowTests(unittest.TestCase):
             Relay(environ=bare, uid=other)
         self.assertEqual(Relay(environ=bare).state_folder, relay_folder_of(daemon))  # its owner starts
 
+    def test_the_state_folder_is_the_installers_one_resolver(self) -> None:
+        scratch = support.scratch_dir(self)
+        for environ in ({"XDG_STATE_HOME": "relative/state"}, {"HOME": scratch, "XDG_STATE_HOME": "relative/state"}):
+            with self.subTest(environ=environ), self.assertRaises(ValueError) as caught:
+                state_directory(environ)
+            self.assertIn("state_home_relative", str(caught.exception))
+        real, link = os.path.join(scratch, "real"), os.path.join(scratch, "link")
+        os.mkdir(real, 0o700)
+        os.symlink(real, link)
+        self.assertEqual(state_directory({"XDG_STATE_HOME": link}), os.path.join(os.path.realpath(real), "recursion"))
+        loose = os.path.join(scratch, "loose")
+        os.mkdir(loose, 0o700)
+        os.chmod(loose, 0o777)
+        with self.assertRaises(ValueError) as caught:
+            state_directory({"XDG_STATE_HOME": loose})
+        self.assertIn("folder_untrusted", str(caught.exception))
+
+    def test_a_state_home_the_relay_made_is_not_refused_at_the_next_start(self) -> None:
+        daemon = support.SocketDaemon(self)
+        self.addCleanup(os.umask, os.umask(0o002))
+        Relay(environ=daemon.environ)
+        self.assertEqual(Relay(environ=daemon.environ).state_folder, relay_folder_of(daemon))
+
 
 # Sessions of one key started at the same time (RelayKeyWindowRaceTests). Each round starts RACE_SESSIONS
 # sessions of a key of its own behind a barrier, each sending RACE_FRAMES frames under a cap of RACE_CAP

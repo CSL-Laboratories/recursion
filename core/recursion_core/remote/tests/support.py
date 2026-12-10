@@ -35,7 +35,7 @@ class FakeClock:
 
 def scratch_dir(test, prefix: str = "rmt-") -> str:
     """A fresh directory under TMPDIR (outside every home folder), removed after the test."""
-    path = tempfile.mkdtemp(prefix=prefix)
+    path = os.path.realpath(tempfile.mkdtemp(prefix=prefix))  # the real path: macOS keeps TMPDIR behind a link
     test.addCleanup(shutil.rmtree, path, ignore_errors=True)
     return path
 

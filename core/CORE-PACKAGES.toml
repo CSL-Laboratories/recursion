@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 14
+for_owner_max = 15
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -254,8 +254,11 @@ what = "The launch check, named by the hooks seam."
 
 [[package]]
 name = "remote"
-section = "expected"
+section = "for_owner"
 what = "Remote control over a person's own login, named by the hooks seam."
+builds_it = [
+  { kind = "lane", ref = "D0", contract = "pinned" },
+]
 
 [[package]]
 name = "quota"

@@ -209,7 +209,7 @@ _CARRIED_ONLY_NAMES = frozenset({"CLAUDE_CODE_CLIENT_CERT"})
 _PERSPECTIVE = re.compile(r"^/(?:proc|dev/fd|dev/std(?:in|out|err))(?:/|$)")
 _PROXY_URL = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?P<userinfo>[^@/]*@)?"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?$"
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?\Z"
 )
 # A route base URL: http(s)://host[:port][/path]. No user name or password, no query, no fragment.
 _BASE_URL = re.compile(
@@ -713,6 +713,8 @@ def _build_nt_child_env(
     _nt_refuse_ambiguous(source)
     inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
     home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    # Windows names are one name in any case, so an override is held to the denied names in any case too.
+    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
     found: dict[str, object] = {}
     for name, value in source.items():
         canonical = inherited.get(name.casefold())
@@ -725,8 +727,7 @@ def _build_nt_child_env(
         _nt_refuse_ambiguous(overrides)
     for name, value in (overrides or {}).items():
         fold = name.casefold()
-        if (_DENIED.search(name) or name in _OVERRIDE_DENIED_NAMES or name in profile.scrub
-                or name in profile.passthrough or fold in ("home", "path") or fold in home_folds):
+        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
             raise EnvRefused(name, "override_denied")
         canonical = inherited.get(fold)
         if canonical is None:
@@ -767,6 +768,8 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
     component ends the walk: the rest cannot be a link yet, and the caller decides whether that is safe.
     """
 
+    if "\0" in path:
+        return None, False, "value_malformed"
     if not os.path.isabs(path):
         return None, False, "value_relative"
     if _PERSPECTIVE.match(path):
@@ -809,7 +812,10 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
             return None, False, "value_link_loop"
         if st.st_uid not in (0, euid) or not _owned_chain(current):
             return None, False, "value_chain_unsafe"
-        target = os.readlink(candidate)
+        try:
+            target = os.readlink(candidate)
+        except OSError:
+            return None, False, "value_unreadable"
         if os.path.isabs(target):
             if _PERSPECTIVE.match(target):
                 return None, False, "value_perspective"
@@ -824,7 +830,10 @@ def _unsafe_file(path: str) -> str | None:
         return cause
     if missing:  # harmless only where no one else can create it
         return None if _owned_chain(_existing_ancestor(real)) else "value_missing"
-    st = os.stat(real)
+    try:
+        st = os.lstat(real)
+    except OSError:
+        return "value_unreadable"
     euid = _posix_euid()
     if euid is None:
         return "owner_check_unsupported"
@@ -841,7 +850,11 @@ def _unsafe_dir(path: str) -> str | None:
         return cause
     if missing:
         return None if _owned_chain(_existing_ancestor(real)) else "value_missing"
-    if not stat.S_ISDIR(os.stat(real).st_mode):
+    try:
+        mode = os.lstat(real).st_mode
+    except OSError:
+        return "value_unreadable"
+    if not stat.S_ISDIR(mode):
         return "value_dir_unsafe"
     return None if _owned_chain(real) else "value_chain_unsafe"
 
@@ -1241,9 +1254,11 @@ def _no_proxy_ip(entry: str):
         text = entry
     elif not re.fullmatch(r"0|[1-9][0-9]*", prefix):
         return None
-    bracketed = re.fullmatch(r"\[([^\]]*)\](?::[0-9]*)?", text)
+    bracketed = re.fullmatch(r"\[([^\]]*)\](?::([0-9]*))?", text)
     if bracketed:
-        text = bracketed[1]
+        text, port = bracketed[1], bracketed[2]
+        if slash and port is not None and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) < 65536):
+            return None
     elif text.count(":") == 1:  # ip:port; two or more colons are a bare IPv6 address
         text, port = text.split(":")
         if slash and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) < 65536):
@@ -1447,13 +1462,35 @@ def _tmp_bases() -> list[str]:
     return [tempfile.gettempdir(), "/tmp"]
 
 
+def _private_parent(path: str) -> bool:
+    """Every folder from / to ``path`` may hold a private child: root's or ours, and writable by others only
+    where root owns it and it is sticky (/tmp). ``_owned_chain`` refuses a world-writable LAST folder, so it
+    cannot be asked of the base itself."""
+    euid, parts = _posix_euid(), Path(path).parts
+    if euid is None:
+        return False
+    try:
+        for i in range(1, len(parts) + 1):
+            st = os.lstat(os.path.join(*parts[:i]))
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid):
+                return False
+            if st.st_mode & 0o022 and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _make_route_tmp() -> str:
     # The daemon's own TMPDIR may name a directory someone else can write (Devin r4503135904). Make the root,
     # then keep it only if its whole resolved chain passes the owned-chain rule; otherwise remove it and try
     # the next base. No safe base refuses rather than handing children a root another user could swap.
     for base in _tmp_bases():
+        real = os.path.realpath(base)
+        if not _private_parent(real):
+            continue
         try:
-            path = tempfile.mkdtemp(prefix="recursion-child-tmp-", dir=os.path.realpath(base))
+            path = tempfile.mkdtemp(prefix="recursion-child-tmp-", dir=real)
         except OSError:
             continue
         if _owned_chain(path):

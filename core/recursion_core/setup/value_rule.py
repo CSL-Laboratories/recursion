@@ -12,7 +12,9 @@ the program name of an MCP command. Each passes this rule first:
   characters at most;
 * a value is withheld whatever its field when it is key-shaped (``credential_shaped``):
   it starts with a known credential prefix, or a part of it between ``/ : @ ? # & = ,``
-  or a space is 20 characters or more and starts with one, or it holds a random run.
+  or a space is 20 characters or more and starts with one, or it holds an AWS access key
+  id (``AKIA`` or ``ASIA`` and 16 capitals or digits, compared with case, anywhere in the
+  value), or it holds a random run.
 
 A random run: inside a token of 20 or more characters drawn from letters, digits and
 ``- _ . + / =``, an unbroken run of 10 or more letters and digits whose class runs (a
@@ -39,10 +41,16 @@ UNKNOWN = "unknown"
 # Value prefixes of common keys and tokens, compared without case.
 CREDENTIAL_PREFIXES = (
     "sk-", "sk_", "pk_", "rk_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
-    "glpat-", "xoxa-", "xoxb-", "xoxp-", "xoxs-", "akia", "asia", "aiza", "hf_", "npm_",
+    "glpat-", "xoxa-", "xoxb-", "xoxp-", "xoxs-", "aiza", "hf_", "npm_",
     "pypi-", "eyj", "xai-", "gsk_", "r8_", "pplx-", "nvapi-", "sg.", "ya29.", "glsa_", "dop_v1_",
     "shpat_", "whsec_", "xapp-", "xoxe",
 )
+# An AWS access key id: AKIA (a long-term key) or ASIA (a temporary one), then 16 capitals or digits, compared WITH
+# case, wherever it stands in the value (after a separator, in quotes, inside an address, or glued to other text).
+# Compared without case at the start only, "akia" and "asia" withheld every word that starts that way (asia-east1,
+# Asiago) and missed a key id after a "-", "_" or "." (CSL-952). The cost: a run of capitals that holds AKIA or ASIA
+# and 16 more capitals or digits is withheld too.
+_AWS_KEY_ID = re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}")
 APPROVAL_WORDS = frozenset({"untrusted", "on-failure", "on-request", "never"})
 SANDBOX_WORDS = frozenset({"read-only", "workspace-write", "danger-full-access"})
 
@@ -59,7 +67,7 @@ _WORD_MEAN = 4
 
 def credential_shaped(value: str) -> bool:
     folded = value.lower()
-    if folded.startswith(CREDENTIAL_PREFIXES):
+    if folded.startswith(CREDENTIAL_PREFIXES) or _AWS_KEY_ID.search(value):
         return True
     for part in _PARTS.split(folded):
         if len(part) >= _MIN_PART and part.startswith(CREDENTIAL_PREFIXES):

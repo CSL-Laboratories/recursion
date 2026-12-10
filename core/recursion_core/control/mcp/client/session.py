@@ -103,8 +103,9 @@ receives and a record ``{"record": <code>, ...}`` handed to ``on_record``; it to
   and recorded and do not count. A breach older than ``BREACH_WINDOW_S`` (10 min) no longer counts; at
   ``MAX_BREACHES`` (3) within that window in this session the server is cut off: the breaching call still
   gets its own typed result, and the session ends ``SERVER_CUT_OFF`` before any record of that breach is
-  handed to ``on_record`` (a slow ``on_record`` never holds it open). The client keeps the times of at most
-  ``MAX_BREACHES`` recent breaches. The count belongs to this client session; a new session starts it again.
+  handed to ``on_record``, and for a listing before ``on_tools`` (a slow callback never holds it open). The
+  client keeps the times of at most ``MAX_BREACHES`` recent breaches. The count belongs to this client
+  session; a new session starts it again.
 
 A server given up or cut off is left out by the session's own ending: the client shuts the server's input
 stream and stops reading; it starts, signals and ends no process.
@@ -328,6 +329,7 @@ class McpClient:
         self._answers_dropped = 0  # in the stretch of drops under way
         self._started = False
         self._relisting = self._relist_again = False
+        self._relist_at_open = False  # a change notice came after initialized, before open finished
         self._tools = ToolList()
         self._breach_times: collections.deque[float] = collections.deque()  # at most MAX_BREACHES, the newest
         self._open = False  # open() has finished: requests other than initialize may go out
@@ -378,8 +380,11 @@ class McpClient:
             ending = self.ending
             if ending is None:
                 self._open = True
+            relist, self._relist_at_open = self._relist_at_open, False
         if ending is not None:  # the session ended before open could return it open
             raise McpSessionEnded(ending)
+        if relist:  # the change notice the server sent once it read initialized is listed now
+            self._schedule_relist()
         return result
 
     def _initialize(self, version: str, deadline: float, start_bound: bool, limit_s: float) -> dict:
@@ -508,13 +513,18 @@ class McpClient:
             tools.cut = TOOL_LIST_CUT
         with self._cond:
             self._tools = _marked_copy(tools)
-        self._callback(self._on_tools, _marked_copy(tools))
-        if tools.reason == LIST_CUT_PAGES:
-            self._breach(TOOL_LIST_CUT, {"reason": LIST_CUT_PAGES, "limit": MAX_LIST_PAGES, "listed": listed})
-        elif tools.reason == LIST_CUT_TIME:
-            self._breach(TOOL_LIST_CUT, {"reason": LIST_CUT_TIME, "limit_s": limit_s, "listed": listed})
-        elif tools.cut is not None:  # mended by the cut: recorded, not counted
-            self._callback(self._on_record, {"record": TOOL_LIST_CUT, "limit": MAX_TOOLS, "listed": listed})
+        handed = _marked_copy(tools)
+        if tools.reason in (LIST_CUT_PAGES, LIST_CUT_TIME):
+            # Counted, and a cut-off enforced, before on_tools runs (it is the breach's wake): a slow on_tools
+            # never holds a cut-off session open.
+            detail = ({"reason": LIST_CUT_PAGES, "limit": MAX_LIST_PAGES, "listed": listed}
+                      if tools.reason == LIST_CUT_PAGES else
+                      {"reason": LIST_CUT_TIME, "limit_s": limit_s, "listed": listed})
+            self._breach(TOOL_LIST_CUT, detail, wake=lambda: self._callback(self._on_tools, handed))
+        else:
+            self._callback(self._on_tools, handed)
+            if tools.cut is not None:  # mended by the cut: recorded, not counted
+                self._callback(self._on_record, {"record": TOOL_LIST_CUT, "limit": MAX_TOOLS, "listed": listed})
         return tools
 
     def begin_call(self, name: str, arguments: dict | None = None, *,
@@ -700,6 +710,7 @@ class McpClient:
                     break
                 if len(line) > MAX_MESSAGE_BYTES:
                     ending = MESSAGE_TOO_LARGE
+                    self._end(ending)  # first: a slow on_record never holds the session open
                     self._callback(self._on_record, {"record": MESSAGE_TOO_LARGE, "limit_bytes": MAX_MESSAGE_BYTES})
                     break
                 frame = decode_line(line)
@@ -826,6 +837,9 @@ class McpClient:
     def _schedule_relist(self) -> None:
         with self._cond:
             if self.protocol_version is None or self.ending is not None:
+                return
+            if not self._open:  # open has not finished: a listing now would be refused, so it waits for open
+                self._relist_at_open = True
                 return
             if self._relisting:
                 self._relist_again = True

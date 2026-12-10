@@ -1,12 +1,11 @@
 # Security policy
 
-> **Draft.** Three things in it are left to decide and are marked as placeholders:
-> the security mailbox's address, the response times, and whether the scope below
-> stands. The private vulnerability reporting switch is turned on in the settings
-> of each public repository before the first release; until then the first way of
-> reporting below may not be open. The section on what the code defends is written
-> from merged code before the first release. Until then this file is a draft and
-> the repository has no release.
+> **Draft.** One thing in it is left to decide and is marked as proposed: whether
+> the scope below stands. The private vulnerability reporting switch is turned on
+> in the settings of each public repository before the first release; until then
+> the first way of reporting below may not be open. The section on what the code
+> defends is written from merged code before the first release. Until then this
+> file is a draft and the repository has no release.
 
 ## Reporting a vulnerability
 
@@ -20,7 +19,7 @@ switched on for this repository yet: use the second way.
 
 Second, if you have no GitHub account, or the button is not shown, write to the
 project's security mailbox, a role address on the project's own domain.
-Report it privately to <role mailbox address on the project's domain: to be filled in before the first release>.
+Report it privately to contact@csl-laboratories.com.
 
 Include what you can of:
 
@@ -29,9 +28,10 @@ Include what you can of:
 - the steps that reproduce it, ideally as a script or a failing test;
 - what an attacker gains, and what they need first (which user, which access).
 
-We will acknowledge a report within <days: to be set before the first release>
-and tell you what we decided within <days: to be set before the first release>. If you want credit, we name you when the fix
-is released.
+We will acknowledge a report within 3 business days and tell you what we decided
+within 90 days. We agree with you on when a vulnerability is made public: unless we
+agree on another date, that is at most 90 days after your report reached us. If you
+want credit, we name you when the fix is released.
 
 Please do not test against other people's machines or accounts, and do not use real
 credentials, keys or tokens in a report: made-up values reproduce the same code paths.

@@ -22,7 +22,6 @@ _LIST_FIELDS = (
 )
 _RECORD_CANONICAL = {}
 _OBJECT_STATE_CANONICAL = {}
-_INDEX = None
 
 
 def object_ref(record: dict) -> dict:
@@ -132,11 +131,10 @@ def _projection_digest(state: dict) -> str:
     return hashlib.sha256(_projection_bytes(state, omit_content_digest=True)).hexdigest()
 
 
-def _record(state: dict, ref: dict | None, object_type: str | None = None) -> dict | None:
+def _record(state: dict, ref: dict | None, object_type: str | None = None, index: dict | None = None) -> dict | None:
     if ref is None:
         return None
     rec_id = ref.get("id", ref.get("lease_id"))
-    index = _INDEX
     if index is not None:
         if object_type is not None:
             candidates = index["by_type_id"].get((object_type, rec_id), ())
@@ -160,8 +158,7 @@ def _record(state: dict, ref: dict | None, object_type: str | None = None) -> di
     return None
 
 
-def _state_for(state: dict, ref: dict) -> str | None:
-    index = _INDEX
+def _state_for(state: dict, ref: dict, index: dict | None = None) -> str | None:
     if index is not None:
         item = index["state_by_ref"].get(_ref_state_key(ref))
         return None if item is None else item["state"]
@@ -223,10 +220,9 @@ def genesis(genesis_record: dict) -> dict:
     })
 
 
-def _set_object_state(state: dict, record: dict, disposition: str) -> None:
+def _set_object_state(state: dict, record: dict, disposition: str, index: dict | None = None) -> None:
     target = object_ref(record)
     item = {"object_ref": target, "state": disposition}
-    index = _INDEX
     if index is not None:
         key = _ref_state_key(target)
         pos = index["state_pos"].get(key)
@@ -243,15 +239,14 @@ def _set_object_state(state: dict, record: dict, disposition: str) -> None:
     state["object_states"].append(item)
 
 
-def _set_ref_state(state: dict, target: dict | None, disposition: str) -> None:
-    record = _record(state, target)
+def _set_ref_state(state: dict, target: dict | None, disposition: str, index: dict | None = None) -> None:
+    record = _record(state, target, index=index)
     if record is not None:
-        _set_object_state(state, record, disposition)
+        _set_object_state(state, record, disposition, index=index)
 
 
-def _insert_record(state: dict, record: dict) -> None:
+def _insert_record(state: dict, record: dict, index: dict | None = None) -> None:
     key = _record_key(record)
-    index = _INDEX
     if index is not None:
         existing = index["records"].get(key)
         if existing is not None:
@@ -291,13 +286,12 @@ def _insert_record(state: dict, record: dict) -> None:
         "effect-observation": record.get("payload", {}).get("observation", "recorded"),
         "disposition": record.get("payload", {}).get("disposition", "recorded"),
     }[record["object_type"]]
-    _set_object_state(state, record, default_state)
+    _set_object_state(state, record, default_state, index=index)
 
 
 def reduce(immutable_state: dict, ordered_event: dict) -> dict:
     """Apply one validated, contiguous event to an immutable projection."""
 
-    global _INDEX
     _bind_projection(immutable_state)
     validate_event_envelope(ordered_event)
     event = ordered_event
@@ -319,23 +313,24 @@ def reduce(immutable_state: dict, ordered_event: dict) -> dict:
         raise M1AError("E-DIGEST-MISMATCH", "state delta digest")
 
     state = _working_copy(immutable_state)
-    _INDEX = _index_projection(state)
+    # The index is this call's own: a reduce on another thread, or an admit or a packet derivation, never sees it.
+    index = _index_projection(state)
     try:
         for record in [event["primary_record"], *event["related_records"]]:
             if digest(record, omit_content_digest=True) != record.get("content_digest"):
                 raise M1AError("E-DIGEST-MISMATCH", "record content digest")
-            _insert_record(state, record)
+            _insert_record(state, record, index=index)
             payload = record["payload"]
             if record["object_type"] == "work-packet":
-                _set_ref_state(state, payload["supersedes_packet_ref"], "stale")
+                _set_ref_state(state, payload["supersedes_packet_ref"], "stale", index=index)
             elif record["object_type"] in ("work-lease", "executive-lease"):
                 old = payload["supersedes_lease_ref"]
                 if old:
-                    prior = _record(state, old, record["object_type"])
+                    prior = _record(state, old, record["object_type"], index=index)
                     if prior is not None:
-                        _set_object_state(state, prior, "replaced")
+                        _set_object_state(state, prior, "replaced", index=index)
             elif record["object_type"] == "route-assignment":
-                _set_ref_state(state, payload["supersedes_route_ref"], "released")
+                _set_ref_state(state, payload["supersedes_route_ref"], "released", index=index)
 
         primary = event["primary_record"]
         payload = primary["payload"]
@@ -343,42 +338,42 @@ def reduce(immutable_state: dict, ordered_event: dict) -> dict:
         if event_type == "GoalSpecAccepted":
             state["operative_goal_ref"] = object_ref(primary)
         elif event_type == "GoalSpecAmended":
-            _set_ref_state(state, payload["old_goal_ref"], "superseded")
+            _set_ref_state(state, payload["old_goal_ref"], "superseded", index=index)
             state["operative_goal_ref"] = object_ref(event["related_records"][0])
         elif event_type == "ArmRunStarted":
             state["active_arm_run_ref"] = object_ref(primary)
         elif event_type == "PlanRevisionAdmitted":
             if payload["prior_plan_ref"]:
-                _set_ref_state(state, payload["prior_plan_ref"], "superseded")
+                _set_ref_state(state, payload["prior_plan_ref"], "superseded", index=index)
             state["active_plan_ref"] = object_ref(primary)
             state["terminal_status"] = "nonterminal"
         elif event_type == "WorkerResultRecorded":
             packet_ref = payload["work_packet_ref"]
-            _set_ref_state(state, packet_ref, "result-submitted")
-            packet = _record(state, packet_ref, "work-packet")
+            _set_ref_state(state, packet_ref, "result-submitted", index=index)
+            packet = _record(state, packet_ref, "work-packet", index=index)
             if packet is not None:
-                _set_ref_state(state, packet["payload"]["task_ref"], "gate-pending")
+                _set_ref_state(state, packet["payload"]["task_ref"], "gate-pending", index=index)
         elif event_type == "GateResultRecorded":
             passed = payload["disposition"] == "pass"
-            _set_ref_state(state, payload["task_ref"], "verified" if passed else "failed")
-            _set_ref_state(state, payload["work_packet_ref"], "gate-passed" if passed else "failed")
+            _set_ref_state(state, payload["task_ref"], "verified" if passed else "failed", index=index)
+            _set_ref_state(state, payload["work_packet_ref"], "gate-passed" if passed else "failed", index=index)
         elif event_type == "RetryAdmitted":
             state["consumed_novelty_delta_digests"].append(payload["novelty_delta_digest"])
-            _set_ref_state(state, payload["task_ref"], "ready")
+            _set_ref_state(state, payload["task_ref"], "ready", index=index)
         elif event_type == "BlockerRaised":
             state["open_blocker_refs"].append(object_ref(primary))
-            _set_ref_state(state, payload["blocked_object_ref"], "blocked")
+            _set_ref_state(state, payload["blocked_object_ref"], "blocked", index=index)
         elif event_type == "EscalationRaised":
             state["open_escalation_refs"].append(object_ref(primary))
-            _set_ref_state(state, payload["source_blocker_ref"], "escalated")
+            _set_ref_state(state, payload["source_blocker_ref"], "escalated", index=index)
         elif event_type == "PauseApplied":
             state["current_pause_epoch"] = payload["new_pause_epoch"]
         elif event_type == "EffectObservationRecorded" and payload["observation"] == "ambiguous":
             state["ambiguous_effect_refs"].append(object_ref(primary))
-            _set_ref_state(state, payload["work_packet_ref"], "quarantined")
-            packet = _record(state, payload["work_packet_ref"], "work-packet")
+            _set_ref_state(state, payload["work_packet_ref"], "quarantined", index=index)
+            packet = _record(state, payload["work_packet_ref"], "work-packet", index=index)
             if packet is not None:
-                _set_ref_state(state, packet["payload"]["task_ref"], "quarantined")
+                _set_ref_state(state, packet["payload"]["task_ref"], "quarantined", index=index)
         elif event_type == "PlanVerifierDecisionRecorded":
             active = state["active_plan_ref"]
             exact_active = active is not None and active == payload["plan_ref"]
@@ -401,13 +396,13 @@ def reduce(immutable_state: dict, ordered_event: dict) -> dict:
                     else "terminal-verified-downgraded"
                 )
                 state["terminal_status"] = terminal
-                _set_ref_state(state, payload["plan_ref"], terminal)
+                _set_ref_state(state, payload["plan_ref"], terminal, index=index)
                 for task in plan_tasks:
-                    _set_object_state(state, task, "complete")
+                    _set_object_state(state, task, "complete", index=index)
                     for packet in state["records"]:
                         if (packet["object_type"] == "work-packet"
                                 and packet["payload"]["task_ref"] == object_ref(task)):
-                            _set_object_state(state, packet, "consumed")
+                            _set_object_state(state, packet, "consumed", index=index)
         elif event_type in (
             "PlanItemDisposed", "PacketFenced", "LeaseFenced", "EffectDisposed",
             "EvidenceDisposed",
@@ -417,14 +412,14 @@ def reduce(immutable_state: dict, ordered_event: dict) -> dict:
                 "supersede": "superseded", "cancel": "canceled", "retain-definition": "admitted",
             }.get(payload["disposition"])
             if target is not None:
-                _set_ref_state(state, payload["object_ref"], target)
+                _set_ref_state(state, payload["object_ref"], target, index=index)
 
         state["state_version"] += 1
         state["last_event_sequence"] = event["sequence"]
         state["last_event_digest"] = event["content_digest"]
         return _sealed_state(state)
     finally:
-        _INDEX = None
+        index = None  # noqa: F841 - dropped with the call
 
 
 def _domain_record(object_type: str, schema_version: str, record_id: str, payload: dict,

@@ -381,6 +381,7 @@ class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
             self.assertEqual(sorted(listed | {root / name for name in made[:3]}), _windows_refusal_files(root))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     if sys.argv[1:2] == [_FLAG]:
         raise SystemExit(_child_main(sys.argv[2:]))

@@ -502,5 +502,6 @@ class Adv2InventoryTests(Adv2HostCase):
             encode_frame({'ok': True, 'result': answer})
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

@@ -86,5 +86,6 @@ class RevocationStoreTests(unittest.TestCase):
         self.assertEqual(again.generation(KID), 2)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

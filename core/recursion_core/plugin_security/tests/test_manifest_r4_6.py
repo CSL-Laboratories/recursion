@@ -616,5 +616,6 @@ class InstallReaderBindingTests(unittest.TestCase):
         return grant.developer_key_id == value or (value is None and grant.developer_key_id is None)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

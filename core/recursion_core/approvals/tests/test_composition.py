@@ -188,5 +188,6 @@ class SecondStartTests(_Base):
         self.assertEqual(drawn, [approval_id])
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

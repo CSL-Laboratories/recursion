@@ -99,5 +99,6 @@ class Adv2RealGilTests(unittest.TestCase):
         self.assertEqual(out['read_again'], [503, {'error': 'unavailable: core_poisoned_restart_required'}])
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

@@ -60,7 +60,7 @@ from typing import Callable, ContextManager
 from .approval import SCOPE_FIELDS
 from .breaker import ConnectionBreaker
 from .canonical import MAX_INT, canonical, parse
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .signing import key_id, parse_public_key, verify
 
 __all__ = ["PROFILE_SCHEMA", "Authority", "create_ledger"]
@@ -98,6 +98,7 @@ def _model_version_ok(value: object) -> bool:
 def create_ledger(path: str, anchor_public_key: str) -> None:
     """Installer step: create the ledger bound to one anchor. Refuses if it exists."""
     parse_public_key(anchor_public_key)
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)
@@ -125,6 +126,7 @@ class Authority:
         self._clock = clock
         if not os.path.isfile(ledger_path):
             raise Refused("ledger_missing")
+        refuse_sqlite_wal_bug()  # before SQLite opens the file
         self._db = None
         try:
             self._db = sqlite3.connect(ledger_path, isolation_level=None, check_same_thread=False,

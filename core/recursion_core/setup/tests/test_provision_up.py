@@ -467,5 +467,6 @@ class ProvisionAndUpOffLinuxTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

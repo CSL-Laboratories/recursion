@@ -778,5 +778,6 @@ class AnchorKeyTests(unittest.TestCase):
                 self.assertIn(target_parent, synced_on_retry,
                               "retry skipped _sync_parents because authority_dir already existed")
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

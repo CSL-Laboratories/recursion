@@ -189,5 +189,6 @@ class VerifyCacheTests(unittest.TestCase):
         self.assertEqual(spent, 10_000)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

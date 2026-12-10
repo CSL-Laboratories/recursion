@@ -12,3 +12,12 @@ class Refused(Exception):
         super().__init__(code if not detail else f"{code}: {detail}")
         self.code = code
         self.detail = detail
+
+
+def refuse_sqlite_wal_bug() -> None:
+    """Before a plugin store makes or opens a file: ``store_sqlite_wal_bug`` on an SQLite with the WAL-reset bug
+    (the one rule: ``recursion_core.events.db.sqlite_wal_refusal``). No setting accepts this risk in this build."""
+    from recursion_core.events.db import SQLITE_WAL_BUG, sqlite_wal_refusal
+    message = sqlite_wal_refusal()
+    if message is not None:
+        raise Refused(SQLITE_WAL_BUG, message)

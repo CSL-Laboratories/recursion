@@ -559,5 +559,6 @@ class RefusedWriteTakesUpTheRowTests(unittest.TestCase):
                 # the same answer as the helper gives for the generation B answers
                 self.assertEqual(self._order_for_a_grant_citing(cited, b.generation(dev_kid)), order)
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

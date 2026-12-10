@@ -193,7 +193,7 @@ class ProfileTests(unittest.TestCase):
                 self.assertNotIn(FAKE, repr(env))
 
     def test_allowlist_counts(self) -> None:
-        # 29 Nov 5 names + ALL_PROXY, all_proxy, XDG_RUNTIME_DIR (PRODUCT.md d84cdd26 section 11.5, C1-46).
+        # 29 Nov 5 names + ALL_PROXY, all_proxy, XDG_RUNTIME_DIR (PRODUCT.md 2e8ff6d9 section 11.5, C1-46).
         self.assertEqual(32, len(BASE_NAMES))
         self.assertEqual(32, len(set(BASE_NAMES)))
         self.assertLessEqual({"ALL_PROXY", "all_proxy", "XDG_RUNTIME_DIR"}, set(BASE_NAMES))
@@ -509,9 +509,21 @@ class ProfileTests(unittest.TestCase):
             ValidatedEnv({"PATH": "/usr/bin"}, "codex", ())
 
     def test_windows_refuses_instead_of_passing_values_unchecked(self) -> None:
+        # os.name nt builds the Windows allow-list. A parent credential is dropped, not passed through.
+        parent = {"ANTHROPIC_API_KEY": FAKE, "SystemRoot": "/windows", "PATH": "/windows"}
+        # A Windows host (ntpath, Python 3.13 and later) reads a home with no drive as not absolute.
+        home = "C:\\route\\home" if os.path.sep == "\\" else "/route/home"
+        with mock.patch("recursion_core.child_env.policy.os.name", "nt"):
+            env = build_child_env("codex", home=home, auth_mode=SUB, parent=parent)
+        self.assertNotIn("ANTHROPIC_API_KEY", env)
+        self.assertIn("ANTHROPIC_API_KEY", env.dropped)
+        self.assertNotIn(FAKE, env.to_dict().values())
+        self.assertEqual(home, env["USERPROFILE"])
+        self.assertEqual("/windows", env["SystemRoot"])
+        self.assertNotIn("PATH", env)
         with mock.patch("recursion_core.child_env.policy.os.name", "nt"), self.assertRaises(EnvRefused) as caught:
-            build_child_env("codex", home="C:\\x", auth_mode=SUB, parent={})
-        self.assertEqual("platform_unsupported", caught.exception.cause)
+            build_child_env("codex", home="not-absolute", auth_mode=SUB, parent=parent)
+        self.assertEqual(("HOME", "home_unsafe"), (caught.exception.name, caught.exception.cause))
 
 
 class AuthRouteTests(unittest.TestCase):

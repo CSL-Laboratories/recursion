@@ -24,3 +24,7 @@ control_listen_backlog = 1024
 [tui]
 # Wait up to half a second on quit for an in-flight Stop answer before exiting.
 close_stop_wait_ms = 500
+
+[accept_risk]
+# Accepted risks end after a day at most.
+longest_hours = 24

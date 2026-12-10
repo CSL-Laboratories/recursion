@@ -3025,6 +3025,79 @@
         "keyword": "maxItems",
         "at": "/landlock_scopes"
       }
+    },
+    {
+      "file": "good/host.v1/h13-host-hello-with-wall.json",
+      "schema": "host.v1.json#/$defs/hello",
+      "shows": "A host hello may carry its wall.v1 self-probe record."
+    },
+    {
+      "file": "good/host.v1/h14-plugin-wall-unproven.json",
+      "schema": "host.v1.json#/$defs/refusal",
+      "shows": "A host whose wall is unproven refuses loads with plugin_wall_unproven."
+    },
+    {
+      "file": "bad/host.v1/b12-hello-with-non-object-wall.json",
+      "schema": "host.v1.json#/$defs/hello",
+      "rule": "The optional wall field on hello must be a wall.v1 object.",
+      "expect": {
+        "keyword": "type",
+        "at": "/wall"
+      }
+    },
+    {
+      "file": "bad/host.v1/b13-hello-with-invalid-wall-record.json",
+      "schema": "host.v1.json#/$defs/hello",
+      "rule": "A hello wall field must satisfy wall.v1.json.",
+      "expect": {
+        "keyword": "minimum",
+        "at": "/wall/landlock_abi"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b33-proven-crediting-truncation-to-the-filter-at-abi-3.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall at Landlock ABI 3 or above credits truncation to Landlock, not the filter.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/writes/truncate"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b34-proven-at-abi-6-crediting-every-write-to-the-filter.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall at Landlock ABI 6 credits every write kind to Landlock, not the filter.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/writes/open_for_write"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b35-proven-below-abi-3-with-truncation-refused-elsewhere.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall below Landlock ABI 3 requires truncation refused by the filter, not elsewhere.",
+      "expect": {
+        "keyword": "enum",
+        "at": "/writes/truncate"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b36-proven-below-abi-3-crediting-truncation-to-landlock.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall below Landlock ABI 3 requires truncation refused by the filter, not Landlock.",
+      "expect": {
+        "keyword": "const",
+        "at": "/writes/truncate"
+      }
+    },
+    {
+      "file": "bad/wall.v1/b37-proven-at-abi-6-with-duplicate-scopes.json",
+      "schema": "wall.v1.json",
+      "rule": "A proven wall at Landlock ABI 6 requires two distinct scopes, never a duplicate.",
+      "expect": {
+        "keyword": "uniqueItems",
+        "at": "/landlock_scopes"
+      }
     }
   ]
 }

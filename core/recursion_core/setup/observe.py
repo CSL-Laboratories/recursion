@@ -40,6 +40,7 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import shutil
 import stat
 import subprocess
@@ -471,8 +472,9 @@ def _default_runner(argv: list) -> int:
     wanted = tuple(argv)
     if wanted not in {("claude", "auth", "status"), ("codex", "login", "status")}:
         raise OSError(errno.EINVAL, "not a login status command")
-    binary = shutil.which(wanted[0])
-    if not binary:
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+    binary = shutil.which(wanted[0], path=search) if search else None
+    if not binary or not os.path.isabs(binary):
         raise FileNotFoundError(wanted[0])
     try:
         done = subprocess.run(
@@ -495,8 +497,13 @@ def _login_env() -> dict:
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"):
         value = os.environ.get(name)
         if type(value) is str:
-            kept[name] = value
+            kept[name] = _absolute_path(value) if name == "PATH" else value
     return kept
+
+
+def _absolute_path(value: str) -> str:
+    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
 
 
 def _extra_flag(name: str) -> int:
@@ -606,14 +613,17 @@ def _persist(state_home: str, home: str, report: dict) -> str:
 
 def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None) -> None:
     _refuse_linked_component(path, base=base)
-    if os.path.islink(path):
-        raise OSError(errno.ELOOP, "link", path)
-    if os.path.isdir(path):
+    # One lstat tells a link, a folder and anything else apart in the same look, so a folder
+    # another caller makes meanwhile is never taken for something that is not a folder.
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        _refuse_unless_dir(path, info)
         if tighten:
             os.chmod(path, 0o700)
         return
-    if os.path.lexists(path):
-        raise NotADirectoryError(errno.ENOTDIR, "not a directory", path)
     parent = os.path.dirname(path)
     parent_at_or_above_base = (
         base is not None
@@ -627,11 +637,22 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
         _ensure_dir(parent, home=home, tighten=False, base=base)
     try:
         os.mkdir(path, 0o700)
-    except FileExistsError:
-        # The other caller created this directory. A symlink is still refused.
-        if os.path.islink(path) or not os.path.isdir(path):
-            raise
+    except FileExistsError as exc:
+        # The other caller made something here first. One lstat judges it: only a folder that
+        # is no link is used; a symlink is still refused.
+        try:
+            info = os.lstat(path)
+        except OSError:
+            raise exc from None
+        _refuse_unless_dir(path, info, cause=exc)
     os.chmod(path, 0o700)
+
+
+def _refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError(errno.ELOOP, "link", path) from cause
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "not a directory", path) from cause
 
 
 def _real_dir(path: str) -> bool:
@@ -701,6 +722,50 @@ def _retry_nt_sharing(action, *, before=None):
                 raise
         time.sleep(min(0.002 * (attempt + 1), 0.02))
         attempt += 1
+
+
+_NT_KERNEL32 = None
+
+
+def _nt_kernel32():
+    """Lazily bind ``kernel32`` ``SetLastError``/``GetLastError`` on real Windows, None elsewhere."""
+
+    global _NT_KERNEL32
+    if _NT_KERNEL32 is None and sys.platform == "win32":
+        import ctypes
+
+        windll = getattr(ctypes, "WinDLL", None)
+        if windll is None:
+            return None
+        dll = windll("kernel32", use_last_error=False)
+        dll.SetLastError.argtypes = [ctypes.c_uint32]
+        dll.SetLastError.restype = None
+        dll.GetLastError.argtypes = []
+        dll.GetLastError.restype = ctypes.c_uint32
+        _NT_KERNEL32 = dll
+    return _NT_KERNEL32
+
+
+def _open_record_nt(target_ref: str, flags: int) -> int:
+    """Open ``target_ref`` via ``os.open``, preserving the Win32 error code dropped by the Windows CRT.
+
+    On Windows ``os.open`` calls UCRT ``_wopen``, which reports ``ERROR_SHARING_VIOLATION`` (32) and
+    ``ERROR_ACCESS_DENIED`` (5) as ``PermissionError(errno.EACCES)`` with ``winerror=None`` while
+    leaving the thread-local Win32 last error set. Attaching that code lets ``_retry_nt_sharing``
+    retry real sharing violations without retrying non-sharing ``PermissionError`` failures.
+    """
+
+    kernel32 = _nt_kernel32()
+    if kernel32 is not None:
+        kernel32.SetLastError(0)
+    try:
+        return os.open(target_ref, flags)
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) is None and kernel32 is not None:
+            code = int(kernel32.GetLastError())
+            if code:
+                exc.winerror = code
+        raise
 
 
 def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
@@ -815,7 +880,7 @@ def _read_record(path: str, *, dir_fd: int | None = None) -> str:
             if _is_link(target_ref, dir_fd=None):
                 raise OSError(errno.ELOOP, "link", path)
 
-        fd = _retry_nt_sharing(lambda: os.open(target_ref, flags), before=check_not_link)
+        fd = _retry_nt_sharing(lambda: _open_record_nt(target_ref, flags), before=check_not_link)
     else:
         fd = os.open(target_ref, flags, dir_fd=dir_fd)
     try:

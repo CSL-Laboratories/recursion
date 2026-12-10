@@ -519,6 +519,7 @@ class EventStore:
         self._lock_fd = self._take_file_lock(self._path + '.lock')
         try:
             self._make_file(self._path)
+            self._reader_path = os.path.realpath(self._path)
             self._open()
         except BaseException:
             os.close(self._lock_fd)
@@ -528,7 +529,8 @@ class EventStore:
     # -- opening
 
     def _setup(self, path: str, clock) -> None:
-        self._path = path
+        self._path = os.path.abspath(path)
+        self._reader_path = self._path
         self._clock = clock if clock is not None else time.time
         self._lock = threading.Lock()            # the helper's lock: one transaction owner at a time
         self._guard = threading.Lock()           # closed, failed and the open count; never held while waiting
@@ -1064,7 +1066,7 @@ class EventStore:
                 raise StoreError('store_failed')
 
     def _reader_connect(self):
-        conn = sqlite3.connect(_reader_uri(self._path), uri=True, isolation_level=None, check_same_thread=False,
+        conn = sqlite3.connect(_reader_uri(self._reader_path), uri=True, isolation_level=None, check_same_thread=False,
                                timeout=_READ_TIMEOUT_S)
         try:
             conn.execute('PRAGMA query_only=ON')

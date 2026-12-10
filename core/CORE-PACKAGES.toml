@@ -29,7 +29,7 @@
 [summary]
 # The number of for_owner rows. The test is red when it differs from the count of those rows, so the number
 # always equals the count and a new waiting package shows as a raised number in the change.
-for_owner_max = 12
+for_owner_max = 14
 # What a passed leave_by does: "red" (the test is red) or "print" (the printed state line names the row and its date).
 leave_by_passed = "red"
 
@@ -42,7 +42,8 @@ ignored_folders = ["__pycache__"]
 # holds only imports, assignments, test case classes, test functions and the __main__ guard. Anything else is red.
 test_folders = []
 # Files directly under the core that are neither modules nor folders. A module named here is red.
-other_files = []
+# LICENSE and NOTICE are byte-equal copies of the root files, so the wheel carries them (pyproject.toml).
+other_files = ["LICENSE", "NOTICE"]
 
 [sweep]
 # Where the contract is given (CSL_RESEARCH_VAULT), the test reads the files named in scan and is red on a heading of
@@ -135,6 +136,14 @@ builds_it = [
 ]
 
 [[package]]
+name = "computer_site"
+section = "for_owner"
+what = "Test ground for the browser front: a sealed local site of two loopback servers with request logs of their own."
+builds_it = [
+  { kind = "lane", ref = "G1", contract = "pinned" },
+]
+
+[[package]]
 name = "control_transport"
 section = "for_owner"
 what = "The local control socket (Unix, peer credentials) with no network listener."
@@ -208,6 +217,15 @@ section = "for_owner"
 what = "A terminal client that fills the screen and talks to the control API."
 builds_it = [
   { kind = "lane", ref = "G8", contract = "pinned" },
+]
+
+[[package]]
+name = "win32"
+section = "for_owner"
+what = "The Windows state folder kept to its user by an access list, and the lock that lets one daemon run for that user."
+builds_it = [
+  { kind = "lane", ref = "P2", contract = "pinned" },
+  { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
 [[package]]

@@ -874,18 +874,29 @@ class _Run:
         for name in ground.below:
             path = os.path.join(path, name)
             made = False
+            race_errnos = (errno.ELOOP, errno.ENOTDIR, getattr(errno, "EMLINK", -1))
             try:
+                below = os.open(name, _FOLDER_OPEN, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    _mkdir(name, _DIR_MODE, dir_fd=fd)
+                    made = True
+                except FileExistsError:
+                    pass  # another caller made it since the look: held to the same rules below
+                except OSError as exc:
+                    if exc.errno == errno.ENOENT:  # judged parent folder was removed while held
+                        raise changed from None
+                    raise  # real filesystem error (ENOSPC, EROFS, EACCES, etc.): propagate as raised
                 try:
                     below = os.open(name, _FOLDER_OPEN, dir_fd=fd)
-                except FileNotFoundError:
-                    try:
-                        _mkdir(name, _DIR_MODE, dir_fd=fd)
-                        made = True
-                    except FileExistsError:
-                        pass  # another caller made it since the look: held to the same rules below
-                    below = os.open(name, _FOLDER_OPEN, dir_fd=fd)
-            except OSError:
-                raise changed from None
+                except OSError as exc:
+                    if exc.errno in (*race_errnos, errno.ENOENT):
+                        raise changed from None
+                    raise
+            except OSError as exc:
+                if exc.errno in race_errnos:
+                    raise changed from None
+                raise
             self.held.callback(os.close, below)
             info = os.fstat(below)
             if made:

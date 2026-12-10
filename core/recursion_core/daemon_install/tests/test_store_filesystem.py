@@ -44,6 +44,7 @@ COMMAND = "Check a folder with: "
 # tearDownModule from mount_stub, so none reads the machine's own mount table.
 PINNED = (
     "recursion_core.daemon.tests.test_installed_profile_stores",
+    "recursion_core.daemon.tests.test_revocation_store_fail_closed",
     "recursion_core.daemon_install.tests.test_anchor_key",
     "recursion_core.daemon_install.tests.test_chosen_state_home",
     "recursion_core.daemon_install.tests.test_daemon_install",
@@ -1686,6 +1687,68 @@ class StoresBuiltOnTheirOwnDiskTests(unittest.TestCase):
         leftovers = [name for name in os.listdir(paths.store_dir)] if os.path.isdir(paths.store_dir) else []
         self.assertEqual([name for name in leftovers if name.endswith(".build")], [])
         self.assertEqual(os.listdir(self.scratch), [])
+
+
+@unittest.skipUnless(LINUX, "the installer is Linux-only")
+class MissingStoreFolderErrorTests(unittest.TestCase):
+    """Real filesystem errors creating a missing store folder propagate; only race/swap conditions
+    become store_ground_changed."""
+
+    def setUp(self):
+        self.case = tempfile.mkdtemp(prefix="rc-store-mkdir-err-")
+        self.addCleanup(shutil.rmtree, self.case, True)
+        self.home = os.path.join(self.case, "home")
+        os.makedirs(self.home, 0o700)
+        self.table = mount_stub.write_table(self.case, "20 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n")
+        patcher = mock.patch.object(INSTALL, "_MOUNTINFO", self.table, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_real_filesystem_errors_creating_missing_store_folder_propagate(self):
+        for code, msg in ((errno.ENOSPC, "No space left on device"),
+                          (errno.EROFS, "Read-only file system"),
+                          (errno.EACCES, "Permission denied")):
+            with self.subTest(errno=errno.errorcode[code]):
+                home = os.path.join(self.case, f"home-{errno.errorcode[code]}")
+                os.makedirs(home, 0o700)
+
+                def fail_mkdir(name, mode=0o700, *, dir_fd=None, _code=code, _msg=msg):
+                    if dir_fd is not None:
+                        raise OSError(_code, _msg, name)
+                    return os.mkdir(name, mode)
+
+                with mock.patch.object(INSTALL, "_mkdir", side_effect=fail_mkdir):
+                    with self.assertRaises(OSError) as caught:
+                        install(Roots(home=home), EXEC)
+                self.assertNotIsInstance(caught.exception, InstallRefused)
+                self.assertEqual(caught.exception.errno, code)
+
+    def test_swap_with_symlink_or_file_at_missing_store_folder_stays_store_ground_changed(self):
+        real_mkdir = INSTALL._mkdir
+        for kind in ("symlink", "file"):
+            with self.subTest(kind=kind):
+                home = os.path.join(self.case, f"home-swap-{kind}")
+                os.makedirs(home, 0o700)
+                target = os.path.join(self.case, f"target-{kind}")
+                os.makedirs(target, 0o700)
+                swapped = False
+
+                def race_mkdir(name, mode=0o700, *, dir_fd=None, _kind=kind, _target=target):
+                    nonlocal swapped
+                    if dir_fd is not None and not swapped:
+                        swapped = True
+                        if _kind == "symlink":
+                            os.symlink(_target, name, dir_fd=dir_fd)
+                        else:
+                            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dir_fd)
+                            os.close(fd)
+                        raise FileExistsError(errno.EEXIST, "File exists", name)
+                    return real_mkdir(name, mode, dir_fd=dir_fd)
+
+                with mock.patch.object(INSTALL, "_mkdir", side_effect=race_mkdir):
+                    with self.assertRaises(InstallRefused) as caught:
+                        install(Roots(home=home), EXEC)
+                self.assertEqual(caught.exception.kind, "store_ground_changed")
 
 if __name__ == "__main__":
     unittest.main()

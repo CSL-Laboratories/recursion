@@ -447,6 +447,23 @@ def _cleaned(nodes: list[ast.AST], nested: list[ast.AST], params: set[str]) -> f
     does not follow the flow of statements, so a parameter given a shown form (``url = shown_address(url)``) is
     still raw."""
 
+    # The head of a nested definition runs in this function: the decorators, defaults, keyword defaults and
+    # annotations of a def, and the bases, keywords and decorators of a class. A walrus there binds a local here,
+    # at any depth of the expression, but _scope_nodes lists only the top node of a decorator or default and no
+    # class base. Every node of those expressions joins the bindings read here; the nested bodies stay out.
+    heads: list[ast.AST] = []
+    for node in nested:
+        heads += node.decorator_list
+        if isinstance(node, ast.ClassDef):
+            heads += [*node.bases, *(keyword.value for keyword in node.keywords)]
+        else:
+            args = node.args
+            heads += [d for d in (*args.defaults, *args.kw_defaults) if d is not None]
+            named = [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]
+            heads += [a.annotation for a in named if a is not None and a.annotation is not None]
+            heads += [node.returns] if node.returns is not None else []
+    listed = {id(node) for node in nodes}
+    nodes = [*nodes, *(inner for head in heads for inner in ast.walk(head) if id(inner) not in listed)]
     barred = set(params) | {node.name for node in nested}
     for node in nested:
         # A function nested at any depth (a method of a nested class too) that names a local nonlocal can rebind

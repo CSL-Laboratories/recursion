@@ -189,6 +189,39 @@ class CleanLocalTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.assertEqual(structure.scan_source(source, "x.py"), [], source)
 
+    def test_a_walrus_in_the_head_of_a_nested_definition_rebinds_the_local(self) -> None:
+        # Decorators, defaults and keyword defaults of a nested def (its annotations too, before 3.14), and the
+        # bases, keywords and decorators of a nested class, run in the enclosing function: a walrus there binds
+        # the enclosing local, however deep in the expression it sits.
+        head = {
+            "a default": "    def g(x=((shown_url := url),)):\n        pass\n",
+            "a keyword default": "    def g(*, k=[(shown_url := url)]):\n        pass\n",
+            "an async default": "    async def g(x=wrap((shown_url := url))):\n        pass\n",
+            "a decorator": "    @register((shown_url := url))\n    def g():\n        pass\n",
+            "an annotation": "    def g(x: wrap((shown_url := url))):\n        pass\n",
+            "a comprehension in a default": "    def g(x=[(shown_url := u) for u in (url,)]):\n        pass\n",
+            "a class base": "    class C(base_for((shown_url := url))):\n        pass\n",
+            "a class keyword": "    class C(metaclass=pick((shown_url := url))):\n        pass\n",
+            "a class decorator": "    @tag((shown_url := url))\n    class C:\n        pass\n",
+        }
+        for kind, middle in head.items():
+            source = "def f(url):\n    shown_url = shown_address(url)\n" + middle + "    print(shown_url)\n"
+            with self.subTest(kind=kind):
+                self.assertNotEqual(structure.scan_source(source, "x.py"), [], source)
+
+    def test_a_nested_definition_head_that_keeps_the_local_shown_keeps_it_clean(self) -> None:
+        kept = {
+            "a shown form in a default": "    def g(x=[(shown_url := shown_address(url))]):\n        pass\n",
+            "a shown form in a class base": "    class C(base_for((shown_url := shown_address(url)))):\n        pass\n",
+            "another name in a default": "    def g(x=(other := url)):\n        return other\n",
+            "a walrus in the nested body": "    def g():\n        return (shown_url := url)\n",
+            "a walrus in a nested class body": "    class C:\n        shown_url = url\n",
+        }
+        for kind, middle in kept.items():
+            source = "def f(url):\n    shown_url = shown_address(url)\n" + middle + "    print(shown_url)\n"
+            with self.subTest(kind=kind):
+                self.assertEqual(structure.scan_source(source, "x.py"), [], source)
+
 
 if __name__ == "__main__":
     unittest.main()

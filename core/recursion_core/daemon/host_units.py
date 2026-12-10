@@ -300,6 +300,8 @@ class HostUnit:
         self.stop_words = ''  # what a person reads when the system did not confirm this host's Stop
         self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
         self.refusals_dropped = 0  # unsolicited refusals discarded once self.refusals reaches _REFUSALS_MAX
+        self.wall = None  # the wall record the host's hello carried (the host's own word), or None
+        self.load_answer = None  # with confirm_load: the value of the host's result to the load
         self._sock, self._process = sock, process
         # What the host wrote that no read has taken yet is self._buffer[self._cursor:]: a frame taken moves the cursor
         # instead of copying the rest, so a read costs the frame's own length, not the buffer's.
@@ -474,8 +476,14 @@ class PluginHostUnits:
                  call_deadline_s=CALL_DEADLINE_S, start_deadline_s=START_DEADLINE_S, properties=(), core_folder=None,
                  stop_confirm_s=STOP_CONFIRM_S, stop_confirm_poll_s=STOP_CONFIRM_POLL_S,
                  call_daemon_time_max_s=CALL_DAEMON_TIME_MAX_S, restarts_max=RESTARTS_MAX,
-                 restarts_window_s=RESTARTS_WINDOW_S):
+                 restarts_window_s=RESTARTS_WINDOW_S, confirm_load=False):
         require_launcher_platform()
+        if type(confirm_load) is not bool:
+            raise ValueError(f'confirm_load = {reprlib.repr(confirm_load)} is not True or False')
+        # confirm_load: the load carries an id and a start waits for its one answer (host.v1.json draft 11); a
+        # refusal, or no answer within the start's bound, ends the host and the start is not_started. False sends
+        # the load of draft 10 and reads nothing after it, as before.
+        self._confirm_load = confirm_load
         self._manager, self._state, self._core = manager, Path(state_dir), core
         self._python = python or sys.executable
         self._core_folder = _core_folder(CORE_FOLDER if core_folder is None else core_folder)
@@ -763,7 +771,8 @@ class PluginHostUnits:
         with self._lock:
             replacements = self._replacements.get(plugin_id, 0)  # a start of the plugin after this makes it late
         end = hc.DaemonEnd(plugin_id, self._core)
-        load = end.load(plugin_id, manifest, files)
+        load_id = next(self._ids) if self._confirm_load else None  # one counter with the calls: no id is used twice
+        load = end.load(plugin_id, manifest, files, id_=load_id)
         token = secrets.token_hex(8)
         unit = f'recursion-host-{token}.service'
         if not HOST_UNIT.fullmatch(unit):
@@ -843,8 +852,12 @@ class PluginHostUnits:
             if not group or Path(group).name != unit:
                 raise HostUnavailable(plugin_id, NOT_STARTED, 'the unit has no control group')
             host.group = group
+            host.wall = hello.get('wall') if type(hello.get('wall')) is dict else None
             host.send({'type': 'hello', 'channel': hc.CHANNEL, 'gil_check': self._gil_check}, deadline)
-            host.send_frame(load, deadline)
+            if load_id is None:
+                host.send_frame(load, deadline)
+            else:
+                host.load_answer = self._await_load_answer(host, load_id, load, deadline, row)
         except BaseException as exc:
             refused = host.start_refusal() if isinstance(exc, (OSError, HostUnavailable)) else None
             with self._lock:
@@ -878,9 +891,28 @@ class PluginHostUnits:
                                   'starting; that start runs the plugin')
         raise HostUnavailable(plugin_id, STOPPED)
 
-    def _exchange(self, host, message, frame, deadline):
+    def _await_load_answer(self, host, load_id, load, deadline, row):
+        """Send the load (``load``, its frame, carrying ``load_id``) and read until its one answer, answering what the
+        host asks of the core on the way. Returns the value of the host's result. A refusal of the load, a refusal
+        that answers nothing (nothing else is in flight during a start), the end of the channel, or no answer within
+        the start's bound (``row``) is HostUnavailable(not_started), never a private exception."""
+        try:
+            answer = self._exchange(host, {'id': load_id}, load, deadline, row=row, starting=True)
+        except _HostWentAway as gone:
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, gone.detail or gone.reason) from None
+        if answer['type'] == 'refusal':
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, f"{answer['code']}: {answer['detail']}")
+        value = answer['value']
+        if (type(value) is not dict or type(value.get('offers')) is not list
+                or not all(type(name) is str for name in value['offers']) or type(value.get('bind_core')) is not str):
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, "the host's answer to its load is not a load answer")
+        return value
+
+    def _exchange(self, host, message, frame, deadline, *, row=None, starting=False):
         """Send one call (``frame``, checked before) and read until its answer, answering what the host asks of the
-        core on the way."""
+        core on the way. ``starting``: the frame is a start's load, so a refusal that answers nothing ends the
+        exchange at once, and ``row`` (the settings row the start's ``deadline`` comes from) is named when that
+        bound passes."""
         daemon_time = 0.0
         most = self._call_daemon_time_max_s
         try:
@@ -897,6 +929,8 @@ class PluginHostUnits:
                 if kind == 'refusal' and received.get('id') is None:
                     began = time.monotonic()
                     checked = hc.check_message(received, receiver='daemon')
+                    if starting:  # a load the host could not read: nothing else is in flight, so no answer comes
+                        raise _HostWentAway(ENDED, f"{checked['code']}: {checked['detail']}")
                     if len(host.refusals) < _REFUSALS_MAX:
                         host.refusals.append(checked)
                     else:
@@ -923,6 +957,9 @@ class PluginHostUnits:
                 if reply is not None:
                     host.send_frame(reply, deadline)
         except TimeoutError:
+            if starting:
+                raise _HostWentAway(TIMED_OUT, f"the host did not answer its load within the start's bound ({row}), "
+                                    'so the load was not confirmed') from None
             raise _HostWentAway(TIMED_OUT, f"the host did not answer by the call's deadline of {self._call_deadline_s:g} "
                                 f"s ({ROWS['call_deadline_s']})") from None
         except hc.ChannelRefusal as exc:

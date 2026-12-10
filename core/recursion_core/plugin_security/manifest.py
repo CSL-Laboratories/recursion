@@ -159,6 +159,26 @@ def developer_key_id_ok(value: object) -> bool:
     return value is None or (type(value) is str and _KEY_ID.fullmatch(value) is not None)
 
 
+# install.json's grant fields that name a key, and the one rule that reads each: null or a key id
+# (install.v1.json's key_id). read_install (daemon/plugins.py) and Grant both read through this table,
+# so no reader of a key id can disagree with another; a test fails when the install schema calls a
+# grant field a key id that is not here.
+GRANT_KEY_ID_RULES = MappingProxyType({
+    "developer_key_id": developer_key_id_ok,
+    "order_after_revoked_key": developer_key_id_ok,
+    "signer_key_id": developer_key_id_ok,
+})
+_KEY_ID_SHAPE = "null, or a developer key ID (ed25519: and 32 lower-case hex digits)"
+_GRANT_KEY_ID_REFUSED = MappingProxyType({
+    "developer_key_id": "developer_key_id",
+    "order_after_revoked_key": "order_after_revoked_key: " + _KEY_ID_SHAPE,
+    "signer_key_id": "signer_key_id: " + _KEY_ID_SHAPE,
+})
+# How much of a refused value a refusal shows, in characters, after it is made ASCII. A settings row to
+# come; until then this one value is used by every refusal here that shows a value.
+SHOWN_VALUE_CHARS = 100
+
+
 @dataclass(frozen=True)
 class Manifest:
     plugin_id: str
@@ -804,15 +824,13 @@ class Grant:
     # either manifest form: the user grants again, for the key the manifest names now.
     # The loader refuses an unbound manual grant when the plugin requests permissions.
     # Null, or a key id (``ed25519:`` and 32 lower-case hex). Anything else is refused, and
-    # ``order_after_revoked_key`` is held to the same shape.
+    # ``order_after_revoked_key`` and ``signer_key_id`` are held to the same shape (GRANT_KEY_ID_RULES).
     developer_key_id: str | None = None
 
     def __post_init__(self) -> None:
-        if not developer_key_id_ok(self.developer_key_id):
-            raise Refused("grant_invalid", "developer_key_id")
-        if not developer_key_id_ok(self.order_after_revoked_key):
-            raise Refused("grant_invalid", "order_after_revoked_key: null, or a developer key ID "
-                                           "(ed25519: and 32 lower-case hex digits)")
+        for name, rule in GRANT_KEY_ID_RULES.items():
+            if not rule(getattr(self, name)):
+                raise Refused("grant_invalid", _GRANT_KEY_ID_REFUSED[name])
 
 
 def _bound_developer_key(grant: Grant) -> str | None:
@@ -822,7 +840,7 @@ def _bound_developer_key(grant: Grant) -> str | None:
     that is not a key id is no binding."""
     if grant.developer_key_id is not None:
         return grant.developer_key_id
-    if grant.signer_key_id is None and developer_key_id_ok(grant.order_after_revoked_key):
+    if grant.signer_key_id is None and GRANT_KEY_ID_RULES["order_after_revoked_key"](grant.order_after_revoked_key):
         return grant.order_after_revoked_key
     return None
 
@@ -854,12 +872,13 @@ class ReservedEffects:
         for host in hosts:
             if not host_in_normal_form(host):
                 raise Refused("plugin_install_config_invalid",
-                              "reserved host %s is not in normal form (%s)" % (ascii(host)[:100], _RESERVED_SHAPE))
+                              "reserved host %s is not in normal form (%s)" % (ascii(host)[:SHOWN_VALUE_CHARS],
+                                                                                 _RESERVED_SHAPE))
         for prefix in prefixes:
             if type(prefix) is not str or not _CRED_PREFIX.fullmatch(prefix):
                 raise Refused("plugin_install_config_invalid",
                               "reserved credential prefix %s is not in normal form (lower case, as a "
-                              "credential name begins)" % ascii(prefix)[:100])
+                              "credential name begins)" % ascii(prefix)[:SHOWN_VALUE_CHARS])
         object.__setattr__(self, "hosts", frozenset(hosts))
         object.__setattr__(self, "credential_prefixes", prefixes)
 

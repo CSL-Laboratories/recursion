@@ -849,6 +849,11 @@ class _Program:
         return hc.refusal(message, hc.ChannelRefusal("call_failed", detail))
 
     def _load(self, message):
+        """Load the package of ``message``. A load without an id is answered as at draft 10: nothing on success.
+        A load with an id (host.v1.json draft 11) is answered with one result: the call names its plugin offers and
+        what its bind_core did (``bound``, ``absent`` or ``failed:<Type>``); a bind_core that raises then keeps the
+        module, so that load is not taken again. Every refusal carries the load's id through ``hc.refusal``."""
+        answer_id = message.get("id")
         plugin_id = message["plugin_id"]
         if self._plugin_id is None:
             self._plugin_id = plugin_id
@@ -884,11 +889,21 @@ class _Program:
         self._plugin_code_ran = True
         exec(code, module.__dict__)
         bind = module.__dict__.get("bind_core")
-        if callable(bind):
+        bound = "absent"
+        if callable(bind) and answer_id is None:
             bind(self._relay_core)
+        elif callable(bind):
+            try:
+                bind(self._relay_core)
+                bound = "bound"
+            except BaseException as exc:  # noqa: BLE001 - the module stays loaded; the answer names the type only
+                bound = "failed:" + type(exc).__name__.encode("utf-8", "backslashreplace").decode("utf-8")
         self._handlers.update((name, module.__dict__.get(name)) for name in hc.CALL_NAMES)
         self._module = module
-        return None
+        if answer_id is None:
+            return None
+        offers = sorted(name for name in hc.CALL_NAMES if callable(self._handlers.get(name)))
+        return {"type": "result", "id": answer_id, "value": {"offers": offers, "bind_core": bound}}
 
     def _relay_core(self, request: bytes) -> bytes:
         """Send one core request for the plugin and return the daemon's answer.

@@ -23,7 +23,9 @@ argument: by default the folder this daemon's own code was imported from.
 * Nothing watches a host between calls. A host that has ended by itself is found by the next call into it, and that
   call fails with ``ended``; a host that has not answered a call by its deadline is ended, and that call fails with
   ``timed_out``. Either way the call runs Stop's bounded proof (plugin_host.stop_confirm_s) without waiting on the
-  host, marks its plugin degraded, and fails without starting a replacement; a new unit is started for it with the
+  host, marks its plugin degraded, and fails without starting a replacement. The kill is given under the plugin's
+  turn and the proof runs once that turn is let go, so a slow proof never holds the plugin's next start or call
+  (CSL-941). A new unit is started for it with the
   plugin's next call, inside that call's deadline, with the package of its last
   start. The mark goes when the plugin answers a call again, as the in-process operator deadline in ``plugins.py``
   does for a plugin in the daemon's process. The calls of one plugin start at most plugin_host.restarts_max such
@@ -31,8 +33,9 @@ argument: by default the folder this daemon's own code was imported from.
   both rows, until the window has passed or the plugin is started again.
 * The daemon's own time on a message of the host (a slow core request, say) does not count against the call's
   deadline: the deadline moves on by that time, up to a bound of its own (plugin_host.call_daemon_time_max_s): past it
-  the call ends ``timed_out`` and says that row. And before a call is said to have timed out, a frame the host had
-  already written is read without waiting and taken, so a host that answered in time is never ended as timed out.
+  the call ends ``timed_out`` and says that row, also while a core request of the host is still running: the
+  request then goes on alone in a thread of its own and its answer is dropped (CSL-942). And before a call is said
+  to have timed out, a frame the host had already written is read without waiting and taken, so a host that answered in time is never ended as timed out.
 * A call whose own message the channel refuses (an argument name it does not take, say) is not sent: it fails with
   ``CallRefused`` (``call_invalid``), and the host is not touched. ``ended`` is said only of what the host's end
   does; an answer of the daemon's that the channel refuses (a core answer over the frame limit, say) reaches the
@@ -68,6 +71,8 @@ host, and handing a descriptor to a host.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import contextlib
+import functools
 import itertools
 import logging
 import math
@@ -160,6 +165,44 @@ ROWS = {'call_deadline_s': 'plugin_host.call_deadline_s', 'start_deadline_s': 'p
         'restarts_max': 'plugin_host.restarts_max', 'restarts_window_s': 'plugin_host.restarts_window_s'}
 # What a person reads when a call got no answer from its host, by the reason.
 _NO_ANSWER = {TIMED_OUT: 'did not answer the call by its deadline', ENDED: 'ended during the call'}
+
+
+def _daemon_time_words(most):
+    """What a call ended at its bound on the daemon's own time says (plugin_host.call_daemon_time_max_s)."""
+    return (f"the daemon's own time on this host's requests passed its bound of {most:g} s "
+            f"({ROWS['call_daemon_time_max_s']}); the call was not answered and may be sent again")
+
+
+def _within(work, seconds):
+    """``(True, work())`` when ``work`` returns within ``seconds``, else ``(False, None)``: then ``work`` goes on
+    alone in a daemon thread of its own, which ends when ``work`` returns, and what it returns is dropped. ``seconds``
+    None is no bound: ``work`` runs in this thread, as it always did. A bound already spent (0 or less) runs nothing.
+    What ``work`` raises in time is raised here. The wait is on the monotonic clock, and a wait longer than the
+    platform's longest is waited in slices of it."""
+    if seconds is None:
+        return True, work()
+    if seconds <= 0:
+        return False, None
+    end = time.monotonic() + seconds
+    box, done = {}, threading.Event()
+
+    def run():
+        try:
+            box['value'] = work()
+        except BaseException as exc:  # noqa: BLE001 - raised again in the caller's thread
+            box['error'] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, name='recursion-host-core-request', daemon=True).start()
+    while not done.is_set():
+        left = end - time.monotonic()
+        if left <= 0:
+            return False, None
+        done.wait(min(left, _LONGEST_WAIT_S))
+    if 'error' in box:
+        raise box.pop('error')
+    return True, box.get('value')
 
 
 def _deadline(name, value):
@@ -300,6 +343,8 @@ class HostUnit:
         self.stop_words = ''  # what a person reads when the system did not confirm this host's Stop
         self.refusals = []  # refusals that answered no call (a load the host refused, say), capped at _REFUSALS_MAX
         self.refusals_dropped = 0  # unsolicited refusals discarded once self.refusals reaches _REFUSALS_MAX
+        self.wall = None  # the wall record the host's hello carried (the host's own word), or None
+        self.load_answer = None  # with confirm_load: the value of the host's result to the load
         self._sock, self._process = sock, process
         # What the host wrote that no read has taken yet is self._buffer[self._cursor:]: a frame taken moves the cursor
         # instead of copying the rest, so a read costs the frame's own length, not the buffer's.
@@ -474,8 +519,14 @@ class PluginHostUnits:
                  call_deadline_s=CALL_DEADLINE_S, start_deadline_s=START_DEADLINE_S, properties=(), core_folder=None,
                  stop_confirm_s=STOP_CONFIRM_S, stop_confirm_poll_s=STOP_CONFIRM_POLL_S,
                  call_daemon_time_max_s=CALL_DAEMON_TIME_MAX_S, restarts_max=RESTARTS_MAX,
-                 restarts_window_s=RESTARTS_WINDOW_S):
+                 restarts_window_s=RESTARTS_WINDOW_S, confirm_load=False):
         require_launcher_platform()
+        if type(confirm_load) is not bool:
+            raise ValueError(f'confirm_load = {reprlib.repr(confirm_load)} is not True or False')
+        # confirm_load: the load carries an id and a start waits for its one answer (host.v1.json draft 11); a
+        # refusal, or no answer within the start's bound, ends the host and the start is not_started. False sends
+        # the load of draft 10 and reads nothing after it, as before.
+        self._confirm_load = confirm_load
         self._manager, self._state, self._core = manager, Path(state_dir), core
         self._python = python or sys.executable
         self._core_folder = _core_folder(CORE_FOLDER if core_folder is None else core_folder)
@@ -491,6 +542,7 @@ class PluginHostUnits:
         self._lock = threading.Lock()
         self._made_or_failed = threading.Condition(self._lock)  # a start's making of its unit has ended, either way
         self._turns = {}       # plugin id -> lock: one call at a time on a host's channel
+        self._local = threading.local()  # per thread: the hosts ended under a turn it holds, proven once let go
         self._packages = {}    # plugin id -> (manifest, files): what a restart loads again
         self._units = {}       # plugin id -> the running HostUnit
         self._starting = {}    # plugin id -> the HostUnit whose start is under way
@@ -507,7 +559,9 @@ class PluginHostUnits:
         self._closed = False
         self.degraded = {}     # plugin id -> calls that ended with no answer since the last answer
         self._lives = {}       # plugin id -> its latest HostUnit, whose life status shows
-        self._made = set()     # the unit of every host started in this life: sweep_strays leaves these alone
+        self._made = set()     # the unit of every host started in this life and not yet shown ended: sweep_strays
+        # leaves these alone. A unit the system has shown ended is taken out (CSL-943), so a daemon that runs for
+        # months keeps one name per host still alive or unproven, never one per host it ever started.
         self.unconfirmed = {}  # unit -> HostUnit whose Stop the system has not confirmed (status reads it again)
         self.stops_unconfirmed = {}  # plugin id -> how many of its hosts' Stops were not confirmed within the bound
         self.strays = []       # words of every host unit of an earlier life that sweep_strays found and stopped
@@ -533,11 +587,11 @@ class PluginHostUnits:
         try:
             for host in (running, starting):
                 if host is not None:
-                    self._replace(host)
+                    self._replace(host, now=True)  # before this start waits for the turn: proven here, at once
         except BaseException:
             self._took_turn(plugin_id)
             raise
-        with turn:
+        with self._holding(turn):
             self._took_turn(plugin_id)
             if running is not None:
                 self._discard(running)  # this start holds the plugin's turn now: nothing else reads that channel
@@ -580,7 +634,7 @@ class PluginHostUnits:
             raise CallRefused(plugin_id, 'message_invalid', f'{type(exc).__name__}: {exc}') from None
         with self._lock:
             turn = self._turns.setdefault(plugin_id, threading.Lock())
-        with turn:
+        with self._holding(turn):
             with self._lock:
                 host = self._units.get(plugin_id)
                 if self._closed or plugin_id in self._stopped:
@@ -703,6 +757,7 @@ class PluginHostUnits:
                     host.life, host.stop_words = LIFE_ENDED, ''
                     self.unconfirmed.pop(host.unit, None)
                     self._ending.pop(host.unit, None)
+                    self._made.discard(host.unit)  # shown ended: no longer this life's to leave alone
         with self._lock:
             plugins = {}
             for plugin_id in set(self._lives) | set(self.degraded) | set(self.stops_unconfirmed):
@@ -763,7 +818,8 @@ class PluginHostUnits:
         with self._lock:
             replacements = self._replacements.get(plugin_id, 0)  # a start of the plugin after this makes it late
         end = hc.DaemonEnd(plugin_id, self._core)
-        load = end.load(plugin_id, manifest, files)
+        load_id = next(self._ids) if self._confirm_load else None  # one counter with the calls: no id is used twice
+        load = end.load(plugin_id, manifest, files, id_=load_id)
         token = secrets.token_hex(8)
         unit = f'recursion-host-{token}.service'
         if not HOST_UNIT.fullmatch(unit):
@@ -843,8 +899,12 @@ class PluginHostUnits:
             if not group or Path(group).name != unit:
                 raise HostUnavailable(plugin_id, NOT_STARTED, 'the unit has no control group')
             host.group = group
+            host.wall = hello.get('wall') if type(hello.get('wall')) is dict else None
             host.send({'type': 'hello', 'channel': hc.CHANNEL, 'gil_check': self._gil_check}, deadline)
-            host.send_frame(load, deadline)
+            if load_id is None:
+                host.send_frame(load, deadline)
+            else:
+                host.load_answer = self._await_load_answer(host, load_id, load, deadline, row)
         except BaseException as exc:
             refused = host.start_refusal() if isinstance(exc, (OSError, HostUnavailable)) else None
             with self._lock:
@@ -878,11 +938,31 @@ class PluginHostUnits:
                                   'starting; that start runs the plugin')
         raise HostUnavailable(plugin_id, STOPPED)
 
-    def _exchange(self, host, message, frame, deadline):
+    def _await_load_answer(self, host, load_id, load, deadline, row):
+        """Send the load (``load``, its frame, carrying ``load_id``) and read until its one answer, answering what the
+        host asks of the core on the way. Returns the value of the host's result. A refusal of the load, a refusal
+        that answers nothing (nothing else is in flight during a start), the end of the channel, or no answer within
+        the start's bound (``row``) is HostUnavailable(not_started), never a private exception."""
+        try:
+            answer = self._exchange(host, {'id': load_id}, load, deadline, row=row, starting=True)
+        except _HostWentAway as gone:
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, gone.detail or gone.reason) from None
+        if answer['type'] == 'refusal':
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, f"{answer['code']}: {answer['detail']}")
+        value = answer['value']
+        if (type(value) is not dict or type(value.get('offers')) is not list
+                or not all(type(name) is str for name in value['offers']) or type(value.get('bind_core')) is not str):
+            raise HostUnavailable(host.plugin_id, NOT_STARTED, "the host's answer to its load is not a load answer")
+        return value
+
+    def _exchange(self, host, message, frame, deadline, *, row=None, starting=False):
         """Send one call (``frame``, checked before) and read until its answer, answering what the host asks of the
-        core on the way."""
+        core on the way. ``starting``: the frame is a start's load, so a refusal that answers nothing ends the
+        exchange at once, and ``row`` (the settings row the start's ``deadline`` comes from) is named when that
+        bound passes."""
         daemon_time = 0.0
         most = self._call_daemon_time_max_s
+        bounded = most is not None and most != math.inf  # a bound no clock reaches is waited as none
         try:
             host.send_frame(frame, deadline)
             while True:
@@ -897,18 +977,25 @@ class PluginHostUnits:
                 if kind == 'refusal' and received.get('id') is None:
                     began = time.monotonic()
                     checked = hc.check_message(received, receiver='daemon')
+                    if starting:  # a load the host could not read: nothing else is in flight, so no answer comes
+                        raise _HostWentAway(ENDED, f"{checked['code']}: {checked['detail']}")
                     if len(host.refusals) < _REFUSALS_MAX:
                         host.refusals.append(checked)
                     else:
                         host.refusals_dropped += 1
                     daemon_time += time.monotonic() - began
                     if most is not None and daemon_time > most:
-                        raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
-                                            f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "
-                                            'and may be sent again')
+                        raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
                     continue
                 began = time.monotonic()
-                reply = host.end.receive(received)
+                if kind == 'core' and bounded:
+                    # A core request runs within what is left of the bound on the daemon's time, not past it: the
+                    # core client takes bytes only, so no deadline can be handed down to it (CSL-942).
+                    answered, reply = _within(functools.partial(host.end.receive, received), most - daemon_time)
+                    if not answered:
+                        raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
+                else:  # no bound to hold, or no core request: answered in this thread, as always
+                    reply = host.end.receive(received)
                 reply = None if reply is None else _reply_frame(received, reply)
                 took = time.monotonic() - began
                 daemon_time += took
@@ -917,12 +1004,13 @@ class PluginHostUnits:
                     # call's deadline moves on by it, so a host is never ended for the daemon's slowness.
                     deadline += took
                 if most is not None and daemon_time > most:
-                    raise _HostWentAway(TIMED_OUT, f"the daemon's own time on this host's requests passed its bound of "
-                                        f"{most:g} s ({ROWS['call_daemon_time_max_s']}); the call was not answered "
-                                        'and may be sent again')
+                    raise _HostWentAway(TIMED_OUT, _daemon_time_words(most))
                 if reply is not None:
                     host.send_frame(reply, deadline)
         except TimeoutError:
+            if starting:
+                raise _HostWentAway(TIMED_OUT, f"the host did not answer its load within the start's bound ({row}), "
+                                    'so the load was not confirmed') from None
             raise _HostWentAway(TIMED_OUT, f"the host did not answer by the call's deadline of {self._call_deadline_s:g} "
                                 f"s ({ROWS['call_deadline_s']})") from None
         except hc.ChannelRefusal as exc:
@@ -967,13 +1055,17 @@ class PluginHostUnits:
                 self._ended.remove(host)
         host.close()
 
-    def _replace(self, host):
-        """End a host that a new start of its plugin replaces, wake whoever waits on its channel, then prove it."""
+    def _replace(self, host, now=False):
+        """End a host that a new start of its plugin replaces, wake whoever waits on its channel, then prove it
+        (``_prove``; with ``now``, ``_confirm`` at once, whatever turn this thread holds)."""
         host.replaced = host.stopped = True
         first = self._kill(host)
         host.wake()
         if first:
-            self._confirm(host)
+            if now:
+                self._confirm(host)
+            else:
+                self._prove(host)
 
     def _end_start(self, host, deadline=None):
         """End a host whose start is under way and wake that start, which then ends with ``stopped``; then prove it.
@@ -985,7 +1077,7 @@ class PluginHostUnits:
         first = self._kill(host)
         host.wake()
         if first:
-            self._confirm(host, deadline)
+            self._prove(host, deadline)
 
     def _watch(self, mine):
         """The starts inside the making of a unit, of the plugins ``mine`` takes, that a Stop now beginning waits
@@ -1059,10 +1151,36 @@ class PluginHostUnits:
             host.wake()
 
     def _end(self, host, deadline=None):
-        """SIGKILL the unit's whole cgroup now, once, then prove it ended (``_confirm``). Waits on nothing the host
+        """SIGKILL the unit's whole cgroup now, once, then prove it ended (``_prove``). Waits on nothing the host
         does."""
         if self._kill(host):
+            self._prove(host, deadline)
+
+    @contextlib.contextmanager
+    def _holding(self, turn):
+        """Hold the plugin's ``turn``: one call at a time on a host's channel. A host ended under it is killed under
+        it, so nothing else reads that channel; the system's proof that it ended (``_confirm_all``: up to three Stop
+        bounds and one poll, reads of the system only) runs once the turn is let go and before this caller goes on,
+        so it never keeps the plugin's next start or call waiting (CSL-941). Each thread keeps its own list, and a
+        list held by an outer ``_holding`` of the same thread is put back as it was."""
+        outer = getattr(self._local, 'proofs', None)
+        proofs = self._local.proofs = []
+        try:
+            with turn:
+                yield
+        finally:
+            self._local.proofs = outer
+            if proofs:
+                self._confirm_all(proofs)
+
+    def _prove(self, host, deadline=None):
+        """``_confirm`` of ``host`` now; or, inside ``_holding`` on this thread with no deadline of its own, once
+        that turn is let go."""
+        proofs = getattr(self._local, 'proofs', None)
+        if proofs is None or deadline is not None:
             self._confirm(host, deadline)
+        else:
+            proofs.append(host)
 
     def _unit_state(self, unit, deadline):
         """What the system shows of ``unit``, read by ``deadline`` (one read is given at least the poll's time); a read
@@ -1117,6 +1235,7 @@ class PluginHostUnits:
                         host.life, host.stop_words = LIFE_ENDED, ''  # said only from what the system shows
                         self._ending.pop(host.unit, None)
                         self.unconfirmed.pop(host.unit, None)
+                        self._made.discard(host.unit)  # shown ended: no longer this life's to leave alone
                     pending.remove(host)
             left = deadline - time.monotonic()
             if not pending or left <= 0:

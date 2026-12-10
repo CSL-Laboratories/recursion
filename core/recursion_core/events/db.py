@@ -215,6 +215,11 @@ def _wire(value) -> str:
     with a lone surrogate is refused when it is written: SQLite's binding cannot encode it (UnicodeEncodeError,
     a ValueError), and the transaction it was in is rolled back by its block."""
     _check_value(value)
+    return _dumps(value)
+
+
+def _dumps(value) -> str:
+    """The stored text of a value already checked as one: the one place the serialiser's arguments are set."""
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
@@ -366,7 +371,9 @@ class Transaction:
         seq = highest + 1
         record['seq'] = seq
         record['time'] = _timestamp(self._store._clock())
-        text = _wire(record)
+        # ``record`` is _envelope's own decoded copy, already checked as a stored value, plus an int seq and an
+        # ASCII time: the check is not walked again, and the text is _wire's own (the same _dumps).
+        text = _dumps(record)
         self._run('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, seq, text))
         self._events.append(text)
         return seq

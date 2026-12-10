@@ -8,9 +8,10 @@
                                                 print a proposed config and write nothing
     recursiond up                               start the user unit and print the GUI address
     recursiond serve [daemon options]           run the daemon in the foreground
+    recursiond --version                        print the installed csl-recursion version
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
-before anything else is imported; ``--help`` still prints. install, upgrade, uninstall and
+before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
 provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
 it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
 secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
@@ -41,7 +42,8 @@ _IMPORT_SOURCES = ("codex", "claude", "cursor")
 _DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
                 "install, upgrade, uninstall and provision each print one JSON object. "
                 "doctor prints a report. observe and up each print one JSON object. "
-                "import prints a proposal and writes nothing.")
+                "import prints a proposal and writes nothing. "
+                "--version prints the installed csl-recursion version.")
 
 
 def _configure_doctor(parser) -> None:
@@ -135,6 +137,8 @@ def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv[:1] == ["serve"]:
         return serve(argv[1:])
+    if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
+        return _print_version()
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
         return _refuse("platform_unsupported", _platform_detail())
     from recursion_core.control.commands import setup
@@ -183,6 +187,13 @@ def serve(args) -> int:
     except OSError as exc:  # execv returns only by raising
         return _refuse("interpreter_unknown", f"{sys.executable} could not be started: {type(exc).__name__}: {exc}")
     return EXIT_REFUSED  # not reached: execv either replaces the process or raises
+
+
+def _print_version() -> int:
+    import recursion_core
+
+    print(recursion_core.__version__)
+    return EXIT_OK
 
 
 def daemon_argv(interpreter: str, args) -> list[str]:

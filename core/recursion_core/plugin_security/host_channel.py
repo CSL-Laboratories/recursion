@@ -655,6 +655,69 @@ def _plain_copy(value: object) -> tuple[str | None, object]:
             parent[1].append(frame[1])
 
 
+_EXACT_DEPTH = 256  # the nesting _exact_copy takes; a deeper value is left to _plain_copy, which keeps its own stack
+
+
+class _NotExact(Exception):
+    """``_exact_copy`` met a value it does not copy itself; ``_plain_copy`` copies the whole value instead."""
+
+
+_EXACT_IN_PROGRESS = object()
+
+
+def _exact_copy(value: object, depth: int = 0, seen: dict[int, object] | None = None,
+                keep: list[object] | None = None) -> object:
+    """The copy ``_plain_copy`` makes, for a value built only of exact ``dict`` (every key an exact ``str``),
+    ``list``, ``tuple``, ``str``, ``int``, ``float``, ``bool`` and ``None``, nested at most ``_EXACT_DEPTH`` deep.
+    Anything else raises ``_NotExact`` before any code of it runs: a subclass, another key or type, a cycle, or
+    deeper nesting. Types are compared by identity only, so no code of a class or of its metaclass runs. Shared
+    containers are memoized by identity (matching ``_plain_copy``) while kept alive for the call, so a shared DAG
+    copies each distinct container once instead of expanding exponentially."""
+    kind = type(value)
+    if kind is dict:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
+        copy = {}
+        for key, item in dict.items(value):
+            if type(key) is not str:
+                raise _NotExact
+            held = type(item)
+            copy[key] = (item if held is str or held is int or held is float or held is bool or item is None
+                         else _exact_copy(item, depth + 1, seen, keep))
+        seen[vid] = copy
+        return copy
+    if kind is list or kind is tuple:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
+        copy = [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
+                else _exact_copy(item, depth + 1, seen, keep) for item in value]
+        seen[vid] = copy
+        return copy
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    raise _NotExact
+
+
 def _encoder_fault(exc: BaseException) -> str | None:
     """The name of what the JSON writer itself could not write in a plain copy (``_plain_copy``), read from its
     own exception by its exact type and its own words (its arguments, never its ``str``), or None. No code of the
@@ -680,7 +743,10 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
     of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
     inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
-    problem, plain = _plain_copy(value)
+    try:  # the exact-type copy first; on anything it does not copy itself, the full copy from the top
+        problem, plain = None, _exact_copy(value)
+    except (_NotExact, RecursionError):
+        problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
     try:

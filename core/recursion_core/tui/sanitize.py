@@ -19,6 +19,7 @@ swallow later output.
 from __future__ import annotations
 
 import codecs
+import re
 import unicodedata
 
 MAX_SEQ = 4096
@@ -74,11 +75,25 @@ def printable_only(text: str) -> str:
     return "".join(" " if ch in "\r\n\t" else ch for ch in text if ch in "\r\n\t" or not _marked(ch))
 
 
+# Printable ASCII (U+0020..U+007E) is never marked, so the search skips it at C speed and ``_marked`` decides
+# only the characters outside it.
+_OUTSIDE_PRINTABLE_ASCII = re.compile(r"[^\x20-\x7e]")
+
+
 def _next_marked(text: str, start: int) -> int:
     n = len(text)
     i = start
+    search = _OUTSIDE_PRINTABLE_ASCII.search
+    marked = _marked
     while i < n:
-        if _marked(text[i]):
+        ch = text[i]
+        if ch <= "~" and ch >= " ":
+            found = search(text, i)
+            if found is None:
+                return n
+            i = found.start()
+            ch = text[i]
+        if marked(ch):
             return i
         i += 1
     return n
@@ -256,6 +271,11 @@ def cell_width(ch: str) -> int:
 def wrap(line: str, width: int) -> list[str]:
     """Split one sanitized line into rows of at most ``width`` terminal cells."""
 
+    if type(line) is str and type(width) is int and line.isascii():
+        # Every ASCII character is one cell (``cell_width``: none is combining or wide), so the rows are
+        # slices of ``width`` characters; a width under 1 gives one character a row, as the loop does.
+        step = width if width > 1 else 1
+        return [line[i:i + step] for i in range(0, len(line), step)] or [""]
     rows, cur, used = [], [], 0
     for ch in line:
         w = cell_width(ch)

@@ -61,7 +61,9 @@ Spec: CSLR-D-012, PRODUCT.md `d84cdd26a4de2366f3c5d34c4aec5215f822a494` (SHA-256
 - The old route transport (`scripts/v3/route_contract/transport.py`) is frozen and
   unchanged; it still passes `os.environ.copy()`.
 
-POSIX only. On Windows every call refuses with `platform_unsupported`.
+The owner checks are POSIX only. On Windows (`os.name == "nt"`) `build_child_env` builds an
+allow-list instead (see `policy.py`), and `spawn` and the owner helpers still refuse with
+`platform_unsupported` or `owner_check_unsupported`.
 
 ## Auth mode and the route
 

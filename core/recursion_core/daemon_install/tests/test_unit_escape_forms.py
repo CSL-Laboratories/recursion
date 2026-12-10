@@ -30,6 +30,7 @@ from recursion_core.daemon_install import (
     upgrade,
 )
 from recursion_core.daemon_install.tests.test_unit_skipped_word import _tree
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.daemon_install.unit import _escape_end, _kept_words, state_elsewhere
 
 PY = "/opt/recursion/venv/bin/python3.14t"

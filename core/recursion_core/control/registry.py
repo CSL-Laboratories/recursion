@@ -72,6 +72,15 @@ class JoinRefused(Exception):
         super().__init__(f"{run_id}: {detail}")
 
 
+class RegistryFailed(OSError):
+    """A durable registry's memory may no longer mirror its file (D45 A.3 poison): every write and every wait on an
+    in-flight write refuses, and the daemon restarts, which reloads memory from the file."""
+
+
+class PersistOutcomeUnknown(OSError):
+    """A durable write may or may not have reached the file. The registry is poisoned, never unreserved."""
+
+
 class LockNotHeld(Exception):
     """``release`` named a key this owner does not hold."""
 
@@ -180,6 +189,10 @@ class InMemoryRunRegistry:
     a snapshot after the generation check and before the store, and the check is repeated afterwards,
     so tests can park two writers on one generation.
     """
+    # D45 A.3: True on a registry whose ``_persist`` makes a write durable. Such a registry stages a write under
+    # ``_lock``, persists it with ``_lock`` released and then installs it, so no durable I/O runs under ``_lock``;
+    # every other registry runs the bodies below as they are.
+    _persists = False
 
     def __init__(self, records: list[dict] | None = None, *,
                  processes: Callable[[int], bool] | None = None) -> None:
@@ -324,6 +337,8 @@ class InMemoryRunRegistry:
         process table is not proof a member is gone, on ``put`` or when a stopped snapshot is
         loaded. Returns the stored copy.
         """
+        if self._persists:
+            return self._put_durable(record)
         if self.commit_gate is None:
             with self._lock:
                 return self._commit_locked(record)
@@ -359,6 +374,8 @@ class InMemoryRunRegistry:
         """
         if not isinstance(member_id, str) or not member_id or not isinstance(pid, int):
             raise JoinRefused(run_id, "member")
+        if self._persists:
+            return self._join_durable(run_id, expected_generation, member_id, pid)
 
         def attempt() -> dict:
             with self._lock:
@@ -379,6 +396,8 @@ class InMemoryRunRegistry:
         A reaped member bumps that run's generation and clears a stop attestation, so an in-flight
         stop has to be proved again. Reaping does not itself record ``stopped``.
         """
+        if self._persists:
+            return self._reap_durable(is_alive)
         reaped: list[dict] = []
         with self._lock:
             for run_id, rec in list(self._runs.items()):
@@ -539,7 +558,180 @@ class InMemoryRunRegistry:
         return copy.deepcopy(updated)
 
     def find_start(self, tenant: str, client_key: str) -> dict | None:
+        if self._persists:
+            return self._find_start_durable(tenant, client_key)
         with self._lock:
+            ids = self._starts.get((tenant, client_key))
+            if not ids:
+                return None
+            for run_id in ids:  # a dangling index id is skipped; reap_orphans drops it
+                rec = self._runs.get(run_id)
+                if rec is not None:
+                    return copy.deepcopy(rec)
+            return None
+
+    # -- durable writes (D45 A.3) ---------------------------------------------------------------------------------
+    def _init_reservations(self) -> None:
+        """The state of in-flight durable writes. A registry whose ``_persists`` is True calls this at the end of its
+        ``__init__`` (the load loop stores straight into memory and needs none)."""
+        self._reserved: dict[str, tuple] = {}                   # run_id -> the token of its in-flight write
+        self._reserved_starts: dict[tuple[str, str], str] = {}  # (tenant, client_key) -> run_id of an in-flight insert
+        self._poisoned = False                                  # memory may no longer mirror the file
+        self._settled = threading.Condition(self._lock)         # notified on every install, unreserve and poison
+
+    def _persist(self, record: dict) -> None:
+        """Make ``record`` durable, with ``_lock`` released; a registry whose ``_persists`` is True implements it. An
+        outcome that may or may not be durable raises ``PersistOutcomeUnknown``; any other exception means not written."""
+        raise NotImplementedError
+
+    def _on_poisoned(self) -> None:
+        """Called once, under ``_lock``, when memory may no longer mirror the file."""
+
+    def _await_settled_locked(self, *, run_id: str | None = None, start_key: tuple | None = None) -> None:
+        """Wait while ``run_id`` or ``start_key`` has a write in flight: writers of one run stay one at a time, as they
+        were when each held ``_lock`` for its whole publish. Refuses once poisoned."""
+        while True:
+            if self._poisoned:
+                raise RegistryFailed("registry_failed")
+            if run_id is not None and run_id in self._reserved:
+                self._settled.wait()
+                continue
+            if start_key is not None and start_key in self._reserved_starts:
+                self._settled.wait()
+                continue
+            return
+
+    def _reserve_locked(self, staged: dict) -> tuple:
+        run_id = staged["run_id"]
+        key = _start_index_key(staged) if run_id not in self._runs else None   # a new start reserves its key too
+        token = (object(), key)
+        self._reserved[run_id] = token
+        if key is not None:
+            self._reserved_starts[key] = run_id
+        return token
+
+    def _unreserve_locked(self, run_id: str, token: tuple) -> None:
+        if self._reserved.get(run_id) is token:
+            del self._reserved[run_id]
+            if token[1] is not None and self._reserved_starts.get(token[1]) == run_id:
+                del self._reserved_starts[token[1]]
+        self._settled.notify_all()
+
+    def _install_locked(self, run_id: str, token: tuple, staged: dict) -> dict:
+        """Dict operations only: the durable record goes into memory (not through ``self._store``, which would persist
+        it again), the reservation is dropped and the waiters are woken."""
+        if self._reserved.get(run_id) is not token:
+            raise RegistryFailed("registry_failed")
+        InMemoryRunRegistry._store(self, staged)
+        self._unreserve_locked(run_id, token)
+        return copy.deepcopy(staged)
+
+    def _poison_locked(self) -> None:
+        first = not self._poisoned
+        self._poisoned = True
+        self._settled.notify_all()
+        if first:
+            self._on_poisoned()
+
+    def _persist_then_install(self, run_id: str, token: tuple, staged: dict, snapshot: dict | None) -> dict:
+        """Persist with ``_lock`` released, then install. A definite failure unreserves (memory as it was, the next
+        call retries); a write that persisted and was not installed, or whose outcome is unknown, poisons: unreserving
+        then would let a later compare-and-swap against stale memory overwrite a newer durable record."""
+        persisted = installed = unknown = False
+        try:
+            if snapshot is not None and self.commit_gate is not None:
+                self.commit_gate(snapshot)                 # the same seam position as the in-memory path
+            try:
+                self._persist(staged)
+            except PersistOutcomeUnknown:
+                unknown = True
+                raise
+            persisted = True
+            with self._lock:
+                result = self._install_locked(run_id, token, staged)
+                installed = True
+            return result
+        finally:
+            if not installed:
+                with self._lock:
+                    if persisted or unknown:
+                        self._poison_locked()
+                    else:
+                        self._unreserve_locked(run_id, token)
+
+    def _put_durable(self, record: dict) -> dict:
+        run_id = record["run_id"]
+        with self._lock:
+            while True:
+                # a new start waits on its (tenant, client_key) as well: a second run of one key never takes the
+                # first one's reservation, so find_start waits for the first run instead of answering None early
+                start_key = _start_index_key(record) if run_id not in self._runs else None
+                self._await_settled_locked(run_id=run_id, start_key=start_key)
+                if run_id in self._reserved or (start_key is not None and start_key in self._reserved_starts):
+                    continue
+                break
+            staged = self._commit_locked(record, store=False)   # the compare-and-swap and attestation; a staged copy
+            token = self._reserve_locked(staged)
+        return self._persist_then_install(run_id, token, staged,
+                                          {"op": "put", "run_id": run_id,
+                                           "generation": record.get("generation")})
+
+    def _join_durable(self, run_id: str, expected_generation: int, member_id: str, pid: int) -> dict:
+        with self._lock:
+            self._await_settled_locked(run_id=run_id)
+            current = self._join_locked(run_id, expected_generation, member_id, pid, store=False)   # every check
+            members = [_member(m) for m in current.get("members") or []]
+            if any(member["member_id"] == member_id for member in members):
+                return current                              # the same (member_id, pid): nothing is written
+            updated = copy.deepcopy(current)
+            updated["members"] = sorted([*members, {"member_id": member_id, "pid": pid}],
+                                        key=lambda item: item["member_id"])
+            updated["generation"] = expected_generation + 1
+            updated["stop_attestation"] = None
+            token = self._reserve_locked(updated)
+        return self._persist_then_install(run_id, token, updated,
+                                          {"op": "join", "run_id": run_id, "generation": expected_generation,
+                                           "member_id": member_id})
+
+    def _reap_durable(self, is_alive: Callable[[int], bool]) -> list[dict]:
+        """``reap_orphans`` for a durable registry: a run with a write in flight is skipped (the next pass reaps it),
+        each reap is persisted with ``_lock`` released, and a reap that fails gives back the reservations of the ones
+        after it before it raises; the reaps already installed stay, each durable."""
+        staged = []
+        with self._lock:
+            self._await_settled_locked()
+            for run_id, rec in list(self._runs.items()):
+                if run_id in self._reserved:
+                    continue
+                live, dead = [], []
+                for member in rec.get("members") or []:  # one sample per pid; the receipt is that partition
+                    (dead if not is_alive(member["pid"]) else live).append(member)
+                if not dead:
+                    continue
+                updated = copy.deepcopy(rec)
+                updated["members"] = live
+                updated["generation"] = rec["generation"] + 1
+                updated["stop_attestation"] = None
+                staged.append((run_id, self._reserve_locked(updated), updated, dead))
+            dropped = self._drop_dangling_index()
+        reaped: list[dict] = []
+        for position, (run_id, token, updated, dead) in enumerate(staged):
+            try:
+                self._persist_then_install(run_id, token, updated, None)
+            except BaseException:
+                with self._lock:
+                    for later_id, later_token, _updated, _dead in staged[position + 1:]:
+                        self._unreserve_locked(later_id, later_token)
+                raise
+            reaped.extend({"run_id": run_id, "member_id": member["member_id"], "pid": member["pid"]}
+                          for member in dead)
+        return reaped + dropped
+
+    def _find_start_durable(self, tenant: str, client_key: str) -> dict | None:
+        """``find_start`` that waits while a start with this key is persisting: it then answers that run once it is
+        installed, or None once it failed, as it did when it queued on ``_lock`` behind the publish."""
+        with self._lock:
+            self._await_settled_locked(start_key=(tenant, client_key))
             ids = self._starts.get((tenant, client_key))
             if not ids:
                 return None

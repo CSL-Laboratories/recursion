@@ -77,7 +77,7 @@ from recursion_core.routes import ClaudeCodeAdapter, CodexAdapter, ConnectionBre
 from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
-from . import RUN_ID, TERMINAL
+from . import RUN_ID, TERMINAL, PublishOutcomeUnknown
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
                        private_dir, require_launcher_platform)
@@ -434,6 +434,8 @@ class DurableRunRegistry(InMemoryRunRegistry):
     with ``ControlRecordInvalid`` (ADV1-7: a non-string ``run_id`` used to load and then break every
     list and reconcile). The daemon does not start on a registry it cannot trust.
     """
+    # D45 A.3: a write is staged under the in-memory lock, persisted with it released, then installed.
+    _persists = True
 
     def __init__(self, store, *, processes=None):
         self._durable = None
@@ -445,6 +447,7 @@ class DurableRunRegistry(InMemoryRunRegistry):
             records.append(rec)
         super().__init__(records, processes=processes)
         self._durable = store
+        self._init_reservations()
 
     def _new_marker(self):
         return f'cg-{uuid.uuid4().hex}'  # unique across restarts; a counter would repeat
@@ -453,6 +456,18 @@ class DurableRunRegistry(InMemoryRunRegistry):
         if self._durable is not None:
             self._durable.control_put(rec['run_id'], json.dumps(rec, sort_keys=True))
         super()._store(rec)
+
+    def _persist(self, rec):
+        from recursion_core.control.registry import PersistOutcomeUnknown   # loaded already; the import line stays #720's
+        try:
+            self._durable.control_put(rec['run_id'], json.dumps(rec, sort_keys=True))
+        except PublishOutcomeUnknown as exc:
+            raise PersistOutcomeUnknown(str(exc)) from exc
+
+    def _on_poisoned(self):
+        fail = getattr(self._durable, 'fail', None)   # the daemon registry's FAILED latch: exit 75, restart, reload
+        if callable(fail):
+            fail('registry_failed')
 
 
 def pid_alive(manager):

@@ -297,6 +297,7 @@ class RecordedStopGuard(unittest.TestCase):
 
 @unittest.skipIf(NOT_POSIX, LINUX_ONLY)
 class ProcessGroupManagerTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux') and Path('/proc/self/stat').exists(), LINUX_ONLY)
     def test_reused_pid_with_other_start_time_is_not_the_run(self):
         with tempfile.TemporaryDirectory() as temp:
             manager = ProcessGroupManager(Path(temp))
@@ -337,14 +338,22 @@ def refusal_instead_of_cells():
 
 
 if __name__ == '__main__':
+    # The gate runs this file as a script. Where the cells cannot run, it says why (and on Windows checks the
+    # typed refusal), as before. Where they can, every test of this file runs and a failing one exits non-zero.
+    # `python test_stop_crash.py cells` prints the measurement alone and exits 1 when any cell fails.
     status = refusal_instead_of_cells()
     if status is not None:
         sys.exit(status)
-    counts = measure()
-    for phase, cells in counts.items():
-        passed = sum(not check_cell(c) for c in cells)
-        print(f'{phase}: {passed}/{len(cells)} pass; states after restart: '
-              f'{sorted({tuple(c["observed"]) for c in cells})}')
-        for c in cells:
-            for failure in check_cell(c):
-                print(f'  FAIL {c["run_id"]}: {failure}')
+    if sys.argv[1:2] == ['cells']:
+        counts = measure()
+        failed = 0
+        for phase, cells in counts.items():
+            passed = sum(not check_cell(c) for c in cells)
+            print(f'{phase}: {passed}/{len(cells)} pass; states after restart: '
+                  f'{sorted({tuple(c["observed"]) for c in cells})}')
+            for c in cells:
+                for failure in check_cell(c):
+                    failed += 1
+                    print(f'  FAIL {c["run_id"]}: {failure}')
+        sys.exit(1 if failed else 0)
+    unittest.main()

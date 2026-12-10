@@ -40,6 +40,7 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import shutil
 import stat
 import subprocess
@@ -480,8 +481,9 @@ def _default_runner(argv: list) -> int:
     wanted = tuple(argv)
     if wanted not in {("claude", "auth", "status"), ("codex", "login", "status")}:
         raise OSError(errno.EINVAL, "not a login status command")
-    binary = shutil.which(wanted[0])
-    if not binary:
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+    binary = shutil.which(wanted[0], path=search) if search else None
+    if not binary or not os.path.isabs(binary):
         raise FileNotFoundError(wanted[0])
     try:
         done = subprocess.run(
@@ -504,8 +506,13 @@ def _login_env() -> dict:
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"):
         value = os.environ.get(name)
         if type(value) is str:
-            kept[name] = value
+            kept[name] = _absolute_path(value) if name == "PATH" else value
     return kept
+
+
+def _absolute_path(value: str) -> str:
+    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
 
 
 def _extra_flag(name: str) -> int:
@@ -726,6 +733,50 @@ def _retry_nt_sharing(action, *, before=None):
         attempt += 1
 
 
+_NT_KERNEL32 = None
+
+
+def _nt_kernel32():
+    """Lazily bind ``kernel32`` ``SetLastError``/``GetLastError`` on real Windows, None elsewhere."""
+
+    global _NT_KERNEL32
+    if _NT_KERNEL32 is None and sys.platform == "win32":
+        import ctypes
+
+        windll = getattr(ctypes, "WinDLL", None)
+        if windll is None:
+            return None
+        dll = windll("kernel32", use_last_error=False)
+        dll.SetLastError.argtypes = [ctypes.c_uint32]
+        dll.SetLastError.restype = None
+        dll.GetLastError.argtypes = []
+        dll.GetLastError.restype = ctypes.c_uint32
+        _NT_KERNEL32 = dll
+    return _NT_KERNEL32
+
+
+def _open_record_nt(target_ref: str, flags: int) -> int:
+    """Open ``target_ref`` via ``os.open``, preserving the Win32 error code dropped by the Windows CRT.
+
+    On Windows ``os.open`` calls UCRT ``_wopen``, which reports ``ERROR_SHARING_VIOLATION`` (32) and
+    ``ERROR_ACCESS_DENIED`` (5) as ``PermissionError(errno.EACCES)`` with ``winerror=None`` while
+    leaving the thread-local Win32 last error set. Attaching that code lets ``_retry_nt_sharing``
+    retry real sharing violations without retrying non-sharing ``PermissionError`` failures.
+    """
+
+    kernel32 = _nt_kernel32()
+    if kernel32 is not None:
+        kernel32.SetLastError(0)
+    try:
+        return os.open(target_ref, flags)
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) is None and kernel32 is not None:
+            code = int(kernel32.GetLastError())
+            if code:
+                exc.winerror = code
+        raise
+
+
 def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
     try:
         info = (
@@ -838,7 +889,7 @@ def _read_record(path: str, *, dir_fd: int | None = None) -> str:
             if _is_link(target_ref, dir_fd=None):
                 raise OSError(errno.ELOOP, "link", path)
 
-        fd = _retry_nt_sharing(lambda: os.open(target_ref, flags), before=check_not_link)
+        fd = _retry_nt_sharing(lambda: _open_record_nt(target_ref, flags), before=check_not_link)
     else:
         fd = os.open(target_ref, flags, dir_fd=dir_fd)
     try:

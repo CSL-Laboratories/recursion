@@ -52,8 +52,8 @@ class Cell:
     route: ChildRoute | None = None
 
 
-POSIX_ONLY = ("POSIX-only: needs os.geteuid owner checks; child_env refuses platform_unsupported on Windows; "
-              "covered by WindowsRefusalTests")
+POSIX_ONLY = ("POSIX-only: needs os.geteuid owner checks; on Windows child_env builds an allow-list and spawn "
+              "refuses platform_unsupported; covered by WindowsRefusalTests and test_windows_env")
 
 
 def owned_tmpdir(prefix: str) -> str:

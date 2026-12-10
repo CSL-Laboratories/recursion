@@ -42,7 +42,8 @@ ignored_folders = ["__pycache__"]
 # holds only imports, assignments, test case classes, test functions and the __main__ guard. Anything else is red.
 test_folders = []
 # Files directly under the core that are neither modules nor folders. A module named here is red.
-other_files = []
+# LICENSE and NOTICE are byte-equal copies of the root files, so the wheel carries them (pyproject.toml).
+other_files = ["LICENSE", "NOTICE"]
 
 [sweep]
 # Where the contract is given (CSL_RESEARCH_VAULT), the test reads the files named in scan and is red on a heading of

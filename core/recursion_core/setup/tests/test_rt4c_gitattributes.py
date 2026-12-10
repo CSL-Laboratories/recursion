@@ -10,7 +10,7 @@ import subprocess
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[4]  # core/recursion_core/setup/tests/ is four folders below the root
 
 
 def _pattern_regex(pattern: str) -> re.Pattern[str]:

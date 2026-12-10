@@ -156,6 +156,12 @@ export function startWindow(doc, transport, actions = makeActions()) {
     $("stop-confirm").hidden = true;
   }
 
+  // A start's outcome is its own region, "start-outcome": a Start refresh that begins while run.start is in
+  // flight takes the conditions region from it, but the start's answer is the one place that says the run
+  // started and which run it is. So the newest start's acknowledgement is shown whichever answer lands first.
+  let startInFlight = null;   // the "start-outcome" ticket of the start not yet answered, or null
+  let startAnswered = null;   // { ticket, answer } of the newest start that answered
+
   async function startRun() {
     const input = {
       tenant: $("start-tenant").value,
@@ -163,12 +169,14 @@ export function startWindow(doc, transport, actions = makeActions()) {
       prompt: $("start-prompt").value,
       client_key: $("start-client-key").value || undefined,
     };
-    const tc = claim("start-conditions");
+    const ts = claim("start-outcome"), tc = claim("start-conditions");
+    startInFlight = ts;
     const answer = await ask("run.start", input);
-    if (answer && current("start-conditions", tc)) {
-      renderConditions(doc, $("start-conditions"), answer, "run.start");
-      acknowledgeStart(answer);
-    }
+    if (startInFlight === ts) startInFlight = null;
+    if (!answer || !current("start-outcome", ts)) return;
+    startAnswered = { ticket: ts, answer };
+    if (current("start-conditions", tc)) renderConditions(doc, $("start-conditions"), answer, "run.start");
+    acknowledgeStart(answer);
   }
 
   // A started run says so where the start was asked: its answer has no condition to show, and an operator who
@@ -184,14 +192,21 @@ export function startWindow(doc, transport, actions = makeActions()) {
     let words = ` run=${field(run.run_id)} started`;
     if (Object.prototype.hasOwnProperty.call(answer, "duplicate")) words += ` duplicate=${field(answer.duplicate)}`;
     item.appendChild(doc.createTextNode(words));
-    $("start-conditions").children[0].appendChild(item);
+    const box = $("start-conditions");
+    if (!box.children[0]) box.replaceChildren(doc.createElement("ul"));
+    box.children[0].appendChild(item);
   }
 
   async function refreshStart() {
     const tc = claim("start-conditions"), tr = claim("routes-list");
+    const racing = startInFlight;   // a start this refresh overtook: its acknowledgement outlives this drawing
     const answer = await ask("routes.refresh");
     if (answer) {
-      if (current("start-conditions", tc)) renderConditions(doc, $("start-conditions"), answer, "route.list");
+      if (current("start-conditions", tc)) {
+        renderConditions(doc, $("start-conditions"), answer, "route.list");
+        if (racing !== null && startAnswered !== null && startAnswered.ticket === racing
+            && current("start-outcome", racing)) acknowledgeStart(startAnswered.answer);
+      }
       if (current("routes-list", tr)) renderRoutes(doc, $("routes-list"), answer);
     }
   }

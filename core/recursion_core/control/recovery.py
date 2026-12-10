@@ -7,8 +7,8 @@ else, and a step is text a person may copy. No step names a way to loosen a sett
 permission (control/tests/test_recovery.py holds all three).
 
 The rows that speak about Python hold on both runtimes of the daemon. A refusal that judges a build defers to its
-own ``detail``, which the running version writes: free-threaded CPython 3.14 only before W4c-1, and CPython 3.12
-to 3.14 with the GIL as well after it (A53). The steps use python3.14t, which every version accepts.
+own ``detail``, which the running version writes: free-threaded CPython 3.14 only in earlier versions, and CPython
+3.12 to 3.14 with the GIL as well in later ones. The steps use python3.14t, which every version accepts.
 
 The data the coverage test reads is kept here, so a later pull request that adds a code adds its row here and
 edits no test: ``INDIRECT`` (a code emitted through a tuple, a finding or another module, with the file that
@@ -32,7 +32,7 @@ _ENGINES = frozenset({"claude_code", "codex", "pi", "hermes", "opencode"})  # ro
 _NOTES = {"THE_PATH": "THE_PATH is the path named in detail."}
 _SGR_RED, _SGR_YELLOW, _SGR_GREEN, _SGR_OFF = "\x1b[1;31m", "\x1b[1;33m", "\x1b[1;32m", "\x1b[0m"
 
-# The step legend: a key names one command a person may copy (spec section 1.3).
+# The step legend: a key names one command a person may copy.
 _K = {
     "K1": "recursiond --human doctor",
     "K2": "recursiond up",
@@ -77,7 +77,7 @@ _K = {
 }
 
 _C, _O = CONSUMER, OPERATOR
-# code -> (audience, summary, steps); a step is a _K key or "say:<sentence>" (spec section 1.4, in table order).
+# code -> (audience, summary, steps); a step is a _K key or "say:<sentence>".
 CATALOGUE = {
     "platform_unsupported": (
         _C,
@@ -165,6 +165,15 @@ CATALOGUE = {
             "K14",
             "say:If a daemon already ran with that folder, stop it and move the folder to ~/.local/state/recursion "
             "first.",
+        ),
+    ),
+    "state_home_invalid": (
+        _C,
+        "The state folder named for the unit holds a NUL or cannot be written as UTF-8, so nothing was installed.",
+        (
+            "K12",
+            "K14",
+            "say:Or point XDG_STATE_HOME at a folder whose name is plain UTF-8 text, then run it again.",
         ),
     ),
     "config_home_elsewhere": (
@@ -2289,6 +2298,241 @@ CATALOGUE = {
             "K28",
         ),
     ),
+    "page_size_unexpected": (
+        _O,
+        "The event store file has a page size this version does not use, so it was not opened and nothing in it was "
+        "changed.",
+        (
+            "K6",
+            "say:Restore the event store from backup; Recursion does not rewrite it.",
+        ),
+    ),
+    "read_in_transaction": (
+        _O,
+        "A read of the event store was asked for inside an open write on the same thread, so it was refused.",
+        (
+            "K6",
+            "say:Report this with the journal lines; the caller is at fault, not your data.",
+        ),
+    ),
+    "reader_not_read_only": (
+        _O,
+        "SQLite would not make the event store's reader read-only, so the store was not opened for reads.",
+        (
+            "K6",
+            "K1",
+        ),
+    ),
+    "ready_group_failed": (
+        _O,
+        "A grouped event store write failed, so this change was not kept.",
+        (
+            "say:Try again; if it repeats, restart the daemon.",
+            "K28",
+            "K6",
+        ),
+    ),
+    "ready_group_interrupted": (
+        _O,
+        "A grouped event store write was interrupted, so this change was not kept.",
+        (
+            "K28",
+            "K6",
+        ),
+    ),
+    "ready_outcome_unknown": (
+        _O,
+        "An event store write was interrupted before its outcome was known; the change may or may not be kept.",
+        (
+            "K28",
+            "K6",
+        ),
+    ),
+    "recursive_triggers_not_set": (
+        _O,
+        "The SQLite build would not turn on recursive triggers, which the event store needs, so the store was not "
+        "opened.",
+        (
+            "K6",
+            "K1",
+        ),
+    ),
+    "store_sqlite_wal_bug": (
+        _O,
+        "This Python's SQLite has a known write-ahead log reset bug, so no store was opened; detail names the "
+        "version.",
+        (
+            "K6",
+            "say:Install Recursion with a Python built on an SQLite that detail does not name.",
+        ),
+    ),
+    "generation_exists": (
+        _O,
+        "A plugin generation with the next number already exists, so nothing was installed or changed.",
+        (
+            "say:Run the command again; if it repeats, look at the plugin-generations folder in the config folder.",
+        ),
+    ),
+    "generation_missing": (
+        _O,
+        "The plugin generation to go back to is missing, so nothing was changed.",
+        (
+            "say:Install the release you want instead of going back a generation.",
+        ),
+    ),
+    "generation_unreadable": (
+        _O,
+        "A plugin generation could not be read (damaged or changed outside Recursion), so nothing was changed.",
+        (
+            "K1",
+            "say:Restore the config folder from backup, or install the plugin again.",
+        ),
+    ),
+    "grant_flag": (
+        _O,
+        "The grant choice given to the plugin install was not a yes or a no, so nothing was installed.",
+        (
+            "say:Pass the grant option once, or leave it out to be asked.",
+        ),
+    ),
+    "install_busy": (
+        _O,
+        "Another plugin install, update or removal holds the lock, so nothing was done.",
+        (
+            "say:Wait for the other command to finish, then try again.",
+        ),
+    ),
+    "install_unreadable": (
+        _O,
+        "The plugin install file could not be read, so nothing was changed.",
+        (
+            "K1",
+            "say:Restore the config folder from backup, or install the plugin again.",
+        ),
+    ),
+    "plugin_already_disabled": (
+        _O,
+        "That plugin is already disabled; nothing changed.",
+        (
+            "say:Enable it instead if you want it back.",
+        ),
+    ),
+    "plugin_id_reserved": (
+        _O,
+        "That plugin id is a name Recursion keeps for itself, so it was not installed.",
+        (
+            "say:Pick a release with another plugin id.",
+        ),
+    ),
+    "plugin_not_disabled": (
+        _O,
+        "That plugin is not disabled; nothing changed.",
+        (
+            "say:Disable it instead if you want it off.",
+        ),
+    ),
+    "plugin_not_in_registry": (
+        _O,
+        "The registry has no plugin with that id, so nothing was installed.",
+        (
+            "say:Check the id against the registry's list and try again.",
+        ),
+    ),
+    "plugin_not_installed": (
+        _O,
+        "No installed plugin has that id, so nothing changed.",
+        (
+            "say:List the installed plugins and check the id.",
+        ),
+    ),
+    "release_artifact_digest_mismatch": (
+        _O,
+        "The release's artifact differs from the digest its manifest names, so it was not installed.",
+        (
+            "say:Ask the registry's publisher for a corrected release; do not install this one.",
+        ),
+    ),
+    "release_label": (
+        _O,
+        "The release carries a label this version does not know, so it was not installed.",
+        (
+            "say:Install a release with a known label, or update Recursion.",
+        ),
+    ),
+    "release_manifest_digest_mismatch": (
+        _O,
+        "The release's manifest differs from the digest the registry lists, so it was not installed.",
+        (
+            "say:Ask the registry's publisher for a corrected release; do not install this one.",
+        ),
+    ),
+    "release_not_active": (
+        _O,
+        "The registry lists no active release of that plugin, so nothing was installed.",
+        (
+            "say:Name a version the registry lists as active.",
+        ),
+    ),
+    "release_not_in_registry": (
+        _O,
+        "The registry has no release of that plugin with that version, so nothing was installed.",
+        (
+            "say:Check the version against the registry and try again.",
+        ),
+    ),
+    "release_plugin_id_mismatch": (
+        _O,
+        "The release's manifest names another plugin id than the one asked for, so it was not installed.",
+        (
+            "say:Ask the registry's publisher for a corrected release; do not install this one.",
+        ),
+    ),
+    "release_version": (
+        _O,
+        "The release's version is not a folder name every system can carry, so it was not installed.",
+        (
+            "say:Ask the registry's publisher for a release with a plain version.",
+        ),
+    ),
+    "release_withdrawn": (
+        _O,
+        "That release is withdrawn by its registry, so it was not installed; detail says more.",
+        (
+            "say:Install a newer active release; detail names one when the registry lists it.",
+        ),
+    ),
+    "rollback_unavailable": (
+        _O,
+        "There is no earlier plugin generation to go back to, so nothing was changed.",
+        (
+            "say:Install the release you want instead of going back a generation.",
+        ),
+    ),
+    "update_unsigned_over_signed": (
+        _O,
+        "The plugin is pinned to a signing key and this release does not pass that key's check, so nothing was "
+        "written.",
+        (
+            "say:Install a release signed by the key the plugin is pinned to; detail names it.",
+        ),
+    ),
+    "permission_handle_unavailable": (
+        _O,
+        "No plugin host holds the handle this plugin's grant needs (network, credential or process), so it was not "
+        "started.",
+        (
+            "say:Use a release of the plugin that does not ask for that permission, or wait for a Recursion release "
+            "that brokers it.",
+        ),
+    ),
+    "plugin_host_unavailable_on_this_system": (
+        _O,
+        "No plugin host could be started on this system, so the plugin was not loaded; the daemon runs on.",
+        (
+            "K6",
+            "K1",
+        ),
+    ),
     "code_unknown": (
         _C,
         "explain does not know that code.",
@@ -2317,6 +2561,37 @@ INDIRECT = {
 PENDING = {
     "state_dir_not_a_folder": "#720 events/hooks.py",
     "GIL_REENABLED_FAULT": "W4c-1 daemon/runtime_policy.py",
+    "page_size_unexpected": "#726 events/db.py",
+    "read_in_transaction": "#726 events/db.py",
+    "reader_not_read_only": "#726 events/db.py",
+    "ready_group_failed": "#726 events/db.py",
+    "ready_group_interrupted": "#726 events/db.py",
+    "ready_outcome_unknown": "#726 events/db.py",
+    "recursive_triggers_not_set": "#726 events/db.py",
+    "store_sqlite_wal_bug": "#718 events/db.py",
+    "generation_exists": "#636 plugin_security/install.py",
+    "generation_missing": "#636 plugin_security/install.py",
+    "generation_unreadable": "#636 plugin_security/install.py",
+    "grant_flag": "#636 plugin_security/install.py",
+    "install_busy": "#636 plugin_security/install.py",
+    "install_unreadable": "#636 plugin_security/install.py",
+    "plugin_already_disabled": "#636 plugin_security/install.py",
+    "plugin_id_reserved": "#636 plugin_security/install.py",
+    "plugin_not_disabled": "#636 plugin_security/install.py",
+    "plugin_not_in_registry": "#636 plugin_security/install.py",
+    "plugin_not_installed": "#636 plugin_security/install.py",
+    "release_artifact_digest_mismatch": "#636 plugin_security/install.py",
+    "release_label": "#636 plugin_security/install.py",
+    "release_manifest_digest_mismatch": "#636 plugin_security/install.py",
+    "release_not_active": "#636 plugin_security/install.py",
+    "release_not_in_registry": "#636 plugin_security/install.py",
+    "release_plugin_id_mismatch": "#636 plugin_security/install.py",
+    "release_version": "#636 plugin_security/install.py",
+    "release_withdrawn": "#636 plugin_security/install.py",
+    "rollback_unavailable": "#636 plugin_security/install.py",
+    "update_unsigned_over_signed": "#636 plugin_security/install.py",
+    "permission_handle_unavailable": "S6-B plugin_security/loader.py",
+    "plugin_host_unavailable_on_this_system": "S6-B daemon/plugins.py",
 }
 
 NEW = frozenset({"code_unknown"})
@@ -2333,7 +2608,7 @@ _WRAPPER_PIN_CAUSE = ("install_root_not_absolute", "launcher_outside_root", "pac
                       "wrapper_pin_malformed", "wrapper_pin_mismatch", "wrapper_pin_missing",
                       "wrapper_pin_not_applicable", "wrapper_tree_too_deep", "wrapper_tree_too_large",
                       "wrapper_tree_unreadable", "wrapper_version_malformed")
-# Tokens the scan finds that are never a top-level code of an answer, with the reason (spec section 0.3).
+# Tokens the scan finds that are never a top-level code of an answer, with the reason.
 EXCLUDED = {
     **{code: "success" for code in ("ok", "started", "stopped")},
     **{code: "request_detail" for code in ("incomplete_request", "not_json", "request_shape", "trailing_data")},

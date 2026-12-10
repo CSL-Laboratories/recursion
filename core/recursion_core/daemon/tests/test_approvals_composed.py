@@ -211,5 +211,86 @@ class ComposedApprovalsTest(ComposedBase):
         self.assertIn("report", answer)
 
 
+
+class NestedTableAdmissionTests(unittest.TestCase):
+    """A table handler's nested ctx.call inherits the outer admission during shutdown."""
+
+    def _control(self, handler, *, authorize=None):
+        import shutil
+        import tempfile
+        from recursion_core.control import hooks as control_hooks
+        from recursion_core.daemon.control_adapter import DaemonControl
+
+        tmp = tempfile.mkdtemp(prefix="nested-admission-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        hooks = control_hooks.Hooks()
+        if authorize is not None:
+            hooks.set("authorize", authorize)
+        hooks.methods.register("doctor", handler)
+        hooks.freeze()
+        hooks.gate.enabled = True
+        return hooks, DaemonControl(api=None, registry=None, daemon=None, starter=None, state_dir=tmp, hooks=hooks)
+
+    def test_nested_ctx_call_to_table_method_succeeds_during_shutdown(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        authorized = []
+
+        def auth(principal, method, params):
+            authorized.append(method)
+            return None
+
+        def doctor(ctx, params):
+            entered.set()
+            release.wait(10)
+            return {"code": "ok", "nested": ctx.call("methods.list", {})}
+
+        hooks, control = self._control(doctor, authorize=auth)
+        result = {}
+        worker = threading.Thread(target=lambda: result.setdefault("ans", control.call("doctor", {})))
+        worker.start()
+        self.addCleanup(worker.join, 10)
+        self.assertTrue(entered.wait(10))
+
+        hooks.begin_close()
+        self.assertEqual(control.call("methods.list", {}), {"code": "unavailable", "detail": "daemon_closing"})
+
+        release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result["ans"]["code"], "ok", result)
+        self.assertEqual(result["ans"]["nested"]["code"], "ok", result)
+        self.assertIn("methods", result["ans"]["nested"])
+        self.assertEqual(authorized, ["doctor", "methods.list"])
+
+    def test_nested_ctx_call_still_enforces_authorizer_refusal_during_shutdown(self):
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def auth(principal, method, params):
+            if method == "methods.list":
+                return ("scope_refused", "nested_denied")
+            return None
+
+        def doctor(ctx, params):
+            entered.set()
+            release.wait(10)
+            return {"code": "ok", "nested": ctx.call("methods.list", {})}
+
+        hooks, control = self._control(doctor, authorize=auth)
+        result = {}
+        worker = threading.Thread(target=lambda: result.setdefault("ans", control.call("doctor", {})))
+        worker.start()
+        self.addCleanup(worker.join, 10)
+        self.assertTrue(entered.wait(10))
+
+        hooks.begin_close()
+        release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(result["ans"]["nested"], {"code": "scope_refused", "detail": "nested_denied"})
+
 if __name__ == "__main__":
     unittest.main()

@@ -938,6 +938,15 @@ class DaemonControl:
                 return {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
         return answer
 
+    def _is_table_method(self, method):
+        return self._hooks is not None and (method == 'methods.list' or method in self._hooks.methods.registered())
+
+    def _dispatch_table(self, method, params, principal):
+        return self._hooks.methods.dispatch(
+            method, {} if params is None else params, principal,
+            lambda inner, inner_params=None: self._nested(inner, inner_params, principal),
+        )
+
     def _table(self, method, params, principal):
         """A method of the method table (seam S1): admitted once, authorized before any receipt is read, the
         admission held through the handler's commit and its after-commit callbacks, released in finally
@@ -949,8 +958,7 @@ class DaemonControl:
             refusal = hooks.authorize(principal, method, params)
             if refusal is not None:
                 return dict(refusal)
-            return hooks.methods.dispatch(method, {} if params is None else params, principal,
-                                          lambda inner, inner_params=None: self._nested(inner, inner_params, principal))
+            return self._dispatch_table(method, params, principal)
         finally:
             hooks.gate.leave()
 
@@ -960,6 +968,10 @@ class DaemonControl:
         refusal = self._hooks.authorize(principal, method, params)
         if refusal is not None:
             return dict(refusal)
+        if self._is_table_method(method):
+            if principal is RELAYED_PEER:
+                return {'code': 'scope_refused', 'detail': 'relayed'}
+            return self._dispatch_table(method, params, principal)
         return self._answer(method, params, 0, principal)
 
     def route_records(self):

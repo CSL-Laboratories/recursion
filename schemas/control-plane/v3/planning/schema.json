@@ -39,13 +39,13 @@
   "$defs": {
     "id": {
       "type": "string",
-      "pattern": "^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)+$",
+      "pattern": "^[A-Z][A-Z0-9]*-[A-Za-z0-9][A-Za-z0-9._-]*$",
       "minLength": 3,
       "maxLength": 128
     },
     "command_id": {
       "type": "string",
-      "pattern": "^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)+$",
+      "pattern": "^[A-Z][A-Z0-9]*-[A-Za-z0-9][A-Za-z0-9._-]*$",
       "minLength": 3,
       "maxLength": 120
     },

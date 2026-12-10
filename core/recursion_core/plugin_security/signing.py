@@ -1,39 +1,247 @@
-"""Ed25519 verification through the ``cryptography`` package (pyca), never hand-rolled.
+"""Ed25519 verification behind one seam, the backend chosen by ``crypto.verifier_backend`` (D43).
 
-Verification only: the core never holds a signing key. Developer keys sign plugin
-manifests on the developer's machine; the installer key signs authority profiles on the
-user's machine. Keys and signatures travel as lowercase hex.
+Verification only here; the one signing capability this module hands out (``signing_backend``) is
+``cryptography``'s, never a hand-rolled one. Keys and signatures travel as lowercase hex.
 
-If ``cryptography`` cannot be imported, every verification refuses
-(``signature_backend_unavailable``). Nothing falls back to "valid". Note for the 3.14t
-build: ``cryptography`` is a compiled extension, so whether the installed wheel declares
-free-threading support must be checked on the target interpreter (the loader's GIL check
-does not cover the core's own imports). On this box 3.14t has no ``cryptography``
-installed; that is reported, not worked around.
+Nothing imports ``cryptography`` until the first ``backend_available``, ``unavailable_reason``,
+``backend_report``, ``verify``, ``signing_backend`` or ``mldsa65_verifier`` call: importing this module,
+``recursion_core.plugin_security``, the daemon's plugin host or any command costs no ``cryptography``
+import (cold-import check: ``tests/test_lazy_backend.py``). The first call resolves the backend once,
+runs the known-answer self-test through this same seam, and keeps the result for the life of the
+process. Resolution also runs one negative ML-DSA-65 check, so every submodule the Ed25519 and
+ML-DSA-65 verify paths load is loaded at resolution, never later inside a plugin load window.
+
+Backends:
+
+* ``auto`` (the default) and ``cryptography``: pyca ``cryptography``. Missing, every verification
+  refuses (``signature_backend_unavailable``), exactly as before D43. ``auto`` never falls back to
+  the pure verifier: a fallback would be a silent change of what verified.
+* ``stdlib_ed25519_verify_only``: ``_ed25519_strict`` (pure Python, verify only). Refused
+  (``verifier_backend_not_gated``) while ``_ed25519_strict.GATED`` is False or while that module is
+  not in the build. Signing is refused (``signing_refused_verify_only_backend``) whether or not
+  ``cryptography`` is importable.
+
+Both backends see the same strict pre-checks (``_strict_ok``): S < L, and A and R canonical and not of
+small order. pyca ``cryptography`` 48.0.1 alone accepts the identity key with R the identity and S 0
+for every message; the pre-checks refuse it on every backend, so the verdicts agree.
 """
 
 from __future__ import annotations
 
 import hashlib
 import re
+import threading
+from dataclasses import dataclass
 
 from .errors import Refused
 
-__all__ = ["backend_available", "key_id", "parse_public_key", "verify"]
+__all__ = ["AUTO", "BACKENDS", "CRYPTOGRAPHY", "STDLIB", "backend_available", "backend_report", "configure",
+           "key_id", "mldsa65_verifier", "parse_public_key", "signing_backend", "unavailable_reason", "verify"]
 
-try:  # pragma: no cover - depends on the interpreter
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-except ImportError:  # pragma: no cover
-    Ed25519PublicKey = None  # type: ignore[assignment]
-    InvalidSignature = Exception  # type: ignore[assignment,misc]
+AUTO, CRYPTOGRAPHY, STDLIB = "auto", "cryptography", "stdlib_ed25519_verify_only"
+BACKENDS = (AUTO, CRYPTOGRAPHY, STDLIB)
+# Typed refusals.
+UNAVAILABLE = "signature_backend_unavailable"
+NOT_GATED = "verifier_backend_not_gated"
+SELF_TEST_FAILED = "verifier_self_test_failed"
+UNKNOWN = "verifier_backend_unknown"
+ALREADY_RESOLVED = "verifier_backend_already_resolved"
+SIGNING_UNAVAILABLE = "signing_backend_unavailable"
+SIGNING_VERIFY_ONLY = "signing_refused_verify_only_backend"
+PQC_UNAVAILABLE = "pqc_backend_unavailable"
+PQC_VERIFY_ONLY = "pqc_refused_verify_only_backend"
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX128 = re.compile(r"[0-9a-f]{128}")
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_MASK255 = (1 << 255) - 1
+_Y8 = 0x7a03ac9277fdc74ec6cc392cfa53202a0f67100d760b3cba4fd84d3d706a17c7
+# The y of every point of order 1, 2, 4 or 8. Any encoding whose y is here is of small order.
+_SMALL_ORDER_Y = frozenset({0, 1, _P - 1, _Y8, _P - _Y8})
+# RFC 8032 section 7.1, test 1.
+_KAT_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+_KAT_SIG = bytes.fromhex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+_FORGERY_KEY = (1).to_bytes(32, "little")
+_FORGERY_SIG = (1).to_bytes(32, "little") + bytes(32)
+# ML-DSA-65 sizes (FIPS 204): an all-zero key and signature must never verify.
+_MLDSA65_KEY_BYTES, _MLDSA65_SIG_BYTES = 1952, 3309
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    name: str
+    verify: object            # callable(raw_key, raw_sig, message) -> bool, or None
+    refusal: str | None       # the typed refusal when verify is None
+    detail: str
+    signing: tuple | None     # (Ed25519PrivateKey, serialization) or None
+    signing_refusal: str | None
+    mldsa65: object           # callable(raw_key, raw_sig, message) -> bool, or None
+    mldsa65_refusal: str | None
+    version: str | None
+
+
+_lock = threading.Lock()
+_chosen = AUTO
+_resolved: _Resolved | None = None
+
+
+def configure(name: object) -> None:
+    """Choose the backend before its first use. A name that resolves to the backend already in force is a
+    no-op (``auto`` and ``cryptography`` are one backend today, section 3.2 of the D43 spec; revisit when
+    a backend joins ``auto``). Any other name after resolution refuses, as a running process never changes
+    what verified."""
+    global _chosen
+    if type(name) is not str or name not in BACKENDS:
+        raise Refused(UNKNOWN)
+    with _lock:
+        if _resolved is not None and (_resolved.name == STDLIB) != (name == STDLIB):
+            raise Refused(ALREADY_RESOLVED)
+        if _resolved is None:
+            _chosen = name
+
+
+def _load_cryptography():
+    """pyca ``cryptography``, imported here and nowhere else in the product; None when it cannot be imported."""
+    try:
+        from cryptography import __version__ as version
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    except ImportError:
+        return None
+    try:  # FIPS 204 ML-DSA from cryptography 48; absent in 43 to 47, reported, never required here
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
+    except ImportError:
+        MLDSA65PublicKey = None
+
+    def check(raw_key, raw_sig, message):
+        try:
+            Ed25519PublicKey.from_public_bytes(raw_key).verify(raw_sig, message)
+        except (InvalidSignature, ValueError):
+            return False
+        except ImportError:  # cryptography made unimportable after resolution: refused, typed
+            raise Refused(UNAVAILABLE) from None
+        return True
+
+    def check_mldsa65(raw_key, raw_sig, message):
+        try:  # no FIPS 204 context string: the envelope's domain separator is inside the message
+            MLDSA65PublicKey.from_public_bytes(raw_key).verify(raw_sig, message)
+        except (InvalidSignature, ValueError):
+            return False
+        except ImportError:  # pyca imports on every ML-DSA call; made unimportable later, it is refused, typed
+            raise Refused(PQC_UNAVAILABLE) from None
+        return True
+
+    return check, (Ed25519PrivateKey, serialization), check_mldsa65 if MLDSA65PublicKey is not None else None, version
+
+
+def _strict_ok(raw_key: bytes, raw_sig: bytes) -> bool:
+    if int.from_bytes(raw_sig[32:], "little") >= _L:
+        return False
+    for encoded in (raw_key, raw_sig[:32]):
+        y = int.from_bytes(encoded, "little") & _MASK255
+        if y >= _P or y in _SMALL_ORDER_Y:
+            return False
+    return True
+
+
+def _self_test(check) -> bool:
+    try:
+        return (_strict_ok(_KAT_KEY, _KAT_SIG) and check(_KAT_KEY, _KAT_SIG, b"") is True
+                and check(_KAT_KEY, _KAT_SIG, b"x") is False and not _strict_ok(_FORGERY_KEY, _FORGERY_SIG))
+    except Exception:  # a backend that raises on the known answer has failed it
+        return False
+
+
+def _mldsa65_self_test(check_mldsa65) -> bool:
+    """A negative known answer: zero bytes never verify. It also loads, now, the submodules pyca imports
+    on its first ML-DSA-65 use. No private key is made or held."""
+    try:
+        return check_mldsa65(bytes(_MLDSA65_KEY_BYTES), bytes(_MLDSA65_SIG_BYTES), b"") is False
+    except Exception:
+        return False
+
+
+def _build(name: str) -> _Resolved:
+    if name == STDLIB:  # a verify-only install: cryptography is not imported, even where it is installed
+        try:
+            from . import _ed25519_strict as pure
+        except ImportError:  # the seam ships before the module (PR-1): a typed refusal, never an untyped error
+            return _Resolved(name, None, NOT_GATED, "the pure verifier is not in this build",
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+        if not pure.GATED:
+            return _Resolved(name, None, NOT_GATED, "the pure verifier has not passed its Wycheproof gate",
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+        if not _self_test(pure.verify):
+            return _Resolved(name, None, SELF_TEST_FAILED, "the pure verifier failed its known-answer test",
+                             None, SIGNING_VERIFY_ONLY, None, PQC_VERIFY_ONLY, None)
+        return _Resolved(name, pure.verify, None, "stdlib strict Ed25519, verify only", None, SIGNING_VERIFY_ONLY,
+                         None, PQC_VERIFY_ONLY, None)
+    loaded = _load_cryptography()
+    if loaded is None:
+        return _Resolved(name, None, UNAVAILABLE, "cryptography missing", None, SIGNING_UNAVAILABLE,
+                         None, PQC_UNAVAILABLE, None)
+    check, signing, mldsa65, version = loaded
+    if not _self_test(check):
+        return _Resolved(name, None, SELF_TEST_FAILED, f"cryptography {version} failed the known-answer test",
+                         None, SELF_TEST_FAILED, None, SELF_TEST_FAILED, version)
+    if mldsa65 is None:
+        return _Resolved(name, check, None, f"cryptography {version}", signing, None, None, PQC_UNAVAILABLE, version)
+    if not _mldsa65_self_test(mldsa65):
+        return _Resolved(name, check, None, f"cryptography {version}", signing, None, None, SELF_TEST_FAILED,
+                         version)
+    return _Resolved(name, check, None, f"cryptography {version}", signing, None, mldsa65, None, version)
+
+
+def _resolve() -> _Resolved:
+    global _resolved
+    found = _resolved
+    if found is None:
+        with _lock:
+            if _resolved is None:
+                _resolved = _build(_chosen)
+            found = _resolved
+    return found
 
 
 def backend_available() -> bool:
-    return Ed25519PublicKey is not None
+    """Whether Ed25519 verification is available under the chosen backend (resolves it on first call)."""
+    return _resolve().verify is not None
+
+
+def unavailable_reason() -> str | None:
+    """The typed refusal when verification is refused for a reason other than a missing cryptography, else None."""
+    found = _resolve()
+    return found.refusal if found.verify is None and found.refusal != UNAVAILABLE else None
+
+
+def backend_report() -> dict:
+    """What the chosen backend can do, for a doctor row or a log line: plain JSON, no key bytes."""
+    found = _resolve()
+    return {"setting": found.name,
+            "ed25519_verify": found.detail if found.verify is not None else f"unavailable: {found.refusal}",
+            "signing": "cryptography" if found.signing is not None else f"refused: {found.signing_refusal}",
+            "mldsa65_verify": ("cryptography" if found.mldsa65 is not None
+                               else f"unavailable: {found.mldsa65_refusal}"
+                               + (" (needs cryptography>=48)" if found.mldsa65_refusal == PQC_UNAVAILABLE else ""))}
+
+
+def signing_backend() -> tuple:
+    """``(Ed25519PrivateKey, serialization)`` from pyca ``cryptography``, or a typed refusal."""
+    found = _resolve()
+    if found.signing is None:
+        raise Refused(found.signing_refusal)
+    return found.signing
+
+
+def mldsa65_verifier():
+    """``callable(raw_key, raw_sig, message) -> bool`` over cryptography's ML-DSA-65 (FIPS 204), or a typed
+    refusal: never a quiet fallback to Ed25519 alone."""
+    found = _resolve()
+    if found.mldsa65 is None:
+        raise Refused(found.mldsa65_refusal)
+    return found.mldsa65
 
 
 def parse_public_key(hex_key: object) -> bytes:
@@ -49,18 +257,21 @@ def key_id(hex_key: str) -> str:
 
 
 def verify(hex_key: str, hex_signature: object, message: bytes) -> bool:
-    """True only for a well-formed signature that verifies; False for every bad signature.
+    """True only for a well-formed, strict signature that verifies; False for every bad signature.
 
-    A missing backend refuses instead of answering, because "unknown" must not read as
-    either valid or merely unsigned.
+    A missing or refused backend refuses instead of answering, because "unknown" must not read as
+    either valid or merely unsigned. A message that is not bytes raises ``TypeError``, as pyca does,
+    on every backend: never a verdict on a non-message.
     """
     raw_key = parse_public_key(hex_key)
     if type(hex_signature) is not str or not _HEX128.fullmatch(hex_signature):
         return False
-    if Ed25519PublicKey is None:
-        raise Refused("signature_backend_unavailable")
-    try:
-        Ed25519PublicKey.from_public_bytes(raw_key).verify(bytes.fromhex(hex_signature), message)
-    except (InvalidSignature, ValueError):
+    found = _resolve()
+    if found.verify is None:
+        raise Refused(found.refusal)
+    if not isinstance(message, (bytes, bytearray, memoryview)):
+        raise TypeError("message must be bytes")
+    raw_sig = bytes.fromhex(hex_signature)
+    if not _strict_ok(raw_key, raw_sig):
         return False
-    return True
+    return found.verify(raw_key, raw_sig, bytes(message))

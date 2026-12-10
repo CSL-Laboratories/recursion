@@ -1445,6 +1445,8 @@ class ApprovalModel:
             raise Refused("not_approved")
         if approval_problems(record):               # and what must agree inside it, before it is carried out
             raise Refused("record_invalid")
+        if type(revision) is not int:               # True == 1 and 1.0 == 1 in Python; the core refuses both
+            raise Refused("approval_mismatch")
         if (revision, digest) != (record["revision"], record["digest"]):
             raise Refused("approval_mismatch")
         if record["source"] == "engine_tool":

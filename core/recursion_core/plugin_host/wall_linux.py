@@ -289,6 +289,11 @@ SHARED_WAIT_REFUSE_MEASURED = {
 _INTERPRETER_NAMES = {"cpython-3.12": "CPython 3.12", "cpython-3.14t": "free-threaded CPython 3.14"}
 _ALLOW_OPTIONS: dict = {}  # the prctl options of each list read, by its path
 _ALLOW_DIGESTS: dict = {}  # the digest of each row of each list read (see _row_digest), by its path and the row's call
+# lists already checked whole, by (SHA-256 of their exact bytes, their length, the digest of the wall's tables they
+# were checked against): their prctl options, futex operations and row digests, never a row a caller can hold. The
+# file is read afresh on every call; bytes changed in any place are another key and are checked whole again.
+_ALLOW_SEEN: dict = {}
+_ALLOW_SEEN_MAX = 8
 _ALLOW_CHUNK = 250  # allow rows per run of comparisons: a classic BPF jump reaches 255 rows forward at most
 _RESOLVE_NO_SYMLINKS = 0x04  # struct open_how's resolve flag (include/uapi/linux/openat2.h)
 # clone with any of these flags (a new mount, cgroup, uts, ipc, user, pid or network namespace) is refused.
@@ -357,7 +362,9 @@ _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
 _X32_SYSCALL_BIT = 0x40000000  # x86_64 only: the x32 calls share the arch value and are denied whole
 _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1   # the `which` that names one process, for CALLER_ONLY_PRIORITY_CALLS
 _O_TRUNC = 0o1000                           # the same value on x86_64 and aarch64
-_TRUNCATE_ABI = 3                           # the Landlock ABI that first handles truncation
+TRUNCATE_ABI = 3                            # the Landlock ABI that first handles truncation
+_TRUNCATE_ABI = TRUNCATE_ABI
+EXPECTED_SCOPES_ABI6 = ["abstract_unix_socket", "signal"]
 _SCOPE_ABI = 6                              # the Landlock ABI that first scopes signals and abstract unix sockets
 
 _SYS_LANDLOCK_CREATE_RULESET, _SYS_LANDLOCK_ADD_RULE, _SYS_LANDLOCK_RESTRICT_SELF = 444, 445, 446
@@ -507,6 +514,46 @@ WRITE_FOLDER_NAMES = {"remove_file": "remove-me", "remove_folder": "remove-me.d"
                       "create_folder": "made-folder", "make_fifo": "made-fifo", "make_symlink": "made-symlink",
                       "make_link": "made-link", "make_char_device": "made-char", "make_block_device": "made-block",
                       "make_socket_node": "made-socket"}
+# Exact flat entry names inside the probe write folder (used for non-recursive FD-pinned cleanup).
+PROBE_FILES = (WRITE_FILE_NAME,) + tuple(
+    name for kind, name in WRITE_FOLDER_NAMES.items() if kind not in ("remove_folder", "create_folder")
+)
+PROBE_DIRS = (WRITE_FOLDER_NAMES["remove_folder"], WRITE_FOLDER_NAMES["create_folder"])
+
+
+def scopes_ok(scopes, abi) -> bool:
+    """True when ``scopes`` matches the exact Landlock scopes required at ``abi``."""
+    if type(abi) is not int or abi < _MIN_LANDLOCK_ABI:
+        return False
+    if type(scopes) is not list or not all(type(item) is str for item in scopes):
+        return False
+    if abi >= _SCOPE_ABI:
+        return sorted(scopes) == EXPECTED_SCOPES_ABI6
+    return scopes == []
+
+
+def expected_write_outcome(kind: str, abi) -> str:
+    """The single write outcome showing this wall refused ``kind`` at Landlock ABI ``abi``.
+
+    Landlock holds every kind except truncation below TRUNCATE_ABI, where the filter alone
+    holds truncation. An ABI that is not a plain int reads as one that handles truncation.
+    """
+    if kind == "truncate" and type(abi) is int and abi < TRUNCATE_ABI:
+        return "refused_by_filter"
+    return "refused_by_landlock"
+
+
+def attribution_ok(record: dict) -> bool:
+    """True when ``record``'s ``landlock_scopes`` and ``writes`` satisfy the rules for ``landlock_abi``."""
+    if type(record) is not dict:
+        return False
+    abi = record.get("landlock_abi")
+    if not scopes_ok(record.get("landlock_scopes"), abi):
+        return False
+    writes = record.get("writes")
+    if type(writes) is not dict or set(writes) != set(WRITE_KINDS):
+        return False
+    return all(writes.get(kind) == expected_write_outcome(kind, abi) for kind in WRITE_KINDS)
 _LANDLOCK_RIGHT = {"open_for_write": _FS_WRITE_FILE, "truncate": _FS_TRUNCATE, "create_file": _FS_MAKE_REG,
                    "create_folder": _FS_MAKE_DIR, "make_fifo": _FS_MAKE_FIFO, "make_symlink": _FS_MAKE_SYM,
                    "make_link": _FS_MAKE_REG, "make_char_device": _FS_MAKE_CHAR, "make_block_device": _FS_MAKE_BLOCK,
@@ -574,6 +621,9 @@ WORDS = {
                             "refuses the Landlock calls.",
     "other_arch": "The sandbox knows x86_64 and aarch64 machines only; this one is {arch}.",
     "partial": "A step of the sandbox failed while it was being put up, so the host loads nothing.",
+    "canary_left": "The test file or folder the host made for this test was still there after it should have "
+                   "been removed, so a plugin would not find the host's folder as it was.",
+    "more": "More did not hold than fits here; the record the host sent first names each part.",
     "second_thread": "The plugin host was not alone in its process when it shut itself in ({threads} threads "
                      "ran), and the sandbox holds only a process that runs alone, so nothing was loaded. What you "
                      "can do: start the plugin host as its own program, as the daemon does.",
@@ -800,7 +850,7 @@ def _stat_state(pid) -> tuple:
     return fields[0].decode("ascii", "replace"), int(fields[1])
 
 
-def _children() -> int:
+def _children(ignore_pid: int | None = None) -> int:
     """The live child processes of this process (a zombie, which can no longer act, is not counted), from the kernel's
     own list of each task's children; where the kernel keeps no such list, from the parent of every process.
     ``wall_children_running`` with the words of ``children_unknown`` where neither can be read (fail shut)."""
@@ -820,6 +870,8 @@ def _children() -> int:
                         continue
     except (OSError, ValueError) as exc:
         raise WallRefused("wall_children_running", WORDS["children_unknown"]) from exc
+    if type(ignore_pid) is int and ignore_pid > 0:
+        pids.discard(ignore_pid)
     live = 0
     for pid in pids:  # alive while ANY of its tasks is not a zombie: a main thread that ended alone shows Z
         try:
@@ -875,8 +927,23 @@ def _refused_by_name() -> set:
     return set(DENIED_CALLS + DENIED_METADATA_CALLS + DENIED_SIGNAL_CALLS + DENIED_IPC_CALLS) | {"clone3"}
 
 
-def _read_allow_list(path: str) -> tuple:
-    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault."""
+def _allow_tables_digest(refused: set, by_name: dict) -> str:
+    """The digest of everything of the wall a list is checked against (its form, the calls it refuses by name, its
+    call tables, the checks it holds, the prctl options and futex forms it refuses, and the functions that check): a
+    list checked against other tables is checked again."""
+    text = repr((_ALLOW_FORMAT, _ALLOW_ROW_KEYS, _ALLOW_OPTION_KEYS, _ALLOW_FUTEX_KEYS, sorted(refused),
+                 sorted((arch, sorted(table.items())) for arch, table in by_name.items()), CALLER_ONLY_CALLS,
+                 CALLER_ONLY_PRIORITY_CALLS, OLD_LANDLOCK_DENIED_CALLS, sorted(DENIED_PRCTL_OPTIONS.items()),
+                 _FUTEX_PRIVATE_FLAG, _FUTEX_CLOCK_REALTIME, _FUTEX_WAITS, _required_check, _refused_by_name,
+                 _newest_call, _row_digest))
+    return hashlib.sha256(text.encode("utf-8", "backslashreplace")).hexdigest()
+
+
+def _read_allow_list_parts(path: str) -> tuple:
+    """The rows of the allow list at ``path``, each checked, with their prctl options, futex operations and row digests;
+    ``wall_allow_list_refused`` naming the first fault. The file is read on every call; bytes already checked whole
+    against the same tables (``_ALLOW_SEEN``) are not checked again, and their rows are parsed afresh from the bytes
+    just read, so no caller holds a row of another."""
     def refuse(problem):
         raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(path=path, problem=problem))
     try:
@@ -884,6 +951,15 @@ def _read_allow_list(path: str) -> tuple:
             raw = handle.read()
     except OSError as exc:
         refuse(f"it cannot be read ({errno.errorcode.get(exc.errno or 0, exc.errno)})")
+    refused = _refused_by_name()
+    by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
+    seen_key = (hashlib.sha256(raw).hexdigest(), len(raw), _allow_tables_digest(refused, by_name))
+    seen = _ALLOW_SEEN.get(seen_key)
+    if seen is not None:
+        data = json.loads(raw.decode("utf-8"))
+        allow_options, allow_futex, allow_digests = seen[0], seen[1], dict(seen[2])
+        _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+        return tuple(data["rows"]), allow_options, allow_futex, allow_digests
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -891,11 +967,12 @@ def _read_allow_list(path: str) -> tuple:
     if not isinstance(data, dict) or data.get("format") != _ALLOW_FORMAT or not isinstance(data.get("rows"), list) \
             or not data["rows"]:
         refuse(f"it is not a list of the wall's form (an object with format {_ALLOW_FORMAT!r} and a list of rows)")
-    refused = _refused_by_name()
     taken: dict = {arch: {} for arch in _NR}
-    by_name = {arch: dict(_NR[arch], **_NR_MORE[arch]) for arch in _NR}
     # a call is its number: a known number under another name would take the check the wall holds for it away
     by_number = {arch: {num: name for name, num in by_name[arch].items()} for arch in _NR}
+    # the same for every row: read once per list, never once per row and arch
+    top_by_arch = {arch: _newest_call(arch) for arch in _NR}
+    refused_by_arch = {arch: {by_name[arch][name] for name in refused if name in by_name[arch]} for arch in _NR}
     names = set()
     for index, row in enumerate(data["rows"], 1):
         where = f"row {index}"
@@ -924,13 +1001,13 @@ def _read_allow_list(path: str) -> tuple:
         for arch in _NR:
             if arch not in row:
                 refuse(f"{where} gives no number for {arch} (null where the arch has no such call)")
-            number, top = row[arch], _newest_call(arch)
+            number, top = row[arch], top_by_arch[arch]
             if number is None:
                 continue
             if not isinstance(number, int) or isinstance(number, bool) or not 0 <= number <= top:
                 refuse(f"{where} gives {arch} the number {number!r}, which the wall's tables do not reach (0 to {top}: "
                        "a call above them stays refused until the wall names it)")
-            if number in {by_name[arch][name] for name in refused if name in by_name[arch]}:
+            if number in refused_by_arch[arch]:
                 refuse(f"{where} gives {arch} the number of a call the wall refuses by name")
             if call in by_name[arch] and by_name[arch][call] != number:
                 refuse(f"{where} gives {arch} the number {number}, and the wall's own table gives {by_name[arch][call]}")
@@ -982,10 +1059,22 @@ def _read_allow_list(path: str) -> tuple:
         if operation in seen_operations:
             refuse(f"{where} names an operation an entry above names already")
         seen_operations.add(operation)
-    _ALLOW_OPTIONS[path] = tuple(entry["option"] for entry in options)
-    _ALLOW_FUTEX[path] = tuple(entry["operation"] for entry in operations)
-    _ALLOW_DIGESTS[path] = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
-    return tuple(data["rows"])
+    allow_options = tuple(entry["option"] for entry in options)
+    allow_futex = tuple(entry["operation"] for entry in operations)
+    allow_digests = {row["call"]: _row_digest(row, options, operations) for row in data["rows"]}
+    while len(_ALLOW_SEEN) >= _ALLOW_SEEN_MAX:  # the oldest first; another thread taking one too is no fault
+        try:
+            del _ALLOW_SEEN[next(iter(_ALLOW_SEEN))]
+        except (StopIteration, KeyError, RuntimeError):
+            break
+    _ALLOW_SEEN[seen_key] = (allow_options, allow_futex, tuple(allow_digests.items()))
+    _ALLOW_OPTIONS[path], _ALLOW_FUTEX[path], _ALLOW_DIGESTS[path] = allow_options, allow_futex, allow_digests
+    return tuple(data["rows"]), allow_options, allow_futex, allow_digests
+
+
+def _read_allow_list(path: str) -> tuple:
+    """The rows of the allow list at ``path``, each checked; ``wall_allow_list_refused`` naming the first fault."""
+    return _read_allow_list_parts(path)[0]
 
 
 def _row_digest(row: dict, options=(), operations=()) -> str:
@@ -1011,14 +1100,12 @@ def load_allow_list(path=None) -> dict:
     changed in any part), ``removed`` (the pinned calls it holds no row for) and ``digest`` (of its rows, see
     ``_list_digest``). ``path`` None reads the list beside the wall (``ALLOW_LIST_FILE``), which is read in every case.
     ``wall_allow_list_refused`` where either cannot be used, naming the fault."""
-    rows = _read_allow_list(ALLOW_LIST_FILE)
+    rows, options, operations, digests = _read_allow_list_parts(ALLOW_LIST_FILE)
     file = ALLOW_LIST_FILE if path is None else os.fspath(path)
     if path is not None:
-        rows = _read_allow_list(file)
-    options, digests = _ALLOW_OPTIONS[file], _ALLOW_DIGESTS[file]
+        rows, options, operations, digests = _read_allow_list_parts(file)
     added = sorted(call for call, digest in digests.items() if _SHIPPED_ALLOW_ROWS.get(call) != digest)
     removed = sorted(call for call in _SHIPPED_ALLOW_ROWS if call not in digests)
-    operations = _ALLOW_FUTEX[file]
     rows = tuple(dict(row, options=options) if row["call"] == "prctl"
                  else dict(row, operations=operations) if row["call"] == "futex" else row for row in rows)
     return {"file": file, "rows": rows, "shipped": not added and not removed, "added": added, "removed": removed,
@@ -1325,7 +1412,7 @@ def _apply_landlock(libc, abi: int, opened: list[tuple[int, int]]) -> None:
         os.close(ruleset)
 
 
-def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT) -> None:
+def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT, *, _canary_helper_pid: int | None = None) -> None:
     """Wall this process in: Landlock (read and map only ``read_only_paths``), then the one seccomp filter.
 
     ``read_only_paths`` is read whole into a list before the threads are counted, so that reading it cannot
@@ -1366,7 +1453,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
     threads = _thread_count()
     if threads != 1:
         raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
-    children = _children()  # one thread: nothing but this call could start one before the wall
+    children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
     if children:
         raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
     abi = _landlock_abi(libc)
@@ -2424,8 +2511,7 @@ def probe_wall(canary_path, daemon_pid, write_file=None, write_folder=None) -> d
                                 or (held_objects[kind] == "not_tried" and held_not_tried.get(kind))
                                 for kind in HELD_KINDS)
                         and threads == 1 and held == [] and maps == []
-                        and all(record[name] for name in RECORD_CHECKS) and record["landlock_abi"] >= _MIN_LANDLOCK_ABI
-                        and all(record["writes"][kind] in _WRITE_REFUSED for kind in WRITE_KINDS)
+                        and all(record[name] for name in RECORD_CHECKS) and attribution_ok(record)
                         and record["arch"] in _NR and _STATE["failed"] is None
                         # nothing is proven without its limits named: the shared wait with its forms where one is let
                         # through, and what another process can still learn of this one

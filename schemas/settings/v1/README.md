@@ -17,6 +17,7 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
 | `daemon.control_reading_max` | integer | `512` | How many connections that have not yet sent their whole first request the daemon reads at once; when one more comes, the oldest such connection of the process that holds the most of them is closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open descriptors less 64, or the daemon does not start. Allowed: a whole number from 16 to 65536. |
 | `daemon.control_listen_backlog` | integer | `4096` | How many connections may wait to be taken in by the daemon's control socket (its listen queue); the system's own limit (net.core.somaxconn on Linux) still applies. Allowed: a whole number from 16 to 65535. |
 | `tui.close_stop_wait_ms` | integer | `2000` | Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once. Allowed: a whole number, 0 or more. |
+| `accept_risk.longest_hours` | integer | `0` | The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a policy may set a shorter one. Counted from the confirmation; the policy file's `longest_hours` caps it too. |
 
 ## What holds for the file
 
@@ -39,6 +40,26 @@ is its shape once parsed (JSON Schema, Draft 2020-12), tagged `1.0-draft.1`.
   and every note; it takes no argument and writes nothing. The daemon logs the same lines at start.
 - The daemon reads the file at start in this build; a later reload may read it again.
 - The list of settings is append-only: a row is added, never renamed or given another meaning.
+
+## The risks a person accepts: the table `[accept_risk]`
+
+- A row that lets a risk happen lives in this one table, says in one sentence what it lets happen, and ships off
+  (`false`, `[]`, `"off"` or `"refuse"`). This version declares none; `accept_risk.longest_hours` bounds them.
+- In this build its value in this file is never in force: accepting a risk is not available yet, and
+  `python -m recursion_core.settings --accept <row>` answers with a refusal that says so. No confirmation is read
+  from any file; a confirmations file left in the core's state folder (`$XDG_STATE_HOME/recursion/accept_risk/`)
+  is ignored, with one status line, and not deleted. Accepting becomes available with a confirming step that
+  proves the person is present. `--refuse <row>` records a refusal that no later write undoes; `--risks` lists
+  every row with its source, scope, bound and lock.
+- A row may be written as its value or as a table with `value` and `until` (a time with its offset, such as
+  `2026-12-01T09:00:00Z`); a time without its offset keeps the row off.
+- A list row holds ids in the form the plugin loader takes, each once; an empty list is off.
+- The organization's policy file (`/etc/recursion/policy.toml`; on macOS `/Library/Application Support/Recursion/`,
+  on Windows `%ProgramData%\Recursion\`) may lock a row off (`[accept_risk] <row> = "locked_off"`) and cap every
+  bound (`longest_hours`). It counts only when the system account owns it and its folder and no other account can
+  write either; otherwise it is ignored and one status line says so.
+- While any row is in force, the settings command and the daemon's start log show one line:
+  `Risks you accepted: N on (...). See: python -m recursion_core.settings --risks`.
 
 ## Fixtures
 

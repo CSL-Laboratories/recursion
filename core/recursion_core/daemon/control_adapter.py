@@ -81,7 +81,7 @@ from . import RUN_ID, TERMINAL
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
                        private_dir, require_launcher_platform)
-from .plugins import LEDGER_FILE, PluginHost
+from .plugins import LEDGER_FILE, REVOCATION_FILE, PluginHost
 
 log = logging.getLogger(__name__)
 
@@ -812,6 +812,11 @@ class RouteStarter:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
+            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            try:
+                os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
+            finally:
+                os.close(folder)
         except (OSError, TypeError, ValueError) as exc:
             log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
             if opened:
@@ -1071,6 +1076,8 @@ class DaemonControl:
             return
         for rec in records:
             run_id = rec['run_id']
+            if rec.get('state') == 'stopped':
+                continue  # _reconcile_one returns for a stopped record on every path: its row is not read
             try:
                 self._reconcile_one(rec, self._row(run_id))
             except StaleGeneration:
@@ -1362,7 +1369,7 @@ def _candidate_homes(environ):
 
 
 def _installed_profile_store_refusal(state_dir, environ=None):
-    """One line when an installed profile is missing the breaker store or the authority ledger.
+    """One line when an installed profile is missing the breaker store, the revocation store or the authority ledger.
 
     Installed means a user unit ``<home>/.config/systemd/user/recursion-daemon.service`` under
     either the password-database account home (systemd ``%h``) or ``HOME`` is a regular file whose
@@ -1395,11 +1402,15 @@ def _installed_profile_store_refusal(state_dir, environ=None):
         return None
     breaker = store_path(state)
     ledger = breaker.parent / LEDGER_FILE
+    revocation = breaker.parent / REVOCATION_FILE
     missing = []
     tails = []
     if not os.path.lexists(breaker):
         missing.append(f'the breaker store is missing ({breaker})')
         tails.append('`recursiond install` creates the breaker store')
+    if not os.path.lexists(revocation):
+        missing.append(f'the revocation store is missing ({revocation})')
+        tails.append('`recursiond install` creates the revocation store')
     if not os.path.lexists(ledger):
         missing.append(f'the authority ledger is missing ({ledger})')
         tails.append('the ledger needs the anchor key, which recursiond install makes')

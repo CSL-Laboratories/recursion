@@ -189,16 +189,38 @@ class ControlAPI:
             return {"code": REQUEST_INVALID, "detail": "limit"}
         if after is not None and (not isinstance(after, str) or not after):
             return {"code": REQUEST_INVALID, "detail": "after"}
-        runs = self._reg("list")
-        if after is not None:
-            at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
-            if at is None:
+        page = self._page(after, limit)
+        if page is not None:
+            known, runs = page
+            if not known:
                 return {"code": REQUEST_INVALID, "detail": "after_unknown"}
-            runs = runs[at + 1:]
+        else:
+            runs = self._reg("list")
+            if after is not None:
+                at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
+                if at is None:
+                    return {"code": REQUEST_INVALID, "detail": "after_unknown"}
+                runs = runs[at + 1:]
         if limit is not None and len(runs) > limit:
             runs = runs[:limit]
             return {"code": OK, "runs": runs, "next_after": runs[-1]["run_id"]}
         return {"code": OK, "runs": runs}
+
+    def _page(self, after, limit):
+        """``(after_known, runs)`` from a registry that pages itself (``list_page``): at most ``limit + 1`` runs,
+        so one more than ``limit`` still means a next page. None with no limit, or when the registry does not page
+        itself (it has only ``list``, or answers None): the caller pages ``list()`` as before. A failure is reported
+        as a failure of ``list``, the read this call stands for."""
+        pager = getattr(self._registry, "list_page", None) if limit is not None else None
+        if not callable(pager):
+            return None
+        try:
+            page = pager(after, limit)
+        except Exception as err:
+            raise _RegistryError(f"list:{type(err).__name__}") from err
+        if type(page) is not tuple or len(page) != 2 or type(page[1]) is not list:
+            return None
+        return page
 
     # -- start --------------------------------------------------------------------------------
     def start(self, params: Mapping) -> dict:
@@ -619,6 +641,25 @@ class ControlAPI:
         opened = os.fstat(parent_fd)
         return info.st_dev == opened.st_dev and info.st_ino == opened.st_ino
 
+    def _root_on_cgroup2(self) -> bool:
+        """True when the known cgroup root, opened without following a link, is on a cgroup2 mount.
+
+        A parent missing under a root that exists is ``absent`` only then: elsewhere the parent
+        may have been moved away with the run's leaf in it.
+        """
+        root = self._known_cgroup_root()
+        if root is None:
+            return False
+        try:
+            fd = self._open_nofollow(root, ())
+        except OSError:
+            return False
+        try:
+            from recursion_core.daemon import held_cgroup2_mount
+            return held_cgroup2_mount(fd)
+        finally:
+            os.close(fd)
+
     def _remove_recorded_cgroup(self, rec: dict) -> str:
         """Remove this run's cgroup directory only when the path is proved.
 
@@ -633,6 +674,10 @@ class ControlAPI:
         names the held parent.
         ``empty``: the directory stays. Every doubt is this word, and so is a clear re-read
         after ``rmdir`` answers anything other than ``ENOENT``.
+        ``unproven``: the leaf is gone from the held parent, or was removed, or a parent is
+        missing, but the held folder is not shown to lie on a cgroup2 mount. Only that kernel
+        keeps a cgroup from being moved out of its parent, so a gone leaf proves nothing and
+        the Stop stays pending.
         The parent is opened with ``O_DIRECTORY|O_NOFOLLOW`` and the leaf name is removed
         relative to that fd, so a symlink swapped in for a parent is not followed. The re-read
         after a refused rmdir and the check after a done one go through that same fd.
@@ -642,7 +687,7 @@ class ControlAPI:
         if found is None:
             return "empty"
         if found == "absent":
-            return "absent"
+            return "absent" if self._root_on_cgroup2() else "unproven"
         directory = found
         root = self._known_cgroup_root()
         if root is None:
@@ -656,13 +701,18 @@ class ControlAPI:
             try:
                 parent_fd = self._open_nofollow(root, parents)
             except OSError as exc:
-                return "absent" if exc.errno == errno.ENOENT else "empty"
+                if exc.errno == errno.ENOENT:
+                    return "absent" if self._root_on_cgroup2() else "unproven"
+                return "empty"
             if not self._opened_parent_matches(root, parents, parent_fd):
                 return "empty"
+            from recursion_core.daemon import held_cgroup2_mount
             try:
                 info = os.stat(directory.name, dir_fd=parent_fd, follow_symlinks=False)
             except OSError as exc:
-                return "absent" if exc.errno == errno.ENOENT else "empty"
+                if exc.errno == errno.ENOENT:
+                    return "absent" if held_cgroup2_mount(parent_fd) else "unproven"
+                return "empty"
             except (ValueError, TypeError):
                 return "empty"
             if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -673,7 +723,7 @@ class ControlAPI:
                 os.rmdir(directory.name, dir_fd=parent_fd)
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
-                    return "absent"
+                    return "absent" if held_cgroup2_mount(parent_fd) else "unproven"
                 # ENOENT is the only rmdir error that means the directory is gone.
                 # Every other error, including EBUSY and ENOTEMPTY, is re-read through the
                 # held parent fd, never by a path built again.
@@ -689,6 +739,8 @@ class ControlAPI:
                 return "populated"
             if not self._opened_parent_matches(root, parents, parent_fd):
                 return "populated"  # the removed leaf's parent is no longer at the recorded path
+            if not held_cgroup2_mount(parent_fd):
+                return "unproven"
             return "removed"
         finally:
             if parent_fd is not None:
@@ -850,6 +902,9 @@ class ControlAPI:
             removed = self._remove_recorded_cgroup(rec)
             if removed == "populated":
                 return self._pending(rec, "cgroup_populated")
+            if removed == "unproven":
+                # The root was not shown to be a cgroup2 mount: the cleanup is not confirmed.
+                return self._pending(rec, "confirm_unknown")
             proof_name = "removed" if removed == "removed" else "empty"
         proof = self._attestation(rec, proof=proof_name)
         if proof is None:  # cleanup ran, but this copy cannot name a generation: typed, not KeyError

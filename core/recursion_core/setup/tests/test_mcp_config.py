@@ -1,13 +1,15 @@
 """The checked-in MCP client files name only servers that answer: no dead server and no secret header (W3a).
 
 ``.mcp.json`` and ``.cursor/mcp.json`` both parse, neither names the retired ``csl-bot-operations`` server, and no
-server of either sends an ``Authorization`` header built from an environment variable. Both stay LF.
+server of either sends an ``Authorization`` header built from an environment variable. Committed blobs stay LF.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import subprocess
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[4]
@@ -15,15 +17,33 @@ FILES = (".mcp.json", ".cursor/mcp.json")
 RETIRED = "csl-bot-operations"
 
 
+def _git_blob(relpath: str) -> bytes | None:
+    if not (ROOT / ".git").exists():
+        return None
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(ROOT), "show", f"HEAD:{relpath}"],
+            capture_output=True, timeout=30, check=False,
+        )
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
 class McpConfigTests(unittest.TestCase):
     def test_both_files_parse_and_name_no_retired_server(self):
         for name in FILES:
             with self.subTest(file=name):
                 raw = (ROOT / name).read_bytes()
+                self.assertTrue(raw.isascii())
                 servers = json.loads(raw.decode("utf-8"))["mcpServers"]
                 self.assertNotIn(RETIRED, servers)
                 self.assertNotIn(RETIRED.encode(), raw)
-                self.assertNotIn(b"\r", raw)
+                blob = _git_blob(name)
+                if blob is not None:
+                    self.assertNotIn(b"\r", blob)
+                if os.name != "nt":
+                    self.assertNotIn(b"\r", raw)
 
     def test_no_server_sends_an_authorization_header(self):
         for name in FILES:

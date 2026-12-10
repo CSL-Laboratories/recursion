@@ -53,11 +53,10 @@ printf '%s\\n' "$(( cur + inc ))" > "$FAKE_CLOCK"
 
 
 def _find_doc() -> Path:
-    for parent in Path(os.path.abspath(__file__)).parents:
-        candidate = parent / "docs" / "scheduled-runs.md"
-        if candidate.is_file():
-            return candidate
-    raise FileNotFoundError(f"docs/scheduled-runs.md not found above {__file__}")
+    candidate = Path(__file__).resolve().parents[4] / "docs" / "scheduled-runs.md"
+    if candidate.is_file():
+        return candidate
+    raise FileNotFoundError(f"docs/scheduled-runs.md not found at {candidate}")
 
 
 def _extract_example_script() -> str:

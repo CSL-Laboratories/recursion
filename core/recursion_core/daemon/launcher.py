@@ -164,7 +164,9 @@ class bound_run:
 
 
 def private_dir(path):
-    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700."""
+    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700. Each folder is
+    opened without following a link and tightened through that descriptor, so a link put in its place is
+    refused, never followed."""
     require_launcher_platform()
     path = Path(path)
     missing = []
@@ -177,13 +179,26 @@ def private_dir(path):
             os.mkdir(item, 0o700)
         except FileExistsError:
             pass
-        os.chmod(item, 0o700)
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise PermissionError(f'{path} must be an operator-owned directory')
-    if info.st_mode & 0o077:
-        os.chmod(path, 0o700)
+        _hold_private(item)
+    _hold_private(path)
     return path
+
+
+def _hold_private(item):
+    """Check ``item`` is our own directory, through a descriptor opened without following a link, and make it
+    0700 through that descriptor."""
+    try:
+        fd = os.open(item, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise PermissionError(f'{item} must be an operator-owned directory') from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError(f'{item} must be an operator-owned directory')
+        if info.st_mode & 0o077:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _unit_path_ok(path):

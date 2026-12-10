@@ -215,6 +215,7 @@ def ensure_private_dir(directory: str) -> None:
     other bit is refused, not repaired: the caller picked the wrong place.
     """
     require_unix_transport()
+    _check_socket_ancestors(directory)
     try:
         os.mkdir(directory, 0o700)
     except FileExistsError:
@@ -226,6 +227,60 @@ def ensure_private_dir(directory: str) -> None:
         raise InsecureSocketPath(f"{directory} is owned by uid {st.st_uid}")
     if st.st_mode & 0o077:
         raise InsecureSocketPath(f"{directory} has mode {stat.S_IMODE(st.st_mode):04o}, want 0700")
+
+
+def _check_socket_ancestors(directory: str) -> None:
+    """Refuse a socket folder whose parents another user could change: each folder above it, from ``/``, is
+    root's or ours and, where group or others may write it, sticky; a link on the way is root's or ours and is
+    followed (at most 40). The rule ``plugin_security.stores`` holds a store's folders to."""
+    trusted = (0, os.geteuid())
+    names = [name for name in os.path.dirname(os.path.abspath(directory)).split("/") if name]
+    current, links = "/", 0
+    _trusted_parent("/", os.lstat("/"), trusted)
+    while names:
+        candidate = os.path.join(current, names.pop(0))
+        try:
+            info = os.lstat(candidate)
+        except OSError as exc:
+            raise InsecureSocketPath(f"{candidate} cannot be checked: {type(exc).__name__}") from None
+        if stat.S_ISLNK(info.st_mode):
+            if info.st_uid not in trusted:
+                raise InsecureSocketPath(f"{candidate} is a link another user owns")
+            links += 1
+            if links > 40:
+                raise InsecureSocketPath(f"more than 40 links above {directory}")
+            try:
+                target = os.readlink(candidate)
+            except OSError as exc:
+                raise InsecureSocketPath(f"{candidate} cannot be read: {type(exc).__name__}") from None
+            if target.startswith("/"):
+                current = "/"
+            names[:0] = [part for part in target.split("/") if part]
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise InsecureSocketPath(f"{candidate} is not a directory")
+        _trusted_parent(candidate, info, trusted)
+        current = candidate
+
+
+def _trusted_parent(path: str, info: os.stat_result, trusted: tuple) -> None:
+    if info.st_uid not in trusted:
+        raise InsecureSocketPath(f"{path} is owned by uid {info.st_uid}")
+    if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        raise InsecureSocketPath(f"{path} can be written by group or others and is not sticky")
+
+
+def _open_private_dir(directory: str) -> int:
+    """The checked socket folder, held open: what bind, chmod and unlink below act in."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC)
+    except OSError as exc:
+        raise InsecureSocketPath(f"{directory} cannot be held open: {type(exc).__name__}") from None
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        os.close(fd)
+        raise InsecureSocketPath(f"{directory} changed after it was checked")
+    return fd
 
 
 def _acquire_lock(path: str) -> int:
@@ -257,9 +312,12 @@ def _acquire_lock(path: str) -> int:
     return fd
 
 
-def _clear_stale_socket(path: str) -> None:
+def _clear_stale_socket(path: str, *, dir_fd: int | None = None) -> None:
+    """Remove a stale socket of ours at ``path``: through the held folder ``dir_fd`` when given, and only while it
+    is still the inode that was probed."""
+    name = os.path.basename(path) if dir_fd is not None else path
     try:
-        st = os.lstat(path)
+        st = os.lstat(name, dir_fd=dir_fd)
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.geteuid():
@@ -271,7 +329,13 @@ def _clear_stale_socket(path: str) -> None:
     except OSError as exc:
         if exc.errno not in (errno.ECONNREFUSED, errno.ENOENT):
             raise
-        os.unlink(path)
+        try:
+            now = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise InsecureSocketPath(f"{path} changed while it was probed")
+        os.unlink(name, dir_fd=dir_fd)
         return
     finally:
         probe.close()
@@ -416,6 +480,7 @@ class UnixControlServer:
             reserved_timeout_s = _seconds("reserved_timeout_s", reserved_timeout_s)
         self.directory = directory
         self._path = refuse_remote_bind(os.path.join(directory, name))
+        self._name = name
         self._handler = handler
         self._peer_cred = peer_cred
         require_unix_transport()
@@ -477,30 +542,41 @@ class UnixControlServer:
             if self._stop.is_set():
                 raise RuntimeError("server already closed")
             ensure_private_dir(self.directory)
-            lock_fd = _acquire_lock(self._path + ".lock")
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            bound = False
+            dir_fd = _open_private_dir(self.directory)
             try:
-                _clear_stale_socket(self._path)
-                # The 0700 directory already keeps other uids out of the bind-to-chmod window;
-                # chmod rather than umask because umask is process-wide and racy across threads.
-                sock.bind(self._path)
-                bound = True
-                os.chmod(self._path, 0o600)
-                st = os.lstat(self._path)
-                if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid:
-                    raise InsecureSocketPath(f"{self._path} changed under us after bind")
-                sock.listen(self._listen_backlog)
-                sock.setblocking(False)  # the reading stage waits on it with the connections it reads
-            except BaseException:
-                sock.close()
-                if bound:
-                    try:
-                        os.unlink(self._path)
+                lock_fd = _acquire_lock(self._path + ".lock")
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                bound = False
+                try:
+                    _clear_stale_socket(self._path, dir_fd=dir_fd)
+                    # The 0700 directory already keeps other uids out of the bind-to-chmod window;
+                    # chmod rather than umask because umask is process-wide and racy across threads.
+                    sock.bind(self._path)
+                    bound = True
+                    try:  # the bind landed in the held folder, or nothing here acts on what it made
+                        st = os.lstat(self._name, dir_fd=dir_fd)
                     except FileNotFoundError:
-                        pass
-                os.close(lock_fd)
-                raise
+                        bound = False
+                        raise InsecureSocketPath(f"{self._path} changed under us after bind") from None
+                    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid:
+                        raise InsecureSocketPath(f"{self._path} changed under us after bind")
+                    os.chmod(self._name, 0o600, dir_fd=dir_fd)
+                    st = os.lstat(self._name, dir_fd=dir_fd)
+                    if not stat.S_ISSOCK(st.st_mode) or st.st_uid != self._uid:
+                        raise InsecureSocketPath(f"{self._path} changed under us after bind")
+                    sock.listen(self._listen_backlog)
+                    sock.setblocking(False)  # the reading stage waits on it with the connections it reads
+                except BaseException:
+                    sock.close()
+                    if bound:
+                        try:
+                            os.unlink(self._name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            pass
+                    os.close(lock_fd)
+                    raise
+            finally:
+                os.close(dir_fd)
             self._sock = sock
             self._lock_fd = lock_fd
             self._bound = (st.st_dev, st.st_ino)
@@ -727,12 +803,28 @@ class UnixControlServer:
 
     def _dispatch(self, staged: _Staged, first: object, *, priority: bool) -> None:
         """Give a connection whose first request is read (or announced too large to read here) its slot, and a
-        worker that serves it from that request on; with no slot open to it, the ``busy`` frame."""
+        worker that serves it from that request on; with no slot open to it, the ``busy`` frame. A paired peer's
+        Stop is held to its share BEFORE it takes a reserved slot, so a peer over its share never holds a slot
+        that a Stop from this machine needs."""
         conn = staged.conn
         slots = self._slots
+        share = None
         if not slots.acquire(blocking=False):
             slots = self._reserved if priority else None
+            if slots is not None and isinstance(first, dict):
+                peer = self._peer(first)
+                if peer is not None:
+                    refusal = self._take_share(peer)
+                    if refusal is not None:
+                        # No handler saw it, as for a request over the cap; the frame says whose share is in use.
+                        self._refuse(refusal["error"]["reason"])
+                        _send_nowait(conn, encode_frame(refusal))
+                        _close_quietly(conn)
+                        return
+                    share = peer
             if slots is None or not slots.acquire(blocking=False):
+                if share is not None:
+                    self._give_share(share)
                 # The peer is authenticated, so it gets a typed answer instead of a silent
                 # close it could not tell from a foreign-uid refusal.
                 self._refuse("max_connections")
@@ -741,30 +833,39 @@ class UnixControlServer:
                 _send_nowait(conn, BUSY_FRAME)
                 _close_quietly(conn)
                 return
+        started = False
+        worker = None
         try:
-            conn.setblocking(True)
-        except OSError:
-            slots.release()
-            _close_quietly(conn)
-            return
-        with self._lock:
-            self._next_conn_id += 1
-            connection = Connection(conn_id=self._next_conn_id, peer=staged.cred)
-        worker = threading.Thread(
-            target=self._serve, args=(conn, connection, slots, first), name="control-transport-conn", daemon=True
-        )
-        with self._lock:
-            self._workers.add(worker)
-            self._conns.add(conn)
-        try:
-            worker.start()
-        except RuntimeError:  # thread limit: drop this connection, keep accepting
-            self._refuse("worker_start_failed")
+            try:
+                conn.setblocking(True)
+            except OSError:
+                return
             with self._lock:
-                self._workers.discard(worker)
-                self._conns.discard(conn)
-            conn.close()
-            slots.release()
+                self._next_conn_id += 1
+                connection = Connection(conn_id=self._next_conn_id, peer=staged.cred)
+            # ``share`` only when one was taken here: otherwise the worker is called exactly as before.
+            worker = threading.Thread(target=self._serve, args=(conn, connection, slots, first),
+                                      kwargs={} if share is None else {"share": share},
+                                      name="control-transport-conn", daemon=True)
+            with self._lock:
+                self._workers.add(worker)
+                self._conns.add(conn)
+            try:
+                worker.start()
+            except RuntimeError:  # thread limit: drop this connection, keep accepting
+                self._refuse("worker_start_failed")
+                return
+            started = True
+        finally:
+            if not started:  # any failure before the worker owns them: give back the slot, the share, the socket
+                with self._lock:
+                    if worker is not None:
+                        self._workers.discard(worker)
+                    self._conns.discard(conn)
+                if share is not None:
+                    self._give_share(share)
+                slots.release()
+                _close_quietly(conn)
 
     def _admitted(self, cred: PeerCred) -> bool:
         try:
@@ -773,11 +874,12 @@ class UnixControlServer:
             return False
 
     def _serve(self, conn: socket.socket, connection: Connection, slots: threading.BoundedSemaphore,
-               first: object = None) -> None:
+               first: object = None, *, share: str | None = None) -> None:
         """Serve ``conn`` on ``slots``. ``first`` is its first request as the reading stage read it (a request, the
         FrameError its body gave, or a ``_Prefix`` of a frame larger than the stage reads); None: read it here."""
         reserved = slots is not self._slots
-        share = None  # the peer whose share this connection holds, once it holds one
+        # ``share``: the peer whose share this connection holds, once it holds one (taken in _dispatch for a Stop
+        # that needed a reserved slot)
         try:
             while not self._stop.is_set():
                 try:
@@ -798,7 +900,7 @@ class UnixControlServer:
                     self._refuse("max_connections")
                     _send_nowait(conn, BUSY_FRAME)
                     return
-                if reserved:
+                if reserved and share is None:
                     peer = self._peer(request)
                     if peer is not None:
                         refusal = self._take_share(peer)

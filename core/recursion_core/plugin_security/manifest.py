@@ -51,6 +51,7 @@ from .canonical import parse
 from .errors import Refused
 from .limits import MAX_MANIFEST_BYTES
 from .signing import key_id, parse_public_key, verify
+from .stores import check_store, open_store
 
 __all__ = [
     "ENTRY_FILE",
@@ -437,23 +438,19 @@ class TrustStore:
 
     @staticmethod
     def _open_store(path: str) -> sqlite3.Connection:
-        if not os.path.isfile(path):
-            raise Refused("revocation_store_missing")
-        db = None
         try:
-            db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
-            db.execute("PRAGMA synchronous=FULL")
+            db = open_store(path, _REVOCATION_MAGIC)  # store rules held, magic read; never created (mode=rw)
+        except Refused as refusal:
+            if refusal.code in ("revocation_store_missing", "revocation_store_invalid"):
+                raise Refused(refusal.code) from None
+            raise
+        try:
             db.execute("PRAGMA busy_timeout=30000")
-            meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
             db.execute("SELECT key_id FROM revoked LIMIT 1").fetchall()
             columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
         except sqlite3.Error:
-            if db is not None:
-                db.close()
-            raise Refused("revocation_store_invalid") from None
-        if meta.get("magic") != _REVOCATION_MAGIC:
             db.close()
-            raise Refused("revocation_store_invalid")
+            raise Refused("revocation_store_invalid") from None
         if "generation" not in columns:
             try:
                 db.execute(
@@ -583,8 +580,14 @@ class TrustStore:
         (magic ``csl-revocation-store/v0``, table ``revoked(key_id)`` only) raises
         ``revocation_store_legacy``.
         """
-        if not os.path.isfile(path):
-            raise Refused("revocation_store_missing")
+        try:
+            check_store(path, _REVOCATION_MAGIC)  # the store rules, before any byte of it is copied
+        except Refused as refusal:
+            # The doctor's read reports a store it may not read (a link, another owner, a side file that is a
+            # link) as it always has: revocation_store_invalid; only an absent store is missing.
+            if refusal.code == "revocation_store_missing":
+                raise Refused("revocation_store_missing") from None
+            raise Refused("revocation_store_invalid") from None
         rows = None
         for attempt in range(_SNAPSHOT_MAX_ATTEMPTS):
             try:

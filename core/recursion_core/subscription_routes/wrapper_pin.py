@@ -249,6 +249,15 @@ def _hash_target(path: str, detail: str) -> str:
     return _hash_regular(real, detail)
 
 
+_RAW_OPEN = os.open
+
+
+def _open_regular(path: str, flags: int) -> int:
+    extra = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+             | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0))
+    return _RAW_OPEN(path, flags | extra)  # a link put in place since the check fails here; a FIFO cannot block
+
+
 def _hash_regular(path: str, detail: str) -> str:
     """Hash a regular file. ``_manifest`` resolves a symlink before it calls this."""
 
@@ -257,7 +266,9 @@ def _hash_regular(path: str, detail: str) -> str:
         raise WrapperPinRefused(missing, detail)
     digest = hashlib.sha256()
     total = 0
-    with open(path, "rb") as handle:
+    with open(path, "rb", opener=_open_regular) as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise WrapperPinRefused(missing, detail)
         while True:
             chunk = handle.read(1024 * 1024)
             if not chunk:

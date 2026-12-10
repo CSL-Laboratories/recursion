@@ -76,6 +76,9 @@ class ProfileRouteAdapter(RouteAdapter):
         except OSError as err:
             process.fence("io_error")
             return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+        except BaseException:
+            process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+            raise
 
 
 def profile_adapters(launcher, clock, credentials: Callable[[str, str], str], parent_env: Mapping[str, str], *,

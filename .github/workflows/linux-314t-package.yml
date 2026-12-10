@@ -27,6 +27,8 @@ jobs:
   linux-314t:
     name: linux-314t
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Tracked 3.14t test-harness items: test_p3_cgroup.py, test_adapter_logs.py,
+    # test_host_start.py, test_wall_linux_futex.py. package job stays blocking.
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30

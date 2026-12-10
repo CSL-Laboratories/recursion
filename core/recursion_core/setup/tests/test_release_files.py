@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import io
+import os
 import re
 import subprocess
 import sys
@@ -21,7 +22,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "tools" / "release"))
 import check_tag  # noqa: E402
 
@@ -106,13 +107,31 @@ class RequirementsTests(unittest.TestCase):
                 self.assertRegex(version, r"^[0-9][0-9A-Za-z.+!-]*$")
                 self.assertTrue(hashes)
 
+    @staticmethod
+    def _git_blob(relpath: str) -> bytes | None:
+        if not (ROOT / ".git").exists():
+            return None
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(ROOT), "show", f"HEAD:{relpath}"],
+                capture_output=True, timeout=30, check=False,
+            )
+        except OSError:
+            return None
+        return done.stdout if done.returncode == 0 else None
+
     def test_requirements_files_are_ascii_lf(self):
         for name in ("requirements-release.in", "requirements-release.txt", "requirements-runtime.txt"):
             raw = (ROOT / name).read_bytes()
+            blob = self._git_blob(name)
             with self.subTest(name=name):
                 self.assertTrue(raw.isascii())
-                self.assertNotIn(b"\r", raw)
                 self.assertTrue(raw.endswith(b"\n"))
+                if blob is not None:
+                    self.assertNotIn(b"\r", blob)
+                    self.assertTrue(blob.endswith(b"\n"))
+                if os.name != "nt":
+                    self.assertNotIn(b"\r", raw)
 
 
 class CheckTagTests(unittest.TestCase):

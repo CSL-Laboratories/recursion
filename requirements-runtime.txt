@@ -1,6 +1,6 @@
 # The runtime dependencies of the wheel, for the release SBOM (.github/workflows/release-build.yml): the
 # plugin signature backend and what it needs on CPython 3.12. Each pin and its hash lines are copied from
-# requirements-ci.txt; tools/test_release_files.py checks that they stay the same release with the same hashes.
+# requirements-ci.txt; core/recursion_core/setup/tests/test_release_files.py checks that they stay the same release with the same hashes.
 cryptography==50.0.2 \
     --hash=sha256:0ddc924c04591c2811ca024d62ecad4f7f6f08af8939c211438f48a16bd23602 \
     --hash=sha256:0ec5f09541743261e66e291b4a0cbf0fb2997aeaab6d9e9c740b9dba1b58d1c2 \

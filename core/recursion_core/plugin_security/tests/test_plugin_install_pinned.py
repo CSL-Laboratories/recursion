@@ -163,7 +163,8 @@ class RefusedTests(_PinCase):
                          (refusal.code, refusal.codes))
         self.assertTrue(refusal.show_detail)
         for words in (f"The plugin {PLUGIN} is pinned to the key {signer_key}", what, "Nothing was written",
-                      f"Install a release signed by {signer_key}", f"recursion plugin unpin {PLUGIN}"):
+                      f"Install a release signed by {signer_key}",
+                      f"python -m recursion_core.plugin_security plugin unpin {PLUGIN}"):
             self.assertIn(words, refusal.detail)
         self.assertEqual(before, self.held())
         status, said, out = self.main(self.install_argv())

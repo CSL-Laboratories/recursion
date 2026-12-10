@@ -116,8 +116,9 @@ class HeldTests(_QuarantineCase):
         self.assertEqual(result["asks"], lines[:2])
         self.assertEqual(3, len(lines), said)
         for words in (f"The release 1.1.0 of the plugin {PLUGIN} was not installed", str(self.held_at()),
-                      f"recursion plugin quarantine accept {PLUGIN}", f"recursion plugin quarantine drop {PLUGIN}",
-                      "recursion plugin quarantine list"):
+                      f"python -m recursion_core.plugin_security plugin quarantine accept {PLUGIN}",
+                      f"python -m recursion_core.plugin_security plugin quarantine drop {PLUGIN}",
+                      "python -m recursion_core.plugin_security plugin quarantine list"):
             self.assertIn(words, lines[2])
         self.assertEqual(lines[2], result["next"])
 
@@ -291,7 +292,7 @@ class AcceptTests(_QuarantineCase):
                 said = self.not_changed(lambda: self.call(name, PLUGIN, **(
                     {"confirm": lambda _q: "yes"} if name == "quarantine_accept" else {})))
                 for words in (f"no release of the plugin {PLUGIN} is held in quarantine", "nothing was written",
-                              "recursion plugin quarantine list"):
+                              "python -m recursion_core.plugin_security plugin quarantine list"):
                     self.assertIn(words, said.detail)
                 self.assertEqual(before, _tree(self.config))
 
@@ -362,7 +363,7 @@ class AsBeforeTests(_QuarantineCase):
 class WayOutTests(_QuarantineCase):
     """Each refusal of a held release names the command that drops it, with the plugin's real id."""
 
-    drop_words = f"recursion plugin quarantine drop {PLUGIN}"
+    drop_words = f"python -m recursion_core.plugin_security plugin quarantine drop {PLUGIN}"
 
     def refused_accept(self, code: str) -> str:
         """Accept with a yes refuses ``code``, asks nothing and writes nothing, also on the command line (exit 1,

@@ -1,7 +1,7 @@
 """Install a plugin by its id from a registry named by its address and a full commit.
 
-``recursion plugin install <plugin_id> --registry <address>@<full commit>`` reads the registry's tree
-at that one commit with the git read of ``git_source`` (the git program only, into a scratch folder
+``python -m recursion_core.plugin_security plugin install <plugin_id> --registry <address>@<full commit>`` reads
+the registry's tree at that one commit with the git read of ``git_source`` (the git program only, into a scratch folder
 that is removed on every path) and hands that tree to ``install_plugin`` as its registry root, so every
 check of the registry, the entry, the index, the digests and the signature is the one the install of a
 registry folder makes. ``--registry <folder>`` installs from a registry folder already on disk, as

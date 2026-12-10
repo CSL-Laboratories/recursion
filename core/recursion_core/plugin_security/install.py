@@ -634,11 +634,11 @@ def _confirmed(confirm, question: str) -> bool:
 
 
 def _command(config, *words: str) -> str:
-    """The command ``recursion plugin <words>`` for the profile ``config``: with ``--config`` and its absolute
-    path, unless ``config`` is the default profile."""
-    from ._entrypoints import _config_dir  # the one rule for the default profile
+    """The command ``python -m recursion_core.plugin_security plugin <words>`` for the profile ``config``: with
+    ``--config`` and its absolute path, unless ``config`` is the default profile."""
+    from ._entrypoints import COMMAND, _config_dir  # the one rule for the default profile
 
-    line = " ".join(["recursion", "plugin", *words])
+    line = " ".join([*COMMAND.split(), "plugin", *words])
     if Path(config).absolute() == _config_dir(None).absolute():
         return line
     return f"{line} --config {_shown(config)}"
@@ -958,8 +958,13 @@ def _install_locked(config: Path, chosen, plugin_id: str, state, artifact: bytes
     plugins[manifest.plugin_id] = StoredPlugin(chosen.manifest, artifact, chosen.signature)
     labels = _labels_for(snapshot.labels, plugins)
     labels[hashlib.sha256(chosen.manifest).hexdigest()] = chosen.label
+    developer_key_ids = dict(snapshot.developer_key_ids)
+    if grants.get(manifest.plugin_id) is not snapshot.grants.get(manifest.plugin_id):
+        # The grant this install wrote (or dropped) carries its own developer key binding: the one read with the
+        # grant it replaces is not copied onto it, as quarantine accept does.
+        developer_key_ids.pop(manifest.plugin_id, None)
     updated = Snapshot(dict(snapshot.trusted_keys), grants, snapshot.hosts, snapshot.prefixes, snapshot.anchor,
-                       labels, plugins, snapshot.developer_key_ids, pins=pins, pins_held=snapshot.pins_held,
+                       labels, plugins, developer_key_ids, pins=pins, pins_held=snapshot.pins_held,
                        disabled=snapshot.disabled - {manifest.plugin_id})
     notes = []
     generation = _commit(config, updated, notes, report_kept)

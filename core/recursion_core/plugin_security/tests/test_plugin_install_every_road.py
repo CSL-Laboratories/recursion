@@ -63,7 +63,8 @@ class EveryRoadTests(RegistryCase):
         self.assertIn(f"who give this reason: {_REASON}", text)
         self.assertNotIn("..", text.replace(registry, ""))
         self.assertIn(f"The newest release of {_PLUGIN} there that is not withdrawn is 1.0.0; to install it run: "
-                      f"recursion plugin install {_PLUGIN} --registry {registry} --version 1.0.0", text)
+                      f"python -m recursion_core.plugin_security plugin install {_PLUGIN} --registry {registry} "
+                      f"--version 1.0.0", text)
 
     # (a) the command line, a registry folder, a withdrawn release named by its version
     def test_a_cli_folder_named_withdrawn_is_said_before_the_install_and_in_its_status_line(self):
@@ -694,7 +695,7 @@ class RoadTableRuleTests(unittest.TestCase):
         self.assertEqual([], silent)
 
 
-_COMMAND = "recursion plugin install "
+_COMMAND = "python -m recursion_core.plugin_security plugin install "
 
 
 def assert_stops(case, text):
@@ -714,7 +715,7 @@ def assert_stops(case, text):
         words = shlex.split(command)
         case.assertEqual(command, " ".join(shlex.quote(word) for word in words), line)
         # After the id, only options with their values: a word or a stop after the last value is caught.
-        options = words[4:]
+        options = words[6:]
         case.assertEqual(0, len(options) % 2, line)
         case.assertTrue(all(word.startswith("--") for word in options[0::2]), line)
         case.assertFalse(any(word.startswith("--") for word in options[1::2]), line)

@@ -1,6 +1,7 @@
-"""Command line for ``recursion plugin``.
+"""Command line for ``python -m recursion_core.plugin_security plugin``.
 
-The program name is ``recursion``. A refusal prints ``refused: CODE`` on stderr
+The program is run as ``python -m recursion_core.plugin_security`` (COMMAND): no console script names it.
+A refusal prints ``refused: CODE`` on stderr
 and returns 1; a refusal that says how to end it prints that sentence on the
 next line. A command that completes after keeping a plugin's extra entries aside
 prints one line on stderr for each plugin, saying which and where. A read or
@@ -60,6 +61,10 @@ class _Usage(Exception):
     pass
 
 
+# How the person runs this command line: the module invocation, the one the installed package can reach.
+COMMAND = "python -m recursion_core.plugin_security"
+
+
 def _error(message: str) -> None:
     raise _Usage(message)
 
@@ -81,7 +86,7 @@ def _state_dir(value: str | None) -> Path:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="recursion")
+    parser = argparse.ArgumentParser(prog=COMMAND)
     parser.error = _error  # type: ignore[method-assign]
     group = parser.add_subparsers(dest="group", required=True)
     plugin = group.add_parser("plugin")
@@ -196,7 +201,7 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
     try:
         args = _parser().parse_args(argv)
     except _Usage as exc:
-        err.write(f"usage: recursion plugin install|list|remove|enable|disable|rollback|unpin|quarantine|registry "
+        err.write(f"usage: {COMMAND} plugin install|list|remove|enable|disable|rollback|unpin|quarantine|registry "
                   f"({exc})\n")
         return 2
     said = []
@@ -220,14 +225,14 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
     try:
         if args.command == "install":
             if args.yes and args.no_grant:
-                err.write("usage: recursion plugin install (--yes and --no-grant)\n")
+                err.write(f"usage: {COMMAND} plugin install (--yes and --no-grant)\n")
                 return 2
             if args.plugin_id is not None and args.plugin is not None and args.plugin_id != args.plugin:
-                err.write("usage: recursion plugin install <plugin_id> (two different ids given)\n")
+                err.write(f"usage: {COMMAND} plugin install <plugin_id> (two different ids given)\n")
                 return 2
             plugin_id = args.plugin_id if args.plugin_id is not None else args.plugin
             if plugin_id is None:
-                err.write("usage: recursion plugin install <plugin_id> [--registry <address>@<full commit>]\n")
+                err.write(f"usage: {COMMAND} plugin install <plugin_id> [--registry <address>@<full commit>]\n")
                 return 2
             if args.no_grant:
                 write_grant, confirm = False, None
@@ -248,7 +253,7 @@ def main(argv: list[str] | None = None, out=None, err=None, inp=None, stdin=None
                     err.write(f"{line}\n")
         elif args.command == "registry":
             # The registry list lives in the person's settings file, which this build does not read yet.
-            raise list_not_wired(f"recursion plugin registry {args.action}")
+            raise list_not_wired(f"{COMMAND} plugin registry {args.action}")
         elif args.command == "list":
             result = list_plugins(_config_dir(args.config), state=_state_dir(args.state))
         elif args.command == "enable":

@@ -176,9 +176,9 @@ class PrintedWayOutRunsTests(_AnswerCase):
             status, said, _out = self.main(argv)
             self.assertEqual(1, status)
             printed = shlex.split(_between(said, "or run: ", " (it asks"))
-            self.assertEqual(["recursion", "plugin", "unpin", PLUGIN, "--config", str(work / "other-profile")],
-                             printed)
-            status, said, _out = self.main(printed[1:], "yes\n")
+            self.assertEqual(["python", "-m", "recursion_core.plugin_security", "plugin", "unpin", PLUGIN, "--config",
+                              str(work / "other-profile")], printed)
+            status, said, _out = self.main(printed[3:], "yes\n")
             self.assertEqual(0, status, said)
             self.assertEqual({}, self.live_json()["pins"])
             self.assertEqual(default, _tree(xdg / "recursion"))
@@ -195,7 +195,7 @@ class PrintedWayOutRunsTests(_AnswerCase):
             del argv[at:at + 2]
             status, said, _out = self.main(argv)
             self.assertEqual(1, status)
-            self.assertEqual(["recursion", "plugin", "unpin", PLUGIN],
+            self.assertEqual(["python", "-m", "recursion_core.plugin_security", "plugin", "unpin", PLUGIN],
                              shlex.split(_between(said, "or run: ", " (it asks")))
 
 
@@ -304,7 +304,7 @@ class TextsSayWhatHappensTests(_AnswerCase):
         self.assertNotIn(f"Install a release signed by {signer_key}", refusal.detail)
         self.assertIn(f"The key {signer_key} is not on this install's trusted list: put it on the trusted list again, "
                       f"or install a release signed by a key that is on it", refusal.detail)
-        self.assertIn(f"recursion plugin unpin {PLUGIN}", refusal.detail)
+        self.assertIn(f"python -m recursion_core.plugin_security plugin unpin {PLUGIN}", refusal.detail)
 
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)

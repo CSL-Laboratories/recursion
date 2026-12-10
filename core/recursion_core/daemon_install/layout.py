@@ -157,6 +157,9 @@ def _real_folder(path: str) -> str:
         nearest = os.path.dirname(nearest)
     real = _directory_root(nearest)
     rest = os.path.relpath(path, nearest)
+    if rest != "." and ".." in rest.split(os.sep):
+        raise InstallRefused("folder_untrusted", f"{path} climbs out of {nearest}, the nearest folder there, "
+                             "through folders that are not there yet; name the folder without '..'")
     return real if rest == "." else os.path.normpath(os.path.join(real, rest))
 
 
@@ -264,7 +267,7 @@ def _directory_root(path: object) -> str:
         raise InstallRefused("folder_untrusted", f"{current} is owned by another user")
     if home.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise InstallRefused("folder_untrusted", f"{current} can be written by group or world; `chmod go-w` it")
-    return os.path.realpath(path)
+    return os.path.normpath(current)
 
 
 _MAX_LINKS = 40  # Linux's MAXSYMLINKS

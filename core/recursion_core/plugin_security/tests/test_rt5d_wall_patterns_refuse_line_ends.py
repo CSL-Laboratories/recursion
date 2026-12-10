@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -32,6 +34,21 @@ def _anchored(node, path="$"):
     elif isinstance(node, list):
         for index, value in enumerate(node):
             yield from _anchored(value, f"{path}/{index}")
+
+
+def _committed_wall() -> bytes | None:
+    """The committed blob of ``wall.v1.json`` byte for byte, or None outside a git checkout.
+
+    A Windows checkout with ``core.autocrlf=true`` writes the working file with CRLF line ends while the blob
+    git stores stays LF, so the blob is what proves the file LF on every system."""
+    if not (ROOT / ".git").exists():
+        return None
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "cat-file", "-p", "HEAD:schemas/plugin/v1/wall.v1.json"],
+                              capture_output=True, timeout=30, check=False)
+    except OSError:
+        return None
+    return done.stdout if done.returncode == 0 else None
 
 
 def _schema() -> dict:
@@ -73,11 +90,19 @@ class WallPatternsRefuseLineEnds(unittest.TestCase):
 
     def test_the_wall_file_stays_lf_only_ascii_with_one_property_per_line(self):
         data = WALL.read_bytes()
-        self.assertNotIn(b"\r", data)
-        self.assertTrue(data.isascii())
-        for line in data.decode("ascii").splitlines():
-            if '"not": {"pattern"' in line:
-                self.assertRegex(line, r'^\s*"not": \{"pattern": "\[\\\\r\\\\n\]"\},?$')
+        blob = _committed_wall()
+        if blob is not None:
+            self.assertNotIn(b"\r", blob, "the committed blob keeps LF line ends")
+        if os.name != "nt":
+            self.assertNotIn(b"\r", data)
+        else:  # a Windows checkout may write CRLF line ends; a lone carriage return is still refused
+            data = data.replace(b"\r\n", b"\n")
+            self.assertNotIn(b"\r", data)
+        for raw in (data,) if blob is None else (data, blob):
+            self.assertTrue(raw.isascii())
+            for line in raw.decode("ascii").split("\n"):
+                if '"not": {"pattern"' in line:
+                    self.assertRegex(line, r'^\s*"not": \{"pattern": "\[\\\\r\\\\n\]"\},?$')
 
     def test_the_newest_wall_changes_entry_is_the_files_number(self):
         version = _schema()["x-version"]

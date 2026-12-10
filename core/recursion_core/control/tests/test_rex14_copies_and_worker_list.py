@@ -11,6 +11,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -75,6 +76,28 @@ class RecordCopyTests(unittest.TestCase):
             got = registry.get("run-2")
         self.assertEqual(deep.call_count, 1)
         self.assertEqual(got["note"], (1, [2]))
+
+    def test_a_record_with_a_shared_container_dag_falls_back_to_deepcopy_preserving_identity(self) -> None:
+        node: list = [1]
+        for _ in range(20):
+            node = [node, node]
+        shared_dict = {"k": 1}
+        rec = dict(RECORD, run_id="run-dag", dag=node, left=shared_dict, right=shared_dict)
+        registry = InMemoryRunRegistry([rec])
+        with mock.patch.object(registry_module.copy, "deepcopy", wraps=copy.deepcopy) as deep:
+            t0 = time.monotonic()
+            got = registry.get("run-dag")
+            elapsed = time.monotonic() - t0
+        self.assertEqual(deep.call_count, 1)
+        self.assertLess(elapsed, 0.1)
+        cur = got["dag"]
+        self.assertIsNot(cur, node)
+        for _ in range(20):
+            self.assertIs(cur[0], cur[1])
+            cur = cur[0]
+        self.assertEqual(cur, [1])
+        self.assertIs(got["left"], got["right"])
+        self.assertIsNot(got["left"], shared_dict)
 
 
 class CanonicalTextTests(unittest.TestCase):

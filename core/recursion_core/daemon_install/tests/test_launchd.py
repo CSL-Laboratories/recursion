@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import plistlib
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -20,6 +22,7 @@ from recursion_core.daemon_install import (
     daemon_exec_args,
     owned_paths,
 )
+from recursion_core.daemon_install import launchd
 from recursion_core.daemon_install.launchd import (
     LABEL,
     install_agent,
@@ -36,6 +39,7 @@ POSIX_PATHS = os.path.isabs(PY)
 EXEC = daemon_exec_args(PY) if POSIX_PATHS else ()
 EXEC_NEXT = daemon_exec_args(PY_NEXT) if POSIX_PATHS else ()
 UID = 501
+NOT_FOUND = 113  # launchctl print, label not loaded: DarwinToolTests probes it on a Mac
 
 
 def _read(path: str) -> bytes:
@@ -84,6 +88,17 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn(b"PYTHONPATH", raw)
         self.assertNotIn(b"SECRET", raw)
         self.assertNotIn(b"TOKEN", raw)
+
+    def test_an_absolute_log_folder_is_written_as_given_and_a_bad_one_is_refused(self) -> None:
+        logs = "/Users/me/Library/Logs/Recursion"
+        doc = plistlib.loads(render_plist(EXEC, LABEL, log_dir=logs))
+        self.assertEqual(doc["StandardOutPath"], "/Users/me/Library/Logs/Recursion/daemon.log")
+        self.assertEqual(doc["StandardErrorPath"], "/Users/me/Library/Logs/Recursion/daemon.err.log")
+        for bad in ("~/Library/Logs/Recursion", "Library/Logs", "", "/a\nb", "/a\x00b", 7):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InstallRefused) as caught:
+                    render_plist(EXEC, LABEL, log_dir=bad)  # type: ignore[arg-type]
+                self.assertEqual(caught.exception.kind, "log_dir")
 
     def test_program_arguments_are_daemon_exec_args_with_systemd_percents_undone(self) -> None:
         path = "/opt/release%Q/bin/python3.14t"
@@ -170,6 +185,7 @@ class AgentTests(unittest.TestCase):
             handle.write(b"rows-v1")
         self.homes = os.path.join(self.state, "homes")
         self.state_home = os.path.join(self.home, *STATE_HOME.split("/"))
+        self.logs = os.path.join(self.home, "Library", "Logs", "Recursion")
 
     def _install(self, exec_args: tuple[str, ...] = EXEC):
         return install_agent(self.roots, exec_args, UID, LABEL)
@@ -183,9 +199,14 @@ class AgentTests(unittest.TestCase):
         self.assertTrue(plan.stores[0][2])
         self.assertEqual(plan.stores[1][0], "revocation_store")
         blob = _read(self.plist)
-        self.assertEqual(blob, render_plist(EXEC, LABEL, state_home=self.state_home))
+        self.assertEqual(blob, render_plist(EXEC, LABEL, state_home=self.state_home, log_dir=self.logs))
         doc = plistlib.loads(blob)
         self.assertEqual(doc["EnvironmentVariables"]["XDG_STATE_HOME"], self.state_home)
+        self.assertEqual(doc["StandardOutPath"], os.path.join(self.logs, "daemon.log"))
+        self.assertEqual(doc["StandardErrorPath"], os.path.join(self.logs, "daemon.err.log"))
+        self.assertNotIn(b"~", blob)
+        self.assertTrue(os.path.isdir(self.logs) and not os.path.islink(self.logs))
+        self.assertEqual(stat.S_IMODE(os.lstat(self.logs).st_mode), 0o700)
         self.assertEqual(stat.S_IMODE(os.stat(self.plist).st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(os.lstat(self.homes).st_mode), 0o700)
         self.assertEqual(_read(self.runs), runs_before)
@@ -227,7 +248,7 @@ class AgentTests(unittest.TestCase):
             handle.write(foreign)
         os.chmod(self.plist, 0o644)
         inode = os.stat(self.plist).st_ino
-        fake = _Launchctl(code=1)
+        fake = _Launchctl(code=NOT_FOUND)
         with self.assertRaises(InstallRefused) as caught:
             uninstall_agent(self.roots, UID, LABEL, launchctl=fake)
         self.assertEqual(caught.exception.kind, "plist_not_ours")
@@ -272,7 +293,7 @@ class AgentTests(unittest.TestCase):
         self._install()
         os.mkdir(os.path.join(self.homes, "claude_code"), 0o700)
         runs = _read(self.runs)
-        fake = _Launchctl(code=1)
+        fake = _Launchctl(code=NOT_FOUND)
         plan = uninstall_agent(self.roots, UID, LABEL, launchctl=fake)
         self.assertEqual((plan.action, plan.changed), ("uninstall", True))
         self.assertEqual(plan.commands, (("launchctl", "bootout", "gui/501/recursiond"),))
@@ -282,7 +303,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(os.listdir(self.homes), ["claude_code"])
         self.assertEqual(leftovers_agent(self.roots, LABEL), ())
         # A second caller, after the plist is gone and the agent is not loaded, changes nothing.
-        again = uninstall_agent(self.roots, UID, LABEL, launchctl=_Launchctl(code=1))
+        again = uninstall_agent(self.roots, UID, LABEL, launchctl=_Launchctl(code=NOT_FOUND))
         self.assertEqual((again.action, again.changed), ("uninstall", False))
         self.assertEqual(_read(self.runs), runs)
 
@@ -312,7 +333,7 @@ class AgentTests(unittest.TestCase):
         plan = upgrade_agent(self.roots, EXEC, UID, LABEL)
         self.assertTrue(plan.changed)
         self.assertEqual(stat.S_IMODE(os.stat(self.plist).st_mode), 0o644)
-        self.assertEqual(_read(self.plist), render_plist(EXEC, LABEL, state_home=self.state_home))
+        self.assertEqual(_read(self.plist), render_plist(EXEC, LABEL, state_home=self.state_home, log_dir=self.logs))
 
     def test_upgrade_of_a_missing_plist_is_refused(self) -> None:
         with self.assertRaises(InstallRefused) as caught:
@@ -340,12 +361,79 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(_read(self.plist), blob)
         self.assertFalse(os.path.isdir(os.path.join(self.state, "plugin-security")))
 
+    def test_only_the_not_found_status_lets_uninstall_remove_the_plist(self) -> None:
+        self.assertEqual(launchd._PRINT_NOT_FOUND, NOT_FOUND)
+        self._install()
+        before = _read(self.plist)
+        for answer in (1, 2, 3, 5, 112, 114, 125, 255, -1, -9, True, False, None, "113", 113.0):
+            with self.subTest(answer=answer):
+                calls: list[tuple[str, ...]] = []
+
+                def fake(argv: tuple[str, ...], answer: object = answer) -> object:
+                    calls.append(tuple(argv))
+                    return answer
+
+                with self.assertRaises(InstallRefused) as caught:
+                    uninstall_agent(self.roots, UID, LABEL, launchctl=fake)
+                self.assertEqual(caught.exception.kind, "agent_loaded")
+                self.assertEqual(_read(self.plist), before)
+                self.assertEqual(calls, [("launchctl", "print", "gui/501/recursiond")])
+        plan = uninstall_agent(self.roots, UID, LABEL, launchctl=_Launchctl(code=NOT_FOUND))
+        self.assertEqual((plan.action, plan.changed), ("uninstall", True))
+        self.assertFalse(os.path.lexists(self.plist))
+
+    def test_upgrade_makes_a_missing_log_folder(self) -> None:
+        self._install()
+        os.rmdir(self.logs)
+        plan = upgrade_agent(self.roots, EXEC, UID, LABEL)
+        self.assertTrue(plan.changed)
+        self.assertEqual(stat.S_IMODE(os.lstat(self.logs).st_mode), 0o700)
+        self.assertFalse(upgrade_agent(self.roots, EXEC, UID, LABEL).changed)
+
+    def test_a_linked_log_folder_is_refused_before_anything_is_made(self) -> None:
+        elsewhere = os.path.join(self._tmp.name, "elsewhere")
+        os.mkdir(elsewhere, 0o700)
+        os.makedirs(os.path.join(self.home, "Library"), 0o700)
+        os.symlink(elsewhere, os.path.join(self.home, "Library", "Logs"))
+        with self.assertRaises(InstallRefused):
+            self._install()
+        self.assertFalse(os.path.lexists(self.plist))
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "plugin-security")))
+        self.assertEqual(os.listdir(elsewhere), [])
+
     def test_a_bad_label_writes_nothing(self) -> None:
         with self.assertRaises(InstallRefused) as caught:
             install_agent(self.roots, EXEC, UID, "../escape")
         self.assertEqual(caught.exception.kind, "label_invalid")
         self.assertFalse(os.path.isdir(os.path.join(self.home, "Library")))
         self.assertEqual(_read(self.runs), b"rows-v1")
+
+
+@unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/plutil"), "plutil and launchctl are macOS tools")
+class DarwinToolTests(unittest.TestCase):
+    """Read-only macOS tools only: plutil -lint and launchctl print. No bootstrap, no bootout."""
+
+    def test_plutil_lint_accepts_the_rendered_plist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="launchd-lint-") as tmp:
+            home = os.path.join(tmp, "home")
+            path = os.path.join(tmp, LABEL + ".plist")
+            with open(path, "wb") as handle:
+                handle.write(render_plist(EXEC, LABEL, state_home=os.path.join(home, ".local", "state"),
+                                          log_dir=os.path.join(home, "Library", "Logs", "Recursion")))
+            done = subprocess.run(["/usr/bin/plutil", "-lint", path], capture_output=True, text=True,
+                                  timeout=30, check=False)
+        self.assertEqual(0, done.returncode, done.stdout + done.stderr)
+        self.assertTrue(done.stdout.rstrip().endswith("OK"), done.stdout)
+
+    def test_launchctl_print_of_a_label_that_is_not_loaded_exits_113(self) -> None:
+        domain = f"gui/{os.getuid()}"
+        if subprocess.run(["/bin/launchctl", "print", domain], capture_output=True, timeout=30,
+                          check=False).returncode != 0:
+            self.skipTest(f"no {domain} domain on this host (no login session)")
+        label = f"invalid.recursion.probe.{os.getpid()}"
+        done = subprocess.run(["/bin/launchctl", "print", f"{domain}/{label}"], capture_output=True, text=True,
+                              timeout=30, check=False)
+        self.assertEqual(NOT_FOUND, done.returncode, done.stdout + done.stderr)
 
 
 if __name__ == "__main__":

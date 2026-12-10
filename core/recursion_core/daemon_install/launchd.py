@@ -37,12 +37,18 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _PLIST_MODE = 0o644
 _DIR_MODE = 0o700
 _SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
-_LOG_DIR = "~/Library/Logs/Recursion"
+_LOG_DIR = "~/Library/Logs/Recursion"  # the contract form; install and upgrade write the absolute folder
+_LOG_PARTS = ("Library", "Logs", "Recursion")
+# ``launchctl print`` exits 113 ("Could not find service") for a label that is not loaded. Only that answer
+# lets uninstall remove the plist; 0 is loaded, and every other status is refused as unknown.
+_PRINT_NOT_FOUND = 113
 # The inode helpers this module reuses report ``unit_missing`` and ``unit_changed``. Those kinds
 # stay: the helpers are shared with the unit installer, and this draft does not edit them.
 
 
-def render_plist(exec_args: tuple[str, ...], label: str, *, state_home: str | None = None) -> bytes:
+def render_plist(
+    exec_args: tuple[str, ...], label: str, *, state_home: str | None = None, log_dir: str | None = None
+) -> bytes:
     """The LaunchAgent plist as bytes, through ``plistlib``.
 
     ``ProgramArguments`` is ``exec_args`` with systemd's ``%%`` written back to ``%`` (launchd does
@@ -50,12 +56,15 @@ def render_plist(exec_args: tuple[str, ...], label: str, *, state_home: str | No
     ``PATH``: nothing is copied from the process environment, so a credential there cannot reach
     the plist. With ``state_home`` omitted, ``XDG_STATE_HOME`` is ``~/.local/state`` (the folder
     the unit names with ``%h``). ``install_agent`` passes the absolute folder it prepared, because
-    a tilde inside an environment value is not something this module claims launchd expands.
+    a tilde inside an environment value is not something this module claims launchd expands. The
+    same holds for ``log_dir``: omitted, the log paths are under ``~/Library/Logs/Recursion``;
+    ``install_agent`` and ``upgrade_agent`` pass the absolute folder under the resolved home.
     """
 
     checked = _check_label(label)
     program = _program_arguments(exec_args)
     folder = _state_home_value(state_home)
+    logs = _LOG_DIR if log_dir is None else _absolute_value(log_dir, "log_dir", "the log folder")
     payload = {
         "RecursionInstaller": MARKER,
         "Label": checked,
@@ -68,8 +77,8 @@ def render_plist(exec_args: tuple[str, ...], label: str, *, state_home: str | No
             "XDG_STATE_HOME": folder,
             "PATH": _explicit_path(program[0]),
         },
-        "StandardOutPath": f"{_LOG_DIR}/daemon.log",
-        "StandardErrorPath": f"{_LOG_DIR}/daemon.err.log",
+        "StandardOutPath": f"{logs}/daemon.log",
+        "StandardErrorPath": f"{logs}/daemon.err.log",
     }
     return plistlib.dumps(payload, fmt=plistlib.FMT_XML, sort_keys=False)
 
@@ -113,10 +122,12 @@ def install_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     checked = _check_label(label)
     user = _check_uid(uid)
     folder = os.path.join(paths.home, *STATE_HOME.split("/"))
-    blob = render_plist(exec_args, checked, state_home=folder)
+    logs = os.path.join(paths.home, *_LOG_PARTS)
+    blob = render_plist(exec_args, checked, state_home=folder, log_dir=logs)
     plist = _agent_plist(paths.home, checked)
     agents = os.path.dirname(plist)
     check_dirs(paths.home, agents)
+    check_dirs(paths.home, logs)  # a link or a foreign folder on the way is refused before anything is made
     with held_regular(plist) if os.path.lexists(plist) else _nothing() as read:
         present = read is not None
         if present:
@@ -136,13 +147,14 @@ def install_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         made = ensure_stores(paths)
         homes = ensure_dir(paths.home, paths.homes, mode=_DIR_MODE)
         check_private_dir(paths.home, paths.homes, required=True)
+        logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
         if present:
             still_holds(plist, read)
             still_names(plist, info)
         else:
             ensure_dir(paths.home, agents, mode=_DIR_MODE)
             write_exclusive(plist, blob, _PLIST_MODE)
-        changed = (not present) or _any_created(made) or homes
+        changed = (not present) or _any_created(made) or homes or logged
         return _plan("install", changed, plist, user, checked, made)
 
 
@@ -159,10 +171,12 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     checked = _check_label(label)
     user = _check_uid(uid)
     folder = os.path.join(paths.home, *STATE_HOME.split("/"))
-    blob = render_plist(exec_args, checked, state_home=folder)
+    logs = os.path.join(paths.home, *_LOG_PARTS)
+    blob = render_plist(exec_args, checked, state_home=folder, log_dir=logs)
     plist = _agent_plist(paths.home, checked)
     agents = os.path.dirname(plist)
     check_dirs(paths.home, agents)
+    check_dirs(paths.home, logs)
     if not os.path.lexists(plist):
         raise InstallRefused("plist_missing", f"no plist at {plist}; `recursiond install` writes it")
     with held_regular(plist) as read:
@@ -179,23 +193,25 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
         made = ensure_stores(paths)
         homes = ensure_dir(paths.home, paths.homes, mode=_DIR_MODE)
         check_private_dir(paths.home, paths.homes, required=True)
+        logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
         if current:
             still_holds(plist, read)
             still_names(plist, info)
         else:
             replace_regular(plist, blob, _PLIST_MODE)
-        changed = (not current) or _any_created(made) or homes
+        changed = (not current) or _any_created(made) or homes or logged
         return _plan("upgrade", changed, plist, user, checked, made)
 
 
 def uninstall_agent(roots: Roots, uid: int, label: str = LABEL, *, launchctl=None) -> Plan:
     """Remove the plist this installer wrote, once ``launchctl`` says the agent is not loaded.
 
-    ``launchctl`` is ``fn(argv) -> int`` (0 from ``print`` means loaded) or a bool. This function
-    calls it only as ``('launchctl', 'print', 'gui/<uid>/<label>')``. It never bootstraps or
-    boots the agent out. No callable, a raised call, or an unreadable answer is ``agent_loaded``:
-    a loaded agent and an agent that cannot be told apart are both left in place. A plist without
-    the marker is ``plist_not_ours`` and is not removed.
+    ``launchctl`` is ``fn(argv) -> int``, the exit status of ``print``. This function calls it only
+    as ``('launchctl', 'print', 'gui/<uid>/<label>')``. It never bootstraps or boots the agent out.
+    Only 113 (not found) lets the plist go; 0 (loaded) is ``agent_loaded``, and so is anything
+    else: no callable, a raised call, a bool, a negative or any other status. A loaded agent and an
+    agent that cannot be told apart are both left in place. A plist without the marker is
+    ``plist_not_ours`` and is not removed.
     """
 
     paths = owned_paths(roots)
@@ -274,16 +290,20 @@ def _explicit_path(program: str) -> str:
 def _state_home_value(state_home: str | None) -> str:
     if state_home is None:
         return "~/.local/state"
+    return _absolute_value(state_home, "state_home", "XDG_STATE_HOME")
+
+
+def _absolute_value(value: object, kind: str, what: str) -> str:
     if (
-        type(state_home) is not str
-        or not state_home
-        or "\x00" in state_home
-        or "\n" in state_home
-        or "\r" in state_home
-        or not os.path.isabs(state_home)
+        type(value) is not str
+        or not value
+        or "\x00" in value
+        or "\n" in value
+        or "\r" in value
+        or not os.path.isabs(value)
     ):
-        raise InstallRefused("state_home", "XDG_STATE_HOME is an absolute path on one line")
-    return state_home
+        raise InstallRefused(kind, f"{what} is an absolute path on one line")
+    return value
 
 
 def _check_label(label: object) -> str:
@@ -336,6 +356,7 @@ def _is_ours(data: bytes) -> bool:
 
 
 def _print_says_loaded(launchctl: object, uid: int, label: str) -> bool:
+    """True: loaded. False: launchctl answered not found. Any other answer raises ``agent_loaded``."""
     if launchctl is None:
         raise InstallRefused(
             "agent_loaded",
@@ -351,10 +372,16 @@ def _print_says_loaded(launchctl: object, uid: int, label: str) -> bool:
             "agent_loaded",
             f"launchctl print did not answer ({type(exc).__name__}); the plist is left as it is",
         ) from None
-    if type(result) is bool:
-        return result
+    if type(result) is int and result == 0:
+        return True
+    if type(result) is int and result == _PRINT_NOT_FOUND:
+        return False
     if type(result) is int:
-        return result == 0
+        raise InstallRefused(
+            "agent_loaded",
+            f"launchctl print exited {result}, not {_PRINT_NOT_FOUND} (not found), so whether the agent is "
+            "loaded cannot be told; the plist is left as it is",
+        )
     raise InstallRefused(
         "agent_loaded",
         "launchctl print answered in a form that cannot be read; the plist is left as it is",

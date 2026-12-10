@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -26,22 +27,25 @@ class DoctorFailClosedAndSystemctlPathTests(unittest.TestCase):
         self.assertIn("not read", row["detail"])
 
     def test_systemctl_runs_with_absolute_path_only(self) -> None:
+        abs_dir = os.path.abspath(self.enterContext(tempfile.TemporaryDirectory()))
+        # Joined with os.pathsep and absolute by os.path, so the empty, "." and relative entries drop on every OS.
+        path_value = os.pathsep.join(["", ".", "rel", abs_dir])
         fake_done = types.SimpleNamespace(returncode=0, stdout="running\n", stderr="")
-        with mock.patch.dict(os.environ, {"PATH": ":.:/usr/bin"}, clear=False), \
+        with mock.patch.dict(os.environ, {"PATH": path_value}, clear=False), \
                 mock.patch.object(doctor, "_injected_home", return_value=(False, None)), \
                 mock.patch.object(doctor.subprocess, "run", return_value=fake_done) as doc_run:
             doctor._probe_user_manager()
         self.assertEqual(doc_run.call_args.args[0][0], "systemctl")
         self.assertIn("env", doc_run.call_args.kwargs)
-        self.assertEqual(doc_run.call_args.kwargs["env"]["PATH"], "/usr/bin")
+        self.assertEqual(doc_run.call_args.kwargs["env"]["PATH"], abs_dir)
 
-        with mock.patch.dict(os.environ, {"PATH": ":.:/usr/bin"}, clear=False), \
+        with mock.patch.dict(os.environ, {"PATH": path_value}, clear=False), \
                 mock.patch.object(up.subprocess, "run", return_value=fake_done) as up_run:
             rc = up.run_systemctl(up.RELOAD)
         self.assertEqual(rc, 0)
         self.assertEqual(up_run.call_args.args[0][0], "systemctl")
         self.assertIn("env", up_run.call_args.kwargs)
-        self.assertEqual(up_run.call_args.kwargs["env"]["PATH"], "/usr/bin")
+        self.assertEqual(up_run.call_args.kwargs["env"]["PATH"], abs_dir)
 
 
 if __name__ == "__main__":

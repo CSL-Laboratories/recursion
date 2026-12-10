@@ -40,6 +40,7 @@ import errno
 import hashlib
 import json
 import os
+import random
 import sys
 import shutil
 import stat
@@ -691,8 +692,22 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
     return stat.S_ISLNK(info.st_mode)
 
 
-_NT_SHARE_RETRIES = 25
+_NT_SHARE_RETRIES = 30
 _NT_SHARE_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_NT_SHARE_FIRST_SLEEP = 0.002
+_NT_SHARE_MAX_SLEEP = 0.06
+_NT_SHARE_JITTER = 0.25
+_NT_SHARE_DEADLINE = 2.0
+
+
+def _nt_share_delay(attempt: int) -> float:
+    """Sleep after failed attempt ``attempt`` (0 based): doubling from 2 ms, capped, plus up to 25% jitter.
+
+    Without jitter the 29 sleeps of a full run add up to 1.502 s; with the most jitter, 1.8775 s.
+    """
+
+    base = min(_NT_SHARE_FIRST_SLEEP * 2**attempt, _NT_SHARE_MAX_SLEEP)
+    return base * (1.0 + _NT_SHARE_JITTER * random.random())
 
 
 def _retry_nt_sharing(action, *, before=None):
@@ -700,7 +715,9 @@ def _retry_nt_sharing(action, *, before=None):
 
     NTFS refuses a replace, chmod or open of a file another handle has open with
     ``PermissionError`` and winerror 5 or 32. Only that error is retried, only when
-    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts. On Windows ``before``
+    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts, sleeping
+    ``_nt_share_delay`` between them, and never sleeping past ``_NT_SHARE_DEADLINE``
+    seconds (``time.monotonic``) from the first attempt. On Windows ``before``
     runs ahead of every attempt, so a symlink put in place meanwhile is refused, never
     followed. Any other error is raised on the first attempt. Elsewhere ``action`` runs
     once, with no check added, no retry and no sleep.
@@ -708,6 +725,7 @@ def _retry_nt_sharing(action, *, before=None):
 
     if os.name != "nt":
         return action()
+    deadline = time.monotonic() + _NT_SHARE_DEADLINE
     attempt = 0
     while True:
         if before is not None:
@@ -720,7 +738,10 @@ def _retry_nt_sharing(action, *, before=None):
                 or attempt + 1 >= _NT_SHARE_RETRIES
             ):
                 raise
-        time.sleep(min(0.002 * (attempt + 1), 0.02))
+            delay = _nt_share_delay(attempt)
+            if time.monotonic() + delay > deadline:
+                raise
+        time.sleep(delay)
         attempt += 1
 
 

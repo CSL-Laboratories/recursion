@@ -194,6 +194,42 @@ print(json.dumps({
 }))
 """
 
+NO_MASK_CALL_CHILD = r"""
+import json, signal, sys
+spec = json.loads(sys.argv[1])
+sys.path.insert(0, spec["core"])
+from recursion_core.plugin_host import wall_linux as w
+
+def read_sigblk():
+    with open("/proc/self/status", encoding="utf-8") as handle:
+        for line in handle:
+            if line.startswith("SigBlk:"):
+                return line.split(":", 1)[1].strip()
+    raise AssertionError("SigBlk missing")
+
+signal.pthread_sigmask(signal.SIG_SETMASK, ())
+state = {"prior_mask": sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ())),
+         "prior_sigblk": read_sigblk()}
+try:
+    w.apply_wall(spec["paths"], keep_descriptors=[1, 2], allow_list=spec["allow_list"])
+    state["code"] = "applied"
+except w.WallRefused as exc:
+    state["code"], state["step"], state["words"] = exc.code, exc.step, str(exc)[:600]
+except BaseException as exc:
+    state["code"] = "raised " + type(exc).__name__ + ": " + str(exc)[:200]
+state["applied"], state["failed"] = list(w._STATE["applied"]), w._STATE["failed"]
+try:
+    state["after_mask"] = sorted(int(s) for s in signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+except OSError as exc:
+    state["after_mask"] = "unreadable: errno %d" % exc.errno
+try:
+    state["after_sigblk"] = read_sigblk()
+except OSError as exc:
+    state["after_sigblk"] = "unreadable: errno %d" % exc.errno
+print(json.dumps(state))
+"""
+
+
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
 class WallSignalMaskRaceTests(unittest.TestCase):
     """Signals arriving while apply_wall stands up the wall cannot run a handler before the wall holds."""
@@ -252,6 +288,35 @@ class WallSignalMaskRaceTests(unittest.TestCase):
         self.assertTrue(row.get("block_calls"), row)
         self.assertTrue(row.get("mask_restored"), f"signal mask leaked blocked after SIG_BLOCK raise: {row}")
         self.assertTrue(row.get("sigblk_restored"), f"/proc/self/status SigBlk leaked: {row}")
+
+    def test_a_list_without_the_signal_mask_call_is_refused_before_any_change(self):
+        shipped = json.loads(Path(wall_linux.ALLOW_LIST_FILE).read_text(encoding="utf-8"))
+        rows = [row for row in shipped["rows"] if row["call"] != "rt_sigprocmask"]
+        self.assertEqual(len(rows), len(shipped["rows"]) - 1)
+        with tempfile.TemporaryDirectory() as top:
+            given = os.path.join(top, "allow.json")
+            with open(given, "w", encoding="utf-8") as handle:
+                json.dump(dict(shipped, rows=rows), handle)
+            spec = {"core": str(CORE), "paths": sorted({sys.base_prefix, sys.prefix}), "allow_list": given}
+            child = subprocess.run(_interpreter() + ["-c", NO_MASK_CALL_CHILD, json.dumps(spec)],
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                   timeout=CHILD_TIMEOUT_S, cwd=top, env={"HOME": top, "TMPDIR": top})
+        self.assertEqual(child.returncode, 0, child.stderr[-1500:])
+        row = json.loads(child.stdout.strip().splitlines()[-1])
+        self.assertEqual(row.get("code"), "wall_allow_list_refused", row)
+        self.assertIn("rt_sigprocmask", row.get("words", ""), row)
+        self.assertEqual(row.get("applied"), [], row)
+        self.assertIsNone(row.get("failed"), row)
+        self.assertEqual(row.get("prior_mask"), [], row)
+        self.assertEqual(row.get("after_mask"), row.get("prior_mask"), f"signal mask left blocked: {row}")
+        self.assertEqual(int(row.get("prior_sigblk"), 16), 0, row)
+        self.assertEqual(row.get("after_sigblk"), row.get("prior_sigblk"), f"/proc/self/status SigBlk left set: {row}")
+
+    def test_the_shipped_list_lets_the_signal_mask_call_through_on_each_arch(self):
+        allow = wall_linux.load_allow_list()
+        for arch in ("x86_64", "aarch64"):
+            wall_linux._mask_restore_or_refused(arch, allow)
+        self.assertEqual(wall_linux._SIGNAL_MASK_CALL, {"x86_64": 14, "aarch64": 135})
 
 
 if __name__ == "__main__":

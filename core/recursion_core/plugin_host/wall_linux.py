@@ -360,6 +360,9 @@ _NR_MORE = {
     },
 }
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+# The call apply_wall's finally: makes to put the caller's signal mask back once the filter holds (rt_sigprocmask):
+# a list that does not let it through whole is refused before any change, or the mask would stay blocked.
+_SIGNAL_MASK_CALL = {"x86_64": 14, "aarch64": 135}
 _X32_SYSCALL_BIT = 0x40000000  # x86_64 only: the x32 calls share the arch value and are denied whole
 _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1   # the `which` that names one process, for CALLER_ONLY_PRIORITY_CALLS
 _O_TRUNC = 0o1000                           # the same value on x86_64 and aarch64
@@ -1477,6 +1480,7 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
         if abi < _MIN_LANDLOCK_ABI:
             raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
         allow = load_allow_list(allow_list)  # refused before any change
+        _mask_restore_or_refused(arch, allow)  # refused before any change: the finally: below must reach the kernel
         chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
         built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
         kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
@@ -1512,6 +1516,25 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
                     os.close(fd)
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _mask_restore_or_refused(arch: str, allow: dict) -> None:
+    """``wall_allow_list_refused`` unless the list ``allow`` lets the signal mask call (``_SIGNAL_MASK_CALL``) through
+    whole on ``arch``, as ``_filter`` reads a row: a row of that number with no check of its own (or only the
+    truncation rule), the number neither refused by name nor checked in part. apply_wall puts the caller's mask back
+    after the filter holds; without that call the mask would stay blocked."""
+    number = _SIGNAL_MASK_CALL[arch]
+    numbers = dict(_NR[arch], **_NR_MORE[arch])
+    refused = {numbers[name] for name in DENIED_CALLS + DENIED_SIGNAL_CALLS + DENIED_IPC_CALLS if name in numbers}
+    refused |= {numbers[name] for name in DENIED_METADATA_CALLS if name in numbers}
+    checked = {numbers[name] for name in numbers if _required_check(name) not in (None, "landlock_truncate")}
+    row = next((row for row in allow["rows"] if row.get(arch) == number), None)
+    if row is not None and row.get("check") in (None, "landlock_truncate") and number not in refused | checked:
+        return
+    raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(
+        path=allow["file"], problem=f"it does not let rt_sigprocmask ({arch} call {number}) through whole, and the "
+                                    "sandbox needs that call to give this process its signal mask back once the "
+                                    "filter holds"))
 
 
 def _identity(number: int):

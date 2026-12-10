@@ -164,6 +164,7 @@ import hashlib
 import json
 import os
 import platform
+import signal
 import socket
 import stat
 import struct
@@ -1412,6 +1413,17 @@ def _apply_landlock(libc, abi: int, opened: list[tuple[int, int]]) -> None:
         os.close(ruleset)
 
 
+# Uncatchable and synchronous-fault signals stay unmasked while apply_wall stands up the wall.
+_UNMASKED_SIGNAL_NAMES = ("SIGKILL", "SIGSTOP", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS")
+
+
+def _blockable_signals() -> set[int]:
+    """Every deliverable signal masked while ``apply_wall`` stands up the wall, leaving uncatchable and
+    synchronous-fault signals unmasked."""
+    unmasked = {getattr(signal, name) for name in _UNMASKED_SIGNAL_NAMES if hasattr(signal, name)}
+    return set(signal.valid_signals()) - unmasked
+
+
 def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT, *, _canary_helper_pid: int | None = None) -> None:
     """Wall this process in: Landlock (read and map only ``read_only_paths``), then the one seccomp filter.
 
@@ -1450,49 +1462,55 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
                           "a wall is applied once, and a process walled in part must load nothing",
                           step=_STATE["failed"] or "already_walled")
     paths = list(read_only_paths)  # the whole argument, read before the threads are counted
-    threads = _thread_count()
-    if threads != 1:
-        raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
-    children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
-    if children:
-        raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
-    abi = _landlock_abi(libc)
-    if abi < _MIN_LANDLOCK_ABI:
-        raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
-    allow = load_allow_list(allow_list)  # refused before any change
-    chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
-    built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
-    kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
-    for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
-        os.close(_open_through_no_link(entry))
-    _plant_held()
-    if kept is not None:
-        _step("close_descriptors", lambda: _close_all_but(kept))
-    _STATE["kept"] = kept
-    lists = _open_kernel_lists()  # for reading, before the wall; both are closed before this call returns
+    # Hold deliverable signals until the wall and its post-wall checks finish, so a signal handler cannot
+    # start an unwalled thread between the initial thread count and landlock_restrict_self.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _blockable_signals())
     try:
-        opened = _open_paths(paths)
+        threads = _thread_count()
+        if threads != 1:
+            raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
+        children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
+        if children:
+            raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
+        abi = _landlock_abi(libc)
+        if abi < _MIN_LANDLOCK_ABI:
+            raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
+        allow = load_allow_list(allow_list)  # refused before any change
+        chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
+        built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
+        kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
+        for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
+            os.close(_open_through_no_link(entry))
+        _plant_held()
+        if kept is not None:
+            _step("close_descriptors", lambda: _close_all_but(kept))
+        _STATE["kept"] = kept
+        lists = _open_kernel_lists()  # for reading, before the wall; both are closed before this call returns
         try:
-            _apply_landlock(libc, abi, opened)
+            opened = _open_paths(paths)
+            try:
+                _apply_landlock(libc, abi, opened)
+            finally:
+                for fd, _ in opened:
+                    os.close(fd)
+            _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait, built=built)
+            _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
+            _STATE["allow_list"]["rows"] = len(allow["rows"])
+            _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",
+                                        "shipped": allow["shipped"], "digest": allow["digest"], "rows": len(allow["rows"]),
+                                        "rows_not_shipped": list(allow["added"]), "rows_taken_out": list(allow["removed"])}
+            # the waits that are not private the list in force lets through: the record names each and what it can show
+            _STATE["shared_waits"] = sorted(operation for row in chosen if row["call"] == "futex"
+                                            for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
+            _alone("threads_after_filter", _threads_now)
+            # what the kernel's own lists say after the wall (None for a list that could not be read: never proven)
+            _STATE["seen_at_wall"] = _read_kernel_lists(lists)
         finally:
-            for fd, _ in opened:
-                os.close(fd)
-        _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait, built=built)
-        _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
-        _STATE["allow_list"]["rows"] = len(allow["rows"])
-        _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",
-                                    "shipped": allow["shipped"], "digest": allow["digest"], "rows": len(allow["rows"]),
-                                    "rows_not_shipped": list(allow["added"]), "rows_taken_out": list(allow["removed"])}
-        # the waits that are not private the list in force lets through: the record names each and what it can show
-        _STATE["shared_waits"] = sorted(operation for row in chosen if row["call"] == "futex"
-                                        for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
-        _alone("threads_after_filter", _threads_now)
-        # what the kernel's own lists say after the wall (None for a list that could not be read: never proven)
-        _STATE["seen_at_wall"] = _read_kernel_lists(lists)
+            for fd in lists.values():
+                if fd is not None:
+                    os.close(fd)
     finally:
-        for fd in lists.values():
-            if fd is not None:
-                os.close(fd)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
 
 def _identity(number: int):

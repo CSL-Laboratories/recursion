@@ -1,4 +1,5 @@
-"""The event store's transaction helper: one SQLite database, one writer connection, one owner at a time.
+"""The event store's transaction helper: one SQLite database, one writer connection, owners admitted one at a time
+in priority order.
 
 THE PROTOCOL (the lanes' preamble, version 3.3, "Shared state"; these are the published names)::
 
@@ -8,6 +9,10 @@ THE PROTOCOL (the lanes' preamble, version 3.3, "Shared state"; these are the pu
                                       transaction() in the same thread raises ``nested_transaction``.
                                       Only the opening thread ends it: an exit from another thread is
                                       refused (``transaction_not_active_for_caller``) and changes nothing.
+    db.transaction(priority='state')  the same; ``priority`` is 'stop', 'state' (the default) or 'log'. The
+                                      owners are admitted STOP > STATE > LOG: no lower-rank BEGIN starts while
+                                      a higher-rank caller waits. Admission does not preempt: a Stop that
+                                      arrives while a transaction is open waits for that transaction to end.
         tx.append(event)              one event.v1 without ``seq`` and ``time``; both are assigned here.
                                       Returns the event's seq in its log.
         tx.receipt_get(tenant, method, command_id)
@@ -24,6 +29,14 @@ THE PROTOCOL (the lanes' preamble, version 3.3, "Shared state"; these are the pu
                                       its own tables (by review: a tx does not know which lane holds it).
     db.subscribe(fn)                  ``fn(events)`` after each commit that appended events, outside every
                                       lock of the helper, in commit order; returns an unsubscribe function.
+    db.commit_ready(events, priority='stop')
+                                      appends events that need no read first (a Stop record) and returns
+                                      their seqs; up to 8 ready callers of one rank share one COMMIT, and
+                                      each returns only after that COMMIT returned. No receipt: a Stop that
+                                      needs one uses transaction(priority='stop').
+    db.read(sql, params)              one SELECT on committed rows of lane tables and the event log, on this
+                                      thread's own read-only connection (``mode=ro``, ``query_only``); it
+                                      never waits for the writer. Refused inside a transaction.
 
 A mutating control method that takes a command_id has its transaction opened by SPINE's S1 dispatcher,
 which looks the receipt up IN it before any staleness check, calls the handler with ``ctx.tx``, stores the
@@ -41,17 +54,22 @@ LOCK ORDER (published here; part of the protocol):
        after the commit, outside the helper's lock.
 
 What enforces it here: ``add_lock_probe(name, probe)`` lets the composition name an outer lock and a
-function that says whether the calling thread holds it; ``transaction()`` and ``register_tables()`` refuse
-(``LockOrderError``, ``lock_order:<name>``) to take the helper's lock while a probe says yes, and a probe
-that raises refuses too. The other half belongs to the code that takes those locks:
+function that says whether the calling thread holds it; ``transaction()``, ``commit_ready()`` and
+``register_tables()`` refuse (``LockOrderError``, ``lock_order:<name>``) to take the helper's lock while a probe
+says yes, and a probe that raises refuses too. The other half belongs to the code that takes those locks:
 ``require_no_transaction(what)`` raises if the calling thread holds an event-store transaction, and
 ``in_transaction()`` says whether it does. This module imports nothing from the daemon, the registry or
 the control API, so the helper itself never calls them; subscribers run with no lock of the helper held.
 
 DURABILITY. The real store is SQLite in WAL mode with ``synchronous=FULL`` (the brief's working choice;
 the contract: "No evidence picks JSONL over SQLite, and both have durability traps"): a commit that has
-returned survives the process being killed, and under FULL the WAL is synced at every commit. Opening
-checks that both settings took effect, that the file, its WAL and shared-memory files and its lock file are
+returned survives the process being killed, and under FULL the WAL is synced at every commit. A new file
+is given ``page_size=4096`` before the switch to WAL, and a file of another page size is refused; the writer
+runs with ``recursive_triggers=ON``, so a REPLACE that would delete a row of the log or of the receipts fires
+their append-only triggers too. The store records which SQLite it opened with (``sqlite_identity``: the
+version and ``sqlite_source_id()``); the floor on that version is the WAL-reset rule (#718), not a rule of
+this module. Opening checks that both settings took effect, that the file, its WAL and shared-memory files
+and its lock file are
 regular files of this user that nobody else can read or write (one that is open to others is refused, not
 narrowed), that the file is this store's (``application_id``) and passes ``quick_check``, takes an
 exclusive ``flock`` on ``<path>.lock`` for the life of the store (one writer process), and raises the epoch
@@ -118,6 +136,12 @@ APPLICATION_ID = 0x52634576      # 'RcEv' in the file header: a file that is not
 SCHEMA_VERSION = 1               # of the helper's own tables (PRAGMA user_version)
 EVENT_SCHEMA = 'event.v1 1.0-draft.7 (SPINE #368 at c77aa2e0)'    # the envelope rules below are read from it
 MAX_DEPTH = 64                   # of a stored value
+PRIORITIES = ('stop', 'state', 'log')    # admission order to the one writer: a Stop never queues behind a log write
+_GROUP_MAX = 8                   # ready-only writes committed together at most
+_PAGE_SIZE = 4096                # of a new file; a file of another page size is refused
+_READ_TIMEOUT_S = 5.0            # a reader waits this long for a lock SQLite itself takes (WAL recovery)
+# Bytes a reader's file URI keeps as they are; every other byte of the path is percent-encoded.
+_URI_KEPT = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/._~:-')
 
 _HELPER_DDL = (
     'CREATE TABLE store_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
@@ -416,13 +440,13 @@ class Transaction:
 class _Opening:
     """What ``transaction()`` returns: the transaction begins on ``__enter__`` and ends on ``__exit__``."""
 
-    __slots__ = ('_store', '_tx')
+    __slots__ = ('_store', '_tx', '_rank')
 
-    def __init__(self, store: 'EventStore') -> None:
-        self._store, self._tx = store, None
+    def __init__(self, store: 'EventStore', rank: int = 1) -> None:
+        self._store, self._tx, self._rank = store, None, rank
 
     def __enter__(self) -> Transaction:
-        self._tx = self._store._begin()
+        self._tx = self._store._begin(self._rank)
         return self._tx
 
     def __exit__(self, kind, exc, tb) -> bool:
@@ -434,6 +458,35 @@ class _Opening:
         if tx is not None:
             self._store._end(tx, exc)
         return False
+
+
+class _Ready:
+    """One caller's ready-only write: its records, and once a holder committed or failed them, the outcome."""
+
+    __slots__ = ('records', 'done', 'seqs', 'error')
+
+    def __init__(self, records: list) -> None:
+        self.records, self.done, self.seqs, self.error = records, False, (), None
+
+
+class _Reader:
+    """One thread's read-only connection; ``busy`` while a statement of that thread runs on it."""
+
+    __slots__ = ('conn', 'busy')
+
+    def __init__(self, conn) -> None:
+        self.conn, self.busy = conn, False
+
+
+def _reader_uri(path: str) -> str:
+    """The ``file:`` URI of a read-only connection to ``path``: absolute, ``/`` between names, a ``/`` before a
+    drive letter, and every byte outside ``_URI_KEPT`` percent-encoded (``?``, ``#`` and ``%`` among them)."""
+    text = os.path.abspath(path).replace(os.sep, '/')
+    if re.match(r'[A-Za-z]:', text):
+        text = '/' + text
+    quoted = ''.join(char if char in _URI_KEPT else ''.join(f'%{byte:02X}' for byte in char.encode('utf-8'))
+                     for char in text)
+    return 'file://' + quoted + '?mode=ro'
 
 
 # ------------------------------------------------------------------------------------------ the store
@@ -480,6 +533,12 @@ class EventStore:
         self._conn = None
         self._lock_fd = None
         self._epoch = 0
+        self._turns = threading.Condition(threading.Lock())   # admission; never held while waiting for _lock
+        self._waiting = [0, 0, 0]                              # callers not admitted yet, by rank
+        self._ready = (collections.deque(), collections.deque(), collections.deque())
+        self._readers = threading.local()
+        self._reader_conns: list = []                          # every reader of this store, for close()
+        self._sqlite_identity = None
 
     @staticmethod
     def _private(info, code: str) -> None:
@@ -551,6 +610,10 @@ class EventStore:
                     raise StoreError('store_schema_too_new')
                 if version < SCHEMA_VERSION:
                     raise StoreError('store_schema_too_old')
+                if conn.execute('PRAGMA page_size').fetchone()[0] != _PAGE_SIZE:
+                    raise StoreError('page_size_unexpected')    # refused, never rewritten, and before any change
+            else:
+                conn.execute(f'PRAGMA page_size={_PAGE_SIZE}')  # only an empty file takes it, and only before WAL
             if conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() != 'wal':
                 raise StoreError('wal_not_available')
             conn.execute(f'PRAGMA synchronous={self._SYNCHRONOUS}')
@@ -560,6 +623,9 @@ class EventStore:
             conn.execute('PRAGMA trusted_schema=OFF')
             if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
                 raise StoreError('foreign_keys_not_set')
+            conn.execute('PRAGMA recursive_triggers=ON')    # REPLACE fires the append-only delete triggers too
+            if conn.execute('PRAGMA recursive_triggers').fetchone()[0] != 1:
+                raise StoreError('recursive_triggers_not_set')
             if fresh:
                 conn.execute('BEGIN IMMEDIATE')
                 try:
@@ -572,6 +638,9 @@ class EventStore:
                     if conn.in_transaction:
                         conn.execute('ROLLBACK')
                     raise
+            if conn.execute('PRAGMA page_size').fetchone()[0] != _PAGE_SIZE:
+                raise StoreError('page_size_unexpected')
+            identity = (sqlite3.sqlite_version, conn.execute('SELECT sqlite_source_id()').fetchone()[0])
             if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
                 raise StoreError('store_corrupt')
             conn.execute('BEGIN IMMEDIATE')
@@ -586,9 +655,17 @@ class EventStore:
         except BaseException:
             conn.close()
             raise
+        self._sqlite_identity = identity
         self._conn = conn
 
     # -- what it is
+
+    @property
+    def sqlite_identity(self) -> tuple:
+        """(``sqlite3.sqlite_version``, ``sqlite_source_id()``) of the library this store opened with: the version
+        decides #718's rule; the source id (date and check-in hash) says which build that version text came from,
+        which a distro backport keeps under the same version text."""
+        return self._sqlite_identity
 
     @property
     def epoch(self) -> int:
@@ -624,15 +701,51 @@ class EventStore:
 
     # -- the transaction
 
-    def transaction(self) -> _Opening:
-        """``with store.transaction() as tx``; see the module's text."""
-        return _Opening(self)
+    def transaction(self, priority: str = 'state') -> _Opening:
+        """``with store.transaction() as tx``; see the module's text. ``priority`` is one of PRIORITIES."""
+        return _Opening(self, self._rank(priority))
 
-    def _begin(self) -> Transaction:
+    @staticmethod
+    def _rank(priority) -> int:
+        if type(priority) is not str or priority not in PRIORITIES:
+            raise TypeError('priority')
+        return PRIORITIES.index(priority)
+
+    def _admit(self, rank: int) -> None:
+        """Take the helper's lock in priority order: a caller waits while any caller of a higher rank waits, and a
+        caller that got the lock while a higher one arrived gives it back first. With one rank in use (every
+        caller that names none is 'state') this is exactly one self._lock.acquire()."""
+        with self._turns:
+            self._waiting[rank] += 1
+        counted = True
+        try:
+            while True:
+                with self._turns:
+                    self._turns.wait_for(lambda: not any(self._waiting[:rank]))
+                self._lock.acquire()
+                try:
+                    with self._turns:
+                        if not any(self._waiting[:rank]):
+                            self._waiting[rank] -= 1
+                            counted = False
+                            self._turns.notify_all()
+                            return
+                except BaseException:
+                    self._lock.release()
+                    raise
+                self._lock.release()          # a higher rank arrived while this one waited for the lock
+        except BaseException:
+            if counted:
+                with self._turns:
+                    self._waiting[rank] -= 1
+                    self._turns.notify_all()
+            raise
+
+    def _begin(self, rank: int = 1) -> Transaction:
         if in_transaction():
             raise StoreError('nested_transaction')
         self._check_lock_order()
-        self._lock.acquire()
+        self._admit(rank)
         try:
             with self._guard:
                 if self._closed:
@@ -750,6 +863,205 @@ class EventStore:
         # integer primary key), and no lane can make a temporary table or attach a file (both are refused).
         if action in (sqlite3.SQLITE_READ, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE, sqlite3.SQLITE_DELETE) \
                 and first in self._lane_tables:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    # -- ready-only writes
+
+    def commit_ready(self, events, *, priority: str = 'stop') -> tuple:
+        """Append ``events`` (event.v1 without seq and time) durably and return their seqs, in priority order.
+
+        For writes that need no read first (a Stop record). Up to _GROUP_MAX ready callers of one rank share one
+        BEGIN IMMEDIATE ... COMMIT; each caller returns only after that COMMIT returned (``synchronous`` as the
+        store sets it), so a returned seq is durable before the caller acknowledges anything. A group is atomic:
+        one failure fails every member, and a COMMIT that raises is ``CommitUnknown`` for all of them. An
+        interruption of a caller that waits withdraws its write unless a holder already took it, in which case
+        the write is that holder's to finish, as a COMMIT that was interrupted is."""
+        rank = self._rank(priority)
+        if isinstance(events, (str, bytes, dict)):
+            raise TypeError('events is a list of events')
+        records = [_envelope(event) for event in events]     # checked here: a malformed event never fails a group
+        if not records:
+            return ()
+        if in_transaction():
+            raise StoreError('nested_transaction')
+        self._check_lock_order()
+        item = _Ready(records)
+        queue = self._ready[rank]
+        with self._turns:
+            queue.append(item)
+        try:
+            self._admit(rank)
+        except BaseException:
+            self._withdraw(queue, item)
+            raise
+        try:
+            with self._guard:
+                refusal = None if item.done else ('store_closed' if self._closed else
+                                                  'store_failed' if self._failed is not None else None)
+                if refusal is None and not item.done:
+                    self._open_count += 1
+            if refusal is not None:
+                self._withdraw(queue, item)
+                raise StoreError(refusal)
+            if not item.done:
+                try:
+                    while not item.done:
+                        with self._turns:
+                            group = [queue.popleft() for _ in range(min(_GROUP_MAX, len(queue)))]
+                        if not group:
+                            # Taken by a holder that was interrupted before it marked the outcome: the write may
+                            # or may not be in the log, and no one is left to say which.
+                            item.error, item.done = StoreError('ready_outcome_unknown'), True
+                            break
+                        self._commit_group(group)
+                finally:
+                    with self._guard:
+                        self._open_count -= 1
+                    self._withdraw(queue, item)  # an interruption between groups leaves no stale write behind
+        finally:
+            self._lock.release()
+        self._publish()
+        if item.error is not None:
+            raise item.error
+        return item.seqs
+
+    def _withdraw(self, queue: collections.deque, item: _Ready) -> None:
+        with self._turns:
+            with contextlib.suppress(ValueError):
+                queue.remove(item)
+
+    def _commit_group(self, group: list) -> None:
+        """One BEGIN IMMEDIATE ... COMMIT for every write of ``group``, under the helper's lock; each item is marked
+        done only after the COMMIT returned, or with the failure that ended the group."""
+        tx = Transaction(self)
+        with self._guard:
+            failed = self._failed
+        if failed is not None:
+            self._settle(group, StoreError('store_failed'))
+            return
+        _HELD.store = self
+        try:
+            self._statement('BEGIN IMMEDIATE')
+            try:
+                outcomes = []
+                for item in group:
+                    seqs = []
+                    for record in item.records:
+                        record = dict(record)
+                        log = record['session_id']
+                        (highest,), = self._query('SELECT COALESCE(MAX(seq), 0) FROM event_log WHERE log_id = ?',
+                                                  (log,))
+                        record['seq'] = highest + 1
+                        record['time'] = _timestamp(self._clock())
+                        text = _dumps(record)
+                        self._query('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)',
+                                    (log, highest + 1, text))
+                        tx._events.append(text)
+                        seqs.append(highest + 1)
+                    outcomes.append(tuple(seqs))
+            except BaseException:
+                self._rollback()
+                raise
+            self._commit(tx)
+        except BaseException as exc:
+            self._settle(group, exc)
+            if not isinstance(exc, Exception):
+                raise                           # an interruption stays itself in the thread that holds the lock
+            return
+        finally:
+            tx._active = False
+            _HELD.store = None
+        for item, seqs in zip(group, outcomes):
+            item.seqs, item.done = seqs, True
+
+    def _settle(self, group: list, exc: BaseException) -> None:
+        """Fail every member of a group. Each gets an exception of its own, chained to the one that ended the group;
+        an interruption of the holder is ``CommitUnknown`` for the others when it came at the COMMIT."""
+        with self._guard:
+            failed = self._failed
+        for item in group:
+            at_commit = not isinstance(exc, Exception) and failed == 'commit_outcome_unknown'
+            if isinstance(exc, CommitUnknown) or at_commit:
+                own = CommitUnknown('commit_outcome_unknown')
+            elif isinstance(exc, StoreError):
+                own = StoreError(str(exc))
+            elif not isinstance(exc, Exception):
+                own = StoreError('ready_group_interrupted')
+            else:
+                try:
+                    own = type(exc)(*exc.args)
+                except Exception:               # noqa: BLE001 - a class that cannot be made again
+                    own = StoreError('ready_group_failed')
+            own.__cause__ = exc
+            item.error, item.done = own, True
+
+    # -- read-only readers
+
+    def read(self, sql: str, params=()) -> list:
+        """One SELECT on committed rows of lane tables and the event log, on this thread's own read-only
+        connection (``mode=ro``, ``PRAGMA query_only=ON``). In WAL mode it never waits for the writer and never
+        sees an open transaction's rows. Refused inside a transaction of this thread (``read_in_transaction``:
+        use tx.execute there), on a closed store (``store_closed``) and on a failed one (``store_failed``)."""
+        if not isinstance(sql, str):
+            raise TypeError('sql is text')
+        if in_transaction():
+            raise StoreError('read_in_transaction')
+        slot = getattr(self._readers, 'slot', None)
+        if slot is None:
+            self._refuse_closed_or_failed()
+            slot = _Reader(self._reader_connect())
+            with self._guard:
+                closed = self._closed
+                if not closed:
+                    self._reader_conns.append(slot)
+            if closed:
+                slot.conn.close()
+                raise StoreError('store_closed')
+            self._readers.slot = slot
+        with self._guard:
+            if self._closed or slot.conn is None:
+                raise StoreError('store_closed')
+            if self._failed is not None:
+                raise StoreError('store_failed')
+            slot.busy = True
+        try:
+            return slot.conn.execute(sql, params).fetchall()
+        finally:
+            with self._guard:
+                slot.busy = False
+                gone = self._closed and slot.conn is not None
+                if gone:
+                    self._reader_conns = [other for other in self._reader_conns if other is not slot]
+            if gone:                            # a reader busy at close() is closed by its own thread
+                with contextlib.suppress(sqlite3.Error):
+                    slot.conn.close()
+                slot.conn = None
+
+    def _refuse_closed_or_failed(self) -> None:
+        with self._guard:
+            if self._closed:
+                raise StoreError('store_closed')
+            if self._failed is not None:
+                raise StoreError('store_failed')
+
+    def _reader_connect(self):
+        conn = sqlite3.connect(_reader_uri(self._path), uri=True, isolation_level=None, check_same_thread=False,
+                               timeout=_READ_TIMEOUT_S)
+        try:
+            conn.execute('PRAGMA query_only=ON')
+            if conn.execute('PRAGMA query_only').fetchone()[0] != 1:
+                raise StoreError('reader_not_read_only')
+            conn.set_authorizer(self._read_rule)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _read_rule(self, action, first, second, database, source) -> int:
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ and (first == 'event_log' or first in self._lane_tables):
             return sqlite3.SQLITE_OK
         return sqlite3.SQLITE_DENY
 
@@ -904,6 +1216,13 @@ class EventStore:
             if self._conn is not None:
                 with contextlib.suppress(sqlite3.Error):
                     self._conn.close()
+            with self._guard:         # a busy reader is closed by its own thread when its statement returns
+                idle = [slot for slot in self._reader_conns if not slot.busy]
+                self._reader_conns = [slot for slot in self._reader_conns if slot.busy]
+            for slot in idle:
+                with contextlib.suppress(sqlite3.Error):
+                    slot.conn.close()
+                slot.conn = None
             self._release_file_lock()
 
     def _release_file_lock(self) -> None:

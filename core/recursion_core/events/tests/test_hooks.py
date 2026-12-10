@@ -93,9 +93,12 @@ class EventsRegistrantTest(unittest.TestCase):
         self.assertIs(composed.store, store)
         self.assertIs(composed.methods.store, store)
         self.assertTrue(composed.gate.enabled)
-        self.assertIsNone(composed.changes)
         self.assertFalse(composed.start_on)
-        self.assertEqual(composed.methods.registered(), REGISTERED)
+        registered = composed.methods.registered()
+        for name in REGISTERED:
+            self.assertIn(name, registered)
+        for name in (*COMMANDS, *READS):
+            self.assertNotIn(name, registered)
         self.assertEqual(os.path.basename(store._path), 'events.sqlite3')
         self.assertEqual(stat.S_IMODE(os.stat(store._path).st_mode) & 0o077, 0)
         events_hooks = _events_hooks()

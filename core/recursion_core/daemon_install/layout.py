@@ -468,23 +468,30 @@ def file_untrusted(path: str, info: os.stat_result) -> str:
     return ""
 
 
-def write_exclusive(path: str, data: bytes, mode: int) -> None:
-    """Create ``path`` as a new regular file holding ``data``. Anything already there is refused."""
+def write_exclusive(path: str, data: bytes, mode: int, published=None) -> None:
+    """Create ``path`` as a new regular file holding ``data``. Anything already there is refused.
+    ``published(path)``, if given, is called once the file is at its name, before the temporary name is removed
+    and the folder synced: a failure after that call leaves the new file in place."""
 
     tmp = _write_temp(path, data, mode)
     try:
-        os.link(tmp, path, follow_symlinks=False)
-    except FileExistsError:
-        raise InstallRefused("already_present", path) from None
+        try:
+            os.link(tmp, path, follow_symlinks=False)
+        except FileExistsError:
+            raise InstallRefused("already_present", path) from None
+        if published is not None:
+            published(path)
     finally:
         os.unlink(tmp)
     _fsync_dir(os.path.dirname(path))
 
 
-def replace_regular(path: str, data: bytes, mode: int) -> None:
+def replace_regular(path: str, data: bytes, mode: int, published=None) -> None:
     """Replace a regular file with ``data``. One lookup decides: nothing there (a concurrent
     ``uninstall``) is ``unit_missing``; a link (refused, not followed) or anything but a regular file
-    is ``not_regular``; a regular file is replaced (one removed after the lookup is written anew)."""
+    is ``not_regular``; a regular file is replaced (one removed after the lookup is written anew).
+    ``published(path)``, if given, is called once the new file is at its name, before the folder is synced:
+    a failure after that call leaves the new file in place and the old one gone."""
 
     try:
         info = os.lstat(path)
@@ -498,6 +505,8 @@ def replace_regular(path: str, data: bytes, mode: int) -> None:
     except BaseException:
         os.unlink(tmp)
         raise
+    if published is not None:
+        published(path)
     _fsync_dir(os.path.dirname(path))
 
 

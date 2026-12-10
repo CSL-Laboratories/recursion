@@ -3037,6 +3037,16 @@
       "shows": "A host whose wall is unproven refuses loads with plugin_wall_unproven."
     },
     {
+      "file": "good/host.v1/h15-load-with-an-id.json",
+      "schema": "host.v1.json#/$defs/load",
+      "shows": "A load may carry the daemon's optional id; the host answers it with one result or one refusal that carries that id."
+    },
+    {
+      "file": "good/host.v1/h16-core-unavailable.json",
+      "schema": "host.v1.json#/$defs/refusal",
+      "shows": "A daemon with no core boundary refuses a core request with core_unavailable."
+    },
+    {
       "file": "bad/host.v1/b12-hello-with-non-object-wall.json",
       "schema": "host.v1.json#/$defs/hello",
       "rule": "The optional wall field on hello must be a wall.v1 object.",
@@ -3052,6 +3062,33 @@
       "expect": {
         "keyword": "minimum",
         "at": "/wall/landlock_abi"
+      }
+    },
+    {
+      "file": "bad/host.v1/b14-a-load-id-written-as-text.json",
+      "schema": "host.v1.json#/$defs/load",
+      "rule": "A load's optional id is a whole number, never text.",
+      "expect": {
+        "keyword": "type",
+        "at": "/id"
+      }
+    },
+    {
+      "file": "bad/host.v1/b15-a-load-id-of-two-to-the-53.json",
+      "schema": "host.v1.json#/$defs/load",
+      "rule": "A load's optional id is a whole number from 0 to 2^53-1.",
+      "expect": {
+        "keyword": "maximum",
+        "at": "/id"
+      }
+    },
+    {
+      "file": "bad/host.v1/b16-a-negative-load-id.json",
+      "schema": "host.v1.json#/$defs/load",
+      "rule": "A load's optional id is a whole number from 0 to 2^53-1.",
+      "expect": {
+        "keyword": "minimum",
+        "at": "/id"
       }
     },
     {

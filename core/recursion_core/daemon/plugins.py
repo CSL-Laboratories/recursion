@@ -77,9 +77,10 @@ from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth,
                                             PluginLoader, Refused, ReservedEffects, TrustStore,
                                             create_revocation_store)
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
-from recursion_core.plugin_security.manifest import PERMISSIONS_V1, developer_key_id_ok
+from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
 from recursion_core.plugin_security.manifest import parse_manifest
-from recursion_core.plugin_security.signing import backend_available
+from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+from recursion_core.plugin_security import stores
 
 from .breaker import STORE_DIR
 from .gui import _snapshot
@@ -156,6 +157,13 @@ LISTED_IMPORTS = 'plugin_imported_listed_files'
 # Not reported: the daemon's own package and its signature backend, whose submodules the host's
 # own signature check can import for the first time while a plugin loads.
 _HOST_PACKAGES = frozenset({'recursion_core', 'cryptography'})
+
+
+SIGNER_KEY_ID_INVALID_TEXT = (
+    'the grant for %s in %s has a signer_key_id that is not a developer key ID. A grant is read only when its keys '
+    'are null or a key ID of the form ed25519: and 32 lower-case hex digits, so a hand edit cannot make a plugin run '
+    'outside the rules for its grant. Set signer_key_id to null or to the developer key ID, or make the grant again '
+    'with the install command; no plugin was loaded and none of its code ran.')
 
 
 class PluginRefused(Exception):
@@ -808,14 +816,15 @@ def read_install(directory, *, opened=_LOOK):
     ``opened``: the install directory as this start judged and opened it (a ``PluginDirectory``), or None when the
     start found no install directory and the rule of the way trusts that. Without it the way is judged here.
 
-    ``developer_key_id`` and ``order_after_revoked_key`` are each null or ``ed25519:`` plus 32 lower-case hex; a grant
-    may name the five version-1 permissions.
+    ``signer_key_id``, ``developer_key_id`` and ``order_after_revoked_key`` are each null or ``ed25519:`` plus 32
+    lower-case hex, read by the one table ``GRANT_KEY_ID_RULES``; a grant may name the five version-1 permissions.
     A manual grant is bound to that developer key, as ``plugin_security.manifest`` binds it: an unbound manual
     grant that asks for permissions is refused ``grant_unbound`` before plugin code runs.
     """
     if opened is None:
         return _no_install()
-    raw = _read_owned(Path(directory) / INSTALL_FILE, MAX_INSTALL_BYTES, missing_ok=True,
+    path = Path(directory) / INSTALL_FILE
+    raw = _read_owned(path, MAX_INSTALL_BYTES, missing_ok=True,
                       within=None if opened is _LOOK else opened)
     if raw is None:
         return _no_install()
@@ -840,12 +849,15 @@ def read_install(directory, *, opened=_LOOK):
         generation = item.get('order_after_revocation_generation')
         if (not isinstance(item['plugin_id'], str) or not isinstance(item['artifact_sha256'], str)
                 or not isinstance(perms, list) or any(p not in PERMISSIONS_V1 for p in perms)
-                or not (signer is None or isinstance(signer, str))
                 or type(item.get('unsigned_order_acknowledged', False)) is not bool
-                or not developer_key_id_ok(item.get('order_after_revoked_key'))
                 or not (generation is None or type(generation) is int)
-                or not developer_key_id_ok(item.get('developer_key_id'))
                 or item['plugin_id'] in grants):
+            raise PluginRefused('plugin_install_config_invalid', 'grant value')
+        refused = [name for name, rule in GRANT_KEY_ID_RULES.items() if not rule(item.get(name))]
+        if 'signer_key_id' in refused:
+            raise PluginRefused('plugin_install_config_invalid', SIGNER_KEY_ID_INVALID_TEXT % (
+                ascii(item['plugin_id'])[:SHOWN_VALUE_CHARS], path))
+        if refused:
             raise PluginRefused('plugin_install_config_invalid', 'grant value')
         grants[item['plugin_id']] = Grant(item['plugin_id'], item['artifact_sha256'], signer, tuple(perms),
                                           item.get('unsigned_order_acknowledged', False),
@@ -911,17 +923,19 @@ class PluginHost:
         self._operators = {}
         self._panels = []
         self.authority_state = 'not configured'
-        available = backend_available() if verification_available is None else verification_available()
-        self.verification = 'available' if available else f'unavailable: {CRYPTOGRAPHY_MISSING}'
+        resolved = backend_available()  # resolves the backend now, before any plugin load window opens
+        available = resolved if verification_available is None else verification_available()
+        other = unavailable_reason() if not available and verification_available is None else None
+        why = CRYPTOGRAPHY_MISSING if other is None else f'{other}; see crypto.verifier_backend'
+        self.verification = 'available' if available else f'unavailable: {why}'
         sources = self._sources(plugin_dirs)
         if not sources:
             return
         if not available:
             # No signature can be checked. Loading anyway, even as "unsigned", would be an
             # unverified load: refuse every plugin and say why.
-            log.error('%s: %s; %d plugin(s) refused, none loaded', VERIFICATION_UNAVAILABLE, CRYPTOGRAPHY_MISSING,
-                      len(sources))
-            self._refuse_all(sources, VERIFICATION_UNAVAILABLE, CRYPTOGRAPHY_MISSING)
+            log.error('%s: %s; %d plugin(s) refused, none loaded', VERIFICATION_UNAVAILABLE, why, len(sources))
+            self._refuse_all(sources, VERIFICATION_UNAVAILABLE, why)
             return
         try:
             if self._install_dir_refusal is not None:
@@ -1059,9 +1073,33 @@ class PluginHost:
 
     def _revocation_store(self):
         path = private_dir(self._state / STORE_DIR) / REVOCATION_FILE
-        if not os.path.lexists(path):
-            create_revocation_store(str(path))
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            if self._store_was_made(path):
+                # A store existed here: a new empty file would drop every key it had revoked, and those
+                # plugins would load. PermissionError is not this case: it refuses as revocation_store_invalid.
+                log.error('revocation store %s is missing and a store existed; recursiond install creates it',
+                          path)
+                raise Refused('revocation_store_missing') from None
+            # A profile with no store yet (install.json by hand, or none): made as before, but atomically
+            # (temporary name, exclusive link, folder fsync), so a kill mid-create leaves no empty store.
+            log.warning('revocation store %s was missing: created empty', path)
+            stores.create_revocation_store(str(path))
         return str(path)
+
+    def _store_was_made(self, path):
+        """True when the profile shows a store existed: a side file the store left beside its path.
+        A look that fails counts as True, so a missing store is refused rather than made empty."""
+        for marker in (Path(str(path) + '-wal'), Path(str(path) + '-shm'), Path(str(path) + '-journal')):
+            try:
+                os.lstat(marker)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            return True
+        return False
 
     def _compose_core(self, install, breaker):
         # The core draws every approval (4.2). No surface can show or decide one yet, so the

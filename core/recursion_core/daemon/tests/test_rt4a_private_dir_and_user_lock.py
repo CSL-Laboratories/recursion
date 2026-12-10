@@ -93,6 +93,42 @@ class PrivateDirAndUserLockTests(unittest.TestCase):
                 pass
         self.assertFalse(os.path.lexists(real / "recursion-daemon.lock"))
 
+    def test_private_dir_restores_0700_under_umask_clearing_user_write(self):
+        old = os.umask(0o200)
+        try:
+            made = launcher.private_dir(self.tmp / "u200" / "sub")
+        finally:
+            os.umask(old)
+        self.assertEqual(self.mode(self.tmp / "u200"), 0o700)
+        self.assertEqual(self.mode(made), 0o700)
+        (made / "probe").write_bytes(b"ok")
+
+    def test_private_dir_restores_0700_under_umask_clearing_user_read_or_all_user_bits(self):
+        for mask, name in ((0o400, "u400"), (0o700, "u700")):
+            with self.subTest(umask=oct(mask)):
+                old = os.umask(mask)
+                try:
+                    made = launcher.private_dir(self.tmp / name / "sub")
+                finally:
+                    os.umask(old)
+                self.assertEqual(self.mode(self.tmp / name), 0o700)
+                self.assertEqual(self.mode(made), 0o700)
+                (made / "probe").write_bytes(b"ok")
+
+    def test_private_dir_still_refuses_symlink_under_restrictive_umask(self):
+        victim = self.tmp / "victim_u400"
+        victim.mkdir()
+        os.chmod(victim, 0o755)
+        target = self.tmp / "link_u400"
+        os.symlink(victim, target)
+        old = os.umask(0o400)
+        try:
+            with self.assertRaises(PermissionError):
+                launcher.private_dir(target)
+        finally:
+            os.umask(old)
+        self.assertEqual(self.mode(victim), 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

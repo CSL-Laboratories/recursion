@@ -65,6 +65,7 @@ import time
 import uuid
 
 from recursion_core.control.api import ControlAPI
+from recursion_core.control import hooks as control_hooks
 from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core import settings as settings_file
@@ -122,6 +123,9 @@ RELAYED_FOR = 'relayed_for'
 _RELAYED_FOR_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 # What a request is counted under when it carries relayed_for but not a key id: a paired key, never this machine.
 RELAYED_FOR_UNREADABLE = UNNAMED_PEER
+# handle()'s principal for a request a relay forwards for a paired key (relayed_for present): it reaches no method
+# of the method table until the REMOTE lane gives each key a principal and a scope of its own (O34).
+RELAYED_PEER = object()
 # The most bytes a run.list answer may take: the socket's frame, less room for the reply envelope
 # ({"ok":true,"result":...} and next_after). The request's own "id" is counted per call (ADV1-5).
 LIST_ENVELOPE_BYTES = 4096
@@ -852,7 +856,7 @@ class DaemonControl:
     """``call(method, params) -> dict`` for the socket, the CLI and the GUI."""
 
     def __init__(self, api, registry, daemon, starter, state_dir, *, routes=None, plugins=None, breaker=None,
-                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES):
+                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None):
         self.api, self.registry, self.daemon, self.starter = api, registry, daemon, starter
         self._list_reply_bytes = list_reply_bytes
         self._state = Path(state_dir)
@@ -861,12 +865,13 @@ class DaemonControl:
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
+        self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
         return self._answer(method, params, 0)
 
-    def _answer(self, method, params, reserved_bytes):
+    def _answer(self, method, params, reserved_bytes, principal=None):
         if method == 'run.list':
             return self._list(params, reserved_bytes)
         if method == 'route.list':
@@ -880,6 +885,10 @@ class DaemonControl:
                 return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
             body = params if isinstance(params, dict) else {}
             return self.plugins.status(body.get('plugin_id'))
+        if self._hooks is not None and (method == 'methods.list' or method in self._hooks.methods.registered()):
+            if principal is RELAYED_PEER:
+                return {'code': 'scope_refused', 'detail': 'relayed'}
+            return self._table(method, params, control_hooks.OWNER if principal is None else principal)
         if method != 'run.start':
             answer = self.api.call(method, dict(params or {}))
         else:
@@ -928,6 +937,30 @@ class DaemonControl:
                 kept = runs[:i]
                 return {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
         return answer
+
+    def _table(self, method, params, principal):
+        """A method of the method table (seam S1): admitted once, authorized before any receipt is read, the
+        admission held through the handler's commit and its after-commit callbacks, released in finally
+        (control/hooks.py:154-158)."""
+        hooks = self._hooks
+        if not hooks.gate.enter():
+            return {'code': 'unavailable', 'detail': 'daemon_closing'}
+        try:
+            refusal = hooks.authorize(principal, method, params)
+            if refusal is not None:
+                return dict(refusal)
+            return hooks.methods.dispatch(method, {} if params is None else params, principal,
+                                          lambda inner, inner_params=None: self._nested(inner, inner_params, principal))
+        finally:
+            hooks.gate.leave()
+
+    def _nested(self, method, params, principal):
+        """A table method's ctx.call: already admitted by the outer call, so it takes no admission; the same
+        principal is authorized again before the method is answered."""
+        refusal = self._hooks.authorize(principal, method, params)
+        if refusal is not None:
+            return dict(refusal)
+        return self._answer(method, params, 0, principal)
 
     def route_records(self):
         """The route inventory: what this daemon can launch, what it serves, and its plugins.
@@ -1149,7 +1182,8 @@ class DaemonControl:
             return {'ok': False, 'error': {'code': 'scope_refused', 'detail': 'peer is inside a run unit'}}
         # The transport echoes the request's "id" in the reply frame; a run.list page leaves room for it.
         reserved = _wire_size(message['id']) + len(',"id":') if 'id' in message else 0
-        return {'ok': True, 'result': self._answer(method, params, reserved)}
+        principal = RELAYED_PEER if relayed_for(message) is not None else control_hooks.OWNER
+        return {'ok': True, 'result': self._answer(method, params, reserved, principal)}
 
     # -- GUI -----------------------------------------------------------------------------------
     def gui_transport(self, method, path, body):
@@ -1445,25 +1479,34 @@ def _unit_bytes(path):
 class Composition:
     """What ``compose_control`` built, and how to stop it. Closing never stops a run."""
 
-    def __init__(self, control, server, door, plugins=None, breaker=None):
+    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None):
         self.control, self.server, self.door = control, server, door
         self.plugins, self.breaker = plugins, breaker
+        self.hooks, self.context = hooks, context
         self.client = ControlClient(control.gui_transport)
 
     def close(self):
         try:
-            self.server.close()
+            if self.hooks is not None:
+                self.hooks.begin_close()  # no new table call is admitted, and every waiter is told
         finally:
             try:
-                self.door.close()
+                self.server.close()
             finally:
-                for item in (self.plugins, self.breaker):
-                    if item is not None:
-                        item.close()
+                try:
+                    if self.hooks is not None:
+                        self.hooks.finish_close(self.context)  # admitted calls leave, services stop, the store closes
+                finally:
+                    try:
+                        self.door.close()
+                    finally:
+                        for item in (self.plugins, self.breaker):
+                            if item is not None:
+                                item.close()
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None, hooks=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -1482,6 +1525,10 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
     ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
     ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
+    ``hooks`` are the composition's ``control.hooks`` (tests); without them ``control.hooks.compose()`` loads every
+    installed registrant once, before any store is opened. The event store (``events.sqlite3`` in ``state_dir``)
+    is opened and the services are started before the socket serves; a store that cannot be opened is logged and
+    its methods answer ``store_absent``, while reads and Stop still work.
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1507,6 +1554,9 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     refusal = _installed_profile_store_refusal(state_dir, environ)
     if refusal:
         raise SystemExit(refusal)
+    # Every installed lane's registrant registers once and the tables freeze, before any store is opened. A registrant
+    # that fails stops the start (HookError); nothing has been opened yet.
+    hooks = control_hooks.compose() if hooks is None else hooks
     stored = breaker = breaker_unavailable = None
     route_breaker = ConnectionBreaker(clock)
     try:
@@ -1534,7 +1584,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)
     control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
                             breaker=breaker, breaker_store='durable' if breaker is not None
-                            else f'unavailable: {breaker_unavailable}')
+                            else f'unavailable: {breaker_unavailable}', hooks=hooks)
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
     if loaded_settings is None:
@@ -1542,12 +1592,32 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     server = control_server(directory, with_ping_health(control.handle), loaded_settings)
     log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
                                                          for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
-    def release():
-        door.close()  # removes only a token file this door wrote
-        for item in (plugins, breaker):
-            if item is not None:
-                item.close()
+    context = control_hooks.ServiceContext(daemon=daemon, registry=daemon.registry, control_registry=registry,
+                                           control=control, store=None, state_dir=state_dir, clock=clock,
+                                           closing=hooks.closing)
 
+    def release():
+        try:
+            hooks.begin_close()
+            hooks.finish_close(context)  # drains admitted calls, stops the services in reverse, closes the event store
+        finally:
+            door.close()  # removes only a token file this door wrote
+            for item in (plugins, breaker):
+                if item is not None:
+                    item.close()
+
+    try:
+        try:
+            context.store = hooks.open_store(state_dir)
+        except control_hooks.HookError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - as the breaker store: the daemon starts, store methods refuse
+            log.error('event store cannot be opened (%s): approval methods answer store_absent; reads and Stop '
+                      'still work', type(exc).__name__)
+        hooks.start_services(context)
+    except BaseException:
+        release()
+        raise
     try:
         server.start()
     except BaseException:
@@ -1559,4 +1629,4 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
         server.close()
         release()
         raise
-    return Composition(control, server, door, plugins, breaker)
+    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context)

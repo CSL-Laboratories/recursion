@@ -220,6 +220,27 @@ registered into seam S5 (`control/hooks.py`, lane SPINE) by a later pull request
   session's runs (and its descendants' once the session lineage is passed in); a plugin principal only a
   run whose `launch.owner` is that plugin. `register(hooks)` registers nothing in this phase.
 
+## Approvals from the command line
+
+The packaged `recursion-control` carries the `approval` command family (seam S2,
+`control/commands/approval.py`) through `cli.shipped_commands()`; the five built-in commands are
+parsed exactly as before. `cli.main` called without a table parses the five only.
+
+- `recursion-control approval list [--session LOG] [--state STATE] [--after ID]`: summaries as JSON,
+  100 to a page; no prompt is shown. Exit 0 on `ok`, 1 otherwise.
+- `recursion-control approval open APPROVAL_ID`: the request's rendered lines in order (an untrusted
+  line after a `  | ` marker), then `revision:`, `digest:` and `state:`. The opening is recorded when
+  the command asks for it. A refusal is printed on stderr as JSON, exit 1.
+- `recursion-control approval answer APPROVAL_ID approve|deny --revision N --digest DIGEST`: answers
+  what `open` showed. On `ok` stdout carries the answer with the record's `state`; a refusal goes to
+  stderr as JSON with exit 1.
+
+There is no `show` or `allow` verb: `deny` is an answer value. Unlike the five built-ins, `open` and
+`answer` print a refusal on stderr. The daemon answers the three methods from the event store in
+its state folder (`daemon/README.md`, "Composition"). The refusals of an answer are typed:
+`prompt_not_shown` (no opening on that surface), `conflict` / `stale_revision` (with
+`current_revision`), `conflict` / `digest_mismatch` and `conflict` / `already_resolved`.
+
 ## Candidate and unwired
 
 No daemon serves this API yet, no MCP transport is implemented, the CLI has no packaged entry point (its

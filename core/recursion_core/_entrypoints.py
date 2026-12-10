@@ -10,6 +10,8 @@
     recursiond serve [daemon options]           run the daemon in the foreground
     recursiond tui [TUI options]                the terminal UI against the running daemon (options go to it)
     recursiond --version                        print the installed csl-recursion version
+    recursiond explain CODE | -                 what a refusal code means and what to run next
+    recursiond --human COMMAND                  the same command, its answer printed for a person
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
 before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
@@ -109,6 +111,21 @@ def _handle_up(_args) -> int:
     return up.command()
 
 
+def _configure_explain(parser) -> None:
+    parser.add_argument("code", help="a refusal code, or - to read one JSON answer from stdin")
+
+
+def _handle_explain(args) -> int:
+    import recursion_core.control.recovery as recovery  # an ast.Import: the nested ImportFrom set is unchanged
+
+    return recovery.explain_command(args.code, sys.stdin, sys.stdout, human=getattr(args, "human", False),
+                                    environ=os.environ)
+
+
+# Commands that print for a person themselves under --human; every other command's output is held and rendered.
+_SELF_RENDERING = ("explain",)
+
+
 # Later cogs append a row: (name, help, configure, handle). configure adds that command's options.
 # This is the one SUBCOMMANDS table. Doctor owns it; a later draft appends its row here.
 SUBCOMMANDS = (
@@ -122,6 +139,9 @@ SUBCOMMANDS = (
      _configure_plain, _handle_provision),
     ("up", "start the per-user unit and print the GUI address when the socket answers",
      _configure_plain, _handle_up),
+    ("explain", "say what a refusal code means and what to run next; put --human first to print any "
+                "command's answer for a person",
+     _configure_explain, _handle_explain),
 )
 
 
@@ -136,11 +156,19 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    human = argv[:1] == ["--human"]  # only as the first word, so no command's own value is ever read as it
+    if human:
+        argv = argv[1:]
+        if argv[:1] in (["serve"], ["tui"]):  # each hands the terminal or the process to another program
+            print(f"usage error: --human does not apply to {argv[0]}", file=sys.stderr)
+            return EXIT_USAGE
     if argv[:1] == ["serve"]:
         return serve(argv[1:])
     if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
         return _print_version()
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
+        if human:
+            return _refuse_human("platform_unsupported", _platform_detail())
         return _refuse("platform_unsupported", _platform_detail())
     if argv[:1] == ["tui"]:  # like serve: everything after it is the TUI's own, untouched by this parser
         return _tui(argv[1:])
@@ -170,8 +198,14 @@ def main(argv=None) -> int:
         print("usage error: a command is required", file=sys.stderr)
         return EXIT_USAGE
     if args.command in handlers:
+        if human:
+            args.human = True
+            if args.command not in _SELF_RENDERING:
+                return _as_human(handlers[args.command], args)
         return handlers[args.command](args)
     args.out, args.err = sys.stdout, sys.stderr
+    if human:
+        return _as_human(lambda parsed: setup.dispatch(parsed, None), args)
     return setup.dispatch(args, None)
 
 
@@ -228,6 +262,32 @@ def _platform_detail() -> str:
 def _refuse(code: str, detail: str) -> int:
     print(json.dumps({"code": code, "detail": detail}, sort_keys=True), file=sys.stdout)
     return EXIT_REFUSED
+
+
+def _refuse_human(code: str, detail: str) -> int:
+    import recursion_core.control.recovery as recovery
+
+    sys.stdout.write(recovery.render_answer({"code": code, "detail": detail},
+                                            color=recovery.color_wanted(sys.stdout, os.environ)))
+    return EXIT_REFUSED
+
+
+def _as_human(handle, args) -> int:
+    """Run ``handle`` with stdout held, then print what it printed, for a person. The exit status is the
+    handler's own. Without a leading --human this is never called, so every JSON byte stays as it is."""
+    import io
+    import recursion_core.control.recovery as recovery
+
+    real, held = sys.stdout, io.StringIO()
+    sys.stdout = held
+    try:
+        if hasattr(args, "out"):
+            args.out = held
+        status = handle(args)
+    finally:
+        sys.stdout = real
+    real.write(recovery.render_output(held.getvalue(), color=recovery.color_wanted(real, os.environ)))
+    return status
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Clean-room Day-1 acceptance of an INSTALLED wheel (Entry 473.3, R11 A48). Linux, macOS and Windows.
+"""Clean-room Day-1 acceptance of an INSTALLED wheel, on Linux, macOS and Windows.
 
 Drives the installed console scripts and the venv interpreter as child processes in a blank HOME, XDG
 folders and PATH, and writes receipt.json (day1_cleanroom_receipt.v1), steps.jsonl, daemon.log and

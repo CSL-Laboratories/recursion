@@ -107,6 +107,19 @@ def parse(raw: bytes) -> object:
         if isinstance(exc, Refused):
             raise
         raise Refused("noncanonical_value", "not JSON") from None
-    if canonical(value) != raw:
+    if _decoded_canonical(value) != raw:
         raise Refused("noncanonical_value", "not in canonical form")
     return value
+
+
+def _decoded_canonical(value: object) -> bytes:
+    """``canonical`` of a value ``parse`` has just decoded and holds alone: the same check, the same dump and the
+    same refusals. No caller can reach its containers, so the captured-bytes recheck in ``canonical`` (the
+    defence against a caller mutating them on a free-threaded build) has nothing to catch. Never call this with
+    a value a caller passed in: use ``canonical``."""
+    try:
+        check_value(value)
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False).encode("ascii")
+    except (TypeError, ValueError, RecursionError, RuntimeError):
+        raise Refused("noncanonical_value", "changed or unencodable value") from None

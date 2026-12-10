@@ -40,6 +40,8 @@ import errno
 import hashlib
 import json
 import os
+import random
+import sys
 import shutil
 import stat
 import subprocess
@@ -471,8 +473,9 @@ def _default_runner(argv: list) -> int:
     wanted = tuple(argv)
     if wanted not in {("claude", "auth", "status"), ("codex", "login", "status")}:
         raise OSError(errno.EINVAL, "not a login status command")
-    binary = shutil.which(wanted[0])
-    if not binary:
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+    binary = shutil.which(wanted[0], path=search) if search else None
+    if not binary or not os.path.isabs(binary):
         raise FileNotFoundError(wanted[0])
     try:
         done = subprocess.run(
@@ -495,8 +498,13 @@ def _login_env() -> dict:
     for name in ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME", "TZ"):
         value = os.environ.get(name)
         if type(value) is str:
-            kept[name] = value
+            kept[name] = _absolute_path(value) if name == "PATH" else value
     return kept
+
+
+def _absolute_path(value: str) -> str:
+    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
 
 
 def _extra_flag(name: str) -> int:
@@ -684,8 +692,22 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
     return stat.S_ISLNK(info.st_mode)
 
 
-_NT_SHARE_RETRIES = 25
+_NT_SHARE_RETRIES = 30
 _NT_SHARE_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+_NT_SHARE_FIRST_SLEEP = 0.002
+_NT_SHARE_MAX_SLEEP = 0.06
+_NT_SHARE_JITTER = 0.25
+_NT_SHARE_DEADLINE = 2.0
+
+
+def _nt_share_delay(attempt: int) -> float:
+    """Sleep after failed attempt ``attempt`` (0 based): doubling from 2 ms, capped, plus up to 25% jitter.
+
+    Without jitter the 29 sleeps of a full run add up to 1.502 s; with the most jitter, 1.8775 s.
+    """
+
+    base = min(_NT_SHARE_FIRST_SLEEP * 2**attempt, _NT_SHARE_MAX_SLEEP)
+    return base * (1.0 + _NT_SHARE_JITTER * random.random())
 
 
 def _retry_nt_sharing(action, *, before=None):
@@ -693,7 +715,9 @@ def _retry_nt_sharing(action, *, before=None):
 
     NTFS refuses a replace, chmod or open of a file another handle has open with
     ``PermissionError`` and winerror 5 or 32. Only that error is retried, only when
-    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts. On Windows ``before``
+    ``os.name`` is ``"nt"``, up to ``_NT_SHARE_RETRIES`` attempts, sleeping
+    ``_nt_share_delay`` between them, and never sleeping past ``_NT_SHARE_DEADLINE``
+    seconds (``time.monotonic``) from the first attempt. On Windows ``before``
     runs ahead of every attempt, so a symlink put in place meanwhile is refused, never
     followed. Any other error is raised on the first attempt. Elsewhere ``action`` runs
     once, with no check added, no retry and no sleep.
@@ -701,6 +725,7 @@ def _retry_nt_sharing(action, *, before=None):
 
     if os.name != "nt":
         return action()
+    deadline = time.monotonic() + _NT_SHARE_DEADLINE
     attempt = 0
     while True:
         if before is not None:
@@ -713,8 +738,55 @@ def _retry_nt_sharing(action, *, before=None):
                 or attempt + 1 >= _NT_SHARE_RETRIES
             ):
                 raise
-        time.sleep(min(0.002 * (attempt + 1), 0.02))
+            delay = _nt_share_delay(attempt)
+            if time.monotonic() + delay > deadline:
+                raise
+        time.sleep(delay)
         attempt += 1
+
+
+_NT_KERNEL32 = None
+
+
+def _nt_kernel32():
+    """Lazily bind ``kernel32`` ``SetLastError``/``GetLastError`` on real Windows, None elsewhere."""
+
+    global _NT_KERNEL32
+    if _NT_KERNEL32 is None and sys.platform == "win32":
+        import ctypes
+
+        windll = getattr(ctypes, "WinDLL", None)
+        if windll is None:
+            return None
+        dll = windll("kernel32", use_last_error=False)
+        dll.SetLastError.argtypes = [ctypes.c_uint32]
+        dll.SetLastError.restype = None
+        dll.GetLastError.argtypes = []
+        dll.GetLastError.restype = ctypes.c_uint32
+        _NT_KERNEL32 = dll
+    return _NT_KERNEL32
+
+
+def _open_record_nt(target_ref: str, flags: int) -> int:
+    """Open ``target_ref`` via ``os.open``, preserving the Win32 error code dropped by the Windows CRT.
+
+    On Windows ``os.open`` calls UCRT ``_wopen``, which reports ``ERROR_SHARING_VIOLATION`` (32) and
+    ``ERROR_ACCESS_DENIED`` (5) as ``PermissionError(errno.EACCES)`` with ``winerror=None`` while
+    leaving the thread-local Win32 last error set. Attaching that code lets ``_retry_nt_sharing``
+    retry real sharing violations without retrying non-sharing ``PermissionError`` failures.
+    """
+
+    kernel32 = _nt_kernel32()
+    if kernel32 is not None:
+        kernel32.SetLastError(0)
+    try:
+        return os.open(target_ref, flags)
+    except PermissionError as exc:
+        if getattr(exc, "winerror", None) is None and kernel32 is not None:
+            code = int(kernel32.GetLastError())
+            if code:
+                exc.winerror = code
+        raise
 
 
 def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
@@ -829,7 +901,7 @@ def _read_record(path: str, *, dir_fd: int | None = None) -> str:
             if _is_link(target_ref, dir_fd=None):
                 raise OSError(errno.ELOOP, "link", path)
 
-        fd = _retry_nt_sharing(lambda: os.open(target_ref, flags), before=check_not_link)
+        fd = _retry_nt_sharing(lambda: _open_record_nt(target_ref, flags), before=check_not_link)
     else:
         fd = os.open(target_ref, flags, dir_fd=dir_fd)
     try:

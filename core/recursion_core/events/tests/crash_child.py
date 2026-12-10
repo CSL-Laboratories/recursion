@@ -144,4 +144,5 @@ def main(argv) -> int:
 
 
 if __name__ == '__main__':
+    import sqlite3; sqlite3.sqlite_version = '3.53.1'  # the tests that start this child stub it too
     sys.exit(main(sys.argv))

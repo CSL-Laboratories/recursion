@@ -105,6 +105,7 @@ class SocketAttackTest(ComposedBase):
     def test_stale_socket_after_a_sigkilled_daemon_is_cleared_and_the_token_rotates(self):
         script = (
             'import os, sys, time\n'
+            'import sqlite3; sqlite3.sqlite_version = "3.53.1"\n'
             'from pathlib import Path\n'
             'from recursion_core.daemon import Daemon, Registry\n'
             'from recursion_core.daemon import control_adapter as a, launcher\n'
@@ -814,5 +815,6 @@ class RuntimeDirTest(unittest.TestCase):
         adapter.DeviceDoor(directory, publish=False)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

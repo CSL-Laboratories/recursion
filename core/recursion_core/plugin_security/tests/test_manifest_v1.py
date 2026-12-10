@@ -345,5 +345,6 @@ class SignatureCoversTheFilesTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "artifact_digest_mismatch")
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

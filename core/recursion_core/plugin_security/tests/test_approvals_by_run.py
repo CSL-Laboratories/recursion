@@ -66,3 +66,6 @@ class ARunsApprovalsAreFoundByTheRunTests(_OnBothStores):
                 queue.request("plugin_effect", _run("RUN-1", "b"), session_id="ses-1", run_id="RUN-1")
                 self.assertIsNone(gate.run_state("run_1"))  # a pattern's _ stands for any one character
                 self.assertIsNone(gate.run_state("run-1"))  # and a pattern compares letters in either case
+
+
+from recursion_core.events.tests import sqlite_wal_stub; sqlite_wal_stub.setUpModule()  # noqa: E402, E702

@@ -35,5 +35,6 @@ class HungReadHarnessTests(unittest.TestCase):
                                  'the regression must fail when the second read crashes or returns 200')
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

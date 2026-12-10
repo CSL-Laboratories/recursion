@@ -58,6 +58,7 @@ print(loaded.trust, sys.dont_write_bytecode, ",".join(sorted(p.name for p in pac
 # the prefix is taken out, to show what Python does without the refusal.
 PREFIX_CHILD = '''
 import json, sys
+import sqlite3; sqlite3.sqlite_version = '3.53.1'  # this child opens real stores, as the module does
 from pathlib import Path
 from unittest import mock
 from recursion_core.daemon import plugins
@@ -410,5 +411,6 @@ class SignedPackageContentByPathTests(SignedPackageContentTests):
         self.enterContext(mock.patch.object(loader_module, '_LIST_BY_FD', False))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

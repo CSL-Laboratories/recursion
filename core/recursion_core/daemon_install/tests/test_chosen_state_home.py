@@ -594,5 +594,6 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertIn("finish or stop active runs", readme)
         self.assertIn(disable_cmd, readme)
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

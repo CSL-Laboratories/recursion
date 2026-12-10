@@ -32,6 +32,11 @@ Every refusal is ``Refused(code, detail)`` with ``code`` one of, for the store's
                   as ``malformed_public_key`` for an anchor that is not a public key)
     P_exists      create only: something is already at the path or at one of its side files
 
+and, for every store, after the file-system checks and before SQLite opens or a factory makes any file:
+
+    store_sqlite_wal_bug   this Python's SQLite has the WAL-reset bug (``errors.refuse_sqlite_wal_bug``);
+                           no setting accepts that risk in this build
+
 Not refusals: a magic that is not in ``KINDS`` is a programming error (``ValueError``); and a create
 function lets ``OSError`` through from the factory (a full disk, a folder the owner cannot write, a
 umask that takes the owner's write bit) and from its own cleanup and folder operations, and
@@ -66,7 +71,7 @@ import sqlite3
 import stat
 from pathlib import Path
 
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 
 __all__ = ["BREAKER_MAGIC", "KINDS", "LEDGER_MAGIC", "REVOCATION_MAGIC", "check_store",
            "create_breaker_store", "create_ledger", "create_revocation_store", "open_store"]
@@ -230,6 +235,7 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     prefix = _prefix(magic)
     check_store(path, magic)
     path = os.fspath(path)  # check_store accepted it, so it is an absolute str or names one
+    refuse_sqlite_wal_bug()  # before SQLite opens the file
     # mode=rw: a file removed after the check is an error here, not a new empty database.
     uri = Path(path).as_uri() + "?mode=rw"
     try:
@@ -300,6 +306,7 @@ def _create(path, magic: str, factory) -> None:
     for candidate in (path + suffix for suffix in _SIDE_FILES):
         if os.path.lexists(candidate):
             raise Refused(f"{prefix}_exists", os.path.basename(candidate))
+    refuse_sqlite_wal_bug()  # before the factory, so the code is kept and never read as P_invalid
     tmp = os.path.join(folder, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
     try:
         try:

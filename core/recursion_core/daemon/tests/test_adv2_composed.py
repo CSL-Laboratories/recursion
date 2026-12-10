@@ -104,5 +104,6 @@ class Adv2BrokenStoreTests(unittest.TestCase):
         self.assertEqual(store.read_bytes(), b'not a breaker store any more')
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

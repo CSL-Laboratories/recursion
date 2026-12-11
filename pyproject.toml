@@ -9,7 +9,7 @@
 [build-system]
 # uv's own backend. The uv binary builds this project offline with it ("uv build"); pip and other
 # PEP 517 frontends fetch the backend from the index, as they would any backend.
-requires = ["uv_build>=0.12.23,<0.13"]
+requires = ["uv_build>=0.13.13,<0.14"]
 build-backend = "uv_build"
 
 [project]

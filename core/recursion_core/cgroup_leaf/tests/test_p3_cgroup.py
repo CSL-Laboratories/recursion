@@ -303,8 +303,12 @@ class EndingARunLeavesCapturedStreamsTests(unittest.TestCase):
 
     BOUND = 5.0
     PLAIN = 'exec /bin/sleep 30'
-    ESCAPE_INPUT = 'exec 3<&0; setsid /bin/sleep 30 <&3 3<&- & echo $! > {pidfile}; exec /bin/sleep 30 3<&-'
-    ESCAPE = 'setsid /bin/sleep 30 & echo $! > {pidfile}; exec /bin/sleep 30'
+    # The escapee names itself only once it leads a session of its own: setsid starts a shell, which writes its own
+    # pid through a rename and then becomes the sleep. A kill of the run's process group can then never reach it,
+    # however soon the test acts after _launch returns (3.14t runs the helper thread at once).
+    _NAMED = 'setsid /bin/sh -c \'echo $$ > "$1.tmp" && /bin/mv "$1.tmp" "$1"; exec /bin/sleep 30\' _ "{pidfile}"'
+    ESCAPE_INPUT = 'exec 3<&0; ' + _NAMED + ' <&3 3<&- & exec /bin/sleep 30 3<&-'
+    ESCAPE = _NAMED + ' & exec /bin/sleep 30'
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix='p3-end-')
@@ -343,10 +347,19 @@ class EndingARunLeavesCapturedStreamsTests(unittest.TestCase):
             return
         deadline = time.monotonic() + self.BOUND
         while time.monotonic() < deadline:
-            if self.pidfile.exists() and self.pidfile.read_text().strip():
+            if self._escaped():
                 return
             time.sleep(0.01)
         self.fail('the stand-in escapee never started')
+
+    def _escaped(self):
+        """The escapee named itself, leads a session of its own (not the run's) and has become the sleep."""
+        try:
+            pid = int(self.pidfile.read_text().strip())
+            return (os.getsid(pid) == pid and pid != self.run.pid
+                    and b'sleep' in Path(f'/proc/{pid}/cmdline').read_bytes())
+        except (OSError, ValueError):
+            return False
 
     def _start(self, target):
         box = {}
@@ -420,23 +433,25 @@ class EndingARunLeavesCapturedStreamsTests(unittest.TestCase):
         self._launch(self.ESCAPE, stdout=subprocess.PIPE)
         stdout = self.run.proc.stdout
         before = [_pipe_identity(stdout)]
-        reader, _ = self._start(stdout.read)
+        reader, box = self._start(stdout.read)
         self._wait_in_syscall(reader, 'read', stdout.fileno())
         outcome = self._end_within_bound()
         self.assertEqual(outcome.state, 'leaf_empty')
         self._assert_left_as_held((stdout,), before)
         self._wait_in_syscall(reader, 'read', before[0][0])  # still waiting, on the same number
+        self.assertNotIn('error', box)
 
     def test_a_thread_waiting_in_write_does_not_hold_the_end(self):
         self._launch(self.ESCAPE_INPUT, stdin=subprocess.PIPE)
         stdin = self.run.proc.stdin
         before = [_pipe_identity(stdin)]
-        writer, _ = self._start(lambda: stdin.write(b'x' * 200000))
+        writer, box = self._start(lambda: stdin.write(b'x' * 200000))
         self._wait_in_syscall(writer, 'write', stdin.fileno())
         outcome = self._end_within_bound()
         self.assertEqual(outcome.state, 'leaf_empty')
         self._assert_left_as_held((stdin,), before)
         self._wait_in_syscall(writer, 'write', before[0][0])  # still waiting, on the same number
+        self.assertNotIn('error', box)
 
 
 @unittest.skipIf(NOT_LINUX, LINUX_ONLY)

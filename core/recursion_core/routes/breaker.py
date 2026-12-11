@@ -158,7 +158,8 @@ class ConnectionBreaker:
         self._release(probe, now)
         rec = self._keys.setdefault(slot, {"state": CLOSED, "failures": 0, "probe": None, "lease_until": None})
         rec["failures"] += 1
-        backoff = min(self._cooldown_s * 2 ** (rec["failures"] - 1), self._max_cooldown_s)
+        shift = min(rec["failures"] - 1, 1000)  # 2**1000 is a float; 2**1024 is not (OverflowError from 1025 on)
+        backoff = min(self._cooldown_s * 2 ** shift, self._max_cooldown_s)
         reset_at = signal.get("reset_at")
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.

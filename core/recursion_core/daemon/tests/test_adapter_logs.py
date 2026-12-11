@@ -35,6 +35,25 @@ def result_fits(value):
     return fits('run.view.v1.json#/$defs/result', value)
 
 
+# CPython 3.12 counts C recursion against a fixed limit; 3.14 checks the real C stack, so the depth at which
+# json.loads raises RecursionError depends on the build and the thread's stack. The depth is found on the interpreter
+# that runs the test, with the hook load_routes passes, and no depth up to the cap raising fails the test: it never
+# passes without the refusal it names.
+DEEP_START, DEEP_CAP = 100_000, 1_600_000
+
+
+def _too_deep_here() -> str:
+    depth = DEEP_START
+    while depth <= DEEP_CAP:
+        text = '[' * depth + '1' + ']' * depth
+        try:
+            json.loads(text, object_pairs_hook=adapter._json_object)
+        except RecursionError:
+            return text
+        depth *= 2
+    raise AssertionError(f'no JSON array up to {DEEP_CAP} deep makes json.loads raise RecursionError here')
+
+
 @unittest.skipUnless(LINUX, 'the daemon is Linux only')
 class AdapterLogTest(unittest.TestCase):
     def setUp(self):
@@ -267,8 +286,7 @@ class AdapterLogTest(unittest.TestCase):
     def test_a_deeply_nested_routes_file_is_a_typed_refusal(self):
         """json.loads RecursionError on a very deep routes file stays inside RoutesUnreadable."""
         path = self.root / 'routes.json'
-        depth = 100000
-        path.write_text('[' * depth + '1' + ']' * depth, encoding='utf-8')
+        path.write_text(_too_deep_here(), encoding='utf-8')
         os.chmod(path, 0o600)
         with self.assertRaises(adapter.RoutesUnreadable) as caught:
             adapter.load_routes(path)

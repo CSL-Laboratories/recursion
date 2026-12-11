@@ -1821,7 +1821,7 @@ class SystemdUserManager:
         return {line.split()[0] for line in text.splitlines() if line.split()}
 
 
-def check_operator_linger(user, call=subprocess.run):
+def check_operator_linger(user, call=None):
     """Read-only B9 check for the operator only; never enables or disables lingering.
 
     Operator Linger=yes keeps the operator's user manager, and so this daemon and its
@@ -1829,17 +1829,19 @@ def check_operator_linger(user, call=subprocess.run):
     engine user: a lingering engine user manager can start units outside an operator
     leaf (owner-reported host evidence on CSL-728/CSL-738, Nov 7), so the future
     cross-uid path requires the engine user to have no user manager during runs.
+
+    A caller that passes ``call`` passes the loginctl read, and gets that read on
+    every host. With no ``call``, Darwin runs the LaunchAgent read and every other
+    platform the loginctl read. On win32, main refuses in require_posix before it
+    calls this, with the same text as before.
     """
-    refusal = f'Linger=yes required for operator {user}; founder host setup needed'
-    try:
-        result = call(['loginctl', 'show-user', user, '--property=Linger', '--value'],
-                      check=True, text=True, capture_output=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as exc:
-        # logind unknown user, logind not running, loginctl missing or hung: fail closed
-        # with the named refusal, not a raw traceback.
-        raise RuntimeError(f'{refusal} (linger probe failed: {type(exc).__name__}: {exc})') from exc
-    if result.stdout.strip() != 'yes':
-        raise RuntimeError(refusal)
+    from recursion_core.hostos import select
+
+    # main and the doctor pass no call. The daemon tests pass a loginctl stand in and
+    # run on the macOS jobs too, so an injected read is never swapped for launchctl.
+    if call is None and sys.platform == 'darwin':
+        return select('darwin').check_operator(user)
+    return select('linux').check_operator(user, call)
 
 
 def refuse_engine_user(environ):

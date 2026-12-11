@@ -407,7 +407,11 @@ class TrustStore:
                  *, revocation_store: str | None = None, read_only: bool = False):
         keys = {}
         for label, hex_key in trusted_keys.items():
-            keys[key_id(hex_key)] = (label, hex_key)
+            raw_key = parse_public_key(hex_key)
+            kid = key_id(hex_key)
+            if kid in keys and not hmac.compare_digest(parse_public_key(keys[kid][1]), raw_key):
+                raise Refused("trusted_key_id_collision", f"two distinct trusted keys share key id {kid}")
+            keys[kid] = (label, hex_key)
         self._keys = MappingProxyType(keys)
         self._lock = threading.Lock()
         self._store_path = revocation_store

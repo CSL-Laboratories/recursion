@@ -28,7 +28,9 @@ MAX_SEQ = 4096
 # t1435u review; the rest of each variation-selector block is the same mechanism. U+115F and
 # U+3164 are the blank Hangul fillers (t1435u and bot review 4503921323); U+1160 and U+FFA0 are the
 # other two (R2 finding 11).
-_EXTRA = frozenset("\u034f\u115f\u1160\u3164\uffa0")
+# Also include Default_Ignorable invisible selectors U+17B4..U+17B5 and U+180B..U+180F
+# (matching conformance/rules.py NOT_SHOWN_RAW and child_env/policy.py _IGNORABLE).
+_EXTRA = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180e\u180f\u3164\uffa0")
 # U+2028 and U+2029 (Zl, Zp) break a line for str.splitlines and for JavaScript (R2 finding 11).
 _SEPARATORS = ("Zl", "Zp")
 _STRING_INTRO = {"]": "OSC", "P": "DCS", "X": "SOS", "^": "PM", "_": "APC"}
@@ -52,6 +54,8 @@ def _marked(ch: str) -> bool:
     if o < 0x20 or o == 0x7F or 0x80 <= o <= 0x9F:
         return True
     if 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF:
+        return True
+    if 0xD800 <= o <= 0xDFFF or 0xE0000 <= o <= 0xE007F:
         return True
     if o < 0x80:
         return False

@@ -42,6 +42,7 @@ connects to nothing and answers ``control_api_unavailable``, ``delivered`` ``Fal
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import stat
@@ -98,6 +99,34 @@ _REFUSAL_MAX_BYTES = 16384
 # A holder that closes removes the lock file; one who opened it just before may lock the removed file.
 # Such a server opens the path again, this many times at most, then refuses.
 _LOCK_ATTEMPTS = 3
+
+
+def _unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate_key")
+        out[key] = value
+    return out
+
+
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non_finite")
+    return value
+
+
+def _non_finite(name):
+    raise ValueError(f"non_finite: {name}")
+
+
+def _strict_loads(text):
+    """One JSON line, strictly (standard library only, like the rest of this module): a repeated key, a non-finite
+    number and a lone surrogate are refused as not JSON, never repaired into a request or a reply."""
+    value = json.loads(text, object_pairs_hook=_unique, parse_constant=_non_finite, parse_float=_finite)
+    json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError here
+    return value
 
 
 class PlatformNotSupported(RuntimeError):
@@ -440,10 +469,12 @@ class OperatorReadsServer:
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
-            conn.close()
-            with self._lock:
-                self._conns.discard(conn)
-            self._slots.release()
+            try:
+                conn.close()
+            finally:
+                with self._lock:
+                    self._conns.discard(conn)
+                self._slots.release()
 
     def _refuse(self, code: str, detail: str | None = None) -> dict:
         return refusal(code, detail=detail, profile=self._reads.profile)
@@ -473,7 +504,7 @@ class OperatorReadsServer:
         if rest:
             return self._refuse(REQUEST_INVALID, "trailing_data")
         try:
-            request = json.loads(line.decode("utf-8", "strict"))
+            request = _strict_loads(line.decode("utf-8", "strict"))
         except (ValueError, RecursionError):
             return self._refuse(REQUEST_INVALID, "not_json")
         if type(request) is not dict or not {"method"} <= set(request) <= {"method", "params"}:
@@ -562,7 +593,7 @@ class OperatorReadsClient:
         finally:
             conn.close()
         try:
-            reply = json.loads(bytes(buf).partition(b"\n")[0].decode("utf-8", "strict"))
+            reply = _strict_loads(bytes(buf).partition(b"\n")[0].decode("utf-8", "strict"))
         except (ValueError, RecursionError):
             reply = None
         if type(reply) is not dict or type(reply.get("code")) is not str:

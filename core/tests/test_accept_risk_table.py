@@ -1,6 +1,6 @@
 """What no accepted risk ever opens, under every combination of the rows that let a risk happen.
 
-``itertools.product`` over the states of every row of the family DECLARED at this head and the policy lock,
+``itertools.product`` across all declared accept-risk setting states at this revision plus the policy lock,
 crossed with the protected actions that exist at this head. Each cell is a subTest named by its combination and
 the expected column is constant, so a change that opens one action under one combination turns that action's
 cells red and no other. In every cell every row of the family reads OFF: in this build nothing can be accepted,

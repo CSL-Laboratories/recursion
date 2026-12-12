@@ -28,11 +28,11 @@ PINNED = {
     "3.44.5": True, "3.44.6": False, "3.44.7": False, "3.44.8": False, "3.45.0": True,
     "3.50.6": True, "3.50.7": False, "3.50.8": False, "3.50.9": False, "3.51.0": True,
     "3.51.2": True, "3.51.3": False, "3.51.4": False, "3.51.5": False,
-    "3.52.0": False, "3.52.1": False, "3.52.2": False, "3.52.99": False,
+    "3.52.0": True, "3.52.1": True, "3.52.2": True, "3.52.99": True,
     "3.53.0": False, "3.53.1": False, "3.54.0": False,  # from 3.53.0 every release carries the repair
 }
-WILL_DO = ("Use a Python whose SQLite is 3.53.0 or later, or 3.52.0 or later on the 3.52 line, 3.51.3 or later on "
-           "the 3.51 line, 3.50.7 or later on the 3.50 line, or 3.44.6 or later on the 3.44 line.")
+WILL_DO = ("Use a Python whose SQLite is 3.53.0 or later, or 3.51.3 or later on the 3.51 line, 3.50.7 or later on "
+           "the 3.50 line, or 3.44.6 or later on the 3.44 line.")
 LATER_ON_A_LINE = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+) or later on the ([0-9]+)\.([0-9]+) line")
 PUT_BACK = "Put back the file shipped with Recursion"
 
@@ -77,11 +77,14 @@ class TheTableIsPinnedVersionByVersion(unittest.TestCase):
         walked = walk(D.SQLITE_WAL_RESET_REPAIRED, D.SQLITE_WAL_FIRST, D.SQLITE_WAL_REPAIRED_FROM)
         self.assertEqual([], [version for version in walked if version not in PINNED])
 
-    def test_a_stand_in_table_that_refuses_3_52_1_is_caught_by_the_pins(self) -> None:
+    def test_a_stand_in_table_that_moves_a_row_or_accepts_3_52_is_caught_by_the_pins(self) -> None:
         self.assertEqual([], mismatches())
-        refusing = MappingProxyType({**D.SQLITE_WAL_RESET_REPAIRED, (3, 52): 2})
+        refusing = MappingProxyType({**D.SQLITE_WAL_RESET_REPAIRED, (3, 51): 5})
         with mock.patch.object(D, "SQLITE_WAL_RESET_REPAIRED", refusing):
-            self.assertEqual(["3.52.0", "3.52.1"], mismatches())
+            self.assertEqual(["3.51.3", "3.51.4"], mismatches())
+        accepting_withdrawn = MappingProxyType({**D.SQLITE_WAL_RESET_REPAIRED, (3, 52): 0})
+        with mock.patch.object(D, "SQLITE_WAL_RESET_REPAIRED", accepting_withdrawn):
+            self.assertEqual(["3.52.0", "3.52.1", "3.52.2", "3.52.99"], mismatches())
 
 
 class TheRefusalIsBuiltFromTheTable(unittest.TestCase):
@@ -132,12 +135,13 @@ class TheRuleAndTheWordsReadOneReadOnlyObject(unittest.TestCase):
         self.assertIsInstance(mapping, MappingProxyType)
         self.assertEqual({line: patch for line, patch, _reason in D.SQLITE_WAL_TABLE["rows"]}, dict(mapping))
         with self.assertRaises(TypeError):
-            mapping[(3, 52)] = 5
+            mapping[(3, 51)] = 5
         with self.assertRaises(TypeError):
             mapping[(3, 99)] = 0
         with self.assertRaises(TypeError):
-            del mapping[(3, 52)]
-        self.assertEqual(0, mapping[(3, 52)])
+            del mapping[(3, 51)]
+        self.assertEqual(3, mapping[(3, 51)])
+        self.assertNotIn((3, 52), mapping)
         self.assertNotIn((3, 99), mapping)
 
     def test_one_change_of_the_object_moves_the_rule_and_the_words_together(self) -> None:
@@ -154,7 +158,8 @@ class TheRuleAndTheWordsReadOneReadOnlyObject(unittest.TestCase):
             self.assertNotIn("3.44.6", message)
         with stub("3.45.1"):
             self.assertIn(WILL_DO, D.sqlite_wal_refusal())      # put back: the shipped words again
-        self.assertFalse(D.sqlite_wal_affected("3.52.1"))
+        self.assertTrue(D.sqlite_wal_affected("3.52.0"))
+        self.assertTrue(D.sqlite_wal_affected("3.52.1"))
 
 
 class TheTableIsADataFileWithAReasonOnEveryRow(unittest.TestCase):
@@ -173,7 +178,9 @@ class TheTableIsADataFileWithAReasonOnEveryRow(unittest.TestCase):
             with self.subTest(line=row["line"]):
                 self.assertIs(str, type(row.get("reason")))
                 self.assertTrue(row["reason"].strip())
-        self.assertIn("news page", next(row["reason"] for row in raw["lines"] if row["line"] == "3.52"))
+        self.assertNotIn("3.52", [row["line"] for row in raw["lines"]])
+        self.assertIn("news page", raw["repaired_from_reason"])
+        self.assertIn("wal.html", next(row["reason"] for row in raw["lines"] if row["line"] == "3.51"))
 
     def test_the_constants_are_the_files_rows_in_its_order(self) -> None:
         raw = self.raw()
@@ -203,7 +210,7 @@ class TheTableIsADataFileWithAReasonOnEveryRow(unittest.TestCase):
             return change
 
         def twice(table):
-            table["lines"].append(copy.deepcopy(table["lines"][1]))
+            table["lines"].append(copy.deepcopy(table["lines"][0]))
 
         def add(line, patch):
             def change(table):
@@ -215,8 +222,8 @@ class TheTableIsADataFileWithAReasonOnEveryRow(unittest.TestCase):
             add("3.7", 2)(table)
 
         cases = {
-            "a row without its reason": (row(1, "reason", None), "the row of line 3.51 has no reason"),
-            "a row with an empty reason": (row(1, "reason", "  "), "the row of line 3.51 has no reason"),
+            "a row without its reason": (row(0, "reason", None), "the row of line 3.51 has no reason"),
+            "a row with an empty reason": (row(0, "reason", "  "), "the row of line 3.51 has no reason"),
             "the first release without its reason": (top("first_reason", None), '"first" has no reason'),
             "the repaired end without its reason": (top("repaired_from_reason", ""), '"repaired_from" has no reason'),
             "another shape": (top("shape", 2), '"shape" is 2, and this Recursion reads shape 1'),
@@ -224,9 +231,9 @@ class TheTableIsADataFileWithAReasonOnEveryRow(unittest.TestCase):
             "a key the shape does not have": (top("extra", 1), "holds keys its shape does not have: ['extra']"),
             "a row key the shape does not have": (row(0, "note", "x"), "holds keys its shape does not have"),
             "a line given twice": (twice, "the row of line 3.51 is given twice"),
-            "a patch as text": (row(1, "first_repaired_patch", "3"), "not a whole number of 0 or more"),
-            "a patch that is true": (row(1, "first_repaired_patch", True), "not a whole number of 0 or more"),
-            "a negative patch": (row(1, "first_repaired_patch", -1), "not a whole number of 0 or more"),
+            "a patch as text": (row(0, "first_repaired_patch", "3"), "not a whole number of 0 or more"),
+            "a patch that is true": (row(0, "first_repaired_patch", True), "not a whole number of 0 or more"),
+            "a negative patch": (row(0, "first_repaired_patch", -1), "not a whole number of 0 or more"),
             "a line that is a version": (row(0, "line", "3.52.0"), 'not a line such as "3.52"'),
             "a line outside the range": (row(0, "line", "3.60"), "lies outside the lines from 3.7.0 to 3.53.0"),
             "a row at the repaired end": (add("3.53", 0), 'the row of line 3.53 starts at 3.53.0, at or past '

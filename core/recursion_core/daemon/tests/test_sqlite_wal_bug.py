@@ -65,7 +65,7 @@ def first_line(function, test) -> int | None:
 class TheOneRule(unittest.TestCase):
     def test_each_version_is_refused_or_opens_as_the_table_says(self) -> None:
         for version, affected in (("3.6.23", False), ("3.7.0", True), ("3.45.1", True), ("3.50.6", True),
-                                  ("3.50.7", False), ("3.51.2", True), ("3.51.3", False), ("3.52.0", False),
+                                  ("3.50.7", False), ("3.51.2", True), ("3.51.3", False), ("3.52.0", True),
                                   ("3.53.0", False), ("not a version", True)):
             with self.subTest(version=version):
                 self.assertIs(affected, D.sqlite_wal_affected(version))

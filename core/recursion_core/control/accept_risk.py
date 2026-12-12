@@ -536,17 +536,53 @@ class Policy:
     notes: tuple = ()
 
 
-def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platform: str | None = None) -> Policy:
+def _expand_windows_policy_path(template: str, environ=None) -> str | None:
+    """Expand ``%ProgramData%`` in ``template``, or return None when ProgramData is unset."""
+    prefix = "%ProgramData%"
+    if not template.startswith(prefix):
+        return template
+    env = os.environ if environ is None else environ
+    base = next((value for key, value in env.items() if key.lower() == "programdata" and value), None)
+    if not base:
+        return None
+    return base.rstrip("\\/") + template[len(prefix):]
+
+
+def read_policy(
+    path: str | None = None,
+    *,
+    system_uid: int = SYSTEM_UID,
+    platform: str | None = None,
+    environ=None,
+) -> Policy:
     """The policy file's ``[accept_risk]`` table: the rows locked off and the longest bound in hours.
 
     The file is honoured only when it is a plain file owned by ``system_uid``, its folder too, and no other account
-    can write either; a link or any other file is ignored and the one note says why. No file is no policy."""
+    can write either; a link or any other file is ignored and the one note says why. On a system with no uid
+    (Windows), nothing is read: an absent file is no policy, and a file present at the path is ignored with one note
+    saying so. No file is no policy."""
+    target_platform = platform or sys.platform
     if path is None:
-        path = POLICY_PATHS.get(platform or sys.platform)
+        template = POLICY_PATHS.get(target_platform)
+        if template is None:
+            return Policy(None, False, frozenset(), None)
+        if target_platform == "win32":
+            expanded = _expand_windows_policy_path(template, environ)
+            if expanded is None:
+                return Policy(template, False, frozenset(), None)
+            path = expanded
+        else:
+            path = template
+    elif target_platform == "win32" and path.startswith("%ProgramData%"):
+        expanded = _expand_windows_policy_path(path, environ)
+        if expanded is None:
+            return Policy(path, False, frozenset(), None)
+        path = expanded
     none = Policy(path, False, frozenset(), None)
-    if path is None or not hasattr(os, "geteuid"):
-        return none
-    data, why = _read_owned(path, owner=system_uid, limit=settings.MAX_BYTES)
+    if not hasattr(os, "geteuid") or target_platform == "win32":
+        data, why = _read_owned(path, owner=-1, limit=settings.MAX_BYTES)
+    else:
+        data, why = _read_owned(path, owner=system_uid, limit=settings.MAX_BYTES)
     if data is None and why is None:
         return none
     if data is None and why.startswith(("it cannot be read", "it is too large", "it cannot be opened",

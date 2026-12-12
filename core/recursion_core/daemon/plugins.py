@@ -131,6 +131,26 @@ _UNREAD = object()
 OPERATOR_DEADLINE_S = 10.0
 OPERATOR_TURN_WAIT_S = 1.5
 OPERATOR_TIMED_OUT = 'unavailable: operator plugin timed out'
+# The o7.operator.v0 envelope of a read, as gui/client.py o7_command builds it: each field the command carries must be
+# one of these with its own value (a field left out is not added). The host channel checks no type of its own here.
+_O7_READ = {'api_version': 'o7.operator.v0', 'candidate_maturity': 'researched', 'arguments': {},
+            'confirmation': 'not_required'}
+_O7_TEXT = ('surface', 'command', 'request_id')
+
+
+def _o7_read_refused(command):
+    """The name of the first field of an O7 read command that is not its envelope's, or '' when none is."""
+    for key, value in command.items():
+        if key in _O7_TEXT:
+            if type(value) is not str or not value:
+                return key
+        elif key not in _O7_READ:
+            return key if type(key) is str else 'field_name'
+        elif type(value) is not type(_O7_READ[key]) or value != _O7_READ[key]:
+            return key
+    return ''
+
+
 # ADV2-7 (owner call Nov 11 2:20am PST): a load-time finding, not a refusal. It reads module names. For a
 # signed csl-plugin-manifest/1 package every listed file is checked before plugin code runs (the record's
 # ``verified``), but Python reads a file again when the plugin imports it, and whatever it imports runs under
@@ -1407,6 +1427,9 @@ class PluginHost:
                                   'nothing was sent'}
         if name not in READS:
             return 400, {'error': 'command_not_in_operator_contract'}
+        refused = _o7_read_refused(command)
+        if refused:  # refused before any plugin is looked up or called
+            return 400, {'error': f'operator_command_invalid: {refused}'}
         if self.health.poisoned:
             return 503, {'error': 'unavailable: core_poisoned_restart_required'}
         providers = [pid for pid in self._operators if 'read' in self.loader.permissions(pid)]

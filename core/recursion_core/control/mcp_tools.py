@@ -21,7 +21,8 @@ from __future__ import annotations
 
 import json
 
-from recursion_core.control.api import LIST_LIMIT_MAX, SUCCESS_CODES, ControlAPI
+from recursion_core.control.api import (LIST_LIMIT_MAX, REQUEST_INVALID, SUCCESS_CODES, ArgumentError, ControlAPI,
+                                       control_params)
 
 _RUN_ID = {"type": "object", "properties": {"run_id": {"type": "string", "minLength": 1}},
            "required": ["run_id"], "additionalProperties": False}
@@ -107,6 +108,11 @@ def call_tool(api: ControlAPI, name: str, arguments: dict | None) -> dict:
     if tool is None:
         return {"content": [{"type": "text", "text": json.dumps({"code": "method_unknown", "detail": name})}],
                 "isError": True}
-    result = api.call(tool["method"], arguments or {})
+    try:  # the advertised inputSchema is enforced here, before the API is called at all
+        arguments = control_params(tool["method"], arguments)
+    except ArgumentError as err:
+        result = {"code": REQUEST_INVALID, "detail": str(err)}
+    else:
+        result = api.call(tool["method"], arguments)
     return {"content": [{"type": "text", "text": json.dumps(result, sort_keys=True)}],
             "structuredContent": result, "isError": is_error(tool["method"], result)}

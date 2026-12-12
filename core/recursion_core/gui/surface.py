@@ -247,7 +247,7 @@ class Application:
 
     @staticmethod
     def _send(start_response, status: str, html: str) -> list[bytes]:
-        raw = html.encode("utf-8")
+        raw = html.encode("utf-8", errors="backslashreplace")
         start_response(status, [
             ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(raw))),
             ("Cache-Control", "no-store"), ("Content-Security-Policy", _CSP),

@@ -458,9 +458,14 @@ class HostUnit:
         """The host's refusal to start (``host_start_refused``) when it has sent one already, else None.
 
         Waits on nothing and keeps every frame it read for ``receive``."""
+        room = max(0, hc.frame_limit('host') + HEADER.size - (len(self._buffer) - self._cursor))
         try:
-            while chunk := self._sock.recv(1 << 16, socket.MSG_DONTWAIT):
+            while room:
+                chunk = self._sock.recv(min(1 << 16, room), socket.MSG_DONTWAIT)
+                if not chunk:
+                    break
                 self._buffer += chunk
+                room -= len(chunk)
         except OSError:
             pass
         view, at = self._buffer, self._cursor

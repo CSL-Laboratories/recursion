@@ -620,6 +620,7 @@ class Registry:
                 dest.close()
                 dest = None
                 self._checkpoint_and_drop_journals()
+                self._dir_durable = False
                 try:
                     self._publish(tmp)
                 except BaseException:
@@ -628,12 +629,7 @@ class Registry:
                 published = True
                 # Barrier: the rename is visible. Do not reopen, and do not
                 # return, until the directory entry is durable.
-                try:
-                    _sync_directory(self.directory)
-                except RegistryDurabilityError:
-                    self._dir_durable = False
-                    raise
-                self._dir_durable = True
+                self._require_dir_durable()
                 try:
                     self._reopen()
                 except sqlite3.Error as exc:

@@ -127,6 +127,14 @@ class _Output:
 
         if not rows:
             return []
+        if offset == 0 and rows > 0 and width == self._width and len(self._rows) == len(self.lines):
+            # Following the stream needs only the visible suffix of a counted history.
+            latest = wrap(self.partial, width) if self.partial else []
+            for line in reversed(self.lines):
+                if len(latest) >= rows:
+                    break
+                latest[:0] = wrap(line, width)[len(latest) - rows:]
+            return latest[-rows:]
         src, counts = self.source(), self.counts(width)
         top = sum(counts)  # the display rows kept; it walks down to each line's first row
         end = max(0, top - offset)
@@ -1239,7 +1247,8 @@ class TuiApp:
         elif rem:
             self._out_rows = rem - 1
             out = self._pane_output()
-            self.scroll = min(self.scroll, self._top_scroll())  # retention may have dropped the rows it was on
+            if self.scroll:
+                self.scroll = min(self.scroll, self._top_scroll())  # retention may have dropped the rows it was on
             pager = ""
             if self.focus == "output" or self.scroll:
                 pager = (f" [pager: {self.scroll} rows up, G follows]" if self.scroll else " [pager: following]")

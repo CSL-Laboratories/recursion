@@ -218,9 +218,13 @@ def _wire(value) -> str:
     return _dumps(value)
 
 
+# Only the options are shared. Each encode builds its own circular-reference markers.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+
 def _dumps(value) -> str:
     """The stored text of a value already checked as one: the one place the serialiser's arguments are set."""
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return _ENCODER.encode(value)
 
 
 def _timestamp(seconds: float) -> str:

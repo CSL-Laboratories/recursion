@@ -263,11 +263,12 @@ def _parse_files(value: object, artifact: str) -> tuple:
             raise Refused("manifest_files_conflict", "%s and %s differ only in case" % (folded[lowered], path))
         folded[lowered] = path
     for lowered, path in folded.items():
-        parts = lowered.split("/")
-        for depth in range(1, len(parts)):
-            parent = "/".join(parts[:depth])
+        end = lowered.find("/")
+        while end != -1:
+            parent = lowered[:end]
             if parent in folded:
                 raise Refused("manifest_files_conflict", "%s is a file and a folder of %s" % (folded[parent], path))
+            end = lowered.find("/", end + 1)
     if value.get(ENTRY_FILE) != artifact:
         raise Refused("manifest_files_entry", "%s must be listed with artifact_sha256" % ENTRY_FILE)
     return tuple(sorted(entries))

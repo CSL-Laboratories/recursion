@@ -131,13 +131,16 @@ def read_json_strict(text: object):
     return value
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
 def _check_value(value, depth: int) -> None:
     if depth > MAX_DEPTH:
         raise EffectRefused("too_deep")
     if value is None or type(value) is bool:
         return
     if type(value) is str:
-        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        if not value.isascii() and _SURROGATE.search(value):
             raise EffectRefused("lone_surrogate")
     elif type(value) is int:
         if not -MAX_INT <= value <= MAX_INT:

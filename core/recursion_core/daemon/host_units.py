@@ -419,7 +419,12 @@ class HostUnit:
         ``_COMPACT_BYTES`` and at least half of it, so memory stays bounded by what is still held."""
         begin = self._cursor + HEADER.size
         after = begin + length
-        body = bytes(self._buffer[begin:after])
+        if type(length) is int and length >= 65536 and type(self._buffer) is bytearray:
+            # Release the view before compacting the buffer.
+            with memoryview(self._buffer)[begin:after] as view:
+                body = bytes(view)
+        else:
+            body = bytes(self._buffer[begin:after])
         if after >= len(self._buffer):
             self._buffer = bytearray()
             after = 0

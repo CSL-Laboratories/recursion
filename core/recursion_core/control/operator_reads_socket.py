@@ -572,7 +572,9 @@ class OperatorReadsClient:
             except OSError:
                 pass  # the server may already have answered (busy, peer_refused); read what is there
             buf = bytearray()
-            while b"\n" not in buf:
+            scanned = 0
+            while buf.find(b"\n", scanned) < 0:
+                scanned = len(buf)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return _local(CONTROL_API_UNAVAILABLE, "unknown", "reply_timeout")

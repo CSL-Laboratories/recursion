@@ -44,7 +44,7 @@ _SUPERVISED_SLICE = 'app.slice'
 # Any other error reading cgroup.procs or /proc/<pid>/stat is unknown, not death.
 # lost_reboot: the run belongs to an earlier boot (boot_id changed). Its processes
 # cannot exist in this kernel, but nothing saw them end, so it is not "terminated".
-# Nothing is relaunched: workload restart after reboot needs a founder policy.
+# Nothing is relaunched: workload restart after reboot needs an operator policy.
 TERMINAL = frozenset({'terminated', 'lost_reboot'})
 SCHEMA_VERSION = 1
 # A delegated unit cgroup is shallow. Past either bound the walk is not a

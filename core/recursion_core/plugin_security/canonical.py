@@ -55,24 +55,76 @@ def check_value(value: object, depth: int = 0) -> None:
     raise Refused("noncanonical_value", type(value).__name__)
 
 
+def _snapshot(value: object, depth: int = 0) -> object:
+    """A private copy of ``value`` for the C encoder: no caller can reach its containers.
+
+    Refuses as ``check_value`` does. An accepted leaf one level down is checked in the loop and kept as
+    it is; anything else is passed down, so every refusal is ``check_value``'s own.
+    """
+    kind = type(value)
+    if depth > _MAX_DEPTH or (kind is not dict and kind is not list and kind is not tuple):
+        check_value(value, depth)
+        return value
+    leaf = depth < _MAX_DEPTH
+    if kind is dict:
+        out = value.copy()
+        for key, item in out.items():
+            if type(key) is not str or not key.isascii():
+                raise Refused("noncanonical_value", "key")
+            if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
+                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+                out[key] = _snapshot(item, depth + 1)
+        return out
+    return [item if leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
+                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))
+            else _snapshot(item, depth + 1)
+            for item in (value.copy() if kind is list else value)]
+
+
+def _check_private(value: object, depth: int = 0) -> None:
+    """``check_value`` for a value this module has just decoded and holds alone.
+
+    No caller can reach its containers, so they are walked in place, not copied. An accepted leaf one
+    level down is checked in the loop; anything else is passed down, so every refusal is ``check_value``'s.
+    """
+    kind = type(value)
+    if depth > _MAX_DEPTH or (kind is not dict and kind is not list):
+        check_value(value, depth)
+        return
+    leaf = depth < _MAX_DEPTH
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str or not key.isascii():
+                raise Refused("noncanonical_value", "key")
+            if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
+                              or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+                _check_private(item, depth + 1)
+        return
+    for item in value:
+        if not (leaf and (item is None or type(item) is bool or (type(item) is str and item.isascii())
+                          or (type(item) is int and -MAX_INT <= item <= MAX_INT))):
+            _check_private(item, depth + 1)
+
+
 def canonical(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
         check_value(value)
-        raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+        if type(value) not in (dict, list, tuple):
+            # An exact checked scalar cannot change while it is encoded.
+            return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                              allow_nan=False).encode("ascii")
+        # A caller can mutate its containers after check_value on a free-threaded build, and the C
+        # encoder must never walk a container another thread can change: encode a private copy. Then
+        # validate the captured bytes too, using a private decoded value; do not validate the caller's
+        # live object again or recurse through parse.
+        raw = json.dumps(_snapshot(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                          allow_nan=False).encode("ascii")
-        # A caller can mutate its containers after check_value on a free-threaded
-        # build. Validate the captured bytes too, using a private decoded value;
-        # do not validate the caller's live object again or recurse through parse.
         captured = json.loads(raw, object_pairs_hook=_no_duplicates, parse_float=_no_float,
                               parse_constant=_no_constant)
-        check_value(captured)
-        # JSON can stringify keys inserted by a racing caller. Sorting integer
-        # keys before encoding need not match sorting the resulting string keys.
-        encoded = json.dumps(captured, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-                             allow_nan=False).encode("ascii")
-        if encoded != raw:
-            raise Refused("noncanonical_value", "changed canonical form")
+        _check_private(captured)
+        # The copy has only exact string keys: the encoder cannot stringify racing numeric keys or
+        # change their order.
     except (TypeError, ValueError, RecursionError, RuntimeError):
         raise Refused("noncanonical_value", "changed or unencodable value") from None
     return raw
@@ -118,7 +170,7 @@ def _decoded_canonical(value: object) -> bytes:
     defence against a caller mutating them on a free-threaded build) has nothing to catch. Never call this with
     a value a caller passed in: use ``canonical``."""
     try:
-        check_value(value)
+        _check_private(value)
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                           allow_nan=False).encode("ascii")
     except (TypeError, ValueError, RecursionError, RuntimeError):

@@ -213,4 +213,10 @@ _QUOTA_WORDS = ("quota", "rate limit", "rate-limit", "usage limit", "limit reach
 
 
 def sounds_like_quota(text: object) -> bool:
+    if type(text) is str:
+        lower = text.lower()
+        for word in _QUOTA_WORDS:
+            if word in lower:
+                return True
+        return False
     return isinstance(text, str) and any(word in text.lower() for word in _QUOTA_WORDS)

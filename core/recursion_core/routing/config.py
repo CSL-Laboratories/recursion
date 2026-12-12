@@ -328,11 +328,20 @@ def load_config(raw: object, routes: object, keys: object) -> Config:
     if not isinstance(raw_rules, list):
         raise ConfigError("bad_config", "rules must be a list")
     rules = []
+    rule_ids: set[str] | None = set()
     for i, item in enumerate(raw_rules):
         rule = _rule(item, i)
-        if any(r.id == rule.id for r in rules):
+        if type(rule.id) is not str:
+            rule_ids = None
+        if rule_ids is None:
+            duplicate = any(r.id == rule.id for r in rules)
+        else:
+            duplicate = rule.id in rule_ids
+            rule_ids.add(rule.id)
+        if duplicate:
             raise ConfigError("duplicate_rule_id", rule.id)
         rules.append(rule)
+    del rule_ids
     for where, route in (("default", default), *((f"rule {r.id}", r.route) for r in rules)):
         if route.engine not in engine_login:
             raise ConfigError("engine_without_login", f"{where}: {route.engine}")

@@ -164,6 +164,7 @@ import hashlib
 import json
 import os
 import platform
+import signal
 import socket
 import stat
 import struct
@@ -359,6 +360,9 @@ _NR_MORE = {
     },
 }
 _AUDIT_ARCH = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7}
+# The call apply_wall's finally: makes to put the caller's signal mask back once the filter holds (rt_sigprocmask):
+# a list that does not let it through whole is refused before any change, or the mask would stay blocked.
+_SIGNAL_MASK_CALL = {"x86_64": 14, "aarch64": 135}
 _X32_SYSCALL_BIT = 0x40000000  # x86_64 only: the x32 calls share the arch value and are denied whole
 _PRIO_PROCESS, _IOPRIO_WHO_PROCESS = 0, 1   # the `which` that names one process, for CALLER_ONLY_PRIORITY_CALLS
 _O_TRUNC = 0o1000                           # the same value on x86_64 and aarch64
@@ -1412,6 +1416,17 @@ def _apply_landlock(libc, abi: int, opened: list[tuple[int, int]]) -> None:
         os.close(ruleset)
 
 
+# Uncatchable and synchronous-fault signals stay unmasked while apply_wall stands up the wall.
+_UNMASKED_SIGNAL_NAMES = ("SIGKILL", "SIGSTOP", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGILL", "SIGSYS")
+
+
+def _blockable_signals() -> set[int]:
+    """Every deliverable signal masked while ``apply_wall`` stands up the wall, leaving uncatchable and
+    synchronous-fault signals unmasked."""
+    unmasked = {getattr(signal, name) for name in _UNMASKED_SIGNAL_NAMES if hasattr(signal, name)}
+    return set(signal.valid_signals()) - unmasked
+
+
 def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_wait=SHARED_WAIT_DEFAULT, *, _canary_helper_pid: int | None = None) -> None:
     """Wall this process in: Landlock (read and map only ``read_only_paths``), then the one seccomp filter.
 
@@ -1450,49 +1465,76 @@ def apply_wall(read_only_paths, keep_descriptors=None, allow_list=None, shared_w
                           "a wall is applied once, and a process walled in part must load nothing",
                           step=_STATE["failed"] or "already_walled")
     paths = list(read_only_paths)  # the whole argument, read before the threads are counted
-    threads = _thread_count()
-    if threads != 1:
-        raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
-    children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
-    if children:
-        raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
-    abi = _landlock_abi(libc)
-    if abi < _MIN_LANDLOCK_ABI:
-        raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
-    allow = load_allow_list(allow_list)  # refused before any change
-    chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
-    built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
-    kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
-    for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
-        os.close(_open_through_no_link(entry))
-    _plant_held()
-    if kept is not None:
-        _step("close_descriptors", lambda: _close_all_but(kept))
-    _STATE["kept"] = kept
-    lists = _open_kernel_lists()  # for reading, before the wall; both are closed before this call returns
+    # Read the prior mask before try:, then install the block inside try:, so a Python signal handler raising
+    # from PyErr_CheckSignals inside SIG_BLOCK still runs finally: and leaves no signal blocked.
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
-        opened = _open_paths(paths)
+        signal.pthread_sigmask(signal.SIG_BLOCK, _blockable_signals())
+        threads = _thread_count()
+        if threads != 1:
+            raise WallRefused("wall_threads_running", WORDS["second_thread"].format(threads=threads))
+        children = _children(ignore_pid=_canary_helper_pid)  # one thread: nothing but this call could start one before the wall
+        if children:
+            raise WallRefused("wall_children_running", WORDS["child_process"].format(children=children))
+        abi = _landlock_abi(libc)
+        if abi < _MIN_LANDLOCK_ABI:
+            raise WallRefused("landlock_unavailable", _no_landlock_words(_LANDLOCK_ANSWER["errno"]))
+        allow = load_allow_list(allow_list)  # refused before any change
+        _mask_restore_or_refused(arch, allow)  # refused before any change: the finally: below must reach the kernel
+        chosen = _rows_with_choice(allow["rows"], shared_wait)  # refused before any change
+        built = _built_or_refused(arch, abi, allow, shared_wait)  # the whole program and its digest, before any change
+        kept = None if keep_descriptors is None else _kept(keep_descriptors)  # refused before any change
+        for entry in paths:  # a link in a path is refused before any change (and again where the path is opened)
+            os.close(_open_through_no_link(entry))
+        _plant_held()
+        if kept is not None:
+            _step("close_descriptors", lambda: _close_all_but(kept))
+        _STATE["kept"] = kept
+        lists = _open_kernel_lists()  # for reading, before the wall; both are closed before this call returns
         try:
-            _apply_landlock(libc, abi, opened)
+            opened = _open_paths(paths)
+            try:
+                _apply_landlock(libc, abi, opened)
+            finally:
+                for fd, _ in opened:
+                    os.close(fd)
+            _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait, built=built)
+            _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
+            _STATE["allow_list"]["rows"] = len(allow["rows"])
+            _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",
+                                        "shipped": allow["shipped"], "digest": allow["digest"], "rows": len(allow["rows"]),
+                                        "rows_not_shipped": list(allow["added"]), "rows_taken_out": list(allow["removed"])}
+            # the waits that are not private the list in force lets through: the record names each and what it can show
+            _STATE["shared_waits"] = sorted(operation for row in chosen if row["call"] == "futex"
+                                            for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
+            _alone("threads_after_filter", _threads_now)
+            # what the kernel's own lists say after the wall (None for a list that could not be read: never proven)
+            _STATE["seen_at_wall"] = _read_kernel_lists(lists)
         finally:
-            for fd, _ in opened:
-                os.close(fd)
-        _load_seccomp_filter(libc, arch, abi, allow["rows"], shared_wait, built=built)
-        _STATE["allow_list"] = {key: allow[key] for key in ("file", "shipped", "added", "removed")}
-        _STATE["allow_list"]["rows"] = len(allow["rows"])
-        _STATE["allow_in_force"] = {"source": "beside_the_wall" if allow_list is None else "given_by_path",
-                                    "shipped": allow["shipped"], "digest": allow["digest"], "rows": len(allow["rows"]),
-                                    "rows_not_shipped": list(allow["added"]), "rows_taken_out": list(allow["removed"])}
-        # the waits that are not private the list in force lets through: the record names each and what it can show
-        _STATE["shared_waits"] = sorted(operation for row in chosen if row["call"] == "futex"
-                                        for operation in row.get("operations", ()) if not operation & _FUTEX_PRIVATE_FLAG)
-        _alone("threads_after_filter", _threads_now)
-        # what the kernel's own lists say after the wall (None for a list that could not be read: never proven)
-        _STATE["seen_at_wall"] = _read_kernel_lists(lists)
+            for fd in lists.values():
+                if fd is not None:
+                    os.close(fd)
     finally:
-        for fd in lists.values():
-            if fd is not None:
-                os.close(fd)
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _mask_restore_or_refused(arch: str, allow: dict) -> None:
+    """``wall_allow_list_refused`` unless the list ``allow`` lets the signal mask call (``_SIGNAL_MASK_CALL``) through
+    whole on ``arch``, as ``_filter`` reads a row: a row of that number with no check of its own (or only the
+    truncation rule), the number neither refused by name nor checked in part. apply_wall puts the caller's mask back
+    after the filter holds; without that call the mask would stay blocked."""
+    number = _SIGNAL_MASK_CALL[arch]
+    numbers = dict(_NR[arch], **_NR_MORE[arch])
+    refused = {numbers[name] for name in DENIED_CALLS + DENIED_SIGNAL_CALLS + DENIED_IPC_CALLS if name in numbers}
+    refused |= {numbers[name] for name in DENIED_METADATA_CALLS if name in numbers}
+    checked = {numbers[name] for name in numbers if _required_check(name) not in (None, "landlock_truncate")}
+    row = next((row for row in allow["rows"] if row.get(arch) == number), None)
+    if row is not None and row.get("check") in (None, "landlock_truncate") and number not in refused | checked:
+        return
+    raise WallRefused("wall_allow_list_refused", WORDS["allow_list_refused"].format(
+        path=allow["file"], problem=f"it does not let rt_sigprocmask ({arch} call {number}) through whole, and the "
+                                    "sandbox needs that call to give this process its signal mask back once the "
+                                    "filter holds"))
 
 
 def _identity(number: int):

@@ -637,7 +637,7 @@ class ApprovalGate:
         approvals are found by their run, not by their log: one made through the approval queue with a session
         goes to that session's log, and an approval of another run in that session is not counted."""
         _, _, _, milliseconds, _ = _durable()
-        if type(run_id) is not str:
+        if type(run_id) is not str or not run_id.isascii():
             return None
 
         def work(tx):

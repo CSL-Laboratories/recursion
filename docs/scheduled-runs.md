@@ -99,12 +99,15 @@ which the script reads, for example with these lines at the end of the file:
 
 ```
 export PYTHONPATH="$HOME/.local/lib/recursion/core"
-export RECURSION_CONTROL="$HOME/.local/lib/recursion/venv/bin/python3.14t -X gil=0 -m recursion_core.control"
+export RECURSION_PYTHON="$HOME/.local/lib/recursion/venv/bin/python3.14t"
+export PYTHON_GIL=0
 ```
 
 With the documented install (`core/` copied to `~/.local/lib/recursion/core` and a bare
-venv with nothing installed), set `PYTHONPATH` in every case; add `RECURSION_CONTROL`
-only to name the interpreter. Without `PYTHONPATH`, the command fails with
+venv with nothing installed), set `PYTHONPATH` in every case; set `RECURSION_PYTHON`
+(and `PYTHON_GIL=0` for a free-threaded build) to name the interpreter, or set
+`RECURSION_CONTROL` to the path of a single control executable or wrapper script (no
+arguments inside the variable). Without `PYTHONPATH`, the command fails with
 `No module named 'recursion_core'` before it reaches the daemon.
 
 ## The script
@@ -137,10 +140,15 @@ if [ "$wait_s" -gt 0 ]; then
 fi
 while :; do
   rc=0
-  # RECURSION_CONTROL is left unquoted on purpose: it is a command and its arguments.
-  out=$(${RECURSION_CONTROL:-python3 -m recursion_core.control} start \
-    --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
-    --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+  if [ -n "${RECURSION_CONTROL:-}" ]; then
+    out=$("$RECURSION_CONTROL" start \
+      --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
+      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+  else
+    out=$("${RECURSION_PYTHON:-python3}" -m recursion_core.control start \
+      --tenant "$ROUTINE_TENANT" --engine "$ROUTINE_ENGINE" \
+      --prompt "$ROUTINE_PROMPT" --client-key "$name-$slot") || rc=$?
+  fi
   if [ "$rc" -ne 1 ]; then
     if [ -n "$out" ]; then printf '%s\n' "$out"; fi
     exit "$rc"
@@ -193,9 +201,10 @@ After=recursion-daemon.service
 
 [Service]
 Type=oneshot
-Environment=PYTHONPATH=%h/.local/lib/recursion/core
-Environment="RECURSION_CONTROL=%h/.local/lib/recursion/venv/bin/python3.14t -X gil=0 -m recursion_core.control"
-ExecStart=%h/.local/bin/recursion-run-routine nightly-review
+Environment="PYTHONPATH=%h/.local/lib/recursion/core"
+Environment="RECURSION_PYTHON=%h/.local/lib/recursion/venv/bin/python3.14t"
+Environment="PYTHON_GIL=0"
+ExecStart="%h/.local/bin/recursion-run-routine" nightly-review
 ```
 
 `recursion-routine-nightly-review.timer`:
@@ -251,7 +260,8 @@ This form is written from launchd's documented format and has not been run. At t
 commit the daemon and its control socket are Linux only, so on a Mac the command answers
 `control_api_unavailable` unless it reaches a daemon on a Linux machine by some route of
 your own. The form below is the scheduling half only. Set `PYTHONPATH` (and
-`RECURSION_CONTROL` only to name the interpreter) in the routine file, as described under
+`RECURSION_PYTHON` with `PYTHON_GIL=0` to name the interpreter, or `RECURSION_CONTROL`
+for a single control binary or wrapper) in the routine file, as described under
 the routine file above.
 
 `~/Library/LaunchAgents/recursion.routine.nightly-review.plist`:
@@ -289,7 +299,8 @@ carries the same key, so it makes one run.
 This form has not been run. The control socket needs POSIX; run natively on Windows the
 command answers `control_api_unavailable` with the detail `platform_unsupported`. So the
 task calls into a Linux distribution under WSL where the daemon runs and the script is
-installed. Set `PYTHONPATH` (and `RECURSION_CONTROL` only to name the interpreter) in the
+installed. Set `PYTHONPATH` (and `RECURSION_PYTHON` with `PYTHON_GIL=0` to name the
+interpreter, or `RECURSION_CONTROL` for a single control binary or wrapper) in the
 routine file, as described under the routine file above. Under WSL the daemon may not be
 running when the task fires (the
 distribution can be idle, and its user session may not be up); in that case the firing

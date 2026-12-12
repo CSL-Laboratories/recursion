@@ -294,5 +294,118 @@ class ScheduledRunsScriptTests(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["code"], "control_api_unavailable")
 
 
+class ScheduledRunsDocQuotingTests(unittest.TestCase):
+    def test_script_uses_quoted_executables_without_eval(self) -> None:
+        body = _extract_example_script()
+        self.assertNotRegex(body, r"(^|[^A-Za-z0-9_])eval([^A-Za-z0-9_]|$)")
+        self.assertIn('"$RECURSION_CONTROL" start', body)
+        self.assertIn('"${RECURSION_PYTHON:-python3}" -m recursion_core.control start', body)
+        self.assertNotRegex(body, r'(?<!")\$(\{)?RECURSION_(CONTROL|PYTHON)\b')
+
+    def test_doc_and_systemd_examples_separate_executable_from_flags(self) -> None:
+        text = _find_doc().read_text(encoding="utf-8")
+        self.assertIn('export PYTHONPATH="$HOME/.local/lib/recursion/core"', text)
+        self.assertIn('export RECURSION_PYTHON="$HOME/.local/lib/recursion/venv/bin/python3.14t"', text)
+        self.assertIn("export PYTHON_GIL=0", text)
+        self.assertIn('Environment="PYTHONPATH=%h/.local/lib/recursion/core"', text)
+        self.assertIn('Environment="RECURSION_PYTHON=%h/.local/lib/recursion/venv/bin/python3.14t"', text)
+        self.assertIn('Environment="PYTHON_GIL=0"', text)
+        self.assertIn('ExecStart="%h/.local/bin/recursion-run-routine" nightly-review', text)
+        self.assertNotIn("RECURSION_CONTROL=", text)
+
+
+@unittest.skipIf(_SH is None or os.name == "nt", "the example script needs POSIX sh (not Git's sh on Windows)")
+class ScheduledRunsSpacedPathTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.script = self.tmp / "recursion-run-routine"
+        self.script.write_text(_extract_example_script(), encoding="utf-8", newline="\n")
+        self.script.chmod(self.script.stat().st_mode | stat.S_IXUSR)
+        self.routines = self.tmp / "routines"
+        self.routines.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run_with_env_lines(self, extra_lines: list[str], responses: list[str]) -> tuple[subprocess.CompletedProcess[str], int, list[str], str]:
+        lines = [
+            "ROUTINE_TENANT=demo",
+            "ROUTINE_ENGINE=claude_code",
+            "ROUTINE_PROMPT='Review yesterday'",
+            "ROUTINE_SLOT=%Y%m%d",
+            "ROUTINE_WAIT=0",
+            *extra_lines,
+        ]
+        (self.routines / "nightly.env").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        count_file = self.tmp / "count"
+        args_file = self.tmp / "args"
+        gil_file = self.tmp / "gil"
+        responses_file = self.tmp / "responses"
+        responses_file.write_text("\n".join(responses) + "\n", encoding="utf-8", newline="\n")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.tmp),
+            "RECURSION_ROUTINES_DIR": str(self.routines),
+            "FAKE_COUNT": str(count_file),
+            "FAKE_ARGS": str(args_file),
+            "FAKE_GIL": str(gil_file),
+            "FAKE_RESPONSES": str(responses_file),
+        }
+        assert _SH is not None
+        proc = subprocess.run(
+            [_SH, str(self.script), "nightly"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        calls = int(count_file.read_text(encoding="utf-8").strip()) if count_file.exists() else 0
+        arg_lines = args_file.read_text(encoding="utf-8").splitlines() if args_file.exists() else []
+        gil_seen = gil_file.read_text(encoding="utf-8").strip() if gil_file.exists() else ""
+        return proc, calls, arg_lines, gil_seen
+
+    def test_spaced_and_glob_recursion_control_path_executes_without_splitting(self) -> None:
+        spaced_dir = self.tmp / "my dir [a]"
+        spaced_dir.mkdir()
+        (self.tmp / "my dir a").mkdir()  # decoy matching unquoted glob expansion
+        standin = spaced_dir / "fake-recursion-control"
+        standin.write_text(_STANDIN_SCRIPT, encoding="utf-8", newline="\n")
+        standin.chmod(standin.stat().st_mode | stat.S_IXUSR)
+        proc, calls, arg_lines, _ = self._run_with_env_lines(
+            [f'export RECURSION_CONTROL="{standin}"'],
+            ['0|{"code": "started", "run": {"run_id": "run-1"}, "duplicate": false}'],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, 1)
+        self.assertEqual(json.loads(proc.stdout)["code"], "started")
+        self.assertTrue(arg_lines and arg_lines[0].startswith("start --tenant demo --engine claude_code"))
+
+    def test_spaced_and_glob_recursion_python_path_executes_without_splitting(self) -> None:
+        spaced_dir = self.tmp / "my venv [1]"
+        spaced_dir.mkdir()
+        (self.tmp / "my venv 1").mkdir()  # decoy matching unquoted glob expansion
+        fake_py = spaced_dir / "fake-python3.14t"
+        fake_py.write_text(
+            _STANDIN_SCRIPT.replace(
+                'printf \'%s\\n\' "$*" >> "$FAKE_ARGS"\n',
+                'printf \'%s\\n\' "$*" >> "$FAKE_ARGS"\nprintf \'%s\\n\' "${PYTHON_GIL:-unset}" > "$FAKE_GIL"\n',
+            ),
+            encoding="utf-8",
+            newline="\n",
+        )
+        fake_py.chmod(fake_py.stat().st_mode | stat.S_IXUSR)
+        proc, calls, arg_lines, gil_seen = self._run_with_env_lines(
+            [f'export RECURSION_PYTHON="{fake_py}"', "export PYTHON_GIL=0"],
+            ['0|{"code": "started", "run": {"run_id": "run-2"}, "duplicate": false}'],
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(calls, 1)
+        self.assertEqual(json.loads(proc.stdout)["code"], "started")
+        self.assertTrue(arg_lines and arg_lines[0].startswith("-m recursion_core.control start --tenant demo"))
+        self.assertEqual(gil_seen, "0")
+
+
 if __name__ == "__main__":
     unittest.main()

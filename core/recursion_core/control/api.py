@@ -138,6 +138,8 @@ _FIELDS = {
 def _text(value) -> bool:
     if type(value) is not str or not value:
         return False
+    if value.isascii():
+        return True
     try:
         value.encode("utf-8")  # JSON can carry an unpaired surrogate
     except UnicodeEncodeError:

@@ -1051,10 +1051,9 @@ class PluginHost:
             known = self._refused_dirs.get(key)
             if known is None and key in self._judged:
                 return None
-        if known is None:
-            judged = {}
-            refusal = plugin_directory_verdict(path, absent_ok=absent_ok, judged=judged, within=self._holder(path))
-            with self._dirs_lock:
+            if known is None:
+                judged = {}
+                refusal = plugin_directory_verdict(path, absent_ok=absent_ok, judged=judged, within=self._holder(path))
                 if refusal is None:
                     self._judged.setdefault(key, judged.get('identity'))
                     self._ways.setdefault(key, judged.get('way'))

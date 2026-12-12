@@ -88,7 +88,7 @@ def parse_command(line: str) -> tuple[str, dict]:
     if ns.command in ("status", "stop"):
         return METHODS[ns.command], {"run_id": ns.run_id}
     params = {"tenant": ns.tenant, "engine": ns.engine, "prompt": ns.prompt}
-    if ns.client_key:
+    if ns.client_key is not None:
         params["client_key"] = ns.client_key
     return METHODS["start"], params
 

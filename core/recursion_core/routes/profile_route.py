@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol
+from recursion_core.routes.launch import OutputLimit
 from recursion_core.subscription_routes import ENGINES, SAFE_ENV, SubscriptionRouteRefused, guard_then_spawn
 
 # driver(process, request, deadline_at, events) -> contract result
@@ -73,6 +74,9 @@ class ProfileRouteAdapter(RouteAdapter):
         except _Protocol as err:
             process.fence("protocol_error")
             return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+        except OutputLimit as err:
+            # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
+            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
         except OSError as err:
             process.fence("io_error")
             return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")

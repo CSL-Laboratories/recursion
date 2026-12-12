@@ -121,6 +121,62 @@ class _RegistryError(Exception):
     pass
 
 
+class ArgumentError(ValueError):
+    """One refused argument of a built-in method: ``str(err)`` is the field's name, or ``arguments_invalid``."""
+
+
+ARGUMENTS_INVALID = "arguments_invalid"
+# method -> (required fields in the order the method checks them, optional fields in the same order)
+_FIELDS = {
+    "run.start": (("tenant", "engine", "prompt"), ("client_key",)),
+    "run.stop": (("run_id",), ()),
+    "run.status": (("run_id",), ()),
+    "run.list": ((), ("limit", "after")),
+}
+
+
+def _text(value) -> bool:
+    if type(value) is not str or not value:
+        return False
+    try:
+        value.encode("utf-8")  # JSON can carry an unpaired surrogate
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def control_params(method: str, params: Mapping | None) -> dict:
+    """A fresh ``dict`` of ``params`` for ``method`` once every field is checked, or ArgumentError naming the first
+    field refused, in the words the method gives when it checks that field itself (``tenant``, ``limit``, ...).
+
+    Nothing is coerced: the container is a mapping with text keys (never a list of pairs made into one), every name
+    is the method's own, and every value has its type. None is no arguments, and an optional field given as None is
+    the same as one left out. A method this table does not name is passed through as a copy, for it to answer."""
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
+        raise ArgumentError(ARGUMENTS_INVALID)
+    params = dict(params)
+    if method not in _FIELDS:
+        return params
+    required, optional = _FIELDS[method]
+    for name in required:
+        if not _text(params.get(name)):
+            raise ArgumentError(name)
+    for name in optional:
+        value = params.get(name)
+        if value is None:
+            continue
+        if name == "limit":
+            if type(value) is not int or not 1 <= value <= LIST_LIMIT_MAX:
+                raise ArgumentError(name)
+        elif not _text(value):
+            raise ArgumentError(name)
+    if not params.keys() <= set(required + optional):
+        raise ArgumentError(ARGUMENTS_INVALID)
+    return params
+
+
 def _new_run_id() -> str:
     return f"run-{uuid.uuid4().hex}"
 
@@ -151,8 +207,12 @@ class ControlAPI:
         self._failed: set[str] = set()  # starts that raised but whose start_failed write failed
 
     def call(self, method: str, params: Mapping | None = None) -> dict:
+        try:  # every argument is checked before anything acts on any of them
+            params = control_params(method, params)
+        except ArgumentError as err:
+            return {"code": REQUEST_INVALID, "detail": str(err)}
         try:
-            return self._call(method, dict(params or {}))
+            return self._call(method, params)
         except _RegistryError as err:  # every method answers with a typed code (red-team r2 finding 1)
             return {"code": REGISTRY_UNAVAILABLE, "detail": str(err)}
 

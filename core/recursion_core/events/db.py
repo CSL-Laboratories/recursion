@@ -270,6 +270,7 @@ def _envelope(event) -> dict:
     of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
     if not isinstance(event, dict):
         raise TypeError('an event is an object')
+    event = dict.copy(event)
     for key in ('seq', 'time'):
         if key in event:
             raise ValueError(f'assigned_by_the_store:{key}')

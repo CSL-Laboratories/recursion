@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 
 from recursion_core.plugin_security import canonical
 from recursion_core.plugin_security.signing import key_id
@@ -71,15 +72,64 @@ def write_plugin(directory, source=OPERATOR_SOURCE, *, key=None, manifest=None, 
     return manifest
 
 
+def _owner_only_folders(path):
+    """Make ``path`` and every missing folder above it owner-only. The mode is set on each folder as it is
+    made, not left to the process mask; a folder that is already there is left as it is."""
+    path = Path(path)
+    missing = []
+    while not os.path.lexists(path):
+        missing.append(path)
+        path = path.parent
+    for folder in reversed(missing):
+        folder.mkdir(mode=0o700)
+        os.chmod(folder, 0o700)
+
+
 def write_install(config_dir, *, trusted=None, grants=(), **extra):
-    """Write ``plugins/install.json`` under ``config_dir`` (``$XDG_CONFIG_HOME/recursion``)."""
+    """Write ``plugins/install.json`` under ``config_dir`` (``$XDG_CONFIG_HOME/recursion``).
+
+    Every folder it makes is owner-only whatever the process mask is, as the installer makes them.
+    """
     plugins = Path(config_dir) / 'plugins'
-    plugins.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _owner_only_folders(plugins)
     os.chmod(plugins, 0o700)
     path = plugins / 'install.json'
     path.write_text(json.dumps({'trusted_keys': dict(trusted or {}), 'grants': list(grants), **extra}))
     os.chmod(path, 0o600)
     return plugins
+
+
+def ensure_revocation_store(state_dir):
+    """Create the installer's revocation store when this test has not prepared one.
+
+    Once plugin install has published a generation the daemon refuses ``revocation_store_missing``;
+    before that it creates the file.
+    A directory the test already made unusable is left alone, so that test still
+    sees the daemon's own refusal. Returns the store path, or None when left alone.
+    """
+    from recursion_core.daemon.breaker import STORE_DIR
+    from recursion_core.daemon.plugins import REVOCATION_FILE
+    from recursion_core.plugin_security import create_revocation_store
+
+    directory = Path(state_dir) / STORE_DIR
+    path = directory / REVOCATION_FILE
+    try:
+        # A mode 000 folder raises on 3.12 while stating the file inside it.
+        # Leave that folder for the daemon's own refusal.
+        if path.is_symlink() or path.exists():
+            return str(path)
+        if directory.exists():
+            if directory.is_symlink() or not directory.is_dir():
+                return None
+            info = directory.stat()
+            if stat.S_IMODE(info.st_mode) & 0o077 or not os.access(directory, os.W_OK | os.X_OK):
+                return None
+    except OSError:
+        return None
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    os.chmod(directory, 0o700)
+    create_revocation_store(str(path))
+    return str(path)
 
 
 def grant_for(source, *, key=None, plugin_id='fixture.operator', permissions=('read', 'panel'), **extra):

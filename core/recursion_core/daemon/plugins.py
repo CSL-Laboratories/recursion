@@ -28,7 +28,11 @@ the root, owned by this user or by root and not group- or other-writable (``plug
                  "permissions": ["read", "panel"]}],
      "reserved": {"hosts": [], "credential_prefixes": []},
      "authority_anchor": "<64 hex installer public key>" or null,
-     "registry_labels": {"<sha256 of manifest.json bytes>": "verified" or "non_verified"}}
+     "registry_labels": {"<sha256 of manifest.json bytes>": "verified" or "non_verified"},
+     "pins": {"<plugin id>": {"signer_key_id": "ed25519:...", "version": "..."}}}
+
+``pins`` is the installer's: the key each plugin was installed signed by. The daemon takes an
+object there and does not read it; nothing here loads or refuses a plugin by its pin.
 
 ``registry_labels`` is the label the installer saw for that manifest. The key is the SHA-256 of
 the manifest file's bytes. A missing key, or a key that is not the manifest now installed, is
@@ -74,8 +78,7 @@ import weakref
 from recursion_core.gui.client import ACTIONS, READS
 from recursion_core.gui.panels import panel_registry
 from recursion_core.plugin_security import (ApprovalGate, Authority, CoreHealth, CoreService, GilProbe, Grant,
-                                            PluginLoader, Refused, ReservedEffects, TrustStore,
-                                            create_revocation_store)
+                                            PluginLoader, Refused, ReservedEffects, TrustStore)
 from recursion_core.plugin_security.limits import ARTIFACT, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES
 from recursion_core.plugin_security.manifest import GRANT_KEY_ID_RULES, PERMISSIONS_V1, SHOWN_VALUE_CHARS
 from recursion_core.plugin_security.manifest import parse_manifest
@@ -92,13 +95,14 @@ PLUGINS_DIR = 'plugins'                 # $XDG_CONFIG_HOME/recursion/plugins
 INSTALL_FILE = 'install.json'
 MANIFEST, SIGNATURE = 'manifest.json', 'manifest.sig'   # ARTIFACT: plugin_security/limits.py
 REVOCATION_FILE = 'revoked.sqlite3'     # <state dir>/plugin-security/
+GENERATIONS_DIR = 'plugin-generations'  # <config>/; written only by plugin install (install.py _first_install)
 LEDGER_FILE = 'ledger.sqlite3'          # installer-created; never created here
 MAX_INSTALL_BYTES = 1024 * 1024        # MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES: plugin_security/limits.py
 VERIFICATION_UNAVAILABLE = 'plugin_verification_unavailable'
 CRYPTOGRAPHY_MISSING = 'cryptography missing; install recipe in plugin_security/README.md'
 EFFECT_PERMISSIONS = {'order': 'order'}
 AUTHORITY_REQUIRED = frozenset({'order'})
-_INSTALL_KEYS = frozenset({'trusted_keys', 'grants', 'reserved', 'authority_anchor', 'registry_labels'})
+_INSTALL_KEYS = frozenset({'trusted_keys', 'grants', 'reserved', 'authority_anchor', 'registry_labels', 'pins'})
 _LABELS = frozenset({'verified', 'non_verified'})
 _SHA256 = re.compile(r'[0-9a-f]{64}')
 _GRANT_KEYS = frozenset({'plugin_id', 'artifact_sha256', 'signer_key_id', 'permissions', 'unsigned_order_acknowledged',
@@ -873,6 +877,8 @@ def read_install(directory, *, opened=_LOOK):
     anchor = data.get('authority_anchor')
     if not (anchor is None or isinstance(anchor, str)):
         raise PluginRefused('plugin_install_config_invalid', 'authority_anchor')
+    if not isinstance(data.get('pins', {}), dict):
+        raise PluginRefused('plugin_install_config_invalid', 'pins')
     return {'trusted_keys': keys, 'grants': grants,
             'reserved': ReservedEffects(frozenset(hosts), tuple(prefixes)), 'authority_anchor': anchor,
             'registry_labels': _registry_labels(data.get('registry_labels', {}))}
@@ -1077,21 +1083,24 @@ class PluginHost:
             os.lstat(path)
         except FileNotFoundError:
             if self._store_was_made(path):
-                # A store existed here: a new empty file would drop every key it had revoked, and those
-                # plugins would load. PermissionError is not this case: it refuses as revocation_store_invalid.
+                # A store existed here (a published generation or a store side file): a new empty file would
+                # drop every key it had revoked, and those plugins would load. PermissionError is not this
+                # case: it refuses as revocation_store_invalid.
                 log.error('revocation store %s is missing and a store existed; recursiond install creates it',
                           path)
                 raise Refused('revocation_store_missing') from None
-            # A profile with no store yet (install.json by hand, or none): made as before, but atomically
-            # (temporary name, exclusive link, folder fsync), so a kill mid-create leaves no empty store.
-            log.warning('revocation store %s was missing: created empty', path)
+            # No store or generation was ever made in this profile (install.json by hand, or none): made
+            # atomically (temporary name, exclusive link, folder fsync), so a kill mid-create leaves no empty store.
+            log.warning('revocation store %s was missing and plugin install never published here: created empty',
+                        path)
             stores.create_revocation_store(str(path))
         return str(path)
 
     def _store_was_made(self, path):
-        """True when the profile shows a store existed: a side file the store left beside its path.
+        """True when the profile shows a store existed: a published generation or a store side file.
         A look that fails counts as True, so a missing store is refused rather than made empty."""
-        for marker in (Path(str(path) + '-wal'), Path(str(path) + '-shm'), Path(str(path) + '-journal')):
+        for marker in (self._config.parent / GENERATIONS_DIR, Path(str(path) + '-wal'),
+                       Path(str(path) + '-shm'), Path(str(path) + '-journal')):
             try:
                 os.lstat(marker)
             except FileNotFoundError:

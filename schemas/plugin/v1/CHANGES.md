@@ -395,6 +395,10 @@ nothing that loads today. Every manifest draft 1 accepted is still accepted; a m
 reserved name was refused before and is refused now, under its own code. One good fixture (`h04`) and
 three bad ones (`b12`, `b13`, `b14`) hold it.
 
+## `install.v1.json` `1.0-draft.4`: the `pins` key (2026-11-18)
+
+The install file may carry `pins`, by plugin id the signing key id and version of a plugin installed signed (a closed object of both members); a release of a pinned plugin that is unsigned or fails its check is refused, and `plugin unpin` drops a pin; an omitted map is no pin and today's files are unchanged; one good fixture (`h06`) and one bad fixture (`b11`); the version stays `1.0-draft.4`, which a conformance test of this tree holds.
+
 ## `install.v1.json` is `1.0-draft.4` (2026-11-17)
 
 The install file may carry `registry_labels`: a map from the SHA-256 of one installed manifest's bytes

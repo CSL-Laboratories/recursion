@@ -224,7 +224,7 @@ class _Rpc:
     def until_turn_completed(self, rid: str) -> dict:
         while True:
             msg = self._next()
-            if msg.get("method") == "turn/completed":
+            if "id" not in msg and msg.get("method") == "turn/completed":
                 self.end_usage()
                 params = msg.get("params")
                 turn = params.get("turn") if isinstance(params, dict) else None
@@ -272,8 +272,14 @@ def _exhausted(snapshot: object, source: str, events: list, translate) -> dict |
     hit = [w for w in windows.values() if isinstance(w.get("usedPercent"), (int, float)) and w["usedPercent"] >= 100]
     if not hit:
         return None
-    resets = [w["resetsAt"] for w in hit
-              if type(w.get("resetsAt")) in (int, float) and math.isfinite(w["resetsAt"])]
+    resets = []
+    for window in hit:
+        epoch = window.get("resetsAt")
+        try:
+            if type(epoch) in (int, float) and math.isfinite(epoch):
+                resets.append(epoch)
+        except OverflowError:
+            continue
     reset_at = translate(max(resets)) if resets else None
     if isinstance(limit_id, str) and limit_id and limit_id != DEFAULT_LIMIT_ID:
         return c.limit_signal("model", source, model=limit_id, reset_at=reset_at)

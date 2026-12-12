@@ -1077,7 +1077,11 @@ class UnixControlClient:
                 refusal = _transport_refusal(response)
                 if refusal is not None:
                     raise refusal
-                if "id" in message and response.get("id") != message["id"]:
+                if "id" in message and (
+                    "id" not in response
+                    or isinstance(response["id"], bool) != isinstance(message["id"], bool)
+                    or response["id"] != message["id"]
+                ):
                     raise FrameError("reply_id_mismatch")
             except BaseException:
                 self._sock = None

@@ -12,6 +12,7 @@ a line or a field at each of those, so nothing here decodes the table.
 
 from __future__ import annotations
 
+import io
 import re
 from typing import Iterator, NamedTuple
 
@@ -43,8 +44,10 @@ def mount_lines(raw: bytes) -> Iterator[MountLine]:
     id parent major:minor root mount-point options [optional fields] - type source options
     """
 
-    for line in raw.split(b"\n"):
-        fields = line.split(b" ")
+    # Stream immutable input. Keep split's snapshot and field types for other inputs.
+    lines = io.BytesIO(raw) if type(raw) is bytes else raw.split(b"\n")
+    for line in lines:
+        fields = line.rstrip(b"\n").split(b" ")
         try:
             separator = fields.index(b"-", 6)
         except ValueError:

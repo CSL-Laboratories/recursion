@@ -128,9 +128,14 @@ def render_unit(exec_args: tuple[str, ...], state_home: str | None = None) -> st
     return text
 
 
+_NEEDS_ESCAPE = re.compile(r'[\x00-\x1f"\\%\x7f]')
+
+
 def _systemd_escaped(value: str) -> str:
     """``value`` for a double-quoted ``Environment=`` word: what ``_words`` and systemd read back as it."""
 
+    if type(value) is str and not _NEEDS_ESCAPE.search(value):
+        return value
     out = []
     for char in value:
         if char in "\\\"":
@@ -315,6 +320,9 @@ def state_elsewhere(unit: bytes, home: str, state_home: str | None = None) -> st
             f"not under the chosen {expected}")
 
 
+_WORD_SYNTAX = re.compile(r"""["'\\\v\f\x1c-\x1f]""")
+
+
 def _words(value: str) -> list[str] | None:
     """``value`` split as systemd splits ``Environment=``, ``PassEnvironment=`` and ``UnsetEnvironment=``
     (``extract_first_word`` with ``EXTRACT_UNQUOTE`` and ``EXTRACT_CUNESCAPE``): words between blanks, quotes
@@ -324,6 +332,9 @@ def _words(value: str) -> list[str] | None:
     quote left open), or when a word holds what this check does not follow: a ``\\u`` noncharacter or surrogate, or
     bytes that do not form valid UTF-8. ``_kept_words`` then tells which."""
 
+    # On ASCII, exclude quotes, escapes and the extra blanks recognized by split().
+    if type(value) is str and value.isascii() and not _WORD_SYNTAX.search(value):
+        return value.split()
     words: list[str] = []
     word: list[str] = []
     quote = ""

@@ -300,9 +300,8 @@ def open_state_dir(api: object | None = None) -> tuple[str, object]:
     try:
         _folder(real, handle)
         for name in names[:-1]:
-            child = real.open_dir(handle, name)
-            real.release_handle(handle)
-            handle = child
+            parent, handle = handle, real.open_dir(handle, name)
+            real.release_handle(parent)
             if handle is None:
                 raise Win32Refused("localappdata_missing")
             _folder(real, handle)

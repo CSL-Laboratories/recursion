@@ -5,7 +5,7 @@ by path. Before this module, each was opened with ``os.path.isfile`` and ``sqlit
 symlink was followed, another user's file or a group-writable one was read as ours, a link planted
 at ``<store>-wal`` redirected the write-ahead log, and ``sqlite3.connect`` creates an empty
 database when the file is gone (review R4, finding 2). Decision D4: "a revocation store that goes
-missing after first install fails closed". Lucas, Nov 11: "Agreed, installer creates both" (the
+missing after first install fails closed". The owner, 2026-11-11: "Agreed, installer creates both" (the
 ledger and the breaker store); the revocation store is created the same way.
 
 FROZEN INTERFACE (lane INSTALL slice 1, Nov 14, 2026). Other lanes call these and nothing else here;

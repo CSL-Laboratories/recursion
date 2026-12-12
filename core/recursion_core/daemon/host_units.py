@@ -589,15 +589,14 @@ class PluginHostUnits:
             running = self._units.pop(plugin_id, None)
             starting = self._starting.get(plugin_id)
             self._waiting_starts[plugin_id] = self._waiting_starts.get(plugin_id, 0) + 1
-        try:
-            for host in (running, starting):
-                if host is not None:
-                    self._replace(host, now=True)  # before this start waits for the turn: proven here, at once
-        except BaseException:
-            self._took_turn(plugin_id)
-            raise
-        with self._holding(turn):
-            self._took_turn(plugin_id)
+        with contextlib.ExitStack() as stack:
+            try:
+                for host in (running, starting):
+                    if host is not None:
+                        self._replace(host, now=True)
+                stack.enter_context(self._holding(turn))
+            finally:
+                self._took_turn(plugin_id)
             if running is not None:
                 self._discard(running)  # this start holds the plugin's turn now: nothing else reads that channel
             with self._lock:

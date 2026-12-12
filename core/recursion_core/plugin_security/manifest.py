@@ -7,20 +7,20 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
 * Two forms are read. ``csl-plugin-manifest/1`` (SPINE's draft schema
   ``schemas/plugin/v1/manifest.v1.json``) adds ``runtime``, ``interface`` and ``files``:
   every file of the package with its SHA-256, so the signed bytes name the whole package.
-  ``csl-plugin-manifest/vNext`` names ``plugin.py`` only; Lucas's rule (Nov 11, 2026) is
+  ``csl-plugin-manifest/vNext`` names ``plugin.py`` only; the owner's rule (2026-11-11) is
   that such a signature is not enough for non-paper authority. Parsing ``files`` does not
   verify the package. A signed load from a package folder does (``loader._verify_package``):
   every listed file present, its SHA-256 the manifest's, it and its folders the operator's
   alone, and nothing unlisted in the folder, before any plugin code runs. The loader runs
   only ``plugin.py``; the plugin imports its other files itself, after that check.
 * Grants are bound to the developer key they were given for (review R4, finding 6, under
-  Lucas's D0, Nov 12, 2026): a grant naming another developer key grants nothing, and so
+  owner decision D0, 2026-11-12): a grant naming another developer key grants nothing, and so
   does a manual grant that names none, in either form (grant again). The loader refuses
   a permission-requesting plugin with an unbound manual grant before its code runs.
 * Installer configuration is refused unless it is in normal form: a reserved host is a
   lower-case host name with no port, no trailing dot and no IP address; a reserved
   credential prefix is lower case. A declared destination's port is 1 to 65535, and a
-  manifest may not name a raw IP address (Lucas's decision B44, Nov 14, 2026).
+  manifest may not name a raw IP address (owner decision B44, 2026-11-14).
 * "Signed" means signed by a key on *this install's* trusted list. A signature by any
   other key, a revoked key, or a malformed signature loads as unsigned; it does not
   refuse the plugin. Verified (the registry's mark) is a label, never a gate.
@@ -71,7 +71,7 @@ __all__ = [
 ]
 
 # The form whose signature covers plugin.py only. Still read; not enough for non-paper
-# authority (Lucas, Nov 11, 2026: sign the whole package first).
+# authority (the owner, 2026-11-11: sign the whole package first).
 MANIFEST_SCHEMA = "csl-plugin-manifest/vNext"
 # The form that names every file of the package (SPINE's manifest.v1.json, a draft).
 MANIFEST_SCHEMA_V1 = "csl-plugin-manifest/1"
@@ -80,8 +80,9 @@ MANIFEST_SCHEMA_V1 = "csl-plugin-manifest/1"
 # seven. install.json may name PERMISSIONS_V1 (daemon/plugins.py, read_install).
 PERMISSIONS = ("read", "propose", "panel", "network", "credential", "process", "order")
 # Version 1 only appends: an existing name never changes its place, so the signed bytes
-# for an existing set never change. The five new names and their order are PROVISIONAL
-# until Lucas answers DEC F12 (schemas/plugin/v1/README.md); a vNext manifest refuses them.
+# for an existing set never change. The five v1 permission names and their order are
+# PROVISIONAL (recommended, not decided; pending owner decision on DEC F12, see
+# schemas/plugin/v1/README.md); a vNext manifest refuses them.
 PERMISSIONS_V1 = PERMISSIONS + ("surface", "command", "subscribe", "tool", "run")
 # Runtimes, only ever appended to: a later runtime is a new name, under unchanged plugins.
 # python-sandboxed/1 names Python run by a host of its own outside the daemon; that host is not in this
@@ -125,8 +126,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 # - a label is 1 to 63 characters (the vNext pattern, and SPINE's draft copy, allowed 64);
 # - the last label begins with a letter. That refuses a raw IP address in every spelling a
 #   resolver reads as IPv4 ("10.0.0.1", "127.1", "0x7f.1", "0177.0.0.1", "2130706433"): each ends
-#   in a part that begins with a digit, and no top-level domain does (RFC 3696, section 2). Lucas's
-#   decision B44, Nov 14, 2026: a plugin's manifest may not name a raw IP address. IPv6 never
+#   in a part that begins with a digit, and no top-level domain does (RFC 3696, section 2). Owner
+#   decision B44, 2026-11-14: a plugin's manifest may not name a raw IP address. IPv6 never
 #   matches (no ':' inside a host, no '[');
 # - a host name is at most 253 characters (the lookahead);
 # - a port is 1 to 65535, with no sign and no leading zero.
@@ -213,7 +214,7 @@ class Manifest:
 
 def host_in_normal_form(host: object) -> bool:
     """True for a lower-case host name of two or more labels whose last label begins with a
-    letter: no port, no trailing dot, no IP address (Lucas's decision B44)."""
+    letter: no port, no trailing dot, no IP address (owner decision B44)."""
     return type(host) is str and _HOSTNAME.fullmatch(host) is not None
 
 
@@ -278,7 +279,7 @@ def parse_manifest(raw: bytes) -> Manifest:
 
     ``csl-plugin-manifest/1`` is told apart by its ``schema``; anything else is read as
     vNext. A vNext manifest is checked as before except for its declared destinations, which
-    now follow ``_HOST`` (D0 and Lucas's B44): a raw IP address, a port outside 1 to 65535 or
+    now follow ``_HOST`` (D0 and owner decision B44): a raw IP address, a port outside 1 to 65535 or
     with a leading zero, a label of 64 characters or more and a host of more than 253 are
     refused, as ``manifest_network_destinations``, where the earlier parser accepted them.
 

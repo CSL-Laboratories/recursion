@@ -136,6 +136,16 @@ class RegistryDurabilityError(OSError):
     """
 
 
+class RegistryWriteFailed(RegistryDurabilityError):
+    """wal mode (D45): the write was rolled back and the WAL truncated past it, so nothing of it was written. A
+    definite failure: the caller acts as on any refused write, and nothing was started or stopped for it."""
+
+
+class PublishOutcomeUnknown(RegistryDurabilityError):
+    """wal mode (D45): the write may or may not be durable. The registry is FAILED: every later read and write is
+    refused, ``on_failed`` has run, and the daemon exits 75 so that systemd's Restart=on-failure opens it again."""
+
+
 class UserLock:
     """A kernel lease, not a stale PID/token-file check. Never unlink the inode."""
     def __init__(self, runtime: Path):
@@ -296,6 +306,36 @@ _RUNS_TABLE = (
     'created REAL NOT NULL, updated REAL NOT NULL)')
 _CONTROL_TABLE = ('CREATE TABLE IF NOT EXISTS control_runs '
                   '(run_id TEXT PRIMARY KEY, record TEXT NOT NULL)')
+# D45: how the registry makes a write durable. copy_publish, the class default and the permanent fallback: a copy,
+# fsync and rename per write. wal (Linux, a local file system, an SQLite that passes #718's WAL-reset rule): one
+# BEGIN IMMEDIATE ... COMMIT in place under synchronous=FULL, so a write costs the same at 10 runs and at 100,000.
+REGISTRY_MODES = ('copy_publish', 'wal')
+EX_TEMPFAIL = 75                      # the daemon's exit status once the registry is FAILED; systemd restarts it
+CHECKPOINT_RETRY_S = 1.0              # how long a wal_checkpoint(TRUNCATE) after a rollback waits out a busy reader
+WAL_AUTOCHECKPOINT_PAGES = 1000       # SQLite's own default, set and read back: one writer, so it is deterministic
+JOURNAL_SIZE_LIMIT = 4 * 1024 * 1024  # what a WAL is cut back to after a checkpoint
+_SQLITE_IOERR, _SQLITE_FULL = 10, 13  # primary result codes (sqlite_errorcode & 0xFF)
+_CONTROL_UPSERT = ('INSERT INTO control_runs (run_id, record) VALUES (?, ?) '
+                   'ON CONFLICT(run_id) DO UPDATE SET record = excluded.record')
+_REGISTRY_META = 'CREATE TABLE IF NOT EXISTS registry_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)'
+_COMMIT_SEQ = "UPDATE registry_meta SET value = value + 1 WHERE key = 'commit_seq'"
+# The registry's rules in the file itself: wal mode installs them, copy_publish keeps them as it copies the file, and
+# an older daemon never fires one. A shipped trigger is never edited (a changed rule ships under a new name), so a
+# trigger of a known name with other SQL is tampering or damage, and is refused.
+_REGISTRY_TRIGGERS = (
+    ('runs_no_delete', "CREATE TRIGGER runs_no_delete BEFORE DELETE ON runs "
+                       "BEGIN SELECT RAISE(ABORT, 'registry_append_only'); END"),
+    ('control_runs_no_delete', "CREATE TRIGGER control_runs_no_delete BEFORE DELETE ON control_runs "
+                               "BEGIN SELECT RAISE(ABORT, 'registry_append_only'); END"),
+    ('runs_stop_monotone', "CREATE TRIGGER runs_stop_monotone BEFORE UPDATE OF stop ON runs "
+                           "WHEN OLD.stop = 1 AND NEW.stop != 1 BEGIN SELECT RAISE(ABORT, 'stop_intent_monotone'); END"),
+    ('runs_terminal_sticky', "CREATE TRIGGER runs_terminal_sticky BEFORE UPDATE OF state ON runs "
+                             "WHEN OLD.state IN ('terminated', 'lost_reboot') AND NEW.state IS NOT OLD.state "
+                             "BEGIN SELECT RAISE(ABORT, 'terminal_sticky'); END"),
+    ('runs_stop_never_running', "CREATE TRIGGER runs_stop_never_running BEFORE UPDATE ON runs "
+                                "WHEN NEW.stop = 1 AND NEW.state = 'running' "
+                                "BEGIN SELECT RAISE(ABORT, 'stop_never_running'); END"),
+)
 
 
 class Registry:
@@ -311,8 +351,10 @@ class Registry:
     new file cannot be reopened, later calls raise RegistryIntegrityError until
     an open succeeds.
     """
-    def __init__(self, directory: Path):
+    def __init__(self, directory: Path, *, mode: str = 'copy_publish'):
         require_posix()
+        if mode not in REGISTRY_MODES:
+            raise ValueError(f'registry_mode: {mode!r} is not one of {", ".join(REGISTRY_MODES)}')
         directory = Path(directory)
         _require_private_dir(directory)
         self.directory = directory
@@ -322,6 +364,14 @@ class Registry:
         self.db = None
         self._open_error = None
         self._dir_durable = False
+        self.mode = mode
+        self.on_failed = None          # set by the composition: run once when the registry goes FAILED (D45)
+        self._failed = None
+        self._lock_fd = None           # wal mode: the sidecar flock, held from open to close
+        self._wal_tail_dirty = False   # wal mode: a TRUNCATE after a rollback did not finish; retried at the next write
+        if mode == 'wal':
+            self._open_wal()
+            return
         self._sweep_stale_temps()
         try:
             self.path.lstat()
@@ -338,6 +388,208 @@ class Registry:
         except sqlite3.Error as exc:
             raise RegistryIntegrityError('registry is not open') from exc
         self._seal_files()
+
+    # -- wal mode (D45) ------------------------------------------------------------------------------------------
+    def _open_wal(self):
+        """Open the live file in place. Linux only (macOS fsync does not flush the drive, and the launcher refuses it);
+        an SQLite that #718's WAL-reset rule passes; one writer process (the sidecar flock). Every check that can refuse
+        runs before the first change to a file, and a refusal leaves no lock and no connection behind."""
+        if not sys.platform.startswith('linux'):
+            raise PlatformUnsupported('registry_mode_unsupported: registry.durability=wal is Linux only; copy_publish '
+                                      'works here')
+        from recursion_core.events import db as events_db   # here, not at import: the daemon's load closure is unchanged
+        rule = getattr(events_db, 'sqlite_wal_refusal', None)   # #718's one WAL-reset rule (D49 Step 1)
+        refusal = 'the WAL-reset rule of #718 is not in this build' if rule is None else rule()
+        if refusal is not None:
+            raise PlatformUnsupported(f'store_sqlite_wal_bug: {refusal}')
+        fd = os.open(self.directory / 'runs.sqlite3.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        conn = None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise RegistryIntegrityError('store_sidecar: runs.sqlite3.lock is not a private file of this user')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise AlreadyRunning('store_in_use: another process holds the registry') from None
+            self._sweep_stale_temps()
+            self._check_sidecars()
+            try:
+                self.path.lstat()
+            except FileNotFoundError:
+                try:
+                    orphan = (self.directory / 'runs.sqlite3-wal').lstat().st_size
+                except FileNotFoundError:
+                    orphan = 0
+                if orphan:
+                    raise RegistryIntegrityError('registry_orphan_wal: a WAL with frames and no registry beside it')
+                self._publish_new()
+            self._assert_sound(self.path)
+            conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None, timeout=0)
+            self._wal_pragmas(conn)
+            if conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]:
+                raise RegistryIntegrityError('registry_checkpoint_failed')
+            self._install_invariants(conn)
+            _sync_directory(self.directory)
+            self._seal_files()
+            self.db, self._lock_fd, self._dir_durable = conn, fd, True
+            conn = fd = None
+        finally:
+            if conn is not None:
+                conn.close()
+            if fd is not None:
+                os.close(fd)
+
+    def _check_sidecars(self):
+        """Before SQLite opens anything: each runs.sqlite3-* entry is a regular file of this user, sealed to 0600 as
+        _seal_files does; a link, another kind of file or another user's file is refused."""
+        for entry in self.directory.iterdir():
+            if not entry.name.startswith('runs.sqlite3-'):
+                continue
+            info = entry.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise RegistryIntegrityError(f'store_sidecar: {entry.name} is not a regular file of this user')
+            os.chmod(entry, 0o600)
+
+    @staticmethod
+    def _wal_pragmas(conn):
+        """Set each wal-mode pragma and read it back, as the event store does. journal_mode=WAL is the first change to
+        the file; it turns a copy_publish file into a WAL one atomically. recursive_triggers=ON makes a REPLACE fire the
+        no-delete triggers, so the one writer never REPLACEs (control_put is an UPSERT here)."""
+        for pragma, value, expect in (('journal_mode', 'WAL', 'wal'), ('synchronous', 'FULL', 2),
+                                      ('recursive_triggers', 'ON', 1), ('foreign_keys', 'ON', 1),
+                                      ('trusted_schema', 'OFF', 0), ('cell_size_check', 'ON', 1),
+                                      ('busy_timeout', '0', 0),
+                                      ('wal_autocheckpoint', str(WAL_AUTOCHECKPOINT_PAGES), WAL_AUTOCHECKPOINT_PAGES),
+                                      ('journal_size_limit', str(JOURNAL_SIZE_LIMIT), JOURNAL_SIZE_LIMIT)):
+            conn.execute(f'PRAGMA {pragma}={value}').fetchall()
+            got = conn.execute(f'PRAGMA {pragma}').fetchone()[0]
+            if (got.lower() if isinstance(got, str) else got) != expect:
+                raise RegistryIntegrityError(f'registry_pragma: {pragma} is {got!r}, not {expect!r}')
+
+    @staticmethod
+    def _install_invariants(conn):
+        """One transaction, safe to run on every open: control_runs, registry_meta (epoch raised by one, commit_seq
+        seeded once) and the five triggers. A known trigger with other SQL, or a registry_meta of another shape, is
+        refused; tables and triggers of names this release does not know (a later release's) are left alone."""
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            conn.execute(_CONTROL_TABLE)
+            conn.execute(_REGISTRY_META)
+            shape = [row[1:4] + row[5:6] for row in conn.execute('PRAGMA table_info(registry_meta)')]
+            if shape != [('key', 'TEXT', 0, 1), ('value', 'INTEGER', 1, 0)]:
+                raise RegistryIntegrityError('registry_meta_changed')
+            conn.execute("INSERT INTO registry_meta (key, value) VALUES ('epoch', 1) "
+                         "ON CONFLICT(key) DO UPDATE SET value = value + 1")
+            conn.execute("INSERT INTO registry_meta (key, value) VALUES ('commit_seq', 0) ON CONFLICT(key) DO NOTHING")
+            held = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").fetchall())
+            for name, sql in _REGISTRY_TRIGGERS:
+                if name not in held:
+                    conn.execute(sql)
+                elif held[name] != sql:
+                    raise RegistryIntegrityError(f'registry_trigger_changed: {name}')
+            conn.execute('COMMIT')
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute('ROLLBACK')
+            raise
+
+    @contextmanager
+    def _write_in_place(self):
+        """One BEGIN IMMEDIATE ... COMMIT on the one writer connection, under REG: the caller's change, then commit_seq.
+        No copy, no rename and no integrity_check per write. A failed change is rolled back and the WAL truncated past
+        it (``_after_rollback``); a COMMIT that raises is ``_commit_failed``."""
+        with self.lock:
+            self._ensure_open()
+            db = self.db
+            if self._wal_tail_dirty and self._truncate_wal():
+                self._wal_tail_dirty = False
+            try:
+                db.execute('BEGIN IMMEDIATE')
+                yield db
+                if db.execute(_COMMIT_SEQ).rowcount != 1:
+                    raise RegistryIntegrityError('registry_meta_changed')
+            except BaseException as exc:
+                raised = self._after_rollback(exc)
+                if raised is exc:
+                    raise
+                raise raised from exc
+            try:
+                db.execute('COMMIT')
+            except sqlite3.Error as exc:
+                raise self._commit_failed(exc) from exc
+            except BaseException:
+                self._latch()                   # an interrupted COMMIT has an unknown outcome: FAILED, and it stays itself
+                raise
+
+    def _after_rollback(self, exc):
+        """ROLLBACK, then wal_checkpoint(TRUNCATE), so that no frame of the failed transaction outlives it: the
+        truncation is what makes a failure definite. Returns what the caller raises: ``exc``; RegistryWriteFailed (disk
+        full, WAL truncated); or PublishOutcomeUnknown with the latch set (an I/O error, a rollback that failed, or disk
+        full with no truncation)."""
+        code = getattr(exc, 'sqlite_errorcode', 0) & 0xFF if isinstance(exc, sqlite3.Error) else 0
+        try:
+            if self.db.in_transaction:
+                self.db.execute('ROLLBACK')
+        except sqlite3.Error:
+            return self._latch()
+        truncated = self._truncate_wal()
+        if code == _SQLITE_IOERR or (code == _SQLITE_FULL and not truncated):
+            return self._latch()
+        if code == _SQLITE_FULL:
+            return RegistryWriteFailed(errno.ENOSPC, 'registry_write_failed: the disk is full; nothing was written')
+        if not truncated:
+            self._wal_tail_dirty = True
+            log.warning('registry: the WAL was not truncated after a rollback; the next write tries again')
+        return exc
+
+    def _commit_failed(self, exc):
+        """COMMIT raised. Disk full, rolled back and the WAL truncated: nothing was written (RegistryWriteFailed).
+        Anything else may or may not be durable: the FAILED latch (PublishOutcomeUnknown)."""
+        if getattr(exc, 'sqlite_errorcode', 0) & 0xFF == _SQLITE_FULL:
+            try:
+                if self.db.in_transaction:
+                    self.db.execute('ROLLBACK')
+            except sqlite3.Error:
+                return self._latch()
+            if self._truncate_wal():
+                return RegistryWriteFailed(errno.ENOSPC, 'registry_write_failed: the disk is full; nothing was written')
+        return self._latch()
+
+    def _truncate_wal(self):
+        """wal_checkpoint(TRUNCATE) until it is not busy, for at most CHECKPOINT_RETRY_S; True once it ran whole."""
+        deadline = time.monotonic() + CHECKPOINT_RETRY_S
+        while True:
+            try:
+                busy = self.db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0]
+            except sqlite3.Error:
+                return False
+            if not busy:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
+
+    def _latch(self):
+        self.fail('registry_failed')
+        return PublishOutcomeUnknown(errno.EIO, 'publish_outcome_unknown: the registry is FAILED until the daemon '
+                                                'restarts')
+
+    def fail(self, reason='registry_failed'):
+        """The FAILED latch: every later read and write raises RegistryDurabilityError(reason), and ``on_failed`` runs
+        once (the composition then makes the daemon exit 75, and systemd's Restart=on-failure opens the registry again:
+        the only reload of memory from the file). wal mode calls it, and so does the control registry's poison."""
+        with self.lock:
+            if self._failed is not None:
+                return
+            self._failed = reason
+        log.error('registry FAILED (%s): every read and write is refused until the daemon restarts', reason)
+        callback = self.on_failed
+        if callback is not None:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - the latch holds whatever the callback does
+                log.exception('the registry FAILED callback raised')
 
     def _temp_path(self):
         return self.directory / f'.runs.sqlite3.tmp-{os.getpid()}-{threading.get_ident()}'
@@ -581,6 +833,15 @@ class Registry:
         Reopening the file without that fsync would let a sweep act on a Stop
         that is not crash-durable.
         """
+        if self._failed is not None:
+            raise RegistryDurabilityError(errno.EIO, f'{self._failed}: the registry refuses every read and write until '
+                                                     'the daemon restarts')
+        if self.mode == 'wal':
+            if self.closed:
+                raise RuntimeError('Registry closed')
+            if self.db is None:
+                raise RegistryIntegrityError('registry is not open')
+            return
         if self.closed:
             raise RuntimeError('Registry closed')
         if self.db is None:
@@ -593,6 +854,10 @@ class Registry:
     @contextmanager
     def _write(self):
         """Apply one change on a copy, then publish it with fsync and rename."""
+        if self.mode == 'wal':
+            with self._write_in_place() as db:
+                yield db
+            return
         with self.lock:
             self._ensure_open()
             self._require_dir_durable()
@@ -708,7 +973,10 @@ class Registry:
             raise ValueError('control record must be a JSON string')
         with self._write() as db:
             db.execute(_CONTROL_TABLE)
-            db.execute('INSERT OR REPLACE INTO control_runs VALUES (?, ?)', (run_id, document))
+            if self.mode == 'wal':
+                db.execute(_CONTROL_UPSERT, (run_id, document))   # a REPLACE would fire the no-delete trigger
+            else:
+                db.execute('INSERT OR REPLACE INTO control_runs VALUES (?, ?)', (run_id, document))
 
     def control_all(self):
         """Every stored control record as (run_id, JSON text). No table yet is no records."""
@@ -776,6 +1044,9 @@ class Registry:
                 if self.db is not None:
                     self.db.close()
                     self.db = None
+                if self._lock_fd is not None:   # wal mode: the sidecar flock goes with the writer
+                    os.close(self._lock_fd)
+                    self._lock_fd = None
 
 
 class UnitNotLoaded(subprocess.SubprocessError):

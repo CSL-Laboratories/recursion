@@ -473,6 +473,7 @@ class EventStore:
         self._probes: list = []
         self._declared: dict = {}                # lane -> its tables, declared in this process
         self._lane_tables: set = set()
+        self._indexed: set = set()               # lanes whose indexes were declared in this process
         self._open_count = 0
         self._commits = self._rollbacks = 0
         self._closed = False
@@ -891,6 +892,127 @@ class EventStore:
             raise CommitUnknown('commit_outcome_unknown') from exc
         return frozenset(added)
 
+    # -- indexes of the lanes (D46)
+
+    def register_indexes(self, lane: str, indexes: tuple) -> bool:
+        """Declare indexes on tables ``lane`` declared in this process: once per lane per process, at composition,
+        after ``register_tables``. Each index is ``(name, sql)``; ``name`` is ``<lane>__ix_<words>`` and ``sql`` is
+        exactly ``CREATE INDEX <name> ON <table> (<terms>)``, with an optional `` WHERE <terms>``, on a table this
+        lane declared (``_index_declaration``: never UNIQUE, never IF NOT EXISTS, never a schema name).
+
+        The missing ones are made in one transaction, each under its own authorizer (``_IndexRules``: this lane's
+        tables of ``main`` and nothing else), and then every declared index is checked with no authorizer set: in
+        sqlite_master on its table with its exact SQL, not unique, partial exactly when it has a WHERE, as many rows
+        through it as without it, and ``integrity_check`` of its table ``ok``. True when every declared index is in
+        place and checked. False, and nothing changed by this call, when a check fails; False too for a name whose
+        SQL differs from the declaration (left as it is: a shipped name's SQL never changes, a changed index ships
+        under a new name) or a name another object holds. The store opens and every query stays right in each case:
+        an index only changes how fast a query is. The lane's row of ``lane_tables`` is not read or written, so its
+        version stays what ``register_tables`` declared."""
+        declared = _index_declaration(lane, indexes)
+        if in_transaction():
+            raise StoreError('nested_transaction')
+        self._check_lock_order()
+        with self._lock:
+            with self._guard:
+                if self._closed:
+                    raise StoreError('store_closed')
+                if self._failed is not None:
+                    raise StoreError('store_failed')
+                tables = self._declared.get(lane)
+                if tables is None:
+                    raise StoreError('lane_not_declared')
+                if lane in self._indexed:
+                    raise StoreError('indexes_declared_once')
+            for name, table, _where, _sql in declared:
+                if table not in tables:
+                    raise StoreError(f'index_not_on_lane_table:{name}')
+            with self._guard:
+                self._indexed.add(lane)
+            _HELD.store = self
+            try:
+                return self._make_indexes(tables, declared)
+            finally:
+                _HELD.store = None
+
+    def _make_indexes(self, tables: frozenset, declared: tuple) -> bool:
+        conn = self._conn
+        held = {name: (kind, table, sql) for name, kind, table, sql
+                in self._query('SELECT name, type, tbl_name, sql FROM sqlite_master')}
+        whole, missing, kept = True, [], []
+        for name, table, where, sql in declared:
+            found = held.get(name)
+            if found is None:
+                missing.append(name)
+                kept.append((name, table, where, sql))
+            elif found == ('index', table, sql):
+                kept.append((name, table, where, sql))
+            elif found[0] != 'index':
+                LOG.warning('index %s is not made: a %s holds the name (index_name_taken)', name, found[0])
+                whole = False
+            else:
+                LOG.warning('index %s is left as it is: its SQL is not this release\'s (index_mismatch)', name)
+                whole = False
+        rules = _IndexRules(tables, missing)
+        try:
+            self._statement('BEGIN IMMEDIATE')
+            for name, _table, _where, sql in declared:
+                if name in missing:
+                    conn.set_authorizer(rules)
+                    try:
+                        conn.execute(sql)
+                    finally:
+                        conn.set_authorizer(None)   # the checks below read with no authorizer set
+            if rules.made != set(missing):
+                raise StoreError('index_statement_made_nothing')
+            for name, table, where, sql in kept:
+                self._check_index(conn, name, table, where, sql, tables)
+            for table in sorted({item[1] for item in kept}):
+                if conn.execute(f'PRAGMA integrity_check({table})').fetchall() != [('ok',)]:
+                    raise StoreError(f'index_table_not_intact:{table}')
+        except Exception as exc:                 # noqa: BLE001 - rolled back: the store is as it was, and False
+            if _fatal(exc):
+                self._fail(exc)
+            self._rollback(counted=False)       # an index declaration is not a transaction of the counts
+            LOG.warning('indexes are not in place (index_unverified): %s', exc)
+            return False
+        except BaseException:
+            self._rollback(counted=False)
+            raise
+        try:
+            conn.execute('COMMIT')
+        except BaseException as exc:
+            self._fail(exc, 'commit_outcome_unknown')
+            with contextlib.suppress(Exception):
+                if conn.in_transaction:
+                    conn.execute('ROLLBACK')
+            if not isinstance(exc, Exception):
+                raise                           # an interruption stays itself; the store is failed all the same
+            raise CommitUnknown('commit_outcome_unknown') from exc
+        return whole
+
+    @staticmethod
+    def _check_index(conn, name: str, table: str, where, sql: str, tables=None) -> None:
+        """One declared index as it now stands; schema/pragma checks run with no authorizer set, and the WHERE count
+        parity queries run under a read-only authorizer restricted to ``tables`` (defaulting to ``{table}``)."""
+        found = conn.execute('SELECT type, tbl_name, sql FROM sqlite_master WHERE name = ?', (name,)).fetchall()
+        if found != [('index', table, sql)]:
+            raise StoreError(f'index_not_in_schema:{name}')
+        listed = {row[1]: row for row in conn.execute(f'PRAGMA index_list({table})').fetchall()}
+        row = listed.get(name)
+        if row is None or row[2] != 0 or row[3] != 'c' or row[4] != (0 if where is None else 1):
+            raise StoreError(f'index_shape:{name}')      # unique, made by a constraint, or partial otherwise
+        clause = '' if where is None else ' WHERE ' + where
+        read_rules = _IndexReadRules({table} if tables is None else tables)
+        conn.set_authorizer(read_rules)
+        try:
+            through = conn.execute(f'SELECT count(*) FROM {table} INDEXED BY {name}{clause}').fetchall()
+            plain = conn.execute(f'SELECT count(*) FROM {table} NOT INDEXED{clause}').fetchall()
+        finally:
+            conn.set_authorizer(None)
+        if through != plain:
+            raise StoreError(f'index_rows_differ:{name}')
+
     # -- closing
 
     def close(self) -> None:
@@ -952,6 +1074,145 @@ class _DeclarationRules:
         if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and first in self._SCHEMA:
             return sqlite3.SQLITE_OK                       # what a CREATE writes, and nothing a statement can name
         if action == sqlite3.SQLITE_READ and (first in self.created or first in self._SCHEMA):
+            return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+
+# One index statement register_indexes takes: CREATE INDEX <name> ON <table> (<terms>), with an optional WHERE.
+_INDEX_HEAD = re.compile(r'CREATE INDEX ([a-z][a-z0-9_]*) ON ([a-z][a-z0-9_]*) \(')
+
+
+def _split_index_sql(sql: str):
+    """Parse ``CREATE INDEX <name> ON <table> (<terms>)[ WHERE <where>]`` with balanced parentheses outside SQL
+    quoted/bracketed literals, refusing semicolons and SQL comments outside literals."""
+    head = _INDEX_HEAD.match(sql)
+    if head is None or ';' in sql:
+        return None
+
+    def skip_literal(text: str, pos: int):
+        ch, n = text[pos], len(text)
+        if ch == '[':
+            end = text.find(']', pos + 1)
+            return None if end < 0 else end + 1
+        pos += 1
+        while pos < n:
+            if text[pos] == ch:
+                if pos + 1 < n and text[pos + 1] == ch:
+                    pos += 2
+                    continue
+                return pos + 1
+            pos += 1
+        return None
+
+    i, n, depth, close_at = head.end(), len(sql), 1, -1
+    while i < n:
+        ch = sql[i]
+        if ch in ("'", '"', '`', '['):
+            nxt = skip_literal(sql, i)
+            if nxt is None:
+                return None
+            i = nxt
+            continue
+        if (ch == '-' and i + 1 < n and sql[i + 1] == '-') or (ch == '/' and i + 1 < n and sql[i + 1] == '*'):
+            return None
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                close_at = i
+                break
+        i += 1
+    if close_at <= head.end():
+        return None
+    tail = sql[close_at + 1:]
+    if not tail:
+        return (head.group(1), head.group(2), None)
+    if not tail.startswith(' WHERE ') or len(tail) == 7:
+        return None
+    where = tail[7:]
+    j, m = 0, len(where)
+    while j < m:
+        ch = where[j]
+        if ch in ("'", '"', '`', '['):
+            nxt = skip_literal(where, j)
+            if nxt is None:
+                return None
+            j = nxt
+            continue
+        if (ch == '-' and j + 1 < m and where[j + 1] == '-') or (ch == '/' and j + 1 < m and where[j + 1] == '*'):
+            return None
+        j += 1
+    return (head.group(1), head.group(2), where)
+
+
+class _IndexReadRules:
+    """Read-only authorizer for ``_check_index`` count parity queries: only SELECT, SQLITE_FUNCTION, and READ of the
+    lane's own tables in ``main`` (never ``sqlite_master``, ``event_log``, or another lane's tables)."""
+
+    def __init__(self, tables) -> None:
+        self.tables = frozenset(tables)
+
+    def __call__(self, action, first, second, database, source) -> int:
+        if action == sqlite3.SQLITE_READ and first in self.tables and database in ('main', None):
+            return sqlite3.SQLITE_OK
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+
+def _index_declaration(lane, indexes) -> tuple:
+    """``indexes`` read by the one grammar ``register_indexes`` takes: ``((name, table, where, sql), ...)``, with
+    ``where`` None for an index of every row. TypeError for anything else: a name that is not ``<lane>__ix_`` and 1 to
+    40 of a-z, 0-9 and _, or is given twice; a statement that is not exactly ``CREATE INDEX <name> ON <table>
+    (<terms>)`` with an optional `` WHERE <terms>`` (so never UNIQUE, IF NOT EXISTS, a schema name or a second
+    statement), its terms read by ``_split_index_sql``."""
+    if not isinstance(lane, str) or not _LANE.fullmatch(lane):
+        raise TypeError('a lane is named by lower-case letters, digits and _')
+    if not isinstance(indexes, tuple) or not indexes:
+        raise TypeError('indexes are a tuple of (name, sql) pairs')
+    named = re.compile(re.escape(lane) + r'__ix_[a-z0-9_]{1,40}')
+    out, seen = [], set()
+    for item in indexes:
+        if not (isinstance(item, tuple) and len(item) == 2 and all(isinstance(part, str) for part in item)):
+            raise TypeError('an index is a (name, sql) pair of texts')
+        name, sql = item
+        if not named.fullmatch(name) or name in seen:
+            raise TypeError(f'index_name:{name}')
+        found = _split_index_sql(sql)
+        if found is None or found[0] != name:
+            raise TypeError(f'index_statement:{name}')
+        seen.add(name)
+        out.append((name, found[1], found[2], sql))
+    return tuple(out)
+
+
+class _IndexRules:
+    """The SQLite authorizer of one ``register_indexes`` call: CREATE INDEX of a declared name, in ``main``, on a table
+    this lane declared, and what making that index reads and writes; everything else is refused, another lane's
+    tables, the helper's tables and every other database among it. Its decisions are tested one by one as well as
+    through SQLite, because SQLite does not ask about every object a statement touches."""
+
+    _SCHEMA = ('sqlite_master', 'sqlite_schema')
+
+    def __init__(self, tables, names) -> None:
+        self.tables, self.names = frozenset(tables), frozenset(names)
+        self.made: set = set()
+
+    def __call__(self, action, first, second, database, source) -> int:
+        if action == sqlite3.SQLITE_CREATE_INDEX:
+            if database != 'main' or first not in self.names or second not in self.tables:
+                return sqlite3.SQLITE_DENY
+            self.made.add(first)
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_REINDEX:              # what creating an index asks for, of that same index
+            return sqlite3.SQLITE_OK if database == 'main' and first in self.made else sqlite3.SQLITE_DENY
+        if action in (sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE) and first in self._SCHEMA and database == 'main':
+            return sqlite3.SQLITE_OK                       # what a CREATE writes
+        if action == sqlite3.SQLITE_READ and (first in self.tables or first in self._SCHEMA) \
+                and database in ('main', None):            # SQLite names no database for some reads it adds itself
             return sqlite3.SQLITE_OK
         if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
             return sqlite3.SQLITE_OK

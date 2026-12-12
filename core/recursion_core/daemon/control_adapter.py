@@ -697,11 +697,19 @@ class RouteStarter:
             raise
         if ctx.wait_started(self._start_timeout_s):
             return {'cgroup': ctx.cgroup}
-        result = ctx.result
+        with ctx.changed:
+            cgroup, result = ctx.cgroup, ctx.result
+        if cgroup is not None:
+            return {'cgroup': cgroup}
         if result is None:
             if not ctx.abandon():
-                return {'cgroup': ctx.cgroup}  # published as the wait ran out: the run started
-            raise self._refuse(run_id, 'launch_timeout', '')
+                with ctx.changed:
+                    cgroup = ctx.cgroup
+                return {'cgroup': cgroup}  # published as the wait ran out: the run started
+            with ctx.changed:
+                result = ctx.result
+            if result is None:
+                raise self._refuse(run_id, 'launch_timeout', '')
         raise self._refuse(run_id, str(result.get('code') or 'engine_exited'), str(result.get('detail') or ''))
 
     def _refuse(self, run_id, code, detail):

@@ -137,20 +137,22 @@ def wait_for_socket(path: str, bound_s: float) -> bool:
 
     import socket
 
-    deadline = time.monotonic() + (bound_s if bound_s > 0 else 0.0)
-    while True:
-        if _try_connect(socket, path):
-            return True
+    if not 0 < bound_s < float("inf"):
+        return False
+    deadline = time.monotonic() + bound_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        if _try_connect(socket, path, min(0.2, remaining)):
+            return time.monotonic() < deadline
         remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(0.05, remaining))
+        if remaining > 0:
+            time.sleep(min(0.05, remaining))
+    return False
 
 
-def _try_connect(socket_module, path: str) -> bool:
+def _try_connect(socket_module, path: str, timeout: float = 0.2) -> bool:
     sock = socket_module.socket(socket_module.AF_UNIX, socket_module.SOCK_STREAM)
     try:
-        sock.settimeout(0.2)
+        sock.settimeout(timeout)
         sock.connect(path)
         return True
     except OSError:

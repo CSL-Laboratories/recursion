@@ -111,8 +111,6 @@ def run(probes=None, *, root=None) -> dict:
     that directory.
     """
 
-    if root is None:
-        return _collect(probes)
     token = _ROOT.set(root)
     try:
         return _collect(probes)
@@ -890,9 +888,9 @@ def _probe_plugins():
     except Refused as exc:
         shown = exc.code if not exc.detail else f"{exc.code}: {exc.detail}"
         return _refused_rows(names, f"refused: {shown}", _store_step(exc.code))
-    labels = install["registry_labels"]
-    loader = PluginLoader(trust, install["grants"], install["reserved"], CoreHealth())
     try:
+        labels = install["registry_labels"]
+        loader = PluginLoader(trust, install["grants"], install["reserved"], CoreHealth())
         rows = []
         for source in sources:
             try:
@@ -945,7 +943,7 @@ def _version(engine: str, binary: str):
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             return _body("unknown", f"{type(exc).__name__}: {exc}", None, engine)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)

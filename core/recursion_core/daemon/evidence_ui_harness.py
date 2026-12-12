@@ -246,6 +246,11 @@ UI_STAGE_CAPS = {
 # UI_STAGE_CAPS (passed to them as --stages) and leave a pillar's assertions out while its flag is False.
 CHECK_STAGES = {"U2.2": "RT4C_desktop_hardening", "U2.3": "RT7B_desktop_guards", "U2.10": "UI_3TIER_profiles",
                 "U4.5": "UI_A11Y_WCAG22", "U4.6": "UI_A11Y_WCAG22"}
+# A (check, platform) pair whose whole oracle needs a pillar on that platform only. The bridge starts the loopback
+# GUI on Linux only; on darwin it waits for the daemon there (CHECK4_darwin_daemon). While that flag is False the
+# pair is NOT_RUN pillar_absent, whatever the leg reported; once it is True, a GUI that still answers absent is a FAIL
+# pillar_declared_but_absent. win32 keeps its own NOT_APPLICABLE pin in UI_PLATFORM_CAPS.
+PLATFORM_STAGES = {(f"U1.{n}", "darwin"): "CHECK4_darwin_daemon" for n in range(1, 9)}
 
 PILLAR_ABSENT = "pillar_absent"
 PILLAR_DECLARED_BUT_ABSENT = "pillar_declared_but_absent"
@@ -296,7 +301,12 @@ def normalize(results, platform: str, stages: dict | None = None) -> list:
         if not CODE_RE.match(word):
             word = OK_WORD if verdict == "PASS" else UI_FAIL_CODES[check_id]
         pillar = CHECK_STAGES.get(check_id)
-        if verdict == "NOT_APPLICABLE":
+        platform_pillar = PLATFORM_STAGES.get((check_id, platform))
+        if platform_pillar is not None and not stages.get(platform_pillar):
+            checks.append(_word_check(check_id, engine, "NOT_RUN", ms, PILLAR_ABSENT))
+        elif platform_pillar is not None and (verdict == "NOT_APPLICABLE" or word == PILLAR_ABSENT):
+            checks.append(_word_check(check_id, engine, "FAIL", ms, PILLAR_DECLARED_BUT_ABSENT))
+        elif verdict == "NOT_APPLICABLE":
             if (check_id, platform) in UI_PLATFORM_CAPS:
                 checks.append(_word_check(check_id, engine, verdict, ms, UI_PLATFORM_CAPS[(check_id, platform)]))
             else:
@@ -370,7 +380,7 @@ def d48_allowed(url: str, ports) -> bool:
         return False
     return (parts.scheme == "http" and parts.hostname == "127.0.0.1" and parts.username is None
             and parts.password is None and port is not None and port in set(ports)
-            and parts.netloc == f"127.0.0.1:{port}")
+            and parts.netloc.split(":") == ["127.0.0.1", str(port)])
 
 
 def utc_stamp(when: float | None = None) -> str:
@@ -460,11 +470,25 @@ def outside_checkout(out: Path, root: Path = REPO_ROOT) -> bool:
     return out != root and root not in out.parents
 
 
-def run_pty_leg(out: Path, *, timeout_s: int = LEG_TIMEOUT_S) -> Path:
-    """Run the TUI leg's own test file as a child; it appends one line per check to the results file."""
-    results = out / "pty-results.jsonl"
+def fresh_results(path: Path) -> Path:
+    """A leg's results file, taken away before the leg starts. A reused ``--out`` then holds no line of an earlier
+    run, so a leg that crashes or times out now leaves its checks absent, never a PASS read back from before."""
+    path = Path(path)
+    path.unlink(missing_ok=True)
+    return path
+
+
+def run_pty_leg(out: Path, *, gate: str = "progress", timeout_s: int = LEG_TIMEOUT_S) -> Path:
+    """Run the TUI leg's own test file as a child; it appends one line per check to the results file. Under
+    ``--gate ga`` the child asserts its strict budgets too (``RECURSION_UI_PERF_BUDGET=1``: the Stop prompt p95 and
+    the repaint after a resize, PTY_RESIZE_MS); under ``progress`` they are measured only (UH-6)."""
+    results = fresh_results(out / "pty-results.jsonl")
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "core"))
     env[RESULTS_ENV] = str(results)
+    if gate == "ga":
+        env[PERF_ENV] = "1"
+    else:
+        env.pop(PERF_ENV, None)
     with open(out / "pty-steps.log", "wb") as log:
         try:
             subprocess.run([sys.executable, "-X", "utf8", "-B", "-m", "unittest", "-v", PTY_TESTS],
@@ -478,7 +502,7 @@ def run_pty_leg(out: Path, *, timeout_s: int = LEG_TIMEOUT_S) -> Path:
 def run_browser_leg(out: Path, browsers, *, screenshots: bool, gate: str, node: str | None = None,
                     timeout_s: int = LEG_TIMEOUT_S) -> tuple[Path, str | None]:
     """Run the Playwright leg; returns (results file, the reason it could not run or None)."""
-    results = out / "browser-results.jsonl"
+    results = fresh_results(out / "browser-results.jsonl")
     node = node or shutil.which("node")
     if node is None:
         return results, LEG_ABSENT["node"]
@@ -527,7 +551,7 @@ def main(argv=None) -> int:
     started = time.time()
     results, counters, latency = [], {}, {}
     if "pty" in legs:
-        found, _, measured = read_results(run_pty_leg(out))
+        found, _, measured = read_results(run_pty_leg(out, gate=args.gate))
         results += found
         latency.update(measured)
     if "browser" in legs:

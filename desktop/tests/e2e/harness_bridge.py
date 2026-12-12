@@ -12,7 +12,7 @@
   transport: routes, O7 answers and Stops answered here and counted. ``POST /harness/mode`` switches it between
   ``normal``, ``offline`` (every call is control_api_unavailable) and ``hostile`` (markup, a non-string sign-in and
   an 80-deep answer); ``GET /harness/state`` reads the counts. Off Linux the GUI is not started (U1.x are pinned
-  NOT_APPLICABLE on win32).
+  NOT_APPLICABLE on win32, and NOT_RUN pillar_absent on darwin until CHECK4_darwin_daemon).
 
 It prints one JSON line (the ports and the device token) and serves until stdin closes. Standard library only;
 not a test module (``ci_gate.py`` collects ``test_*.py`` only, and none stands in this folder).
@@ -61,10 +61,12 @@ def deep(levels: int, leaf):
 
 
 def live_page() -> bytes:
-    index = (UI / "index.html").read_text(encoding="utf-8")
-    if index.count(APP_TAG) != 1:
+    """The shipped index.html byte for byte, with its line ends as the checkout wrote them, plus one module."""
+    index = (UI / "index.html").read_bytes()
+    tag = APP_TAG.encode("ascii")
+    if index.count(tag) != 1:
         raise SystemExit("desktop/ui/index.html no longer loads js/app.js as one module script")
-    return index.replace(APP_TAG, APP_TAG + '\n<script type="module" src="__harness_live.js"></script>').encode()
+    return index.replace(tag, tag + b'\n<script type="module" src="__harness_live.js"></script>')
 
 
 class ScriptedControl:

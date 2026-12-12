@@ -5,7 +5,9 @@ It pins the receipt schema by digest, runs receipts and twelve mutants through t
 ``conformance/rules.py``, pins the NOT_APPLICABLE pairs (UH-2) and the pillar rules (UH-3), the verdict (UH-1), the
 latency gate (UH-6), the D48 address filter (UH-5), the folder rule (UI-11), the wheel and sdist exclusion of the
 module, and the two source rules: no POSIX-only module at module scope (UI-1) and no failure word written beside a
-``code`` key (UI-5). Standard library only.
+``code`` key (UI-5). It also pins that a run reads only what its own legs wrote (a reused ``--out``), that an absent
+GUI on darwin waits on its pillar, that ``--gate ga`` asks the PTY leg for its strict budgets, and that the live page
+is the shipped index.html byte for byte. Standard library only.
 """
 from __future__ import annotations
 
@@ -13,10 +15,16 @@ import ast
 import copy
 import fnmatch
 import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
 import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from recursion_core.daemon import evidence_ui_harness as h
 
@@ -163,7 +171,7 @@ class TheRulesOfAnHonestReceipt(unittest.TestCase):
         refused = ["https://127.0.0.1:40123/", "http://127.0.0.1:40125/", "http://localhost:40123/",
                    "ws://127.0.0.1:40123/", "data:text/html,x", "blob:http://127.0.0.1:40123/x",
                    "file:///etc/passwd", "http://user@127.0.0.1:40123/", "http://127.0.0.1/",
-                   "https://example.invalid/ping", "http://127.0.0.1:99999/"]
+                   "https://example.invalid/ping", "http://127.0.0.1:99999/", "http://127.0.0.1:040123/"]
         for url in allowed:
             with self.subTest(url=url):
                 self.assertTrue(h.d48_allowed(url, ports))
@@ -250,6 +258,118 @@ class TheModuleShipsNowhereAndKeepsItsSourceRules(unittest.TestCase):
         self.assertEqual(len(csp), 1)
         self.assertIn(csp[0], page.split(b"\n"))  # the shipped CSP, connect-src 'none' and all
         self.assertEqual(page.replace(b'\n<script type="module" src="__harness_live.js"></script>', b""), index)
+
+
+class EachRunReadsOnlyItsOwnLegs(unittest.TestCase):
+    """A reused --out, the GUI of a darwin run, the GA budgets of the PTY leg and a CRLF checkout."""
+
+    @staticmethod
+    def timed_out(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+
+    def test_a_stale_pass_in_a_reused_out_cannot_make_a_ga_receipt_green_when_the_leg_times_out(self):
+        stale = "".join(json.dumps({"id": check_id, "engine": engine, "verdict": "PASS", "ms": 1, "word": "ok"}) + "\n"
+                        for check_id, engine in h.PTY_ENGINE.items())
+        with tempfile.TemporaryDirectory() as outside:
+            out = Path(outside)
+            (out / "pty-results.jsonl").write_text(stale, encoding="utf-8")
+            with mock.patch.object(h.subprocess, "run", side_effect=self.timed_out):
+                code = h.main(["--out", outside, "--commit", COMMIT, "--legs", "pty", "--gate", "ga"])
+            written = json.loads((out / h.RECEIPT_NAME).read_text(encoding="ascii"))
+            self.assertFalse((out / "pty-results.jsonl").exists())
+        self.assertEqual(code, 1)
+        self.assertEqual(written["verdict"], "red")
+        self.assertEqual(written["totals"]["pass"], 0)
+        self.assertGreaterEqual(written["totals"]["not_run"], 1)
+
+    def test_the_browser_leg_starts_from_no_results_file_too(self):
+        with tempfile.TemporaryDirectory() as outside:
+            out = Path(outside)
+            (out / "browser-results.jsonl").write_text(
+                json.dumps({"id": "U2.1", "engine": "chromium", "verdict": "PASS", "ms": 1}) + "\n", encoding="utf-8")
+            with mock.patch.object(h.subprocess, "run", side_effect=self.timed_out):
+                path, absent = h.run_browser_leg(out, ["chromium"], screenshots=False, gate="ga", node="node")
+            self.assertIsNone(absent)
+            self.assertEqual(h.read_results(path), ([], {}, {}))
+
+    def test_the_ga_gate_asks_the_pty_leg_for_its_strict_budgets(self):
+        seen = []
+
+        def child(args, **kwargs):
+            seen.append(kwargs["env"].get(h.PERF_ENV))
+            return subprocess.CompletedProcess(args, 0)
+
+        with tempfile.TemporaryDirectory() as outside, mock.patch.dict(os.environ, {h.PERF_ENV: "1"}), \
+                mock.patch.object(h.subprocess, "run", side_effect=child):
+            h.run_pty_leg(Path(outside), gate="ga")
+            h.run_pty_leg(Path(outside), gate="progress")
+            h.main(["--out", outside, "--commit", COMMIT, "--legs", "pty", "--gate", "ga"])
+            h.main(["--out", outside, "--commit", COMMIT, "--legs", "pty", "--gate", "progress"])
+        self.assertEqual(seen, ["1", None, "1", None])
+        # The PTY leg holds its resize repaint to PTY_RESIZE_MS (and its Stop prompt p95) under that variable.
+        source = PTY_TEST.read_text(encoding="utf-8")
+        self.assertEqual(h.PERF_ENV, "RECURSION_UI_PERF_BUDGET")
+        self.assertIn('PERF = os.environ.get("RECURSION_UI_PERF_BUDGET") == "1"', source)
+        self.assertIn(f"PTY_RESIZE_MS = {h.PTY_RESIZE_MS}", source)
+        self.assertIn("self.assertLessEqual(max(took), PTY_RESIZE_MS, took)", source)
+
+    def test_an_absent_gui_on_darwin_waits_on_its_pillar_and_is_never_a_win32_pin(self):
+        source = (E2E / "check_e2e_gui.mjs").read_text(encoding="utf-8")
+        said = {platform: (verdict, word) for platform, verdict, word in re.findall(
+            r'if \(platform === "(\w+)"\) return \{ verdict: "(\w+)", word: "(\w+)" \};', source)}
+        said["linux"] = re.search(r'\n  return \{ verdict: "(\w+)", word: "(\w+)" \};\n\}', source).groups()
+        self.assertEqual(said, {"win32": ("NOT_APPLICABLE", "no_device_door_on_win32"),
+                                "darwin": ("NOT_RUN", h.PILLAR_ABSENT), "linux": ("FAIL", "gui_not_started")})
+        node = shutil.which("node")
+        if node:  # the same table, as node runs it
+            url = (E2E / "check_e2e_gui.mjs").as_uri()
+            script = (f'import {{ guiAbsent }} from "{url}";\n'
+                      'const out = {};\n'
+                      'for (const p of ["win32", "darwin", "linux"]) {\n'
+                      '  const a = guiAbsent(p);\n'
+                      '  out[p] = [a.verdict, a.word];\n'
+                      '}\n'
+                      'process.stdout.write(JSON.stringify(out));\n')
+            done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True,
+                                  timeout=60, check=True)
+            self.assertEqual({k: tuple(v) for k, v in json.loads(done.stdout).items()}, said)
+
+        def gui(platform, stages=None):
+            verdict, word = said[platform]
+            results = [{"id": check_id, "engine": "webkit", "verdict": verdict, "word": word, "ms": 0}
+                       for check_id in sorted(c for c in h.CHECK_SURFACE if c.startswith("U1."))]
+            return {(c["verdict"], c["code"]) for c in h.normalize(results, platform, stages)}
+
+        self.assertFalse(h.UI_STAGE_CAPS["CHECK4_darwin_daemon"])
+        self.assertEqual(gui("darwin"), {("NOT_RUN", h.PILLAR_ABSENT)})
+        self.assertEqual(gui("darwin", {"CHECK4_darwin_daemon": True}), {("FAIL", h.PILLAR_DECLARED_BUT_ABSENT)})
+        self.assertEqual(gui("win32"), {("NOT_APPLICABLE", "no_device_door_on_win32")})
+        self.assertEqual(gui("linux"), {("FAIL", "gui_overview_failed"), ("FAIL", "gui_auth_bypass"),
+                                        ("FAIL", "gui_o7_read_failed"), ("FAIL", "gui_action_failed"),
+                                        ("FAIL", "gui_stop_starved"), ("FAIL", "gui_csrf_accepted"),
+                                        ("FAIL", "gui_offline_dishonest"), ("FAIL", "gui_xss_or_crash")})
+        # The words the leg gave before (a win32 pin on every platform) still never turn a darwin run red.
+        pinned = [{"id": f"U1.{n}", "engine": "chromium", "verdict": "NOT_APPLICABLE",
+                   "word": "no_device_door_on_win32", "ms": 0} for n in range(1, 9)]
+        darwin = h.normalize(pinned, "darwin")
+        self.assertEqual({(c["verdict"], c["code"]) for c in darwin}, {("NOT_RUN", h.PILLAR_ABSENT)})
+        self.assertEqual(h.verdict_of(darwin, {}, "progress"), "incomplete")
+        self.assertEqual(set(h.PLATFORM_STAGES.values()) - set(h.UI_STAGE_CAPS), set())
+
+    def test_the_live_page_is_the_shipped_index_byte_for_byte_with_crlf_line_ends_too(self):
+        spec = importlib.util.spec_from_file_location("ui_e2e_bridge_crlf", E2E / "harness_bridge.py")
+        bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bridge)
+        shipped = (REPO / "desktop" / "ui" / "index.html").read_bytes().replace(b"\r\n", b"\n")
+        for index in (shipped, shipped.replace(b"\n", b"\r\n")):
+            with self.subTest(crlf=b"\r\n" in index), tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / "index.html").write_bytes(index)
+                with mock.patch.object(bridge, "UI", Path(folder)):
+                    page = bridge.live_page()
+                self.assertEqual(page.replace(b'\n<script type="module" src="__harness_live.js"></script>', b""),
+                                 index)
+        rules = (REPO / ".gitattributes").read_text(encoding="utf-8").splitlines()
+        self.assertIn("desktop/tests/e2e/** text eol=lf", rules)
 
 
 def _strings(value):

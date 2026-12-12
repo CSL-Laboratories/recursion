@@ -1,6 +1,6 @@
 // UI-TEST-1 Leg 1A (U1.1 to U1.8): the loopback GUI of daemon/gui.py with gui/surface.py, in a real browser.
 // harness_bridge.py runs the real LoopbackGUI and DeviceDoor on Linux over a scripted control transport; off Linux
-// it starts no GUI and every check here is NOT_APPLICABLE (pinned for win32 in UI_PLATFORM_CAPS).
+// it starts no GUI, and guiAbsent() names what each check here is then, by the platform the bridge reports.
 
 import net from "node:net";
 
@@ -27,9 +27,19 @@ async function saturate(env) {
   return () => sockets.forEach((socket) => socket.destroy());
 }
 
+// With no GUI port: win32 has no device door (NOT_APPLICABLE, pinned in UI_PLATFORM_CAPS); darwin waits for its
+// daemon pillar (NOT_RUN pillar_absent while CHECK4_darwin_daemon is False in UI_STAGE_CAPS); on Linux the bridge
+// starts the GUI, so its absence is a failure of every check.
+export function guiAbsent(platform) {
+  if (platform === "win32") return { verdict: "NOT_APPLICABLE", word: "no_device_door_on_win32" };
+  if (platform === "darwin") return { verdict: "NOT_RUN", word: "pillar_absent" };
+  return { verdict: "FAIL", word: "gui_not_started" };
+}
+
 export async function run(env) {
   if (typeof env.info.gui_port !== "number") {
-    for (const id of CHECKS) env.record(id, "NOT_APPLICABLE", "no_device_door_on_win32", 0);
+    const absent = guiAbsent(env.info.platform);
+    for (const id of CHECKS) env.record(id, absent.verdict, absent.word, 0);
     return;
   }
   await env.mode("normal");

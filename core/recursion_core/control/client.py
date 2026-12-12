@@ -64,6 +64,39 @@ def socket_path(environ=None) -> str:
     return _joined(socket_directory(environ), "control.sock")
 
 
+def state_directory(environ=None) -> str:
+    """The daemon's state folder, from the installer's one resolver (``daemon_install.layout.state_folder``):
+    ``$XDG_STATE_HOME/recursion``, or ``~/.local/state/recursion`` when it is unset or empty.
+
+    The daemon's start reads the same resolver (``daemon/__main__.py`` ``state_dir``), so the relay and the
+    daemon name one folder. With ``environ`` given, ``HOME`` is read from it too, and a mapping with neither
+    ``XDG_STATE_HOME`` nor ``HOME`` is refused: nothing then falls back to the home folder of the process.
+    Every refusal is a ``ValueError`` that names the resolver's kind (``state_home_relative``,
+    ``folder_untrusted``, ``platform_unsupported``), so the relay's start prints it and exits refused.
+    """
+    # Imported here, as daemon/__main__.py does: importing this module loads no installer code and no pathlib.
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.layout import state_folder
+
+    if environ is None:
+        home, value = os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME")
+    else:
+        home, value = environ.get("HOME"), environ.get("XDG_STATE_HOME")
+        if not home and not value:
+            raise ValueError("no state folder: neither XDG_STATE_HOME nor HOME is set")
+        if not home:
+            if not os.path.isabs(value):
+                raise ValueError(f"no state folder: state_home_relative: XDG_STATE_HOME is {value}, a relative "
+                                 "path, and HOME is not set: set XDG_STATE_HOME to an absolute path")
+            # No HOME in the mapping, so no default place to compare with: the chosen place stands as its own
+            # home, whose default (<chosen>/.local/state) is never the chosen place.
+            home = value
+    try:
+        return state_folder(home, value)
+    except InstallRefused as exc:
+        raise ValueError(f"no state folder: {exc.kind}: {exc.detail}") from None
+
+
 class SocketAPI:
     def __init__(self, path: str | None = None, *, timeout_s: float = DEFAULT_TIMEOUT_S, connect=UnixControlClient) -> None:
         self._unavailable = "platform_unsupported"

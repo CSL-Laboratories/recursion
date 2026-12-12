@@ -12,13 +12,16 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import tomllib
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[4]
 RUNNER = REPO / "core" / "recursion_core" / "daemon" / "evidence_cleanroom_day1.py"
@@ -224,27 +227,149 @@ class RunnerContractTests(unittest.TestCase):
     def _refusal(self, *argv):
         with tempfile.TemporaryDirectory() as top:
             out = os.path.join(top, "out")
-            argv = [a.replace("OUT", out) for a in argv]
+            wheel = os.path.join(top, "nowhere.whl")
+            argv = [out if a == "OUT" else (wheel if a == "WHEEL" else a) for a in argv]
             done = subprocess.run([sys.executable, "-B", "-I", str(RUNNER), *argv], capture_output=True, text=True,
                                   timeout=60, stdin=subprocess.DEVNULL, cwd=top)
             return done, os.path.exists(out)
 
     def test_refuses_disposable_lane_without_flag(self):
-        done, made = self._refusal("--out", "OUT", "--python", sys.executable, "--wheel", "/nowhere/x.whl",
+        done, made = self._refusal("--out", "OUT", "--python", sys.executable, "--wheel", "WHEEL",
                                    "--lane", "disposable_host")
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertEqual(json.loads(done.stdout)["code"], "disposable_host_required")
         self.assertFalse(made)
 
     def test_refuses_relative_paths(self):
-        for argv in (("--out", "OUT", "--python", sys.executable, "--wheel", "x.whl"),
-                     ("--out", "OUT", "--python", "python3", "--wheel", "/nowhere/x.whl"),
-                     ("--out", "out", "--python", sys.executable, "--wheel", "/nowhere/x.whl")):
+        for flag, argv in (("--wheel", ("--out", "OUT", "--python", sys.executable, "--wheel", "x.whl")),
+                           ("--python", ("--out", "OUT", "--python", "python3", "--wheel", "WHEEL")),
+                           ("--out", ("--out", "out", "--python", sys.executable, "--wheel", "WHEEL"))):
             with self.subTest(argv=argv):
                 done, made = self._refusal(*argv)
                 self.assertEqual(done.returncode, 2, done.stderr)
-                self.assertEqual(json.loads(done.stdout)["code"], "usage")
+                answer = json.loads(done.stdout)
+                self.assertEqual(answer["code"], "usage")
+                self.assertIn(flag, answer["detail"])
                 self.assertFalse(made)
+
+    @staticmethod
+    def _harness(top, lane):
+        harness = M.CleanroomHarness(os.path.join(top, "out"), None, sys.executable, lane, "progress", False, "off",
+                                     None)
+        harness.step = lambda name, **kw: None
+        harness.platform = "linux"
+        return harness
+
+    def test_host_lane_writes_standin_route_before_daemon_start(self):
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top, "disposable_host")
+            try:
+                harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+                harness.engine = Path(top) / "claude"
+                os.mkdir(harness.env["HOME"])  # a real host HOME exists; make_private makes only .config and below
+                route_file = harness.config_dir / "routes.json"
+                seen = []
+                harness.rd = lambda *argv, **kw: (seen.append((argv, route_file.is_file()))
+                                                  or SimpleNamespace(returncode=0))
+                self.assertTrue(harness.daemon_start_h())
+                self.assertEqual(seen, [(("install",), True), (("up",), True)])
+                route = json.loads(route_file.read_text(encoding="utf-8"))
+                self.assertEqual(route["routes"]["claude_code"]["binary"], str(harness.engine))
+                if os.name != "nt":
+                    self.assertEqual(route_file.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(harness.config_dir.stat().st_mode & 0o777, 0o700)
+                route_file.write_text("{\"sentinel\": 1}", encoding="utf-8")
+                harness.daemon_start_h()
+                self.assertEqual(json.loads(route_file.read_text(encoding="utf-8")), {"sentinel": 1})
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+
+    def _a6(self, top, follow):
+        harness = self._harness(top, "disposable_host")
+        harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+        harness.engine = Path(top) / "claude"
+        stopped, count = set(), [0]
+
+        def ctl(*argv, **kw):
+            verb = argv[0]
+            if verb == "start":
+                rid = f"r{count[0]}"
+                count[0] += 1
+                out = {"code": "started", "run": {"run_id": rid, "state": "running",
+                                                   "cgroup": f"/user.slice/recursion-run-{rid}.service"}}
+            elif verb == "stop":
+                rid = argv[1]
+                repeat = rid in stopped
+                stopped.add(rid)
+                # the compact Stop answer carries no stop_attestation; the follow-up status does
+                out = {"code": "stopped", "run_id": rid, "state": "stopped", "repeat": repeat}
+            elif verb == "status":
+                rid = argv[1]
+                run = {"run_id": rid, "state": "stopped" if rid in stopped else "running", "output": {"bytes": 9}}
+                if rid in stopped:
+                    run.update(follow(rid))
+                out = {"code": "ok", "run": run}
+            else:
+                out = {"code": "ok"}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(out), ms=1)
+
+        harness.ctl = ctl
+        harness.unit_props = lambda unit: {}
+        harness.helper_pid = lambda rid: None
+        harness.wait_for = lambda pred, seconds: pred()
+        harness.cgroup_pids = lambda group: []
+        harness.cleanup_view = lambda *a: {}
+        harness.is_clean = lambda view: True
+        harness.systemctl = lambda *a: ""
+        try:
+            with mock.patch.object(M.os, "listdir", return_value=[]):
+                harness.a6()
+        finally:
+            shutil.rmtree(harness.root, ignore_errors=True)
+        return {k: (v["verdict"], v["code"]) for k, v in harness.results.items()}
+
+    def test_a6_reads_stop_attestation_from_followup_status(self):
+        with tempfile.TemporaryDirectory() as top:
+            res = self._a6(top, lambda rid: {"stop_attestation": {
+                "proof": "removed", "cgroup": f"/user.slice/recursion-run-{rid}.service"}})
+        self.assertEqual({k: v[0] for k, v in res.items()}, {f"A6.{i}": "PASS" for i in range(1, 7)}, res)
+        for name, bad in (("missing", lambda rid: {}),
+                          ("wrong_cgroup", lambda rid: {"stop_attestation": {"proof": "removed", "cgroup": "/other"}}),
+                          ("not_a_mapping", lambda rid: {"stop_attestation": "removed"})):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as top:
+                self.assertEqual(self._a6(top, bad)["A6.3"], ("FAIL", "attestation_wrong"))
+
+    def test_outside_inventory_excludes_host_lane_writes_only(self):
+        for lane in ("disposable_host", "sandbox"):
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as top:
+                harness = self._harness(top, lane)
+                try:
+                    home, run, tmp = Path(top) / "home", Path(top) / "run", Path(top) / "tmp"
+                    cfg = home / ".config" / "recursion"
+                    state = home / ".local" / "state" / "recursion"
+                    cache = home / ".cache"
+                    for folder in (cfg, state, cache, run, tmp):
+                        folder.mkdir(parents=True)
+                    harness.env = {"HOME": str(home), "XDG_RUNTIME_DIR": str(run)}
+                    harness.outside = [str(tmp), str(cfg), str(state), str(cache), str(run)]
+                    before = harness._outside_now()
+                    for path in (cfg / "routes.json", state / "events.sqlite3", run / "recursion-daemon.lock"):
+                        path.write_text("x", encoding="utf-8")
+                    (run / "recursion").mkdir()
+                    after = harness._outside_now()
+                    changed = {p for p in set(after) | set(before) if after.get(p) != before.get(p)}
+                    if lane == "disposable_host":
+                        self.assertEqual(changed, set())
+                    else:
+                        self.assertEqual(len(changed), 4, changed)
+                    for path in (cache / "rogue", run / "rogue", tmp / "rogue"):
+                        path.write_text("x", encoding="utf-8")
+                    after = harness._outside_now()
+                    changed = {os.path.basename(p) for p in set(after) | set(before) if after.get(p) != before.get(p)}
+                    self.assertIn("rogue", changed)
+                    self.assertEqual(sum(1 for p in after if p.endswith("rogue")), 3)
+                finally:
+                    shutil.rmtree(harness.root, ignore_errors=True)
 
     def test_neither_the_wheel_nor_the_sdist_ships_it(self):
         build = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["build-backend"]

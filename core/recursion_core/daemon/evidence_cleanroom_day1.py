@@ -452,6 +452,9 @@ class CleanroomHarness(e2e.Harness):
     def ctl(self, *argv, **kwargs):
         return self.run([self.control, *argv], **kwargs)
 
+    def status(self, run_id):
+        return (answer_of(self.ctl("status", run_id).stdout) or {}).get("run") or {}
+
     def sock(self, method, params=None):
         done = self.run([self.venv_python, "-I", "-c", SOCKET_CALL_WITH_PARAMS, method, json.dumps(params or {})])
         return answer_of(done.stdout) or {"code": "unparsed", "rc": done.returncode}
@@ -524,11 +527,24 @@ class CleanroomHarness(e2e.Harness):
                   kernel=os.uname().release if hasattr(os, "uname") else sys.platform,
                   engine="STAND-IN ENGINE (evidence_standin_engine.py installed as exec/bin/claude)")
 
+    def _allowed_outside(self):
+        """Paths this lane is authorized to write; anything else in ``self.outside`` is an A7.6 failure."""
+        mine = {os.path.normpath(str(self.root)), os.path.normpath(str(self.out))}
+        if self.lane == "disposable_host" and self.env:
+            mine.add(os.path.normpath(str(self.config_dir)))
+            mine.add(os.path.normpath(str(self.state_dir)))
+            runtime = self.env.get("XDG_RUNTIME_DIR") or (f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else "")
+            if runtime:
+                mine.add(os.path.normpath(os.path.join(runtime, "recursion")))
+                mine.add(os.path.normpath(os.path.join(runtime, "recursion-daemon.lock")))
+        return mine
+
     def _outside_now(self):
         seen = inventory(self.outside)
-        mine = {str(self.root), str(self.out)}
+        mine = self._allowed_outside()
         return {path: info for path, info in seen.items()
-                if not any(path == m or path.startswith(m + os.sep) for m in mine)}
+                if not any(os.path.normpath(path) == m or os.path.normpath(path).startswith(m + os.sep)
+                           for m in mine)}
 
     # -- A1 package and install --------------------------------------------------------------------
     def stage_a1(self):
@@ -781,7 +797,21 @@ class CleanroomHarness(e2e.Harness):
             child.wait()
             return False
 
+    def ensure_standin_routes(self):
+        """Write the stand-in engine route before the daemon starts; the daemon loads routes once at startup."""
+        config = self.config_dir / "routes.json"
+        if config.exists():
+            return config
+        installed = _load("recursion_cleanroom_installed", HERE / "evidence_installed.py")
+        installed.make_private(self.config_dir.parent, self.config_dir)
+        os.chmod(self.config_dir, 0o700)
+        config.write_text(json.dumps(installed.routes_for(self.engine, "stand-in-model"), indent=2),
+                          encoding="utf-8")
+        os.chmod(config, 0o600)
+        return config
+
     def daemon_start_h(self):
+        self.ensure_standin_routes()
         for argv in (("install",), ("up",)):
             done = self.rd(*argv, timeout=180)
             if done.returncode != 0:
@@ -1134,12 +1164,6 @@ class CleanroomHarness(e2e.Harness):
 
     def a6(self):
         installed = _load("recursion_cleanroom_installed", HERE / "evidence_installed.py")
-        routes = installed.routes_for(self.engine, "stand-in-model")
-        self.config_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-        config = self.config_dir / "routes.json"
-        if not config.exists():
-            config.write_text(json.dumps(routes, indent=2))
-            os.chmod(config, 0o600)
         tag = installed.new_run_tag()
         runs = []
         for n in range(4):
@@ -1172,8 +1196,13 @@ class CleanroomHarness(e2e.Harness):
             receipt = answer_of(done.stdout) or {}
             if done.returncode == 3:
                 return self.failed("A6.3", "stop_not_confirmed", (t1 - t0) * 1000)
-            attestation = _deep_get(receipt, "stop_attestation") or {}
-            if done.returncode != 0 or receipt.get("code") != "stopped" or \
+            if done.returncode != 0 or receipt.get("code") != "stopped":
+                return self.failed("A6.3", "attestation_wrong", (t1 - t0) * 1000)
+            after = self.status(run["run_id"])
+            attestation = after.get("stop_attestation")
+            if not isinstance(attestation, dict):
+                attestation = {}
+            if after.get("state") != "stopped" or \
                     attestation.get("proof") not in ("empty", "removed") or attestation.get("cgroup") != run["cgroup"]:
                 return self.failed("A6.3", "attestation_wrong", (t1 - t0) * 1000)
             emptied = self.wait_for(lambda run=run: not self.cgroup_pids(run["cgroup"]), BUDGET_MS["stop"] / 1000)

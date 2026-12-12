@@ -140,6 +140,8 @@ def main(argv=None) -> int:
         return serve(argv[1:])
     if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
         return _print_version()
+    if argv[:1] == ["tui"] and len(argv) == 2 and argv[1] in ("-h", "--help", "--version"):
+        return _tui(argv[1:])
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
         return _refuse("platform_unsupported", _platform_detail())
     if argv[:1] == ["tui"]:  # like serve: everything after it is the TUI's own, untouched by this parser
@@ -147,6 +149,8 @@ def main(argv=None) -> int:
     from recursion_core.control.commands import setup
 
     parser = _Parser(prog=PROG, description=_DESCRIPTION)
+    parser.add_argument("--version", action="store_true",
+                        help="print the installed csl-recursion version and exit")
     commands = parser.add_subparsers(dest="command", metavar="command")
     setup.parser(commands)
     commands.add_parser("serve", help="run the daemon in the foreground; options after it go to the daemon",
@@ -179,6 +183,10 @@ def serve(args) -> int:
     """Run the daemon in this process's place, with the GIL off. Returns only on a refusal."""
 
     if not _linux():
+        if list(args) in (["-h"], ["--help"]):
+            print("usage: recursiond serve [daemon options]\n\n"
+                  "run the daemon in the foreground on Linux; options after serve go to recursion_core.daemon")
+            return EXIT_OK
         return _refuse("platform_unsupported", _platform_detail())
     if not _daemon_build():
         return _refuse("build_not_free_threaded",

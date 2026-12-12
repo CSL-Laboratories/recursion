@@ -133,7 +133,7 @@ def signin_without_session_bus(engine_env, uid, runtime_root=Path('/run/user')):
     """Offline B9 check: the engine env reaches no session bus and no user manager.
 
     It never opens a credential store and never reports sign-in success: the verdict
-    is at best `pending`, because only a founder-attended signed-in run of each engine
+    is at best `pending`, because only an operator-attended signed-in run of each engine
     can confirm that its login still works with the bus absent.
     """
     leaked = sorted(name for name in SESSION_BUS_NAMES if name in engine_env)

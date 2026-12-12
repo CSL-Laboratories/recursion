@@ -284,8 +284,12 @@ def _denied_ids(home: str) -> set:
 
 
 def _passwd_home() -> str:
-    import pwd
-
+    try:
+        import pwd
+    except ImportError:
+        return ""
+    if not hasattr(os, "geteuid"):
+        return ""
     try:
         return pwd.getpwuid(os.geteuid()).pw_dir
     except (KeyError, OSError):

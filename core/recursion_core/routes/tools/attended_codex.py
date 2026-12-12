@@ -1,4 +1,4 @@
-"""Founder-attended Codex tool (lane DRIVER-CX). Run by the owner, or by a lane for the ``schema`` mode only.
+"""Operator-attended Codex tool (lane DRIVER-CX). Run by the owner, or by a lane for the ``schema`` mode only.
 
 Mode ``schema`` records what the installed Codex says its own app-server protocol is, so that no method or
 field name in ``routes/codex.py`` rests on memory or on a source map. It runs two commands of the installed
@@ -13,7 +13,7 @@ exact literal texts the driver matches on (today one: the ChatGPT-auth error of 
     python core/recursion_core/routes/tools/attended_codex.py schema \\
         --out core/recursion_core/routes/engines/fixtures/codex [--codex codex] [--native <codex binary>]
 
-The founder-attended run of the driver (two turns, a resume, an approval denied then approved, the
+The operator-attended run of the driver (two turns, a resume, an approval denied then approved, the
 process tree, stdout captured as fixtures) is a later mode of this tool and is not built yet.
 """
 

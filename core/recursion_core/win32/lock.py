@@ -49,12 +49,12 @@ class UserLock:
             raise Win32Refused("already_running")
         real = backend(self._api)
         state, folder = open_state_dir(real)
-        sid = real.current_user_sid()
-        sddl = protected_sddl(sid)
         opened: object | None = None
         held: object | None = None
         try:
             try:
+                sid = real.current_user_sid()
+                sddl = protected_sddl(sid)
                 opened = real.open_lock(folder, LOCK_NAME, sddl)
             finally:
                 real.release_handle(folder)

@@ -440,10 +440,12 @@ class OperatorReadsServer:
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
-            conn.close()
-            with self._lock:
-                self._conns.discard(conn)
-            self._slots.release()
+            try:
+                conn.close()
+            finally:
+                with self._lock:
+                    self._conns.discard(conn)
+                self._slots.release()
 
     def _refuse(self, code: str, detail: str | None = None) -> dict:
         return refusal(code, detail=detail, profile=self._reads.profile)

@@ -380,9 +380,9 @@ def _wall(channel=None):
         canary, folder, remove, helper, write_end = "", "", None, None, None
     refused, left = "", []
     unreadable = []
-    signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
-    keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
     try:
+        signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
+        keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
         try:
             wall_linux.apply_wall(_install_paths(), keep_descriptors=keep, _canary_helper_pid=helper)
         except wall_linux.WallRefused as exc:
@@ -627,8 +627,21 @@ class _Channel:
                 2, "w", encoding="utf-8", errors="backslashreplace", buffering=1, closefd=False)
             yield cls(reader, writer)
 
+    def _read(self, size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = self._reader.read(size - len(data))
+            if chunk is None:
+                raise BlockingIOError("frame input would block")
+            if not chunk:
+                break
+            if len(chunk) == size:
+                return chunk
+            data.extend(chunk)
+        return bytes(data)
+
     def receive(self):
-        header = self._reader.read(HEADER.size)
+        header = self._read(HEADER.size)
         if not header:
             return None
         if len(header) != HEADER.size:
@@ -642,14 +655,19 @@ class _Channel:
                     break
                 length -= len(chunk)
             raise hc.ChannelRefusal("message_invalid", "frame_too_large")
-        body = self._reader.read(length)
+        body = self._read(length)
         if len(body) != length:
             raise hc.ChannelRefusal("message_invalid", "frame_truncated")
         return hc.decode(body, sender="daemon")
 
     def send(self, message):
         frame = hc.encode(hc.check_message(message, receiver="daemon"))
-        self._writer.write(frame)
+        pending = memoryview(frame)
+        while pending:
+            written = self._writer.write(pending)
+            if not written:
+                raise OSError("frame output made no progress")
+            pending = pending[written:]
         self._writer.flush()
 
 
@@ -729,7 +747,12 @@ class _Program:
     def status(self) -> dict:
         """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
         or "enabled_between_calls" when it was found enabled at the start of a load or call, not after one."""
-        return {"gil_check": self._gil_check, "gil": self._gil, "accepting_work": not self._gil_latched}
+        # The policy is set before work begins. Read the result first so a
+        # concurrent hello cannot pair a new result with the default policy.
+        gil = self._gil
+        check = self._gil_check
+        accepting = check == "off" or gil not in ("enabled", "enabled_between_calls")
+        return {"gil_check": check, "gil": gil, "accepting_work": accepting}
 
     def serve(self):
         """Send this host's hello, then answer the daemon until the channel ends.

@@ -55,7 +55,7 @@ import os
 import stat
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -534,6 +534,36 @@ class Policy:
     locked: frozenset
     longest_hours: int | None
     notes: tuple = ()
+    # ``[tiers.first_tier]``: the cap per class of a plugin's own rows, ``{class: tier}`` (settings.tier_in_force).
+    first_tier: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
+
+
+def _policy_first_tier(doc: dict, path: str, notes: list) -> dict:
+    """The policy's ``[tiers.first_tier]`` caps, ``{class: tier}``. A cap only narrows, so a line that would let a
+    model move more than the class's shipped value is skipped, with a note that names the file."""
+    tiers = doc.get("tiers")
+    table = tiers.get("first_tier") if isinstance(tiers, dict) else None
+    if table is None:
+        return {}
+    if not isinstance(table, dict):
+        notes.append(f"the policy file {path}: [tiers.first_tier] must be a table; it is skipped")
+        return {}
+    caps = {}
+    for key, value in table.items():
+        row = settings.DECLARED.get(settings.FIRST_TIER + key) if key in settings.CLASSES else None
+        if row is None:
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} names no class this version knows "
+                         f"({', '.join(settings.CLASSES)}); it is skipped")
+        elif not isinstance(value, str) or value not in settings.TIERS:
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} must be one of "
+                         f"{', '.join(settings.TIERS)}; it is skipped")
+        elif settings.TIER_ORDER.index(value) < settings.TIER_ORDER.index(row.default):
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} = \"{value}\" would let a model move "
+                         f"more than {row.default}, the shipped value; a policy only narrows, so the line is skipped "
+                         "and its administrator can write a stricter one")
+        else:
+            caps[key] = value
+    return caps
 
 
 def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platform: str | None = None) -> Policy:
@@ -565,7 +595,8 @@ def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platfo
     if not isinstance(doc, dict):
         # A policy that cannot be read locks every row of the family: an administrator's lock never fails open.
         return Policy(path, True, frozenset(row.name for row in rows()), None, (
-            f"the policy file {path} cannot be read ({why}); every accepted risk is locked off until it is mended",))
+            f"the policy file {path} cannot be read ({why}); every accepted risk is locked off until it is mended",),
+            MappingProxyType({cls: settings.PERSON_ONLY for cls in settings.CLASSES}))
     table = doc.get(FAMILY) if isinstance(doc.get(FAMILY), dict) else {}
     names = {short(row.name): row.name for row in rows()}
     locked, notes, hours = set(), [], None
@@ -582,7 +613,8 @@ def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platfo
             notes.append(f"the policy file {path}: {key} may only be \"{LOCKED_OFF}\"; it is skipped")
         else:
             notes.append(f"the policy file {path}: {key} names no row this version knows; it is skipped")
-    return Policy(path, True, frozenset(locked), hours, tuple(notes))
+    first_tier = _policy_first_tier(doc, path, notes)
+    return Policy(path, True, frozenset(locked), hours, tuple(notes), MappingProxyType(first_tier))
 
 
 # ---- one row's state ----------------------------------------------------------------------------------------

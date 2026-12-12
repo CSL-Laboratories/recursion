@@ -41,6 +41,20 @@ The rules this module keeps:
   and this module still writes nothing. Such a row may be written as its value or as a table with ``value``
   and ``until`` (a time with its offset). A LIST row (type ``tuple``) holds ids in the form the plugin loader
   takes, each once; it is read as a tuple.
+* WHO MAY MOVE A ROW. Every row carries a ``tier``, one of ``TIERS``: ``model_sets`` (the model may set this for
+  you), ``model_tunes`` (the model tunes this as it works) or ``person_only`` (only you change this). A row that
+  does not say is ``person_only``. A row that decides who moves what is declared ``meta`` (a row whose name
+  begins with one of ``META_PREFIXES`` must say so; nothing is inferred from a name), and a ``meta`` row, a row
+  with ``risk`` and a row marked ``never_model`` are ``person_only`` by structure; a ``model_tunes`` row is
+  bounded, harmless and applied live, and only a number row names which side is stricter (``direction``); ``tier_faults`` says what a row breaks, and a table that breaks it is refused when
+  this module is imported (``DeclarationRefused``). Nothing in this build lets a model move any row. The command
+  and the start log give each row's tier on a line of its own after the lines of ``lines``: ``tier_lines``.
+* WHERE A PLUGIN'S ROWS START. A plugin's own row belongs to a class (``CLASSES``: look, work, reach, risk). The
+  person's rows ``tiers.first_tier.<class>`` give the tier a row of that class takes when its declaration names
+  none, and a person's table ``[tiers.first_tier.plugins."<plugin id>"]`` (``look`` and ``work``) caps one
+  plugin. ``tier_in_force`` is the one function that gives a declared row its tier: the strictest of the
+  declaration (or the class value), what the person set, and the policy's cap; a declaration above its class's
+  ceiling is refused (``plugin_settings_tier_above_class``).
 
 Read at daemon start in this build; a later reload may call ``load`` again. ``load`` keeps no state between
 calls. ``SETTINGS`` is append-only: a row is added, never renamed or given another meaning.
@@ -56,7 +70,7 @@ import re
 import stat
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -80,6 +94,31 @@ RISK_OFF = (False, (), "off", "refuse")
 # The family's own rows: named under accept_risk, they only bound the rows that let a risk happen.
 FAMILY_ROWS = ("accept_risk.longest_hours",)
 REQUESTS = ("--risks", "--accept", "--refuse")   # the settings command's requests (control/accept_risk.py)
+# Who may move a row: a program reads the token, a person reads the words; a tier is never shown as a number.
+TIERS = ("model_sets", "model_tunes", "person_only")
+PERSON_ONLY = "person_only"
+TIER_WORDS = MappingProxyType({
+    "model_sets": "The model may set this for you",
+    "model_tunes": "The model tunes this as it works",
+    "person_only": "Only you change this",
+})
+# The tiers from the loosest to the strictest: tuning moves a row most often, a stated move less, a person's row never.
+TIER_ORDER = ("model_tunes", "model_sets", "person_only")
+HARMS = ("none", "some")            # what a wrong value can do: nothing, or something a person would mind
+DIRECTIONS = ("both", "higher_is_stricter", "lower_is_stricter")  # the stricter side, for a number row only
+APPLIES = ("live", "start")         # when a value reaches the work: between calls, or at the daemon's next start
+# A core row whose name begins so decides who moves what (the tiers' own rows, the risks a person accepts, the bounds
+# on plugins) and must be declared ``meta``; a row of another name that decides it is declared ``meta`` too.
+META_PREFIXES = ("tiers.", "accept_risk.", "plugins.")
+# The classes of a plugin's own rows, the person's row that says where each starts, and the loosest tier a plugin's
+# declaration may give a row of each (work: only a bounded row whose wrong value harms nothing; else the person's).
+CLASSES = ("look", "work", "reach", "risk")
+FIRST_TIER = "tiers.first_tier."
+PLUGIN_TIERS = "tiers.first_tier.plugins"      # the person's table of caps, one table per plugin id
+PLUGIN_CLASSES = ("look", "work")              # the classes a person caps per plugin
+CLASS_CEILINGS = MappingProxyType({"look": "model_tunes", "work": "model_tunes", "reach": "person_only",
+                                   "risk": "person_only"})
+TIER_ABOVE_CLASS = "plugin_settings_tier_above_class"
 
 
 @dataclass(frozen=True)
@@ -116,6 +155,127 @@ class Setting:
     choices: tuple | None = None
     risk: str | None = None
     policy_key: str | None = None
+    # Who may move it (``TIERS``; a row that does not say is the person's alone) and the loosest tier the person may
+    # raise it to (None: its own tier). The rest bound a row a model tunes: ``band`` (floor and ceiling inside the
+    # range, or the choices a model may pick), ``harm``, ``noticeable``, ``direction`` and ``applies``;
+    # ``never_model`` keeps a row out of every model's reach whatever else is set. ``meta``: the row decides tiers,
+    # bands, rates, the door, the policy, proposals' bounds, or bounds what plugins or a model may reach.
+    tier: str = PERSON_ONLY
+    tier_ceiling: str | None = None
+    band: tuple | None = None
+    harm: str = "some"
+    noticeable: bool = False
+    direction: str = "both"
+    never_model: bool = False
+    applies: str = "start"
+    meta: bool = False
+
+    def __post_init__(self) -> None:
+        if self.tier_ceiling is None:
+            object.__setattr__(self, "tier_ceiling", self.tier)
+
+
+class DeclarationRefused(ValueError):
+    """A table of rows that breaks the rule no tier breaks: a model's move never widens what a model may move."""
+
+
+def strictest(*tiers: str) -> str:
+    """The strictest of ``tiers`` (each one of ``TIERS``)."""
+    return max(tiers, key=TIER_ORDER.index)
+
+
+def _number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _band_faults(row: Setting, who: str) -> list[str]:
+    """What keeps ``row`` from being tuned by a model, in words that name what to give it."""
+    faults = []
+    closed = row.type is bool or row.choices is not None
+    if not closed and not (row.type in (int, float) and row.floor is not None and row.ceiling is not None):
+        faults.append(f"{who} is tuned by a model but has no closed choices and no floor and ceiling; bound it "
+                      "or make it person_only")
+    elif row.band is None:
+        faults.append(f"{who} is tuned by a model but has no band; give it band=(floor, ceiling) inside its range, "
+                      "or the choices a model may pick")
+    elif closed:
+        allowed = (True, False) if row.type is bool else row.choices
+        if not (isinstance(row.band, tuple) and row.band and all(v in allowed and type(v) is type(allowed[0])
+                                                                 for v in row.band)):
+            faults.append(f"{who} has a band that is not a list of its own choices; name only choices it has")
+    elif not (isinstance(row.band, tuple) and len(row.band) == 2 and all(_number(v) for v in row.band)
+              and row.floor <= row.band[0] <= row.band[1] <= row.ceiling):
+        faults.append(f"{who} has a band that is not (floor, ceiling) inside its range {row.floor} to "
+                      f"{row.ceiling}; give one inside it")
+    if row.harm != "none":
+        faults.append(f"{who} is tuned by a model but its harm is {row.harm!r}; only a row whose wrong value "
+                      "harms nothing (harm='none') may be tuned, else make it person_only")
+    if row.applies != "live":
+        faults.append(f"{who} is tuned by a model but applies at {row.applies!r}; a row with no live path yet "
+                      "cannot be tuned, so make it model_sets or person_only")
+    return faults
+
+
+def tier_faults(rows) -> list[str]:
+    """What each row of ``rows`` breaks of the rule no tier breaks, in words that name the row and the way out;
+    empty for a whole table. It reads only what the rows declare, so a row added later is judged with no new code."""
+    faults = []
+    for row in rows:
+        who = f"the row {row.name!r}"
+        tier, ceiling = getattr(row, "tier", PERSON_ONLY), getattr(row, "tier_ceiling", None)
+        ceiling = tier if ceiling is None else ceiling
+        if tier not in TIERS or ceiling not in TIERS:
+            faults.append(f"{who} has the tier {tier!r} and the ceiling {ceiling!r}; give each one of "
+                          + ", ".join(TIERS))
+            continue
+        if TIER_ORDER.index(ceiling) > TIER_ORDER.index(tier):
+            faults.append(f"{who} has the ceiling {ceiling!r} below its tier {tier!r}; a ceiling is the loosest tier "
+                          "the person may raise it to, never stricter than its tier")
+        for field, value, allowed in (("harm", row.harm, HARMS), ("direction", row.direction, DIRECTIONS),
+                                      ("applies", row.applies, APPLIES)):
+            if value not in allowed:
+                faults.append(f"{who} has {field}={value!r}; give one of " + ", ".join(allowed))
+        for field, value in (("noticeable", row.noticeable), ("never_model", row.never_model),
+                             ("meta", getattr(row, "meta", False))):
+            if type(value) is not bool:
+                faults.append(f"{who} has {field}={value!r}; give true or false")
+        mine = []  # why a row is the person's alone, whatever its declaration says
+        if row.risk is not None:
+            mine.append("it lets a risk happen")
+            if row.never_model is not True:
+                faults.append(f"{who} lets a risk happen and is not marked never_model; give it never_model=True")
+        prefix = next((p for p in META_PREFIXES if str(row.name).startswith(p)), None)
+        if prefix is not None and getattr(row, "meta", False) is not True:
+            faults.append(f"{who} is the person's alone: its name begins {prefix!r}, so it decides who moves what, "
+                          "but it is not declared meta; give it meta=True with tier and tier_ceiling 'person_only'")
+        if getattr(row, "meta", False) is True:
+            mine.append("it is declared meta, so it decides who moves what")
+        if row.direction != "both" and row.direction in DIRECTIONS and row.type not in (int, float):
+            faults.append(f"{who} has direction={row.direction!r} but is not a number; a row of choices, a text or "
+                          "a list has no stricter side, so give it direction='both'")
+        if row.never_model is True:
+            mine.append("it is marked never_model")
+        if mine and (tier, ceiling) != (PERSON_ONLY, PERSON_ONLY):
+            faults.append(f"{who} is the person's alone because {' and '.join(mine)}, but it is declared {tier!r} "
+                          f"with the ceiling {ceiling!r}; give it tier and tier_ceiling 'person_only'")
+        if "model_tunes" in (tier, ceiling):
+            faults += _band_faults(row, who)
+        elif row.band is not None:
+            faults.append(f"{who} has a band but no model tunes it; a band bounds only a model_tunes row")
+    return faults
+
+
+class TierAboveClass(ValueError):
+    """A plugin's declaration gives its row a tier above its class's ceiling; the plugin does not load."""
+
+    code = TIER_ABOVE_CLASS
+
+
+def _refuse_a_wrong_table(rows) -> None:
+    faults = tier_faults(rows)
+    if faults:
+        raise DeclarationRefused("the table of settings breaks the rule that a model never widens what a model may "
+                                 "move, so the core does not start: " + "; ".join(faults))
 
 
 # Append-only. The type is bool, int, float, str or tuple (a list of ids). A row that loosens safety has the safe
@@ -123,43 +283,62 @@ class Setting:
 # loosen anything.
 SETTINGS: tuple[Setting, ...] = (
     Setting("plugin_host.gil_check", bool, True,
-            "Whether each plugin host makes its GIL check; on by default, and a person may turn it off."),
+            "Whether each plugin host makes its GIL check; on by default, and a person may turn it off.",
+            tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_connections", int, 4,
             "Connections the daemon keeps for Stop when every ordinary one is taken; 0 keeps none, with "
-            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0),
+            "daemon.stop_reserved_local and daemon.stop_reserved_per_peer set to 0 too.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_local", int, 2,
             "Of those, how many only a Stop from this machine may use; with daemon.stop_reserved_per_peer it "
-            "may be at most daemon.stop_reserved_connections.", floor=0),
+            "may be at most daemon.stop_reserved_connections.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_per_peer", int, 1,
             "Of those, how many one paired key may hold at once; 0 keeps every Stop a relay forwards off "
-            "them.", floor=0),
+            "them.", floor=0, tier=PERSON_ONLY),
     Setting("daemon.stop_reserved_silent_ms", int, 2000,
             "Milliseconds every connection to the daemon has to send its whole first request; one that has not "
             "sent it in this long is closed. Until that request is read a connection holds no connection slot "
-            "and no connection kept for Stop.", floor=1, ceiling=30000),
+            "and no connection kept for Stop.", floor=1, ceiling=30000, tier=PERSON_ONLY),
     Setting("daemon.control_idle_ms", int, 30000,
             "Milliseconds a connection may stay silent between an answer and its next whole request before it is "
-            "closed.", floor=100, ceiling=600000),
+            "closed.", floor=100, ceiling=600000, tier=PERSON_ONLY),
     Setting("daemon.control_reading_frame_bytes", int, 65536,
             "The largest first request, in bytes, the daemon reads before a connection holds a slot; a connection "
             "whose first request is announced larger is read on an ordinary connection slot, or answered busy when "
-            "none is free.", floor=4096, ceiling=1048576),
+            "none is free.", floor=4096, ceiling=1048576, tier=PERSON_ONLY),
     Setting("daemon.control_reading_max", int, 512,
             "How many connections that have not yet sent their whole first request the daemon reads at once; "
             "when one more comes, the oldest such connection of the process that holds the most of them is "
             "closed with a busy answer (reason reading_full). At start it must be at most the soft limit of open "
-            "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536),
+            "descriptors less 64, or the daemon does not start.", floor=16, ceiling=65536, tier=PERSON_ONLY),
     Setting("daemon.control_listen_backlog", int, 4096,
             "How many connections may wait to be taken in by the daemon's control socket (its listen queue); the "
-            "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535),
+            "system's own limit (net.core.somaxconn on Linux) still applies.", floor=16, ceiling=65535,
+            tier=PERSON_ONLY),
     Setting("tui.close_stop_wait_ms", int, 2000,
             "Milliseconds the TUI waits on quit for an in-flight Stop answer before exiting; 0 exits at once.",
-            floor=0),
+            floor=0, tier=PERSON_ONLY),
     Setting("accept_risk.longest_hours", int, 0,
             "The longest an accepted risk stays on after you confirm it, in hours; 0 sets no limit of ours, and a "
-            "policy may set a shorter one.", 0),
+            "policy may set a shorter one.", 0, tier=PERSON_ONLY, meta=True),
+    Setting("tiers.first_tier.look", str, "model_sets",
+            "Who may change a plugin's setting of how it shows itself when the plugin does not say: the model may "
+            "set it (model_sets), the model tunes it as it works (model_tunes) or only you (person_only); what you "
+            "write here also caps every such setting.",
+            choices=("model_sets", "model_tunes", "person_only"), tier=PERSON_ONLY, meta=True),
+    Setting("tiers.first_tier.work", str, "person_only",
+            "Who may change a plugin's setting of how it does its work when the plugin does not say: only you "
+            "(person_only), the model may set it (model_sets) or the model tunes it as it works (model_tunes, "
+            "only for a bounded setting that harms nothing); what you write here also caps every such setting.",
+            choices=("person_only", "model_sets", "model_tunes"), tier=PERSON_ONLY, meta=True),
+    Setting("tiers.first_tier.reach", str, "person_only",
+            "Who may change a plugin's setting of what it may reach: only you, always; it is here so that you see "
+            "the rule.", choices=("person_only",), tier=PERSON_ONLY, meta=True),
+    Setting("tiers.first_tier.risk", str, "person_only",
+            "Who may change a plugin's setting that lets a risk happen: only you, always; it is here so that you "
+            "see the rule.", choices=("person_only",), tier=PERSON_ONLY, meta=True),
 )
 DECLARED = MappingProxyType({row.name: row for row in SETTINGS})
+_refuse_a_wrong_table(SETTINGS)  # a row that breaks the rule no tier breaks stops the import, with its words
 
 
 def _naming_declared_rows(rules: tuple[Together, ...], declared) -> tuple[Together, ...]:
@@ -217,6 +396,8 @@ class Loaded:
     path: str | None
     values: MappingProxyType
     notes: tuple[Note, ...]
+    # The person's caps per plugin, ``{plugin id: {class: tier}}``, from ``[tiers.first_tier.plugins."<id>"]``.
+    plugin_tiers: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         in_force, in_file = dict(self.values), {}
@@ -377,6 +558,94 @@ def _bounded(row: Setting, table: dict):
     return table["value"], until.astimezone(datetime.timezone.utc)
 
 
+def _take_plugin_tiers(doc: dict) -> tuple[dict, dict, list]:
+    """The file without the person's table of caps per plugin, the caps it holds, and a note for each part of it
+    that is not used. A cap is checked by the class's own row, so it takes exactly what that row takes."""
+    tiers = doc.get("tiers")
+    first = tiers.get("first_tier") if isinstance(tiers, dict) else None
+    if not isinstance(first, dict) or "plugins" not in first:
+        return doc, {}, []
+    table = first["plugins"]
+    doc = {**doc, "tiers": {**tiers, "first_tier": {k: v for k, v in first.items() if k != "plugins"}}}
+    if not isinstance(table, dict):
+        return doc, {}, [Note(OUT_OF_RANGE, f"{PLUGIN_TIERS}: found {_shown(table)}; allowed: a table with one "
+                                            "table per plugin id, each with look or work; nothing of it is in force")]
+    caps, notes = {}, []
+    for plugin_id, part in table.items():
+        where = f'{PLUGIN_TIERS}."{plugin_id}"'
+        if not LIST_ID.fullmatch(plugin_id):
+            notes.append(Note(UNKNOWN_KEY, f"{_shown(where)} is not a plugin id (a lower-case letter and then 1 to 63 "
+                                           "lower-case letters, digits, '.', '_' or '-'); it is skipped", warns=True))
+            continue
+        if not isinstance(part, dict):
+            notes.append(Note(OUT_OF_RANGE, f"{where}: found {_shown(part)}; allowed: a table with look or work; "
+                                            "nothing of it is in force"))
+            continue
+        for key, value in part.items():
+            row = DECLARED.get(FIRST_TIER + key) if key in PLUGIN_CLASSES else None
+            if row is None:
+                notes.append(Note(UNKNOWN_KEY, f"{_shown(where + '.' + key)} is not a class a person caps for one "
+                                               "plugin (look or work); it is skipped", warns=True))
+            elif not _fits(row, value):
+                notes.append(Note(OUT_OF_RANGE, f"{where}.{key}: found {_shown(value)}; allowed: {_allowed(row)}; "
+                                                f"it is not in force, and {row.name} applies to this plugin"))
+            else:
+                caps.setdefault(plugin_id, {})[key] = value
+    return doc, {k: MappingProxyType(v) for k, v in caps.items()}, notes
+
+
+def plugin_tier_lines(loaded: Loaded, installed=None) -> list[str]:
+    """One line per cap of the person's table per plugin; with ``installed`` (the ids of the plugins installed),
+    a cap for an id that names none is shown unused: it changes nothing."""
+    out = []
+    for plugin_id, caps in loaded.plugin_tiers.items():
+        for key, value in caps.items():
+            line = f'{PLUGIN_TIERS}."{plugin_id}".{key} = {_shown(value)} (source: {SOURCE_FILE})'
+            if installed is not None and plugin_id not in installed:
+                line += "; unused: no plugin of this id is installed, so it changes nothing"
+            out.append(line)
+    return out
+
+
+def _class_ceiling(cls: str, bounded: bool, harm: str) -> str:
+    if cls == "work" and not (bounded is True and harm == "none"):
+        return PERSON_ONLY
+    return CLASS_CEILINGS[cls]
+
+
+def tier_in_force(plugin_id: str, cls: str, loaded: Loaded, *, tier: str | None = None, bounded: bool = False,
+                  harm: str = "some", policy_caps=None) -> str:
+    """The tier a row of a plugin's own declaration takes: the strictest of (a) its declared ``tier``, or, where it
+    declares none, the value in force of ``tiers.first_tier.<cls>``; (b) the person's cap, present only where the
+    person set it: the plugin's own line of the table per plugin, else the person's value of that row (a row at its
+    shipped value caps nothing); (c) the policy's cap for the class (``policy_caps``, ``{class: tier}``). It is never
+    looser than the class's ceiling; a declared tier above that ceiling raises ``TierAboveClass``."""
+    if cls not in CLASSES:
+        raise ValueError(f"{cls!r} is not a class of a plugin's rows; use one of " + ", ".join(CLASSES))
+    ceiling = _class_ceiling(cls, bounded, harm)
+    row = FIRST_TIER + cls
+    if tier is None:
+        found = [loaded[row]]
+    elif tier not in TIERS:
+        raise ValueError(f"{tier!r} is not a tier; use one of " + ", ".join(TIERS))
+    elif TIER_ORDER.index(tier) < TIER_ORDER.index(ceiling):
+        raise TierAboveClass(f"{TIER_ABOVE_CLASS}: the plugin {plugin_id} declares a {cls} setting {tier}, above "
+                             f"what a {cls} setting may be ({ceiling}"
+                             + (" unless it is bounded and declares harm none" if cls == "work" else "")
+                             + "); declare it at most that, or the plugin does not load")
+    else:
+        found = [tier]
+    person = loaded.plugin_tiers.get(plugin_id, {}).get(cls)
+    if person is None and loaded.values[row].source == SOURCE_FILE:
+        person = loaded[row]
+    if person is not None:
+        found.append(person)
+    cap = (policy_caps or {}).get(cls)
+    if cap is not None:
+        found.append(cap)
+    return strictest(ceiling, *found)
+
+
 def _defaults() -> dict:
     return {row.name: Value(row.name, row.default, row.default, SOURCE_DEFAULT) for row in SETTINGS}
 
@@ -399,8 +668,8 @@ def load(environ) -> Loaded:
     if why is not None:
         note = Note(UNREADABLE, f"{path} {why}; every default is in force", warns=True)
         return Loaded(str(path), MappingProxyType(values), (note,))
-    notes: list[Note] = []
-    for name, found in _flatten({k: v for k, v in (doc or {}).items() if k != "version"}):
+    doc, plugin_tiers, notes = _take_plugin_tiers(doc or {})
+    for name, found in _flatten({k: v for k, v in doc.items() if k != "version"}):
         row = DECLARED.get(name)
         if found is _QUOTED:
             notes.append(Note(UNKNOWN_KEY, f"{_shown(name)} is a quoted key that holds a dot, not a setting; it is "
@@ -441,7 +710,7 @@ def load(environ) -> Loaded:
                                       "file so that they fit", warns=True))
         for n in names:
             values[n] = Value(n, DECLARED[n].default, DECLARED[n].default, SOURCE_DEFAULT)
-    return Loaded(str(path), MappingProxyType(values), tuple(notes))
+    return Loaded(str(path), MappingProxyType(values), tuple(notes), MappingProxyType(plugin_tiers))
 
 
 def lines(loaded: Loaded) -> list[str]:
@@ -451,6 +720,13 @@ def lines(loaded: Loaded) -> list[str]:
     out = [f"{v.name} = {_shown(v.value)} (default {_shown(v.default)}; source: {v.source})"
            for v in loaded.values.values()]
     return out + [f"{WARNED if note.warns else ''}note {note}" for note in loaded.notes]
+
+
+def tier_lines(loaded: Loaded) -> list[str]:
+    """Who may change each row: one line per row, in the table's order, ``tier: <row name> <token>``, the token one
+    of ``TIERS`` (its words for a person are ``TIER_WORDS``). The command prints them after the lines of ``lines``
+    and the start log gives them after every ``settings: `` line; neither changes a line of ``lines``."""
+    return [f"tier: {name} {DECLARED[name].tier if name in DECLARED else PERSON_ONLY}" for name in loaded.values]
 
 
 def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int:
@@ -483,6 +759,10 @@ def main(argv: list[str] | None = None, environ=None, out=None, err=None) -> int
           "accounts on a shared host); a daemon started another way writes them "
           "to its standard error, wherever that start sent it).", file=out)
     for line in lines(loaded):
+        print(line, file=out)
+    for line in tier_lines(loaded):
+        print(line, file=out)
+    for line in plugin_tier_lines(loaded):
         print(line, file=out)
     from recursion_core.control import accept_risk
     for line in accept_risk.start_lines(loaded, os.environ if environ is None else environ):

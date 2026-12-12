@@ -151,6 +151,7 @@ export async function listAllRuns(call, params = {}) {
       runs.push(run);
     }
     if (answer.stale === true) joined.stale = true;
+    if (answer.reconciliation === "unreconciled") joined.reconciliation = "unreconciled";
     if (!has(answer, "next_after")) {
       joined.runs = runs;
       return joined;

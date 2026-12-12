@@ -406,6 +406,8 @@ class OperatorReadsServer:
             except RuntimeError:
                 with self._lock:
                     self._conns.discard(conn)
+                    # Never started, so never joinable: ``close`` joins every worker left on this list.
+                    self._workers = [w for w in self._workers if w is not worker]
                 self._slots.release()
                 self._reject(conn, BUSY)
 

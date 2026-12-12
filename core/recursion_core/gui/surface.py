@@ -338,6 +338,8 @@ class Application:
         raw = env.get("CONTENT_LENGTH") or "0"
         if type(raw) is not str or not raw.isascii() or not raw.isdigit():  # RFC 9110: 1*DIGIT, nothing else
             raise _BadRequest("length")
+        if len(raw) > len(str(_MAX_BODY)):  # bound before int(): avoids Python's 4300-digit ValueError
+            raise _BadRequest("length")
         length = int(raw)
         if not 0 < length <= _MAX_BODY:
             raise _BadRequest("length")

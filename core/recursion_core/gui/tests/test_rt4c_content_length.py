@@ -26,6 +26,18 @@ class ContentLengthTests(GuiHarness):
         self.assertEqual(status, "200 OK")
         self.assertEqual(self.api.calls[-1], ("POST", "/v1/runs/stop", {"run_id": "run-42"}))
 
+    def test_overlong_digit_content_length_is_400_and_never_forwarded(self) -> None:
+        body = b"run_id=run-42&confirm=explicit"
+        for overlong in ("9" * 4301, "0" * 4301 + "30"):
+            with self.subTest(digits=len(overlong)):
+                before = len(self.api.calls)
+                status, _headers, html = self.request(
+                    "POST", "/stop", raw=body, headers={"CONTENT_LENGTH": overlong},
+                )
+                self.assertEqual(status, "400 Bad Request")
+                self.assertIn("<p>Bad request: length</p>", html)
+                self.assertEqual(len(self.api.calls), before)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -131,8 +131,8 @@ def cli():
     args = parser.parse_args()
     extra = {}
     if args.sweep_seconds is not None:
-        if not args.sweep_seconds > 0:
-            parser.error("--sweep-seconds must be positive")
+        if not 0 < args.sweep_seconds <= threading.TIMEOUT_MAX:
+            parser.error("--sweep-seconds must be positive and at most %d" % threading.TIMEOUT_MAX)
         extra["sweep_seconds"] = args.sweep_seconds
     require_free_threaded()
     for value in args.plugin:

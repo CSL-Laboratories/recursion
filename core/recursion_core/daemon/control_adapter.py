@@ -1054,7 +1054,7 @@ class DaemonControl:
             data = data[data.find(b'\n') + 1:] if b'\n' in data else b''
         cut = data.rfind(b'\n')
         whole = data if not live else data[:cut + 1]  # a last line with no newline is complete once the engine is gone
-        lines = [line.decode('utf-8', 'replace') for line in whole.splitlines()][-OUTPUT_TAIL_LINES:]
+        lines = [line.decode('utf-8', 'replace') for line in whole.splitlines()[-OUTPUT_TAIL_LINES:]]
         return {'bytes': size, 'lines': lines, 'complete': not live}
 
     # -- recovery ------------------------------------------------------------------------------

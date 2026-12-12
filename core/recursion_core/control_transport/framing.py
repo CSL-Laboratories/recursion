@@ -8,30 +8,18 @@ speak it unchanged (O73).
 from __future__ import annotations
 
 import json
-import math
 import re
 import socket
 import struct
 import time
 from typing import Any
 
+from recursion_core.control._integrity import loads as _strict_loads
+
 from .errors import FrameError
 
 HEADER = struct.Struct(">I")
 MAX_FRAME_BYTES = 1 << 20
-
-
-def _no_constant(name: str) -> Any:
-    # NaN, Infinity and -Infinity are not JSON. Accepting them let a request reach its handler and then
-    # crash the worker when the reply (echoing the id) could not be encoded (Nov 12 review, finding 8).
-    raise ValueError(f"non-finite constant {name}")
-
-
-def _finite_float(text: str) -> float:
-    value = float(text)
-    if not math.isfinite(value):  # 1e999 parses to inf: refused like the constants
-        raise ValueError("non-finite number")
-    return value
 
 
 def encode_frame(message: dict[str, Any], *, max_bytes: int = MAX_FRAME_BYTES) -> bytes:
@@ -58,7 +46,10 @@ def decode_body(body: bytes) -> dict[str, Any]:
     RFC 7493 section 2.1): no UTF-8 frame can carry it back, so a reply echoing it could not be written
     (the reads of #377 and #385 by DeepSeek V4.1 Flash, F8 and F1)."""
     try:
-        message = json.loads(body.decode("utf-8"), parse_constant=_no_constant, parse_float=_finite_float)
+        # NaN, Infinity, -Infinity and 1e999 are not JSON. Accepting them let a request reach its handler and then
+        # crash the worker when the reply (echoing the id) could not be encoded (Nov 12 review, finding 8). A
+        # repeated key is refused as well: last-key-wins would let two readers of one frame see two requests.
+        message = _strict_loads(body.decode("utf-8"))
         if _SURROGATE_ESCAPE.search(body):
             json.dumps(message, ensure_ascii=False).encode("utf-8")   # a lone surrogate raises here
     except RecursionError:

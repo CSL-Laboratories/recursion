@@ -14,7 +14,7 @@ replacement. It builds the child environment from nothing:
   ``submissions/20261103-csl678-envpath-path-noproxy-01``, rule N5i): file, directory,
   proxy, ``TZ``, perspective-path, private temp root, ``PATH`` and per-engine
   ``NO_PROXY`` checks, refused before any spawn;
-* the names PRODUCT.md 2e8ff6d9 section 11.5 says the Nov 5 list dropped (C1-46, csl-research
+* the names PRODUCT.md 43c17cf0 section 11.5 says the Nov 5 list dropped (C1-46, csl-research
   ``20261102-csl653-quota-credential-hardening-grounding-01`` section 5.8): ``ALL_PROXY`` /
   ``all_proxy`` and ``XDG_RUNTIME_DIR`` for both engines, and Claude Code's mTLS and cert-store
   names (``CLAUDE_CODE_CLIENT_CERT``, ``_CLIENT_KEY``, ``_CLIENT_KEY_PASSPHRASE``,
@@ -122,7 +122,7 @@ class EnvRefused(Exception):
 
 # The 29 names the Nov 5 tree's route allowlist carried (csl-research
 # 20261102-csl672-a4-child-env-values-grounding-01 section 5.1: PATH, HOME and 27 more), plus the three
-# engine-neutral names PRODUCT.md 2e8ff6d9 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
+# engine-neutral names PRODUCT.md 43c17cf0 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
 # XDG_RUNTIME_DIR. 32 names.
 BASE_NAMES = (
     "PATH",
@@ -209,7 +209,7 @@ _CARRIED_ONLY_NAMES = frozenset({"CLAUDE_CODE_CLIENT_CERT"})
 _PERSPECTIVE = re.compile(r"^/(?:proc|dev/fd|dev/std(?:in|out|err))(?:/|$)")
 _PROXY_URL = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?P<userinfo>[^@/]*@)?"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?$"
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?\Z"
 )
 # A route base URL: http(s)://host[:port][/path]. No user name or password, no query, no fragment.
 _BASE_URL = re.compile(
@@ -713,6 +713,8 @@ def _build_nt_child_env(
     _nt_refuse_ambiguous(source)
     inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
     home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    # Windows names are one name in any case, so an override is held to the denied names in any case too.
+    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
     found: dict[str, object] = {}
     for name, value in source.items():
         canonical = inherited.get(name.casefold())
@@ -725,8 +727,7 @@ def _build_nt_child_env(
         _nt_refuse_ambiguous(overrides)
     for name, value in (overrides or {}).items():
         fold = name.casefold()
-        if (_DENIED.search(name) or name in _OVERRIDE_DENIED_NAMES or name in profile.scrub
-                or name in profile.passthrough or fold in ("home", "path") or fold in home_folds):
+        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
             raise EnvRefused(name, "override_denied")
         canonical = inherited.get(fold)
         if canonical is None:

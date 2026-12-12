@@ -66,18 +66,31 @@ def visible(ch: str) -> bool:
     return not _marked(ch)
 
 
+# The characters a paste keeps as they are or turns into a space: printable ASCII, tab, LF and CR. A paste of only
+# these needs no per-character decision (``_marked`` passes every one of them).
+_PLAIN_PASTE = re.compile(r"[^\x20-\x7e\t\n\r]")
+_PASTE_SPACES = str.maketrans("\t\n\r", "   ")
+
+
 def printable_only(text: str) -> str:
     """Pasted text for a one-line field: each line break or tab becomes a space, and every other
     character the sanitizer would mark (controls, ESC, bidi and invisible characters) is dropped, so
     nothing in a paste can act as a key or hide part of the line."""
 
     text = text.replace("\r\n", "\n")
+    if _PLAIN_PASTE.search(text) is None:  # every character is kept; each line break or tab becomes a space
+        return text.translate(_PASTE_SPACES)
     return "".join(" " if ch in "\r\n\t" else ch for ch in text if ch in "\r\n\t" or not _marked(ch))
 
 
 # Printable ASCII (U+0020..U+007E) is never marked, so the search skips it at C speed and ``_marked`` decides
 # only the characters outside it.
 _OUTSIDE_PRINTABLE_ASCII = re.compile(r"[^\x20-\x7e]")
+# A whole CSI sequence (ESC [, the characters _step grows, a final byte) no longer than MAX_SEQ: _step ends it with
+# the plain CSI marker, so the ground state takes it in one match. A sequence cut by the chunk end, aborted or
+# overlong still goes through _step.
+_CSI_WHOLE = re.compile(r"\x1b\[[^\x40-\x7e\x18\x1a\x1b]{0,%d}[\x40-\x7e]" % MAX_SEQ)
+_CSI_MARKER = _marker("CSI")
 
 
 def _next_marked(text: str, start: int) -> int:
@@ -128,6 +141,21 @@ class OutputSanitizer:
                 if end > i:  # fast path: plain text is copied as is
                     out.append(text[i:end])
                     i = end
+                    continue
+                ch = text[i]
+                if ch == "\x1b":  # a whole CSI sequence (a colour, a cursor move) is one marker, as _step makes it
+                    found = _CSI_WHOLE.match(text, i)
+                    if found is not None:
+                        out.append(_CSI_MARKER)
+                        i = found.end()
+                        continue
+                elif ch == "\n":
+                    out.append("\n")
+                    i += 1
+                    continue
+                elif ch == "\r" and text.startswith("\n", i + 1):  # CR LF is one line end, as _step reads it
+                    out.append("\n")
+                    i += 2
                     continue
             self._step(text[i], out)
             i += 1
@@ -278,7 +306,7 @@ def wrap(line: str, width: int) -> list[str]:
         return [line[i:i + step] for i in range(0, len(line), step)] or [""]
     rows, cur, used = [], [], 0
     for ch in line:
-        w = cell_width(ch)
+        w = 1 if ch < "\x80" else cell_width(ch)  # ASCII is one cell (cell_width says so too)
         if used + w > width and cur:
             rows.append("".join(cur))
             cur, used = [], 0
@@ -289,4 +317,17 @@ def wrap(line: str, width: int) -> list[str]:
 
 
 def clip(line: str, width: int) -> str:
-    return wrap(line, width)[0] if line else ""
+    """The first row ``wrap`` would make, measured only as far as that row reaches."""
+
+    if not line:
+        return ""
+    if type(line) is str and type(width) is int and line.isascii():
+        return line[:width if width > 1 else 1]
+    cur, used = [], 0
+    for ch in line:
+        w = 1 if ch < "\x80" else cell_width(ch)
+        if used + w > width and cur:
+            break
+        cur.append(ch)
+        used += w
+    return "".join(cur)

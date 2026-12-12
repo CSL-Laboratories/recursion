@@ -145,6 +145,49 @@ class OwnerLockTable:
             return self._owner.get(key)
 
 
+_PLAIN_COPY_DEPTH = 64  # past this nesting a record is copied by copy.deepcopy, as before
+
+
+class _NotPlain(Exception):
+    """A value ``_copy_record`` leaves to ``copy.deepcopy``."""
+
+
+def _plain_copy(value, depth: int, seen: set[int]):
+    kind = type(value)
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    if depth >= _PLAIN_COPY_DEPTH:
+        raise _NotPlain
+    if kind is dict:
+        ident = id(value)
+        if ident in seen:
+            raise _NotPlain
+        seen.add(ident)
+        copied = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NotPlain
+            copied[key] = _plain_copy(item, depth + 1, seen)
+        return copied
+    if kind is list:
+        ident = id(value)
+        if ident in seen:
+            raise _NotPlain
+        seen.add(ident)
+        return [_plain_copy(item, depth + 1, seen) for item in value]
+    raise _NotPlain
+
+
+def _copy_record(rec: dict) -> dict:
+    """``copy.deepcopy(rec)`` for a record of plain JSON values (an exact dict with str keys, list, str, int, float,
+    bool or None), built without deepcopy's memo. Any other value anywhere in it, a repeated container, or a nesting
+    past ``_PLAIN_COPY_DEPTH``, is copied by ``copy.deepcopy`` itself."""
+    try:
+        return _plain_copy(rec, 0, set())
+    except _NotPlain:
+        return copy.deepcopy(rec)
+
+
 class RunRegistry(Protocol):
     def get(self, run_id: str) -> dict | None: ...  # a copy; mutating it changes nothing
 
@@ -290,7 +333,7 @@ class InMemoryRunRegistry:
     def get(self, run_id: str) -> dict | None:
         with self._lock:
             rec = self._runs.get(run_id)
-            return copy.deepcopy(rec) if rec is not None else None
+            return _copy_record(rec) if rec is not None else None
 
     def list(self) -> list[dict]:
         with self._lock:

@@ -32,6 +32,7 @@ import stat
 import sys
 import threading
 import types
+from collections import deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -383,9 +384,9 @@ def _verify_package(directory: Path, files: tuple) -> None:
                 os.close(fd)
             if actual != digest:
                 raise Refused("package_file_digest_mismatch", PACKAGE_FILE_DIGEST_MISMATCH_TEXT % path)
-        pending = [""]
+        pending = deque([""])
         while pending:
-            rel = pending.pop(0)
+            rel = pending.popleft()
             try:
                 names = tree.names(rel)
             except OSError as exc:

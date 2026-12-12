@@ -363,7 +363,7 @@ def canonical_v0(value) -> bytes:
         if depth > CJ_MAX_DEPTH:
             raise Refused("noncanonical_value")
         if item is None or type(item) is bool:
-            return
+            return item
         if type(item) is int:
             if not -MAX_INT <= item <= MAX_INT:
                 raise Refused("noncanonical_value")
@@ -371,18 +371,21 @@ def canonical_v0(value) -> bytes:
             if not item.isascii():
                 raise Refused("noncanonical_value")
         elif type(item) in (list, tuple):
-            for inner in item:
-                check(inner, depth + 1)
+            items = item.copy() if type(item) is list else item
+            return [check(inner, depth + 1) for inner in items]
         elif type(item) is dict:
-            for key, inner in item.items():
+            out = item.copy()
+            for key, inner in out.items():
                 if type(key) is not str or not key.isascii():
                     raise Refused("noncanonical_value")
-                check(inner, depth + 1)
+                out[key] = check(inner, depth + 1)
+            return out
         else:
             raise Refused("noncanonical_value")
+        return item
 
-    check(value, 0)
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    owned = check(value, 0)
+    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
 
 
 def effect_bytes(digest_form: str, effect) -> bytes:

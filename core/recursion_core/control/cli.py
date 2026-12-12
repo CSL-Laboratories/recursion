@@ -16,6 +16,10 @@ method; the TUI has the same command.
 ``--version`` as the first argument prints the installed csl-recursion version and exits 0. It is answered
 before the arguments are parsed and before the API factory runs, so it needs no daemon and no socket.
 
+Command families of other lanes (seam S2, ``control/commands/``) join the five through ``shipped_commands()``:
+today the ``approval`` family (``approval list``, ``approval open``, ``approval answer``). The packaged command
+passes that table; ``main`` called without one parses the five exactly as before.
+
 Exit codes: 0 ok/started/stopped, 3 pending (stop not confirmed), 4 run_unknown, 1 other API error,
 2 usage error.
 """
@@ -34,6 +38,21 @@ EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_PENDING, EXIT_UNKNOWN = 0, 1, 2, 3, 4
 _EXIT = {"ok": EXIT_OK, "started": EXIT_OK, "stopped": EXIT_OK, "pending": EXIT_PENDING, "run_unknown": EXIT_UNKNOWN}
 
 
+def shipped_commands():
+    """The frozen command table of the packaged ``recursion-control`` (seam S2): the five stay in this file.
+
+    Each family module is imported here, by a literal statement, when the command runs; importing this module
+    imports none of them. Today the one family is lane APPROVALS' ``approval``."""
+
+    from recursion_core.control.commands import CommandTable
+    from recursion_core.control.commands import approval
+
+    table = CommandTable()
+    table.register(approval.NAMES, approval.parser, approval.dispatch)
+    table.freeze()
+    return table
+
+
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):  # usage errors return a code instead of exiting the process
         raise _Usage(message)
@@ -43,7 +62,7 @@ class _Usage(Exception):
     pass
 
 
-def _parser() -> argparse.ArgumentParser:
+def _parser(commands=None) -> argparse.ArgumentParser:
     p = _Parser(prog="recursion-control")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
@@ -55,10 +74,12 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--prompt", required=True)
     start.add_argument("--client-key")
     sub.add_parser("conditions")
+    if commands is not None:  # after the five; a family is handed a facade that reaches only its own names
+        commands.add_parsers(sub)
     return p
 
 
-def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = None) -> int:
+def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = None, commands=None) -> int:
     """Run one command against ``api`` (anything with ``call(method, params) -> dict``)."""
 
     out, err = out or sys.stdout, err or sys.stderr
@@ -68,10 +89,13 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
         print(recursion_core.__version__, file=out)
         return EXIT_OK
     try:
-        ns = _parser().parse_args(argv)
+        ns = _parser(commands).parse_args(argv)
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE
+    if commands is not None and ns.command in commands:
+        ns.out, ns.err = out, err
+        return commands.dispatch(ns, api)
     if ns.command == "conditions":  # no state between invocations, so read the list, then show its conditions
         result = list_all_runs(api.call)
         shown = [{"label": label, "text": text} for label, text in answer_conditions(result)]
@@ -93,7 +117,8 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
     return _EXIT.get(result.get("code"), EXIT_ERROR)
 
 
-def run(argv: list[str], api_factory: Callable[[], object] | None) -> int:
+def run(argv: list[str], api_factory: Callable[[], object] | None,
+        commands: Callable[[], object] | None = None) -> int:
     """Entry point for a packaged command: the daemon client factory is injected by the caller."""
 
     if list(argv[:1]) == ["--version"]:  # before the factory: no socket is named or reached
@@ -107,4 +132,4 @@ def run(argv: list[str], api_factory: Callable[[], object] | None) -> int:
         print(json.dumps({"code": "control_api_unavailable", "detail": f"factory:{type(err).__name__}"}),
               file=sys.stdout)
         return EXIT_ERROR
-    return main(argv, api)
+    return main(argv, api, commands=None if commands is None else commands())

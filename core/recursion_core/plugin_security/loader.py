@@ -149,7 +149,8 @@ def _package_folder_present(directory: Path) -> bool:
     """True when the package folder itself is a folder, not a symbolic link."""
     try:
         return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
-    except OSError:
+    except OSError as exc:
+        _refuse_out_of_files(exc)
         return False
 
 
@@ -174,7 +175,8 @@ def _package_file_present(directory: Path, path: str) -> bool:
             if not stat.S_ISDIR(directory.lstat().st_mode):
                 return False
         return stat.S_ISREG((directory / name).lstat().st_mode)
-    except OSError:
+    except OSError as exc:
+        _refuse_out_of_files(exc)
         return False
 
 
@@ -323,7 +325,11 @@ class _PathTree:
         if not stat.S_ISREG(seen.st_mode):
             raise FileNotFoundError(rel)
         fd = os.open(self._path(rel), _FILE_FLAGS)
-        opened = os.fstat(fd)
+        try:
+            opened = os.fstat(fd)
+        except BaseException:
+            os.closerange(fd, fd + 1)  # Keep the original error if cleanup also fails.
+            raise
         if (opened.st_dev, opened.st_ino) != (seen.st_dev, seen.st_ino):
             os.close(fd)
             raise FileNotFoundError(rel)

@@ -799,7 +799,8 @@ class EventStore:
                     except (KeyboardInterrupt, SystemExit):
                         raise
                     except BaseException:    # noqa: BLE001 - a subscriber's failure is its own, CancelledError too
-                        LOG.exception('an event-store subscriber failed')
+                        with contextlib.suppress(Exception):
+                            LOG.exception('an event-store subscriber failed')
         except BaseException:
             with self._publish_guard:
                 self._publishing = False

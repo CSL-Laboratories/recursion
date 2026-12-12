@@ -14,6 +14,18 @@ returns one check body, or a list of them (``engine.binary``, one per engine). A
 file) and ``engine.binary`` (``shutil.which`` and ``--version`` with a timeout, no model
 call, and an empty home so the command is not pointed at a sign-in file).
 
+Two checks report the event store's ground. ``store.sqlite`` is the SQLite library this
+interpreter loaded (``sqlite3.sqlite_version``): fail on a version with the WAL reset bug, as
+SQLite's own pages name it (3.51.2 and older, except 3.44.6 and later in 3.44 and 3.50.7 and
+later in 3.50, and the withdrawn 3.52.0), ok on every other. ``store.filesystem`` is
+the file-system type of the state folder (after ``XDG_STATE_HOME``, links followed strictly),
+read from ``/proc/self/mountinfo`` as bytes: the line of the kernel mount ID of the nearest
+folder that exists, or, where no mount ID can be had, the longest mount point that holds it.
+Fail on 9p, drvfs, v9fs, overlay, nfs, nfs4, cifs or smb3, or when the folder lies under the
+WSL automount root ``/mnt/``; unknown when the path cannot be resolved, when the type cannot be
+read, or when mountinfo has no line for the mount ID. They run on the live host, and under
+a probe map only when the map names them. They report; nothing is refused because of them.
+
 On the live host only, three more checks run. ``plugin.config`` is the plugin config
 folder. ``plugin.revocation`` is the revocation store (``check_store``, which does not
 open it). ``plugin.installed`` is one row per installed plugin: its id, version, trust,
@@ -61,7 +73,31 @@ _IDS = (
     "store.breaker",
     "engine.binary",
 )
+# The event store's ground. Live, and under a probe map only when the map names them, so a
+# map written for ``_IDS`` gives the report it gave before.
+_GROUND_IDS = ("store.sqlite", "store.filesystem")
 _STATES = ("ok", "warn", "fail", "unknown")
+# The WAL reset bug, as SQLite's own pages describe it: present from 3.7.0 to 3.51.2, repaired
+# in 3.51.3 and later and in the backports 3.44.6 and 3.50.7. Per line (major, minor): the first
+# patch release that carries the repair, or None when no release of that line is said to carry
+# it; a line newer than every row carries it, any other line has the bug. Append-only: a later
+# backport is a new row.
+_SQLITE_WAL_RESET_REPAIRED = {
+    (3, 44): 6,
+    (3, 50): 7,
+    (3, 51): 3,
+    # 3.52.0 was withdrawn; SQLite's pages do not say it carries the repair (3.53.0 lists it).
+    (3, 52): None,
+}
+# The first SQLite with WAL mode. An older one cannot have the WAL reset bug, and SQLite's pages
+# name none of them unaffected.
+_SQLITE_FIRST_WAL = (3, 7, 0)
+_MOUNTINFO = "/proc/self/mountinfo"
+# The WSL automount root. The base has no WSL probe module to read it from.
+_WSL_AUTOMOUNT = "/mnt/"
+_UNSAFE_FILESYSTEMS = frozenset({"9p", "drvfs", "v9fs", "overlay", "nfs", "nfs4", "cifs", "smb3"})
+_GROUND_STEP = ("set XDG_STATE_HOME to a folder on a local Linux file system such as ext4 and run recursiond "
+                "install (or upgrade)")
 _UNIT_NAME = "recursion-daemon.service"
 _STORE_DIR = "plugin-security"
 _LEDGER_FILE = "ledger.sqlite3"
@@ -123,6 +159,9 @@ def _collect(probes) -> dict:
     checks = []
     for check_id in _IDS:
         checks.extend(_invoke(check_id, probes))
+    for check_id in _GROUND_IDS:
+        if probes is None or check_id in probes:
+            checks.extend(_invoke(check_id, probes))
     if probes is None:
         for check_id in _PLUGIN_IDS:
             checks.extend(_invoke(check_id, None))
@@ -440,6 +479,169 @@ def _probe_ledger():
 def _probe_breaker():
     from recursion_core.plugin_security.stores import BREAKER_MAGIC
     return _probe_store(_BREAKER_FILE, BREAKER_MAGIC)
+
+
+def _probe_sqlite():
+    import sqlite3
+
+    found = sqlite3.sqlite_version
+    try:
+        version = tuple(int(part) for part in found.split("."))
+    except (AttributeError, TypeError, ValueError):
+        return _body("unknown", f"the SQLite version {found!r} could not be read")
+    line, patch = version[:2], (version + (0, 0))[2]
+    if line in _SQLITE_WAL_RESET_REPAIRED:
+        first = _SQLITE_WAL_RESET_REPAIRED[line]
+        repaired = first is not None and patch >= first
+    else:
+        repaired = line > max(_SQLITE_WAL_RESET_REPAIRED)
+    if repaired:
+        return _body("ok", f"SQLite {found} is loaded")
+    withdrawn = _SQLITE_WAL_RESET_REPAIRED.get(line, 0) is None
+    before_wal = line + (patch,) < _SQLITE_FIRST_WAL
+    if withdrawn or before_wal:
+        # Only versions that pass, named from the table: the lines newer than every row, then each
+        # line's first repaired release; no range that holds a version this row fails.
+        top = max(_SQLITE_WAL_RESET_REPAIRED)
+        passing = [f"{top[0]}.{top[1] + 1}.0 or later"] + [
+            f"{major}.{minor}.{first} or later in {major}.{minor}"
+            for (major, minor), first in sorted(_SQLITE_WAL_RESET_REPAIRED.items(), reverse=True)
+            if first is not None]
+        way_out = f"{', '.join(passing[:-1])}, or {passing[-1]}"
+        if withdrawn:
+            reason = "a withdrawn release that SQLite's pages do not say is repaired"
+        else:
+            reason = (f"older than the first SQLite with WAL ({'.'.join(map(str, _SQLITE_FIRST_WAL))}) and older "
+                      "than every version SQLite names as unaffected")
+        return _body("fail", f"SQLite {found} is loaded and is {reason}; the event store needs {way_out}",
+                     f"run recursiond on an interpreter built with SQLite {way_out}")
+    # Every repaired version, named from the table: the newest line first, then each backport.
+    rows = sorted((line + (first,) for line, first in _SQLITE_WAL_RESET_REPAIRED.items() if first is not None),
+                  reverse=True)
+    newest, backports = ".".join(map(str, rows[0])), [".".join(map(str, row)) for row in rows[1:]]
+    needs = [f"{newest} or later"] + [f"{name} or later in {name.rsplit('.', 1)[0]}" for name in backports]
+    return _body("fail",
+                 f"SQLite {found} is loaded and has the WAL reset bug; the event store needs "
+                 f"{', '.join(needs[:-1])}, or {needs[-1]}",
+                 f"run recursiond on an interpreter built with SQLite {newest} or later, or with "
+                 + " or ".join(backports))
+
+
+def _unescape_mount(field: bytes) -> bytes:
+    """A mountinfo field with its octal escapes (``\\040`` for a space) turned back into the bytes they stand for."""
+
+    import re
+
+    return re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match.group(1), 8)]), field)
+
+
+def _mount_id(path: str):
+    """The kernel mount ID of the nearest folder along ``path`` that exists, or None.
+
+    The folder is opened (``O_PATH`` where there is one, so nothing in it is read) and the ID is
+    the ``mnt_id`` the kernel gives in ``/proc/self/fdinfo`` for that descriptor: the mount that is
+    visible there, even when a later mount on a parent hides one on the folder itself. None when
+    the system has no ``O_DIRECTORY`` or no ``/proc/self/fdinfo``, when the folder cannot be opened,
+    or when it is a sign-in path this report must not open (``_denied``): it is never opened.
+    """
+
+    directory = getattr(os, "O_DIRECTORY", None)
+    if directory is None:
+        return None
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | directory | getattr(os, "O_CLOEXEC", 0)
+    probe = path
+    while True:
+        if _denied(probe):
+            return None
+        try:
+            fd = os.open(probe, flags)
+            break
+        except FileNotFoundError:
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                return None
+            probe = parent
+        except OSError:
+            return None
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as handle:
+            for line in handle.read().split(b"\n"):
+                if line.startswith(b"mnt_id:"):
+                    return int(line.split(b":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return None
+
+
+def _mount_type(path: str, mount_id=None):
+    """The file-system type that ``_MOUNTINFO`` gives for ``path``, or None.
+
+    With a ``mount_id`` (the kernel's, from ``_mount_id``) it is the type of the line with that ID,
+    and None when no line has it: never a parent's type, which is what a hidden mount would show.
+    Without one, the longest mount point holding ``path`` decides; of two mounts on the same point,
+    the later line is the one on top. The file is read as bytes and split only on LF: a mount point
+    may hold any byte but LF (the kernel writes space, tab, LF and backslash as octal escapes), and
+    it is matched against ``os.fsencode(path)``.
+    """
+
+    try:
+        with open(_MOUNTINFO, "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    target = os.fsencode(path)
+    wanted = None if mount_id is None else str(mount_id).encode("ascii")
+    longest = -1
+    kind = None
+    for line in data.split(b"\n"):
+        fields = line.split(b" ")
+        try:
+            dash = fields.index(b"-", 6)
+            point = _unescape_mount(fields[4])
+            fstype = fields[dash + 1].decode("ascii")
+        except (ValueError, IndexError):   # UnicodeDecodeError is a ValueError
+            continue
+        if not point.startswith(b"/") or not fstype:
+            continue
+        if wanted is not None:
+            if fields[0] == wanted:
+                return fstype
+            continue
+        holds = target == point or target.startswith(point.rstrip(b"/") + b"/")
+        if holds and len(point) >= longest:
+            longest = len(point)
+            kind = fstype
+    return kind
+
+
+def _probe_filesystem():
+    store = _state_store_dir()
+    if store is None:
+        return _body("unknown", "XDG_STATE_HOME is not an absolute path")
+    # Strict resolution: only a missing part of the path is let through (it is judged by the mount
+    # that would hold it); a folder that cannot be searched, a link loop or a file where a folder
+    # should be is unknown, never ok. Without ALLOW_MISSING, missing parts cannot be told apart.
+    allow_missing = getattr(os.path, "ALLOW_MISSING", None)
+    if allow_missing is None:
+        return _body("unknown", "path resolution cannot distinguish missing folders from permission or link errors "
+                                "on this Python build")
+    try:
+        folder = os.path.realpath(os.path.dirname(store), strict=allow_missing)
+    except OSError as exc:
+        return _body("unknown", f"the state folder path could not be resolved: {type(exc).__name__}")
+    kind = _mount_type(folder, _mount_id(folder))
+    shown = kind if kind else "a type that could not be read"
+    automount = _WSL_AUTOMOUNT.rstrip("/") + "/"
+    if folder.startswith(automount):
+        return _body("fail", f"{folder} lies under the WSL automount root {automount} ({shown})",
+                     _GROUND_STEP)
+    if kind is None:
+        return _body("unknown", f"the file-system type of {folder} could not be read from {_MOUNTINFO}")
+    if kind in _UNSAFE_FILESYSTEMS:
+        return _body("fail", f"{folder} is on {kind}", _GROUND_STEP)
+    return _body("ok", f"{folder} is on {kind}")
 
 
 def _denied(path) -> bool:
@@ -927,6 +1129,8 @@ _LIVE = {
     "store.ledger": _probe_ledger,
     "store.breaker": _probe_breaker,
     "engine.binary": _probe_engines,
+    "store.sqlite": _probe_sqlite,
+    "store.filesystem": _probe_filesystem,
     "plugin.config": _probe_plugin_config,
     "plugin.revocation": _probe_revocation,
     "plugin.installed": _probe_plugins,

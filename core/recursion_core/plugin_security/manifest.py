@@ -80,8 +80,9 @@ MANIFEST_SCHEMA_V1 = "csl-plugin-manifest/1"
 # seven. install.json may name PERMISSIONS_V1 (daemon/plugins.py, read_install).
 PERMISSIONS = ("read", "propose", "panel", "network", "credential", "process", "order")
 # Version 1 only appends: an existing name never changes its place, so the signed bytes
-# for an existing set never change. The five v1 permission names and their order follow
-# DEC F12 (schemas/plugin/v1/README.md); a vNext manifest refuses them.
+# for an existing set never change. The five v1 permission names and their order are
+# PROVISIONAL (recommended, not decided; pending owner decision on DEC F12, see
+# schemas/plugin/v1/README.md); a vNext manifest refuses them.
 PERMISSIONS_V1 = PERMISSIONS + ("surface", "command", "subscribe", "tool", "run")
 # Runtimes, only ever appended to: a later runtime is a new name, under unchanged plugins.
 # python-sandboxed/1 names Python run by a host of its own outside the daemon; that host is not in this

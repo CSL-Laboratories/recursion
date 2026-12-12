@@ -424,11 +424,15 @@ class InMemoryRunRegistry:
         """
         reaped: list[dict] = []
         with self._lock:
-            for run_id, rec in list(self._runs.items()):
-                live, dead = [], []
-                for member in rec.get("members") or []:  # one sample per pid; the receipt is that partition
-                    (dead if not is_alive(member["pid"]) else live).append(member)
-                if not dead:
+            snapshot = list(self._runs.items())
+        for run_id, rec in snapshot:
+            live, dead = [], []
+            for member in rec.get("members") or []:
+                (live if is_alive(member["pid"]) else dead).append(member)
+            if not dead:
+                continue
+            with self._lock:
+                if self._runs.get(run_id) is not rec:
                     continue
                 updated = copy.deepcopy(rec)
                 updated["members"] = live
@@ -437,6 +441,7 @@ class InMemoryRunRegistry:
                 self._store(updated)
                 reaped.extend({"run_id": run_id, "member_id": member["member_id"], "pid": member["pid"]}
                               for member in dead)
+        with self._lock:
             reaped.extend(self._drop_dangling_index())
         return reaped
 

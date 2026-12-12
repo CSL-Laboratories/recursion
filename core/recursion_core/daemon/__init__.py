@@ -144,11 +144,14 @@ class UserLock:
 
     def __enter__(self):
         require_posix()
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        _require_private_dir(self.path.parent)  # parents 0700 whatever the umask; a link or another owner refused
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
         try:
-            if os.fstat(fd).st_uid != os.getuid():
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                 raise PermissionError('Runtime lock must be owned by operator')
+            if info.st_mode & 0o077:
+                os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException as exc:
             os.close(fd)

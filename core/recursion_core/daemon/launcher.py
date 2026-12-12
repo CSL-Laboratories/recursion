@@ -164,7 +164,9 @@ class bound_run:
 
 
 def private_dir(path):
-    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700."""
+    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700. Each folder is
+    opened without following a link and tightened through that descriptor, so a link put in its place is
+    refused, never followed."""
     require_launcher_platform()
     path = Path(path)
     missing = []
@@ -173,17 +175,60 @@ def private_dir(path):
         missing.append(current)
         current = current.parent
     for item in reversed(missing):
+        created = False
         try:
             os.mkdir(item, 0o700)
+            created = True
         except FileExistsError:
             pass
-        os.chmod(item, 0o700)
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise PermissionError(f'{path} must be an operator-owned directory')
-    if info.st_mode & 0o077:
-        os.chmod(path, 0o700)
+        _hold_private(item, created=created)
+    _hold_private(path)
     return path
+
+
+def _repair_created_dir(item):
+    """Restore 0700 on a directory ``private_dir`` just created when a restrictive umask cleared user-read bits,
+    verifying it is a same-uid directory without following a symlink."""
+    if hasattr(os, 'O_PATH'):
+        pfd = os.open(item, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(pfd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise PermissionError(f'{item} must be an operator-owned directory')
+            os.chmod(f'/proc/self/fd/{pfd}', 0o700)
+        finally:
+            os.close(pfd)
+        return
+    info = os.lstat(item)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise PermissionError(f'{item} must be an operator-owned directory')
+    if os.chmod not in os.supports_follow_symlinks:
+        raise PermissionError(f'{item} must be an operator-owned directory')
+    os.chmod(item, 0o700, follow_symlinks=False)
+
+
+def _hold_private(item, *, created: bool = False):
+    """Check ``item`` is our own directory, through a descriptor opened without following a link, and make it
+    0700 through that descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(item, flags)
+    except OSError as exc:
+        if not (created and exc.errno == errno.EACCES):
+            raise PermissionError(f'{item} must be an operator-owned directory') from exc
+        try:
+            _repair_created_dir(item)
+            fd = os.open(item, flags)
+        except OSError as repair_exc:
+            raise PermissionError(f'{item} must be an operator-owned directory') from repair_exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError(f'{item} must be an operator-owned directory')
+        if (info.st_mode & 0o077) or (created and stat.S_IMODE(info.st_mode) != 0o700):
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _unit_path_ok(path):

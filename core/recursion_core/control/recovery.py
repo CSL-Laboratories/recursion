@@ -2685,8 +2685,80 @@ def color_wanted(stream, environ) -> bool:
     return tty and "NO_COLOR" not in environ and environ.get("TERM", "") not in ("", "dumb")
 
 
+_STRUCT_DEPTH_MAX = 32
+
+
 def _shown(value) -> str:
     return value if type(value) is str else json.dumps(value, sort_keys=True, ensure_ascii=True, default=str)
+
+
+def _render_mapping(mapping: dict, indent: int, *, skip=(), top_level: bool = False, depth: int = 0) -> list[str]:
+    lines: list[str] = []
+    pad = " " * indent
+    scalar_limit = _DETAIL_MAX if top_level else None
+    for key, value in sorted(mapping.items(), key=lambda pair: str(pair[0])):
+        if key in skip:
+            continue
+        label = safe(key, 64)
+        if type(value) is dict:
+            if not value:
+                lines.append(f"{pad}{label}: {{}}")
+            elif depth >= _STRUCT_DEPTH_MAX:
+                lines.append(f"{pad}{label}: {safe(_shown(value), None)}")
+            else:
+                lines.append(f"{pad}{label}:")
+                lines.extend(_render_mapping(value, indent + 2, depth=depth + 1))
+        elif type(value) is list:
+            if not value:
+                lines.append(f"{pad}{label}: []")
+            elif depth >= _STRUCT_DEPTH_MAX:
+                lines.append(f"{pad}{label}: {safe(_shown(value), None)}")
+            else:
+                lines.append(f"{pad}{label}:")
+                lines.extend(_render_list(value, indent + 2, depth=depth + 1))
+        else:
+            lines.append(f"{pad}{label}: {safe(_shown(value), scalar_limit)}")
+    return lines
+
+
+def _render_list(items: list, indent: int, *, depth: int = 0) -> list[str]:
+    lines: list[str] = []
+    pad = " " * indent
+    for item in items:
+        if type(item) is dict:
+            if not item:
+                lines.append(f"{pad}- {{}}")
+            elif depth >= _STRUCT_DEPTH_MAX:
+                lines.append(f"{pad}- {safe(_shown(item), None)}")
+            else:
+                pairs = sorted(item.items(), key=lambda pair: str(pair[0]))
+                first_key, first_val = pairs[0]
+                first_label = safe(first_key, 64)
+                if type(first_val) is dict and first_val:
+                    lines.append(f"{pad}- {first_label}:")
+                    lines.extend(_render_mapping(first_val, indent + 4, depth=depth + 1))
+                elif type(first_val) is list and first_val:
+                    lines.append(f"{pad}- {first_label}:")
+                    lines.extend(_render_list(first_val, indent + 4, depth=depth + 1))
+                elif type(first_val) is dict:
+                    lines.append(f"{pad}- {first_label}: {{}}")
+                elif type(first_val) is list:
+                    lines.append(f"{pad}- {first_label}: []")
+                else:
+                    lines.append(f"{pad}- {first_label}: {safe(_shown(first_val), None)}")
+                for rest_key, rest_val in pairs[1:]:
+                    lines.extend(_render_mapping({rest_key: rest_val}, indent + 2, depth=depth))
+        elif type(item) is list:
+            if not item:
+                lines.append(f"{pad}- []")
+            elif depth >= _STRUCT_DEPTH_MAX:
+                lines.append(f"{pad}- {safe(_shown(item), None)}")
+            else:
+                lines.append(f"{pad}-")
+                lines.extend(_render_list(item, indent + 2, depth=depth + 1))
+        else:
+            lines.append(f"{pad}- {safe(_shown(item), None)}")
+    return lines
 
 
 def render_answer(answer, *, color: bool = False) -> str:
@@ -2699,8 +2771,7 @@ def render_answer(answer, *, color: bool = False) -> str:
     paint = (lambda sgr, text: sgr + text + _SGR_OFF) if color else (lambda sgr, text: text)
     if type(top) is not str or top in SUCCESS:
         lines = [paint(_SGR_GREEN, "OK") + ": " + safe(top, 64)] if type(top) is str else ["Answer:"]
-        lines += [f"  {safe(key, 64)}: {safe(_shown(value))}" for key, value in sorted(answer.items(), key=str)
-                  if key != "code"]
+        lines += _render_mapping(answer, 2, skip=("code",), top_level=True)
         return "\n".join(lines) + "\n"
     label = paint(_SGR_YELLOW, "Pending") if top == "pending" else paint(_SGR_RED, "Refused")
     lines = [f"{label}: {safe(top, 64)}" + (f" ({safe(code, 64)})" if code != top else "")]

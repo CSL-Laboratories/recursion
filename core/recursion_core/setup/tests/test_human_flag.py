@@ -103,6 +103,38 @@ class HumanTests(unittest.TestCase):
         with mock.patch.object(entry, "_linux", return_value=True):
             self.assertEqual(_main(["--human"])[0], 2)
 
+    def test_human_import_and_observe_preserve_complete_structured_payloads(self):
+        folders = [{"path": f"/home/operator/workspace/project-folder-{index:02d}", "kind": "project"}
+                   for index in range(10)]
+        proposal = json.dumps({"code": "ok", "proposal": {"source": "codex", "folders": folders}},
+                              sort_keys=True) + "\n"
+        with mock.patch.object(entry, "_linux", return_value=True), \
+                mock.patch("recursion_core.setup.import_.command", side_effect=_prints(proposal, 0)):
+            code, out, _ = _main(["--human", "import", "--from", "codex", "--dry-run"])
+        self.assertEqual(code, 0)
+        for folder in folders:
+            self.assertIn(folder["path"], out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+        root = "/home/operator/workspace/project-folder-00"
+        note = "read only; no content is copied and nothing is written back to this source"
+        sources = [{"id": name, "files": [{"path": f"{root}/.{name}/file-{row}.json", "state": "present",
+                                           "note": note} for row in range(2)],
+                    "summary": f"{name} settings were found in this folder"}
+                   for name in ("claude", "codex", "cursor", "git", "instructions")]
+        report = json.dumps({"code": "ok", "sources": sources}, sort_keys=True) + "\n"
+        self.assertGreater(len(report), 2000)
+        with mock.patch.object(entry, "_linux", return_value=True), \
+                mock.patch("recursion_core.setup.observe.command", side_effect=_prints(report, 0)):
+            code, out, _ = _main(["--human", "observe"])
+        self.assertEqual(code, 0)
+        for source in sources:
+            self.assertIn(source["id"], out)
+            for row in source["files"]:
+                self.assertIn(row["path"], out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+
 
 class ExplainTests(unittest.TestCase):
     def setUp(self):

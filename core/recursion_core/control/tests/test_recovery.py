@@ -235,6 +235,56 @@ class RenderingTests(unittest.TestCase):
         self.assertIn("1. recursiond up", text)
         self.assertFalse(any(line.startswith("{") for line in text.splitlines()))
 
+    def test_structured_success_answers_preserve_all_import_folders_and_observe_sources(self):
+        folders = [{"path": f"/home/operator/workspace/project-folder-{index:02d}", "kind": "project",
+                    "reason": "has a codex session history entry"} for index in range(10)]
+        import_payload = {"code": "ok", "proposal": {"source": "codex", "folders": folders, "dry_run": True}}
+        self.assertGreater(len(json.dumps(import_payload)), 700)
+        sources = []
+        for name in ("claude", "codex", "cursor", "git", "instructions"):
+            files = [{"path": f"/home/operator/workspace/project-folder-00/.{name}/workspace-agent-settings-{row}.json",
+                      "bytes": 1024 + row, "state": "present",
+                      "note": "read only; no content is copied and nothing is written back to this source"}
+                     for row in range(2)]
+            sources.append({"id": name, "files": files, "summary": f"{name} settings were found in this folder"})
+        observe_payload = {"code": "ok", "sources": sources}
+        self.assertGreater(len(json.dumps(observe_payload)), 2500)
+        observe_no_code = {"sources": sources}
+        text = recovery.render_answer(import_payload)
+        for index in range(10):
+            self.assertIn(f"/home/operator/workspace/project-folder-{index:02d}", text)
+        self.assertTrue(text.isascii())
+        self.assertFalse(any(line.startswith("{") for line in text.splitlines()))
+        for payload in (observe_payload, observe_no_code):
+            text = recovery.render_answer(payload)
+            for source in sources:
+                self.assertIn(source["id"], text)
+                for row in source["files"]:
+                    self.assertIn(row["path"], text)
+            self.assertTrue(text.isascii())
+            self.assertFalse(any(line.startswith("{") for line in text.splitlines()))
+
+    def test_structured_values_escape_terminal_controls_and_scalar_detail_stays_capped(self):
+        hostile = "\x1b[2J\x07\u202eevil\u00e9\ud800\r\n"
+        nested = {"code": "ok", "outer": {hostile: [hostile, {hostile: {"inner": hostile}}, [hostile]]},
+                  "rows": [{"name": hostile, "items": [hostile]}]}
+        text = recovery.render_answer(nested)
+        self.assertTrue(text.isascii())
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\x07", text)
+        refusal = recovery.render_answer({"code": "filesystem_error", "detail": "A" * 600})
+        detail_line = next(line for line in refusal.splitlines() if line.startswith("  Detail: "))
+        self.assertEqual(detail_line.count("A"), recovery._DETAIL_MAX)
+        success = recovery.render_answer({"code": "ok", "detail": "B" * 600})
+        detail_line = next(line for line in success.splitlines() if line.startswith("  detail: "))
+        self.assertEqual(detail_line.count("B"), recovery._DETAIL_MAX)
+        deep = {"leaf": "deepest-leaf-value"}
+        for level in range(45):
+            deep = {f"level{level}": deep}
+        text = recovery.render_answer(dict(deep, code="ok"))
+        self.assertIn("deepest-leaf-value", text)
+        self.assertTrue(text.isascii())
+
 
 class ParityTests(unittest.TestCase):
     def test_operator_reads_rows_are_its_own_words(self):

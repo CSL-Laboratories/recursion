@@ -744,6 +744,8 @@ class ProductionLauncher:
             stdin_fd = None
             os.write(env_fd, b'%d\n' % len(payload) + payload)
             self._wait_env_read(env_fd)
+            sent_fd, env_fd = env_fd, None
+            os.close(sent_fd)
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:

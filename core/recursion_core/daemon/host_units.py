@@ -517,6 +517,11 @@ class HostUnit:
             log.info('systemd-run for %s is still running after its unit was ended', self.unit)
 
 
+class _Making:
+    # Every Stop that saw this start keeps the same token until its own proof.
+    host: HostUnit | None = None
+
+
 class PluginHostUnits:
     """The daemon's plugin hosts on Linux: ``start``, ``call``, ``stop`` and ``close``, one host per plugin."""
 
@@ -552,7 +557,6 @@ class PluginHostUnits:
         self._units = {}       # plugin id -> the running HostUnit
         self._starting = {}    # plugin id -> the HostUnit whose start is under way
         self._making = {}      # token -> plugin id: a start inside the making of its unit, its host not yet recorded
-        self._watched = {}     # token -> the HostUnit that start recorded (None until then): starts a Stop waits for
         self.starts_still_making = {}  # token -> what a Stop says of a start it could not see record its host in time
         self._replacements = {}  # plugin id -> how many starts have replaced its host: a start begun before is late
         self._stopped = set()  # plugin ids whose host was stopped: not started again by a call
@@ -680,6 +684,13 @@ class PluginHostUnits:
                               'again; a new host is started for the plugin with its next call', plugin_id, host.unit,
                               _NO_ANSWER.get(reason, reason))
                 raise HostUnavailable(plugin_id, reason, REPLACED_DETAIL if reason == REPLACED else gone.detail) from None
+            except BaseException:
+                # The interrupted exchange may have left a partial frame on the channel.
+                try:
+                    self._end(host)
+                finally:
+                    self._discard(host)
+                raise
             with self._lock:
                 self.degraded.pop(plugin_id, None)
             if host.ended:  # ended during the call (a Stop): this call holds the turn, so it closes the host's channel
@@ -831,7 +842,7 @@ class PluginHostUnits:
         unit = f'recursion-host-{token}.service'
         if not HOST_UNIT.fullmatch(unit):
             raise HostUnavailable(plugin_id, NOT_STARTED, 'unit name')
-        making = object()  # this start inside the making of its unit, until it records the host or fails
+        making = _Making()
         with self._lock:
             if self._closed:  # the daemon's Stop has begun: no unit is made
                 raise HostUnavailable(plugin_id, STOPPED, 'the daemon is closing')
@@ -871,8 +882,7 @@ class PluginHostUnits:
             raise
         with self._lock:
             del self._making[making]
-            if making in self._watched:
-                self._watched[making] = host  # a Stop waits for this start: it ends and proves this host too
+            making.host = host
             named = making in self.starts_still_making
             self._made_or_failed.notify_all()
             self._starting[plugin_id] = host  # from here stop and close see this host
@@ -1089,10 +1099,7 @@ class PluginHostUnits:
     def _watch(self, mine):
         """The starts inside the making of a unit, of the plugins ``mine`` takes, that a Stop now beginning waits
         for. The caller holds the lock."""
-        tokens = [token for token, plugin_id in self._making.items() if mine(plugin_id)]
-        for token in tokens:
-            self._watched.setdefault(token, None)
-        return tokens
+        return [token for token, plugin_id in self._making.items() if mine(plugin_id)]
 
     def _end_all(self, hosts, starting, making=(), ending=()):
         """``stop`` and ``close``: kill every host first, then prove them ended together (``_confirm_all``). The
@@ -1116,7 +1123,7 @@ class PluginHostUnits:
                                               timeout=max(deadline - time.monotonic(), 0.0))
                 made = []
                 for token in making:
-                    host = self._watched.pop(token, None)
+                    host = token.host
                     if token in self._making:
                         plugin_id = self._making[token]
                         words = (f'a start of {plugin_id} was making its unit as a Stop began and had not recorded '

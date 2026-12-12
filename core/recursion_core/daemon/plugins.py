@@ -436,10 +436,13 @@ class PluginDirectory:
             os.close(fd)
 
 
-def _close_all(opened):
-    for directory in list(opened.values()):
-        if directory is not None:
-            directory.close()
+def _close_all(opened, *first):
+    from contextlib import ExitStack
+
+    with ExitStack() as cleanup:
+        for item in reversed([*first, *opened.values()]):
+            if item is not None:
+                cleanup.callback(item.close)
 
 
 def _components(text):
@@ -1507,7 +1510,4 @@ class PluginHost:
         return 504, {'error': OPERATOR_TIMED_OUT}
 
     def close(self):
-        for item in (self.authority, self._trust):
-            if item is not None:
-                item.close()
-        _close_all(self._opened)
+        _close_all(self._opened, self.authority, self._trust)

@@ -233,6 +233,13 @@ class KeyDecoder:
         """Take paste text from ``text[i:]``; return the index after what was used."""
 
         held = self._paste_tail
+        if not held:  # the usual case: find the end in place, copy only what is taken
+            k = text.find(_PASTE_END, i)
+            if k >= 0:
+                self._take(text[i:k])
+                out.append(self._finish_paste())
+                self._state = _GROUND
+                return k + len(_PASTE_END)
         buf = held + text[i:]
         k = buf.find(_PASTE_END)
         if k < 0:

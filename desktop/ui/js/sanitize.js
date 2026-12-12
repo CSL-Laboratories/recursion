@@ -189,14 +189,20 @@ export function pyStr(value) {
   return pyRepr(value);
 }
 
-function pyRepr(value) {
+// Containers below the value's top level that are drawn; a deeper one is drawn as the marker
+// gui/surface.py's _withhold draws (_MAX_DEPTH = 64), so a deep answer is drawn, never a crash.
+const MAX_REPR_DEPTH = 64;
+const NESTED_TOO_DEEPLY = "[withheld: nested too deeply to show]";
+
+function pyRepr(value, depth = 0) {
   if (value === null || value === undefined) return "None";
   if (value === true) return "True";
   if (value === false) return "False";
   if (typeof value === "number") return Number.isInteger(value) ? BigInt(value).toString() : pyFloat(value);
   if (typeof value === "string") return pyText(value);
-  if (Array.isArray(value)) return "[" + value.map(pyRepr).join(", ") + "]";
-  return "{" + Object.entries(value).map(([k, v]) => pyRepr(k) + ": " + pyRepr(v)).join(", ") + "}";
+  if (depth > MAX_REPR_DEPTH) return pyText(NESTED_TOO_DEEPLY);
+  if (Array.isArray(value)) return "[" + value.map((item) => pyRepr(item, depth + 1)).join(", ") + "]";
+  return "{" + Object.entries(value).map(([k, v]) => pyRepr(k, depth + 1) + ": " + pyRepr(v, depth + 1)).join(", ") + "}";
 }
 
 // Python's repr() of a float with a fraction (every whole value is shown as an integer above, so x here is

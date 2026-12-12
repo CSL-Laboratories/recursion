@@ -17,6 +17,16 @@ import {
 export function startWindow(doc, transport, actions = makeActions()) {
   const $ = (id) => doc.getElementById(id);
 
+  // Each region is drawn only by the newest call that draws it: an answer that arrives after a newer call
+  // for the same region began is dropped, so a slow list never wipes a newer start, status or opened session.
+  const drawn = new Map();
+  const claim = (region) => {
+    const ticket = (drawn.get(region) ?? 0) + 1;
+    drawn.set(region, ticket);
+    return ticket;
+  };
+  const current = (region, ticket) => drawn.get(region) === ticket;
+
   // The status line shows the local refusal ("Not sent: ...") of one call of one action. Each call is
   // numbered. A newer call of the same action makes that refusal obsolete and takes it off the line when it
   // begins, and an older call's refusal that arrives after a newer call of its action began is not shown. A
@@ -59,10 +69,11 @@ export function startWindow(doc, transport, actions = makeActions()) {
   }
 
   async function refreshRuns() {
+    const tt = claim("runs-table"), tc = claim("runs-conditions");
     const answer = await listAllRuns((method, params) =>
       ask(params.after === undefined ? "runs.refresh" : "runs.refresh.next", params));
-    renderConditions(doc, $("runs-conditions"), answer);
-    renderRuns(doc, $("runs-table"), answer, onRunAction);
+    if (current("runs-conditions", tc)) renderConditions(doc, $("runs-conditions"), answer);
+    if (current("runs-table", tt)) renderRuns(doc, $("runs-table"), answer, onRunAction);
   }
 
   // A Stop is asked for only after the operator confirms it here; nothing is sent before. The confirmation
@@ -78,22 +89,26 @@ export function startWindow(doc, transport, actions = makeActions()) {
 
   function onRunAction(action, input) {
     if (action === "run.stop") {
-      askToStop(action, input, `Stop run ${input.run_id}? The run is asked to stop through the control API.`, "Stop the run");
+      askToStop(action, input, `Stop run ${field(input.run_id)}? The run is asked to stop through the control API.`, "Stop the run");
       return;
     }
-    return ask(action, input).then((answer) => answer && renderConditions(doc, $("runs-conditions"), answer, "run.status"));
+    const tc = claim("runs-conditions");
+    return ask(action, input).then((answer) => {
+      if (answer && current("runs-conditions", tc)) renderConditions(doc, $("runs-conditions"), answer, "run.status");
+    });
   }
 
   function onSessionAction(action, input) {
     if (action === "session.stop") {
-      askToStop(action, input, `Stop session ${input.session_id}? It is asked to stop through the control API.`,
+      askToStop(action, input, `Stop session ${field(input.session_id)}? It is asked to stop through the control API.`,
         "Stop the session");
       return;
     }
+    const tc = claim("sessions-conditions"), td = claim("session-detail");
     return ask(action, input).then((answer) => {
       if (!answer) return;
-      renderConditions(doc, $("sessions-conditions"), answer, "session.status");
-      renderSession(doc, $("session-detail"), answer);
+      if (current("sessions-conditions", tc)) renderConditions(doc, $("sessions-conditions"), answer, "session.status");
+      if (current("session-detail", td)) renderSession(doc, $("session-detail"), answer);
     });
   }
 
@@ -141,6 +156,12 @@ export function startWindow(doc, transport, actions = makeActions()) {
     $("stop-confirm").hidden = true;
   }
 
+  // A start's outcome is its own region, "start-outcome": a Start refresh that begins while run.start is in
+  // flight takes the conditions region from it, but the start's answer is the one place that says the run
+  // started and which run it is. So the newest start's acknowledgement is shown whichever answer lands first.
+  let startInFlight = null;   // the "start-outcome" ticket of the start not yet answered, or null
+  let startAnswered = null;   // { ticket, answer } of the newest start that answered
+
   async function startRun() {
     const input = {
       tenant: $("start-tenant").value,
@@ -148,11 +169,14 @@ export function startWindow(doc, transport, actions = makeActions()) {
       prompt: $("start-prompt").value,
       client_key: $("start-client-key").value || undefined,
     };
+    const ts = claim("start-outcome"), tc = claim("start-conditions");
+    startInFlight = ts;
     const answer = await ask("run.start", input);
-    if (answer) {
-      renderConditions(doc, $("start-conditions"), answer, "run.start");
-      acknowledgeStart(answer);
-    }
+    if (startInFlight === ts) startInFlight = null;
+    if (!answer || !current("start-outcome", ts)) return;
+    startAnswered = { ticket: ts, answer };
+    if (current("start-conditions", tc)) renderConditions(doc, $("start-conditions"), answer, "run.start");
+    acknowledgeStart(answer);
   }
 
   // A started run says so where the start was asked: its answer has no condition to show, and an operator who
@@ -168,38 +192,51 @@ export function startWindow(doc, transport, actions = makeActions()) {
     let words = ` run=${field(run.run_id)} started`;
     if (Object.prototype.hasOwnProperty.call(answer, "duplicate")) words += ` duplicate=${field(answer.duplicate)}`;
     item.appendChild(doc.createTextNode(words));
-    $("start-conditions").children[0].appendChild(item);
+    const box = $("start-conditions");
+    if (!box.children[0]) box.replaceChildren(doc.createElement("ul"));
+    box.children[0].appendChild(item);
   }
 
   async function refreshStart() {
+    const tc = claim("start-conditions"), tr = claim("routes-list");
+    const racing = startInFlight;   // a start this refresh overtook: its acknowledgement outlives this drawing
     const answer = await ask("routes.refresh");
     if (answer) {
-      renderConditions(doc, $("start-conditions"), answer, "route.list");
-      renderRoutes(doc, $("routes-list"), answer);
+      if (current("start-conditions", tc)) {
+        renderConditions(doc, $("start-conditions"), answer, "route.list");
+        if (racing !== null && startAnswered !== null && startAnswered.ticket === racing
+            && current("start-outcome", racing)) acknowledgeStart(startAnswered.answer);
+      }
+      if (current("routes-list", tr)) renderRoutes(doc, $("routes-list"), answer);
     }
   }
 
   async function refreshSessions() {
+    const tc = claim("sessions-conditions"), tl = claim("sessions-list"), td = claim("session-detail");
     const answer = await ask("sessions.refresh", { state: "live" });
     if (answer) {
-      renderConditions(doc, $("sessions-conditions"), answer, "session.list");
-      renderSessions(doc, $("sessions-list"), answer, onSessionAction);
+      if (current("sessions-conditions", tc)) renderConditions(doc, $("sessions-conditions"), answer, "session.list");
+      if (current("sessions-list", tl)) renderSessions(doc, $("sessions-list"), answer, onSessionAction);
     }
-    renderSession(doc, $("session-detail"), null);
-    renderTranscript(doc, $("transcript"), null);
+    if (current("session-detail", td)) {
+      renderSession(doc, $("session-detail"), null);
+      renderTranscript(doc, $("transcript"), null);
+    }
   }
 
   async function refreshApprovals() {
+    const ta = claim("approvals");
     const answer = await ask("approvals.refresh", {});
-    if (answer) {
+    if (answer && current("approvals", ta)) {
       renderConditions(doc, $("approvals-conditions"), answer, "approval.list");
       renderApprovalList(doc, $("approvals-list"), answer);
     }
   }
 
   async function refreshPlugins() {
+    const tp = claim("plugins");
     const answer = await ask("plugins.refresh");
-    if (answer) {
+    if (answer && current("plugins", tp)) {
       renderConditions(doc, $("plugins-conditions"), answer, "plugin.list");
       renderPlugins(doc, $("plugins-list"), answer);
     }

@@ -304,11 +304,13 @@ class ControlAPI:
                     self._start_locks[slot_key] = slot
                 slot[1] += 1
             lock_key = _start_lock_key(slot_key)
-            self._locks.acquire(self._local.owner, [lock_key])
-            try:
-                return self._start(params)
+            try:  # the count is dropped even when the wait for the lock is interrupted
+                self._locks.acquire(self._local.owner, [lock_key])
+                try:
+                    return self._start(params)
+                finally:
+                    self._locks.release(self._local.owner, [lock_key])
             finally:
-                self._locks.release(self._local.owner, [lock_key])
                 with self._locks_lock:
                     slot[1] -= 1
                     if slot[1] == 0 and self._start_locks.get(slot_key) is slot:

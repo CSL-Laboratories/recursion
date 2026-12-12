@@ -223,9 +223,33 @@ def _dumps(value) -> str:
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
 
 
+_MIN_TS_MS = -62135596800000    # 0001-01-01T00:00:00.000Z
+_MAX_TS_MS = 253402300799999    # 9999-12-31T23:59:59.999Z
+
+
 def _timestamp(seconds: float) -> str:
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or seconds != seconds or seconds in (float('inf'), float('-inf'))):
+        raise ValueError('timestamp_out_of_range')
     whole = int(seconds * 1000)
-    return time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(whole // 1000)) + '.%03dZ' % (whole % 1000)
+    if whole < _MIN_TS_MS or whole > _MAX_TS_MS:
+        raise ValueError('timestamp_out_of_range')
+    sec, ms = divmod(whole, 1000)
+    days, rem = divmod(sec, 86400)
+    hour, rem = divmod(rem, 3600)
+    minute, second = divmod(rem, 60)
+    z = days + 719468
+    era = z // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    year = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100)
+    mp = (5 * doy + 2) // 153
+    day = doy - (153 * mp + 2) // 5 + 1
+    month = mp + (3 if mp < 10 else -9)
+    if month <= 2:
+        year += 1
+    return f'{year:04d}-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}:{second:02d}.{ms:03d}Z'
 
 
 # The envelope rules of event.v1 (EVENT_SCHEMA): the type list, and per type the sources it allows, the trust
@@ -540,51 +564,61 @@ class EventStore:
             # journal mode included).
             try:
                 application = conn.execute('PRAGMA application_id').fetchone()[0]
-            except sqlite3.DatabaseError as exc:
-                if getattr(exc, 'sqlite_errorcode', 0) & 0xFF == 26:      # SQLITE_NOTADB
-                    raise StoreError('not_an_event_store') from exc
-                raise
-            version = conn.execute('PRAGMA user_version').fetchone()[0]
-            names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-            fresh = application == 0 and version == 0 and not names
-            if not fresh:
-                if application != APPLICATION_ID:
-                    raise StoreError('not_an_event_store')
-                if version > SCHEMA_VERSION:
-                    raise StoreError('store_schema_too_new')
-                if version < SCHEMA_VERSION:
-                    raise StoreError('store_schema_too_old')
-            if conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() != 'wal':
-                raise StoreError('wal_not_available')
-            conn.execute(f'PRAGMA synchronous={self._SYNCHRONOUS}')
-            if conn.execute('PRAGMA synchronous').fetchone()[0] != self._SYNCHRONOUS_LEVEL:
-                raise StoreError('synchronous_not_set')
-            conn.execute('PRAGMA foreign_keys=ON')
-            conn.execute('PRAGMA trusted_schema=OFF')
-            if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
-                raise StoreError('foreign_keys_not_set')
-            if fresh:
+                version = conn.execute('PRAGMA user_version').fetchone()[0]
+                names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+                fresh = application == 0 and version == 0 and not names
+                if not fresh:
+                    if application != APPLICATION_ID:
+                        raise StoreError('not_an_event_store')
+                    if version > SCHEMA_VERSION:
+                        raise StoreError('store_schema_too_new')
+                    if version < SCHEMA_VERSION:
+                        raise StoreError('store_schema_too_old')
+                    if 'store_meta' not in names:
+                        raise StoreError('store_corrupt')
+                if conn.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() != 'wal':
+                    raise StoreError('wal_not_available')
+                conn.execute(f'PRAGMA synchronous={self._SYNCHRONOUS}')
+                if conn.execute('PRAGMA synchronous').fetchone()[0] != self._SYNCHRONOUS_LEVEL:
+                    raise StoreError('synchronous_not_set')
+                conn.execute('PRAGMA foreign_keys=ON')
+                conn.execute('PRAGMA trusted_schema=OFF')
+                if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
+                    raise StoreError('foreign_keys_not_set')
+                if fresh:
+                    conn.execute('BEGIN IMMEDIATE')
+                    try:
+                        for statement in _HELPER_DDL:
+                            conn.execute(statement)
+                        conn.execute(f'PRAGMA application_id={APPLICATION_ID}')
+                        conn.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                        conn.execute('COMMIT')
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.execute('ROLLBACK')
+                        raise
+                if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise StoreError('store_corrupt')
                 conn.execute('BEGIN IMMEDIATE')
                 try:
-                    for statement in _HELPER_DDL:
-                        conn.execute(statement)
-                    conn.execute(f'PRAGMA application_id={APPLICATION_ID}')
-                    conn.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                    conn.execute("UPDATE store_meta SET value = value + 1 WHERE key = 'epoch'")
+                    row = conn.execute("SELECT value FROM store_meta WHERE key = 'epoch'").fetchone()
+                    if row is None or type(row[0]) is not int:
+                        raise StoreError('store_corrupt')
+                    self._epoch = row[0]
                     conn.execute('COMMIT')
                 except BaseException:
                     if conn.in_transaction:
                         conn.execute('ROLLBACK')
                     raise
-            if conn.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
-                raise StoreError('store_corrupt')
-            conn.execute('BEGIN IMMEDIATE')
-            try:
-                conn.execute("UPDATE store_meta SET value = value + 1 WHERE key = 'epoch'")
-                self._epoch = conn.execute("SELECT value FROM store_meta WHERE key = 'epoch'").fetchone()[0]
-                conn.execute('COMMIT')
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
+            except sqlite3.DatabaseError as exc:
+                code = getattr(exc, 'sqlite_errorcode', 0) & 0xFF
+                if code == 26:      # SQLITE_NOTADB
+                    raise StoreError('not_an_event_store') from exc
+                if code == 11:      # SQLITE_CORRUPT
+                    raise StoreError('store_corrupt') from exc
+                if code in (8, 10, 14, 15):  # SQLITE_READONLY, IOERR, CANTOPEN, PROTOCOL
+                    raise StoreError('store_failed') from exc
                 raise
         except BaseException:
             conn.close()

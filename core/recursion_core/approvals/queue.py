@@ -172,10 +172,20 @@ def _wake_waiters_of(store, approval_ids) -> None:
         queue._wake_waiters(approval_ids)
 
 
+_EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
 def timestamp_of(seconds: float) -> str:
     """Epoch seconds as a record timestamp (UTC, milliseconds)."""
-    moment = datetime.datetime.fromtimestamp(int(seconds * 1000) / 1000, datetime.timezone.utc)
-    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + "%03d" % (moment.microsecond // 1000) + "Z"
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds):
+        raise ValueError("timestamp_out_of_range")
+    whole = int(seconds * 1000)
+    try:
+        moment = _EPOCH_UTC + datetime.timedelta(milliseconds=whole)
+    except OverflowError:
+        raise ValueError("timestamp_out_of_range") from None
+    return (f"{moment.year:04d}-{moment.month:02d}-{moment.day:02d}T"
+            f"{moment.hour:02d}:{moment.minute:02d}:{moment.second:02d}.{moment.microsecond // 1000:03d}Z")
 
 
 class ApprovalQueue:

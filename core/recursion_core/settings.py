@@ -374,7 +374,10 @@ def _bounded(row: Setting, table: dict):
         return table["value"], None
     if type(until) is not datetime.datetime or until.tzinfo is None or until.utcoffset() is None:
         return None, _QUOTED
-    return table["value"], until.astimezone(datetime.timezone.utc)
+    try:
+        return table["value"], until.astimezone(datetime.timezone.utc)
+    except OverflowError:
+        return None, _QUOTED
 
 
 def _defaults() -> dict:

@@ -227,7 +227,7 @@ class InMemoryRunRegistry:
             raise StopUnattested(run_id, "cgroup_changed")
         proof_gen = attestation.get("generation")
         record_gen = rec.get("generation")
-        if not isinstance(proof_gen, int) or not isinstance(record_gen, int) or proof_gen > record_gen:
+        if type(proof_gen) is not int or type(record_gen) is not int or proof_gen > record_gen:
             raise StopUnattested(run_id, "cgroup_changed")
         member_ids = attestation.get("member_ids")
         if not isinstance(member_ids, list):
@@ -307,6 +307,8 @@ class InMemoryRunRegistry:
         """
         if type(self).list is not InMemoryRunRegistry.list or "list" in vars(self):
             return None
+        if type(limit) is not int or limit < 0:
+            raise ValueError("limit must be a non-negative int")
         with self._lock:
             if after is not None and after not in self._runs:
                 return False, []
@@ -357,7 +359,7 @@ class InMemoryRunRegistry:
         The same ``(member_id, pid)`` is idempotent and does not bump the generation. A new member
         bumps it, so a stop attestation built from the previous generation cannot commit over the join.
         """
-        if not isinstance(member_id, str) or not member_id or not isinstance(pid, int):
+        if not isinstance(member_id, str) or not member_id or type(pid) is not int:
             raise JoinRefused(run_id, "member")
 
         def attempt() -> dict:
@@ -401,13 +403,14 @@ class InMemoryRunRegistry:
         run_id = record["run_id"]
         current = self._runs.get(run_id)
         if current is None:
-            if record.get("generation") not in (None, 0):
-                raise StaleGeneration(run_id, record.get("generation"), None)
+            initial = record.get("generation")
+            if initial is not None and (type(initial) is not int or initial != 0):
+                raise StaleGeneration(run_id, initial, None)
             stored = self._apply(None, 0, record)
         else:
             expected = record.get("generation", None)
-            if not isinstance(expected, int) or expected != current["generation"]:
-                raise StaleGeneration(run_id, expected if isinstance(expected, int) else None, current["generation"])
+            if type(expected) is not int or expected != current["generation"]:
+                raise StaleGeneration(run_id, expected if type(expected) is int else None, current["generation"])
             # The generation matches a stopped record. A payload that is not itself stopped is a
             # different state, so the compare fails and the stop stays terminal.
             if current.get("state") == "stopped" and record.get("state") != "stopped":
@@ -484,7 +487,8 @@ class InMemoryRunRegistry:
         attestation = record.get("stop_attestation")
         if not isinstance(attestation, dict) or attestation.get("proof") not in ATTESTED_PROOFS:
             return False
-        if attestation.get("generation") != expected or attestation.get("cgroup") != record.get("cgroup"):
+        if type(attestation.get("generation")) is not int or attestation.get("generation") != expected \
+                or attestation.get("cgroup") != record.get("cgroup"):
             return False
         if not record.get("cgroup") or attestation.get("cgroup_marker") != record.get("cgroup_marker"):
             return False
@@ -518,8 +522,9 @@ class InMemoryRunRegistry:
         current = self._runs.get(run_id)
         if current is None:
             raise JoinRefused(run_id, "unknown")
-        if current["generation"] != expected_generation:
-            raise StaleGeneration(run_id, expected_generation, current["generation"])
+        if type(expected_generation) is not int or current["generation"] != expected_generation:
+            raise StaleGeneration(run_id, expected_generation if type(expected_generation) is int else None,
+                                  current["generation"])
         if current.get("state") == "stopped":
             raise JoinRefused(run_id, "stopped")
         members = [_member(m) for m in current.get("members") or []]

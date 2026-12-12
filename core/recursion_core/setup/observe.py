@@ -134,7 +134,8 @@ def _require(home, project, state_home) -> None:
             "state_home_unknown",
             "XDG_STATE_HOME is not an absolute path, so no record was written",
         )
-    if any(part in {".", ".."} for part in state_home.split(os.sep)):
+    parts_text = state_home.replace(os.altsep, os.sep) if os.altsep else state_home
+    if any(part in {".", ".."} for part in parts_text.split(os.sep)):
         raise ObserveRefused(
             "state_home_unknown",
             "XDG_STATE_HOME holds a '.' or '..' part, so no record was written",
@@ -213,9 +214,9 @@ def _inspect(path: str, kind: str, root: str, home: str, denied_ids: set) -> dic
     row["exists"] = True
     row["size"] = info.st_size
     row["owner_only"] = (stat.S_IMODE(info.st_mode) & 0o077) == 0
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    if _stat_is_reparse(info) or not stat.S_ISREG(info.st_mode):
         row["state"] = "unknown"
-        row["detail"] = "not_followed" if stat.S_ISLNK(info.st_mode) else "unreadable"
+        row["detail"] = "not_followed" if _stat_is_reparse(info) else "unreadable"
         return row
     # One link, visible before the open. Any other hard link is not read.
     if info.st_nlink != 1:
@@ -321,7 +322,7 @@ def _denied_ids(home: str) -> set:
 def _allow_json(data: bytes):
     try:
         parsed = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if type(parsed) is not dict:
         return None
@@ -331,7 +332,7 @@ def _allow_json(data: bytes):
 def _allow_toml(data: bytes):
     try:
         parsed = tomllib.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if type(parsed) is not dict:
         return None
@@ -609,7 +610,7 @@ def _persist(state_home: str, home: str, report: dict) -> str:
     path = os.path.join(directory, _RECORD_NAME)
     if is_denied(path, home) or is_denied(directory, home):
         raise ObserveRefused("state_home_unknown", "the state folder is a sign-in path, so no record was written")
-    if os.path.islink(state_home):
+    if _path_is_link_or_junction(state_home):
         raise OSError(errno.ELOOP, "link", state_home)
     base = home if _text_under(state_home, home) else state_home
     dir_fd = None
@@ -672,19 +673,39 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
     os.chmod(path, 0o700)
 
 
-def _refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
+def _stat_is_reparse(info: os.stat_result) -> bool:
     if stat.S_ISLNK(info.st_mode):
+        return True
+    return os.name == "nt" and getattr(info, "st_reparse_tag", 0) != 0
+
+
+def _path_is_link_or_junction(path: str) -> bool:
+    if os.path.islink(path):
+        return True
+    if os.name == "nt":
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None and isjunction(path):
+            return True
+        try:
+            return getattr(os.lstat(path), "st_reparse_tag", 0) != 0
+        except OSError:
+            return False
+    return False
+
+
+def _refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
+    if _stat_is_reparse(info):
         raise OSError(errno.ELOOP, "link", path) from cause
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(errno.ENOTDIR, "not a directory", path) from cause
 
 
 def _real_dir(path: str) -> bool:
-    return os.path.isdir(path) and not os.path.islink(path)
+    return os.path.isdir(path) and not _path_is_link_or_junction(path)
 
 
 def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
-    """Refuse when any existing component of ``path`` below ``base`` is a symlink."""
+    """Refuse when any existing component of ``path`` below ``base`` is a symlink or NTFS junction."""
 
     norm_path = os.path.abspath(path)
     if base is not None and _text_under(norm_path, os.path.abspath(base)):
@@ -698,7 +719,7 @@ def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
         parts = [part for part in rest.split(os.sep) if part]
     for part in parts:
         current = os.path.join(current, part)
-        if os.path.islink(current):
+        if _path_is_link_or_junction(current):
             raise OSError(errno.ELOOP, "link", current)
         if not os.path.lexists(current):
             return
@@ -713,7 +734,7 @@ def _is_link(target: str, *, dir_fd: int | None) -> bool:
         )
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode)
+    return _stat_is_reparse(info)
 
 
 _NT_SHARE_RETRIES = 30
@@ -822,7 +843,7 @@ def _unlink_regular(target: str, *, dir_fd: int | None) -> None:
         )
     except FileNotFoundError:
         return
-    if not stat.S_ISLNK(info.st_mode):
+    if not _stat_is_reparse(info):
         if dir_fd is None:
             os.unlink(target)
         else:
@@ -898,7 +919,7 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
     except BaseException:
         _unlink_regular(tmp_ref, dir_fd=dir_fd)
         raise
-    if dir_fd is None and not os.path.islink(path):
+    if dir_fd is None and not _path_is_link_or_junction(path):
         _retry_nt_sharing(lambda: os.chmod(path, 0o600), before=check_not_link)
 
 

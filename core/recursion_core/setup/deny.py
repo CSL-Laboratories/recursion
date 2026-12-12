@@ -91,18 +91,36 @@ def is_denied(path, home: str) -> bool:
     # Windows reads a trailing dot or space off a name and takes a name such as nul for a device,
     # except after \\?\, so the folded name can be another file: the resolved name as given is
     # probed too.
-    return _same_file(names[-1], entries) or (given != names[-1] and _same_file(given, entries))
+    if _same_file(names[-1], entries) or (given != names[-1] and _same_file(given, entries)):
+        return True
+    # Another spelling of a folder that exists (a UNC admin share of this disk, an 8.3 name) can reach a
+    # denied entry that does not exist yet: the deepest existing folder is compared by identity.
+    return any(_alias(name, entries) for name in names) or (given not in names and _alias(given, entries))
 
 
 def _names(text: str) -> tuple[str, ...]:
     return _spellings(text)[0]
 
 
+def _strip_nt_streams(text: str) -> str:
+    """Strip Windows NTFS alternate data stream suffixes (``:stream``, ``::$DATA``) from path components."""
+    if os.name != "nt":
+        return text
+    drive, tail = os.path.splitdrive(text)
+    if ":" not in tail:
+        return text
+    return drive + os.sep.join(part.split(":", 1)[0] for part in tail.split(os.sep))
+
+
 def _spellings(text: str) -> tuple[tuple[str, ...], str]:
     plain = _fold(os.path.abspath(text))
     given = os.path.realpath(text)
     resolved = _fold(given)
-    return ((plain,) if resolved == plain else (plain, resolved)), given
+    seen: list[str] = []
+    for candidate in (plain, _strip_nt_streams(plain), resolved, _strip_nt_streams(resolved)):
+        if candidate not in seen:
+            seen.append(candidate)
+    return tuple(seen), given
 
 
 def _within(name: str, denied: str) -> bool:
@@ -154,6 +172,34 @@ def _same_file(resolved: str, entries) -> bool:
         if parent == probe:
             return False
         probe = parent
+
+
+def _alias(path: str, entries) -> bool:
+    tail: list[str] = []
+    probe = path
+    while _identity(probe) is None:
+        parent, leaf = os.path.split(probe)
+        if parent == probe or not leaf:
+            return False
+        tail.insert(0, _strip_nt_streams(leaf).rstrip(" .") if os.name == "nt" else leaf)
+        probe = parent
+    if not tail:
+        return False
+    mark = _identity(probe)
+    for denied in entries:
+        below: list[str] = []
+        anchor = denied
+        while True:
+            if _identity(anchor) == mark:
+                if _within(os.sep.join(["", *tail]), os.sep.join(["", *below])):
+                    return True
+                break
+            parent, leaf = os.path.split(anchor)
+            if parent == anchor or not leaf:
+                break
+            below.insert(0, leaf)
+            anchor = parent
+    return False
 
 
 def _place(home: str, raw) -> str | None:

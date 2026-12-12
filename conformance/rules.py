@@ -41,7 +41,9 @@ import decimal
 import datetime
 import hashlib
 import json
+import math
 import re
+import threading
 from pathlib import Path
 
 MAX_INT = 2**53 - 1          # the largest whole number every binary64 reader keeps exact
@@ -171,7 +173,7 @@ def check_value(value, depth: int = 0) -> None:
         raise Refused("not_a_json_value")
 
 
-def unnormalised(value) -> bool:
+def unnormalised(value, depth: int = 0) -> bool:
     """True when a held value carries a number that is not in its bound form: a float whose value is
     integral (``1.0``, where the bound value is the whole number ``1``) or minus zero (bound as ``0``).
 
@@ -179,28 +181,32 @@ def unnormalised(value) -> bool:
     dispatch can. In a language with one number type the first case does not exist and the second is
     ``Object.is(x, -0)``.
     """
+    if depth > MAX_DEPTH:
+        raise Refused("too_deep")
     if type(value) is float:
         return value.is_integer()
     if isinstance(value, dict):
-        return any(unnormalised(item) for item in value.values())
+        return any(unnormalised(item, depth + 1) for item in value.values())
     if isinstance(value, (list, tuple)):
-        return any(unnormalised(item) for item in value)
+        return any(unnormalised(item, depth + 1) for item in value)
     return False
 
 
-def normalised(value):
+def normalised(value, depth: int = 0):
     """The same value in its bound form: every float whose value is integral and inside the exact range is
     the whole number, and so minus zero is ``0``. Nothing else is touched, and a value outside the profile
     is left for ``check_value`` to refuse. This is what ``read_strict`` does to what it reads; a value that
     reaches the core another way (a changed effect, a record read back from where it is durable) goes
     through this before it is digested, drawn or carried out.
     """
+    if depth > MAX_DEPTH:
+        raise Refused("too_deep")
     if type(value) is float and value.is_integer() and abs(value) <= MAX_INT:
         return int(value)
     if isinstance(value, dict):
-        return {key: normalised(item) for key, item in value.items()}
+        return {key: normalised(item, depth + 1) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [normalised(item) for item in value]
+        return [normalised(item, depth + 1) for item in value]
     return value
 
 
@@ -269,7 +275,7 @@ def _string_text(text: str, display: bool) -> str:
     return "".join(out)
 
 
-def text_of(value, display: bool = False) -> str:
+def text_of(value, display: bool = False, depth: int = 0) -> str:
     """The text of a value as RFC 8785 writes it: no spaces, keys in the order of their UTF-16 code
     units, numbers as ``number_text`` writes them, strings with the short escapes, lower-case ``\\u``
     escapes for the other characters below U+0020, and every other character as itself. The UTF-8 bytes
@@ -281,6 +287,8 @@ def text_of(value, display: bool = False) -> str:
     never give the same text, because an escape the engine itself wrote is shown with its backslash
     doubled.
     """
+    if depth > MAX_DEPTH:
+        raise Refused("too_deep")
     if value is None:
         return "null"
     if value is True:
@@ -292,10 +300,10 @@ def text_of(value, display: bool = False) -> str:
     if isinstance(value, str):
         return _string_text(value, display)
     if isinstance(value, (list, tuple)):
-        return "[" + ",".join(text_of(item, display) for item in value) + "]"
+        return "[" + ",".join(text_of(item, display, depth + 1) for item in value) + "]"
     if isinstance(value, dict):
         keys = sorted(value, key=lambda key: key.encode("utf-16-be", "surrogatepass"))
-        return "{" + ",".join(_string_text(key, display) + ":" + text_of(value[key], display) for key in keys) + "}"
+        return "{" + ",".join(_string_text(key, display) + ":" + text_of(value[key], display, depth + 1) for key in keys) + "}"
     raise Refused("not_a_json_value")
 
 
@@ -519,9 +527,14 @@ def approval_problems(record: dict) -> list:
             source == "engine_tool" and record.get("session_id") != effect.get("session_id"))):
         problems.append("envelope")
     seen = []
+    rec_rev = record.get("revision", 0)
     for opening in record.get("opened_by") or ():
-        who = (opening.get("principal"), opening.get("surface"), opening.get("revision"))
-        if who in seen or not isinstance(opening.get("revision"), int) or opening["revision"] > record.get("revision", 0):
+        if not isinstance(opening, dict):
+            problems.append("opened_by")
+            break
+        open_rev = opening.get("revision")
+        who = (opening.get("principal"), opening.get("surface"), open_rev)
+        if (who in seen or type(open_rev) is not int or type(rec_rev) is not int or open_rev > rec_rev):
             problems.append("opened_by")
             break
         seen.append(who)
@@ -530,8 +543,11 @@ def approval_problems(record: dict) -> list:
 
 # ----------------------------------------------------------------------------- the shape of a record
 PUBLISHED = Path(__file__).resolve().parent.parent / "schemas" / "control" / "v1"
+_READ_LOCK = threading.Lock()
 _READ: dict = {}
 _READ_LOCATIONS: dict = {}      # the published set's schema locations, found once, when the whole set has been checked
+_MAX_SCHEMA_DEPTH = 256
+_MAX_FITS_DEPTH = 256
 _NOT_RULES = ("$schema", "$id", "$defs", "title", "description", "x-version", "then", "else")
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _DOCUMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -547,7 +563,7 @@ def _count(want) -> bool:
 
 
 def _number(want) -> bool:
-    return isinstance(want, (int, float)) and not isinstance(want, bool)
+    return isinstance(want, (int, float)) and not isinstance(want, bool) and math.isfinite(want)
 
 
 def _names(want) -> bool:
@@ -581,24 +597,29 @@ _RULE_VALUE = {
 def published() -> dict:
     """The schemas of the published folder beside this file, by file name. Read once, and checked once by the
     first ``fits`` that reads them: they are not changed in place afterwards."""
-    if not _READ:
-        for file in sorted(PUBLISHED.glob("*.json")):
-            schema = json.loads(file.read_text(encoding="utf-8"))
-            if isinstance(schema, dict) and "$schema" in schema:
-                _READ[file.name] = schema
-    return _READ
+    with _READ_LOCK:
+        if not _READ:
+            loaded = {}
+            for file in sorted(PUBLISHED.glob("*.json")):
+                schema = json.loads(file.read_text(encoding="utf-8"))
+                if isinstance(schema, dict) and "$schema" in schema:
+                    loaded[file.name] = schema
+            _READ.update(loaded)
+        return _READ
 
 
 def _pointer(tokens) -> str:
     return "".join("/" + str(token).replace("~", "~0").replace("/", "~1") for token in tokens)
 
 
-def _walk(name: str, schema, at: tuple, found: set, refs: list, same: dict) -> None:
+def _walk(name: str, schema, at: tuple, found: set, refs: list, same: dict, depth: int = 0) -> None:
     """Every schema location of one document, from the location ``at`` down: a location is recorded by its tokens
     and checked for the vocabulary this reader supports. Values of const and enum, the names of properties and
     of definitions, and instance data are not schema locations and are not walked. ``same`` gets, for each
     location, the locations read against the same value as it (its alternatives, its conditions, its $ref)."""
     where = f"{name}#{_pointer(at)}"
+    if depth > _MAX_SCHEMA_DEPTH:
+        raise ValueError(f"{where} exceeds maximum schema nesting depth")
     if isinstance(schema, bool):
         found.add(at)
         return
@@ -613,17 +634,19 @@ def _walk(name: str, schema, at: tuple, found: set, refs: list, same: dict) -> N
             if not isinstance(want, dict):
                 raise ValueError(f"{where}: {keyword} is not schemas by name")
             for key, part in want.items():
-                _walk(name, part, at + (keyword, key), found, refs, same)
+                if not isinstance(key, str):
+                    raise ValueError(f"{where}: {keyword} names must be strings")
+                _walk(name, part, at + (keyword, key), found, refs, same, depth + 1)
         elif keyword in _SCHEMA_LIST:
             if not isinstance(want, list) or not want:
                 raise ValueError(f"{where}: {keyword} is not a list of schemas")
             for index, part in enumerate(want):
                 edges.append((name, at + (keyword, index)))
-                _walk(name, part, at + (keyword, index), found, refs, same)
+                _walk(name, part, at + (keyword, index), found, refs, same, depth + 1)
         elif keyword in _ONE_SCHEMA:
             if keyword in _SAME_VALUE:
                 edges.append((name, at + (keyword,)))
-            _walk(name, want, at + (keyword,), found, refs, same)
+            _walk(name, want, at + (keyword,), found, refs, same, depth + 1)
         elif keyword == "$ref":
             if not isinstance(want, str):
                 raise ValueError(f"{where}: $ref is not a string")
@@ -710,10 +733,13 @@ def _locations(schemas: dict) -> dict:
 
 def _supported(schemas: dict) -> dict:
     """The schema locations of a checked set: the published set's are found once, any other set's every time."""
-    if schemas is _READ and _READ:
-        if not _READ_LOCATIONS:
-            _READ_LOCATIONS.update(_locations(_READ))
-        return _READ_LOCATIONS
+    if schemas is _READ:
+        with _READ_LOCK:
+            if _READ:
+                if not _READ_LOCATIONS:
+                    locs = _locations(_READ)
+                    _READ_LOCATIONS.update(locs)
+                return _READ_LOCATIONS
     return _locations(schemas)
 
 
@@ -725,29 +751,39 @@ def _kind(value) -> str:
     if isinstance(value, int):
         return "integer"
     if isinstance(value, float):
+        if not math.isfinite(value):
+            return "none"
         return "integer" if value.is_integer() else "number"    # as the dialect has it: 1.0 is an integer
     return {str: "string", list: "array", dict: "object"}.get(type(value), "none")
 
 
-def _same(one, other) -> bool:
+def _same(one, other, depth: int = 0) -> bool:
     """Equal as JSON values: true is not 1, and 1 is 1.0."""
+    if depth > _MAX_FITS_DEPTH:
+        raise ValueError("value exceeds maximum nesting depth")
     if isinstance(one, bool) or isinstance(other, bool):
         return isinstance(one, bool) and isinstance(other, bool) and one == other
     if isinstance(one, (int, float)) and isinstance(other, (int, float)):
+        if (isinstance(one, float) and not math.isfinite(one)) or (isinstance(other, float) and not math.isfinite(other)):
+            return False
         return one == other
     if type(one) is not type(other):
         return False
     if isinstance(one, list):
-        return len(one) == len(other) and all(_same(a, b) for a, b in zip(one, other))
+        return len(one) == len(other) and all(_same(a, b, depth + 1) for a, b in zip(one, other))
     if isinstance(one, dict):
-        return one.keys() == other.keys() and all(_same(item, other[key]) for key, item in one.items())
+        return one.keys() == other.keys() and all(_same(item, other[key], depth + 1) for key, item in one.items())
     return one == other
 
 
-def _fits(schemas: dict, base: str, schema, value) -> bool:
+def _fits(schemas: dict, base: str, schema, value, depth: int = 0) -> bool:
+    if depth > _MAX_FITS_DEPTH:
+        raise ValueError("schema or instance exceeds maximum nesting depth")
     if isinstance(schema, bool):
         return schema
-    text, number = isinstance(value, str), isinstance(value, (int, float)) and not isinstance(value, bool)
+    text = isinstance(value, str)
+    number = (isinstance(value, (int, float)) and not isinstance(value, bool)
+              and (not isinstance(value, float) or math.isfinite(value)))
     array, record = isinstance(value, list), isinstance(value, dict)
     for keyword, want in schema.items():
         if keyword in _NOT_RULES:
@@ -757,7 +793,7 @@ def _fits(schemas: dict, base: str, schema, value) -> bool:
             name, node = name or base, schemas[name or base]
             for part in pointer.split("/")[1:]:
                 node = node[part.replace("~1", "/").replace("~0", "~")]
-            ok = _fits(schemas, name, node, value)
+            ok = _fits(schemas, name, node, value, depth + 1)
         elif keyword == "type":
             wanted = want if isinstance(want, list) else [want]
             ok = _kind(value) in wanted or (number and "number" in wanted)
@@ -766,15 +802,15 @@ def _fits(schemas: dict, base: str, schema, value) -> bool:
         elif keyword == "const":
             ok = _same(value, want)
         elif keyword == "allOf":
-            ok = all(_fits(schemas, base, part, value) for part in want)
+            ok = all(_fits(schemas, base, part, value, depth + 1) for part in want)
         elif keyword == "anyOf":
-            ok = any(_fits(schemas, base, part, value) for part in want)
+            ok = any(_fits(schemas, base, part, value, depth + 1) for part in want)
         elif keyword == "oneOf":
-            ok = sum(1 for part in want if _fits(schemas, base, part, value)) == 1
+            ok = sum(1 for part in want if _fits(schemas, base, part, value, depth + 1)) == 1
         elif keyword == "not":
-            ok = not _fits(schemas, base, want, value)
+            ok = not _fits(schemas, base, want, value, depth + 1)
         elif keyword == "if":
-            ok = _fits(schemas, base, schema.get("then" if _fits(schemas, base, want, value) else "else", True), value)
+            ok = _fits(schemas, base, schema.get("then" if _fits(schemas, base, want, value, depth + 1) else "else", True), value, depth + 1)
         elif keyword == "minLength":
             ok = not text or len(value) >= want
         elif keyword == "maxLength":
@@ -801,20 +837,32 @@ def _fits(schemas: dict, base: str, schema, value) -> bool:
         elif keyword == "uniqueItems":
             ok = not (want and array) or not any(_same(a, b) for i, a in enumerate(value) for b in value[:i])
         elif keyword == "items":
-            ok = not array or all(_fits(schemas, base, want, item) for item in value)
+            ok = not array or all(_fits(schemas, base, want, item, depth + 1) for item in value)
         elif keyword == "required":
             ok = not record or all(name in value for name in want)
         elif keyword == "properties":
-            ok = not record or all(_fits(schemas, base, part, value[name]) for name, part in want.items() if name in value)
+            ok = not record or all(_fits(schemas, base, part, value[name], depth + 1) for name, part in want.items() if name in value)
         elif keyword == "additionalProperties":
             named = schema.get("properties", {})
-            ok = not record or all(_fits(schemas, base, want, item) for name, item in value.items() if name not in named)
+            ok = not record or all(_fits(schemas, base, want, item, depth + 1) for name, item in value.items() if name not in named)
         elif keyword == "dependentRequired":
             ok = not record or all(other in value for name, others in want.items() if name in value for other in others)
         else:
             raise ValueError(f"the schema uses {keyword!r}, which this reader does not know")
         if not ok:
             return False
+    return True
+
+
+def _finite(value, depth: int = 0) -> bool:
+    if depth > _MAX_FITS_DEPTH:
+        raise ValueError("value exceeds maximum nesting depth")
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_finite(item, depth + 1) for item in value)
+    if isinstance(value, dict):
+        return all(_finite(item, depth + 1) for item in value.values())
     return True
 
 
@@ -855,10 +903,14 @@ def fits(ref: str, value, schemas: dict | None = None) -> bool:
     alternatives or conditions without reading a deeper value (``{"$ref": "#"}``) is refused as well: the
     dialect leaves it undefined, and reading it would never end.
     """
+    if not isinstance(ref, str):
+        raise ValueError(f"the reference {ref!r} must be a string")
     schemas = published() if schemas is None else schemas
     found = _supported(schemas)
     name, _, _ = ref.partition("#")
     _target(schemas, found, name, ref)
+    if not _finite(value):  # NaN and the infinities are not JSON values (RFC 8259 section 6): no schema admits one
+        return False
     return _fits(schemas, name, {"$ref": ref}, value)
 
 

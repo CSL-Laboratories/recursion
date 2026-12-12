@@ -865,9 +865,39 @@ def _probe_plugins():
         trust.close()
 
 
+def _is_trusted_path_entry(entry: str) -> bool:
+    if not entry or "\x00" in entry:
+        return False
+    if os.name == "nt":
+        drive, _ = os.path.splitdrive(entry)
+        return bool(drive) and os.path.isabs(entry)
+    return os.path.isabs(entry)
+
+
 def _absolute_path(value: str) -> str:
-    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
-    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
+    """PATH without empty, relative, or drive-relative entries."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if _is_trusted_path_entry(entry))
+
+
+def _which_no_cwd(command: str, search: str) -> str | None:
+    """Locate ``command`` strictly inside ``search`` without searching the current folder."""
+    if not command or not search or os.path.dirname(command):
+        return None
+    if os.name == "nt":
+        exts = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_cmd = command.lower()
+        names = [command] if any(lower_cmd.endswith(ext.lower()) for ext in exts) else [command + ext for ext in exts]
+    else:
+        names = [command]
+    mode = os.F_OK | os.X_OK
+    for folder in search.split(os.pathsep):
+        if not _is_trusted_path_entry(folder):
+            continue
+        for name in names:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, mode):
+                return candidate
+    return None
 
 
 def _probe_engines():
@@ -880,8 +910,8 @@ def _probe_engines():
             rows.append(_body("unknown", "no command name is known for this engine", None, engine))
             continue
         search = _absolute_path(os.environ.get("PATH", os.defpath))
-        found = shutil.which(command, path=search) if search else None
-        if not found or not os.path.isabs(found):
+        found = _which_no_cwd(command, search) if search else None
+        if not found or not _is_trusted_path_entry(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
         rows.append(_version(engine, found))
@@ -898,11 +928,16 @@ def _version(engine: str, binary: str):
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+        if os.name == "nt":
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
+            pathext = os.environ.get("PATHEXT")
+            if pathext:
+                env["PATHEXT"] = pathext
         try:
             done = subprocess.run(
                 [binary, "--version"],
                 capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
-                stdin=subprocess.DEVNULL, env=env, check=False,
+                stdin=subprocess.DEVNULL, cwd=scratch, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)

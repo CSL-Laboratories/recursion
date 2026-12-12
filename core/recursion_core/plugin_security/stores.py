@@ -53,9 +53,11 @@ root's or this user's (``_check_ancestors``). POSIX ACLs are not read. Code runn
 can still swap any of it (the B17 limit in ``authority.py``). The open uses SQLite's ``mode=rw``: a
 store deleted after the check is refused ``P_missing``, never created empty.
 Owners and mode bits are POSIX: on Windows there is no ``os.geteuid``, ``st_uid`` is always 0 and
-every file reports group and world write, so there only the link and type checks apply. Recursion's
+every file reports group and world write, so there only the link, reparse-point, and type checks
+apply. On Windows, ``_check_entry`` and ``_check_ancestors`` also refuse reparse-point entries and
+ancestor directories (including NTFS junctions and mount points) with ``P_untrusted``. Recursion's
 daemon and installer refuse to run off Linux (``platform_unsupported``); this core's own tests run
-on Windows too, and its stores open there as they did before this module.
+on Windows too, where non-reparse stores continue to open as before.
 """
 
 from __future__ import annotations
@@ -113,6 +115,13 @@ def _absolute(path: object, prefix: str) -> str:
     return text
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if not flag:
+        return False
+    return bool(getattr(info, "st_file_attributes", 0) & flag)
+
+
 def _check_entry(path: str, prefix: str, *, folder: bool, required: bool) -> bool:
     """lstat ``path`` and refuse it unless it is ours. False when it is absent and not required."""
     try:
@@ -126,6 +135,8 @@ def _check_entry(path: str, prefix: str, *, folder: bool, required: bool) -> boo
     name = os.path.basename(path) or path
     if stat.S_ISLNK(info.st_mode):
         raise Refused(f"{prefix}_untrusted", f"{name} is a symlink")
+    if _is_reparse(info):
+        raise Refused(f"{prefix}_untrusted", f"{name} is a reparse point")
     if folder and not stat.S_ISDIR(info.st_mode):
         raise Refused(f"{prefix}_untrusted", f"{name} is not a folder")
     if not folder and not stat.S_ISREG(info.st_mode):
@@ -153,8 +164,11 @@ def _check_ancestors(folder: str, prefix: str) -> None:
     world-writable, not a link).
     POSIX ACLs are not read.
     """
+    if os.name == "nt":
+        _check_nt_ancestors(folder, prefix)
+        return
     if os.name != "posix":
-        return  # no POSIX owners here (Windows): see the module's docstring
+        return  # no POSIX owners here: see the module's docstring
     trusted = (0, os.geteuid())
     names = [name for name in os.path.dirname(folder).split("/") if name]
     current, links = "/", 0
@@ -184,6 +198,23 @@ def _check_ancestors(folder: str, prefix: str) -> None:
             raise Refused(f"{prefix}_untrusted", f"{candidate} is not a folder")
         _trusted_folder(candidate, info, trusted, prefix)
         current = candidate
+
+
+def _check_nt_ancestors(folder: str, prefix: str) -> None:
+    """Refuse Windows junctions, symlinks, or non-folders above the store's folder."""
+    current = os.path.dirname(folder)
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        info = _lstat(current, prefix)
+        if _is_reparse(info):
+            raise Refused(f"{prefix}_untrusted", f"{current} is a reparse point")
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused(f"{prefix}_untrusted", f"{current} is not a folder")
+        current = parent
 
 
 def _lstat(path: str, prefix: str) -> os.stat_result:

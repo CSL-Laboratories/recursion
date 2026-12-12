@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import tomllib
 
 from recursion_core.setup.deny import denied_paths, is_denied
@@ -248,8 +249,17 @@ def _folder_path(key: str) -> bool:
     return "\n" not in key and "\r" not in key and "\x00" not in key
 
 
+def _is_sealed_claude_json(path: str) -> bool:
+    name = os.path.basename(path)
+    if os.name == "nt":
+        name = name.split(":", 1)[0].rstrip(". ").casefold()
+    elif sys.platform == "darwin":
+        name = name.casefold()
+    return name == ".claude.json"
+
+
 def _blocked(path: str, home: str, denied_ids: set) -> bool:
-    if is_denied(path, home) or os.path.basename(path) == ".claude.json":
+    if is_denied(path, home) or _is_sealed_claude_json(path):
         return True
     try:
         info = os.lstat(path)
@@ -261,7 +271,7 @@ def _blocked(path: str, home: str, denied_ids: set) -> bool:
         real = os.path.realpath(path)
     except (OSError, ValueError):
         return True
-    return is_denied(real, home) or os.path.basename(real) == ".claude.json"
+    return is_denied(real, home) or _is_sealed_claude_json(real)
 
 
 def _denied_ids(home: str) -> set:

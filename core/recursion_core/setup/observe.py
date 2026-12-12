@@ -45,6 +45,7 @@ import sys
 import shutil
 import stat
 import subprocess
+import threading
 import time
 import tomllib
 
@@ -721,7 +722,7 @@ _NT_SHARE_WINERRORS = (5, 32)  # ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
 _NT_SHARE_FIRST_SLEEP = 0.002
 _NT_SHARE_MAX_SLEEP = 0.06
 _NT_SHARE_JITTER = 0.25
-_NT_SHARE_DEADLINE = 2.0
+_NT_SHARE_DEADLINE = 4.0
 
 
 def _nt_share_delay(attempt: int) -> float:
@@ -767,6 +768,62 @@ def _retry_nt_sharing(action, *, before=None):
                 raise
         time.sleep(delay)
         attempt += 1
+
+
+_NT_PATH_LOCKS_GUARD = threading.Lock()
+_NT_PATH_LOCKS: dict[str, list] = {}
+
+
+def _nt_lock_key(path: str) -> str:
+    full = path if os.path.isabs(path) else os.path.abspath(path)
+    return os.path.normcase(os.path.normpath(full)).lower()
+
+
+class _NtPathLock:
+    """Serialize in-process Windows replace, chmod and read calls on the same record path."""
+
+    __slots__ = ("_key", "_entry")
+
+    def __init__(self, path: str) -> None:
+        self._key = _nt_lock_key(path) if os.name == "nt" else None
+        self._entry = None
+
+    def __enter__(self) -> None:
+        key = self._key
+        if key is None:
+            return
+        with _NT_PATH_LOCKS_GUARD:
+            entry = _NT_PATH_LOCKS.get(key)
+            if entry is None:
+                entry = [threading.RLock(), 0]
+                _NT_PATH_LOCKS[key] = entry
+            entry[1] += 1
+            self._entry = entry
+        try:
+            entry[0].acquire()
+        except BaseException:
+            self._release_ref()
+            raise
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        entry = self._entry
+        if entry is None:
+            return
+        try:
+            entry[0].release()
+        finally:
+            self._release_ref()
+
+    def _release_ref(self) -> None:
+        key = self._key
+        entry = self._entry
+        self._entry = None
+        if key is None or entry is None:
+            return
+        with _NT_PATH_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0 and _NT_PATH_LOCKS.get(key) is entry:
+                del _NT_PATH_LOCKS[key]
 
 
 _NT_KERNEL32 = None
@@ -873,6 +930,7 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
         if _is_link(target_ref, dir_fd=None):
             raise OSError(errno.ELOOP, "link", path)
 
+    replaced = False
     try:
         try:
             view = memoryview(blob)
@@ -888,18 +946,24 @@ def _write_bytes(path: str, blob: bytes, *, dir_fd: int | None = None) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        if _is_link(target_ref, dir_fd=dir_fd):
-            raise OSError(errno.ELOOP, "link", path)
         if dir_fd is None:
-            _retry_nt_sharing(lambda: os.replace(tmp_ref, target_ref), before=check_not_link)
+            with _NtPathLock(path):
+                if _is_link(target_ref, dir_fd=None):
+                    raise OSError(errno.ELOOP, "link", path)
+                _retry_nt_sharing(lambda: os.replace(tmp_ref, target_ref), before=check_not_link)
+                replaced = True
+                if not os.path.islink(path):
+                    _retry_nt_sharing(lambda: os.chmod(path, 0o600), before=check_not_link)
         else:
+            if _is_link(target_ref, dir_fd=dir_fd):
+                raise OSError(errno.ELOOP, "link", path)
             os.replace(tmp_ref, target_ref, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            replaced = True
             os.fsync(dir_fd)
     except BaseException:
-        _unlink_regular(tmp_ref, dir_fd=dir_fd)
+        if not replaced:
+            _unlink_regular(tmp_ref, dir_fd=dir_fd)
         raise
-    if dir_fd is None and not os.path.islink(path):
-        _retry_nt_sharing(lambda: os.chmod(path, 0o600), before=check_not_link)
 
 
 def _read_flags() -> int:
@@ -925,9 +989,14 @@ def _read_record(path: str, *, dir_fd: int | None = None) -> str:
             if _is_link(target_ref, dir_fd=None):
                 raise OSError(errno.ELOOP, "link", path)
 
-        fd = _retry_nt_sharing(lambda: _open_record_nt(target_ref, flags), before=check_not_link)
-    else:
-        fd = os.open(target_ref, flags, dir_fd=dir_fd)
+        with _NtPathLock(path):
+            fd = _retry_nt_sharing(lambda: _open_record_nt(target_ref, flags), before=check_not_link)
+            return _read_record_fd(fd, path)
+    fd = os.open(target_ref, flags, dir_fd=dir_fd)
+    return _read_record_fd(fd, path)
+
+
+def _read_record_fd(fd: int, path: str) -> str:
     try:
         chunks = []
         total = 0

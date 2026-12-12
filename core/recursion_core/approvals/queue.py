@@ -90,9 +90,8 @@ record and is answered ``conflict``/``already_resolved``. A store that lets two 
 refuses the second one's write instead; the dispatcher then answers ``unavailable``, keeps no receipt, and
 the same command retried is ``already_resolved``. In both, one answer wins and none is taken twice.
 
-Deadlines, PROVISIONAL (the brief's question to Lucas, not yet answered; built with its recommendation
-(b), marked here so one line changes): 15 minutes for an engine's tool call, 300 seconds for a plugin's
-effect.
+Default approval deadlines (configurable at ``DEADLINE_SECONDS`` below): 15 minutes for an
+engine's tool call, 300 seconds for a plugin's effect.
 """
 
 from __future__ import annotations
@@ -124,7 +123,7 @@ __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
 log = logging.getLogger(__name__)
 
-# PROVISIONAL: the brief's question (b) to Lucas, not yet answered. A plugin effect's deadline is the gate's one
+# Default approval deadlines. A plugin effect's deadline is the gate's one
 # named value, so the gate and the queue cannot disagree on it.
 DEADLINE_SECONDS = {"engine_tool": 15 * 60, "plugin_effect": APPROVAL_DEADLINE_SECONDS}
 RETRY_SECONDS = 1.0  # the deadline worker's pause after a failure before it tries again

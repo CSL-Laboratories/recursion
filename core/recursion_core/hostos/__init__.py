@@ -58,7 +58,7 @@ class LinuxHooks:
         import subprocess
 
         call = subprocess.run if call is None else call
-        refusal = f'Linger=yes required for operator {user}; founder host setup needed'
+        refusal = f'Linger=yes required for operator {user}; run loginctl enable-linger {user}'
         try:
             result = call(['loginctl', 'show-user', user, '--property=Linger', '--value'],
                           check=True, text=True, capture_output=True, timeout=15)

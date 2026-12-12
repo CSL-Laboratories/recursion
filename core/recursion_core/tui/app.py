@@ -1312,7 +1312,9 @@ class TuiApp:
             omitted = n - count
             body = ", ".join(names[:count])
             candidate = f"{label}: {body}" if omitted == 0 else f"{label}: {body} ({omitted} more not named here)"
-            if sum(cell_width(c) for c in candidate) > width:
+            cells = (len(candidate) if candidate.isascii() and candidate.isprintable()
+                     else sum(cell_width(c) for c in candidate))
+            if cells > width:
                 break
             line = candidate
         return line

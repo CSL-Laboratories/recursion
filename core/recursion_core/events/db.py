@@ -979,6 +979,19 @@ def _has_sql(statement: str) -> bool:
 
 
 def _statements(ddl: str):
+    if type(ddl) is str:
+        start = pos = 0
+        while (end := ddl.find(';', pos)) >= 0:
+            pos = end + 1
+            statement = ddl[start:pos]
+            if sqlite3.complete_statement(statement):
+                yield statement
+                start = pos
+        tail = ddl[start:]
+        if tail.strip():
+            yield tail
+        return
+
     statement = ''
     for line in ddl.splitlines(keepends=True):
         for char in line:

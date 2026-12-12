@@ -7,7 +7,9 @@
 // Code points are written as numbers on purpose: no invisible character appears in this file.
 
 const MAX_SEQ = 4096;
-const EXTRA = new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0]);
+const EXTRA = new Set([
+  0x034f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180b, 0x180c, 0x180d, 0x180e, 0x180f, 0x3164, 0xffa0,
+]);
 const STRING_INTRO = new Map([["]", "OSC"], ["P", "DCS"], ["X", "SOS"], ["^", "PM"], ["_", "APC"]]);
 const C1_STRING = new Map([[0x9d, "OSC"], [0x90, "DCS"], [0x98, "SOS"], [0x9e, "PM"], [0x9f, "APC"]]);
 const NAMED = new Map([[0x07, "BEL"], [0x08, "BS"], [0x7f, "DEL"], [0x0b, "VT"], [0x0c, "FF"], [0x18, "CAN"], [0x1a, "SUB"]]);
@@ -34,6 +36,7 @@ export function marker(name) {
 function isMarked(o, ch) {
   if (o < 0x20 || o === 0x7f || (o >= 0x80 && o <= 0x9f)) return true;
   if ((o >= 0xfe00 && o <= 0xfe0f) || (o >= 0xe0100 && o <= 0xe01ef)) return true;
+  if ((o >= 0xd800 && o <= 0xdfff) || (o >= 0xe0000 && o <= 0xe007f)) return true;
   if (o < 0x80) return false;
   if (EXTRA.has(o)) return true;
   return INVISIBLE.test(ch);

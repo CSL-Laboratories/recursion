@@ -616,7 +616,8 @@ def _timestamp(epoch: float) -> str | None:
     """
     if not _FIRST_EPOCH <= epoch <= _LAST_EPOCH:
         return None
-    millis = math.ceil(epoch * 1000)
+    numerator, denominator = epoch.as_integer_ratio()
+    millis = -((-numerator * 1000) // denominator)
     m = _UNIX_EPOCH + timedelta(seconds=millis // 1000)
     return f"{m.year:04d}-{m.month:02d}-{m.day:02d}T{m.hour:02d}:{m.minute:02d}:{m.second:02d}.{millis % 1000:03d}Z"
 

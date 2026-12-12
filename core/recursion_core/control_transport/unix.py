@@ -679,6 +679,10 @@ class UnixControlServer:
                 self._unstage(staged, selector)
                 _close_quietly(staged.conn)
                 return False
+            if time.monotonic() >= staged.deadline:
+                self._unstage(staged, selector)
+                _close_quietly(staged.conn)
+                return False
             if not chunk:
                 self._unstage(staged, selector)
                 if buf:

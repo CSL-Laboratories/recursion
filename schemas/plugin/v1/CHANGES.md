@@ -4,6 +4,15 @@ Each schema carries its own version in `x-version`. While a schema is `1.0-draft
 `N` and is listed here with what it breaks. A schema becomes `1.0` when every consumer lane named for
 it in `README.md` has a passing fixture in `fixtures/`.
 
+## `wall.v1.json` is `1.0-draft.15` (2026-12-10)
+
+Each of the five anchored patterns (allow_list digest, the rows not shipped and taken out, filter_program digest,
+arch) now refuses a carriage return or a line feed, as common.v1.json asks of every anchored pattern: in a regular
+expression read with Python's re.search, '$' also matches before a final line feed, so a digest with a line feed
+appended was taken. What it breaks: a record whose digest, row name or arch ends in a line feed is now refused at
+that field ('not'); the wall never writes one. A consumer that holds this file to 1.0-draft.14 now reads
+1.0-draft.15.
+
 ## `host.v1.json` is `1.0-draft.11` (2026-12-09)
 
 An additive step. `load` gains the optional daemon-only field `id` (`$defs/id`): a host answers a load that carries one with one `result` (its value: `offers`, the call names the plugin offers, and `bind_core`: `bound`, `absent` or `failed:<Type>`) or one `refusal`, each carrying that id; a load without an `id` is answered as at draft 10. Under a load with an `id`, a `bind_core` that raises no longer loses the module: the plugin stays loaded and the answer says `failed:<Type>`, so that load is not taken again (a load without an `id` keeps the draft 10 retry). `x-refusal-codes` gains `core_unavailable` before `load_too_large`: the daemon's answer to every `core` request when it has no core boundary (no breaker store), and nothing reaches a core. Three bad fixtures (`b14` to `b16`) hold the form of the load's `id`, and two good ones (`h15`, `h16`) show a load with an `id` and a `core_unavailable` refusal; the schema cannot refuse an `id` of `1.0` or one sent by the host, so the code's own tests hold those. What it breaks: nothing; every draft 10 message still validates. A load with an `id` is up to 22 bytes longer, so a package within that margin of the one-frame edge is `load_too_large` with an `id` and fits without one; a draft 10 host refuses a load with an `id` `message_invalid`, which a daemon that waits for the answer reads as a start that was not made.

@@ -135,6 +135,7 @@ RESULT_STATUS_BYTES = MAX_FRAME_BYTES // 4
 _STATUS_RESULT_KEYS = ('contract', 'request_id', 'status', 'code', 'text', 'limit', 'events', 'detail',
                        'retry_at', 'breaker_effect', 'limit_notice')
 _LIST_RESULT_KEYS = ('status', 'code', 'detail')
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 
 def _wire_size(value):
@@ -165,6 +166,8 @@ def _frame_scalar(value):
     out of ``run.list`` on a result the frame encoder can send.
     """
     def frame_text(text):
+        if type(text) is str:
+            return _SURROGATE.sub('\ufffd', text)
         if any('\ud800' <= char <= '\udfff' for char in text):
             return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
         return text

@@ -387,6 +387,9 @@ class TuiApp:
             if method == "run.start" and self.watch_only:
                 self._error(f"refused locally: start while watch_only ({self._stale_text()}); refresh first")
                 return
+            if method == s.LIST and self.pane is not SESSION_LIST:
+                self.pane, self.scroll, self.search = SESSION_LIST, 0, ""
+                self.session_view = None
             self.in_flight[method] += 1
             if method == "run.stop":
                 self._in_flight_stops.append(params.get("run_id"))
@@ -510,11 +513,8 @@ class TuiApp:
             rows = ["nothing listed: the answer held no list of sessions (the error row says so)"]
         else:
             rows = [f"nothing listed: session.list answered {field(code)} (the error row says why)"]
-        if self.pane is not SESSION_LIST:  # another pane: start at its newest rows with no search
-            self.scroll, self.search = 0, ""
         self.session_view = _Output(self._output_lines, "sessions")
         self.session_view.extend(rows)
-        self.pane = SESSION_LIST
 
     def _transcript_page(self, params: dict, answer: dict, code) -> None:
         """One answer to a transcript read. A page is checked first (``sessions.page_problem``): one that is not
@@ -591,8 +591,12 @@ class TuiApp:
             self._notice(f"transcript session={field(sid)}: the daemon restarted; read on from seq "
                          f"{transcript.cursor['seq']} (epoch {transcript.cursor['epoch']})")
         if answer.get("more") is True and transcript.pages < s.MAX_PAGES:
+            following = transcript.read_params(continuing=True)
+            if not lines and following == params:
+                self._error(f"transcript session={field(sid)}: no progress at seq {asked}; paging paused")
+                return
             transcript.pages += 1
-            self.request(s.READ, transcript.read_params(continuing=True))  # the next page of this open (Sol 2)
+            self.request(s.READ, following)
         elif answer.get("more") is True:
             self._notice(f"transcript session={field(sid)}: more lines after seq {transcript.cursor['seq']}; "
                          f"the command transcript {field(sid)} reads on")
@@ -1371,7 +1375,11 @@ class TuiApp:
         if self.notice:
             rows.append((clip(self.notice), None))
         rows.append((clip(self.prompt()), "prompt"))
-        return rows
+        if len(rows) > self.height and self.notice:
+            rows.pop(-2)
+        if len(rows) > self.height and not self.last_error:
+            rows.pop(2)
+        return rows[-self.height:]
 
     def prompt(self) -> str:
         if self.closing and self.mode != "command":

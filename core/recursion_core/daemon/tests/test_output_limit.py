@@ -16,19 +16,20 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
+from unittest import mock, skipUnless
 
 from recursion_core.daemon import launcher
 from recursion_core.routes import contract as c
-from recursion_core.routes import profile_route
+from recursion_core.routes import profile_route, wrapper_route
 from recursion_core.routes.base import RouteAdapter
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
 from recursion_core.routes.codex import CodexAdapter
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
 from recursion_core.routes.tests import fakes
+from recursion_core.subscription_routes import AntigravityPin, WrapperInstall
 
 LINUX = sys.platform.startswith('linux')
-GROUP = '/user.slice/user-1000.slice/user@1000.service/app.slice/recursion-run-r1.service'
+GROUP = '/user.slice/user-1000.slice/user' '@1000.service/app.slice/recursion-run-r1.service'
 
 
 class _Daemon:
@@ -44,7 +45,7 @@ class _Daemon:
         return SimpleNamespace(state='terminated' if self.ended else 'running')
 
 
-@unittest.skipUnless(LINUX, 'the launcher runs on Linux only')
+@skipUnless(LINUX, 'the launcher runs on Linux only')
 class TheCap(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix='rc-output-limit-'))
@@ -466,6 +467,70 @@ class TheUsageUnderTheLimit(unittest.TestCase):
                 result = adapter.run({'request_id': 'q1'}, 10.0)
                 self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
                 self.assertEqual([c.event('note', 'drive', {})], result['events'])
+
+
+class TheWrapperRouteAnswer(unittest.TestCase):
+    """Cursor and Antigravity (R7 wrapper route) answer a limit as every other route does: engine_error with
+    ``output_limit (<stream>)``, the events the driver returned, and no second fence."""
+
+    LIMIT = OutputLimit('stderr', 100, 131)
+    GUARDS = {'cursor': 'guard_cursor_then_spawn', 'antigravity': 'guard_antigravity_then_spawn'}
+
+    def answer(self, engine, process, driver):
+        if engine == 'cursor':
+            pin = mock.create_autospec(WrapperInstall, instance=True)
+        else:
+            pin = ('1.2.3', 'agy', 'agy-launch', AntigravityPin('1.2.3', '0' * 64, '1' * 64))
+        adapter = wrapper_route.WrapperRouteAdapter(engine, lambda *a, **k: process, lambda: 0.0, lambda *_: '', {},
+                                                    argv=lambda request: ['engine'], driver=driver, pin=pin)
+        request = {'request_id': 'q1', 'route': {'home': 'route-home', 'connection': {'kind': 'subscription'}}}
+        with mock.patch.object(wrapper_route, self.GUARDS[engine], return_value=(None, process)) as guard:
+            result = adapter.run(request, 10.0)
+        guard.assert_called_once()
+        return result
+
+    def test_a_limit_raised_by_a_read_is_answered_and_fenced_no_second_time(self) -> None:
+        for engine in wrapper_route.WRAPPER_ENGINES:
+            for stream in ('stdout', 'stderr'):
+                with self.subTest(engine=engine, stream=stream):
+                    process = _Process(OutputLimit(stream, 100, 131))
+
+                    def driver(proc, request, deadline_at, events):
+                        return proc.read_line(1.0)
+
+                    result = self.answer(engine, process, driver)
+                    self.assertEqual((c.ENGINE_ERROR, f'output_limit ({stream})'), (result['code'], result['detail']))
+                    self.assertEqual([], process.fenced)
+
+    def test_any_other_os_error_is_still_engine_io_and_fenced(self) -> None:
+        for engine in wrapper_route.WRAPPER_ENGINES:
+            with self.subTest(engine=engine):
+                process = _Process(BrokenPipeError())
+
+                def driver(proc, request, deadline_at, events):
+                    return proc.read_line(1.0)
+
+                result = self.answer(engine, process, driver)
+                self.assertEqual((c.ENGINE_ERROR, 'engine io: BrokenPipeError'), (result['code'], result['detail']))
+                self.assertEqual(['io_error'], process.fenced)
+
+    def test_a_terminal_result_taken_below_the_cap_still_answers_the_limit_with_its_events(self) -> None:
+        note = c.event('note', 'driver', {'n': 1})
+        for engine in wrapper_route.WRAPPER_ENGINES:
+            for limit in (None, self.LIMIT):
+                with self.subTest(engine=engine, limit=limit):
+                    process = _Limited([], limit)
+
+                    def driver(proc, request, deadline_at, events):
+                        return c.result(request['request_id'], None, text='answer', events=[*events, note])
+
+                    result = self.answer(engine, process, driver)
+                    if limit is None:
+                        self.assertEqual((None, 'answer'), (result['code'], result['text']))
+                    else:
+                        self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
+                    self.assertEqual([note], result['events'])
+                    self.assertEqual([], process.fenced)
 
 
 if __name__ == '__main__':

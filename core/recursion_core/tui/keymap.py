@@ -497,7 +497,7 @@ def _file_refusal(doc: Mapping, current: str = LEADER) -> str | None:
 
 
 def default_toml() -> str:
-    """The default binding file, as a user would copy it to start from (``recursion-tui --print-keys``)."""
+    """The default binding file, as a user would copy it to start from (``recursiond tui --print-keys``)."""
 
     def q(text: str) -> str:
         return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'

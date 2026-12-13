@@ -195,7 +195,7 @@ builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]
 
-# settings came under the core with the merge of the person's one settings file: the owner, 2026-11-25.
+# settings entered recursion_core upon landing the user settings configuration slice (owner decision, 2026-11-25).
 [[package]]
 name = "settings"
 section = "for_owner"

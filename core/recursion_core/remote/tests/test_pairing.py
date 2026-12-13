@@ -35,11 +35,65 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(device_scopes(["run.stop", "read"]), ("read", "run.stop"))
         self.assertEqual(device_scopes(("read", "run.stop")), ("read", "run.stop"))
 
+    def test_a_grant_is_split_into_a_token_part_and_a_relay_key_part(self) -> None:
+        self.assertEqual(pairing.split_grant(pairing.DEVICE_SCOPES), (("read",), ("run.stop",)))
+        self.assertEqual(pairing.split_grant(["run.stop", "run.list"]), ((), ("run.list", "run.stop")))
+        for scopes in (["run"], ["manage"], ["approval.answer"], "read"):
+            with self.subTest(scopes=scopes), self.assertRaises(PairingRefused):
+                pairing.split_grant(scopes)
+
     def test_a_label_is_printable_ascii_with_no_control_or_direction_characters(self) -> None:
         self.assertEqual(device_label("Owner's phone"), "Owner's phone")
         for label in ("phone\n", "phone\r\n","", " phone", "phone ", "ph\none", "ph\u202eone", "x" * 65, None):
             with self.subTest(label=label), self.assertRaises(PairingRefused):
                 device_label(label)
+
+
+class TokenAuthorityTests(unittest.TestCase):
+    """A grant against the one token authority itself (``control.credentials.check_grant``), which takes whole
+    scopes only: the token part of every grant pairing allows is taken, and Stop is never widened to ``run``."""
+
+    def test_the_default_grant_asks_a_token_for_read_and_keeps_stop_on_the_relay_key(self) -> None:
+        from recursion_core.control.credentials import check_grant
+        from recursion_core.remote.rights import needs
+
+        grant = PairingGrant("off1", "dev_one", "phone", pairing.DEVICE_SCOPES, 0.0)
+        self.assertEqual((grant.token_scopes, grant.relay_methods), (("read",), ("run.stop",)))
+        minted = check_grant("device", list(grant.token_scopes))
+        self.assertEqual(minted, frozenset({"read"}))
+        self.assertNotIn("run", minted)
+        stop = {"op": "control", "method": "run.stop", "params": {}}
+        self.assertIsNone(needs(grant.scopes, stop))  # the device's relay key forwards Stop
+        self.assertEqual(needs(grant.token_scopes, stop), ("run.stop", "run"))  # the token alone does not
+
+    def test_every_grant_pairing_allows_asks_a_token_only_for_words_the_authority_takes(self) -> None:
+        from recursion_core.control.credentials import check_grant
+
+        for scopes in (["read"], ["read", "run.stop"], ["run.stop"], ["run.list"], ["read", "run.list", "run.stop"],
+                       ["events.read", "run.stop"]):
+            with self.subTest(scopes=scopes):
+                grant = PairingGrant("off1", "dev_one", "phone", device_scopes(scopes), 0.0)
+                self.assertEqual(set(grant.token_scopes) | set(grant.relay_methods), set(grant.scopes))
+                self.assertFalse(set(grant.token_scopes) & set(grant.relay_methods))
+                self.assertLessEqual(set(grant.token_scopes), {"read"})
+                if grant.token_scopes:
+                    self.assertEqual(check_grant("device", list(grant.token_scopes)), frozenset(grant.token_scopes))
+
+    def test_the_authority_takes_no_single_method_so_a_whole_grant_is_never_asked_for(self) -> None:
+        """Why the grant is split: the authority refuses ``run.stop`` as a word. When lane CONTROL's tokens
+        carry single methods this test fails, and the split follows the authority's new words."""
+        from recursion_core.control.credentials import CredentialRefused, check_grant
+
+        for scopes in (list(pairing.DEVICE_SCOPES), ["run.stop"]):
+            with self.subTest(scopes=scopes), self.assertRaises(CredentialRefused) as caught:
+                check_grant("device", scopes)
+            self.assertEqual(caught.exception.detail, "scopes_invalid")
+
+    def test_a_grant_with_a_word_pairing_refuses_names_no_token_part(self) -> None:
+        for scopes in (("read", "manage"), ("run",), ("approval.answer",)):
+            grant = PairingGrant("off1", "dev_one", "phone", scopes, 0.0)
+            with self.subTest(scopes=scopes), self.assertRaises(PairingRefused):
+                grant.token_scopes
 
 
 class OfferTests(unittest.TestCase):

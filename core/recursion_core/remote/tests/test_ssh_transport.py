@@ -896,14 +896,16 @@ class EndToEndTests(unittest.TestCase):
         })
 
     def test_the_grant_of_the_relays_hello_is_kept_for_the_caller(self) -> None:
-        from recursion_core.remote.relay import RELAY_MAX_FRAME_BYTES, RELAY_MAX_FRAMES, RELAY_WINDOW_S
+        from recursion_core.remote.relay import (RELAY_MAX_FRAME_BYTES, RELAY_MAX_FRAMES, RELAY_MAX_STOP_FRAMES,
+                                                 RELAY_WINDOW_S)
         daemon = support.SocketDaemon(self)
         api = self.api(daemon)
         self.assertIsNone(api.grant)
         api.call("run.list")
         self.assertEqual(api.grant, {"device": None, "rights": ["read", "run.stop"],
                                      "caps": {"max_frames": RELAY_MAX_FRAMES, "window_s": RELAY_WINDOW_S,
-                                              "max_frame_bytes": RELAY_MAX_FRAME_BYTES}})
+                                              "max_frame_bytes": RELAY_MAX_FRAME_BYTES,
+                                              "max_stop_frames": RELAY_MAX_STOP_FRAMES}})
 
 
 class Lingers(PipeProc):

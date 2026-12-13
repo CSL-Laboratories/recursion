@@ -50,13 +50,24 @@ same-uid process can claim anything in a frame, so the relay puts no label into 
 ## What a surface sees
 
 `RelayAPI.call` answers as `SocketAPI.call` does, with one more hop. `delivered` says whether the request
-was carried out: `true`, yes (a reply of the daemon was read for it); `false`, no (nothing of it reached
-the daemon); `"unknown"`, not known (it may have reached the daemon and no reply came back): sending it
-again may carry it out a second time, so read the run's status first.
+reached the daemon, never whether the daemon carried it out: `true`, it reached the daemon (a reply of the
+daemon was read for it, an error reply included); `false`, no (nothing of it reached the daemon);
+`"unknown"`, not known (it may have reached the daemon and no reply came back): sending it again may carry
+it out a second time, so read the run's status first.
+
+What the daemon did is in its reply, not in `delivered`. On the relay's stream (the frames
+`SshRelayClient.request` returns) the daemon's own reply has `"ok": true` with a `result`, or `"ok": false`
+with the daemon's `error.code`. `RelayAPI.call` passes back a result that names a `code` as it is, and that
+code is the outcome (of the codes `run.stop` answers, only `stopped` says the run was stopped; `pending`
+says not yet, and `run_unknown` or `request_invalid` say no Stop was made). A daemon error reply becomes
+`delivered: true` with `detail: "daemon:<code>"`: the daemon read the request and refused it or failed it,
+so nothing was carried out as asked.
 
 | Answer | When |
 |---|---|
-| the daemon's answer, verbatim | the request was carried out and answered |
+| the daemon's answer, verbatim | the daemon read the request and answered; its own `code` is the outcome (`delivered` is not in it) |
+| `code: "control_api_unavailable"`, `delivered: true`, `detail: "daemon:<code>"` | the daemon answered with an error (`"ok": false`, `error.code` `<code>`): it reached the daemon, which did not carry it out as asked |
+| `code: "control_api_unavailable"`, `delivered: true`, `detail: "relay:<code>"` | the daemon answered and the relay could not pass the answer back whole (`relay:response_too_large`): it reached the daemon, and what the daemon did is not known here, so read the run's status |
 | `delivered: false`, `detail: "connect:..."` | ssh could not start or log in (`connect:ssh_exit_255`), the host key is not the pinned one (`connect:HostKeyNotPinned`), or the relay did not answer its hello (`connect:stream:...`, `connect:relay_version`) |
 | `delivered: false`, `detail: "relay:connect:..."` | the relay could not reach the daemon's socket (not running, wrong directory, foreign uid) |
 | `delivered: false`, `detail: "busy"` or `"daemon:scope_refused"` | the socket's own refusals, as locally |
@@ -139,6 +150,13 @@ with only its code, layer and delivered word, so that the delivered word always 
 The least value is `RELAY_LEAST_FRAME_BYTES`, the bytes of the relay's longest code written that way (a
 figure of the frame's format); a smaller value is refused at the start, naming that figure.
 
+Stop has a window of its own: `--max-stop-frames N` Stops (`run.stop`) in any `--window-s S` seconds
+(first value 30, at least 1; `none` is no limit). A Stop is counted there and never in the `--max-frames`
+window, and no other frame is counted against Stop. The daemon keeps a reserved slot at its socket so
+that ordinary calls never keep a Stop out; this keeps the same promise in the relay's caps: a key whose
+window is full of polling still reaches the daemon with a Stop, from the same session or a fresh one,
+and a loop of Stops is refused `rate_limited` (detail `max_stop_frames:...`) at its own bound.
+
 The frame window holds for the key, across every session it opens (`--cap-scope key`, the first value):
 the client opens a fresh session per call, and more sessions let no more frames through. A key is named
 by its `--device`, else by its `--key-label`, else it is the one unnamed key (keys with the same label
@@ -189,6 +207,13 @@ person per device; the default is watch and Stop, written `read` plus `run.stop`
 here, so run and approve (whole, or as a single method other than `run.stop`) are refused, and manage
 is refused at every step. A device stays paired at most 30 days, and 7 days if unused. Nothing here
 asks for a second factor, and there is no phone page in this package.
+
+The token authority takes whole scopes only (`control.credentials.check_grant`), so a grant is split in
+two (`pairing.split_grant`): `PairingGrant.token_scopes` is what a device token is asked for (`read` for
+the default) and `PairingGrant.relay_methods` is what the device's relay key alone holds (`run.stop` for
+the default; the relay's table forwards it for a key whose forced command names `--device`). Stop is never
+widened to the whole `run` scope to fit a token. Until lane CONTROL's tokens carry single methods, a
+paired device stops runs through its relay key only.
 
 ## Research this slice used
 

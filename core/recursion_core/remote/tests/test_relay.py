@@ -446,7 +446,10 @@ class RelayMainTests(unittest.TestCase):
                     stdout=out, stderr=err)
         self.assertEqual(code, EXIT_REFUSED)
         self.assertEqual(out.getvalue(), b"")
-        self.assertIn("recursion relay: refused: NotADirectoryError", err.getvalue())
+        # Linux takes XDG_RUNTIME_DIR as it is and the socket folder's lstat fails (NotADirectoryError); macOS
+        # checks the runtime folder itself first (hostos.DarwinHooks, create=False) and refuses it typed.
+        name = "RuntimeDirRefused" if sys.platform == "darwin" else "NotADirectoryError"
+        self.assertIn(f"recursion relay: refused: {name}", err.getvalue())
 
 
 class Trickle(io.RawIOBase):
@@ -761,7 +764,8 @@ class RelayRightsTests(unittest.TestCase):
         hello = Relay(environ=daemon.environ, device_id="dev_phone", max_frames=5, window_s=2.5,
                       max_frame_bytes=None).handle({"op": "relay_hello", "relay_version": 1})
         self.assertEqual(hello["grant"], {"device": "dev_phone", "rights": ["read", "run.stop"],
-                                          "caps": {"max_frames": 5, "window_s": 2.5, "max_frame_bytes": None}})
+                                          "caps": {"max_frames": 5, "window_s": 2.5, "max_frame_bytes": None,
+                                                   "max_stop_frames": relay_module.RELAY_MAX_STOP_FRAMES}})
 
 
 @unittest.skipUnless(POSIX, "the relay needs the AF_UNIX control socket (POSIX)")
@@ -991,9 +995,24 @@ class RelayRefusedBodyTests(unittest.TestCase):
                   b'{"id":3,"op":"control","method":"run.list","params":{"a":["\\ud83d\\ude00"]}}')
         stream = b"".join(framed(body) for body in bodies)
         self.assertEqual(Relay(environ=daemon.environ).serve(io.BytesIO(stream), out), EXIT_OK)
-        self.assertEqual([reply["result"]["params"] for reply in read_all(out.getvalue())],
-                         [{"a": 2}, {"a": 3}, {"a": ["\U0001f600"]}])
-        self.assertEqual(daemon.server.accepted, 3)
+        # What the socket's own reader makes of each body: a socket that takes a repeated key keeps its last
+        # value, and one that refuses a repeated key (control._integrity.loads) is never sent the frame.
+        from recursion_core.control_transport.framing import decode_body
+        expected = []
+        for body in bodies:
+            try:
+                expected.append(("forwarded", decode_body(body)["params"]))
+            except FrameError:
+                expected.append(("refused", False))
+        self.assertEqual(expected[2], ("forwarded", {"a": ["\U0001f600"]}))  # no repeated key: every socket reads it
+        if expected[0][0] == "forwarded":
+            self.assertEqual(expected[:2], [("forwarded", {"a": 2}), ("forwarded", {"a": 3})])
+        replies = read_all(out.getvalue())
+        self.assertEqual([("forwarded", reply["result"]["params"]) if "result" in reply
+                          else ("refused", reply["error"]["delivered"]) for reply in replies], expected)
+        self.assertEqual([reply["error"]["code"] for reply in replies if "error" in reply],
+                         ["bad_frame"] * sum(kind == "refused" for kind, _ in expected))
+        self.assertEqual(daemon.server.accepted, sum(kind == "forwarded" for kind, _ in expected))
 
     def test_a_lone_surrogate_in_a_list_or_a_key_under_a_duplicate_is_refused(self) -> None:
         daemon = support.SocketDaemon(self)
@@ -1611,6 +1630,188 @@ class RelayFrameLimitTests(unittest.TestCase):
         refusal = codec.relay_error("scope_refused", delivered=False, detail="method_not_in_table",
                                     request={"id": "i" * 300}, fields={"method": "m" * 64, "needs": "all"})
         self.assertEqual(codec.fitted(refusal, max_bytes=400), codec.without_id(refusal))  # only the id goes
+
+
+RUNTIME_REFUSAL = "runtime directory must be a private 0700 path"
+
+
+class RelayRuntimeDirRefusedTests(unittest.TestCase):
+    """The host's runtime folder check (``hostos``, ``RuntimeDirRefused``) refuses the relay's start: exit
+    refused, nothing on stdout, one line on stderr; it never escapes ``main`` as a traceback."""
+
+    def test_a_refused_runtime_folder_is_a_refused_start_on_every_host(self) -> None:
+        from unittest import mock
+
+        from recursion_core.hostos import RuntimeDirRefused
+
+        def refused(environ=None):
+            raise RuntimeDirRefused(RUNTIME_REFUSAL)
+
+        out, err = io.BytesIO(), io.StringIO()
+        with mock.patch.object(relay_module, "default_socket_path", refused):
+            code = main(["relay"], environ={"XDG_RUNTIME_DIR": "/nowhere"},
+                        stdin=io.BytesIO(frames({"op": "ping"})), stdout=out, stderr=err)
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertEqual(out.getvalue(), b"")
+        self.assertEqual(err.getvalue(), f"recursion relay: refused: RuntimeDirRefused: {RUNTIME_REFUSAL}\n")
+
+    @unittest.skipUnless(POSIX, "the client's runtime folder check runs on POSIX hosts only")
+    def test_the_macos_runtime_check_on_a_folder_that_is_a_file_is_a_refused_start(self) -> None:
+        """The macOS hooks themselves (``hostos.DarwinHooks``), as ``control.client.socket_directory`` selects
+        them on macOS, on any POSIX host: the runtime folder is a file, the check raises ``RuntimeDirRefused``."""
+        from unittest import mock
+
+        from recursion_core import hostos
+        from recursion_core.control import client
+
+        runtime = os.path.join(support.scratch_dir(self), "runtime-file")
+        with open(runtime, "w", encoding="ascii"):
+            pass
+        with self.assertRaises(hostos.RuntimeDirRefused):
+            hostos.DarwinHooks().runtime_dir({"XDG_RUNTIME_DIR": runtime}, create=False)
+        out, err = io.BytesIO(), io.StringIO()
+        with mock.patch.object(client, "select", lambda platform=None: hostos.DarwinHooks()):
+            code = main(["relay"], environ={"XDG_RUNTIME_DIR": runtime}, stdin=io.BytesIO(frames({"op": "ping"})),
+                        stdout=out, stderr=err)
+        self.assertEqual(code, EXIT_REFUSED)
+        self.assertEqual(out.getvalue(), b"")
+        self.assertEqual(err.getvalue(), f"recursion relay: refused: RuntimeDirRefused: {RUNTIME_REFUSAL}\n")
+
+
+def echo_connect(seen: list):
+    """A stand-in for the socket client's maker: each client answers every request ``ok`` and keeps it in
+    ``seen``; a ``Mock`` takes every other call the relay makes of a client."""
+    from unittest import mock
+
+    def request(message):
+        seen.append(message)
+        return {"ok": True, "result": {"code": "ok", "method": message.get("method")}}
+
+    return lambda path, timeout_s: mock.Mock(request=mock.Mock(side_effect=request))
+
+
+def stop(n=None) -> dict:
+    return control("run.stop", n)
+
+
+class RelayStopWindowSessionTests(unittest.TestCase):
+    """The Stop's own window, per session, on every host: the relay's own logic, with the socket client and
+    the transport's POSIX check stood in, so it runs where AF_UNIX does not."""
+
+    def relay(self, **kwargs) -> tuple[Relay, list]:
+        from unittest import mock
+
+        seen: list = []
+        for name in ("require_unix_transport", "check_socket_directory"):
+            patcher = mock.patch.object(relay_module, name, lambda *args, **kw: None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        path = os.path.join(support.scratch_dir(self), "recursion", "control.sock")
+        relay = Relay(path, environ={}, uid=1000, cap_scope="session", record_max=0,
+                      connect=echo_connect(seen), **kwargs)
+        return relay, seen
+
+    def test_a_stop_reaches_the_daemon_after_polling_used_the_whole_window(self) -> None:
+        clock, events = support.FakeClock(), []
+        relay, seen = self.relay(max_frames=3, window_s=10.0, clock=clock, record=events.append)
+        polls = [relay.handle(control("run.list", n)) for n in range(5)]
+        self.assertEqual([reply.get("error", {}).get("code") for reply in polls],
+                         [None, None, None, "rate_limited", "rate_limited"])
+        stopped = relay.handle(stop(5))
+        self.assertEqual(stopped, {"ok": True, "result": {"code": "ok", "method": "run.stop"}})
+        refused = relay.handle(control("run.list", 6))
+        self.assertEqual((refused["error"]["code"], refused["error"]["delivered"]), ("rate_limited", False))
+        self.assertEqual(refused["error"]["detail"], "max_frames:3:window_s:10")
+        self.assertEqual([message["id"] for message in seen], [0, 1, 2, 5])
+        self.assertEqual({event["cap"] for event in events}, {"max_frames"})
+
+    def test_stops_are_held_to_a_bound_of_their_own_and_never_use_the_frame_window(self) -> None:
+        clock, events = support.FakeClock(), []
+        relay, seen = self.relay(max_frames=2, max_stop_frames=2, window_s=10.0, clock=clock, record=events.append)
+        replies = [relay.handle(stop(n)) for n in range(4)]
+        self.assertEqual([reply.get("error", {}).get("code") for reply in replies],
+                         [None, None, "rate_limited", "rate_limited"])
+        self.assertEqual((replies[2]["error"]["delivered"], replies[2]["error"]["detail"]),
+                         (False, "max_stop_frames:2:window_s:10"))
+        self.assertEqual(events[0], {"refused": "rate_limited", "cap": "max_stop_frames", "value": 2,
+                                     "window_s": 10.0, "seen": 2})
+        # The Stops took nothing of the frame window: both polls go through.
+        self.assertIn("result", relay.handle(control("run.list", 4)))
+        self.assertIn("result", relay.handle(control("run.list", 5)))
+        clock.now += 10.0  # the window has moved past the first two Stops
+        self.assertIn("result", relay.handle(stop(6)))
+        self.assertEqual([message["id"] for message in seen], [0, 1, 4, 5, 6])
+
+    def test_the_first_value_of_the_stop_window_and_its_bad_values(self) -> None:
+        self.assertEqual(relay_module.RELAY_MAX_STOP_FRAMES, 30)
+        self.assertEqual(relay_module.STOP_METHOD, "run.stop")
+        relay, seen = self.relay(max_frames=0, clock=support.FakeClock())
+        self.assertEqual(relay.max_stop_frames, relay_module.RELAY_MAX_STOP_FRAMES)
+        self.assertEqual(relay.grant()["caps"]["max_stop_frames"], relay_module.RELAY_MAX_STOP_FRAMES)
+        replies = [relay.handle(stop(n)) for n in range(relay_module.RELAY_MAX_STOP_FRAMES + 1)]
+        self.assertTrue(all("result" in reply for reply in replies[:-1]))
+        self.assertEqual(replies[-1]["error"]["code"], "rate_limited")
+        self.assertEqual(len(seen), relay_module.RELAY_MAX_STOP_FRAMES)
+        unlimited, _ = self.relay(max_stop_frames=None, clock=support.FakeClock())
+        self.assertTrue(all("result" in unlimited.handle(stop(n)) for n in range(40)))
+        for bad in (0, -1, 1.5, True, "3"):
+            with self.subTest(max_stop_frames=bad), self.assertRaises(ValueError):
+                self.relay(max_stop_frames=bad)
+
+    def test_only_the_daemons_stop_frame_is_counted_as_a_stop(self) -> None:
+        self.assertTrue(relay_module.is_stop_frame({"op": "control", "method": "run.stop"}))
+        for frame in ({"op": "control", "method": "session.stop"}, {"op": "control", "method": "run.list"},
+                      {"op": "ping", "method": "run.stop"}, {"op": "control"}, {"method": "run.stop"},
+                      {"op": "control", "method": ["run.stop"]}):
+            with self.subTest(frame=frame):
+                self.assertFalse(relay_module.is_stop_frame(frame))
+
+
+@unittest.skipUnless(POSIX, "the relay needs the AF_UNIX control socket (POSIX)")
+class RelayStopWindowKeyTests(unittest.TestCase):
+    """The Stop's own window of a KEY, kept on the daemon's machine and shared by every session of the key."""
+
+    def test_a_fresh_session_of_a_key_whose_window_polling_filled_still_stops(self) -> None:
+        daemon = support.SocketDaemon(self)
+        args = ["--device", "dev_phone", "--max-frames", "2", "--window-s", "3600"]
+        code, polled, _ = run_session(daemon, args, *[control("run.list", n) for n in range(3)])
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual([reply.get("error", {}).get("code") for reply in polled], [None, None, "rate_limited"])
+        code, replies, err = run_session(daemon, args, stop(10), control("run.list", 11))
+        self.assertEqual(code, EXIT_OK)
+        stopped, refused = replies
+        self.assertEqual((stopped["result"]["method"], stopped["id"]), ("run.stop", 10))
+        self.assertEqual((refused["error"]["code"], refused["error"]["detail"]),
+                         ("rate_limited", "max_frames:2:window_s:3600"))
+        self.assertEqual([message["id"] for message in daemon.seen], [0, 1, 10])
+        self.assertIn('"cap": "max_frames"', err)
+        self.assertEqual(sorted(os.listdir(relay_folder_of(daemon))),
+                         ["refusals.jsonl", "stop-window-device-dev_phone.json", "window-device-dev_phone.json"])
+
+    def test_the_stop_window_of_a_key_is_shared_by_its_sessions_and_bounded(self) -> None:
+        daemon = support.SocketDaemon(self)
+        args = ["--device", "dev_phone", "--max-stop-frames", "2", "--window-s", "3600"]
+        outcomes = []
+        for session in range(3):
+            code, replies, _ = run_session(daemon, args, stop(session))
+            self.assertEqual(code, EXIT_OK)
+            outcomes.append(replies[0].get("error", {}).get("detail"))
+        self.assertEqual(outcomes, [None, None, "max_stop_frames:2:window_s:3600"])
+        self.assertEqual([message["id"] for message in daemon.seen], [0, 1])
+        code, replies, _ = run_session(daemon, args, control("run.list", 9))
+        self.assertEqual(replies[0]["result"]["method"], "run.list")  # the Stops took nothing of the frame window
+
+    def test_the_stop_window_on_the_command_line(self) -> None:
+        daemon = support.SocketDaemon(self)
+        code, replies, err = run_session(daemon, ["--max-stop-frames", "none"], stop(1))
+        self.assertEqual((code, replies[0]["result"]["method"]), (EXIT_OK, "run.stop"))
+        self.assertEqual(err.count("max_stop_frames is none: no limit"), 1)
+        for bad in ("0", "-1", "x", "1.5", ""):
+            with self.subTest(max_stop_frames=bad):
+                code, replies, err = run_session(daemon, ["--max-stop-frames", bad], stop(2))
+                self.assertEqual((code, replies), (EXIT_REFUSED, []))
+                self.assertTrue(err.startswith("recursion relay: "))
+        self.assertEqual([message["id"] for message in daemon.seen], [1])
 
 
 if __name__ == "__main__":

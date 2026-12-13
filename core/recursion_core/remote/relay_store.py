@@ -9,7 +9,8 @@ across sessions is kept here, each file under an exclusive ``flock`` while it is
   key (``window-<key>.json``). Every session of that key shares it, so a cap of N frames in S seconds
   holds for the key, however many sessions it opens, one after another or at the same time. Times come
   from the relay's monotonic clock, read while the file's lock is held; a time later than now (a clock
-  that started again, as after a restart of the machine) is dropped.
+  that started again, as after a restart of the machine) is dropped. A key's Stops are counted in a window
+  of their own (``stop-window-<key>.json``), never in that one.
 * ``RefusalRecord``: one JSON line per refusal the relay's rights and caps made (``refusals.jsonl``),
   newest last, at most ``max_entries`` lines kept (older lines are dropped first; ``None`` keeps every
   line, ``0`` keeps none). The person reads it with any text tool.
@@ -35,6 +36,9 @@ except ImportError:  # a host without them (Windows): require_file_locks refuses
 
 RELAY_STATE_DIR = "relay"  # <state folder>/relay
 WINDOW_FILE = "window-{key}.json"
+# The Stop's own window of a key (relay.RELAY_MAX_STOP_FRAMES): a file of its own, so that no frame of the
+# key's window is ever counted against a Stop. No key name begins "stop-window-", so no two files meet.
+STOP_WINDOW_FILE = "stop-window-{key}.json"
 RECORD_FILE = "refusals.jsonl"
 FOLDER_MODE, FILE_MODE = 0o700, 0o600
 _OPEN_FLAGS = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -130,10 +134,11 @@ def _replace(fd: int, data: bytes) -> None:
 
 
 class KeyWindow:
-    """The sliding window of one key, shared by every session of that key."""
+    """The sliding window of one key, shared by every session of that key. With ``stop``, the key's Stop's
+    own window (``STOP_WINDOW_FILE``), kept apart from the window of every other frame."""
 
-    def __init__(self, folder: str, key: str) -> None:
-        self.path = os.path.join(folder, WINDOW_FILE.format(key=key))
+    def __init__(self, folder: str, key: str, *, stop: bool = False) -> None:
+        self.path = os.path.join(folder, (STOP_WINDOW_FILE if stop else WINDOW_FILE).format(key=key))
 
     def take(self, clock: Callable[[], float], max_frames: int, window_s: float) -> int | None:
         """Let one frame through and return ``None``, or return how many were already in the window.

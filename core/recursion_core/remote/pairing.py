@@ -13,6 +13,13 @@ The rules, each with a test that fails without it:
   Stop, the default written ``read`` plus ``run.stop`` (``DEVICE_SCOPES``). This package has no passkey,
   so run and approve, whole or as a single method, are refused. Manage is never granted by pairing
   (PRODUCT.md 1017-1018, O34; grill Q40), and an unknown word (the old ``stop`` included) is refused.
+* A grant's words go to two holders, never one widened for the other (``split_grant``). The token
+  authority (``control.credentials.check_grant``) takes whole scopes only, so a device token is asked for
+  with the grant's whole rights alone (``PairingGrant.token_scopes``: ``read`` for the default). A single
+  method (``run.stop`` of the default) has no word in a token: it is held by the device's relay key, whose
+  forced command names the device (``relay.py --device``), and the relay's own table forwards it
+  (``PairingGrant.relay_methods``). Stop is never turned into the whole ``run`` scope to fit a token; until
+  lane CONTROL's tokens carry single methods, a device's Stop goes by its relay key only.
 * An offer is bound when it is issued to its scopes, its label and its deadline. Redeeming it cannot
   widen or change any of them: the redeemer sends only the offer id and the code.
 * The code is 128 random bits, shown once. Only its SHA-256 is kept, and it is compared in constant
@@ -47,7 +54,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
-from .rights import METHOD_RIGHTS, RightsRefused, key_rights
+from .rights import METHOD_RIGHTS, RIGHTS, RightsRefused, key_rights
 
 # Settled pairing values of csl-research record 20261115-csl238-harness-dr-09-phone-pairing-01.
 # One block, and the only place these numbers are named. A pairing lasts at most 30 days, and
@@ -124,6 +131,18 @@ def device_scopes(scopes: Iterable[str]) -> tuple[str, ...]:
         raise PairingRefused("scope_invalid", str(exc)) from None
 
 
+def split_grant(scopes: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(whole rights, single methods)`` of a device's rights, each checked (``device_scopes``) and in order.
+
+    The whole rights are the only words ``control.credentials.check_grant`` takes, so they alone are what a
+    device token is asked for; empty when the device holds single methods only, and then no token is asked
+    for at all. The single methods are held by the device's relay key alone (the relay's table forwards
+    them). No method is ever widened into its row's whole right: ``run.stop`` never becomes ``run``."""
+    checked = device_scopes(scopes)
+    return (tuple(word for word in checked if word in RIGHTS),
+            tuple(word for word in checked if word in METHOD_RIGHTS))
+
+
 def pairing_lapsed(paired_at: float, last_accepted_at: float | None, now: float) -> bool:
     """True at the 30-day cap, or at 7 days with no accepted call since pairing or since the last one.
 
@@ -190,13 +209,28 @@ class IssuedOffer:
 
 @dataclass(frozen=True)
 class PairingGrant:
-    """A redeemed offer: what to ask the token authority for. It is not a credential."""
+    """A redeemed offer: what to ask the token authority for. It is not a credential.
+
+    ``scopes`` is every word the person chose. ``token_scopes`` is the part a device token can carry (whole
+    rights, the words ``control.credentials.check_grant`` takes); ``relay_methods`` is the part only the
+    device's relay key carries (single methods, ``run.stop`` of the default)."""
 
     offer_id: str
     device_id: str
     label: str
     scopes: tuple[str, ...]
     redeemed_at: float
+
+    @property
+    def token_scopes(self) -> tuple[str, ...]:
+        """The whole rights to ask the token authority for (``("read",)`` for the default); empty when the
+        grant names single methods only, and then no token is asked for."""
+        return split_grant(self.scopes)[0]
+
+    @property
+    def relay_methods(self) -> tuple[str, ...]:
+        """The single methods the device's relay key holds and no token can (``("run.stop",)`` for the default)."""
+        return split_grant(self.scopes)[1]
 
 
 @dataclass

@@ -38,6 +38,11 @@ What it checks:
   Over a cap the frame is refused (``rate_limited`` or ``bad_frame``, not delivered). ``None`` (``none``
   on the command line) is no limit, a value a person may set; a frame above the socket's own frame size
   still cannot be read by the socket, and a length over the cap is refused before its body is read.
+* STOP'S OWN WINDOW: a ``run.stop`` frame is never counted in the window above. It is counted in a window of
+  its own, at most ``max_stop_frames`` Stops in any ``window_s`` seconds, held for the key (or the session)
+  as the other window is. The daemon keeps a reserved slot at its socket so that ordinary calls never keep a
+  Stop out; the relay keeps the same promise in its caps: polling that fills the key's window never keeps a
+  Stop from the daemon, from this session or from a fresh one, and a loop of Stops is held to its own bound.
 * THE RECORD: every refusal the rights and the caps make is written to the record on the daemon's
   machine (``relay/refusals.jsonl`` under the daemon's state folder), at most ``record_max`` lines of each
   key kept (a key trims only its own lines), newest last, and is also told to ``record`` (``main`` writes
@@ -91,6 +96,7 @@ from recursion_core.control_transport.errors import (FrameError, InsecureSocketP
                                                      TransportRefused)
 from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, encode_frame
 from recursion_core.control_transport.unix import UnixControlClient, refuse_remote_bind, require_unix_transport
+from recursion_core.hostos import RuntimeDirRefused
 from recursion_core.shown_address import shown_address
 
 from .codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER, RELAY_OP_PREFIX,
@@ -117,6 +123,13 @@ _WHOLE = re.compile(r"[0-9]{1,18}")
 # refusals on the daemon's machine keeps at most RELAY_RECORD_MAX lines (--record-max N|none; 0 keeps none).
 RELAY_MAX_FRAMES = 300
 RELAY_WINDOW_S = 60.0
+# The Stop's own window (--max-stop-frames N|none, at least 1): run.stop frames are counted here and never in
+# the window above, so a key whose window polling has filled still reaches the daemon's reserved Stop slot.
+# The first value allows a burst of 30 Stops and then one Stop every two seconds on average.
+RELAY_MAX_STOP_FRAMES = 30
+# The method the daemon serves on its reserved slot (daemon.control_adapter.is_stop_request), and the relay
+# counts in the Stop's own window.
+STOP_METHOD = "run.stop"
 RELAY_MAX_FRAME_BYTES = MAX_FRAME_BYTES
 CAP_SCOPES = ("key", "session")
 RELAY_CAP_SCOPE = "key"
@@ -203,6 +216,12 @@ def _cap(value: object, name: str, least: int) -> int | None:
     return value
 
 
+def is_stop_frame(request: Mapping[str, Any]) -> bool:
+    """True for the frame the daemon serves on its reserved Stop slot: a ``control`` frame for ``run.stop``."""
+    op, method = request.get("op"), request.get("method")
+    return type(op) is str and op == "control" and type(method) is str and method == STOP_METHOD
+
+
 def check_device_id(device_id: object) -> str | None:
     """A paired device's id as the forced command names it: 1 to 64 letters, digits, ``_`` or ``-``."""
     if device_id is None:
@@ -230,8 +249,9 @@ class Relay:
     ``connect(path, timeout_s=...)`` makes the client for one request (``UnixControlClient``; tests inject
     a fake). ``uid`` overrides the expected owner of the socket directory (tests). ``rights`` and
     ``device_id`` are the key's (``relay_rights``). ``max_frames`` per ``window_s`` and ``max_frame_bytes``
-    are the caps (``None`` is no limit); ``cap_scope`` says whether the window holds per key (shared by
-    every session of the key) or per session; ``clock`` is the window's monotonic clock. Every refusal
+    are the caps (``None`` is no limit); ``max_stop_frames`` per ``window_s`` is the Stop's own window, in
+    which alone ``run.stop`` frames are counted; ``cap_scope`` says whether the windows hold per key (shared
+    by every session of the key) or per session; ``clock`` is the windows' monotonic clock. Every refusal
     the caps and the rights make is written to the record on the daemon's machine, at most
     ``record_max`` lines of this key (``None``: no limit; ``0``: none), and told to ``record(event)`` (a dict; it may
     not raise into the relay). ``state_dir`` is the daemon's state folder (default:
@@ -257,6 +277,7 @@ class Relay:
         cap_scope: str = RELAY_CAP_SCOPE,
         record_max: int | None = RELAY_RECORD_MAX,
         state_dir: str | None = None,
+        max_stop_frames: int | None = RELAY_MAX_STOP_FRAMES,
     ) -> None:
         environ = dict(os.environ if environ is None else environ)
         path = default_socket_path(environ) if socket_path is None else socket_path
@@ -272,6 +293,9 @@ class Relay:
                              f"{RELAY_LEAST_FRAME_BYTES}, the bytes the relay's shortest answer takes: set "
                              f"{RELAY_LEAST_FRAME_BYTES} or more, or none for no limit of the relay's own")
         self.max_frames = _cap(max_frames, "max_frames", 0)
+        # At least one: a key that holds run.stop always has a Stop to send. A key that should not stop holds
+        # no run.stop in its rights.
+        self.max_stop_frames = _cap(max_stop_frames, "max_stop_frames", 1)
         if isinstance(window_s, bool) or not isinstance(window_s, (int, float)) or not math.isfinite(window_s) \
                 or not window_s > 0:
             raise ValueError("window_s must be a positive finite number")
@@ -303,16 +327,21 @@ class Relay:
         self._clock, self._record = clock, record
         self._window_lock = threading.Lock()
         self._forwarded: deque[float] = deque()  # the window of this session (cap_scope "session")
+        self._forwarded_stops: deque[float] = deque()  # the Stop's own window of this session
         # The key's name on the daemon's machine: its device, else its label, else the one unnamed key.
         self.key = (f"device-{self.device_id}" if self.device_id is not None
                     else f"label-{self.key_label}" if self.key_label is not None else UNNAMED_KEY)
-        self._key_window = self._refusal_record = None
+        self._key_window = self._stop_window = self._refusal_record = None
         self.state_folder = None
-        if (self.cap_scope == "key" and self.max_frames is not None) or self.record_max != 0:
+        key_frames = self.cap_scope == "key" and self.max_frames is not None
+        key_stops = self.cap_scope == "key" and self.max_stop_frames is not None
+        if key_frames or key_stops or self.record_max != 0:
             self.state_folder = relay_folder(state_directory(environ) if state_dir is None else state_dir,
                                              uid=self._uid)
-            if self.cap_scope == "key" and self.max_frames is not None:
+            if key_frames:
                 self._key_window = KeyWindow(self.state_folder, self.key)
+            if key_stops:
+                self._stop_window = KeyWindow(self.state_folder, self.key, stop=True)
             if self.record_max != 0:
                 self._refusal_record = RefusalRecord(self.state_folder, self.record_max, key=self.key)
         # The relay's own answer to the handshake, with no id, always fits the frame it is written in: a size
@@ -324,7 +353,7 @@ class Relay:
         """What this key reaches, for status: the device, its rights and the caps (``None`` is no limit)."""
         return {"device": self.device_id, "rights": list(self.rights),
                 "caps": {"max_frames": self.max_frames, "window_s": self.window_s,
-                         "max_frame_bytes": self.max_frame_bytes}}
+                         "max_frame_bytes": self.max_frame_bytes, "max_stop_frames": self.max_stop_frames}}
 
     def _note(self, event: dict) -> None:
         if self._refusal_record is not None:
@@ -341,22 +370,27 @@ class Relay:
         except Exception:  # noqa: BLE001 - a record that fails never changes an answer
             pass
 
-    def _take_slot(self) -> int | None:
-        """Let one frame through the window and return ``None``, or return how many were already in it.
+    def _take_slot(self, stop: bool = False) -> int | None:
+        """Let one frame through its window and return ``None``, or return how many were already in it.
 
-        ``OSError`` when the key's window on the daemon's machine cannot be read or written."""
-        if self.max_frames is None:
+        A Stop (``stop``) is counted in the Stop's own window only, every other frame in the frame window
+        only: neither can use up the other's. ``OSError`` when the key's window on the daemon's machine
+        cannot be read or written."""
+        cap = self.max_stop_frames if stop else self.max_frames
+        if cap is None:
             return None
         with self._window_lock:
             # The key's window reads the clock itself, under the lock its sessions share (KeyWindow.take).
-            if self._key_window is not None:
-                return self._key_window.take(self._clock, self.max_frames, self.window_s)
+            key_window = self._stop_window if stop else self._key_window
+            if key_window is not None:
+                return key_window.take(self._clock, cap, self.window_s)
+            forwarded = self._forwarded_stops if stop else self._forwarded
             now = self._clock()
-            while self._forwarded and self._forwarded[0] <= now - self.window_s:
-                self._forwarded.popleft()
-            if len(self._forwarded) >= self.max_frames:
-                return len(self._forwarded)
-            self._forwarded.append(now)
+            while forwarded and forwarded[0] <= now - self.window_s:
+                forwarded.popleft()
+            if len(forwarded) >= cap:
+                return len(forwarded)
+            forwarded.append(now)
             return None
 
     def hello(self, request: Message | None = None) -> Message:
@@ -420,18 +454,19 @@ class Relay:
             if refusal == "frame_too_large":
                 self._note({"refused": "bad_frame", "cap": "max_frame_bytes", "value": self.max_frame_bytes})
             return relay_error("bad_frame", delivered=False, detail=refusal, request=request), False
+        stop = is_stop_frame(request)
+        cap_name, cap = ("max_stop_frames", self.max_stop_frames) if stop else ("max_frames", self.max_frames)
         try:
-            seen = self._take_slot()
+            seen = self._take_slot(stop)
         except OSError as exc:
             # The key's window cannot be read: the cap cannot be shown to hold, so the frame is not sent.
-            self._note({"refused": "rate_limited", "cap": "max_frames", "window": f"unreadable:{type(exc).__name__}"})
+            self._note({"refused": "rate_limited", "cap": cap_name, "window": f"unreadable:{type(exc).__name__}"})
             return relay_error("rate_limited", delivered=False, detail=f"window_unreadable:{type(exc).__name__}",
                                request=request), False
         if seen is not None:
-            self._note({"refused": "rate_limited", "cap": "max_frames", "value": self.max_frames,
-                        "window_s": self.window_s, "seen": seen})
-            return relay_error("rate_limited", delivered=False,
-                               detail=f"max_frames:{self.max_frames}:window_s:{self.window_s:g}",
+            self._note({"refused": "rate_limited", "cap": cap_name, "value": cap, "window_s": self.window_s,
+                        "seen": seen})
+            return relay_error("rate_limited", delivered=False, detail=f"{cap_name}:{cap}:window_s:{self.window_s:g}",
                                request=request), False
         try:
             check_socket_directory(self.directory, uid=self._uid)
@@ -533,6 +568,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-frame-bytes", dest="max_frame_bytes", default=None)
     parser.add_argument("--cap-scope", dest="cap_scope", choices=list(CAP_SCOPES), default=RELAY_CAP_SCOPE)
     parser.add_argument("--record-max", dest="record_max", default=None)
+    parser.add_argument("--max-stop-frames", dest="max_stop_frames", default=None)
     return parser
 
 
@@ -570,8 +606,8 @@ def main(
     connect: Connect = UnixControlClient,
 ) -> int:
     """``relay [--socket PATH] [--key-label NAME] [--device ID] [--rights LIST] [--max-frames N|none]
-    [--window-s S] [--max-frame-bytes N|none] [--cap-scope key|session] [--record-max N|none]``: serve
-    stdin and stdout until stdin ends.
+    [--window-s S] [--max-frame-bytes N|none] [--cap-scope key|session] [--record-max N|none]
+    [--max-stop-frames N|none]``: serve stdin and stdout until stdin ends.
 
     Nothing but frames is ever written to stdout. Every frame the caps or the rights refused is written
     to the record on the daemon's machine, and one line each goes to stderr, which sshd hands to the
@@ -585,6 +621,7 @@ def main(
         max_frame_bytes = _count_option(args.max_frame_bytes, "--max-frame-bytes", RELAY_MAX_FRAME_BYTES)
         window_s = _window_option(args.window_s)
         record_max = _count_option(args.record_max, "--record-max", RELAY_RECORD_MAX)
+        max_stop_frames = _count_option(args.max_stop_frames, "--max-stop-frames", RELAY_MAX_STOP_FRAMES)
     except _Usage as exc:
         print(f"recursion relay: usage error: {exc}", file=err)
         return EXIT_REFUSED
@@ -596,17 +633,20 @@ def main(
         relay = Relay(args.socket, environ=environ, key_label=args.key_label, connect=connect,
                       device_id=args.device, rights=_rights_option(args.rights), max_frames=max_frames,
                       window_s=window_s, max_frame_bytes=max_frame_bytes, cap_scope=args.cap_scope,
-                      record_max=record_max,
+                      record_max=record_max, max_stop_frames=max_stop_frames,
                       record=lambda event: print(f"recursion relay: record: {json.dumps(event, sort_keys=True)}",
                                                  file=err, flush=True))
-    except (RemoteBindRefused, InsecureSocketPath, PlatformNotSupported, ValueError, OSError) as exc:
+    except (RemoteBindRefused, InsecureSocketPath, PlatformNotSupported, RuntimeDirRefused, ValueError,
+            OSError) as exc:
         # OSError: a socket directory that cannot be looked at (its parent is a file, or not searchable).
+        # RuntimeDirRefused: the host's runtime folder check (macOS: XDG_RUNTIME_DIR is not a private 0700
+        # folder of this user, a file included) refused before any socket path was named.
         # A refusal with a code (a host without POSIX file locks) names it before its words.
         code = exc.code if isinstance(exc, RelayStateRefused) and exc.code else None
         print(f"recursion relay: refused: {type(exc).__name__}: {code + ': ' if code else ''}{exc}", file=err)
         return EXIT_REFUSED
     for name, value in (("max_frames", relay.max_frames), ("max_frame_bytes", relay.max_frame_bytes),
-                        ("record_max", relay.record_max)):
+                        ("record_max", relay.record_max), ("max_stop_frames", relay.max_stop_frames)):
         if value is None:
             print(f"recursion relay: note: {name} is none: no limit", file=err, flush=True)
     return relay.serve(sys.stdin.buffer if stdin is None else stdin, sys.stdout.buffer if stdout is None else stdout)

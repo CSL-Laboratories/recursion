@@ -227,6 +227,7 @@ class DeviceTests(unittest.TestCase):
 # A test figure: rounds of the race between a revocation and another device's connects on the same ids.
 RACE_ROUNDS = 200
 RACE_IDS = 8
+RACE_TRIES = 3  # how many times the connecting worker walks every id in one round
 
 
 class RevokedConnectionTests(unittest.TestCase):
@@ -318,25 +319,40 @@ class RevokedConnectionTests(unittest.TestCase):
             for conn in ids:
                 self.assertTrue(book.connect("dev_one", conn).ok)
             barrier = threading.Barrier(2)
-            named, admitted = [], []
+            named, admitted, errors = [], [], []
+            # Every attempt that returned, per worker: a worker that raised stops short of its count, and an
+            # empty ``admitted`` then proves nothing, so the count and the errors are checked first.
+            attempts = {"revoke": 0, "connect": 0}
+
+            def recorded(name, work):
+                def run() -> None:
+                    try:
+                        barrier.wait(support.WATCHDOG_S)
+                        work()
+                    except BaseException as exc:  # noqa: BLE001 - kept for the test's own assertion
+                        errors.append((name, repr(exc)))
+                return run
 
             def revoke() -> None:
-                barrier.wait(support.WATCHDOG_S)
                 named.extend(book.revoke("dev_one"))
+                attempts["revoke"] += 1
 
             def connect() -> None:
-                barrier.wait(support.WATCHDOG_S)
-                for _ in range(3):
+                for _ in range(RACE_TRIES):
                     for conn in ids:
                         if book.connect("dev_two", conn).ok:
                             admitted.append(conn)
+                        attempts["connect"] += 1
 
-            threads = [threading.Thread(target=revoke), threading.Thread(target=connect)]
+            threads = [threading.Thread(target=recorded("revoke", revoke)),
+                       threading.Thread(target=recorded("connect", connect))]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join(support.WATCHDOG_S)
             self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [], f"round {round_}")
+            self.assertEqual(attempts, {"revoke": 1, "connect": RACE_TRIES * RACE_IDS}, f"round {round_}")
             self.assertEqual(sorted(named), sorted(ids))
             self.assertEqual(admitted, [], f"round {round_}")
             for conn in ids:

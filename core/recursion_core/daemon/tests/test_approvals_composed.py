@@ -14,7 +14,7 @@ import stat
 import sys
 import threading
 import unittest
-from unittest import mock
+from unittest import mock, skipUnless
 
 from recursion_core.approvals.hooks import queue_of
 from recursion_core.approvals.tests.test_first_proof import V1, FakeDriver
@@ -36,8 +36,8 @@ def other_digest(digest):
     return ("1" if digest[0] == "0" else "0") + digest[1:]
 
 
-@unittest.skipUnless(sys.platform.startswith("linux") and EFFECT is not None and PLUGIN_EFFECT is not None,
-                     "Linux-only: the composed daemon and its owner-only socket")
+@skipUnless(sys.platform.startswith("linux") and EFFECT is not None and PLUGIN_EFFECT is not None,
+            "Linux-only: the composed daemon and its owner-only socket")
 class ComposedApprovalsTest(ComposedBase):
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()

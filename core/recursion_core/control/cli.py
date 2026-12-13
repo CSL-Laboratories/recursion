@@ -64,6 +64,8 @@ class _Usage(Exception):
 
 def _parser(commands=None) -> argparse.ArgumentParser:
     p = _Parser(prog="recursion-control")
+    p.add_argument("--version", action="store_true",
+                   help="print the installed csl-recursion version and exit")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     sub.add_parser("status").add_argument("run_id")
@@ -93,6 +95,8 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE
+    except SystemExit as exc:  # --help
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
     if commands is not None and ns.command in commands:
         ns.out, ns.err = out, err
         return commands.dispatch(ns, api)
@@ -110,7 +114,7 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
     else:
         method = "run.start"
         params = {"tenant": ns.tenant, "engine": ns.engine, "prompt": ns.prompt}
-        if ns.client_key:
+        if ns.client_key is not None:
             params["client_key"] = ns.client_key
     result = api.call(method, params)
     print(json.dumps(result, sort_keys=True), file=out)
@@ -121,8 +125,12 @@ def run(argv: list[str], api_factory: Callable[[], object] | None,
         commands: Callable[[], object] | None = None) -> int:
     """Entry point for a packaged command: the daemon client factory is injected by the caller."""
 
-    if list(argv[:1]) == ["--version"]:  # before the factory: no socket is named or reached
-        return main(argv, None)
+    if (list(argv[:1]) in (["-h"], ["--help"], ["--version"])
+            or (len(argv) == 2 and argv[1] in ("-h", "--help"))  # before the factory: no socket is named or reached
+            or (len(argv) >= 2 and argv[-1] in ("-h", "--help")  # a command's help at any depth: approval list -h
+                and all(arg and not arg.startswith("-") for arg in argv[:-1]))):  # after command words, never a value
+        help_table = None if commands is None or list(argv[:1]) == ["--version"] else commands()  # families' help
+        return main(argv, None, commands=help_table)
     if api_factory is None:
         print(json.dumps({"code": "control_api_unavailable"}), file=sys.stdout)
         return EXIT_ERROR

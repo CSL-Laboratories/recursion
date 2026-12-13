@@ -297,6 +297,7 @@ class RecordedStopGuard(unittest.TestCase):
 
 @unittest.skipIf(NOT_POSIX, LINUX_ONLY)
 class ProcessGroupManagerTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith('linux') and Path('/proc/self/stat').exists(), LINUX_ONLY)
     def test_reused_pid_with_other_start_time_is_not_the_run(self):
         with tempfile.TemporaryDirectory() as temp:
             manager = ProcessGroupManager(Path(temp))

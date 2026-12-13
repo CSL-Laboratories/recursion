@@ -16,8 +16,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
+from unittest import mock, skipUnless
 
+import recursion_core
 from recursion_core.approvals import hooks as approvals_hooks
 from recursion_core.control import cli
 from recursion_core.control import __main__ as control_entry
@@ -126,7 +127,85 @@ class ApprovalFamilyTests(unittest.TestCase):
                 self.assertTrue(err.startswith("usage error: "), err)
 
 
-@unittest.skipUnless(POSIX, POSIX_ONLY)
+class HelpBeforeTheFactoryTests(unittest.TestCase):
+    """``--help``, ``-h`` and ``<command> --help`` are answered before the API factory runs; with the packaged
+    table, the ``approval`` family's help is answered there too, and ``--version`` builds no table."""
+
+    def _run(self, argv, commands=cli.shipped_commands):
+        factory = mock.Mock(side_effect=AssertionError("factory called"))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = cli.run(argv, factory, commands=commands)
+        factory.assert_not_called()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_family_help_is_answered_before_the_factory(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                code, out, err = self._run(["approval", flag])
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("usage: recursion-control approval", out)
+                for action in ("list", "open", "answer"):
+                    self.assertIn(action, out)
+
+    def test_each_approval_action_help_is_answered_before_the_factory(self):
+        for action, words in (("list", ("--session", "--state", "--after")), ("open", ("approval_id",)),
+                              ("answer", ("approval_id", "--revision", "--digest"))):
+            for flag in ("--help", "-h"):
+                with self.subTest(action=action, flag=flag):
+                    code, out, err = self._run(["approval", action, flag])
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertIn("usage: recursion-control approval " + action, out)
+                    for word in words:
+                        self.assertIn(word, out)
+
+    def test_the_packaged_entry_answers_action_help_without_naming_a_socket(self):
+        from recursion_core.control import client
+
+        for action in ("list", "open", "answer"):
+            for flag in ("--help", "-h"):
+                with self.subTest(action=action, flag=flag):
+                    out, err = io.StringIO(), io.StringIO()
+                    with mock.patch.object(control_entry, "SocketAPI", wraps=control_entry.SocketAPI) as socket_api, \
+                            mock.patch.object(client, "socket_path", wraps=client.socket_path) as socket_path, \
+                            mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                        code = control_entry.main(["approval", action, flag])
+                    socket_api.assert_not_called()
+                    socket_path.assert_not_called()
+                    self.assertEqual((code, err.getvalue()), (0, ""))
+                    self.assertIn("usage: recursion-control approval " + action, out.getvalue())
+
+    def test_an_option_value_or_a_late_version_still_reaches_the_factory(self):
+        for argv in (["approval", "list", "--session", "-h"], ["approval", "answer", "A1", "-x", "-h"],
+                     ["approval", "--version"], ["approval", "list", "--version"]):
+            with self.subTest(argv=argv):
+                factory = mock.Mock(side_effect=OSError("no daemon"))
+                out = io.StringIO()
+                with mock.patch("sys.stdout", out), mock.patch("sys.stderr", io.StringIO()):
+                    code = cli.run(argv, factory, commands=cli.shipped_commands)
+                factory.assert_called_once_with()
+                self.assertEqual(code, 1)
+                self.assertEqual(json.loads(out.getvalue())["code"], "control_api_unavailable")
+
+    def test_the_top_help_lists_the_family_and_the_version_flag(self):
+        code, out, err = self._run(["--help"])
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("approval", out)
+        self.assertIn("--version", out)
+
+    def test_version_builds_no_table(self):
+        commands = mock.Mock(side_effect=AssertionError("table built"))
+        self.assertEqual(self._run(["--version"], commands), (0, recursion_core.__version__ + "\n", ""))
+        commands.assert_not_called()
+
+    def test_without_a_table_the_help_is_the_five_as_before(self):
+        code, out, err = self._run(["--help"], None)
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("--version", out)
+        self.assertNotIn("approval", out)
+
+
+@skipUnless(POSIX, POSIX_ONLY)
 class PackagedEntryTests(unittest.TestCase):
     def setUp(self):
         self.runtime = pathlib.Path(tempfile.mkdtemp(prefix="rc-cli-cmd-"))

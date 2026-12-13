@@ -26,6 +26,7 @@ from . import (Daemon, Registry, SystemdUserManager, UserLock, check_operator_li
 from .control_adapter import compose_control
 from .gui import LoopbackGUI
 from .launcher import EngineUnitManager
+from recursion_core.hostos import select
 
 log = logging.getLogger('recursion_core.daemon')
 
@@ -51,7 +52,7 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(process)d] %(levelname)s %(name)s: %(message)s')
     refuse_engine_user(os.environ)
     check_operator_linger(getpass.getuser())
-    runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}')
+    runtime = Path(select().runtime_dir())
     state = state_dir(os.environ)
     stopped = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
@@ -130,8 +131,8 @@ def cli():
     args = parser.parse_args()
     extra = {}
     if args.sweep_seconds is not None:
-        if not args.sweep_seconds > 0:
-            parser.error("--sweep-seconds must be positive")
+        if not 0 < args.sweep_seconds <= threading.TIMEOUT_MAX:
+            parser.error("--sweep-seconds must be positive and at most %d" % threading.TIMEOUT_MAX)
         extra["sweep_seconds"] = args.sweep_seconds
     require_free_threaded()
     for value in args.plugin:

@@ -54,6 +54,7 @@ from types import MappingProxyType
 from recursion_core.routes import contract
 from recursion_core.routes import limits as route_limits
 
+_MAX_ROUTING_BYTES = 1024 * 1024
 CONFIG_FILE = "routing.json"            # beside routes.json: $XDG_CONFIG_HOME/recursion/routing.json
 VERSION = 1
 SCHEMA_FILE = Path(__file__).resolve().parent / "schema" / "routing_config.v1.json"
@@ -394,9 +395,12 @@ def read_routing_file(path: os.PathLike | str) -> object | None:
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
             raise RoutingUnreadable("routing file must be an operator-owned regular file, not group/other writable")
         with os.fdopen(fd, "rb", closefd=False) as fh:
-            text = fh.read().decode("utf-8")
+            data = fh.read(_MAX_ROUTING_BYTES + 1)
+        if len(data) > _MAX_ROUTING_BYTES:
+            raise RoutingUnreadable("routing file unreadable: larger than 1 MiB")
+        text = data.decode("utf-8")
         parsed = json.loads(text, object_pairs_hook=_no_duplicate_members)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise RoutingUnreadable(f"routing file unreadable: {type(exc).__name__}") from None
     finally:
         os.close(fd)

@@ -38,6 +38,7 @@ from recursion_core.daemon_install import (
     upgrade,
 )
 from recursion_core.daemon_install.tests.test_unit_skipped_word import _tree
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.daemon_install.unit import _kept_words, _words, state_elsewhere
 from recursion_core.setup.tests.test_setup_commands import PACKAGE, _probe
 from recursion_core.setup.tests.test_setup_commands import PY as SETUP_PY

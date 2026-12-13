@@ -179,7 +179,10 @@ def limit_signal(scope: str, source: str, *, model: str | None = None, reset_at:
 
     if scope not in ("connection", "model") or (scope == "model" and not model):
         raise ValueError(scope)
-    if reset_at is not None and (not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at)):
+    try:
+        if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at):
+            reset_at = None
+    except OverflowError:
         reset_at = None
     return {"scope": scope, "model": model if scope == "model" else None, "reset_at": reset_at, "source": source}
 

@@ -790,6 +790,12 @@ def _unsendable(kind: str, problem: str) -> str:
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
     """The bytes of one answer's frame body around its one variable field (written as ``encode_frame`` writes)."""
+    if type(id_) is int and 0 <= id_ <= MAX_ID and type(kind) is str and type(field) is str:
+        # Compact JSON with one decimal digit reserved for the id.
+        if kind == "result" and field == "value" and empty is None:
+            return len('{"type":"result","id":0,"value":null}') - 1 + len(str(id_))
+        if kind == "core" and field == "bytes_b64" and type(empty) is str and empty == "":
+            return len('{"type":"core","id":0,"bytes_b64":""}') - 1 + len(str(id_))
     return len(json.dumps({"type": kind, "id": id_, field: empty}, separators=(",", ":")).encode("utf-8"))
 
 

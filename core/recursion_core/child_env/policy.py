@@ -805,6 +805,8 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
         except OSError:
             return None, False, "value_unreadable"
         if not stat.S_ISLNK(st.st_mode):
+            if pending and not stat.S_ISDIR(st.st_mode):
+                return None, False, "value_unreadable"  # the child cannot walk on through a non-directory
             current = candidate
             continue
         hops += 1
@@ -828,6 +830,8 @@ def _unsafe_file(path: str) -> str | None:
     real, missing, cause = _resolve(path)
     if cause is not None:
         return cause
+    if path.endswith(("/", "/.")):  # names a directory, which the parts of the path no longer show
+        return "value_file_unsafe"
     if missing:  # harmless only where no one else can create it
         return None if _owned_chain(_existing_ancestor(real)) else "value_missing"
     try:
@@ -1084,6 +1088,8 @@ def _star_match(pattern: str, text: str) -> bool:
     kept so that every input gives the result it gave before.
     """
 
+    if "\n" not in pattern and "\n" not in text:
+        return _star_match_line(pattern, text)
     lines, texts = pattern.split("\n"), text.split("\n")
     return len(lines) == len(texts) and all(map(_star_match_line, lines, texts))
 

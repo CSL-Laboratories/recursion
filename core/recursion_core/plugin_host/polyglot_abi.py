@@ -22,6 +22,9 @@ macOS and Linux.
    what it declared, and only when the host grants all of it; anything missing refuses the whole
    worker. Names in tier S0, the host's own (``host`` and its dotted names, and the safety marks in
    ``RESERVED_MARKS``), are refused in a declaration, in a grant and at use, whatever was granted.
+   A declaration's canonical bytes are at most ``MAX_DECLARATION_BYTES`` (4096), the limit
+   ``parse_declaration`` reads: building one, ``admit`` and ``encode_declaration`` all refuse a larger
+   one, so every declaration accepted here can cross the wire and read back as itself.
 
 What this module is not. It starts no process, maps no memory of its own and sets no limit. Starting
 a worker, its kill path and its memory ceiling (a job object on Windows, rlimits and a process group
@@ -396,6 +399,7 @@ class Declaration:
         object.__setattr__(self, "needs", _names(self.needs, "needs"))
         object.__setattr__(self, "fails", _names(self.fails, "fails"))
         _no_reserved(self.needs, "reserved_capability", "the declaration")
+        _canonical(self)
 
 
 @dataclass(frozen=True)
@@ -446,6 +450,7 @@ def admit(declaration, grant) -> Admission:
         raise Refused("bad_value", "admit takes a Declaration and a HostGrant")
     _no_reserved(declaration.needs, "reserved_capability", "the declaration")
     _no_reserved(grant.capabilities, "reserved_in_grant", "the grant")
+    _canonical(declaration)
     missing = declaration.needs - grant.capabilities
     if missing:
         raise Refused("not_granted", f"the host does not grant {', '.join(sorted(missing))}")
@@ -456,12 +461,22 @@ def admit(declaration, grant) -> Admission:
                      failures=declaration.fails & grant.failures)
 
 
+def _canonical(declaration) -> bytes:
+    # The wire form, refused when it is longer than parse_declaration reads: a declaration that is
+    # built, admitted or encoded is always one a worker can send and the host can read back.
+    body = {"contract": CONTRACT, "fails": sorted(declaration.fails), "needs": sorted(declaration.needs)}
+    raw = json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("ascii")
+    if len(raw) > MAX_DECLARATION_BYTES:
+        raise Refused("bad_declaration", f"a declaration is at most {MAX_DECLARATION_BYTES} bytes in its "
+                      f"canonical form, and this one is {len(raw)}")
+    return raw
+
+
 def encode_declaration(declaration) -> bytes:
     """The one canonical byte form of a declaration: sorted keys and names, no spaces, ASCII."""
     if type(declaration) is not Declaration:
         raise Refused("bad_value", "encode_declaration takes a Declaration")
-    body = {"contract": CONTRACT, "fails": sorted(declaration.fails), "needs": sorted(declaration.needs)}
-    return json.dumps(body, separators=(",", ":"), sort_keys=True, ensure_ascii=True).encode("ascii")
+    return _canonical(declaration)
 
 
 def _pairs(pairs):

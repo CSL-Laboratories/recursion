@@ -671,6 +671,62 @@ class AllowlistTests(unittest.TestCase):
         with self.assertRaises(abi.Refused):
             abi.Declaration(needs=tuple(f"n{i}" for i in range(abi.MAX_NAMES + 1)))
 
+    @staticmethod
+    def filled(last_chars):
+        """64 needs and 52 fails of 32 characters, but the last fail; 4080 + last_chars canonical bytes."""
+        needs = tuple(f"n{i:02d}" + "x" * 29 for i in range(64))
+        fails = tuple(f"f{i:02d}" + "x" * 29 for i in range(51)) + ("z" * last_chars,)
+        return needs, fails
+
+    @staticmethod
+    def spelled(needs, fails):
+        """The canonical bytes written by hand, for sizes the module itself refuses to build."""
+        body = {"contract": abi.CONTRACT, "fails": sorted(fails), "needs": sorted(needs)}
+        return json.dumps(body, separators=(",", ":"), sort_keys=True).encode("ascii")
+
+    def test_a_declaration_at_the_wire_limit_goes_round(self):
+        for last_chars in (15, 16):
+            with self.subTest(last_chars=last_chars):
+                needs, fails = self.filled(last_chars)
+                declaration = abi.Declaration(needs=needs, fails=fails)
+                raw = abi.encode_declaration(declaration)
+                self.assertEqual(len(raw), abi.MAX_DECLARATION_BYTES - 16 + last_chars)
+                self.assertEqual(raw, self.spelled(needs, fails))
+                read = abi.parse_declaration(raw)
+                self.assertEqual(read, declaration)
+                self.assertEqual(abi.encode_declaration(read), raw)
+                admission = abi.admit(read, abi.HostGrant(capabilities=needs, failures=fails))
+                self.assertEqual(admission.capabilities, frozenset(needs))
+                self.assertEqual(admission.failures, frozenset(fails))
+        self.assertEqual(len(abi.encode_declaration(abi.Declaration(*self.filled(16)))), 4096)
+
+    def test_a_declaration_past_the_wire_limit_is_refused_when_built(self):
+        widest = tuple(f"n{i:02d}" + "x" * 29 for i in range(abi.MAX_NAMES))
+        cases = {4097: self.filled(17), 4532: (widest, widest)}
+        for size, (needs, fails) in cases.items():
+            with self.subTest(size=size):
+                raw = self.spelled(needs, fails)
+                self.assertEqual(len(raw), size)
+                with self.assertRaises(abi.Refused, msg="a declaration the wire cannot carry was built") as caught:
+                    abi.Declaration(needs=needs, fails=fails)
+                self.assertEqual(caught.exception.code, "bad_declaration")
+                self.assertIn(str(size), caught.exception.detail)
+                with self.assertRaises(abi.Refused) as caught:
+                    abi.parse_declaration(raw)
+                self.assertEqual(caught.exception.code, "bad_declaration")
+
+    def test_a_forged_declaration_past_the_wire_limit_is_refused_at_admit_and_encode(self):
+        needs, fails = self.filled(16)
+        declaration = abi.Declaration(needs=needs, fails=fails)
+        object.__setattr__(declaration, "fails", declaration.fails | {"zz"})
+        grant = abi.HostGrant(capabilities=needs, failures=fails + ("zz",))
+        with self.assertRaises(abi.Refused, msg="a declaration the wire cannot carry was admitted") as caught:
+            abi.admit(declaration, grant)
+        self.assertEqual(caught.exception.code, "bad_declaration")
+        with self.assertRaises(abi.Refused) as caught:
+            abi.encode_declaration(declaration)
+        self.assertEqual(caught.exception.code, "bad_declaration")
+
     def test_only_the_canonical_declaration_bytes_are_read(self):
         declaration = abi.parse_declaration(VECTOR_DECLARATION_BYTES)
         self.assertEqual(declaration, abi.VECTOR_DECLARATION)

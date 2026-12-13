@@ -66,6 +66,9 @@ def validate(task, *, reruns: int = 2, tmp_base: Path = scratch_mod.DEFAULT_TMP_
         if timed_out:
             result.reason = prefix + "hidden tests ran past their limit on the parent"
             return result
+        if code is None:
+            result.reason = f"parent grading ended without an exit code on run {run} of {reruns}"
+            return result
         if code == 0:
             result.reason = prefix + "hidden tests pass on the parent: nothing to solve"
             return result

@@ -121,6 +121,8 @@ class Task:
             elif part == "{hidden}":
                 argv.extend(sorted(self.hidden))
             elif part == "{hidden_modules}":
+                if not modules:
+                    raise TaskError(f"{self.id}: no hidden Python modules")
                 argv.extend(modules)
             else:
                 argv.append(part)

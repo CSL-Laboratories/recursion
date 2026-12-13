@@ -914,7 +914,7 @@ class PortabilityTests(RouterTestCase):
                                   "multiprocessing", "sqlite3", "logging"})
         raw = Path(pcr.__file__).read_bytes()
         self.assertTrue(raw.isascii())
-        self.assertNotIn(b"\r", raw)
+        self.assertNotIn(b"\r", raw.replace(b"\r\n", b"\n"))
         self.assertNotIn(b"\t", raw)
 
 

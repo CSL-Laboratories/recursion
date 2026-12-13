@@ -27,7 +27,9 @@ Effectful actions (E2) are host bindings only. Their approval lines and any sess
 surface's ``state_rev`` and the host's ``workspace_tree_epoch``, so a change to either needs a new
 approval. A human refusal is a permanent veto for that widget digest and action, kept in a
 ledger the host may back with a file. ``stop`` raises a terminal epoch under one small lock: no
-I/O, no waiting on the audit sink, no iteration. A commit whose audit was in flight at Stop never
+I/O, no waiting on the audit sink, no iteration. Every agent write (a leaf patch, a new surface,
+an approval request, an agent pin) checks that epoch and lands under the same lock, so none lands
+once ``stop`` has returned; human edits stay open. A commit whose audit was in flight at Stop never
 commits; the Stop marks the audit trail degraded, and an effect already dispatched but not
 settled reads as ``OUTCOME_UNKNOWN``, never as undone. This is a local fence on this module's own
 actions; the run Stop stays the control API's.
@@ -508,8 +510,12 @@ def _budget(value, depth, counters):
 def canonical_bytes(doc) -> bytes:
     """Sorted-key compact UTF-8 encoding used for the size limit and the widget digest."""
     _budget(doc, 1, [0, 0])
-    data = json.dumps(doc, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                      separators=(",", ":")).encode("utf-8")
+    try:
+        data = json.dumps(doc, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                          separators=(",", ":")).encode("utf-8")
+    except UnicodeEncodeError:
+        # Only a lone surrogate (valid JSON as an escape) has no UTF-8 form.
+        raise AdmissionError("document: a lone surrogate, not Unicode text") from None
     if len(data) > MAX_BYTES:
         raise AdmissionError("document: larger than the S1 byte limit")
     return data
@@ -575,7 +581,10 @@ def loads_document(data) -> dict:
     """Parse and admit untrusted UTF-8 wire JSON (duplicate keys and lossy numbers refused)."""
     if type(data) not in (bytes, str):
         raise AdmissionError("wire: expected bytes or text")
-    raw = data if type(data) is bytes else data.encode("utf-8")
+    try:
+        raw = data if type(data) is bytes else data.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AdmissionError("wire: a lone surrogate, not Unicode text") from None
     if len(raw) > MAX_WIRE_BYTES:
         raise AdmissionError("wire: larger than the transport limit")
     try:
@@ -1046,6 +1055,8 @@ class SurfaceAuthority:
         self._effects = {}
         # Guarded by _fence: the Stop epoch, audits in flight, and the audit spools. Spooled and
         # Stop records are (sequence, record) pairs; _degraded_gen counts every latch and drop.
+        # Lock order: _mu or _flush before _fence, never the reverse; stop() takes _fence alone.
+        # Every agent write rechecks _epoch and commits inside one _fence block.
         self._epoch = 0
         self._inflight = 0
         self._degraded = False
@@ -1110,7 +1121,10 @@ class SurfaceAuthority:
             surface = _Surface(sid, doc, digest, run_id, human, grant, table)
             if not table.keys() <= surface.buttons:
                 raise ValueError("a binding names no ActionButton of this document")
-            self._surfaces[sid] = surface
+            with self._fence:
+                if self._epoch:
+                    return reply("STOPPED")
+                self._surfaces[sid] = surface
             return reply("OK", None, sid, surface.rev)
 
     def read(self, surface_id) -> dict:
@@ -1199,7 +1213,10 @@ class SurfaceAuthority:
             else:
                 if s.pins.get(leaf_id) == HUMAN:
                     return {"status": "PINNED_BY_HUMAN"}
-                s.pins[leaf_id] = AGENT
+                with self._fence:
+                    if self._epoch:
+                        return {"status": "STOPPED"}
+                    s.pins[leaf_id] = AGENT
             return {"status": "PINNED", "pinned_by": s.pins[leaf_id]}
 
     def unpin_leaf(self, surface_id, leaf_id, *, principal, human=None) -> dict:
@@ -1214,7 +1231,10 @@ class SurfaceAuthority:
                 return {"status": "HUMAN_ONLY"}
             if s.pins[leaf_id] == HUMAN and principal != HUMAN:
                 return {"status": "HUMAN_ONLY"}
-            del s.pins[leaf_id]
+            with self._fence:
+                if principal == AGENT and self._epoch:
+                    return {"status": "STOPPED"}
+                del s.pins[leaf_id]
             return {"status": "UNPINNED"}
 
     def pin_surface(self, surface_id, grant, *, human) -> dict:
@@ -1486,10 +1506,14 @@ class SurfaceAuthority:
         old = s.leaves[leaf]
         if type(old) is type(value) and old == value:
             return _operate_reply("UNCHANGED", s.rev)
-        s.rev += 1
-        s.leaves[leaf] = value
-        s.history.append({"rev": s.rev, "leaf": leaf, "old": old, "new": value, "by": principal,
-                          "kind": kind})
+        with self._fence:
+            # An agent that passed the Stop check in operate() may have waited since; check again.
+            if principal == AGENT and self._epoch:
+                return _operate_reply("STOPPED", s.rev)
+            s.rev += 1
+            s.leaves[leaf] = value
+            s.history.append({"rev": s.rev, "leaf": leaf, "old": old, "new": value, "by": principal,
+                              "kind": kind})
         if principal == HUMAN:
             if s.pins.get(leaf) == AGENT:
                 del s.pins[leaf]
@@ -1545,8 +1569,11 @@ class SurfaceAuthority:
             del s.holds[scope]
             until = None
         key = secrets.token_hex(16)
-        self._pending[key] = _Ticket(s.surface_id, action_id, s.rev, self._ws_epoch, epoch,
-                                     tuple(lines), scope, until)
+        ticket = _Ticket(s.surface_id, action_id, s.rev, self._ws_epoch, epoch, tuple(lines), scope, until)
+        with self._fence:
+            if self._epoch:
+                return _operate_reply("STOPPED", s.rev)
+            self._pending[key] = ticket
         return _operate_reply("APPROVAL_REQUIRED" if until is None else "READY", s.rev, None, key, lines)
 
     def _valid(self, item, *, need_approval):

@@ -164,11 +164,18 @@ def raises_only(kind, call, *args):
 
 
 def folder_link(target, link):
-    """A Windows junction (mklink /J needs no privilege) or a POSIX folder link; False if neither."""
-    if os.name == "nt":
-        made = subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True, timeout=60)
-        return made.returncode == 0 and os.path.isjunction(link)
-    os.symlink(target, link, target_is_directory=True)
+    """A Windows junction (mklink /J needs no privilege) or a POSIX folder link; False if neither.
+
+    A host that reports os.name "nt" with no cmd program (a POSIX host in the simulated-Windows
+    run), a refused link or a stalled mklink makes no link: False, so the caller skips.
+    """
+    try:
+        if os.name == "nt":
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True, timeout=60)
+            return made.returncode == 0 and os.path.isjunction(link)
+        os.symlink(target, link, target_is_directory=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return True
 
 
@@ -1167,6 +1174,56 @@ class VetoLedgerFileTests(unittest.TestCase):
             self.assertEqual(file_bytes(target), b"")
 
 
+class FolderLinkHelperTests(unittest.TestCase):
+    """folder_link() returns False, never raises, when this host can make no link; the caller skips."""
+
+    def swap(self, owner, name, value):
+        self.addCleanup(setattr, owner, name, getattr(owner, name))
+        setattr(owner, name, value)
+
+    def scratch_link(self):
+        # Entered before any swap, so the swaps are undone before the folder is removed.
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        return scratch, os.path.join(scratch, "link")
+
+    def test_no_cmd_program_under_a_simulated_windows_name_is_false(self):
+        # A POSIX host in the simulated-Windows run: os.name is "nt" and running cmd raises FileNotFoundError.
+        target, link = self.scratch_link()
+        calls = []
+
+        def no_cmd(argv, **kw):
+            calls.append(list(argv))
+            raise FileNotFoundError(2, "No such file or directory", argv[0])
+
+        self.swap(os, "name", "nt")
+        self.swap(subprocess, "run", no_cmd)
+        self.assertIs(folder_link(target, link), False)
+        self.assertEqual([argv[:4] for argv in calls], [["cmd", "/c", "mklink", "/J"]])
+        self.assertFalse(os.path.lexists(link))
+
+    def test_a_stalled_mklink_or_a_refused_folder_link_is_false(self):
+        target, link = self.scratch_link()
+
+        def stalled(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, kw.get("timeout"))
+
+        def refused_link(*args, **kw):
+            raise PermissionError(1, "Operation not permitted")
+
+        for name, attribute, stub in (("nt", "run", stalled), ("posix", "symlink", refused_link)):
+            with self.subTest(os_name=name):
+                owner = subprocess if attribute == "run" else os
+                real_name, real_stub = os.name, getattr(owner, attribute)
+                os.name = name
+                setattr(owner, attribute, stub)
+                try:
+                    self.assertIs(folder_link(target, link), False)
+                finally:
+                    os.name = real_name
+                    setattr(owner, attribute, real_stub)
+                self.assertFalse(os.path.lexists(link))
+
+
 class ExactTextAuthorityTests(unittest.TestCase):
     def setUp(self):
         self.auth = authority()
@@ -1262,6 +1319,241 @@ class StoppedRunTests(unittest.TestCase):
         self.assertEqual(auth.approve(pending, human=HUMAN)["status"], "STOPPED")
         self.assertEqual(auth.read(sid)["leaves"]["party"], 2)
         self.assertEqual(auth.user_delta(sid, 1, "party", 3, human=HUMAN)["status"], "OK")
+
+
+class StopFenceTests(unittest.TestCase):
+    """An agent write that passed its first Stop check and then waits still never lands after Stop."""
+
+    def hold(self, name):
+        """Swap ir.<name> for a wrapper that parks its first call until released."""
+        real = getattr(ir, name)
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def held(*args, **kw):
+            calls.append(None)
+            if len(calls) == 1:
+                entered.set()
+                release.wait(10)
+            return real(*args, **kw)
+
+        setattr(ir, name, held)
+        self.addCleanup(setattr, ir, name, real)
+        return entered, release
+
+    def stop_while_parked(self, auth, name, call):
+        """Run call() until it parks in ir.<name>, stop() meanwhile, then let it go on."""
+        entered, release = self.hold(name)
+        out, stopped = [], []
+        worker = threading.Thread(target=lambda: out.append(call()), daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(10))
+        stopper = threading.Thread(target=lambda: stopped.append(auth.stop()), daemon=True)
+        stopper.start()
+        stopper.join(5)
+        self.assertEqual(stopped, [1], "stop() waited on a parked writer")
+        self.assertTrue(worker.is_alive())
+        release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        return out[0]
+
+    def test_an_agent_patch_parked_in_value_validation_never_lands_after_stop(self):
+        auth = authority()
+        sid = emitted(auth)
+        reply = self.stop_while_parked(auth, "check_control_value", lambda: auth.operate(sid, 1, "set_party", 3))
+        self.assertEqual(reply, {"status": "STOPPED", "state_rev": 1, "conflict": None, "ticket": None,
+                                 "lines": None})
+        state = auth.read(sid)
+        self.assertEqual((state["stop_epoch"], state["state_rev"], state["leaves"]["party"]), (1, 1, 2))
+        self.assertEqual(auth.user_delta(sid, 1, "party", 3, human=HUMAN)["status"], "OK")
+        self.assertEqual(auth.read(sid)["leaves"]["party"], 3)
+
+    def test_a_human_edit_parked_across_stop_still_lands(self):
+        auth = authority()
+        sid = emitted(auth)
+        reply = self.stop_while_parked(auth, "check_control_value",
+                                       lambda: auth.user_delta(sid, 1, "party", 4, human=HUMAN))
+        self.assertEqual((reply["status"], reply["state_rev"]), ("OK", 2))
+        self.assertEqual(auth.read(sid)["leaves"]["party"], 4)
+        self.assertEqual(len(auth.events()), 1)
+
+    def test_an_emit_parked_after_its_first_check_adds_no_surface_after_stop(self):
+        auth = authority()
+        reply = self.stop_while_parked(auth, "_Surface", lambda: auth.emit(
+            sample(), 3, run_id="run-1", human=HUMAN, run_grant=("calendar.write",), bindings=(BOOK,)))
+        self.assertEqual(reply["status"], "STOPPED")
+        self.assertEqual(auth.inspect()["surfaces"], [])
+
+    def test_an_approval_request_parked_before_its_ticket_gets_none_after_stop(self):
+        auth = authority()
+        sid = emitted(auth)
+        reply = self.stop_while_parked(auth, "approval_lines", lambda: auth.operate(sid, 1, "book"))
+        self.assertEqual((reply["status"], reply["ticket"], reply["lines"]), ("STOPPED", None, None))
+
+    def test_after_stop_agent_pins_are_refused_and_human_pins_are_not(self):
+        auth = authority()
+        sid = emitted(auth)
+        self.assertEqual(auth.pin_leaf(sid, "seat", principal="agent")["status"], "PINNED")
+        auth.stop()
+        self.assertEqual(auth.pin_leaf(sid, "note", principal="agent"), {"status": "STOPPED"})
+        self.assertEqual(auth.unpin_leaf(sid, "seat", principal="agent"), {"status": "STOPPED"})
+        pins = {a["leaf"]: a["pinned_by"] for a in auth.read(sid)["affordances"] if "leaf" in a}
+        self.assertEqual((pins["note"], pins["seat"]), (None, "agent"))
+        self.assertEqual(auth.pin_leaf(sid, "note", principal="human", human=HUMAN)["status"], "PINNED")
+        self.assertEqual(auth.unpin_leaf(sid, "seat", principal="human", human=HUMAN)["status"], "UNPINNED")
+
+
+class StopRaceTests(unittest.TestCase):
+    """Eight agent writers race stop() twenty times: none lands once it returns, nothing deadlocks."""
+
+    ROUNDS = 20
+    AGENTS = 8
+    ALLOWED = {("operate", "OK"), ("operate", "CONFLICT"), ("operate", "UNCHANGED"), ("operate", "STOPPED"),
+               ("emit", "OK"), ("emit", "STOPPED")}
+
+    def test_agent_operate_and_emit_race_stop(self):
+        if sys._xoptions.get("gil") == "0" and hasattr(sys, "_is_gil_enabled"):
+            self.assertFalse(sys._is_gil_enabled())
+        real = ir.check_control_value
+
+        def slow(*args, **kw):
+            time.sleep(0)
+            return real(*args, **kw)
+
+        ir.check_control_value = slow
+        self.addCleanup(setattr, ir, "check_control_value", real)
+        for number in range(self.ROUNDS):
+            with self.subTest(round=number):
+                self.race(number)
+
+    def race(self, number):
+        auth = authority(max_surfaces=1_000_000)
+        sid = emitted(auth)
+        # Read without the lock only right after stop(): from then on no agent write may change it.
+        surface = auth._surfaces[sid]
+        start = threading.Barrier(self.AGENTS + 1)
+        lock = threading.Lock()
+        oks = {"operate": 0, "emit": 0}
+        statuses, errors, at_stop = set(), [], []
+
+        def agent(index):
+            try:
+                start.wait(10)
+                for n in range(100_000):
+                    if index % 4 == 0 and n % 2:
+                        kind, reply = "emit", auth.emit(sample(), 3, run_id="run-1", human=HUMAN)
+                    else:
+                        rev = auth.read(sid)["state_rev"]
+                        kind, reply = "operate", auth.operate(sid, rev, "set_party", 1 + (index + n) % 9)
+                    with lock:
+                        statuses.add((kind, reply["status"]))
+                        if reply["status"] == "OK":
+                            oks[kind] += 1
+                    if reply["status"] == "STOPPED":
+                        return
+            except Exception as error:
+                errors.append(repr(error))
+
+        def stopper():
+            start.wait(10)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with lock:
+                    if oks["operate"] + oks["emit"] >= 3 + number % 7:
+                        break
+                time.sleep(0)
+            epoch = auth.stop()
+            at_stop.append((epoch, surface.rev, len(auth._surfaces)))
+
+        threads = [threading.Thread(target=agent, args=(i,), daemon=True) for i in range(self.AGENTS)]
+        threads.append(threading.Thread(target=stopper, daemon=True))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertFalse([t for t in threads if t.is_alive()], "a writer or stop() never returned")
+        self.assertEqual(errors, [])
+        epoch, rev_at_stop, surfaces_at_stop = at_stop[0]
+        state = auth.read(sid)
+        self.assertEqual(epoch, 1)
+        self.assertEqual(state["state_rev"], rev_at_stop)
+        self.assertEqual(state["state_rev"], 1 + oks["operate"])
+        self.assertEqual(len(auth.inspect()["surfaces"]), surfaces_at_stop)
+        self.assertEqual(surfaces_at_stop, 1 + oks["emit"])
+        self.assertLessEqual(statuses, self.ALLOWED)
+        self.assertIn(("operate", "STOPPED"), statuses)
+        self.assertEqual(auth.operate(sid, state["state_rev"], "set_notify", True)["status"], "STOPPED")
+        self.assertEqual(auth.user_delta(sid, state["state_rev"], "notify", True, human=HUMAN)["status"], "OK")
+
+
+class LoneSurrogateTests(unittest.TestCase):
+    """JSON may escape a lone surrogate ("\\ud800"), which UTF-8 cannot encode: an AdmissionError."""
+
+    def spots(self):
+        """(where, document) pairs, one lone surrogate each, wherever untrusted text enters."""
+        out = []
+        for cp in (0xD800, 0xDBFF, 0xDC00, 0xDFFF):
+            ch = chr(cp)
+            docs = {name: sample() for name in ("title", "label", "option", "value", "cell", "key", "top")}
+            widget(docs["title"], "booking")["title"] = "Booking " + ch
+            widget(docs["label"], "booking")["controls"][0]["label"] = "Notify " + ch
+            widget(docs["option"], "booking")["controls"][1]["options"] = ["Aisle", "Window" + ch]
+            widget(docs["value"], "booking")["controls"][2]["value"] = ch
+            widget(docs["cell"], "routes")["rows"][0]["cells"][0] = ch
+            widget(docs["key"], "seats")[ch] = 1
+            docs["top"][ch] = "x"
+            out += [(f"{name} U+{cp:04X}", doc) for name, doc in docs.items()]
+        return out
+
+    def test_a_lone_surrogate_on_the_wire_is_an_admission_error(self):
+        wires = [(where, json.dumps(doc)) for where, doc in self.spots()]
+        wires += [("bare high", '{"version":"\\ud800"}'), ("bare low", '{"\\udfff":1}')]
+        for where, wire in wires:
+            self.assertTrue(wire.isascii())
+            for data in (wire, wire.encode("ascii")):
+                with self.subTest(where=where, kind=type(data).__name__):
+                    with self.assertRaises(AdmissionError) as caught:
+                        loads_document(data)
+                    self.assertTrue(str(caught.exception).isascii())
+
+    def test_raw_surrogate_text_and_encoded_surrogate_bytes_are_admission_errors(self):
+        for where, doc in self.spots():
+            raw = json.dumps(doc, ensure_ascii=False)
+            for data in (raw, raw.encode("utf-8", "surrogatepass")):
+                with self.subTest(where=where, kind=type(data).__name__):
+                    self.assertTrue(raises_only(AdmissionError, loads_document, data))
+
+    def test_every_admission_entry_refuses_a_lone_surrogate(self):
+        calls = (admit_document, ir.canonical_bytes, ir.document_digest, render_plain, render_desktop)
+        for where, doc in self.spots():
+            for call in calls:
+                with self.subTest(where=where, call=call.__name__):
+                    self.assertTrue(raises_only(AdmissionError, call, doc))
+
+    def test_emit_degrades_a_lone_surrogate_to_prose(self):
+        auth = authority()
+        for where, doc in self.spots():
+            for document in (doc, json.loads(json.dumps(doc))):
+                with self.subTest(where=where):
+                    reply = auth.emit(document, 3, run_id="run-1", human=HUMAN)
+                    self.assertEqual((reply["status"], reply["reason"]), ("DEGRADED_TO_PROSE", "INVALID_DOCUMENT"))
+        self.assertEqual(auth.inspect()["surfaces"], [])
+
+    def test_operate_and_user_delta_refuse_a_lone_surrogate_value(self):
+        auth = authority()
+        sid = emitted(auth)
+        for ch in (chr(0xD800), chr(0xDFFF), "a" + chr(0xDBFF) + "b"):
+            with self.subTest(value=ascii(ch)):
+                self.assertEqual(auth.operate(sid, 1, "set_note", ch)["status"], "INVALID_VALUE")
+                self.assertEqual(auth.operate(sid, 1, "set_seat", ch)["status"], "INVALID_VALUE")
+                self.assertEqual(auth.user_delta(sid, 1, "note", ch, human=HUMAN)["status"], "INVALID_VALUE")
+                self.assertEqual(auth.operate(sid, 1, ch)["status"], "UNKNOWN_ACTION")
+                self.assertEqual(auth.operate(ch, 1, "set_note", "x")["status"], "UNKNOWN_SURFACE")
+                self.assertTrue(raises_only(AdmissionError, render_plain, sample(), {"note": ch}))
+        state = auth.read(sid)
+        self.assertEqual((state["state_rev"], state["leaves"]["note"]), (1, ""))
+        self.assertEqual(auth.events(), [])
 
 
 if __name__ == "__main__":

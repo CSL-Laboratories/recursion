@@ -65,7 +65,7 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
     if not isinstance(engines, Mapping):
         return None, "detection_malformed"
     out: dict[str, dict] = {}
-    for eng, entry in engines.items():
+    for eng, entry in dict(engines).items():
         if not _entry_ok(eng, entry):
             return None, "detection_malformed"
         out[eng] = {"routable": entry["routable"], "reason": entry.get("reason")}

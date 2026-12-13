@@ -36,6 +36,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+import venv
 
 from recursion_core import plugin_host
 from recursion_core.control_transport.framing import HEADER
@@ -972,7 +973,15 @@ class ARealExtensionInAHostStartedAsTheDaemonStartsIt(_Folder):
 
     def setUp(self):
         super().setUp()
-        self.ext = self.tmp / 'ext'
+        # The host's wall lets it read only beneath sys.prefix and sys.base_prefix (plugin_host._install_paths), so an
+        # extension the host imports must sit in its Python environment, as one installed there would. A venv of this
+        # interpreter in the test's folder is that environment and the host runs its python; the canary, the state and
+        # the home stay outside it, so the wall is proven as before.
+        venv_dir = self.tmp / 'venv'
+        venv.EnvBuilder(symlinks=True, with_pip=False, system_site_packages=True).create(str(venv_dir))
+        self.venv = Path(os.path.realpath(venv_dir))
+        self.python = str(venv_dir / 'bin' / 'python')
+        self.ext = self.venv / 'ext'
         self.ext.mkdir()
         (self.ext / 'adv2gil.c').write_text(realgil.C_SOURCE)
         suffix = realgil.sysconfig.get_config_var('EXT_SUFFIX')
@@ -987,9 +996,12 @@ class ARealExtensionInAHostStartedAsTheDaemonStartsIt(_Folder):
         self._require_real_wall()
         home = self.tmp / 'home'
         home.mkdir()
+        prefix = subprocess.run([self.python, '-I', '-c', 'import os, sys; print(os.path.realpath(sys.prefix))'],
+                                capture_output=True, text=True, timeout=CHILD_LIMIT_S, check=True).stdout.strip()
+        self.assertEqual(str(self.venv), prefix)
         manager = ProcessManager(self, {'PATH': '/usr/bin:/bin', 'HOME': str(home)})
-        units = host_units.PluginHostUnits(manager, self.state, StandInCore(), gil_check='on', call_deadline_s=30,
-                                           start_deadline_s=30, core_folder=self.core_folder)
+        units = host_units.PluginHostUnits(manager, self.state, StandInCore(), python=self.python, gil_check='on',
+                                           call_deadline_s=30, start_deadline_s=30, core_folder=self.core_folder)
         self.addCleanup(units.close)
         source = (f'import sys\nsys.path.insert(0, {str(self.ext)!r})\n\n'
                   'def operator(command):\n    import adv2gil\n    return "ran"\n').encode()

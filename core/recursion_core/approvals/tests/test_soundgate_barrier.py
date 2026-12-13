@@ -11,7 +11,10 @@ denied and never fed its own call; and a policy refuses an unhashable setting as
 retirement wakes and denies every effect and release still waiting on the sink, never lets one of them run,
 names each in an override the sink still takes, and leaves nothing queued behind the audit thread's end marker:
 a decision or a stop asked for afterwards is answered at once with no pending record or marker, and a second
-retirement adds nothing, held over twenty rounds of racing effects, stops, releases and retirements.
+retirement adds nothing, held over twenty rounds of racing effects, stops, releases and retirements. Also held:
+an override that names a decision the sink was already handed is recorded past a full backlog, and a stop marker
+the sink refused is offered again, once ahead of each later record and once more at retirement, so a sink that
+recovers takes it, its counts stay true, and a sink that never does is not called in a loop.
 """
 
 from __future__ import annotations
@@ -840,6 +843,131 @@ class RetirementTests(_Base):
         self.assertLessEqual(len(standing), 1)
         self.assertEqual(barrier.snapshot().session_held, not standing)
         self.assert_nothing_stranded(barrier)
+
+
+class RefusedRecordTests(_Base):
+    """An override past a full backlog is still recorded; a refused stop marker is offered again, never in a loop."""
+
+    @staticmethod
+    def trail(records) -> list:
+        return [(r.seq, r.kind, r.verdict, r.reason, r.refers_to) for r in records]
+
+    def wait_for(self, barrier, ready) -> None:
+        deadline = time.monotonic() + 10
+        while not ready(barrier.snapshot()) and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.assertTrue(ready(barrier.snapshot()), barrier.snapshot())
+
+    def test_a_timeout_override_past_a_full_backlog_is_recorded_once_the_sink_recovers(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink, SoundgatePolicy(audit_timeout_s=0.05, max_pending_audit=1))
+        decision = barrier.evaluate(E.PROCESS_EXEC, approved=True)
+        self.expect(decision, V.DENY, R.AUDIT_TIMEOUT)
+        state = barrier.snapshot()
+        self.assertEqual((decision.seq, state.pending_audit, state.dropped), (2, 2, 0))
+        sink.release.set()
+        barrier.retire(timeout=10)
+        self.assertEqual(self.trail(sink.records), [(1, "decision", V.ALLOW, R.APPROVED, None),
+                                                    (2, "override", V.DENY, R.AUDIT_TIMEOUT, 1)])
+        state = barrier.snapshot()
+        self.assertEqual((state.pending_audit, state.delivered, state.audit_failures, state.dropped), (0, 2, 0, 0))
+
+    def test_a_stop_override_past_a_full_backlog_is_recorded_once_the_sink_recovers(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink, SoundgatePolicy(audit_timeout_s=30.0, max_pending_audit=1))
+        out: list = []
+        caller = threading.Thread(target=lambda: out.append(barrier.evaluate(E.PROCESS_EXEC, approved=True)))
+        caller.start()
+        self.assertTrue(sink.entered.wait(10), "the sink was never entered")
+        stop = barrier.request_emergency_stop()
+        caller.join(5)
+        self.assertFalse(caller.is_alive())
+        self.expect(out[0], V.DENY, R.STOPPED)
+        sink.release.set()
+        barrier.retire(timeout=10)
+        self.assertEqual(self.trail(sink.records), [(1, "decision", V.ALLOW, R.APPROVED, None),
+                                                    (2, "stop", V.STOP_BYPASS, R.EMERGENCY_STOP, None),
+                                                    (3, "override", V.DENY, R.STOPPED, 1)])
+        self.assertEqual((stop.seq, out[0].seq, barrier.snapshot().dropped), (2, 3, 0))
+
+    def test_a_refused_stop_marker_is_taken_ahead_of_the_next_record(self) -> None:
+        calls: list = []
+        seen = Recorder()
+
+        def refuses_each_stop_once(record):
+            calls.append((record.seq, record.kind))
+            if record.kind == "stop" and calls.count((record.seq, "stop")) == 1:
+                raise OSError("disk full")
+            seen(record)
+
+        barrier = self.make(P.LOCAL_INTERACTIVE, refuses_each_stop_once)
+        began = time.perf_counter()
+        stop = barrier.request_emergency_stop()
+        self.assertLess(time.perf_counter() - began, 0.5)
+        self.wait_for(barrier, lambda state: state.audit_failures == 1)
+        state = barrier.snapshot()
+        self.assertEqual((state.pending_audit, state.pending_stop_markers, state.delivered), (0, (stop.seq,), 0))
+        denied = barrier.evaluate(E.READ_ONLY)
+        self.expect(denied, V.DENY, R.STOPPED)
+        self.wait_for(barrier, lambda state: state.delivered == 2)
+        self.assertEqual(calls, [(1, "stop"), (1, "stop"), (2, "decision")])
+        self.assertEqual(self.trail(seen.records), [(1, "stop", V.STOP_BYPASS, R.EMERGENCY_STOP, None),
+                                                    (2, "decision", V.DENY, R.STOPPED, None)])
+        barrier.retire(timeout=10)
+        self.assertFalse(barrier._worker.is_alive())
+        self.assertEqual(len(calls), 3)
+        state = barrier.snapshot()
+        self.assertEqual((state.pending_audit, state.pending_stop_markers, state.delivered, state.audit_failures,
+                          state.dropped, state.last_seq), (0, (), 2, 1, 0, 2))
+
+    def test_a_refused_stop_marker_is_offered_once_more_when_the_barrier_retires(self) -> None:
+        calls: list = []
+
+        def refuses_each_stop_once(record):
+            calls.append((record.seq, record.kind))
+            if record.kind == "stop" and calls.count((record.seq, "stop")) == 1:
+                raise OSError("disk full")
+
+        barrier = self.make(P.REMOTE, refuses_each_stop_once)
+        stop = barrier.evaluate(E.EMERGENCY_STOP)
+        self.expect(stop, V.STOP_BYPASS, R.EMERGENCY_STOP)
+        self.wait_for(barrier, lambda state: state.audit_failures == 1)
+        self.assertEqual(barrier.snapshot().pending_stop_markers, (stop.seq,))
+        barrier.retire(timeout=10)
+        self.assertFalse(barrier._worker.is_alive())
+        self.assertEqual(calls, [(1, "stop"), (1, "stop")])
+        state = barrier.snapshot()
+        self.assertEqual((state.pending_audit, state.pending_stop_markers, state.delivered, state.audit_failures,
+                          state.dropped), (0, (), 1, 1, 0))
+        self.assertTrue(barrier._queue.empty())
+
+    def test_a_sink_that_never_takes_the_stop_marker_is_not_called_in_a_loop(self) -> None:
+        calls: list = []
+
+        def refuses_every_stop(record):
+            calls.append((record.seq, record.kind))
+            if record.kind == "stop":
+                raise OSError("audit storage is gone")
+
+        barrier = self.make(P.LOCAL_INTERACTIVE, refuses_every_stop)
+        self.expect(barrier.evaluate(E.WORKSPACE_WRITE, approved=True), V.ALLOW, R.APPROVED)
+        began = time.perf_counter()
+        stop = barrier.request_emergency_stop()
+        self.assertLess(time.perf_counter() - began, 0.5)
+        self.expect(barrier.evaluate(E.READ_ONLY), V.DENY, R.STOPPED)
+        self.expect(barrier.evaluate(E.NETWORK_EGRESS, approved=True), V.DENY, R.STOPPED)
+        began = time.perf_counter()
+        barrier.retire(timeout=10)
+        self.assertLess(time.perf_counter() - began, 5.0)
+        self.assertFalse(barrier._worker.is_alive())
+        self.assertEqual(calls, [(1, "decision"), (2, "stop"), (2, "stop"), (3, "decision"), (2, "stop"),
+                                 (4, "decision"), (2, "stop")])
+        state = barrier.snapshot()
+        self.assertEqual((state.pending_audit, state.pending_stop_markers, state.delivered, state.audit_failures,
+                          state.dropped), (0, (stop.seq,), 3, 4, 0))
+        self.assertTrue(barrier._queue.empty())
+        time.sleep(0.05)
+        self.assertEqual(len(calls), 7)
 
 
 if __name__ == "__main__":

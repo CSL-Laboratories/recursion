@@ -17,14 +17,19 @@ What the barrier holds:
 * An effect that may run (``ALLOW``) or that opens a pending approval (``HOLD_FOR_APPROVAL``) is returned only
   after the audit sink has taken its record. If the sink raises, does not answer within the policy's timeout,
   or has too many records waiting, the effect is denied: an unrecorded effect never runs. A read allowed
-  directly and every denial are recorded without waiting, since waiting could not make them safer.
+  directly and every denial are recorded without waiting, since waiting could not make them safer. An override
+  that names a record the sink was already handed is queued even past the backlog bound, so the record never
+  shows an effect allowed that its caller was denied.
 * ``EMERGENCY_STOP`` (or ``request_emergency_stop``) never waits on the sink. It sets the session's stop latch
   at once, wakes every caller still waiting on the sink (each of them is then denied), and leaves a stop marker
-  that stays pending until the sink takes it. After the latch every other effect is denied.
-* The sink is called on the barrier's own audit thread, in sequence order, with no lock of the barrier held. A
-  sink may call ``snapshot`` or ``request_emergency_stop`` without deadlock; a sink that calls ``evaluate`` or
-  ``release_session_hold`` is answered at once with a denial, a read included, since it would otherwise wait on
-  itself. That answer is numbered but not handed back to the sink, which would otherwise feed itself.
+  that stays pending until the sink takes it. A marker the sink refused is offered again, once ahead of each
+  later record and once more when the barrier retires: a sink that recovers takes it, and one that never does
+  is not called in a loop. After the latch every other effect is denied.
+* The sink is called on the barrier's own audit thread, in sequence order (a refused stop marker offered again
+  aside), with no lock of the barrier held. A sink may call ``snapshot`` or ``request_emergency_stop`` without
+  deadlock; a sink that calls ``evaluate`` or ``release_session_hold`` is answered at once with a denial, a read
+  included, since it would otherwise wait on itself. That answer is numbered but not handed back to the sink,
+  which would otherwise feed itself.
 * A release of the session hold that does not take effect (the sink failed or did not answer, or the stop latch
   was set or the barrier retired while it waited) is followed by an override that names it, so the record of a
   release is never left standing for a hold that was kept.
@@ -219,7 +224,8 @@ class AuditRecord:
 @dataclass(frozen=True, slots=True)
 class BarrierSnapshot:
     """``dropped`` counts numbered records never handed to the sink: past the backlog bound, a sink's own call, or
-    a record made after the barrier retired."""
+    a record made after the barrier retired. ``audit_failures`` counts every call the sink refused, a stop marker
+    offered again included; ``delivered`` counts every record it took, each once."""
 
     stopped: bool
     retired: bool
@@ -281,24 +287,37 @@ class SoundgateBarrier:
     # ----------------------------------------------------------------------------------- the audit thread
 
     def _drain(self) -> None:
+        refused: list = []  # stop markers the sink refused, in sequence order
         while True:
             ticket = self._queue.get()
+            # Each refused marker is offered again once ahead of every record taken and once at the end marker:
+            # a sink that recovers takes it, and one that never does costs one call per record, never a loop.
+            refused = [record for record in refused if not self._deliver(record, queued=False)]
             if ticket is _RETIRE:
                 return
-            try:
-                self._sink(ticket.record)
-                ok = True
-            except BaseException:  # a failing sink is a refusal, never a crash of the barrier
-                ok = False
-            with self._lock:
-                self._pending -= 1
-                if ok:
-                    self._delivered += 1
-                    self._stop_markers.pop(ticket.record.seq, None)
-                else:
-                    self._failures += 1
+            ok = self._deliver(ticket.record, queued=True)
+            if not ok and ticket.record.kind == "stop":
+                refused.append(ticket.record)
             ticket.ok = ok
             ticket.done.set()
+
+    def _deliver(self, record: AuditRecord, *, queued: bool) -> bool:
+        """Hand one record to the sink with no lock held and count the outcome. A stop marker offered again
+        (``queued`` False) gave up its place in the backlog when the sink first refused it."""
+        try:
+            self._sink(record)
+            ok = True
+        except BaseException:  # a failing sink is a refusal, never a crash of the barrier
+            ok = False
+        with self._lock:
+            if queued:
+                self._pending -= 1
+            if ok:
+                self._delivered += 1
+                self._stop_markers.pop(record.seq, None)
+            else:
+                self._failures += 1
+        return ok
 
     def _record(self, kind: str, verdict: Verdict, reason: Reason, effect: object,
                 refers_to: int | None = None, *, keep: bool = False, quiet: bool = False) -> _Ticket:
@@ -319,6 +338,7 @@ class SoundgateBarrier:
     def _decide(self, verdict: Verdict, reason: Reason, effect: object,
                 refers_to: int | None = None) -> BarrierDecision:
         ticket = self._record("decision" if refers_to is None else "override", verdict, reason, effect, refers_to,
+                              keep=refers_to is not None,  # an override names a record already queued
                               quiet=threading.get_ident() == self._worker.ident)  # the sink is not fed its own call
         return BarrierDecision(verdict, reason, ticket.record.seq, self._principal, effect, self._mode)
 

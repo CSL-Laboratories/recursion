@@ -201,7 +201,14 @@ def _check_ancestors(folder: str, prefix: str) -> None:
 
 
 def _check_nt_ancestors(folder: str, prefix: str) -> None:
-    """Refuse Windows junctions, symlinks, or non-folders above the store's folder."""
+    """Refuse Windows junctions, symlinks, or non-folders above the store's folder.
+
+    Reads the Windows attributes ``os.lstat`` reports. An entry whose stat has no
+    ``st_file_attributes`` comes from a POSIX host's stat (``os.name`` set to ``"nt"`` over POSIX
+    paths, as the simulated-Windows tests run), where macOS's ``/var`` is a link to ``/private/var``;
+    it is not judged here. On Windows every stat has the attribute, and every symlink and junction
+    carries ``FILE_ATTRIBUTE_REPARSE_POINT``.
+    """
     current = os.path.dirname(folder)
     seen: set[str] = set()
     while current and current not in seen:
@@ -210,6 +217,9 @@ def _check_nt_ancestors(folder: str, prefix: str) -> None:
         if parent == current:
             break
         info = _lstat(current, prefix)
+        if not hasattr(info, "st_file_attributes"):
+            current = parent
+            continue
         if _is_reparse(info):
             raise Refused(f"{prefix}_untrusted", f"{current} is a reparse point")
         if not stat.S_ISDIR(info.st_mode):

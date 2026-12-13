@@ -8,6 +8,7 @@ import pathlib
 import stat
 import subprocess
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -66,6 +67,26 @@ class StoreReparseTests(unittest.TestCase):
                             with self.assertRaises(Refused) as ctx:
                                 stores.check_store(str(target), stores.REVOCATION_MAGIC)
                             self.assertEqual(ctx.exception.code, "revocation_store_untrusted")
+
+    def test_nt_ancestor_walk_skips_a_stat_without_windows_attributes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            real_dir = pathlib.Path(tmp) / "real"
+            nested = real_dir / "nested"
+            nested.mkdir(parents=True)
+            db_nested = nested / "revoked.sqlite3"
+            manifest.create_revocation_store(str(db_nested))
+            # A POSIX host's stat of a link such as macOS's /var: no st_file_attributes.
+            posix_link = types.SimpleNamespace(st_mode=stat.S_IFLNK | 0o755)
+            orig_lstat = os.lstat
+
+            def fake_lstat(path):
+                if os.fspath(path) == str(real_dir):
+                    return posix_link
+                return orig_lstat(path)
+
+            with mock.patch.object(stores.os, "name", "nt"):
+                with mock.patch.object(stores.os, "lstat", side_effect=fake_lstat):
+                    stores.check_store(str(db_nested), stores.REVOCATION_MAGIC)
 
     @unittest.skipUnless(os.name == "posix" and hasattr(os, "symlink"), "POSIX symlink test")
     def test_posix_symlinks_on_store_sidecar_and_folder_are_refused(self) -> None:

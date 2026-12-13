@@ -7,8 +7,10 @@ import io
 import json
 import os
 import pathlib
+import posixpath
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -23,6 +25,22 @@ class DoctorPathHijackTests(unittest.TestCase):
         else:
             raw = os.pathsep.join(["", ".", "rel/bin", "/usr/bin"])
             self.assertEqual(doctor._absolute_path(raw), "/usr/bin")
+
+    def test_posix_paths_stay_trusted_when_os_name_is_nt_on_a_posix_host(self) -> None:
+        posix_path = types.SimpleNamespace(
+            isabs=posixpath.isabs, splitdrive=posixpath.splitdrive, dirname=posixpath.dirname,
+            join=posixpath.join, isfile=lambda candidate: candidate == "/opt/tool/bin/claude",
+        )
+        posix_host = types.SimpleNamespace(
+            name="nt", sep="/", pathsep=":", path=posix_path, environ={},
+            F_OK=os.F_OK, X_OK=os.X_OK, access=lambda candidate, mode: True,
+        )
+        raw = ":".join(["", ".", "rel/bin", "/usr/bin", "/opt/tool/bin"])
+        with mock.patch.object(doctor, "os", posix_host):
+            self.assertEqual(doctor._absolute_path(raw), "/usr/bin:/opt/tool/bin")
+            self.assertTrue(doctor._is_trusted_path_entry("/usr/bin"))
+            self.assertFalse(doctor._is_trusted_path_entry("rel/bin"))
+            self.assertEqual(doctor._which_no_cwd("claude", "/usr/bin:/opt/tool/bin"), "/opt/tool/bin/claude")
 
     def test_probe_engines_ignores_cwd_decoy_and_runs_trusted_path_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,7 +149,7 @@ class DotfileCaseAndAdsBoundaryTests(unittest.TestCase):
             self.assertFalse(answer["wrote"])
 
     def test_open_guard_nested_folds_deny_side_while_inside_real_stays_case_exact(self) -> None:
-        if os.name == "nt":
+        if os.name == "nt" and os.sep == "\\":
             self.assertTrue(open_guard._nested(r"C:\Home\Secret\auth.json", r"c:\home\secret"))
             self.assertTrue(open_guard._nested(r"C:\Home\Secret\auth.json::$DATA", r"c:\home\secret"))
             self.assertTrue(open_guard._nested(r"C:\Home\Secret.:stream", r"c:\home\secret"))
@@ -144,19 +162,21 @@ class DotfileCaseAndAdsBoundaryTests(unittest.TestCase):
             for root_name, sibling_name in (("Ma\u00dfe", "Masse"), ("\u212aroot", "kroot")):
                 root_dir = pathlib.Path(tmp) / root_name
                 sibling_dir = pathlib.Path(tmp) / sibling_name
-                root_dir.mkdir()
-                sibling_dir.mkdir()
-                self.assertFalse(os.path.samefile(root_dir, sibling_dir))
-                outside = sibling_dir / "a.json"
-                outside.write_text("{}", encoding="ascii")
                 with self.subTest(root=root_name, sibling=sibling_name):
+                    root_dir.mkdir()
+                    if sibling_dir.exists():
+                        self.skipTest("this file system folds both names into one entry")
+                    sibling_dir.mkdir()
+                    self.assertFalse(os.path.samefile(root_dir, sibling_dir))
+                    outside = sibling_dir / "a.json"
+                    outside.write_text("{}", encoding="ascii")
                     self.assertFalse(open_guard._inside_real(os.path.realpath(str(outside)), str(root_dir)))
                     self.assertFalse(open_guard.inside_root(str(outside), str(root_dir)))
             mixed = pathlib.Path(tmp) / "MixedProj"
             mixed.mkdir()
             inside = mixed / "a.json"
             inside.write_text("{}", encoding="ascii")
-            if os.name == "nt":
+            if os.name == "nt" and os.sep == "\\":
                 self.assertTrue(open_guard.inside_root(
                     os.path.join(tmp, "mixedproj", "a.json"), os.path.join(tmp, "MIXEDPROJ")
                 ))

@@ -904,10 +904,19 @@ def _probe_plugins():
         trust.close()
 
 
+def _windows_paths() -> bool:
+    """True when this host reads Windows paths: drives, ``PATHEXT`` and backslash separators.
+
+    ``os.name`` alone is not enough: the simulated-Windows tests set it to ``"nt"`` on a POSIX
+    host, whose paths stay POSIX (``/usr/bin`` has no drive there and is still absolute).
+    """
+    return os.name == "nt" and os.sep == "\\"
+
+
 def _is_trusted_path_entry(entry: str) -> bool:
     if not entry or "\x00" in entry:
         return False
-    if os.name == "nt":
+    if _windows_paths():
         drive, _ = os.path.splitdrive(entry)
         return bool(drive) and os.path.isabs(entry)
     return os.path.isabs(entry)
@@ -922,7 +931,7 @@ def _which_no_cwd(command: str, search: str) -> str | None:
     """Locate ``command`` strictly inside ``search`` without searching the current folder."""
     if not command or not search or os.path.dirname(command):
         return None
-    if os.name == "nt":
+    if _windows_paths():
         exts = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
         lower_cmd = command.lower()
         names = [command] if any(lower_cmd.endswith(ext.lower()) for ext in exts) else [command + ext for ext in exts]

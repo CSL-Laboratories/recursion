@@ -74,6 +74,9 @@ class WrapperPinBoundaryTests(unittest.TestCase):
 
     def test_manifest_refuses_ntfs_junction_escaping_root(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            # _manifest walks the root's real path, and on macOS the temp folder sits under /var,
+            # a link to /private/var, so the faked entry below is keyed on the real path.
+            tmp = os.path.realpath(tmp)
             root = pathlib.Path(tmp) / "root"
             outside = pathlib.Path(tmp) / "outside"
             root.mkdir()
@@ -157,7 +160,7 @@ class WrapperPinBoundaryTests(unittest.TestCase):
             body = b"echo ok\n"
             launcher.write_bytes(body)
             expected = hashlib.sha256(body).hexdigest()
-            if os.name == "nt":
+            if os.name == "nt" and os.sep == "\\":
                 lower_launcher = os.path.join(tmp, "mixedroot", "subdir", "launch.cmd")
                 upper_root = os.path.join(tmp, "MIXEDROOT")
                 self.assertEqual(wrapper_pin._hash_launcher(lower_launcher, upper_root), expected)
@@ -172,6 +175,8 @@ class WrapperPinBoundaryTests(unittest.TestCase):
                     root_dir = pathlib.Path(tmp) / root_name
                     sibling_dir = pathlib.Path(tmp) / sibling_name
                     root_dir.mkdir()
+                    if sibling_dir.exists():
+                        self.skipTest("this file system folds both names into one entry")
                     sibling_dir.mkdir()
                     self.assertFalse(os.path.samefile(root_dir, sibling_dir))
                     inside = root_dir / "inside.cmd"

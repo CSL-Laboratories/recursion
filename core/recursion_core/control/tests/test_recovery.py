@@ -475,3 +475,112 @@ class DoctorSubjectAndRemediationTests(unittest.TestCase):
                                                                                  "adapters": []}})
         self.assertEqual(text.splitlines(), self.LINES[:1] + ["remediation:", "  adapters: []",
                                                               "  note: copy nothing"])
+
+
+class StdinValueShapeTests(unittest.TestCase):
+    """An answer read by recursiond explain - may hold any JSON value in any field. A value that is not a string
+    is never looked up: the answer is explained by its own code, a placeholder stays as it is, and nothing raises."""
+
+    SHAPES = ([], {}, 123, True, False, None, 1.5, ["codex"], {"code": "route_not_configured"})
+
+    def _explain(self, answer, human=False):
+        import io
+        out = io.StringIO()
+        status = recovery.explain_command("-", io.StringIO(json.dumps(answer) + "\n"), out, human=human, environ={})
+        return status, out.getvalue()
+
+    def test_a_start_error_code_that_is_not_a_string_explains_start_failed(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape):
+                answer = {"code": "start_failed", "start_error": {"code": shape, "detail": "codex"}}
+                self.assertEqual(recovery.most_specific(answer), "start_failed")
+                status, out = self._explain(answer)
+                self.assertEqual((status, json.loads(out)["explained"]), (0, "start_failed"))
+                self.assertEqual(json.loads(out)["next_steps"], recovery.lookup("start_failed")["next_steps"])
+                status, text = self._explain(answer, human=True)
+                self.assertEqual(status, 0)
+                self.assertTrue(text.startswith("Refused: start_failed\n"), text)
+                self.assertTrue(text.isascii())
+
+    def test_a_start_error_that_is_not_an_object_explains_start_failed(self):
+        for shape in ([], 123, True, False, None, 1.5, "route_not_configured", ["route_not_configured"]):
+            with self.subTest(shape=shape):
+                answer = {"code": "start_failed", "start_error": shape}
+                self.assertEqual(recovery.most_specific(answer), "start_failed")
+                status, out = self._explain(answer)
+                self.assertEqual((status, json.loads(out)["explained"]), (0, "start_failed"))
+                self.assertTrue(self._explain(answer, human=True)[1].startswith("Refused: start_failed\n"))
+
+    def test_an_engine_detail_or_action_that_is_not_a_string_fills_nothing(self):
+        for code, key in (("route_not_configured", "engine"), ("route_not_configured", "detail"),
+                          ("config_home_elsewhere", "action")):
+            for shape in self.SHAPES:
+                with self.subTest(code=code, key=key, shape=shape):
+                    answer = {"code": code, key: shape}
+                    self.assertEqual(recovery.lookup(code, answer), recovery.lookup(code))
+                    status, out = self._explain(answer)
+                    steps = recovery.lookup(code)["next_steps"]
+                    self.assertEqual((status, json.loads(out)["next_steps"]), (0, steps))
+                    status, text = self._explain(answer, human=True)
+                    self.assertEqual(status, 0)
+                    self.assertTrue(text.startswith("Refused: %s\n" % code), text)
+                    self.assertTrue(text.isascii())
+
+    def test_an_unusable_engine_falls_back_to_a_usable_detail(self):
+        self.assertIn("engine ENGINE", recovery.lookup("route_not_configured")["summary"])
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape):
+                answer = {"code": "route_not_configured", "engine": shape, "detail": "codex"}
+                self.assertIn("engine codex", recovery.lookup("route_not_configured", answer)["summary"])
+                run = {"code": "route_not_configured", "run": {"engine": shape}, "detail": "pi"}
+                self.assertIn("engine pi", recovery.lookup("route_not_configured", run)["summary"])
+                bare = {"code": "route_not_configured", "engine": shape}
+                self.assertIn("engine ENGINE", recovery.lookup("route_not_configured", bare)["summary"])
+
+    def test_a_nested_route_detail_that_is_not_a_string_fills_nothing(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape):
+                answer = {"code": "start_failed", "start_error": {"code": "route_not_configured", "detail": shape}}
+                self.assertEqual(recovery.lookup("route_not_configured", answer),
+                                 recovery.lookup("route_not_configured"))
+                status, out = self._explain(answer)
+                self.assertEqual((status, json.loads(out)["explained"]), (0, "route_not_configured"))
+                self.assertTrue(self._explain(answer, human=True)[1].startswith(
+                    "Refused: start_failed (route_not_configured)\n"))
+
+    def test_a_code_that_is_not_a_string_is_request_invalid(self):
+        for shape in self.SHAPES:
+            with self.subTest(shape=shape):
+                status, out = self._explain({"code": shape, "engine": {}, "action": []})
+                self.assertEqual((status, json.loads(out)), (1, {"code": "request_invalid", "detail": "code"}))
+                status, text = self._explain({"code": shape}, human=True)
+                self.assertEqual(status, 1)
+                self.assertTrue(text.startswith("Refused: request_invalid\n"), text)
+
+    def test_checks_that_are_not_a_list_add_no_check_line(self):
+        remediation = {"note": "copy nothing", "adapters": []}
+        for shape in self.SHAPES + ("platform.linux",):
+            with self.subTest(shape=shape):
+                self.assertEqual(recovery.render_answer({"checks": shape}), recovery.render_answer({"checks": []}))
+                self.assertEqual(recovery.render_answer({"checks": shape, "remediation": remediation}),
+                                 recovery.render_answer({"checks": [], "remediation": remediation}))
+                line = json.dumps({"checks": shape}, sort_keys=True) + "\n"
+                self.assertEqual(recovery.render_output(line), recovery.render_output('{"checks": []}\n'))
+
+    def test_no_field_shape_raises_in_any_renderer(self):
+        keys = ("engine", "detail", "action", "run_id", "run", "errors", "reason", "subject", "remediation",
+                "checks")
+        for code in ("start_failed", "route_not_configured", "config_home_elsewhere", "control_api_unavailable"):
+            for shape in self.SHAPES:
+                for answer in [{"code": code, key: shape} for key in keys] + [
+                        {"code": code, "start_error": {"code": shape, "detail": shape}},
+                        {"code": code, "run": {"engine": shape, "run_id": shape}},
+                        {"code": code, "errors": [{"message": shape, "recovery": shape}]}]:
+                    with self.subTest(answer=answer):
+                        for human in (False, True):
+                            status, out = self._explain(answer, human=human)
+                            self.assertIn(status, (0, 1))
+                            if not human:
+                                self.assertEqual(json.loads(out)["code"], "ok")
+                        self.assertTrue(recovery.render_answer(answer).isascii())
+                        self.assertTrue(recovery.render_output(json.dumps(answer) + "\n").isascii())

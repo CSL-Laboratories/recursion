@@ -276,3 +276,82 @@ class HumanDoctorJsonTests(unittest.TestCase):
         self.assertTrue(out.isascii())
         for raw in ("\x1b", "\x07"):
             self.assertNotIn(raw, out)
+
+
+def _hostile_answers():
+    """(answer, exit status, explained code or refusal code): each field shape the explain reader must answer."""
+    shapes = ([], {}, 123, True, None)
+    rows = []
+    for shape in shapes:
+        rows.append(({"code": "start_failed", "start_error": {"code": shape}}, 0, "start_failed"))
+        rows.append(({"code": "start_failed", "start_error": shape}, 0, "start_failed"))
+        rows.append(({"code": "start_failed", "start_error": {"code": "route_not_configured", "detail": shape}}, 0,
+                     "route_not_configured"))
+        rows += [({"code": "route_not_configured", key: shape}, 0, "route_not_configured")
+                 for key in ("engine", "detail", "action")]
+        rows.append(({"code": shape}, 1, "request_invalid"))
+    return rows
+
+
+class ExplainStdinValueShapeTests(unittest.TestCase):
+    """recursiond explain - and recursiond --human explain - answer an answer whose fields hold any JSON value
+    with one JSON object or text and an exit status, never a traceback."""
+
+    def setUp(self):
+        patcher = mock.patch.object(entry, "_linux", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_explain_stdin_answers_every_field_shape_with_one_json_object(self):
+        for answer, status, code in _hostile_answers():
+            with self.subTest(answer=answer):
+                got, out, err = _main(["explain", "-"], json.dumps(answer) + "\n")
+                shown = json.loads(out)
+                self.assertEqual((got, err), (status, ""))
+                self.assertEqual(out, json.dumps(shown, sort_keys=True) + "\n")
+                self.assertEqual(shown.get("explained", shown["code"]), code)
+
+    def test_human_explain_stdin_answers_every_field_shape_with_text(self):
+        for answer, status, code in _hostile_answers():
+            with self.subTest(answer=answer):
+                got, out, err = _main(["--human", "explain", "-"], json.dumps(answer) + "\n")
+                self.assertEqual((got, err), (status, ""))
+                self.assertTrue(out.startswith("Refused: "), out)
+                self.assertIn(code, out.splitlines()[0])
+                self.assertFalse(any(line.startswith("{") for line in out.splitlines()))
+                self.assertNotIn("Traceback", out)
+                self.assertTrue(out.isascii())
+
+
+class ExplainStdinProcessTests(unittest.TestCase):
+    """The answers from the review, piped into a real recursiond explain - process."""
+
+    ANSWERS = ({"code": "start_failed", "start_error": {"code": []}},
+               {"code": "start_failed", "start_error": {"code": {}}},
+               {"code": "start_failed", "start_error": []},
+               {"code": "route_not_configured", "engine": {}},
+               {"code": "route_not_configured", "detail": [], "action": {}})
+
+    def _run(self, argv, stdin):
+        code = ("import sys; from unittest import mock; import recursion_core._entrypoints as e; "
+                f"mock.patch.object(e, '_linux', return_value=True).start(); sys.exit(e.main({argv!r}))")
+        with tempfile.TemporaryDirectory() as cwd:
+            return subprocess.run([sys.executable, "-B", "-c", code], cwd=cwd, input=stdin, capture_output=True,
+                                  text=True, timeout=120,
+                                  env={**{k: v for k, v in os.environ.items() if not k.startswith("PYTHON")},
+                                       "PYTHONPATH": CORE})
+
+    def test_each_answer_is_json_or_text_and_never_a_traceback(self):
+        for answer in self.ANSWERS:
+            expected = answer["code"]
+            line = json.dumps(answer) + "\n"
+            with self.subTest(answer=answer, human=False):
+                done = self._run(["explain", "-"], line)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                shown = json.loads(done.stdout)
+                self.assertEqual((shown["code"], shown["explained"]), ("ok", expected))
+            with self.subTest(answer=answer, human=True):
+                done = self._run(["--human", "explain", "-"], line)
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+                self.assertTrue(done.stdout.startswith("Refused: %s\n" % expected), done.stdout)
+                self.assertNotIn("Traceback", done.stdout)

@@ -2911,11 +2911,12 @@ EXCLUDED = {
 
 def most_specific(answer) -> str | None:
     """The code that says most: ``start_error.code`` under ``start_failed`` (the daemon facade adds it), and
-    ``platform_unsupported`` under ``control_api_unavailable`` (control/client.py); else the answer's own code."""
+    ``platform_unsupported`` under ``control_api_unavailable`` (control/client.py); else the answer's own code.
+    A ``start_error.code`` that is not a string is passed over, so the answer's own code is explained."""
     if type(answer) is not dict or type(answer.get("code")) is not str:
         return None
     code, inner = answer["code"], _inner(answer)
-    if code == "start_failed" and inner.get("code") in CATALOGUE:
+    if code == "start_failed" and _text(inner.get("code")) in CATALOGUE:
         return inner["code"]
     if code == "control_api_unavailable" and answer.get("detail") == "platform_unsupported":
         return "platform_unsupported"
@@ -2927,17 +2928,23 @@ def _inner(answer) -> dict:
     return inner if type(inner) is dict else {}
 
 
+def _text(value) -> str | None:
+    """``value`` when it is a string, else None. An answer read from stdin may hold any JSON value in any field,
+    and a list or an object cannot be looked up in a table or an allow-list; such a value fills nothing."""
+    return value if type(value) is str else None
+
+
 def _values(answer) -> dict:
     run = answer.get("run") if type(answer.get("run")) is dict else {}
     inner = _inner(answer)
     run_id = answer.get("run_id", run.get("run_id"))
-    engine = answer.get("engine", run.get("engine"))
+    engine = _text(answer.get("engine", run.get("engine")))
     if engine not in _ENGINES:
-        engine = inner.get("detail") if inner.get("code") == "route_not_configured" else answer.get("detail")
+        engine = _text(inner.get("detail") if inner.get("code") == "route_not_configured" else answer.get("detail"))
     out = {}
     if type(run_id) is str and _RUN_ID.fullmatch(run_id):
         out["RUN_ID"] = run_id
-    if answer.get("action") in _ACTIONS:
+    if _text(answer.get("action")) in _ACTIONS:
         out["ACTION"] = answer["action"]
     if engine in _ENGINES:
         out["ENGINE"] = engine
@@ -3099,9 +3106,11 @@ def _render_report(report) -> str:
 def _render_doctor(report) -> str:
     """A doctor report for a person. A check's line names its ``subject`` when it has one, as ``doctor.text``
     does (``adapter.telemetry`` has one row per adapter). A ``remediation`` the command was asked for
-    (``--show-remediation``) follows the checks whole: no value is cut, and every key and value is escaped."""
+    (``--show-remediation``) follows the checks whole: no value is cut, and every key and value is escaped.
+    A ``checks`` value that is not a list adds no check line."""
     lines = []
-    for check in report.get("checks") or []:
+    checks = report.get("checks")
+    for check in checks if type(checks) is list else []:
         if type(check) is dict:
             shown = _render_report({"checks": [check]}).splitlines()
             subject = check.get("subject")

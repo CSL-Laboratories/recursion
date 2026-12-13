@@ -211,17 +211,25 @@ class ClientJoinTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt" or not hasattr(os, "getuid"), "the socket folder is POSIX only")
     def test_socket_directory_and_path_are_strings_as_before(self):
         from recursion_core.control import client
+        from recursion_core.hostos import RuntimeDirRefused
 
-        for runtime in ("/run/user/1000", "/run/user/1000/", "//tmp//x/./", "relative/dir"):
+        runtimes = ("/run/user/1000", "/run/user/1000/") if sys.platform == "darwin" else (
+            "/run/user/1000", "/run/user/1000/", "//tmp//x/./", "relative/dir")
+        for runtime in runtimes:
             with self.subTest(runtime=runtime):
                 environ = {"XDG_RUNTIME_DIR": runtime}
                 folder = client.socket_directory(environ)
                 self.assertIs(type(folder), str)
                 self.assertEqual(folder, str(pathlib.Path(runtime) / "recursion"))
                 self.assertEqual(client.socket_path(environ), str(pathlib.Path(folder) / "control.sock"))
-        self.assertEqual(client.socket_directory({}), str(pathlib.Path(f"/run/user/{os.getuid()}") / "recursion"))
+        if sys.platform == "darwin":
+            for bad in ("//tmp//x/./", "relative/dir"):
+                with self.subTest(runtime=bad), self.assertRaises(RuntimeDirRefused):
+                    client.socket_directory({"XDG_RUNTIME_DIR": bad})
+        default = f"/tmp/recursion-{os.getuid()}" if sys.platform == "darwin" else f"/run/user/{os.getuid()}"
+        self.assertEqual(client.socket_directory({}), str(pathlib.Path(default) / "recursion"))
         self.assertEqual(client.socket_directory({"XDG_RUNTIME_DIR": ""}),
-                         str(pathlib.Path(f"/run/user/{os.getuid()}") / "recursion"))
+                         str(pathlib.Path(default) / "recursion"))
 
 
 if __name__ == "__main__":

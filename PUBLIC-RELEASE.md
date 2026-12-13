@@ -10,8 +10,9 @@ The push is irreversible for the destination repository; do it deliberately.
 ## Preconditions
 
 - The commit you reviewed is on the private line (`master`), and you know its full id: on that
-  branch, `git rev-parse HEAD` prints it. (The history-pruning decision is D-017 in
-  `state/DECISIONS.md`; this branch does not assume it performed the pruning.)
+  branch, `git rev-parse HEAD` prints it. (The history-pruning decision is D-017 in the frozen
+  legacy log, `state/DECISIONS.md`, now in csl-research history; this branch does not assume it
+  performed the pruning.)
 - You run the two commands below from the repository's top folder, with Python's `-I` as written.
 - You accept that the release holds exactly the files of that commit, as committed, and nothing of
   your working folder: a file that is untracked, ignored, staged and not committed, or changed and

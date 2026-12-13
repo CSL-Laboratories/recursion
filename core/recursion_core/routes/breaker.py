@@ -63,6 +63,7 @@ class ConnectionBreaker:
         # contains "#model:" collide with another connection's model bucket.
         self._keys: dict[tuple, dict] = {}
         self._short: dict[tuple[str, str, str], float] = {}  # (connection, model, tenant) -> until
+        self._next_sweep = float("-inf")
         self._tokens = itertools.count(1)
 
     # -- keys ---------------------------------------------------------------------------------
@@ -142,6 +143,9 @@ class ConnectionBreaker:
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
+                if now >= self._next_sweep:
+                    self._short = {k: end for k, end in self._short.items() if end > now}
+                    self._next_sweep = now + self._short_s
                 self._short[(connection, model, tenant)] = now + self._short_s
                 return self._release(probe, now) or "short_fault"
             if code is None:

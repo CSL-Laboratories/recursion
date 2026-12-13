@@ -214,7 +214,7 @@ NOVELTY_KIND_FIELDS = {
     "owner-amended": {"old_goal_ref", "new_goal_ref", "accepted_owner_command_receipt_digest", "amendment_disposition_digest", "retained_node_id", "compatibility_input_digest"},
 }
 
-ID_PATTERN = r"^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)+$"
+ID_PATTERN = r"^[A-Z][A-Z0-9]*-[A-Za-z0-9][A-Za-z0-9._-]*$"  # the same strings, in linear time (as #721's schema)
 TOKEN_PATTERN = r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
 DIGEST_PATTERN = r"^[0-9a-f]{64}$"
 RESOURCE_PATH_PATTERN = r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$"
@@ -1576,9 +1576,47 @@ def _utf16_key(value: str) -> bytes:
     return value.encode("utf-16be")
 
 
+# One encoder for a value whose every part is a plain None, bool, int in bound, text with no lone surrogate, list,
+# or dict whose keys are text below U+10000: for those, sorted code points are sorted UTF-16 code units and the
+# encoder writes each part exactly as _canonical_bytes does. Any other value takes _canonical_bytes, which decides
+# it (and refuses it) as before.
+_PLAIN_ENCODER = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+_LONE_SURROGATE = "[\ud800-\udfff]"
+_PLAIN_DEPTH = 64
+
+
+def _plain(value, depth: int = 0) -> bool:
+    kind = type(value)
+    if kind is str:
+        return value.isascii() or re.search(_LONE_SURROGATE, value) is None
+    if kind is int:
+        return -MAX_IJSON_INTEGER <= value <= MAX_IJSON_INTEGER
+    if value is None or kind is bool:
+        return True
+    if depth >= _PLAIN_DEPTH:
+        return False
+    if kind is list:
+        return all(_plain(item, depth + 1) for item in value)
+    if kind is dict:
+        for key, item in value.items():
+            if type(key) is not str or not (key.isascii() or (max(key) <= "\uffff"
+                                                             and re.search(_LONE_SURROGATE, key) is None)):
+                return False
+            if not _plain(item, depth + 1):
+                return False
+        return True
+    return False
+
+
 def canonical_bytes(value) -> bytes:
     """Return the RFC 8785 bytes for M1A's integer-only I-JSON subset."""
 
+    if _plain(value):
+        return _PLAIN_ENCODER.encode(value).encode("utf-8")
+    return _canonical_bytes(value)
+
+
+def _canonical_bytes(value) -> bytes:
     if value is None:
         return b"null"
     if value is True:
@@ -1596,21 +1634,22 @@ def canonical_bytes(value) -> bytes:
             raise M1AError("E-SCHEMA-INVALID", "unpaired surrogate") from exc
         return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     if isinstance(value, list):
-        return b"[" + b",".join(canonical_bytes(item) for item in value) + b"]"
+        return b"[" + b",".join(_canonical_bytes(item) for item in value) + b"]"
     if isinstance(value, dict):
         if any(not isinstance(key, str) for key in value):
             raise M1AError("E-SCHEMA-INVALID", "object key must be text")
         keys = sorted(value, key=_utf16_key)
         return b"{" + b",".join(
-            canonical_bytes(key) + b":" + canonical_bytes(value[key]) for key in keys
+            _canonical_bytes(key) + b":" + _canonical_bytes(value[key]) for key in keys
         ) + b"}"
     raise M1AError("E-SCHEMA-INVALID", "unsupported canonical value")
 
 
 def digest(value, *, omit_content_digest: bool = False) -> str:
-    operand = copy.deepcopy(value)
-    if omit_content_digest and isinstance(operand, dict):
-        operand.pop("content_digest", None)
+    # canonical_bytes only reads its value: no copy is taken. Leaving content_digest out builds a new outer dict.
+    operand = value
+    if omit_content_digest and isinstance(value, dict) and "content_digest" in value:
+        operand = {key: item for key, item in value.items() if key != "content_digest"}
     return hashlib.sha256(canonical_bytes(operand)).hexdigest()
 
 

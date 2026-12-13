@@ -52,7 +52,8 @@ def _must_not_ship(name: str) -> bool:
     parts = name.split("/")
     base = parts[-1]
     return ("tests" in parts or "__pycache__" in parts or base.endswith((".md", ".pyc", "_test.py", "_tests.py", ".test.py"))
-            or base.startswith("test_") or base.startswith("evidence_") or base in ("b6_evidence.py", "requirements.txt"))
+            or base.startswith("test_") or base.startswith("evidence_") or base in ("b6_evidence.py", "requirements.txt")
+            or "fixtures" in parts or name.startswith("recursion_core/routes/tools/"))
 
 
 class PyprojectTests(unittest.TestCase):
@@ -64,9 +65,9 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["optional-dependencies"], {"plugins": ["cryptography>=43"]})
         self.assertEqual(project["requires-python"], ">=3.12")
-        # Left for Lucas: the licence holder is not named yet.
-        self.assertNotIn("license", project)
-        self.assertNotIn("license-files", project)
+        # PEP 639 licence metadata: an SPDX expression and the two files it rides with.
+        self.assertEqual(project["license"], "Apache-2.0")
+        self.assertEqual(project["license-files"], ["LICENSE", "NOTICE"])
 
     def test_the_plugins_extra_is_the_plugin_requirements_file(self):
         with open(os.path.join(PACKAGE_DIR, "plugin_security", "requirements.txt"), encoding="utf-8") as handle:
@@ -148,7 +149,8 @@ class BuiltWheelTests(unittest.TestCase):
         self.assertIn("Requires-Python: >=3.12", lines)
         self.assertEqual([line for line in lines if line.startswith("Requires-Dist:")],
                          ["Requires-Dist: cryptography>=43 ; extra == 'plugins'"])
-        self.assertFalse([line for line in lines if line.startswith(("License", "Classifier: License"))])
+        self.assertEqual([line for line in lines if line.startswith(("License", "Classifier: License"))],
+                         ["License-Expression: Apache-2.0", "License-File: LICENSE", "License-File: NOTICE"])
 
     def test_the_sdist_holds_the_source_without_tests_or_evidence(self):
         with tarfile.open(self.sdist) as sdist:

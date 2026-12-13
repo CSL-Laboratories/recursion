@@ -10,12 +10,15 @@ when it ends, so a Stop is counted where it was sent.
 Only the standard library is used. No POSIX-only module is imported at module scope (this file loads on Windows
 and under test_simulated_windows.py): the POSIX cases import ``fcntl``, ``pty``, ``termios`` and ``struct`` inside
 their helpers and skip where ``POSIX_PTY`` is False. U3.6 runs everywhere and judges by the child's own platform.
-U3.7 runs only on Windows with ``RECURSION_CONPTY_TEST=1``.
+U3.7 (ConPTY) writes no line here: ``tui/term.py`` refuses on win32 (it needs ``termios``), so a pipe or ``--plain``
+run would drive no pseudoconsole and may not stand in for it. The harness holds that pair NOT_RUN ``pillar_absent``
+until ``TUI_win32_conpty_driver`` (``evidence_ui_harness.UI_STAGE_CAPS``) is on master with a real ConPTY lane.
 
 Timing (UI-2): every functional wait has a 5000 ms ceiling. The strict budgets (Stop prompt p95 100 ms under the
 flood, repaint 500 ms after a resize) are asserted only with ``RECURSION_UI_PERF_BUDGET=1``. When
 ``RECURSION_UI_RESULTS`` names a file, each case appends one JSON line (check id, engine, verdict, ms, word) for
-``daemon/evidence_ui_harness.py``.
+``daemon/evidence_ui_harness.py``, and U3.4 and U3.2 add their measured latency (``pty_stop_prompt_p95``,
+``pty_resize_max``), which the harness holds to the same budgets under ``--gate ga``.
 """
 from __future__ import annotations
 
@@ -32,6 +35,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def _posix_pty_available() -> bool:
@@ -366,6 +370,7 @@ class U32Resize(_Leg):
             self.assertLessEqual(len(frame), rows)
             self.assertTrue(all(len(row) <= cols for row in frame), [len(row) for row in frame])
             child.send(b"r")
+        record_latency("pty_resize_max", int(max(took)))  # read back by the harness: held to PTY_RESIZE_MS at GA
         if PERF:
             self.assertLessEqual(max(took), PTY_RESIZE_MS, took)
         child.send(b"q")
@@ -504,20 +509,33 @@ class U36PlainCrossOs(_Leg):
         self.assertNotIn("Traceback", done.stderr)
 
 
-@unittest.skipUnless(sys.platform == "win32" and os.environ.get("RECURSION_CONPTY_TEST") == "1",
-                     "the ConPTY lane runs only on Windows with RECURSION_CONPTY_TEST=1")
-class U37ConPty(_Leg):
-    CHECK, ENGINE, FAIL_WORD = "U3.7", "conpty", "win_conpty_failed"
+@unittest.skipUnless(sys.platform == "win32", "the refusal of the interactive driver is a win32 fact")
+class U37NoConPtyStandIn(unittest.TestCase):
+    """Why this leg writes no U3.7 line (UH-3): the interactive driver refuses on win32 before any screen output,
+    so a ConPTY PASS could only come from a pipe or ``--plain`` run, which drives no pseudoconsole. When this test
+    starts to fail, the driver runs on win32: build the pseudoconsole lane (CreatePseudoConsole, input, ANSI
+    output, ResizePseudoConsole, a clean end) and flip TUI_win32_conpty_driver in the same change."""
 
-    def test_plain_mode_under_a_console_answers_and_ends(self) -> None:
-        env = dict(os.environ, PYTHONPATH=str(CORE), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
-        env.pop("RECURSION_UI_RESULTS", None)
-        flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
-        done = subprocess.run([sys.executable, "-B", "-m", "recursion_core.control.tui", "--plain"],
-                              input="list\nq\n", capture_output=True, text=True, env=env, timeout=60,
-                              creationflags=flags, encoding="utf-8", errors="replace")
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("UNAVAILABLE", done.stdout)
+    def test_the_interactive_driver_refuses_on_win32(self) -> None:
+        import io
+
+        from recursion_core.tui import term
+        with self.assertRaises(term.TerminalUnsupported) as caught:
+            term.Tty(io.StringIO())
+        self.assertIn("platform_unsupported", str(caught.exception))
+
+
+class ResizeLatencyLine(unittest.TestCase):
+    """The line U3.2 writes for its slowest repaint, in the form the harness reads back (no terminal needed)."""
+
+    def test_the_slowest_repaint_is_one_latency_line_in_whole_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "results.jsonl"
+            with mock.patch.dict(os.environ, {"RECURSION_UI_RESULTS": str(target)}):
+                record_latency("pty_resize_max", 600.7)
+            lines = target.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(line) for line in lines], [{"latency": {"pty_resize_max": 600}}])
+        self.assertEqual(PTY_RESIZE_MS, 500)
 
 
 if __name__ == "__main__":

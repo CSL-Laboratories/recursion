@@ -7,7 +7,9 @@ latency gate (UH-6), the D48 address filter (UH-5), the folder rule (UI-11), the
 module, and the two source rules: no POSIX-only module at module scope (UI-1) and no failure word written beside a
 ``code`` key (UI-5). It also pins that a run reads only what its own legs wrote (a reused ``--out``), that an absent
 GUI on darwin waits on its pillar, that ``--gate ga`` asks the PTY leg for its strict budgets, and that the live page
-is the shipped index.html byte for byte. Standard library only.
+is the shipped index.html byte for byte. It also pins the darwin GUI at both gates, the resize budget of U3.2 at
+GA, a U3.7 that no pipe or --plain run can turn PASS, and a relative --out made absolute before anything uses
+it. Standard library only.
 """
 from __future__ import annotations
 
@@ -27,12 +29,13 @@ from pathlib import Path
 from unittest import mock
 
 from recursion_core.daemon import evidence_ui_harness as h
+from recursion_core.tui.tests import test_pty_e2e_harness as pty_leg
 
 REPO = Path(__file__).resolve().parents[4]
 HARNESS = REPO / "core" / "recursion_core" / "daemon" / "evidence_ui_harness.py"
 PTY_TEST = REPO / "core" / "recursion_core" / "tui" / "tests" / "test_pty_e2e_harness.py"
 E2E = REPO / "desktop" / "tests" / "e2e"
-SCHEMA_SHA256 = "1245fad7c0b5b9d34b9bad507e1cc951728e9adadb4971c0b7301e19d7779132"
+SCHEMA_SHA256 = "9b7cbffeb0bc3b3bde70d86dde523e154abcc1365c6c852982ca57948f8ac6f3"
 COMMIT = "5b707cd5f6af719b83bbd07f1646944824c2675b"
 POSIX_ONLY = {"fcntl", "grp", "posix", "pty", "pwd", "resource", "termios", "tty"}
 
@@ -157,7 +160,8 @@ class TheRulesOfAnHonestReceipt(unittest.TestCase):
 
     def test_the_latency_budgets_are_constants_enforced_only_at_ga(self):
         self.assertEqual(h.LATENCY_BUDGETS, {"desktop_stop_confirm_p95": 50, "gui_stop_under_load_max": 2000,
-                                             "pty_stop_prompt_p95": 100})
+                                             "pty_resize_max": 500, "pty_stop_prompt_p95": 100})
+        self.assertEqual(set(h.LATENCY_OWNERS), set(h.LATENCY_BUDGETS))
         checks = [h._check_record("U3.4", "tui", "pty", "PASS", 900)]
         slow = {"pty_stop_prompt_p95": 101}
         self.assertEqual(receipt(checks, latency=slow)["verdict"], "green")
@@ -370,6 +374,220 @@ class EachRunReadsOnlyItsOwnLegs(unittest.TestCase):
                                  index)
         rules = (REPO / ".gitattributes").read_text(encoding="utf-8").splitlines()
         self.assertIn("desktop/tests/e2e/** text eol=lf", rules)
+
+
+class TheDarwinGuiAtEachGate(unittest.TestCase):
+    """An absent GUI on darwin is NOT_RUN pillar_absent: never red at progress, never green at GA, and the win32 and
+    Linux rules stay as strict as they were."""
+
+    def gui_checks(self, platform, verdict, word, stages=None):
+        results = [{"id": f"U1.{n}", "engine": engine, "verdict": verdict, "word": word, "ms": 0}
+                   for engine in h.BROWSER_ENGINES for n in range(1, 9)]
+        return h.normalize(results, platform, stages)
+
+    def test_darwin_is_incomplete_at_progress_and_red_at_ga_with_no_failure(self):
+        checks = self.gui_checks("darwin", "NOT_RUN", h.PILLAR_ABSENT)
+        progress = receipt(checks, platform="darwin")
+        at_ga = receipt(checks, platform="darwin", gate="ga")
+        self.assertEqual((progress["verdict"], progress["totals"]["fail"], progress["totals"]["not_run"]),
+                         ("incomplete", 0, 16))
+        self.assertEqual((at_ga["verdict"], at_ga["totals"]["fail"], at_ga["totals"]["not_run"]), ("red", 0, 16))
+        rules = h.load_rules(REPO)
+        h.validate(progress, rules)
+        h.validate(at_ga, rules)
+        # A GUI check darwin never reported waits on the same pillar.
+        missing = h.fill_missing([], [("U1.1", "webkit")], "darwin")
+        self.assertEqual((missing[0]["verdict"], missing[0]["code"]), ("NOT_RUN", h.PILLAR_ABSENT))
+        self.assertEqual(h.fill_missing([], [("U1.1", "webkit")], "darwin", {"CHECK4_darwin_daemon": True})[0]["code"],
+                         h.RESULT_ABSENT)
+
+    def test_win32_keeps_its_pin_and_linux_keeps_its_failure_at_ga(self):
+        win32 = receipt(self.gui_checks("win32", "NOT_APPLICABLE", "no_device_door_on_win32"), platform="win32",
+                        gate="ga")
+        self.assertEqual((win32["verdict"], win32["totals"]["not_applicable"]), ("green", 16))
+        linux = receipt(self.gui_checks("linux", "FAIL", "gui_not_started"), gate="ga")
+        self.assertEqual((linux["verdict"], linux["totals"]["fail"]), ("red", 16))
+        # The win32 pin word on another platform buys nothing: an unlisted NOT_APPLICABLE is a FAIL.
+        stray = receipt(self.gui_checks("linux", "NOT_APPLICABLE", "no_device_door_on_win32"))
+        self.assertEqual((stray["verdict"], stray["totals"]["fail"]), ("red", 16))
+
+
+class AMeasuredResizeIsHeldToItsBudgetAtGa(unittest.TestCase):
+    """U3.2 records its slowest repaint (pty_resize_max); GA fails it over PTY_RESIZE_MS whatever the child said."""
+
+    @staticmethod
+    def slow_leg(perf):
+        def child(args, **kwargs):
+            perf.append(kwargs["env"].get(h.PERF_ENV))
+            with mock.patch.dict(os.environ, {h.RESULTS_ENV: kwargs["env"][h.RESULTS_ENV]}):
+                pty_leg.record("U3.2", "pty", "PASS", 700)  # the child's own line writers, as the leg writes them
+                pty_leg.record_latency("pty_resize_max", 600)
+            return subprocess.CompletedProcess(args, 0)
+        return child
+
+    def test_a_600_ms_repaint_passes_progress_and_fails_ga(self):
+        self.assertEqual((h.LATENCY_BUDGETS["pty_resize_max"], h.LATENCY_OWNERS["pty_resize_max"]),
+                         (h.PTY_RESIZE_MS, "U3.2"))
+        checks = [h._check_record("U3.2", "tui", "pty", "PASS", 700)]
+        progress = receipt(checks, latency={"pty_resize_max": 600})
+        self.assertEqual((progress["verdict"], progress["checks"][0]["verdict"]), ("green", "PASS"))
+        self.assertEqual(progress["latency_ms"]["pty_resize_max"], 600)
+        at_ga = receipt(checks, latency={"pty_resize_max": 600}, gate="ga")
+        self.assertEqual((at_ga["verdict"], at_ga["checks"][0]["verdict"], at_ga["checks"][0]["code"]),
+                         ("red", "FAIL", "pty_resize_broken"))
+        self.assertEqual(receipt(checks, latency={"pty_resize_max": 500}, gate="ga")["verdict"], "green")
+        rules = h.load_rules(REPO)
+        h.validate(progress, rules)
+        h.validate(at_ga, rules)
+
+    def test_the_legs_own_resize_line_reaches_the_receipt_through_main(self):
+        perf, written = [], {}
+        for gate in ("progress", "ga"):
+            with tempfile.TemporaryDirectory() as outside, mock.patch.dict(os.environ, {h.PERF_ENV: ""}), \
+                    mock.patch.object(h.subprocess, "run", side_effect=self.slow_leg(perf)):
+                code = h.main(["--out", outside, "--commit", COMMIT, "--legs", "pty", "--gate", gate])
+                written[gate] = (code, json.loads((Path(outside) / h.RECEIPT_NAME).read_text(encoding="ascii")))
+        self.assertEqual(perf, [None, "1"])
+        for gate, (code, value) in written.items():
+            with self.subTest(gate=gate):
+                u32 = [c for c in value["checks"] if c["id"] == "U3.2"]
+                self.assertEqual(value["latency_ms"]["pty_resize_max"], 600)
+                if gate == "ga":
+                    self.assertEqual((code, value["verdict"]), (1, "red"))
+                    self.assertEqual([(c["verdict"], c["code"]) for c in u32], [("FAIL", "pty_resize_broken")])
+                else:
+                    self.assertEqual((code, value["verdict"]), (0, "incomplete"))
+                    self.assertEqual([(c["verdict"], c["code"]) for c in u32], [("PASS", "ok")])
+
+    def test_u32_records_its_slowest_repaint_before_its_own_assert(self):
+        source = PTY_TEST.read_text(encoding="utf-8")
+        line = 'record_latency("pty_resize_max", int(max(took)))'
+        self.assertEqual(source.count(line), 1)
+        self.assertLess(source.index(line), source.index("self.assertLessEqual(max(took), PTY_RESIZE_MS, took)"))
+
+
+class TheConPtyCheckHasNoPipeStandIn(unittest.TestCase):
+    """U3.7 on win32 is NOT_RUN pillar_absent until a real pseudoconsole lane exists; a pipe or --plain PASS cannot
+    count, at progress or at GA."""
+
+    reported = [{"id": "U3.7", "engine": "conpty", "verdict": "PASS", "word": "ok", "ms": 40}]
+
+    def test_a_reported_conpty_pass_on_win32_waits_on_its_pillar(self):
+        self.assertFalse(h.UI_STAGE_CAPS["TUI_win32_conpty_driver"])
+        self.assertEqual(h.PLATFORM_STAGES[("U3.7", "win32")], "TUI_win32_conpty_driver")
+        held = h.normalize(self.reported, "win32")
+        self.assertEqual([(c["verdict"], c["code"]) for c in held], [("NOT_RUN", h.PILLAR_ABSENT)])
+        self.assertEqual(receipt(held, platform="win32", gate="ga")["verdict"], "red")
+        self.assertEqual(receipt(held, platform="win32")["totals"]["pass"], 0)
+        missing = h.fill_missing([], [("U3.7", "conpty")], "win32")
+        self.assertEqual([(c["verdict"], c["code"]) for c in missing], [("NOT_RUN", h.PILLAR_ABSENT)])
+        on = {"TUI_win32_conpty_driver": True}  # once the lane is real, its own PASS and FAIL count
+        self.assertEqual(h.normalize(self.reported, "win32", on)[0]["verdict"], "PASS")
+        pinned = [dict(self.reported[0], verdict="NOT_APPLICABLE", word="conpty_is_win32_only")]
+        self.assertEqual(h.normalize(pinned, "win32", on)[0]["code"], h.PILLAR_DECLARED_BUT_ABSENT)
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                self.assertEqual(h.fill_missing([], [("U3.7", "conpty")], platform)[0]["code"],
+                                 "conpty_is_win32_only")
+
+    def test_a_pipe_lane_pass_through_main_on_win32_is_never_a_pass(self):
+        def child(args, **kwargs):
+            with mock.patch.dict(os.environ, {h.RESULTS_ENV: kwargs["env"][h.RESULTS_ENV]}):
+                pty_leg.record("U3.7", "conpty", "PASS", 40)  # what the earlier CREATE_NEW_CONSOLE pipe lane wrote
+            return subprocess.CompletedProcess(args, 0)
+
+        for gate in ("progress", "ga"):
+            with self.subTest(gate=gate), tempfile.TemporaryDirectory() as outside, \
+                    mock.patch.object(h, "platform_word", return_value="win32"), \
+                    mock.patch.object(h.subprocess, "run", side_effect=child):
+                code = h.main(["--out", outside, "--commit", COMMIT, "--legs", "pty", "--gate", gate])
+                value = json.loads((Path(outside) / h.RECEIPT_NAME).read_text(encoding="ascii"))
+                u37 = [(c["verdict"], c["code"]) for c in value["checks"] if c["id"] == "U3.7"]
+                self.assertEqual(u37, [("NOT_RUN", h.PILLAR_ABSENT)])
+                self.assertEqual((code, value["verdict"]), (1, "red") if gate == "ga" else (0, "incomplete"))
+
+    def test_the_pty_leg_writes_no_u37_line_and_runs_no_console_stand_in(self):
+        source = PTY_TEST.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        said, plain = {}, []
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for item in node.body:
+                if isinstance(item, ast.Assign) and isinstance(item.value, ast.Tuple) \
+                        and isinstance(item.targets[0], ast.Tuple):
+                    names = [t.id for t in item.targets[0].elts if isinstance(t, ast.Name)]
+                    values = [v.value for v in item.value.elts if isinstance(v, ast.Constant)]
+                    said[node.name] = dict(zip(names, values))
+            if any(isinstance(n, ast.Constant) and n.value == "--plain" for n in ast.walk(node)):
+                plain.append(node.name)
+        self.assertNotIn("U3.7", [fields.get("CHECK") for fields in said.values()])
+        self.assertNotIn("conpty", [fields.get("ENGINE") for fields in said.values()])
+        self.assertEqual(plain, ["U36PlainCrossOs"])
+        for word in ("CREATE_NEW_CONSOLE", "RECURSION_CONPTY_TEST", "creationflags"):
+            self.assertNotIn(word, source)
+
+
+class ARelativeOutIsMadeAbsoluteFirst(unittest.TestCase):
+    """--out ../ui-e2e from the checkout's root: checked, and given to both legs, as the one absolute folder."""
+
+    def setUp(self):
+        base = tempfile.TemporaryDirectory()
+        self.addCleanup(base.cleanup)
+        self.base = Path(os.path.realpath(base.name))
+        self.checkout = self.base / "checkout"
+        self.e2e = self.checkout / "desktop" / "tests" / "e2e"
+        self.e2e.mkdir(parents=True)
+        self.addCleanup(os.chdir, os.getcwd())  # runs before the folder above is taken away
+        self.calls = []
+
+    def child(self, args, **kwargs):
+        self.calls.append((list(args), kwargs.get("cwd"), dict(kwargs.get("env") or {})))
+        return subprocess.CompletedProcess(args, 0)
+
+    def run_main(self, where, out):
+        os.chdir(where)
+        with mock.patch.object(h, "REPO_ROOT", self.checkout), mock.patch.object(h, "E2E_DIR", self.e2e), \
+                mock.patch.object(h.subprocess, "run", side_effect=self.child), \
+                mock.patch.object(h.shutil, "which", return_value="node"), \
+                mock.patch.object(h, "outside_checkout", wraps=h.outside_checkout) as rule:
+            code = h.main(["--out", out, "--commit", COMMIT])
+        return code, rule
+
+    def test_both_legs_and_the_folder_rule_see_the_same_absolute_folder(self):
+        code, rule = self.run_main(self.checkout, os.path.join("..", "ui-e2e"))
+        want = self.base / "ui-e2e"
+        self.assertEqual(code, 0)
+        checked = rule.call_args.args[0]
+        self.assertTrue(checked.is_absolute())
+        self.assertEqual(checked, want)
+        (pty_args, pty_cwd, pty_env), (node_args, node_cwd, _) = self.calls
+        self.assertEqual(pty_env[h.RESULTS_ENV], str(want / "pty-results.jsonl"))
+        self.assertEqual(node_cwd, str(self.e2e))
+        self.assertEqual(node_args[node_args.index("--out") + 1], str(want))
+        self.assertEqual(node_args[node_args.index("--results") + 1], str(want / "browser-results.jsonl"))
+        self.assertTrue((want / h.RECEIPT_NAME).is_file())
+        self.assertFalse((self.e2e.parent / "ui-e2e").exists())
+
+    def test_a_relative_out_that_lands_inside_the_checkout_is_refused_before_anything_runs(self):
+        code, rule = self.run_main(self.e2e, os.path.join("..", "ui-e2e"))
+        self.assertEqual(code, 2)
+        self.assertEqual(rule.call_args.args[0], self.e2e.parent / "ui-e2e")
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.e2e.parent / "ui-e2e").exists())
+
+    def test_each_leg_makes_its_folder_absolute_too(self):
+        os.chdir(self.base)
+        (self.base / "rel").mkdir()
+        with mock.patch.object(h.subprocess, "run", side_effect=self.child):
+            pty_results = h.run_pty_leg(Path("rel"))
+            node_results, absent = h.run_browser_leg(Path("rel"), ["chromium"], screenshots=True, gate="progress",
+                                                     node="node")
+        self.assertIsNone(absent)
+        self.assertEqual((pty_results, node_results),
+                         (self.base / "rel" / "pty-results.jsonl", self.base / "rel" / "browser-results.jsonl"))
+        node_args = self.calls[1][0]
+        self.assertEqual(node_args[node_args.index("--out") + 1], str(self.base / "rel"))
 
 
 def _strings(value):

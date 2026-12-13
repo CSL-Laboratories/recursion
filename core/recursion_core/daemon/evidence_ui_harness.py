@@ -13,8 +13,11 @@ What keeps a green receipt honest (UH-1 to UH-3):
 * ``NOT_APPLICABLE`` holds only for a (check, platform) pair pinned in ``UI_PLATFORM_CAPS``; any other is a FAIL;
 * a check whose pillar is not on master yet (``UI_STAGE_CAPS`` False) is NOT_RUN ``pillar_absent``; a pillar
   declared built whose surface still answers absent is a FAIL ``pillar_declared_but_absent``;
-* a check the run was to give and did not is NOT_RUN ``result_absent``, never a silent gap;
-* ``--gate ga`` turns an incomplete receipt red and enforces the latency budgets.
+* a check the run was to give and did not is NOT_RUN ``result_absent`` (``pillar_absent`` where its platform's
+  pillar, PLATFORM_STAGES, is not on master), never a silent gap;
+* ``--gate ga`` turns an incomplete receipt red and enforces the latency budgets;
+* ``--out`` is made absolute (``os.path.realpath``) before it is checked against the checkout and before either
+  leg is given it, so every child writes to the very folder that was checked (UI-11).
 
 The latency budgets are constants (UH-6): measured and recorded under ``--gate progress``, enforced under
 ``--gate ga`` only. No failure word is written next to a ``code`` key here: each comes from ``UI_FAIL_CODES`` or a
@@ -59,8 +62,9 @@ PTY_STOP_PROMPT_P95_MS = 100
 PTY_RESIZE_MS = 500
 PTY_RESTORE_MS = 5000
 LATENCY_BUDGETS = {"desktop_stop_confirm_p95": DESKTOP_STOP_CONFIRM_P95_MS, "gui_stop_under_load_max": GUI_PAGE_MS,
-                   "pty_stop_prompt_p95": PTY_STOP_PROMPT_P95_MS}
-LATENCY_OWNERS = {"desktop_stop_confirm_p95": "U2.6", "gui_stop_under_load_max": "U1.5", "pty_stop_prompt_p95": "U3.4"}
+                   "pty_resize_max": PTY_RESIZE_MS, "pty_stop_prompt_p95": PTY_STOP_PROMPT_P95_MS}
+LATENCY_OWNERS = {"desktop_stop_confirm_p95": "U2.6", "gui_stop_under_load_max": "U1.5", "pty_resize_max": "U3.2",
+                  "pty_stop_prompt_p95": "U3.4"}
 
 UI_E2E_RECEIPT_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -107,10 +111,12 @@ UI_E2E_RECEIPT_SCHEMA = {
         "latency_ms": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["desktop_stop_confirm_p95", "gui_stop_under_load_max", "pty_stop_prompt_p95"],
+            "required": ["desktop_stop_confirm_p95", "gui_stop_under_load_max", "pty_resize_max",
+                         "pty_stop_prompt_p95"],
             "properties": {
                 "desktop_stop_confirm_p95": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
                 "gui_stop_under_load_max": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
+                "pty_resize_max": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
                 "pty_stop_prompt_p95": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
             },
         },
@@ -241,6 +247,8 @@ UI_STAGE_CAPS = {
     "RT7A_gui_threads": False,
     "RT7B_desktop_guards": False,
     "CHECK4_darwin_daemon": False,
+    # The interactive terminal driver on win32, driven through a real pseudoconsole (CreatePseudoConsole) by U3.7.
+    "TUI_win32_conpty_driver": False,
 }
 # A check whose whole oracle needs a pillar. A check with a pillar-free part runs that part; the legs read
 # UI_STAGE_CAPS (passed to them as --stages) and leave a pillar's assertions out while its flag is False.
@@ -250,7 +258,11 @@ CHECK_STAGES = {"U2.2": "RT4C_desktop_hardening", "U2.3": "RT7B_desktop_guards",
 # GUI on Linux only; on darwin it waits for the daemon there (CHECK4_darwin_daemon). While that flag is False the
 # pair is NOT_RUN pillar_absent, whatever the leg reported; once it is True, a GUI that still answers absent is a FAIL
 # pillar_declared_but_absent. win32 keeps its own NOT_APPLICABLE pin in UI_PLATFORM_CAPS.
-PLATFORM_STAGES = {(f"U1.{n}", "darwin"): "CHECK4_darwin_daemon" for n in range(1, 9)}
+# U3.7 on win32 waits the same way for TUI_win32_conpty_driver: tui/term.py refuses on win32 (it needs termios),
+# so no pipe or --plain run may stand in for a ConPTY PASS. Until a lane drives the real driver through a
+# pseudoconsole, the pair is NOT_RUN pillar_absent, whatever the leg reported.
+PLATFORM_STAGES = {**{(f"U1.{n}", "darwin"): "CHECK4_darwin_daemon" for n in range(1, 9)},
+                   ("U3.7", "win32"): "TUI_win32_conpty_driver"}
 
 PILLAR_ABSENT = "pillar_absent"
 PILLAR_DECLARED_BUT_ABSENT = "pillar_declared_but_absent"
@@ -320,17 +332,24 @@ def normalize(results, platform: str, stages: dict | None = None) -> list:
     return checks
 
 
-def fill_missing(checks: list, expected, platform: str) -> list:
+def fill_missing(checks: list, expected, platform: str, stages: dict | None = None) -> list:
     """Every (check, engine) the run was to give and did not: NOT_APPLICABLE with its pinned reason where
-    UI_PLATFORM_CAPS pins the pair, else NOT_RUN ``result_absent``. Never a silent gap."""
+    UI_PLATFORM_CAPS pins the pair, NOT_RUN ``pillar_absent`` where PLATFORM_STAGES ties the pair to a pillar not on
+    master, else NOT_RUN ``result_absent``. Never a silent gap."""
+    stages = UI_STAGE_CAPS if stages is None else stages
     seen = {(c["id"], c["engine"]) for c in checks}
     added = []
     for check_id, engine in expected:
         if (check_id, engine) in seen:
             continue
         reason = UI_PLATFORM_CAPS.get((check_id, platform))
-        verdict = "NOT_APPLICABLE" if reason else "NOT_RUN"
-        added.append(_word_check(check_id, engine, verdict, 0, reason or RESULT_ABSENT))
+        platform_pillar = PLATFORM_STAGES.get((check_id, platform))
+        if reason:
+            added.append(_word_check(check_id, engine, "NOT_APPLICABLE", 0, reason))
+        elif platform_pillar is not None and not stages.get(platform_pillar):
+            added.append(_word_check(check_id, engine, "NOT_RUN", 0, PILLAR_ABSENT))
+        else:
+            added.append(_word_check(check_id, engine, "NOT_RUN", 0, RESULT_ABSENT))
     return checks + added
 
 
@@ -470,6 +489,13 @@ def outside_checkout(out: Path, root: Path = REPO_ROOT) -> bool:
     return out != root and root not in out.parents
 
 
+def absolute_dir(value) -> Path:
+    """``--out`` as an absolute path with ``~`` expanded and its links followed, taken against the current folder
+    once, here. The legs run with other working folders (the browser leg's is desktop/tests/e2e), so a relative
+    path handed on as given would name a different folder in each child (UI-11)."""
+    return Path(os.path.realpath(os.path.expanduser(os.fspath(value))))
+
+
 def fresh_results(path: Path) -> Path:
     """A leg's results file, taken away before the leg starts. A reused ``--out`` then holds no line of an earlier
     run, so a leg that crashes or times out now leaves its checks absent, never a PASS read back from before."""
@@ -481,7 +507,10 @@ def fresh_results(path: Path) -> Path:
 def run_pty_leg(out: Path, *, gate: str = "progress", timeout_s: int = LEG_TIMEOUT_S) -> Path:
     """Run the TUI leg's own test file as a child; it appends one line per check to the results file. Under
     ``--gate ga`` the child asserts its strict budgets too (``RECURSION_UI_PERF_BUDGET=1``: the Stop prompt p95 and
-    the repaint after a resize, PTY_RESIZE_MS); under ``progress`` they are measured only (UH-6)."""
+    the repaint after a resize, PTY_RESIZE_MS); under ``progress`` they are measured only (UH-6). Either way the
+    child records both as latency lines (``pty_stop_prompt_p95``, ``pty_resize_max``), which ``enforce_latency``
+    holds to their budgets at GA once more."""
+    out = absolute_dir(out)
     results = fresh_results(out / "pty-results.jsonl")
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(REPO_ROOT / "core"))
     env[RESULTS_ENV] = str(results)
@@ -501,7 +530,9 @@ def run_pty_leg(out: Path, *, gate: str = "progress", timeout_s: int = LEG_TIMEO
 
 def run_browser_leg(out: Path, browsers, *, screenshots: bool, gate: str, node: str | None = None,
                     timeout_s: int = LEG_TIMEOUT_S) -> tuple[Path, str | None]:
-    """Run the Playwright leg; returns (results file, the reason it could not run or None)."""
+    """Run the Playwright leg; returns (results file, the reason it could not run or None). Node runs in
+    desktop/tests/e2e, so it is given absolute paths only."""
+    out = absolute_dir(out)
     results = fresh_results(out / "browser-results.jsonl")
     node = node or shutil.which("node")
     if node is None:
@@ -532,8 +563,8 @@ def main(argv=None) -> int:
                         help="the 40-hex commit of the checkout under test (or RECURSION_COMMIT)")
     parser.add_argument("--legs", default="pty,browser", help="pty, browser, or both (comma-separated)")
     args = parser.parse_args(argv)
-    out = Path(args.out)
-    if not outside_checkout(out):
+    out = absolute_dir(args.out)  # before the folder rule and before either leg is given it
+    if not outside_checkout(out, REPO_ROOT):
         print("refused: --out must be a folder outside the checkout (UI-11); nothing was run", file=sys.stderr)
         return 2
     browsers = [b for b in (part.strip() for part in args.browsers.split(",")) if b]

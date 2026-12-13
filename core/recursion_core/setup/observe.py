@@ -135,7 +135,8 @@ def _require(home, project, state_home) -> None:
             "state_home_unknown",
             "XDG_STATE_HOME is not an absolute path, so no record was written",
         )
-    if any(part in {".", ".."} for part in state_home.split(os.sep)):
+    # Fold Windows alternate separators without erasing the dot components being checked.
+    if any(part in {".", ".."} for part in os.path.normcase(state_home).split(os.sep)):
         raise ObserveRefused(
             "state_home_unknown",
             "XDG_STATE_HOME holds a '.' or '..' part, so no record was written",
@@ -274,8 +275,8 @@ def _inspect(path: str, kind: str, root: str, home: str, denied_ids: set) -> dic
 def _text_under(path: str, root: str) -> bool:
     if type(path) is not str or type(root) is not str or not root:
         return False
-    path = os.path.normpath(path)
-    root = os.path.normpath(root)
+    path = os.path.normcase(os.path.normpath(path))
+    root = os.path.normcase(os.path.normpath(root))
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
@@ -652,7 +653,8 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
     parent = os.path.dirname(path)
     parent_at_or_above_base = (
         base is not None
-        and (os.path.normpath(parent) == os.path.normpath(base) or not _text_under(parent, base))
+        and (os.path.normcase(os.path.normpath(parent)) == os.path.normcase(os.path.normpath(base))
+             or not _text_under(parent, base))
     )
     parent_ok = os.path.isdir(parent) if parent_at_or_above_base else _real_dir(parent)
     if parent and parent != path and not parent_ok:

@@ -9,7 +9,8 @@ import unittest
 from unittest import mock
 
 from recursion_core.control import cli
-from recursion_core.control.api import ControlAPI, _run_lock_key
+from recursion_core.control.api import ArgumentError, ControlAPI, _run_lock_key, control_params
+from recursion_core.control.mcp_tools import call_tool
 from recursion_core.control.registry import InMemoryRunRegistry, LockOrderError
 from recursion_core.tui.protocol import parse_command
 
@@ -61,6 +62,79 @@ class EmptyClientKeyTests(unittest.TestCase):
         self.assertEqual("", params["client_key"])
         _, params = parse_command("start --tenant t --engine claude --prompt hello")
         self.assertNotIn("client_key", params)
+
+    def test_tui_retry_with_an_empty_key_starts_once(self) -> None:
+        starter = mock.Mock(return_value={"cgroup": "/fake/run"})
+        api = _api(starter)
+        method, params = parse_command("start --tenant t --engine claude --prompt hello --client-key ''")
+        answers = [api.call(method, dict(params)) for _ in range(2)]
+        self.assertEqual(["started", "started"], [a["code"] for a in answers])
+        self.assertEqual(starter.call_count, 1)
+        self.assertEqual(answers[0]["run"]["run_id"], answers[1]["run"]["run_id"])
+
+    def test_mcp_retry_with_an_empty_key_starts_once(self) -> None:
+        starter = mock.Mock(return_value={"cgroup": "/fake/run"})
+        api = _api(starter)
+        given = dict(PARAMS, client_key="")
+        answers = [call_tool(api, "recursion_run_start", dict(given)) for _ in range(2)]
+        self.assertEqual([False, False], [a["isError"] for a in answers])
+        self.assertEqual(starter.call_count, 1)
+        self.assertEqual(answers[0]["structuredContent"]["run"]["run_id"],
+                         answers[1]["structuredContent"]["run"]["run_id"])
+
+    def test_an_empty_key_is_a_key_of_its_own(self) -> None:
+        starter = mock.Mock(return_value={"cgroup": "/fake/run"})
+        api = _api(starter)
+        empty = api.call("run.start", dict(PARAMS, client_key=""))
+        other = api.call("run.start", dict(PARAMS, client_key="key"))
+        reused = api.call("run.start", dict(PARAMS, client_key="", prompt="other"))
+        self.assertEqual(starter.call_count, 2)
+        self.assertNotEqual(empty["run"]["run_id"], other["run"]["run_id"])
+        self.assertEqual({"code": "request_invalid", "detail": "client_key_reused"}, reused)
+
+
+class EmptyClientKeyPreflightTests(unittest.TestCase):
+    def test_preflight_keeps_an_empty_client_key(self) -> None:
+        given = dict(PARAMS, client_key="")
+        checked = control_params("run.start", given)
+        self.assertEqual(given, checked)
+        self.assertIsNot(given, checked)
+        self.assertEqual("", checked["client_key"])
+        self.assertIsNone(control_params("run.start", dict(PARAMS, client_key=None))["client_key"])
+
+    def test_preflight_still_refuses_a_bad_client_key(self) -> None:
+        for bad in (7, b"", b"key", ["key"], {"k": 1}, False, 0.0, "\ud800", "k\udfff"):
+            with self.subTest(client_key=bad):
+                with self.assertRaises(ArgumentError) as caught:
+                    control_params("run.start", dict(PARAMS, client_key=bad))
+                self.assertEqual("client_key", str(caught.exception))
+
+    def test_preflight_still_refuses_every_other_empty_text_field(self) -> None:
+        cases = (
+            ("run.start", dict(PARAMS, client_key="", tenant=""), "tenant"),
+            ("run.start", dict(PARAMS, client_key="", engine=""), "engine"),
+            ("run.start", dict(PARAMS, client_key="", prompt=""), "prompt"),
+            ("run.status", {"run_id": ""}, "run_id"),
+            ("run.stop", {"run_id": ""}, "run_id"),
+            ("run.list", {"after": ""}, "after"),
+            ("run.start", dict(PARAMS, client_key="", extra=""), "arguments_invalid"),
+        )
+        for method, args, field in cases:
+            with self.subTest(method=method, field=field):
+                with self.assertRaises(ArgumentError) as caught:
+                    control_params(method, args)
+                self.assertEqual(field, str(caught.exception))
+
+    def test_a_refused_key_launches_nothing_on_any_surface(self) -> None:
+        starter = mock.Mock(return_value={"cgroup": "/fake/run"})
+        api = _api(starter)
+        for bad in (7, "\ud800"):
+            with self.subTest(client_key=bad):
+                self.assertEqual({"code": "request_invalid", "detail": "client_key"},
+                                 api.call("run.start", dict(PARAMS, client_key=bad)))
+                answer = call_tool(api, "recursion_run_start", dict(PARAMS, client_key=bad))
+                self.assertEqual({"code": "request_invalid", "detail": "client_key"}, answer["structuredContent"])
+        starter.assert_not_called()
 
 
 class InterruptedStartSlotTests(unittest.TestCase):

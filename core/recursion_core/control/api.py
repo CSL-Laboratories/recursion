@@ -135,8 +135,8 @@ _FIELDS = {
 }
 
 
-def _text(value) -> bool:
-    if type(value) is not str or not value:
+def _text(value, *, empty: bool = False) -> bool:
+    if type(value) is not str or not (value or empty):
         return False
     try:
         value.encode("utf-8")  # JSON can carry an unpaired surrogate
@@ -151,7 +151,9 @@ def control_params(method: str, params: Mapping | None) -> dict:
 
     Nothing is coerced: the container is a mapping with text keys (never a list of pairs made into one), every name
     is the method's own, and every value has its type. None is no arguments, and an optional field given as None is
-    the same as one left out. A method this table does not name is passed through as a copy, for it to answer."""
+    the same as one left out. An empty ``client_key`` is a key like any other (the start path dedupes on any text),
+    so it goes through; every other text field must be non-empty. A method this table does not name is passed
+    through as a copy, for it to answer."""
     if params is None:
         params = {}
     if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
@@ -170,7 +172,7 @@ def control_params(method: str, params: Mapping | None) -> dict:
         if name == "limit":
             if type(value) is not int or not 1 <= value <= LIST_LIMIT_MAX:
                 raise ArgumentError(name)
-        elif not _text(value):
+        elif not _text(value, empty=name == "client_key"):
             raise ArgumentError(name)
     if not params.keys() <= set(required + optional):
         raise ArgumentError(ARGUMENTS_INVALID)

@@ -253,7 +253,10 @@ class Authority:
         for one.
         """
         profile, digest = self._check_profile(envelope)
-        now = self._clock()
+        try:
+            now = self._clock()
+        except Exception:
+            raise Refused("clock_invalid") from None
         if type(now) is not int:
             raise Refused("clock_invalid")
         if now < profile["not_before"]:
@@ -315,7 +318,8 @@ class Authority:
                 self._db.execute("COMMIT")
             except BaseException as error:
                 failure = error
-                self._db.execute("ROLLBACK")
+                with contextlib.suppress(sqlite3.OperationalError):  # SQLite may have ended it already
+                    self._db.execute("ROLLBACK")
                 raise
         if failure is not None:  # only a guard whose exit swallowed it gets here: nothing was written
             raise failure

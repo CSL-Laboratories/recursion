@@ -428,7 +428,8 @@ class TrustStore:
                 self._db = None
                 raise Refused("revocation_store_invalid") from None
             for kid, generation in rows:
-                if type(generation) is not int or generation < 1:
+                if (type(kid) is not str or _KEY_ID.fullmatch(kid) is None
+                        or type(generation) is not int or not 1 <= generation <= _GENERATION_MAX):
                     self._db.close()
                     self._db = None
                     raise Refused("revocation_store_invalid")
@@ -643,7 +644,8 @@ class TrustStore:
                 ) from None
         generations = {}
         for kid, generation in rows:
-            if type(generation) is not int or generation < 1:
+            if (type(kid) is not str or _KEY_ID.fullmatch(kid) is None
+                    or type(generation) is not int or not 1 <= generation <= _GENERATION_MAX):
                 raise Refused("revocation_store_invalid")
             generations[kid] = generation
         return generations
@@ -835,6 +837,8 @@ class Grant:
     developer_key_id: str | None = None
 
     def __post_init__(self) -> None:
+        if type(self.unsigned_order_acknowledged) is not bool:
+            raise Refused("grant_invalid", "unsigned_order_acknowledged must be a bool")
         for name, rule in GRANT_KEY_ID_RULES.items():
             if not rule(getattr(self, name)):
                 raise Refused("grant_invalid", _GRANT_KEY_ID_REFUSED[name])
@@ -950,7 +954,7 @@ def effective_permissions(manifest: Manifest, trust: str, signer_key_id: str | N
         if perm not in grant.permissions:
             dropped.append(("not_granted", perm))
             continue
-        if perm == "order" and trust != "signed" and not grant.unsigned_order_acknowledged:
+        if perm == "order" and trust != "signed" and grant.unsigned_order_acknowledged is not True:
             dropped.append(("unsigned_order_requires_manual_grant", perm))
             continue
         if perm == "order" and revoked_key_id is not None:

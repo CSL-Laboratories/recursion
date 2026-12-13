@@ -62,6 +62,9 @@ class RouteAdapter:
             # typed result, and the process is fenced, instead of escaping the route boundary.
             process.fence("io_error")
             return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+        except BaseException:
+            process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+            raise
 
     # -- subclass hooks -----------------------------------------------------------------------
     def argv(self, request: dict) -> list[str]:
@@ -105,7 +108,7 @@ class RouteAdapter:
             return None
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise _Protocol("stdout line is not JSON") from None
         if not isinstance(message, dict):
             raise _Protocol("stdout line is not a JSON object")

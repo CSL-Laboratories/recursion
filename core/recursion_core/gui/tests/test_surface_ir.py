@@ -1556,5 +1556,82 @@ class LoneSurrogateTests(unittest.TestCase):
         self.assertEqual(auth.events(), [])
 
 
+class CitationDesktopTests(unittest.TestCase):
+    STAMPS = "published 2026-11-30T08:00:00Z retrieved 2026-12-01T09:30:00.5+01:00"
+
+    def cite_section(self, doc):
+        return next(n for n in render_desktop(doc) if n["attrs"]["data-widget"] == "cite")
+
+    def test_desktop_carries_the_quote_and_both_timestamps(self):
+        doc = sample()
+        widget(doc, "cite")["quote"] = "Doors open at 9 every weekday."
+        kids = self.cite_section(doc)["children"]
+        self.assertEqual([k["tag"] for k in kids], ["h2", "p", "p", "p", "blockquote", "button"])
+        self.assertEqual(kids[3]["textContent"], self.STAMPS)
+        self.assertEqual(kids[4]["textContent"], '"Doors open at 9 every weekday."')
+        self.assertEqual(kids[4]["aria"], {"label": "quote"})
+        self.assertEqual(kids[4]["attrs"], {})
+        plain = render_plain(doc)
+        self.assertIn("2026-11-30T08:00:00Z", plain)
+        self.assertIn("2026-12-01T09:30:00.5+01:00", plain)
+        self.assertIn('quote: "Doors open at 9 every weekday."', plain)
+
+    def test_desktop_reads_a_null_quote_as_unknown(self):
+        doc = sample()
+        self.assertIsNone(widget(doc, "cite")["quote"])
+        kids = self.cite_section(doc)["children"]
+        self.assertEqual(kids[3]["textContent"], self.STAMPS)
+        quote = [k for k in kids if k["tag"] == "blockquote"]
+        self.assertEqual([q["textContent"] for q in quote], ["Unknown"])
+        self.assertIn("quote: Unknown", render_plain(doc))
+
+    def test_desktop_quote_is_escaped_like_every_other_reading(self):
+        doc = sample()
+        text = 'She said "9" at the caf\u00e9 \\ \u4e2d'
+        widget(doc, "cite")["quote"] = text
+        kids = self.cite_section(doc)["children"]
+        self.assertEqual(kids[4]["textContent"], ir._reading(text, ascii_only=False))
+        self.assertEqual(kids[4]["textContent"], '"She said \\"9\\" at the caf\u00e9 \\\\ \u4e2d"')
+        self.assertIn('quote: "She said \\"9\\" at the caf\\u00e9 \\\\ \\u4e2d"', render_plain(doc))
+        for bad in ("<script>alert(1)</script>", "a\u202eb", "x" + chr(0xD800)):
+            widget(doc, "cite")["quote"] = bad
+            with self.subTest(quote=ascii(bad)):
+                self.assertTrue(raises_only(AdmissionError, render_desktop, doc))
+
+    def test_desktop_projection_stays_deterministic_and_inert(self):
+        doc = sample()
+        widget(doc, "cite")["quote"] = "Doors open at 9 every weekday."
+        before = copy.deepcopy(doc)
+        first = json.dumps(render_desktop(doc), sort_keys=True)
+        self.assertEqual(json.dumps(render_desktop(copy.deepcopy(doc)), sort_keys=True), first)
+        self.assertEqual(doc, before)
+        for node in walk(render_desktop(doc)):
+            self.assertEqual(node["scope"], "#workspace")
+            for key in node["attrs"]:
+                self.assertTrue(key.startswith("data-") or key == "type", key)
+
+
+class ExpectedReuseTests(unittest.TestCase):
+    def test_out_of_range_reuse_is_a_structured_invalid(self):
+        for value in (10**400, -10**400, float("inf"), float("-inf"), float("nan"), True, False,
+                      -1, -0.5, ir.MAX_INT + 1, float(2**60), "3", None, EvilInt(3)):
+            auth = authority()
+            with self.subTest(value=ascii(value)[:24]):
+                reply = auth.emit(sample(), value, run_id="run-1", human=HUMAN)
+                self.assertEqual(tuple(reply), ir.TOOL_RETURNS["surface.emit"])
+                self.assertEqual((reply["status"], reply["reason"]), ("INVALID", "EXPECTED_REUSE"))
+                self.assertEqual(auth.inspect()["surfaces"], [])
+
+    def test_valid_reuse_values_pass_the_check(self):
+        for value in (2, 3, ir.MAX_INT, 2.0, 3.5, float(ir.MAX_INT)):
+            auth = authority()
+            with self.subTest(value=value):
+                self.assertEqual(auth.emit(sample(), value, run_id="run-1", human=HUMAN)["status"], "OK")
+        for value in (0, 1, 0.0, -0.0, 1.5):
+            with self.subTest(value=value):
+                reply = authority().emit(sample(), value, run_id="run-1", human=HUMAN)
+                self.assertEqual((reply["status"], reply["reason"]), ("DEGRADED_TO_PROSE", "LOW_REUSE"))
+
+
 if __name__ == "__main__":
     unittest.main()

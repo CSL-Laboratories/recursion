@@ -713,6 +713,8 @@ def render_desktop(doc, leaves=None) -> list:
         elif w["type"] == "CitationCard":
             kids.append(_node("p", _reading(w["claim"], ascii_only=False)))
             kids.append(_node("p", f"source status (widget claim): {w['badge']}"))
+            kids.append(_node("p", f"published {w['published_at']} retrieved {w['retrieved_at']}"))
+            kids.append(_node("blockquote", _reading(w["quote"], ascii_only=False), aria={"label": "quote"}))
             kids.append(_node("button", w["url"], attrs={**_bound(w), "type": "button"},
                               aria={"label": "open source"}))
         elif w["type"] == "MediaPreviewCard":
@@ -1090,7 +1092,11 @@ class SurfaceAuthority:
         def reply(status, reason=None, surface_id=None, state_rev=None):
             return {"status": status, "reason": reason, "surface_id": surface_id, "state_rev": state_rev}
 
-        if type(expected_reuse) not in (int, float) or not math.isfinite(expected_reuse):
+        # An exact int or float in 0..MAX_INT; bool is refused. An int is compared as an int and
+        # never turned into a float, so a huge JSON integer reads INVALID, not OverflowError.
+        kind = type(expected_reuse)
+        if not ((kind is int or (kind is float and math.isfinite(expected_reuse)))
+                and 0 <= expected_reuse <= MAX_INT):
             return reply("INVALID", "EXPECTED_REUSE")
         if expected_reuse < self._reuse:
             return reply("DEGRADED_TO_PROSE", "LOW_REUSE")

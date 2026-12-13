@@ -357,7 +357,8 @@ def canonical_v0(value) -> bytes:
     """The bytes of ``csl-cj/v0``, the restricted canonical JSON the product signs and digests today.
 
     Objects with ASCII keys sorted by code point, arrays, ASCII strings, true, false, null, and whole
-    numbers within the exact range. No fractions. Anything else is refused.
+    numbers within the exact range. No fractions. Anything else is refused. A string is written as
+    ``text_of`` writes it, U+007F (DEL) as itself, so these bytes are the ``rfc8785/v1`` bytes of the value.
     """
     def check(item, depth):
         if depth > CJ_MAX_DEPTH:
@@ -385,7 +386,7 @@ def canonical_v0(value) -> bytes:
         return item
 
     owned = check(value, 0)
-    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
 
 
 def effect_bytes(digest_form: str, effect) -> bytes:

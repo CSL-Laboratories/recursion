@@ -214,6 +214,9 @@ def _meta(task_id_hint: str, meta: dict) -> dict:
     command = meta.get("test_command")
     if not isinstance(command, list) or not command or not all(isinstance(p, str) and p for p in command):
         raise TaskError(f"{task_id}: test_command must be a non-empty list of strings")
+    deletes = meta.get("solution_deletes")
+    if deletes is not None and (not isinstance(deletes, list) or not all(isinstance(n, str) for n in deletes)):
+        raise TaskError(f"{task_id}: solution_deletes must be a list of file names")
     for key in ("timeout_s", "grading_timeout_s"):
         value = meta.get(key)
         if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0):

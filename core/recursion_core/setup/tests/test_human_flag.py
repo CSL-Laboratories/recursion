@@ -190,3 +190,89 @@ class ModuleSetTests(unittest.TestCase):
     def test_recovery_is_loaded_only_when_asked_for(self):
         self.assertFalse(self._loaded(["--help"]))
         self.assertTrue(self._loaded(["explain", "run_unknown"]))
+
+
+class HumanDoctorJsonTests(unittest.TestCase):
+    """recursiond --human doctor --json [--show-remediation]: each check keeps its subject, and the remediation
+    the flag asked for is printed whole and escaped."""
+
+    ADAPTERS = (("codex", "default_enabled"), ("claude", "partial"), ("gemini", "hardened"),
+                ("opencode", "default_enabled"))
+
+    def _report(self, *extra):
+        from recursion_core.setup import adapter_posture as posture
+        from recursion_core.setup import doctor
+        postures = [{"adapter": name, "status": status, "signals": ["analytics on"], "note": ""}
+                    for name, status in self.ADAPTERS]
+        checks = [doctor._coerce(posture.CHECK_ID, body) for body in posture.rows(postures)]
+        checks.append(doctor._coerce("platform.linux", {"state": "ok", "detail": "linux"}))
+        checks.extend(doctor._coerce(posture.CHECK_ID, body) for body in extra)
+        return {"checks": checks}
+
+    def _run(self, argv, report):
+        with mock.patch.object(entry, "_linux", return_value=True), \
+                mock.patch("recursion_core.setup.doctor.run", return_value=report):
+            return _main(argv)
+
+    def test_each_adapter_check_keeps_its_subject(self):
+        from recursion_core.setup import doctor
+        report = self._report()
+        code, out, err = self._run(["--human", "doctor", "--json"], report)
+        self.assertEqual((code, err), (doctor.exit_code(report), ""))
+        lines = out.splitlines()
+        for name, status in self.ADAPTERS:
+            with self.subTest(adapter=name):
+                found = [line for line in lines if line.startswith("adapter.telemetry (%s): " % name)]
+                self.assertEqual(len(found), 1, out)
+                self.assertIn("  posture " + status, found[0])
+        self.assertIn("platform.linux: ok  linux", lines)
+        self.assertEqual(out, doctor.text(report))
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+
+    def test_a_hostile_subject_is_escaped(self):
+        hostile = {"state": "warn", "detail": "posture partial", "subject": "\x1b[31mcodex" + chr(0x202E) + "\n"}
+        code, out, _ = self._run(["--human", "doctor", "--json"], self._report(hostile))
+        self.assertIn("adapter.telemetry (\\u001b[31mcodex\\u202e\\n): warn  posture partial\n", out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+
+    def test_show_remediation_prints_every_entry_the_flag_asked_for(self):
+        from recursion_core.control import recovery
+        from recursion_core.setup import adapter_posture as posture
+        from recursion_core.setup import doctor
+        report = self._report()
+        found = posture.remediation(report)
+        self.assertEqual([item["adapter"] for item in found["adapters"]], ["codex", "claude", "opencode"])
+        code, out, err = self._run(["--human", "doctor", "--json", "--show-remediation"], report)
+        self.assertEqual((code, err), (doctor.exit_code(report), ""))
+        self.assertTrue(out.startswith(doctor.text(report) + "remediation:\n"), out)
+        self.assertIn("  note: " + recovery.safe(found["note"], None) + "\n", out)
+        for item in found["adapters"]:
+            with self.subTest(adapter=item["adapter"]):
+                self.assertIn("    - adapter: %s\n" % item["adapter"], out)
+                self.assertIn("      snippet: " + recovery.safe(item["snippet"], None) + "\n", out)
+                self.assertIn("      note: " + recovery.safe(item["note"], None) + "\n", out)
+                self.assertIn("      status: " + item["status"] + "\n", out)
+        self.assertTrue(out.isascii())
+        self.assertNotIn("\x1b", out)
+        _, plain, _ = self._run(["--human", "doctor", "--json"], report)
+        self.assertEqual(plain, doctor.text(report))
+        self.assertNotIn("remediation:\n", plain)
+        self.assertNotIn("snippet:", plain)
+
+    def test_a_long_multi_line_snippet_is_printed_whole_and_escaped(self):
+        snippet = "".join("export ADAPTER_SWITCH_%02d=0\n" % n for n in range(40)) + "\x1b[2J" + chr(0x202E) + "\n"
+        payload = {"note": "copy what you want", "adapters": [{"adapter": "codex", "status": "partial",
+                                                               "snippet": snippet, "note": "n\x07"}]}
+        self.assertGreater(len(snippet), 400)
+        with mock.patch("recursion_core.setup.adapter_posture.remediation", return_value=payload):
+            _, out, _ = self._run(["--human", "doctor", "--json", "--show-remediation"], self._report())
+        line = next(line for line in out.splitlines() if line.startswith("      snippet: "))
+        self.assertGreater(len(line), 400)
+        self.assertTrue(line.endswith("export ADAPTER_SWITCH_39=0\\n\\u001b[2J\\u202e\\n"), line[-80:])
+        self.assertEqual(line.count("\\n"), snippet.count("\n"))
+        self.assertIn("      note: n\\u0007\n", out)
+        self.assertTrue(out.isascii())
+        for raw in ("\x1b", "\x07"):
+            self.assertNotIn(raw, out)

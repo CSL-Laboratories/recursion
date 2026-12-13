@@ -2533,6 +2533,295 @@ CATALOGUE = {
             "K1",
         ),
     ),
+    "AMBIGUOUS_RULE": (
+        _O,
+        "A plugin release's capability record lists one rule twice, or two roots that differ only by case, so "
+        "nothing proceeds.",
+        (
+            "say:Ask the plugin's publisher for a release whose capability record lists each rule once and spells "
+            "each root one way.",
+        ),
+    ),
+    "INVALID_HOST_RING": (
+        _O,
+        "A plugin release asks for surface ring S0, the host's own safety ring that no plugin may hold, so nothing "
+        "proceeds.",
+        (
+            "say:Ask the plugin's publisher for a release that asks for S1, S2 or S3 only; do not install this one.",
+        ),
+    ),
+    "INVALID_RULE": (
+        _O,
+        "A rule in a plugin release's capability record is outside its axis's grammar, so nothing proceeds; detail "
+        "says where.",
+        (
+            "say:Ask the plugin's publisher for a release whose capability record keeps each rule to the grammar "
+            "detail names.",
+        ),
+    ),
+    "INVALID_TIMESTAMP": (
+        _O,
+        "A plugin release's capability record has an issued_at that is not a strict RFC 3339 date-time, so nothing "
+        "proceeds.",
+        (
+            "say:Ask the plugin's publisher for a release whose capability record has a valid issued_at, such as "
+            "2026-01-31T12:00:00Z.",
+        ),
+    ),
+    "MALFORMED_RECORD": (
+        _O,
+        "A plugin release's capability record has a wrong type, schema, key, ID or number, so nothing proceeds; "
+        "detail says where.",
+        (
+            "say:Ask the plugin's publisher for a release whose capability record follows "
+            "csl-plugin-capabilities/v1; detail names the field.",
+        ),
+    ),
+    "UNKNOWN_CAPABILITY": (
+        _O,
+        "A plugin release's capability record names a key this version of Recursion does not know, so nothing "
+        "proceeds.",
+        (
+            "say:Install a release whose record uses only known keys, or update Recursion if a later version knows "
+            "the key.",
+        ),
+    ),
+    "hybrid_key_invalid": (
+        _O,
+        "A plugin trust key is not a whole Ed25519 and ML-DSA-65 key pair, so nothing was checked with it.",
+        (
+            "say:Use the exact key pair its publisher or witness publishes; both parts are needed.",
+        ),
+    ),
+    "hybrid_envelope_invalid": (
+        _O,
+        "A hybrid signature envelope is malformed or lacks one of its two signatures, so it was refused.",
+        (
+            "say:Ask the publisher for an envelope that carries both the Ed25519 and the ML-DSA-65 signature.",
+        ),
+    ),
+    "hybrid_purpose_unknown": (
+        _O,
+        "A hybrid signature was asked for with a purpose other than manifest, checkpoint or revocations; this is a "
+        "bug.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
+    "hybrid_backend_refused": (
+        _O,
+        "A signature check was asked to use a verifier outside the exact set Recursion allows; nothing was checked.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
+    "merkle_input_invalid": (
+        _O,
+        "A Merkle tree input (a leaf, an index or a size) is malformed or out of range; this is a bug.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
+    "timestamp_invalid": (
+        _O,
+        "A signed plugin trust record has a time that is not UTC in whole seconds (RFC 3339 with Z), so it was "
+        "refused.",
+        (
+            "say:Ask the publisher for a record whose times are like 2026-01-31T12:00:00Z.",
+        ),
+    ),
+    "trust_policy_invalid": (
+        _O,
+        "The plugin trust policy (its publishers, witnesses, quorum, maximum age or keys) is invalid, so nothing was "
+        "trusted.",
+        (
+            "say:Check the policy against detail: the quorum is a majority of the witnesses, and no key part serves "
+            "two roles.",
+        ),
+    ),
+    "trust_clock_invalid": (
+        _O,
+        "The plugin trust clock is not UTC, or it went backward, so nothing was decided.",
+        (
+            "K43",
+            "say:Keep the system clock in UTC and steady, then try again.",
+        ),
+    ),
+    "revocations_invalid": (
+        _O,
+        "The signed revocation list is malformed (its profile, log, epoch or entries), so it was not used; detail "
+        "says which.",
+        (
+            "say:Fetch the revocation list again from its publisher; do not edit it by hand.",
+        ),
+    ),
+    "revocations_signature_invalid": (
+        _O,
+        "The revocation list's hybrid signature does not verify against the revoker key, so it was not used.",
+        (
+            "say:Fetch the list again from its publisher, and check the revoker key in the trust policy.",
+        ),
+    ),
+    "revocations_not_fresh": (
+        _O,
+        "The revocation list is older than the trust policy's maximum age, or dated ahead of this clock, so it is "
+        "not used.",
+        (
+            "K43",
+            "say:Fetch a current revocation list from its publisher, then try again.",
+        ),
+    ),
+    "revocations_rollback": (
+        _O,
+        "The revocation list is older than the one already held (a lower epoch or an earlier time), so it was "
+        "refused.",
+        (
+            "say:Fetch the latest revocation list; an older list is never used again.",
+        ),
+    ),
+    "revocations_equivocation": (
+        _O,
+        "The revocation list has the held list's epoch but other bytes, so it was refused: two lists were signed for "
+        "one epoch.",
+        (
+            "say:Report both lists to their publisher, and trust neither until the publisher explains.",
+        ),
+    ),
+    "revocations_shrank": (
+        _O,
+        "The newer revocation list drops an item the held list revokes, so it was refused; a revocation is never "
+        "undone.",
+        (
+            "say:Report this to the list's publisher; a newer list keeps every item an older one revoked.",
+        ),
+    ),
+    "revocations_missing": (
+        _O,
+        "No signed revocation list is held yet, so no plugin is admitted.",
+        (
+            "say:Load a current signed revocation list first, then try again.",
+        ),
+    ),
+    "checkpoint_invalid": (
+        _O,
+        "The log checkpoint is malformed (its profile, log, size, root or cosignatures), so it was not used; detail "
+        "says which.",
+        (
+            "say:Fetch the checkpoint again from the log; do not edit it by hand.",
+        ),
+    ),
+    "checkpoint_signature_invalid": (
+        _O,
+        "A witness cosignature on the log checkpoint does not verify, so the checkpoint was refused.",
+        (
+            "say:Fetch the checkpoint and its cosignatures again, and check the witness keys in the trust policy.",
+        ),
+    ),
+    "checkpoint_unknown_witness": (
+        _O,
+        "A cosignature on the log checkpoint is from a key the trust policy does not list as a witness, so it was "
+        "refused.",
+        (
+            "say:Send only cosignatures from the witnesses the trust policy lists.",
+        ),
+    ),
+    "checkpoint_duplicate_witness": (
+        _O,
+        "One witness cosigned the log checkpoint more than once, so it was refused; each witness counts once.",
+        (
+            "say:Send one cosignature per witness.",
+        ),
+    ),
+    "checkpoint_from_future": (
+        _O,
+        "The log checkpoint is dated after this machine's current time, so it was refused.",
+        (
+            "K43",
+            "say:Check the system clock, then fetch the checkpoint again.",
+        ),
+    ),
+    "checkpoint_quorum": (
+        _O,
+        "Too few unrevoked witnesses cosigned the log checkpoint to reach the trust policy's quorum, so it was not "
+        "used.",
+        (
+            "say:Wait until enough witnesses cosign the checkpoint, then fetch it again.",
+        ),
+    ),
+    "checkpoint_rollback": (
+        _O,
+        "The log checkpoint is older than the held one (a smaller tree or an earlier time), so it was refused.",
+        (
+            "say:Fetch the latest checkpoint; an older tree head is never used again.",
+        ),
+    ),
+    "checkpoint_inconsistent": (
+        _O,
+        "The log checkpoint's consistency proof does not show it extends the held tree, so it was refused.",
+        (
+            "say:Fetch the checkpoint with its consistency proof again; if it still does not match, report it to the "
+            "log's operator.",
+        ),
+    ),
+    "checkpoint_missing": (
+        _O,
+        "No witnessed log checkpoint is held yet, so no plugin is admitted.",
+        (
+            "say:Load a current witnessed checkpoint first, then try again.",
+        ),
+    ),
+    "checkpoint_quorum_revoked": (
+        _O,
+        "Revoked witness keys leave the held checkpoint short of its quorum, so no plugin is admitted on it.",
+        (
+            "say:Load a newer checkpoint cosigned by enough unrevoked witnesses, then try again.",
+        ),
+    ),
+    "manifest_publisher_unknown": (
+        _O,
+        "The plugin manifest names a publisher the trust policy does not list, so the plugin was not admitted.",
+        (
+            "say:Install only plugins from a publisher the trust policy lists.",
+        ),
+    ),
+    "artifact_mismatch": (
+        _O,
+        "The plugin's bytes differ from the digest its manifest names, so they were not admitted.",
+        (
+            "say:Download the plugin again from its publisher; do not install these bytes.",
+        ),
+    ),
+    "manifest_signature_invalid": (
+        _O,
+        "The plugin manifest's hybrid signature does not verify against its publisher's key, so it was not admitted.",
+        (
+            "say:Download the plugin and its signature again from its publisher; do not install this copy.",
+        ),
+    ),
+    "inclusion_invalid": (
+        _O,
+        "The plugin's inclusion proof does not place it in the witnessed log, so it was not admitted.",
+        (
+            "say:Fetch the inclusion proof again for the current checkpoint, then try again.",
+        ),
+    ),
+    "revoked_publisher": (
+        _O,
+        "The plugin's publisher key is revoked, so the plugin was not admitted.",
+        (
+            "say:Get a release signed by a publisher key that is not revoked.",
+        ),
+    ),
+    "revoked_artifact": (
+        _O,
+        "That exact plugin artifact is revoked, so it was not admitted.",
+        (
+            "say:Install another release its publisher lists as active; do not install this one.",
+        ),
+    ),
     "code_unknown": (
         _C,
         "explain does not know that code.",
@@ -2604,7 +2893,8 @@ _APPROVAL_REASON = ("already_consumed", "approval_mismatch", "binding_mismatch",
 _WRAPPER_PIN_CAUSE = ("install_root_not_absolute", "launcher_outside_root", "package_link_dangling",
                       "package_link_outside_root", "package_manifest_empty", "requirements_malformed",
                       "route_full_access_malformed", "wrapper_file_too_large", "wrapper_install_missing",
-                      "wrapper_package_not_a_file", "wrapper_path_escapes", "wrapper_path_unsafe",
+                      "wrapper_launcher_missing", "wrapper_package_not_a_file", "wrapper_path_escapes",
+                      "wrapper_path_unsafe",
                       "wrapper_pin_malformed", "wrapper_pin_mismatch", "wrapper_pin_missing",
                       "wrapper_pin_not_applicable", "wrapper_tree_too_deep", "wrapper_tree_too_large",
                       "wrapper_tree_unreadable", "wrapper_version_malformed")
@@ -2766,7 +3056,7 @@ def render_answer(answer, *, color: bool = False) -> str:
     if type(answer) is not dict:
         return safe(answer) + "\n"
     if "checks" in answer and "code" not in answer:  # a doctor report
-        return _render_report(answer)
+        return _render_doctor(answer)
     top, code = answer.get("code"), most_specific(answer)
     paint = (lambda sgr, text: sgr + text + _SGR_OFF) if color else (lambda sgr, text: text)
     if type(top) is not str or top in SUCCESS:
@@ -2803,6 +3093,25 @@ def _render_report(report) -> str:
             lines.append(f"{safe(check.get('id'), 64)}: {safe(check.get('state'), 16)}  {safe(check.get('detail'))}")
             if type(check.get("fix")) is str and check["fix"]:
                 lines.append("  next: " + safe(check["fix"]))
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def _render_doctor(report) -> str:
+    """A doctor report for a person. A check's line names its ``subject`` when it has one, as ``doctor.text``
+    does (``adapter.telemetry`` has one row per adapter). A ``remediation`` the command was asked for
+    (``--show-remediation``) follows the checks whole: no value is cut, and every key and value is escaped."""
+    lines = []
+    for check in report.get("checks") or []:
+        if type(check) is dict:
+            shown = _render_report({"checks": [check]}).splitlines()
+            subject = check.get("subject")
+            if type(subject) is str and subject:
+                head = safe(check.get("id"), 64)
+                shown[0] = f"{head} ({safe(subject)})" + shown[0][len(head):]
+            lines += shown
+    remediation = report.get("remediation")
+    if remediation not in (None, "", {}, []):
+        lines += _render_mapping({"remediation": remediation}, 0)
     return "\n".join(lines) + ("\n" if lines else "")
 
 

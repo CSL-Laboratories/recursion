@@ -312,3 +312,166 @@ class ShapeTests(unittest.TestCase):
         answer = json.loads(out.getvalue())
         self.assertEqual(out.getvalue(), json.dumps(answer, sort_keys=True) + "\n")
         self.assertEqual((answer["code"], answer["explained"]), ("ok", "run_unknown"))
+
+
+class TrustAndCapabilityRowsTests(unittest.TestCase):
+    """The refusals plugin_security/capability_diff.py and plugin_security/hybrid_trust.py raise each have an
+    operator row; the wrapper pin cause that arrived with them stays a reasoned exclusion."""
+
+    SOURCES = {
+        "plugin_security/capability_diff.py": ("AMBIGUOUS_RULE", "INVALID_HOST_RING", "INVALID_RULE",
+                                               "INVALID_TIMESTAMP", "MALFORMED_RECORD", "UNKNOWN_CAPABILITY"),
+        "plugin_security/hybrid_trust.py": (
+            "artifact_mismatch", "checkpoint_duplicate_witness", "checkpoint_from_future", "checkpoint_inconsistent",
+            "checkpoint_invalid", "checkpoint_missing", "checkpoint_quorum", "checkpoint_quorum_revoked",
+            "checkpoint_rollback", "checkpoint_signature_invalid", "checkpoint_unknown_witness",
+            "hybrid_backend_refused", "hybrid_envelope_invalid", "hybrid_key_invalid", "hybrid_purpose_unknown",
+            "inclusion_invalid", "manifest_publisher_unknown", "manifest_signature_invalid", "merkle_input_invalid",
+            "revocations_equivocation", "revocations_invalid", "revocations_missing", "revocations_not_fresh",
+            "revocations_rollback", "revocations_shrank", "revocations_signature_invalid", "revoked_artifact",
+            "revoked_publisher", "timestamp_invalid", "trust_clock_invalid", "trust_policy_invalid"),
+    }
+    CLOCK = ("trust_clock_invalid", "revocations_not_fresh", "checkpoint_from_future")
+    CALLER_BUGS = ("hybrid_purpose_unknown", "hybrid_backend_refused", "merkle_input_invalid")
+
+    def _codes(self):
+        return [code for codes in self.SOURCES.values() for code in codes]
+
+    def test_each_code_is_raised_by_its_module_and_has_an_operator_row(self):
+        self.assertEqual(len(set(self._codes())), 37)
+        for rel, codes in self.SOURCES.items():
+            text = (CORE / rel).read_text(encoding="utf-8")
+            for code in codes:
+                with self.subTest(code=code):
+                    self.assertIn(code, SCANNED)
+                    spelled = re.escape(code)
+                    self.assertRegex(text, "(?:Refused|_refuse)\\(\\s*(?:%s|[\"']%s[\"'])" % (spelled, spelled))
+                    self.assertNotIn(code, recovery.EXCLUDED)
+                    self.assertEqual(recovery.CATALOGUE[code][0], recovery.OPERATOR)
+
+    def test_each_row_renders_as_a_refusal_with_its_steps(self):
+        for code in self._codes():
+            with self.subTest(code=code):
+                hint = recovery.lookup(code)
+                text = recovery.render_answer({"code": code, "detail": "candidate.capabilities: a key"})
+                self.assertTrue(text.startswith("Refused: %s\n" % code), text)
+                self.assertIn("  What happened: " + hint["summary"] + "\n", text)
+                self.assertIn("  Detail: candidate.capabilities: a key\n", text)
+                for number, step in enumerate(hint["next_steps"], 1):
+                    self.assertIn("    %d. %s\n" % (number, step), text)
+                self.assertTrue(text.endswith("  For: operator\n"))
+                self.assertTrue(text.isascii())
+
+    def test_explain_answers_each_code(self):
+        import io
+        for code in self._codes():
+            with self.subTest(code=code):
+                out = io.StringIO()
+                self.assertEqual(recovery.explain_command(code, io.StringIO(), out, human=False, environ={}), 0)
+                answer = json.loads(out.getvalue())
+                self.assertEqual((answer["code"], answer["explained"], answer["audience_hint"]),
+                                 ("ok", code, recovery.OPERATOR))
+
+    def test_a_clock_refusal_names_the_clock_check(self):
+        for code in self.CLOCK:
+            with self.subTest(code=code):
+                self.assertIn("timedatectl status", recovery.lookup(code)["next_steps"])
+
+    def test_a_caller_bug_asks_for_a_report_with_the_doctor_output(self):
+        for code in self.CALLER_BUGS:
+            with self.subTest(code=code):
+                steps = recovery.lookup(code)["next_steps"]
+                self.assertEqual(steps[0], "recursiond --human doctor")
+                self.assertIn("doctor output", steps[-1])
+
+    def test_the_host_ring_row_names_only_the_rings_a_plugin_may_hold(self):
+        _, summary, steps = recovery.CATALOGUE["INVALID_HOST_RING"]
+        self.assertIn("S0", summary)
+        self.assertIn("S1, S2 or S3", " ".join(steps))
+        self.assertNotIn("S0", " ".join(steps))
+
+    def test_a_missing_wrapper_launcher_stays_a_wrapper_pin_cause(self):
+        text = (CORE / "subscription_routes" / "wrapper_pin.py").read_text(encoding="utf-8")
+        self.assertIn('WrapperPinRefused("wrapper_launcher_missing"', text)
+        self.assertIn("wrapper_launcher_missing", SCANNED)
+        self.assertEqual(recovery.EXCLUDED["wrapper_launcher_missing"], "wrapper_pin_cause")
+        self.assertNotIn("wrapper_launcher_missing", recovery.CATALOGUE)
+
+
+class DoctorSubjectAndRemediationTests(unittest.TestCase):
+    """A doctor report rendered for a person names each check's subject and shows a requested remediation."""
+
+    CHECKS = [{"id": "adapter.telemetry", "subject": "claude", "state": "warn", "detail": "posture default_enabled"},
+              {"id": "adapter.telemetry", "subject": "codex", "state": "warn", "detail": "posture partial; analytics"},
+              {"id": "adapter.telemetry", "subject": "gemini", "state": "ok", "detail": "posture hardened"},
+              {"id": "platform.linux", "subject": None, "state": "ok", "detail": "linux"},
+              {"id": "systemd.user", "subject": "", "state": "ok", "detail": "running"},
+              {"id": "engine.binary", "state": "ok", "detail": "found"}]
+    LINES = ["adapter.telemetry (claude): warn  posture default_enabled",
+             "adapter.telemetry (codex): warn  posture partial; analytics",
+             "adapter.telemetry (gemini): ok  posture hardened",
+             "platform.linux: ok  linux",
+             "systemd.user: ok  running",
+             "engine.binary: ok  found"]
+
+    def test_each_adapter_telemetry_check_names_its_subject(self):
+        self.assertEqual(recovery.render_answer({"checks": self.CHECKS}).splitlines(), self.LINES)
+        line = json.dumps({"checks": self.CHECKS}, sort_keys=True) + "\n"
+        self.assertEqual(recovery.render_output(line).splitlines(), self.LINES)
+
+    def test_a_subject_is_escaped_and_cannot_drive_the_terminal(self):
+        hostile = "\x1b[2J\x07" + chr(0x202E) + "codex\r\n"
+        text = recovery.render_answer({"checks": [dict(self.CHECKS[0], subject=hostile)]})
+        self.assertEqual(text, "adapter.telemetry (\\u001b[2J\\u0007\\u202ecodex\\r\\n): warn  posture "
+                               "default_enabled\n")
+        self.assertTrue(text.isascii())
+        for raw in ("\x1b", "\x07", "\r"):
+            self.assertNotIn(raw, text)
+
+    def test_a_check_without_a_usable_subject_keeps_its_line(self):
+        absent = {key: value for key, value in self.CHECKS[3].items() if key != "subject"}
+        self.assertEqual(recovery.render_answer({"checks": [absent]}), "platform.linux: ok  linux\n")
+        for subject in (None, "", 7, ["codex"], {"name": "codex"}):
+            with self.subTest(subject=subject):
+                check = dict(self.CHECKS[3], subject=subject)
+                self.assertEqual(recovery.render_answer({"checks": [check]}), "platform.linux: ok  linux\n")
+
+    def test_a_requested_remediation_follows_the_checks_whole_and_escaped(self):
+        snippet = "".join("export ADAPTER_SWITCH_%02d=0  # one more client-side report off\n" % n for n in range(12))
+        hostile = "\x1b]0;title\x07" + chr(0x202E)
+        remediation = {"note": "Recursion changes no adapter config." + hostile,
+                       "adapters": [{"adapter": "codex", "status": "partial", "snippet": snippet,
+                                     "note": "n" + hostile},
+                                    {"adapter": "claude", "status": "default_enabled", "snippet": "x = 1\n",
+                                     "note": "m"}],
+                       "\x1bkey": "v"}
+        self.assertGreater(len(snippet), recovery._DETAIL_MAX)
+        text = recovery.render_answer({"checks": self.CHECKS[:2], "remediation": remediation})
+        lines = text.splitlines()
+        self.assertEqual(lines[:3], self.LINES[:2] + ["remediation:"])
+        self.assertIn("      snippet: " + recovery.safe(snippet, None) + "\n", text)
+        self.assertIn("      snippet: x = 1\\n\n", text)
+        self.assertIn("  note: " + recovery.safe(remediation["note"], None) + "\n", text)
+        self.assertIn("      note: n" + recovery.safe(hostile, None) + "\n", text)
+        self.assertIn("  \\u001bkey: v\n", text)
+        self.assertIn("    - adapter: codex\n", text)
+        self.assertIn("    - adapter: claude\n", text)
+        self.assertEqual(text.count("\\n"), snippet.count("\n") + 1)
+        self.assertTrue(text.isascii())
+        for raw in ("\x1b", "\x07"):
+            self.assertNotIn(raw, text)
+        line = json.dumps({"checks": self.CHECKS[:2], "remediation": remediation}, sort_keys=True) + "\n"
+        self.assertEqual(recovery.render_output(line), text)
+
+    def test_an_absent_or_empty_remediation_adds_nothing(self):
+        plain = recovery.render_answer({"checks": self.CHECKS})
+        self.assertEqual(plain.splitlines(), self.LINES)
+        for empty in (None, "", {}, []):
+            with self.subTest(remediation=empty):
+                self.assertEqual(recovery.render_answer({"checks": self.CHECKS, "remediation": empty}), plain)
+
+    def test_a_remediation_with_nothing_to_copy_still_shows_its_note(self):
+        text = recovery.render_answer({"checks": self.CHECKS[:1], "remediation": {"note": "copy nothing",
+                                                                                 "adapters": []}})
+        self.assertEqual(text.splitlines(), self.LINES[:1] + ["remediation:", "  adapters: []",
+                                                              "  note: copy nothing"])

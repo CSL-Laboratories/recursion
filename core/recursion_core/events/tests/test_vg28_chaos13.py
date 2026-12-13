@@ -480,6 +480,13 @@ class DenyTests(unittest.TestCase):
         with mock.patch.object(os, "name", "posix"):
             self.assertEqual(deny._strip_nt_streams("/h/a:b"), "/h/a:b")
 
+    def test_nt_stream_suffixes_are_read_off_parts_split_by_either_separator(self) -> None:
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "sep", "\\"), \
+                mock.patch.object(os, "altsep", "/"):
+            self.assertEqual(deny._strip_nt_streams("\\h\\.claude::$INDEX_ALLOCATION\\x"), "\\h\\.claude\\x")
+            self.assertEqual(deny._strip_nt_streams("/h/.claude::$INDEX_ALLOCATION/x"), "/h/.claude/x")
+            self.assertEqual(deny._strip_nt_streams("\\h/.codex:s\\auth.json::$DATA"), "\\h/.codex\\auth.json")
+
     def test_a_stream_of_an_absent_denied_file_is_denied_on_nt(self) -> None:
         with mock.patch.object(os, "name", "nt"):
             for tail in (".claude/.credentials.json::$DATA", ".claude/.credentials.json:$DATA",

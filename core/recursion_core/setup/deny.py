@@ -27,6 +27,7 @@ This module reads names, resolved names and file identities. It opens nothing.
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 # Both stand in setup.signin_stores, which imports nothing; daemon.engine_user and subscription_routes.policy
@@ -109,7 +110,9 @@ def _strip_nt_streams(text: str) -> str:
     drive, tail = os.path.splitdrive(text)
     if ":" not in tail:
         return text
-    return drive + os.sep.join(part.split(":", 1)[0] for part in tail.split(os.sep))
+    # Either separator ends a part (C:/h/x is C:\h\x on NT), and each separator is kept as written.
+    pieces = re.split("([" + re.escape(os.sep + (os.altsep or "")) + "])", tail)
+    return drive + "".join(piece if index % 2 else piece.split(":", 1)[0] for index, piece in enumerate(pieces))
 
 
 def _spellings(text: str) -> tuple[tuple[str, ...], str]:

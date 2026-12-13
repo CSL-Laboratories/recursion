@@ -764,5 +764,213 @@ class RunnerContractTests(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout), [])
 
 
+class RunServiceWatchTests(unittest.TestCase):
+    """A7.4's watch on the host lane samples the independent recursion-run-*.service units A6 starts outside the
+    daemon's cgroup, with their helpers, as well as the daemon's own tree; a run unit that ends never stops it."""
+
+    DAEMON_GROUP = "/user.slice/app.slice/recursion-daemon.service"
+    APP = "/user.slice/app.slice/"
+
+    @staticmethod
+    def _harness(top, lane="disposable_host"):
+        harness = M.CleanroomHarness(os.path.join(top, "out"), None, sys.executable, lane, "progress", False, "off",
+                                     None)
+        harness.step = lambda name, **kw: None
+        harness.platform = "linux"
+        return harness
+
+    def _host(self, harness, units, show, groups, calls=None):
+        """Host-lane systemctl and cgroup stand-ins: ``units`` is the list-units text (or an exception to raise),
+        ``show`` the run units' show text, ``groups`` each run cgroup's pids (or an exception to raise)."""
+        def systemctl(*argv):
+            if calls is not None:
+                calls.append(argv)
+            if argv[0] == "show" and argv[-1] == "recursion-daemon.service":
+                return f"ControlGroup={self.DAEMON_GROUP}\nMainPID=100"
+            if argv[0] == "list-units":
+                if isinstance(units, BaseException):
+                    raise units
+                return units
+            if argv[0] == "show":
+                return show
+            return ""
+
+        def cgroup_pids(group):
+            value = groups.get(group)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+
+        harness.systemctl = systemctl
+        harness.cgroup_pids = cgroup_pids
+
+    @staticmethod
+    def _tree(pid):
+        return {100: [100, 101], 200: [200, 201], 300: [300, 301]}.get(pid, [pid])
+
+    def test_run_service_pids_and_helpers_are_in_the_monitored_set(self):
+        units = ("recursion-run-r0.service loaded active running stand-in run\n"
+                 "recursion-run-r1.service loaded active running stand-in run")
+        show = (f"ControlGroup={self.APP}recursion-run-r0.service\nMainPID=200\n\n"
+                f"ControlGroup={self.APP}recursion-run-r1.service\nMainPID=300")
+        groups = {self.APP + "recursion-run-r0.service": [200, 201, 202],
+                  self.APP + "recursion-run-r1.service": [300, 303]}
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top)
+            try:
+                calls = []
+                self._host(harness, units, show, groups, calls)
+                with mock.patch.object(M, "descendants", self._tree):
+                    self.assertEqual(harness.daemon_pids(), [100, 101])
+                    self.assertEqual(harness.run_service_pids(), [200, 201, 202, 300, 301, 303])
+                    watched = harness.monitored_pids()
+                self.assertEqual(watched, [100, 101, 200, 201, 202, 300, 301, 303])
+                for pid in (200, 201, 202, 300, 301, 303):
+                    self.assertIn(pid, watched)
+                shows = [argv for argv in calls if argv[0] == "show" and argv[-1] != "recursion-daemon.service"]
+                self.assertEqual(shows[-1][-2:], ("recursion-run-r0.service", "recursion-run-r1.service"))
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+
+    def test_sandbox_lane_asks_systemd_for_no_run_units(self):
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top, "sandbox")
+            try:
+                calls = []
+                self._host(harness, "recursion-run-r0.service loaded active running x", "MainPID=200", {}, calls)
+                self.assertEqual(harness.run_service_pids(), [])
+                self.assertEqual(calls, [])
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+
+    def test_ended_and_vanishing_run_units_never_break_the_read(self):
+        units = ("recursion-run-gone.service loaded inactive dead stand-in run\n"
+                 "recursion-run-mid.service loaded active running stand-in run\n"
+                 "recursion-run-r0.service loaded active running stand-in run")
+        show = ("ControlGroup=\nMainPID=0\n\n"
+                f"ControlGroup={self.APP}recursion-run-mid.service\nMainPID=0\n\n"
+                f"ControlGroup={self.APP}recursion-run-r0.service\nMainPID=200")
+        groups = {self.APP + "recursion-run-mid.service": FileNotFoundError("cgroup.procs"),
+                  self.APP + "recursion-run-r0.service": None}
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top)
+            try:
+                self._host(harness, units, show, groups)
+                with mock.patch.object(M, "descendants", self._tree):
+                    self.assertEqual(harness.run_service_pids(), [200, 201])
+                    self.assertEqual(harness.monitored_pids(), [100, 101, 200, 201])
+                for failure in (subprocess.TimeoutExpired(["systemctl"], 120), FileNotFoundError("systemctl")):
+                    with self.subTest(failure=type(failure).__name__):
+                        self._host(harness, failure, show, groups)
+                        with mock.patch.object(M, "descendants", self._tree):
+                            self.assertEqual(harness.run_service_pids(), [])
+                            self.assertEqual(harness.monitored_pids(), [100, 101])
+                self._host(harness, "", "", {})
+                self.assertEqual(harness.run_service_pids(), [])
+                gone = mock.Mock(side_effect=ProcessLookupError("exited"))
+                self._host(harness, "recursion-run-r0.service loaded active running x", "MainPID=200", {})
+                with mock.patch.object(M, "descendants", gone):
+                    self.assertEqual(harness.run_service_pids(), [])
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+
+    def _watch(self, top, run_peer, flaky=False):
+        """Run the real net_watch sampler over fake /proc tables, then A7.4. The daemon child (101) holds a
+        loopback socket; the run service's helper (201), outside the daemon's cgroup, connects to ``run_peer``.
+        With ``flaky``, polls cycle through a failing run unit list, a run unit already gone, and a cgroup that
+        vanishes mid-read."""
+        import time
+        harness = self._harness(top)
+        polls = [0]
+        group = self.APP + "recursion-run-r0.service"
+        units = "recursion-run-r0.service loaded active running stand-in run"
+
+        def systemctl(*argv):
+            if argv[0] == "show" and argv[-1] == "recursion-daemon.service":
+                polls[0] += 1
+                return f"ControlGroup={self.DAEMON_GROUP}\nMainPID=100"
+            if argv[0] == "list-units":
+                if flaky and polls[0] % 3 == 1:
+                    raise subprocess.TimeoutExpired(["systemctl"], 120)
+                return units
+            if argv[0] == "show":
+                if flaky and polls[0] % 3 == 2:
+                    return "ControlGroup=\nMainPID=0"
+                return f"ControlGroup={group}\nMainPID=200"
+            return ""
+
+        def cgroup_pids(name):
+            if flaky and polls[0] % 3 == 0:
+                raise FileNotFoundError(name)
+            return [200, 201] if name == group else None
+
+        fds = {101: {"3": "socket:[500]"}, 201: {"4": "socket:[700]", "5": "pipe:[9]"}}
+        tcp = {101: "\n".join([HEADER, row(hex4("127.0.0.1") + ":D431", hex4("127.0.0.1") + ":1F40", "500")]),
+               201: "\n".join([HEADER, row(hex4("10.0.0.5") + ":D432", hex4(run_peer) + ":01BB", "700")])}
+
+        class FakeOs:
+            def __getattr__(self, name):
+                return getattr(os, name)
+
+            @staticmethod
+            def listdir(path):
+                pid = int(str(path).split("/")[2])
+                if pid not in fds:
+                    raise FileNotFoundError(path)
+                return list(fds[pid])
+
+            @staticmethod
+            def readlink(path):
+                parts = str(path).split("/")
+                return fds[int(parts[2])][parts[4]]
+
+        class FakePath:
+            def __init__(self, path):
+                self.path = str(path)
+
+            def read_text(self, *a, **kw):
+                parts = self.path.split("/")
+                pid, table = int(parts[2]), parts[4]
+                if pid not in fds:
+                    raise FileNotFoundError(self.path)
+                return tcp[pid] if table == "tcp" else HEADER
+
+        harness.systemctl = systemctl
+        harness.cgroup_pids = cgroup_pids
+        harness.ran_daemon = True
+        try:
+            with mock.patch.object(M, "descendants", self._tree), mock.patch.object(M, "os", FakeOs()), \
+                    mock.patch.object(M, "Path", FakePath):
+                harness.net_watch()
+                deadline = time.monotonic() + 30
+                while polls[0] < 7 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                harness.watching = False
+                harness.watcher.join(timeout=30)
+            self.assertFalse(harness.watcher.is_alive())
+            self.assertGreaterEqual(polls[0], 7)
+            harness.a7_4()
+        finally:
+            harness.watching = False
+            shutil.rmtree(harness.root, ignore_errors=True)
+        return harness
+
+    def test_a7_4_fails_on_an_outside_peer_of_a_run_service_helper(self):
+        for flaky in (False, True):
+            with self.subTest(flaky=flaky), tempfile.TemporaryDirectory() as top:
+                harness = self._watch(top, "192.0.2.9", flaky=flaky)
+                self.assertEqual(harness.peers, {("tcp", "192.0.2.9", 443)})
+                self.assertEqual((harness.results["A7.4"]["verdict"], harness.results["A7.4"]["code"]),
+                                 ("FAIL", "outside_peer"))
+
+    def test_a7_4_passes_when_run_service_sockets_stay_on_loopback(self):
+        for flaky in (False, True):
+            with self.subTest(flaky=flaky), tempfile.TemporaryDirectory() as top:
+                harness = self._watch(top, "127.0.0.1", flaky=flaky)
+                self.assertEqual(harness.peers, set())
+                self.assertEqual((harness.results["A7.4"]["verdict"], harness.results["A7.4"]["code"]),
+                                 ("PASS", "ok"))
+
+
 if __name__ == "__main__":
     unittest.main()

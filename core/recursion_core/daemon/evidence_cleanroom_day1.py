@@ -835,6 +835,44 @@ class CleanroomHarness(e2e.Harness):
         main = self.unit_props("recursion-daemon.service").get("MainPID", "0")
         return descendants(int(main)) if main.isdigit() and int(main) else []
 
+    def run_service_pids(self):
+        """Every pid of the independent ``recursion-run-*.service`` units on the host lane: each unit's cgroup
+        members and the tree below its MainPID. A6 starts engines in these units outside the daemon's cgroup, so
+        ``daemon_pids`` never reaches them or their helpers. A unit that ends while it is read gives what is still
+        there; a systemctl, cgroup or /proc read that goes wrong gives no pids for that read and never ends the
+        watch that asks."""
+        if self.lane != "disposable_host":
+            return []
+        import re
+        try:
+            listed = self.systemctl("list-units", "--all", "--plain", "--no-legend", "recursion-run-*.service")
+            units = sorted({found.group(0) for found in
+                            re.finditer(r"recursion-run-[a-zA-Z0-9_-]{1,64}[.]service", listed or "")})
+            if not units:
+                return []
+            shown = self.systemctl("show", "--property=ControlGroup,MainPID", "--", *units)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+        pids = set()
+        for block in (shown or "").split("\n\n"):
+            props = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            group, main = props.get("ControlGroup", "").strip(), props.get("MainPID", "0").strip()
+            if group:
+                try:
+                    pids.update(self.cgroup_pids(group) or ())
+                except (OSError, ValueError):
+                    pass
+            if main.isdigit() and int(main):
+                try:
+                    pids.update(descendants(int(main)))
+                except (OSError, ValueError):
+                    pass
+        return sorted(pids)
+
+    def monitored_pids(self):
+        """What A7.4's watch samples: the daemon's process tree and, on the host lane, every run service's."""
+        return sorted(set(self.daemon_pids()) | set(self.run_service_pids()))
+
     def wait_socket(self, child=None, seconds=None):
         deadline = time.monotonic() + (seconds or BUDGET_MS["socket"] / 1000)
         while time.monotonic() < deadline:
@@ -1325,7 +1363,7 @@ class CleanroomHarness(e2e.Harness):
 
         def sample():
             while self.watching:
-                for pid in self.daemon_pids():
+                for pid in self.monitored_pids():
                     try:
                         inodes = {link[8:-1] for link in (os.readlink(f"/proc/{pid}/fd/{fd}")
                                                           for fd in os.listdir(f"/proc/{pid}/fd"))

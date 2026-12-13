@@ -18,6 +18,7 @@ from .layout import (
     Roots,
     check_dirs,
     check_private_dir,
+    check_state_root,
     ensure_dir,
     file_untrusted,
     held_regular,
@@ -28,7 +29,7 @@ from .layout import (
     unlink_regular,
     write_exclusive,
 )
-from .unit import MARKER, STATE_HOME, render_unit
+from .unit import MARKER, render_unit
 
 # Until the release name is cleared, the label is the command name. One token: a slash or a
 # ".." would leave ``~/Library/LaunchAgents``.
@@ -121,7 +122,7 @@ def install_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     paths = owned_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
-    folder = os.path.join(paths.home, *STATE_HOME.split("/"))
+    folder = paths.state_home  # the folder owned_paths prepares the stores in, chosen or the default
     logs = os.path.join(paths.home, *_LOG_PARTS)
     blob = render_plist(exec_args, checked, state_home=folder, log_dir=logs)
     plist = _agent_plist(paths.home, checked)
@@ -143,10 +144,11 @@ def install_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
                     "plist_untrusted",
                     f"{why}; `recursiond upgrade` writes it again, ours and 0644",
                 )
-        check_private_dir(paths.home, paths.homes)
+        check_state_root(paths)  # a chosen place: before anything is made
+        check_private_dir(paths.state_root, paths.homes)
         made = ensure_stores(paths)
-        homes = ensure_dir(paths.home, paths.homes, mode=_DIR_MODE)
-        check_private_dir(paths.home, paths.homes, required=True)
+        homes = ensure_dir(paths.state_root, paths.homes, mode=_DIR_MODE)
+        check_private_dir(paths.state_root, paths.homes, required=True)
         logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
         if present:
             still_holds(plist, read)
@@ -170,7 +172,7 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
     paths = owned_paths(roots)
     checked = _check_label(label)
     user = _check_uid(uid)
-    folder = os.path.join(paths.home, *STATE_HOME.split("/"))
+    folder = paths.state_home  # the folder owned_paths prepares the stores in, chosen or the default
     logs = os.path.join(paths.home, *_LOG_PARTS)
     blob = render_plist(exec_args, checked, state_home=folder, log_dir=logs)
     plist = _agent_plist(paths.home, checked)
@@ -189,10 +191,11 @@ def upgrade_agent(roots: Roots, exec_args: tuple[str, ...], uid: int, label: str
                 f"`recursiond upgrade` writes puts it in {folder}",
             )
         current = data == blob and not file_untrusted(plist, info)
-        check_private_dir(paths.home, paths.homes)
+        check_state_root(paths)  # a chosen place: before anything is made
+        check_private_dir(paths.state_root, paths.homes)
         made = ensure_stores(paths)
-        homes = ensure_dir(paths.home, paths.homes, mode=_DIR_MODE)
-        check_private_dir(paths.home, paths.homes, required=True)
+        homes = ensure_dir(paths.state_root, paths.homes, mode=_DIR_MODE)
+        check_private_dir(paths.state_root, paths.homes, required=True)
         logged = ensure_dir(paths.home, logs, mode=_DIR_MODE)
         if current:
             still_holds(plist, read)

@@ -32,6 +32,7 @@ from recursion_core.daemon_install.launchd import (
     uninstall_agent,
     upgrade_agent,
 )
+from recursion_core.daemon_install.layout import state_folder
 
 PY = "/opt/recursion/venv/bin/python3.14t"
 PY_NEXT = "/opt/recursion/venv-2/bin/python3.14t"
@@ -407,6 +408,41 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(caught.exception.kind, "label_invalid")
         self.assertFalse(os.path.isdir(os.path.join(self.home, "Library")))
         self.assertEqual(_read(self.runs), b"rows-v1")
+
+    def _install_with_a_chosen_state_home(self, chosen: str) -> None:
+        roots = Roots(home=self.roots.home, state_home=chosen)
+        paths = owned_paths(roots)
+        self.assertTrue(paths.chosen)
+        plan = install_agent(roots, EXEC, UID, LABEL)
+        self.assertTrue(plan.changed)
+        blob = _read(self.plist)
+        self.assertEqual(blob, render_plist(EXEC, LABEL, state_home=paths.state_home, log_dir=self.logs))
+        named = plistlib.loads(blob)["EnvironmentVariables"]["XDG_STATE_HOME"]
+        self.assertEqual(named, paths.state_home)
+        # The daemon derives its state folder from that value: it must be the folder the stores were made in.
+        self.assertEqual(state_folder(self.home, named), paths.state)
+        self.assertEqual([path for _, path, _ in plan.stores], [paths.breaker_store, paths.revocation_store])
+        for path in (paths.breaker_store, paths.revocation_store):
+            self.assertTrue(os.path.isfile(path))
+        self.assertEqual(stat.S_IMODE(os.lstat(paths.homes).st_mode), 0o700)
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "plugin-security")))
+        self.assertFalse(install_agent(roots, EXEC, UID, LABEL).changed)
+        self.assertTrue(upgrade_agent(roots, EXEC_NEXT, UID, LABEL).changed)
+        self.assertEqual(plistlib.loads(_read(self.plist))["EnvironmentVariables"]["XDG_STATE_HOME"], paths.state_home)
+        self.assertFalse(upgrade_agent(roots, EXEC_NEXT, UID, LABEL).changed)
+        # Upgrading without the chosen place would point the daemon away from its stores: refused, the plist kept.
+        before = _read(self.plist)
+        with self.assertRaises(InstallRefused) as caught:
+            upgrade_agent(self.roots, EXEC_NEXT, UID, LABEL)
+        self.assertEqual(caught.exception.kind, "plist_state_elsewhere")
+        self.assertEqual(_read(self.plist), before)
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "plugin-security")))
+
+    def test_a_chosen_state_home_under_the_home_is_the_one_the_plist_names(self) -> None:
+        self._install_with_a_chosen_state_home(os.path.join(self.home, "custom-state"))
+
+    def test_a_chosen_state_home_outside_the_home_is_the_one_the_plist_names(self) -> None:
+        self._install_with_a_chosen_state_home(os.path.join(self._tmp.name, "outside-state"))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.path.exists("/usr/bin/plutil"), "plutil and launchctl are macOS tools")

@@ -17,10 +17,12 @@ import stat
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 
 import recursion_core.setup.adapter_posture as posture
+import recursion_core.setup.deny as deny
 
 _SECRET_VALUES = ("sk-secret-do-not-leak", "tok-secret-do-not-leak", "ant-secret-do-not-leak",
                   "oai-secret-do-not-leak", "hdr-secret-do-not-leak", "otlp.secret.example.invalid")
@@ -100,6 +102,65 @@ def _which(*present):
     def which(command):
         return os.path.join(folder, "bin", command) if command in present else None
     return which
+
+
+def _lstat_showing_a_link(link, target):
+    """An ``os.lstat`` that answers for ``link`` with ``target``'s fields and a symlink's mode.
+
+    Every other path gets this host's own answer. The answer for ``link`` is a plain namespace, not
+    ``os.stat_result(...)``: that constructor looks its own C module up in ``sys.modules`` (``posix``, or
+    ``nt`` on Windows) and does not check what it gets. The simulated-Windows run sets ``posix`` there to
+    None on a POSIX host, so building one in that child ends it with SIGSEGV (CPython 3.12) or a
+    SystemError (3.14).
+    """
+
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kwargs):
+        info = real_lstat(target if os.fspath(path) == link else path, *args, **kwargs)
+        if os.fspath(path) != link:
+            return info
+        fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+        fields["st_mode"] = stat.S_IFLNK | 0o777
+        return types.SimpleNamespace(**fields)
+    return lstat
+
+
+def _readlink_showing_a_link(link, target):
+    """An ``os.readlink`` that answers ``str(target)`` for ``link``: the partner of ``_lstat_showing_a_link``.
+
+    Every other path gets this host's own answer. ``deny.is_denied`` runs ``os.path.realpath`` on the
+    settings path before the posture's own lstat. On a POSIX host that walks each name with ``os.lstat``
+    and, for a name that answers as a link, calls ``os.readlink``. ``link`` is not on disk, so the host's
+    own readlink raises ``FileNotFoundError`` there. CPython 3.12 lets that out of ``realpath``, and the
+    file is then refused as a sign-in path, before the link check is reached.
+    """
+
+    real_readlink = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if os.fspath(path) == link:
+            return str(target)
+        return real_readlink(path, *args, **kwargs)
+    return readlink
+
+
+class _PlatformModuleHidden:
+    """``sys.modules`` as the simulated-Windows run leaves it on a POSIX host: ``posix`` (and ``nt``) map to None."""
+
+    _NAMES = ("nt", "posix")
+
+    def __enter__(self):
+        self._saved = {name: sys.modules[name] for name in self._NAMES if name in sys.modules}
+        for name in self._NAMES:
+            sys.modules[name] = None
+        return self
+
+    def __exit__(self, *_exc):
+        for name in self._NAMES:
+            sys.modules.pop(name, None)
+        sys.modules.update(self._saved)
+        return False
 
 
 def _status(postures, adapter):
@@ -357,21 +418,53 @@ class SecretAndFileGuardTests(_Home):
         target = self.put("outside/settings.json", _GEMINI_HARDENED)
         link = os.path.join(self.home, ".gemini", "settings.json")
         os.makedirs(os.path.dirname(link), 0o700)
-        real_lstat = os.lstat
-
-        def as_link(path, *args, **kwargs):
-            info = real_lstat(target if os.fspath(path) == link else path, *args, **kwargs)
-            if os.fspath(path) != link:
-                return info
-            fields = list(info)
-            fields[0] = stat.S_IFLNK | 0o777
-            return os.stat_result(fields)
-
         reads = _Reads()
-        with mock.patch.object(posture.os, "lstat", as_link):
+        with (mock.patch.object(posture.os, "lstat", _lstat_showing_a_link(link, target)),
+              mock.patch.object(posture.os, "readlink", _readlink_showing_a_link(link, target))):
             found = posture.inspect(self.home, _Environ(), _which(*posture.ADAPTERS), read=reads)
         self.assertEqual(_status(found, "gemini"), "unparseable")
         self.assertEqual(reads.paths, [])
+        detail = next(row for row in posture.rows(found) if row["subject"] == "gemini")["detail"]
+        self.assertIn(posture._REASONS["symlink"], detail)
+
+    def test_the_link_case_runs_with_the_platform_module_hidden_as_simulated_windows_has_it(self):
+        # On a POSIX host child_env/tests/test_simulated_windows.py sets sys.modules["posix"] to None. Here the
+        # same is done on every host (nt as well on Windows), so a stand-in that needs that module, such as
+        # os.stat_result(...), stops this run too and not only the simulated one.
+        target = self.put("outside/settings.json", _GEMINI_HARDENED)
+        link = os.path.join(self.home, ".gemini", "settings.json")
+        os.makedirs(os.path.dirname(link), 0o700)
+        shown = _lstat_showing_a_link(link, target)
+        pointer = _readlink_showing_a_link(link, target)
+        held = [sys.modules.get(name, "absent") for name in ("nt", "posix")]
+        reads = _Reads()
+        with (_PlatformModuleHidden(), mock.patch.object(posture.os, "lstat", shown),
+              mock.patch.object(posture.os, "readlink", pointer)):
+            answer = os.lstat(link)
+            # The step a POSIX realpath takes on each name, run by hand on every host: lstat the name
+            # and, when it answers as a link, read where it points, then lstat that.
+            pointed = os.readlink(link) if stat.S_ISLNK(answer.st_mode) else None
+            pointed_at = os.lstat(pointed)
+            walked = os.path.realpath(link)
+            denied = deny.is_denied(link, self.home)
+            found = posture.inspect(self.home, _Environ(), _which(*posture.ADAPTERS), read=reads)
+        self.assertEqual(held, [sys.modules.get(name, "absent") for name in ("nt", "posix")])
+        self.assertEqual(pointed, str(target))
+        self.assertTrue(stat.S_ISREG(pointed_at.st_mode))
+        self.assertFalse(denied)
+        if os.path.__name__ == "posixpath":
+            # The POSIX realpath, the simulated-Windows run's included, follows the stand-in link.
+            self.assertEqual(walked, os.path.realpath(target))
+        self.assertEqual(_status(found, "gemini"), "unparseable")
+        self.assertEqual(reads.paths, [])
+        detail = next(row for row in posture.rows(found) if row["subject"] == "gemini")["detail"]
+        self.assertIn(posture._REASONS["symlink"], detail)
+        # Only the mode differs from the real answer, so the link check alone refused the file.
+        real = os.lstat(target)
+        self.assertTrue(stat.S_ISLNK(answer.st_mode))
+        self.assertTrue(stat.S_ISREG(real.st_mode))
+        for name in ("st_ino", "st_dev", "st_nlink", "st_uid", "st_gid", "st_size", "st_mtime_ns"):
+            self.assertEqual(getattr(answer, name), getattr(real, name), name)
 
     def test_a_real_symlink_is_not_followed(self):
         target = self.put("outside/settings.json", _GEMINI_HARDENED)

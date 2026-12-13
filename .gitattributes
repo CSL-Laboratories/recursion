@@ -24,3 +24,7 @@ eval/**/*.txtar text eol=lf
 # bytes, so every checkout must write them as committed, with LF, also with core.autocrlf=true.
 tools/public_release.py text eol=lf
 tools/check_public_scope.py text eol=lf
+
+# The UI end-to-end leg's files are pinned ASCII LF by its contract test (and harness_bridge.py serves bytes),
+# so a checkout with core.autocrlf=true writes them as committed.
+desktop/tests/e2e/** text eol=lf

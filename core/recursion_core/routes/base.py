@@ -50,7 +50,13 @@ class RouteAdapter:
             return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
         events: list[dict] = []
         try:
-            return self.drive(process, request, deadline_at, events)
+            result = self.drive(process, request, deadline_at, events)
+            over = output_limit(process)
+            if over is not None:
+                if isinstance(result, dict) and isinstance(result.get("events"), list):
+                    events = result["events"]  # what the drive reported, its usage event included, stays
+                raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
+            return result
         except Deadline:
             process.fence("deadline")  # fenced for this request only; the breaker never hears of it
             return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
@@ -116,6 +122,15 @@ class RouteAdapter:
         if not isinstance(message, dict):
             raise _Protocol("stdout line is not a JSON object")
         return message
+
+
+def output_limit(process: EngineProcess) -> OutputLimit | None:
+    """The OutputLimit a process saw by the time its route has a result, or None. A process with no cap has no
+    ``output_limit`` and answers None."""
+
+    probe = getattr(process, "output_limit", None)
+    over = probe() if callable(probe) else None
+    return over if isinstance(over, OutputLimit) else None
 
 
 class _Protocol(Exception):

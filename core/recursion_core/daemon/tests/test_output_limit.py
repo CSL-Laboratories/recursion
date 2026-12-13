@@ -8,9 +8,11 @@ Run by itself: python3 core/recursion_core/daemon/tests/test_output_limit.py
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +22,10 @@ from recursion_core.daemon import launcher
 from recursion_core.routes import contract as c
 from recursion_core.routes import profile_route
 from recursion_core.routes.base import RouteAdapter
+from recursion_core.routes.claude_code import ClaudeCodeAdapter
+from recursion_core.routes.codex import CodexAdapter
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
+from recursion_core.routes.tests import fakes
 
 LINUX = sys.platform.startswith('linux')
 GROUP = '/user.slice/user-1000.slice/user@1000.service/app.slice/recursion-run-r1.service'
@@ -221,6 +226,54 @@ class TheCap(unittest.TestCase):
                     self.process(cap=cap)
 
 
+    def test_stderr_past_the_cap_just_before_the_exit_is_seen_at_the_exit(self) -> None:
+        proc = self.process(cap=100)
+        self.write('stdout.jsonl', b'{"one":1}\n')
+        with mock.patch.object(launcher, 'STDERR_CHECK_S', 3600.0):      # the next timed look at stderr is not due
+            self.assertEqual('{"one":1}', proc.read_line(5))
+            self.write('stderr.log', b'e' * 101)
+            self.daemon.ended = True
+            proc._liveness_at = 0.0
+            with self.assertRaises(OutputLimit) as limit:
+                proc.read_line(5)
+        self.assertEqual(('stderr', 100, 101), (limit.exception.stream, limit.exception.limit, limit.exception.size))
+        self.assertEqual(['output_limit:stderr'], proc.fenced)
+        self.assertEqual('stderr', self.record()['stream'])
+
+    def test_a_limit_is_still_answered_after_the_last_line_below_the_cap(self) -> None:
+        proc = self.process(cap=100)
+        self.assertIsNone(proc.output_limit())
+        self.write('stdout.jsonl', b'{"one":1}\n')
+        with mock.patch.object(launcher, 'STDERR_CHECK_S', 3600.0):
+            self.assertEqual('{"one":1}', proc.read_line(5))
+            self.write('stderr.log', b'e' * 101)
+            for _ in range(2):
+                limit = proc.output_limit()
+                self.assertEqual(('stderr', 100, 101), (limit.stream, limit.limit, limit.size))
+        self.assertEqual(['output_limit:stderr'], proc.fenced)
+        self.assertEqual(['r1'], self.daemon.stops)                       # fenced once
+        self.assertEqual('stderr', self.record()['stream'])
+
+    def test_a_route_that_takes_its_terminal_line_below_the_cap_answers_the_limit(self) -> None:
+        cases = (('claude_code', ClaudeCodeAdapter, fakes.claude_ok(), fakes.request()),
+                 ('codex', CodexAdapter, fakes.codex_script(), fakes.request(engine='codex', model='gpt-5')))
+        for engine, adapter_class, script, request in cases:
+            with self.subTest(engine=engine):
+                for name in ('stdout.jsonl', 'stderr.log'):
+                    (self.run_dir / name).write_bytes(b'')
+                (self.run_dir / launcher.OUTPUT_LIMIT_FILE).unlink(missing_ok=True)
+                self.daemon = _Daemon()
+                proc = self.process(cap=4096)
+                proc._stdin = os.open(self.tmp / f'{engine}.stdin', os.O_WRONLY | os.O_CREAT, 0o600)
+                self.write('stderr.log', b'e' * 4097)
+                self.write('stdout.jsonl', b''.join(json.dumps(item).encode() + b'\n' for item in script))
+                adapter = adapter_class(lambda argv, **_: proc, time.monotonic, lambda *_: '', {})
+                result = adapter.run(request, time.monotonic() + 30)
+                self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
+                self.assertEqual(['output_limit:stderr'], proc.fenced)
+                self.assertEqual(['r1'], self.daemon.stops)
+
+
 class _Process:
     def __init__(self, error) -> None:
         self.error, self.fenced = error, []
@@ -236,6 +289,17 @@ class _Process:
 
     def close_stdin(self) -> None:
         pass
+
+
+class _Limited(fakes.FakeProcess):
+    """A scripted process whose run passed the cap while its terminal line was still below it."""
+
+    def __init__(self, script, limit) -> None:
+        super().__init__(script)
+        self.limit = limit
+
+    def output_limit(self):
+        return self.limit
 
 
 class _Adapter(RouteAdapter):
@@ -284,6 +348,124 @@ class TheRouteAnswer(unittest.TestCase):
             result = adapter.run(request, 10.0)
         self.assertEqual((c.ENGINE_ERROR, 'output_limit (stdout)'), (result['code'], result['detail']))
         self.assertEqual([], process.fenced)
+
+
+    def test_a_terminal_result_taken_below_the_cap_still_answers_the_limit(self) -> None:
+        cases = (('claude_code', ClaudeCodeAdapter, fakes.claude_ok(), fakes.request()),
+                 ('codex', CodexAdapter, fakes.codex_script(), fakes.request(engine='codex', model='gpt-5')))
+        for engine, adapter_class, script, request in cases:
+            for limit in (None, OutputLimit('stderr', 100, 131)):
+                with self.subTest(engine=engine, limit=limit):
+                    process = _Limited(script, limit)
+                    adapter = adapter_class(lambda argv, **_: process, lambda: 0.0, lambda *_: '', {})
+                    result = adapter.run(request, 10.0)
+                    self.assertEqual([], process.script)                  # the terminal line was taken
+                    if limit is None:
+                        self.assertEqual((None, 'answer'), (result['code'], result['text']))
+                    else:
+                        self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
+                    self.assertEqual([], process.fenced)
+
+    def test_a_profile_route_answers_a_limit_seen_with_its_terminal_line(self) -> None:
+        process = _Limited([], OutputLimit('stderr', 100, 131))
+
+        def driver(proc, request, deadline_at, events):
+            return c.result(request['request_id'], None, text='answer', events=events)
+
+        adapter = profile_route.ProfileRouteAdapter(c.PROFILE_ENGINES[0], lambda *a, **k: process, lambda: 0.0,
+                                                    lambda *_: '', {}, argv=lambda request: ['engine'], driver=driver)
+        request = {'request_id': 'q1', 'route': {'home': None, 'connection': {'kind': 'subscription'}, 'profile': {}}}
+        with mock.patch.object(profile_route, 'guard_then_spawn', return_value=(None, process)):
+            result = adapter.run(request, 10.0)
+        self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
+        self.assertEqual([], process.fenced)
+
+
+class TheUsageUnderTheLimit(unittest.TestCase):
+    """A run that took its terminal result below the cap and is answered with the limit keeps the events its
+    drive reported: for Claude Code the run's one usage event, span session_total, with the figures it read."""
+
+    LIMIT = OutputLimit('stderr', 100, 131)
+
+    def usage(self, result) -> list:
+        return [event for event in result['events']
+                if event['kind'] == 'usage' and 'session_total' in event['data'].get('spans', {})]
+
+    def test_claude_code_keeps_its_one_session_total_usage_event(self) -> None:
+        from recursion_core.routes.claude_code import result_usage_event
+
+        billed = dict(fakes.claude_ok()[-1], usage={'input_tokens': 120, 'output_tokens': 45}, total_cost_usd=0.012)
+        request = fakes.request()
+        conn, model = c.connection_key(request['route']), request['route']['model']
+        for name, script in (('figures', [*fakes.claude_ok()[:-1], billed]), ('no figures', fakes.claude_ok())):
+            expected = result_usage_event(script[-1], conn, model)
+            self.assertEqual(['session_total'], list(expected['data']['spans']))
+            for limit in (None, self.LIMIT):
+                with self.subTest(script=name, limit=limit):
+                    process = _Limited(list(script), limit)
+                    result = ClaudeCodeAdapter(lambda argv, **_: process, lambda: 0.0, lambda *_: '', {}).run(
+                        request, 10.0)
+                    self.assertEqual([], process.script)
+                    self.assertEqual(c.ENGINE_ERROR if limit else None, result['code'])
+                    self.assertEqual([expected], self.usage(result))
+                    self.assertEqual([], process.fenced)
+        figures = result_usage_event(billed, conn, model)
+        self.assertEqual(120, figures['data']['spans']['session_total']['input_tokens']['value'])
+
+    def test_codex_keeps_the_same_events_and_its_one_session_total_usage_event(self) -> None:
+        request = fakes.request(engine='codex', model='gpt-5')
+        answers = {}
+        for limit in (None, self.LIMIT):
+            with self.subTest(limit=limit):
+                process = _Limited(fakes.codex_script(), limit)
+                result = CodexAdapter(lambda argv, **_: process, lambda: 0.0, lambda *_: '', {}).run(request, 10.0)
+                self.assertEqual(c.ENGINE_ERROR if limit else None, result['code'])
+                self.assertEqual(1, len(self.usage(result)))
+                answers[limit is None] = result['events']
+        self.assertEqual(answers[True], answers[False])
+
+    def test_a_profile_route_keeps_the_events_its_driver_returned(self) -> None:
+        note = c.event('note', 'driver', {'n': 1})
+        for limit in (None, self.LIMIT):
+            with self.subTest(limit=limit):
+                process = _Limited([], limit)
+
+                def driver(proc, request, deadline_at, events):
+                    return c.result(request['request_id'], None, text='answer', events=[*events, note])
+
+                adapter = profile_route.ProfileRouteAdapter(
+                    c.PROFILE_ENGINES[0], lambda *a, **k: process, lambda: 0.0, lambda *_: '', {},
+                    argv=lambda request: ['engine'], driver=driver)
+                request = {'request_id': 'q1',
+                           'route': {'home': None, 'connection': {'kind': 'subscription'}, 'profile': {}}}
+                with mock.patch.object(profile_route, 'guard_then_spawn', return_value=(None, process)):
+                    result = adapter.run(request, 10.0)
+                self.assertEqual(c.ENGINE_ERROR if limit else None, result['code'])
+                self.assertEqual([note], result['events'])
+                self.assertEqual([], process.fenced)
+
+    def test_a_drive_that_returns_no_event_list_still_answers_the_limit(self) -> None:
+        for returned in (None, {'events': 'not a list'}, {}):
+            with self.subTest(returned=returned):
+                process = _Limited([], self.LIMIT)
+
+                class Quiet(RouteAdapter):
+                    engine = 'claude_code'
+
+                    def argv(self, request):
+                        return ['engine']
+
+                    def env(self, request):
+                        return {}
+
+                    def drive(self, process, request, deadline_at, events):
+                        events.append(c.event('note', 'drive', {}))
+                        return returned
+
+                adapter = Quiet(lambda argv, **_: process, lambda: 0.0, lambda *_: '', {})
+                result = adapter.run({'request_id': 'q1'}, 10.0)
+                self.assertEqual((c.ENGINE_ERROR, 'output_limit (stderr)'), (result['code'], result['detail']))
+                self.assertEqual([c.event('note', 'drive', {})], result['events'])
 
 
 if __name__ == '__main__':

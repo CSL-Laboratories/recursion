@@ -671,7 +671,7 @@ class UnitEngineProcess:
                 raise OutputLimit(self._over[0], self._cap, self._over[1])
             ended = self._ended()  # read liveness first, so output written before the exit is not missed
             chunk = os.read(self._out, 65536 if self._cap is None else min(65536, self._cap - self._read_total))
-            self._check_limits()
+            self._check_limits(force=ended and not chunk)  # at the exit, stderr is looked at now, not when due
             if chunk:
                 self._buffer += chunk
                 self._read_total += len(chunk)
@@ -689,7 +689,7 @@ class UnitEngineProcess:
                 raise ReadTimeout()
             time.sleep(min(self._poll_s, left))
 
-    def _check_limits(self):
+    def _check_limits(self, force=False):
         """D47: one fstat of stdout per read, and of stderr once each STDERR_CHECK_S; past the cap, ``_limit`` at once,
         even while this reader is still behind the cap, so the disk is bounded by when it is seen, not by delivery."""
         if self._cap is None or self._over is not None:
@@ -700,7 +700,7 @@ class UnitEngineProcess:
             return
         if self._err is not None:
             now = time.monotonic()
-            if self._err_checked is None or now - self._err_checked >= STDERR_CHECK_S:
+            if force or self._err_checked is None or now - self._err_checked >= STDERR_CHECK_S:
                 self._err_checked = now
                 size = os.fstat(self._err).st_size
                 if size > self._cap:
@@ -716,6 +716,14 @@ class UnitEngineProcess:
             record_output_limit(self._run_dir, {'stream': stream, 'limit_bytes': self._cap, 'size_at_detect': size,
                                                 'detected_at': time.time(), 'frozen': frozen})
         self.fence('output_limit:' + stream)
+
+    def output_limit(self):
+        """The OutputLimit of this run once a stream passed the cap, else None. Both streams are looked at first,
+        stderr without the STDERR_CHECK_S wait: a route that took its terminal line below the cap answers the limit,
+        not that line, as read_line would have raised it on the next call."""
+        if self._out is not None:
+            self._check_limits(force=True)
+        return None if self._over is None else OutputLimit(self._over[0], self._cap, self._over[1])
 
     def fence(self, reason):
         """End the run's whole tree: durable Stop intent, then the #916 stop of the unit's cgroup."""

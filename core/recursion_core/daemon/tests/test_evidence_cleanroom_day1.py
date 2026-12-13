@@ -371,6 +371,196 @@ class RunnerContractTests(unittest.TestCase):
                 finally:
                     shutil.rmtree(harness.root, ignore_errors=True)
 
+    def test_a4_unknown_checks_send_what_the_approval_gate_takes(self):
+        from recursion_core.approvals import model
+        hexdigits = set("0123456789abcdef")
+        self.assertEqual((len(M.UNKNOWN_DIGEST), set(M.UNKNOWN_DIGEST) <= hexdigits), (64, True))
+        sent, gate_answers = [], []
+
+        def ctl(*argv, **kw):
+            sent.append(argv)
+            if argv[:2] == ("approval", "open"):
+                method = "approval.open"
+                params = {"command_id": "cli-" + "0" * 32, "approval_id": argv[2], "surface": "cli"}
+            elif argv[:2] == ("approval", "answer"):
+                method = "approval.answer"
+                params = {"command_id": "cli-" + "0" * 32, "approval_id": argv[2], "surface": "cli",
+                          "expected_revision": int(argv[argv.index("--revision") + 1]),
+                          "digest": argv[argv.index("--digest") + 1], "answer": argv[3]}
+            else:
+                return SimpleNamespace(returncode=0, stdout=json.dumps({"approvals": [], "code": "ok"}), stderr="",
+                                       ms=1)
+            # the daemon's gate: params_refusal() first, then the lookup of an approval that does not exist
+            refusal = model.params_refusal(method, params)
+            gate_answers.append((method, refusal, params))
+            answer = refusal or {"code": "approval_unknown", "approval_id": params["approval_id"]}
+            return SimpleNamespace(returncode=1, stdout="", stderr=json.dumps(answer, sort_keys=True) + "\n", ms=1)
+
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top, "disposable_host")
+            try:
+                harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+                harness.ctl = ctl
+                harness.stage_a4()
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+        self.assertEqual(harness.results["A4.2"]["verdict"], "PASS", harness.results["A4.2"])
+        self.assertEqual(harness.results["A4.3"]["verdict"], "PASS", harness.results["A4.3"])
+        answered = [argv for argv in sent if argv[:2] == ("approval", "answer")]
+        self.assertEqual(len(answered), 1)
+        digest = answered[0][answered[0].index("--digest") + 1]
+        self.assertEqual((len(digest), set(digest) <= hexdigits), (64, True), digest)
+        self.assertEqual([(method, refusal) for method, refusal, _ in gate_answers],
+                         [("approval.open", None), ("approval.answer", None)])
+        params = gate_answers[1][2]
+        # a one-character digest stops at the gate (request_invalid, detail digest): approval_unknown never comes
+        self.assertEqual(model.params_refusal("approval.answer", dict(params, digest="0")),
+                         {"code": "request_invalid", "detail": "digest"})
+
+    def _a6_run(self, top, start=None, stream=True, stop=None, wait_for=None):
+        """A6 against a stub control CLI. ``start(n, rc, answer)`` may change the n-th start's answer; ``stop(rid,
+        k, rc, answer)`` the k-th Stop of a run's, or raise. Returns (results, events, stopped, error): ``events``
+        is the timeline of check records, Stop calls and tear-down steps, ``stopped`` the runs a Stop stopped."""
+        harness = self._harness(top, "disposable_host")
+        harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+        harness.engine = Path(top) / "claude"
+        events, stopped, stops_of, count = [], [], {}, [0]
+        harness.step = lambda name, **kw: events.append((name, kw.get("run_id"), kw.get("error")))
+
+        def group(rid):
+            return f"/user.slice/recursion-run-{rid}.service"
+
+        def ctl(*argv, **kw):
+            verb = argv[0]
+            if verb == "start":
+                n = count[0]
+                count[0] += 1
+                rid = f"r{n}"
+                rc, out = 0, {"code": "started", "run": {"run_id": rid, "state": "running", "cgroup": group(rid)}}
+                if start is not None:
+                    rc, out = start(n, rc, out)
+            elif verb == "stop":
+                rid = argv[1]
+                stops_of[rid] = stops_of.get(rid, 0) + 1
+                events.append(("stop", rid, None))
+                rc, out = 0, {"code": "stopped", "run_id": rid, "state": "stopped", "repeat": rid in stopped}
+                if stop is not None:
+                    rc, out = stop(rid, stops_of[rid], rc, out)
+                if rc == 0 and out.get("code") == "stopped" and rid not in stopped:
+                    stopped.append(rid)
+            elif verb == "status":
+                rid = argv[1]
+                run = {"run_id": rid, "state": "stopped" if rid in stopped else "running",
+                       "output": {"bytes": 9 if stream else 0}}
+                if rid in stopped:
+                    run["stop_attestation"] = {"proof": "removed", "cgroup": group(rid)}
+                rc, out = 0, {"code": "ok", "run": run}
+            else:
+                rc, out = 0, {"code": "ok"}
+            return SimpleNamespace(returncode=rc, stdout=json.dumps(out), ms=1)
+
+        harness.ctl = ctl
+        harness.unit_props = lambda unit: {}
+        harness.helper_pid = lambda rid: None
+        harness.wait_for = wait_for or (lambda pred, seconds: pred())
+        harness.cgroup_pids = lambda cgroup: []
+        harness.cleanup_view = lambda *a: {}
+        harness.is_clean = lambda view: True
+        harness.systemctl = lambda *a: ""
+        error = None
+        try:
+            with mock.patch.object(M.os, "listdir", return_value=[]):
+                harness.a6()
+        except Exception as exc:  # noqa: BLE001 - the caller judges what ended A6
+            error = exc
+        finally:
+            shutil.rmtree(harness.root, ignore_errors=True)
+        results = {k: (v["verdict"], v["code"]) for k, v in harness.results.items()}
+        return results, events, stopped, error
+
+    def test_a6_stops_the_started_runs_when_a_later_start_fails(self):
+        def refused(n, rc, out):
+            return (1, {"code": "launch_refused"}) if n == 1 else (rc, out)
+
+        def not_running(n, rc, out):
+            return (rc, dict(out, run=dict(out["run"], state="starting"))) if n == 1 else (rc, out)
+
+        for name, start, started in (("refused", refused, ["r0"]), ("not_running", not_running, ["r0", "r1"])):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as top:
+                results, events, stopped, error = self._a6_run(top, start=start)
+                self.assertIsNone(error)
+                self.assertEqual(results, {"A6.1": ("FAIL", "start_failed")})
+                self.assertEqual([rid for kind, rid, _ in events if kind == "a6_tear_down"], started)
+                self.assertEqual([rid for kind, rid, _ in events if kind == "stop"], started)
+                self.assertEqual(stopped, started)
+
+    def test_a6_stops_every_started_run_when_streaming_or_a_stop_check_fails(self):
+        every = ["r0", "r1", "r2", "r3"]
+        def unconfirmed(rid, k, rc, out):
+            return (3, {"code": "stop_unconfirmed"}) if (rid, k) == ("r1", 1) else (rc, out)
+
+        def pending(rid, k, rc, out):
+            return (0, {"code": "stop_pending"}) if (rid, k) == ("r2", 1) else (rc, out)
+
+        cases = (("not_streaming", {"stream": False}, {"A6.1": ("PASS", "ok"), "A6.2": ("FAIL", "not_streaming")}),
+                 ("stop_not_confirmed", {"stop": unconfirmed},
+                  {"A6.1": ("PASS", "ok"), "A6.2": ("PASS", "ok"), "A6.3": ("FAIL", "stop_not_confirmed")}),
+                 ("attestation_wrong", {"stop": pending},
+                  {"A6.1": ("PASS", "ok"), "A6.2": ("PASS", "ok"), "A6.3": ("FAIL", "attestation_wrong")}))
+        for name, kwargs, want in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as top:
+                results, events, stopped, error = self._a6_run(top, **kwargs)
+                self.assertIsNone(error)
+                self.assertEqual(results, want)
+                self.assertEqual([rid for kind, rid, _ in events if kind == "a6_tear_down"], every)
+                self.assertEqual(sorted(stopped), every)
+                last_check = max(i for i, (kind, _, _) in enumerate(events) if kind.startswith("check "))
+                first_tear_down = min(i for i, (kind, _, _) in enumerate(events) if kind == "a6_tear_down")
+                self.assertLess(last_check, first_tear_down)
+
+    def test_a6_tear_down_goes_on_past_a_failing_stop_and_keeps_the_first_error(self):
+        every = ["r0", "r1", "r2", "r3"]
+
+        def flaky(rid, k, rc, out):
+            if rid == "r0":
+                raise RuntimeError("socket gone")
+            return (1, {"code": "unavailable"}) if rid == "r1" else (rc, out)
+
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, error = self._a6_run(top, stream=False, stop=flaky)
+        self.assertIsNone(error)
+        self.assertEqual(results, {"A6.1": ("PASS", "ok"), "A6.2": ("FAIL", "not_streaming")})
+        self.assertEqual([rid for kind, rid, _ in events if kind == "stop"], every)
+        torn = [(rid, err) for kind, rid, err in events if kind == "a6_tear_down"]
+        self.assertEqual([rid for rid, _ in torn], every)
+        self.assertEqual(torn[0][1], "RuntimeError: socket gone")
+        self.assertEqual(stopped, ["r2", "r3"])
+
+        def primary(pred, seconds):
+            raise ValueError("primary")
+
+        def down(rid, k, rc, out):
+            raise OSError("control socket down")
+
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, error = self._a6_run(top, stop=down, wait_for=primary)
+        self.assertIsInstance(error, ValueError)
+        self.assertEqual(str(error), "primary")
+        self.assertEqual(results, {"A6.1": ("PASS", "ok")})
+        self.assertEqual([rid for kind, rid, _ in events if kind == "a6_tear_down"], every)
+        self.assertEqual(stopped, [])
+
+    def test_a6_green_tears_down_only_after_every_check(self):
+        every = ["r0", "r1", "r2", "r3"]
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, error = self._a6_run(top)
+        self.assertIsNone(error)
+        self.assertEqual(results, {f"A6.{i}": ("PASS", "ok") for i in range(1, 7)})
+        self.assertEqual(stopped, every)
+        kinds = [kind for kind, _, _ in events]
+        self.assertLess(kinds.index("check A6.6"), kinds.index("a6_tear_down"))
+        self.assertEqual([rid for kind, rid, _ in events if kind == "a6_tear_down"], every)
+
     def test_neither_the_wheel_nor_the_sdist_ships_it(self):
         build = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["build-backend"]
         self.assertTrue(any(fnmatch.fnmatch("recursion_core/daemon/evidence_cleanroom_day1.py", p)

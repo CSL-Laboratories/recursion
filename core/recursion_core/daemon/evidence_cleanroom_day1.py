@@ -97,6 +97,9 @@ SECRET_PREFIXES = ("PYTHON", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK", "GH_",
                    "OPENAI_", "XAI_")
 SECRET_SUFFIXES = ("_API_KEY", "_TOKEN")
 UNSERVED = ("unsupported", "not_implemented", "method_unknown")
+# A4.3's digest: approvals/model.py params_refusal() holds a digest to [0-9a-f]{64} before the handler looks
+# the approval up, so a shorter one is refused request_invalid (detail digest) and never reaches approval_unknown.
+UNKNOWN_DIGEST = "0" * 64
 ALT_SCREEN_ON, ALT_SCREEN_OFF = b"\x1b[?1049h", b"\x1b[?25h\x1b[?1049l"
 
 RECEIPT_SCHEMA_TEXT = r'''{
@@ -971,7 +974,7 @@ class CleanroomHarness(e2e.Harness):
         self.guarded(("A4.2",), lambda: self.a4_unknown("A4.2", ("open", "apr-cleanroom-unknown"),
                                                         "approval_open_untyped"))
         self.guarded(("A4.3",), lambda: self.a4_unknown("A4.3", ("answer", "apr-cleanroom-unknown", "deny",
-                                                                 "--revision", "1", "--digest", "0"),
+                                                                 "--revision", "1", "--digest", UNKNOWN_DIGEST),
                                                         "approval_answer_untyped"))
         self.guarded(("A4.4",), self.a4_4)
         self.guarded(("A4.5",), self.a4_5)
@@ -1163,6 +1166,32 @@ class CleanroomHarness(e2e.Harness):
         self.guarded(("A6.1", "A6.2", "A6.3", "A6.4", "A6.5", "A6.6"), self.a6)
 
     def a6(self):
+        """A6.1 to A6.6 on four stand-in runs. Every run a start answered with a run id is stopped again on the
+        way out, however A6 ends (``stop_started``)."""
+        started = []
+        try:
+            self.a6_checks(started)
+        finally:
+            self.stop_started(started)
+
+    def stop_started(self, run_ids):
+        """Stop each run in ``run_ids``, in start order. The daemon leaves independent run services alive when it
+        stops, so a run A6 left running (a later start, the streaming wait or a Stop check failed or raised) would
+        outlive the acceptance run with its engine and helper. Best effort per run: a stop that fails or raises
+        does not skip the runs after it, records no verdict, and never replaces the error that ended A6. A repeat
+        Stop of a stopped run is a no-op (A6.4), so a run A6 already stopped is only asked again."""
+        for run_id in run_ids:
+            try:
+                done = self.ctl("stop", run_id, timeout=60)
+                self.step("a6_tear_down", run_id=run_id, rc=done.returncode)
+            except Exception as exc:  # noqa: BLE001 - one run's failed stop never skips the next run's
+                try:
+                    self.step("a6_tear_down", run_id=run_id, error=f"{type(exc).__name__}: {exc}"[:400])
+                except Exception:  # noqa: BLE001 - the tear-down never masks what ended A6
+                    pass
+
+    def a6_checks(self, started):
+        """The A6 checks; ``started`` gains each run id a start answers with, before any check of that run."""
         installed = _load("recursion_cleanroom_installed", HERE / "evidence_installed.py")
         tag = installed.new_run_tag()
         runs = []
@@ -1170,6 +1199,9 @@ class CleanroomHarness(e2e.Harness):
             done = self.ctl("start", "--tenant", TENANT, "--engine", "claude_code", "--prompt",
                             "stream until stopped fast=1", "--client-key", f"cleanroom-{tag}-{n}")
             run = (answer_of(done.stdout) or {}).get("run") or {}
+            run_id = run.get("run_id") if isinstance(run, dict) else None
+            if isinstance(run_id, str) and run_id and run_id not in started:
+                started.append(run_id)
             if done.returncode != 0 or (answer_of(done.stdout) or {}).get("code") != "started" or \
                     run.get("state") != "running":
                 return self.failed("A6.1", "start_failed", done.ms)

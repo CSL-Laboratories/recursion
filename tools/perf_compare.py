@@ -10,6 +10,7 @@ that CI should fail; callers warn instead.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Any
 
 SCHEMA = "recursion-perf-bench/1"
@@ -86,8 +87,10 @@ def compare_reports(
         delta_s = head_s - base_s
         delta_pct = (ratio - 1.0) * 100.0
         # Both gates are strict: equal to 10% or equal to the floor is not over it.
-        over_ratio = ratio > ratio_limit
-        over_floor = delta_s > absolute_floor_s
+        base_time = Fraction(str(base_s))
+        head_time = Fraction(str(head_s))
+        over_ratio = head_time > base_time * Fraction(str(ratio_limit))
+        over_floor = head_time - base_time > Fraction(str(absolute_floor_s))
         if over_ratio and over_floor:
             status = "regression"
         elif over_ratio:

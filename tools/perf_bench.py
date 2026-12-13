@@ -15,7 +15,9 @@ import argparse
 import gc
 import json
 import socket
+import statistics
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -281,8 +283,7 @@ def _warmup(fn, warmup_s: float) -> None:
 
 
 def _positive_median(samples: list[float]) -> float:
-    ordered = sorted(samples)
-    median = ordered[len(ordered) // 2]
+    median = statistics.median(samples)
     if median <= 0:
         raise BenchError("median sample was not positive")
     return median
@@ -300,18 +301,29 @@ def _calibrate_iterations(fn, round_s: float) -> int:
     return max(1, min(20000, int(round_s / per_call)))
 
 
+_gc_lock = threading.Lock()
+_active_timers = 0
+_restore_gc = False
+
+
 def _timed_call(fn, iterations: int) -> float:
-    """Time ``iterations`` calls of ``fn``; re-enables GC afterward only if the caller had it on."""
-    was_enabled = gc.isenabled()
-    gc.disable()
+    """Keep GC suspended until the last overlapping timer exits."""
+    global _active_timers, _restore_gc
+    with _gc_lock:
+        if not _active_timers:
+            _restore_gc = gc.isenabled()
+        gc.disable()
+        _active_timers += 1
     try:
         start = time.perf_counter()
         for _index in range(iterations):
             fn()
         elapsed = time.perf_counter() - start
     finally:
-        if was_enabled:
-            gc.enable()
+        with _gc_lock:
+            _active_timers -= 1
+            if not _active_timers and _restore_gc:
+                gc.enable()
     return elapsed / iterations
 
 
@@ -464,6 +476,8 @@ def run_paired(
             raise
         except Exception as exc:  # noqa: BLE001
             raise BenchError(f"{name} failed during timing: {exc}") from exc
+        if time.perf_counter() - started > deadline_s:
+            raise BenchError(f"paired benchmark exceeded {deadline_s:.0f}s")
         base_rows.append({"name": name, "unit": "s/op", **base_sample})
         head_rows.append({"name": name, "unit": "s/op", **head_sample})
     return _report(baseline_root, base_rows), _report(candidate_root, head_rows)
@@ -504,8 +518,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--round-ms", type=float, default=DEFAULT_ROUND_MS)
     parser.add_argument("--warmup-ms", type=float, default=DEFAULT_WARMUP_MS)
     args = parser.parse_args(argv)
-    if args.round_ms <= 0 or args.warmup_ms < 0:
-        raise SystemExit("round-ms must be positive and warmup-ms must be >= 0")
+    if not (0 < args.round_ms < float("inf") and 0 <= args.warmup_ms < float("inf")):
+        raise SystemExit("Times must be finite, with round-ms > 0 and warmup-ms >= 0")
     try:
         report = run_suite(
             args.root,

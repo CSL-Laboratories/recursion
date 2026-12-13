@@ -889,6 +889,8 @@ def _no_proxy_entries(value: str) -> list[str]:
     comma has an empty first entry, which counts (``,a%b`` is entry 2).
     """
 
+    if type(value) is str and "://" not in value:
+        return _SEPARATORS.split(value.strip().lower())
     low, spans = _no_proxy_spans(value)
     return [_SCHEME_PREFIX.sub("", low[start:end]) for start, end in spans]
 
@@ -1084,6 +1086,13 @@ def _star_match(pattern: str, text: str) -> bool:
     kept so that every input gives the result it gave before.
     """
 
+    if type(pattern) is str and type(text) is str and "\n" not in pattern and "\n" not in text:
+        left, star, right = pattern.partition("*")
+        if not star:
+            return pattern == text
+        if "*" not in right:
+            return len(text) >= len(left) + len(right) and text.startswith(left) and text.endswith(right)
+        return _star_match_line(pattern, text)
     lines, texts = pattern.split("\n"), text.split("\n")
     return len(lines) == len(texts) and all(map(_star_match_line, lines, texts))
 
@@ -1247,6 +1256,9 @@ def _no_proxy_ip(entry: str):
     (``1.2.3.4:80/8`` is ``1.0.0.0/8``; ``1.2.3.4:x/8``, ``1.2.3.4:0/8`` and ``1.2.3.4:65536/8`` are no block).
     """
 
+    # IPv4 has at least three dots and IPv6 has a colon.
+    if type(entry) is str and ":" not in entry and entry.count(".") < 3:
+        return None
     if "%" in entry or entry.count("/") > 1:
         return None
     text, slash, prefix = entry.rpartition("/")

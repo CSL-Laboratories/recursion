@@ -113,6 +113,9 @@ def _model(engine: str, value: object) -> str:
     """Optional model id: printable, no spaces, at most 128 characters. ``""`` when absent."""
     if value is None:
         return ""
+    if type(value) is str and 0 < len(value) <= _MODEL_MAX:
+        if value.isascii() and value.isprintable() and " " not in value:
+            return value
     if not isinstance(value, str) or not value or len(value) > _MODEL_MAX or \
             any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
         raise OwnLoopRouteRefused(engine, "model_malformed")

@@ -22,6 +22,7 @@ from recursion_core.gui.surface_ir import (
     check_tool_args, contrast_ratio, escape_text, guard_text, loads_document, render_desktop,
     render_plain, stamp_index, validate_url,
 )
+from recursion_core.shown_address import shown_address
 
 DIGEST = "ab" * 32
 HUMAN = "human-1"
@@ -1631,6 +1632,34 @@ class ExpectedReuseTests(unittest.TestCase):
             with self.subTest(value=value):
                 reply = authority().emit(sample(), value, run_id="run-1", human=HUMAN)
                 self.assertEqual((reply["status"], reply["reason"]), ("DEGRADED_TO_PROSE", "LOW_REUSE"))
+
+
+class CitationPlainSourceTests(unittest.TestCase):
+    STAMPS = "published 2026-11-30T08:00:00Z retrieved 2026-12-01T09:30:00.5+01:00"
+
+    def source_line(self, url):
+        doc = sample()
+        widget(doc, "cite")["url"] = url
+        lines = [line for line in render_plain(doc).splitlines() if line.startswith("source: ")]
+        self.assertEqual(len(lines), 1)
+        return lines[0]
+
+    def test_a_plain_https_source_reads_as_given(self):
+        for url in ("https://venue.example.org/hours", "https://example.org/", "https://example.org"):
+            with self.subTest(url=url):
+                self.assertEqual(self.source_line(url), "source: " + url + " " + self.STAMPS)
+
+    def test_the_source_is_the_shown_form_of_the_address(self):
+        secret = "s3cr" + "et42"
+        for url in ("https://venue.example.org/hours?line=" + secret,
+                    "https://venue.example.org/~" + secret + "/hours"):
+            with self.subTest(url=url):
+                line = self.source_line(url)
+                shown = shown_address(url, schemes=("https",), plain_path=True)
+                self.assertEqual(line, "source: " + shown + " " + self.STAMPS)
+                self.assertNotIn(secret, line)
+                self.assertTrue(line.isascii())
+        self.assertIn("<query not shown>", self.source_line("https://venue.example.org/hours?line=" + secret))
 
 
 if __name__ == "__main__":

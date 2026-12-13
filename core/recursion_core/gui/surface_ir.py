@@ -55,6 +55,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 
+from ..shown_address import shown_address
+
 __all__ = [
     "AdmissionError", "ActionBinding", "SurfaceAuthority", "VetoLedger",
     "admit_document", "loads_document", "canonical_bytes", "document_digest",
@@ -663,7 +665,10 @@ def render_plain(doc, leaves=None, *, ascii_only=True) -> str:
         elif w["type"] == "CitationCard":
             out.append(f"claim: {_reading(w['claim'], ascii_only=ascii_only)}")
             out.append(f"source status (widget claim): {w['badge']}")
-            out.append(f"source: {w['url']} published {w['published_at']} retrieved {w['retrieved_at']}")
+            # The address is put into words through shown_address (CSL-238): an admitted plain https
+            # address reads as given; a query or a path of another kind reads as its set words.
+            source = shown_address(w["url"], schemes=("https",), plain_path=True)
+            out.append(f"source: {source} published {w['published_at']} retrieved {w['retrieved_at']}")
             out.append(f"quote: {_reading(w['quote'], ascii_only=ascii_only)}")
         elif w["type"] == "MediaPreviewCard":
             out.append(f"{w['media_kind']} {w['artifact_id']} {w['width_px']}x{w['height_px']} "

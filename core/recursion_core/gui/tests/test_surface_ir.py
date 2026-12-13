@@ -945,6 +945,8 @@ class ContentionTests(unittest.TestCase):
         self.gil_off_when_asked()
         auth = authority()
         sid = emitted(auth)
+        paths = ["/leaves/" + leaf for leaf in auth.read(sid)["leaves"]]
+        self.assertTrue(paths)
         start = threading.Barrier(self.THREADS)
         results = []
 
@@ -969,7 +971,15 @@ class ContentionTests(unittest.TestCase):
             t.join(60)
         self.assertEqual(len(results), self.THREADS * self.ROUNDS)
         statuses = {reply["status"] for _, _, reply in results}
-        self.assertLessEqual(statuses, {"OK", "CONFLICT", "UNCHANGED"})
+        # A writer more than HISTORY_MAX edits behind the head is asked to reread, with the whole state.
+        self.assertLessEqual(statuses, {"OK", "CONFLICT", "UNCHANGED", "RESYNC_REQUIRED"})
+        for _, seen, reply in results:
+            if reply["status"] == "RESYNC_REQUIRED":
+                self.assertGreater(reply["state_rev"], seen + ir.HISTORY_MAX)
+                self.assertEqual([d["path"] for d in reply["conflict"]], paths)
+                self.assertEqual(max(d["rev"] for d in reply["conflict"]), reply["state_rev"])
+                self.assertTrue(all(d["op"] == "replace" and d["data_class"] == "TOOL_DATA_ONLY"
+                                    for d in reply["conflict"]))
         oks = [r for r in results if r[2]["status"] == "OK"]
         self.assertEqual(auth.read(sid)["state_rev"], 1 + len(oks))
         for who, seen, reply in oks:
@@ -1411,7 +1421,7 @@ class StopRaceTests(unittest.TestCase):
     ROUNDS = 20
     AGENTS = 8
     ALLOWED = {("operate", "OK"), ("operate", "CONFLICT"), ("operate", "UNCHANGED"), ("operate", "STOPPED"),
-               ("emit", "OK"), ("emit", "STOPPED")}
+               ("operate", "RESYNC_REQUIRED"), ("emit", "OK"), ("emit", "STOPPED")}
 
     def test_agent_operate_and_emit_race_stop(self):
         if sys._xoptions.get("gil") == "0" and hasattr(sys, "_is_gil_enabled"):
@@ -1431,6 +1441,7 @@ class StopRaceTests(unittest.TestCase):
     def race(self, number):
         auth = authority(max_surfaces=1_000_000)
         sid = emitted(auth)
+        paths = ["/leaves/" + leaf for leaf in auth.read(sid)["leaves"]]
         # Read without the lock only right after stop(): from then on no agent write may change it.
         surface = auth._surfaces[sid]
         start = threading.Barrier(self.AGENTS + 1)
@@ -1447,6 +1458,8 @@ class StopRaceTests(unittest.TestCase):
                     else:
                         rev = auth.read(sid)["state_rev"]
                         kind, reply = "operate", auth.operate(sid, rev, "set_party", 1 + (index + n) % 9)
+                    if reply["status"] == "RESYNC_REQUIRED" and [d["path"] for d in reply["conflict"]] != paths:
+                        errors.append("partial reread state: " + repr(reply))
                     with lock:
                         statuses.add((kind, reply["status"]))
                         if reply["status"] == "OK":

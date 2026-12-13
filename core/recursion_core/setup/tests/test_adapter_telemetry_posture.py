@@ -679,5 +679,114 @@ class RemediationTests(unittest.TestCase):
             self.assertEqual(posture.remediation(bad)["adapters"], [])
 
 
+class GeminiCommentTests(_Home):
+    """Gemini CLI reads its settings.json through strip-json-comments; Claude Code's stays strict JSON."""
+
+    _COMMENTED = (
+        "// usage statistics and telemetry are both off\n"
+        "{\n"
+        "  /* the nested layout */\n"
+        "  \"privacy\": {\"usageStatisticsEnabled\": false}, // inline\n"
+        "  \"telemetry\": /* inline block */ {\"enabled\": false}\n"
+        "}\n"
+    )
+
+    def gemini(self, data, environ=None):
+        self.put(".gemini/settings.json", data)
+        return self.inspect(environ)
+
+    def test_line_and_block_comments_are_read_as_gemini_reads_them(self):
+        found = self.gemini(self._COMMENTED)
+        self.assertEqual(_status(found, "gemini"), "hardened")
+        self.assertIn("usageStatisticsEnabled=off", _signals(found, "gemini"))
+        self.assertIn("telemetry.enabled=off", _signals(found, "gemini"))
+        for data in (_GEMINI_HARDENED + " // the last line has no line end",
+                     _GEMINI_HARDENED + " /**/ /***/ /* a * b / c */ /*/ */",
+                     '{"privacy": {"usageStatisticsEnabled": false}, "telemetry": {"enabled": false}'
+                     ' // , "telemetry": {"enabled": true}\n}',
+                     '{/* "privacy": {"usageStatisticsEnabled": true}, */'
+                     ' "privacy": {"usageStatisticsEnabled": false}}'):
+            with self.subTest(data=data[-40:]):
+                self.assertEqual(_status(self.gemini(data), "gemini"), "hardened")
+
+    def test_crlf_and_a_lone_cr_end_a_line_comment(self):
+        self.assertEqual(_status(self.gemini(self._COMMENTED.replace("\n", "\r\n")), "gemini"), "hardened")
+        self.assertEqual(_status(self.gemini(self._COMMENTED.replace("\n", "\r")), "gemini"), "hardened")
+        # The text after the CR is read again: telemetry on with usage statistics off is partial.
+        data = '{"privacy": {"usageStatisticsEnabled": false} // x\r, "telemetry": {"enabled": true}}'
+        self.assertEqual(_status(self.gemini(data), "gemini"), "partial")
+        self.assertEqual(_status(self.gemini(data.replace("\r", "\r\n")), "gemini"), "partial")
+
+    def test_comment_markers_inside_strings_are_kept(self):
+        rest = '"privacy": {"usageStatisticsEnabled": false}, "telemetry": {"enabled": false}}'
+        for data in ('{"proxy": "http://example.invalid/*x*/", "note": "a // b /* c", ' + rest,
+                     '{"note": "say \\"//\\" and \\"/*\\"", ' + rest,
+                     '{"note": "\\\\", ' + rest + ' // tail',
+                     '{"note": "\\\\\\"// \\\\", ' + rest,
+                     '{"// not a comment": "/* nor this */", ' + rest):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(_status(self.gemini(data), "gemini"), "hardened")
+        self.assertEqual(posture._strip_comments('{"a": "//", "b": "/*", "c": "\\"//"}'),
+                         '{"a": "//", "b": "/*", "c": "\\"//"}')
+
+    def test_an_unterminated_block_comment_is_unparseable_and_shows_no_byte(self):
+        for data in (_GEMINI_HARDENED + " /* tail",
+                     '{"privacy": {"usageStatisticsEnabled": false} /* , "telemetry": {"enabled": true}}',
+                     _GEMINI_HARDENED + " /* " + _CANARY,
+                     _GEMINI_HARDENED + " /*/",
+                     '{"note": "/* in a string */"} /'):
+            with self.subTest(data=data[-30:]):
+                found = self.gemini(data)
+                self.assertEqual(_status(found, "gemini"), "unparseable")
+                self.assertNotIn(_CANARY, json.dumps(posture.rows(found)))
+                row = next(row for row in posture.rows(found) if row["subject"] == "gemini")
+                self.assertIn("could not be parsed", row["detail"])
+        with self.assertRaises(ValueError):
+            posture._strip_comments('{} /* ' + "x" * 1000)
+
+    def test_repeated_keys_stay_refused_across_comments(self):
+        for data in ('{"privacy": {"usageStatisticsEnabled": false}, /* c */'
+                     ' "privacy": {"usageStatisticsEnabled": true}}',
+                     '// c\n{"telemetry": {"enabled": false}, // c\n"telemetry": {"enabled": false}}',
+                     '{"privacy": {"usageStatisticsEnabled": false, /* c */ "usageStatisticsEnabled": false}}'):
+            with self.subTest(data=data[:40]):
+                self.assertEqual(_status(self.gemini(data), "gemini"), "unparseable")
+
+    def test_wrong_types_and_the_size_cap_still_apply(self):
+        self.assertEqual(_status(self.gemini('/* c */ {"telemetry": {"enabled": "false"}}'), "gemini"),
+                         "unparseable")
+        self.assertEqual(_status(self.gemini('// c\n[]'), "gemini"), "unparseable")
+        self.put(".gemini/settings.json", "// " + "a" * (posture.MAX_CONFIG_BYTES + 1) + "\n{}")
+        reads = _Reads()
+        found = posture.inspect(self.home, _Environ(), _which(*posture.ADAPTERS), read=reads)
+        self.assertEqual(_status(found, "gemini"), "unparseable")
+        self.assertEqual(reads.paths, [])
+
+    def test_claude_settings_stay_strict_json(self):
+        strict = '{"env": {"DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1"}}'
+        self.put(".claude/settings.json", strict)
+        self.assertEqual(_status(self.inspect(), "claude"), "hardened")
+        for data in ("// c\n" + strict, "/* c */ " + strict, strict + " // c", strict + " /* c */",
+                     strict.replace("{\"DISABLE", "{/* c */\"DISABLE")):
+            with self.subTest(data=data[:20]):
+                self.put(".claude/settings.json", data)
+                found = self.inspect()
+                self.assertEqual(_status(found, "claude"), "unparseable")
+                row = next(row for row in posture.rows(found) if row["subject"] == "claude")
+                self.assertIn("could not be parsed", row["detail"])
+
+    def test_the_comment_scan_keeps_comment_free_json_and_handles_long_runs(self):
+        for text in ("{}", _GEMINI_HARDENED, json.dumps({"a": ["/", "*", "\\", "\""], "b": "x/y*z"}),
+                     '{"a": "\\u002f\\u002f"}'):
+            self.assertEqual(posture._strip_comments(text), text)
+        size = posture.MAX_CONFIG_BYTES
+        self.assertEqual(posture._strip_comments("/*" + "/" * size + "*/{}"), " {}")
+        self.assertEqual(posture._strip_comments("//" * size + "\n{}"), " \n{}")
+        quoted = '"' + '\\"' * size + '"'
+        self.assertEqual(posture._strip_comments(quoted), quoted)
+        with self.assertRaises(ValueError):
+            posture._strip_comments("/*" * size)
+
+
 if __name__ == "__main__":
     unittest.main()

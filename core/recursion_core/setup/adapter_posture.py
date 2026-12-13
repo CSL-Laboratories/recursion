@@ -13,8 +13,10 @@ What is read, and nothing else:
 * one documented settings file per CLI, through ``open_guard.read_regular_file`` (one
   link, the caller's own file, no group or world write, real path inside its root, no
   symlink followed, a no-follow open), capped at ``MAX_CONFIG_BYTES``. Only the known
-  telemetry keys are looked at. A sign-in path (``deny.py``) is never opened: OpenCode's
-  config folder is one, so OpenCode is reported from its environment switches alone;
+  telemetry keys are looked at. Gemini's file may carry ``//`` and ``/* */`` comments, as
+  Gemini's own loader allows; Claude Code's stays strict JSON. A sign-in path (``deny.py``)
+  is never opened: OpenCode's config folder is one, so OpenCode is reported from its
+  environment switches alone;
 * whether the command is on ``PATH`` (the ``which`` callable). No CLI is run, no socket
   is made and nothing is written. A config this report cannot read or parse is
   ``unparseable``; its bytes and the parser's message never reach the report.
@@ -221,12 +223,54 @@ def _load(path: str, root: str, home: str, read, kind: str):
         raise _Unreadable("oversized")
     try:
         text = data.decode("utf-8")
-        parsed = tomllib.loads(text) if kind == "toml" else json.loads(text, object_pairs_hook=_no_repeats)
+        if kind == "toml":
+            parsed = tomllib.loads(text)
+        else:
+            text = _strip_comments(text) if kind == "jsonc" else text
+            parsed = json.loads(text, object_pairs_hook=_no_repeats)
     except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         raise _Unreadable("malformed") from None
     if type(parsed) is not dict:
         raise _Unreadable("malformed")
     return parsed
+
+
+def _strip_comments(text: str) -> str:
+    """``text`` with each ``//`` and ``/* */`` comment outside a string turned into one space.
+
+    This is how Gemini CLI reads its settings (``strip-json-comments`` before ``JSON.parse``):
+    a line comment runs up to the next CR or LF, which is kept, and a double-quoted string is
+    kept as it is, a backslash and the character after it included. A block comment with no
+    end raises ``ValueError``, as the file is then refused by Gemini too. One pass, no regex.
+    """
+
+    parts = []
+    size = len(text)
+    start = index = 0
+    while index < size:
+        char = text[index]
+        if char == '"':
+            index += 1
+            while index < size and text[index] != '"':
+                index += 2 if text[index] == "\\" else 1
+            index += 1
+        elif char == "/" and text[index + 1:index + 2] in ("/", "*"):
+            parts.append(text[start:index])
+            parts.append(" ")
+            if text[index + 1] == "/":
+                index += 2
+                while index < size and text[index] not in "\r\n":
+                    index += 1
+            else:
+                end = text.find("*/", index + 2)
+                if end < 0:
+                    raise ValueError("unterminated comment")
+                index = end + 2
+            start = index
+        else:
+            index += 1
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def _no_repeats(pairs) -> dict:
@@ -360,7 +404,7 @@ def _claude(home, env, which, read):
 def _gemini(home, env, which, read):
     path = os.path.join(home, ".gemini", "settings.json")
     installed = _on_path(which, "gemini")
-    parsed = _load(path, home, home, read, "json")
+    parsed = _load(path, home, home, read, "jsonc")
     if parsed is None and not installed:
         return _posture("gemini", "not_detected", [], None)
     config = parsed or {}

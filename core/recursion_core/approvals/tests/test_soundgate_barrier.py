@@ -7,7 +7,11 @@ marker until the sink takes it; that a sink may call ``snapshot`` and ``request_
 and, with sixteen threads (free-threaded where the runtime is), that the sequence only grows, that nothing is
 allowed after the stop and that every allowed effect has its record. Also held: a hold release that does not take
 effect is named by an override; one release is in flight at a time; a sink that reads through the barrier is
-denied and never fed its own call; and a policy refuses an unhashable setting as a setting.
+denied and never fed its own call; and a policy refuses an unhashable setting as a setting. Also held: a
+retirement wakes and denies every effect and release still waiting on the sink, never lets one of them run,
+names each in an override the sink still takes, and leaves nothing queued behind the audit thread's end marker:
+a decision or a stop asked for afterwards is answered at once with no pending record or marker, and a second
+retirement adds nothing, held over twenty rounds of racing effects, stops, releases and retirements.
 """
 
 from __future__ import annotations
@@ -597,6 +601,245 @@ class PolicyShapeTests(_Base):
             policy._by_principal[P.REMOTE] = M.PER_CALL
         self.assertIs(policy.mode_for(P.REMOTE), M.SESSION_HOLD)
         self.assertIs(policy.with_mode(P.REMOTE, M.PER_CALL).mode_for(P.REMOTE), M.PER_CALL)
+
+
+class RetirementTests(_Base):
+    """A retirement denies what still waits on the sink, names it, and leaves nothing behind the end marker."""
+
+    @staticmethod
+    def trail(records) -> list:
+        return [(r.seq, r.kind, r.verdict, r.reason, r.refers_to) for r in records]
+
+    def call_in_thread(self, call) -> tuple:
+        out: list = []
+        caller = threading.Thread(target=lambda: out.append(call()))
+        caller.start()
+        return caller, out
+
+    def assert_nothing_stranded(self, barrier) -> None:
+        state = barrier.snapshot()
+        self.assertTrue(state.retired)
+        self.assertEqual((state.pending_audit, state.pending_stop_markers), (0, ()))
+        self.assertTrue(barrier._queue.empty(), "a record was queued behind the end marker")
+        self.assertFalse(barrier._worker.is_alive())
+
+    def test_an_effect_waiting_on_the_sink_when_the_barrier_retires_is_denied(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink, SoundgatePolicy(audit_timeout_s=30.0))
+        caller, out = self.call_in_thread(lambda: barrier.evaluate(E.PROCESS_EXEC, approved=True))
+        self.assertTrue(sink.entered.wait(10), "the sink was never entered")
+        barrier.retire()
+        sink.release.set()
+        caller.join(5)
+        self.assertFalse(caller.is_alive())
+        barrier._worker.join(10)
+        self.assertEqual(len(out), 1)
+        self.expect(out[0], V.DENY, R.RETIRED)
+        self.assertEqual(self.trail(sink.records), [(1, "decision", V.ALLOW, R.APPROVED, None),
+                                                    (2, "override", V.DENY, R.RETIRED, 1)])
+        self.assertEqual(out[0].seq, 2)
+        self.assert_nothing_stranded(barrier)
+
+    def test_a_sink_that_retires_the_barrier_never_lets_its_effect_run(self) -> None:
+        seen = Recorder()
+        holder: list = []
+
+        def retires_on_the_first_record(record):
+            if record.seq == 1:
+                holder[0].retire()
+            seen(record)
+
+        barrier = self.make(P.PLUGIN, retires_on_the_first_record, SoundgatePolicy(audit_timeout_s=10.0))
+        holder.append(barrier)
+        decision = barrier.evaluate(E.EXTERNAL_SIDE_EFFECT, approved=True)
+        self.expect(decision, V.DENY, R.RETIRED)
+        barrier._worker.join(10)
+        self.assertEqual(self.trail(seen.records), [(1, "decision", V.ALLOW, R.APPROVED, None),
+                                                    (2, "override", V.DENY, R.RETIRED, 1)])
+        self.assertEqual(decision.seq, 2)
+        self.assert_nothing_stranded(barrier)
+
+    def test_retire_wakes_every_caller_and_release_waiting_on_a_hung_sink(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.REMOTE, sink, SoundgatePolicy(audit_timeout_s=30.0))
+        callers = [self.call_in_thread(lambda: barrier.evaluate(E.NETWORK_EGRESS, approved=True)) for _ in range(3)]
+        releaser, released = self.call_in_thread(barrier.release_session_hold)
+        deadline = time.monotonic() + 10
+        while barrier.snapshot().pending_audit < 4 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        began = time.perf_counter()
+        barrier.retire()
+        for thread, _ in callers + [(releaser, released)]:
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertLess(time.perf_counter() - began, 5.0)
+        self.assertEqual(released, [False])
+        decisions = [out[0] for _, out in callers]
+        self.assertEqual({(d.verdict, d.reason) for d in decisions}, {(V.DENY, R.RETIRED)})
+        sink.release.set()
+        barrier._worker.join(10)
+        firsts = [r for r in sink.records if r.kind != "override"]
+        overrides = [r for r in sink.records if r.kind == "override"]
+        self.assertEqual([r.seq for r in firsts], [1, 2, 3, 4])
+        self.assertEqual([(r.seq, r.verdict, r.reason, r.refers_to) for r in overrides],
+                         [(n + 4, V.DENY, R.RETIRED, n) for n in (1, 2, 3, 4)])
+        named = {r.refers_to: r.seq for r in overrides}
+        release_seq = next(r.seq for r in firsts if r.kind == "release")
+        self.assertEqual(sorted(d.seq for d in decisions),
+                         sorted(seq for refers_to, seq in named.items() if refers_to != release_seq))
+        self.assertTrue(barrier.snapshot().session_held)
+        self.assert_nothing_stranded(barrier)
+
+    def test_a_stop_then_a_retirement_before_the_caller_wakes_still_names_its_effect(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink, SoundgatePolicy(audit_timeout_s=30.0))
+        caller, out = self.call_in_thread(lambda: barrier.evaluate(E.CREDENTIAL_ACCESS, approved=True))
+        self.assertTrue(sink.entered.wait(10), "the sink was never entered")
+        with barrier._lock:  # the woken caller takes the lock only after both have run
+            stop = barrier.request_emergency_stop()
+            barrier.retire()
+        caller.join(5)
+        self.assertFalse(caller.is_alive())
+        self.expect(out[0], V.DENY, R.RETIRED)
+        sink.release.set()
+        barrier._worker.join(10)
+        self.assertEqual(self.trail(sink.records), [(1, "decision", V.ALLOW, R.APPROVED, None),
+                                                    (2, "stop", V.STOP_BYPASS, R.EMERGENCY_STOP, None),
+                                                    (3, "override", V.DENY, R.RETIRED, 1)])
+        self.assertEqual((stop.seq, out[0].seq), (2, 3))
+        self.assert_nothing_stranded(barrier)
+
+    def test_after_retirement_a_decision_and_a_stop_are_answered_and_nothing_is_queued(self) -> None:
+        sink = Recorder()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink)
+        self.expect(barrier.evaluate(E.WORKSPACE_WRITE, approved=True), V.ALLOW, R.APPROVED)
+        barrier.retire(timeout=10)
+        self.assertFalse(barrier._worker.is_alive())
+        before = barrier.snapshot()
+        began = time.perf_counter()
+        self.expect(barrier.evaluate(E.PROCESS_EXEC, approved=True), V.DENY, R.RETIRED)
+        self.expect(barrier.evaluate(E.READ_ONLY), V.DENY, R.RETIRED)
+        stop = barrier.request_emergency_stop()
+        self.expect(stop, V.STOP_BYPASS, R.EMERGENCY_STOP)
+        self.expect(barrier.evaluate(E.EMERGENCY_STOP), V.STOP_BYPASS, R.EMERGENCY_STOP)
+        self.expect(barrier.evaluate(E.WORKSPACE_WRITE, approved=True), V.DENY, R.STOPPED)
+        self.assertFalse(barrier.release_session_hold())
+        self.assertLess(time.perf_counter() - began, 1.0)
+        after = barrier.snapshot()
+        self.assertTrue(after.stopped)
+        self.assertEqual(after.delivered, before.delivered)
+        self.assertEqual(after.dropped, before.dropped + 5)
+        self.assertEqual(after.last_seq, before.last_seq + 5)
+        self.assertGreater(stop.seq, before.last_seq)
+        self.assertEqual([r.seq for r in sink.records], [1])
+        self.assert_nothing_stranded(barrier)
+
+    def test_a_stop_after_retirement_with_a_hung_sink_returns_at_once_and_leaves_no_marker(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.LOCAL_INTERACTIVE, sink, SoundgatePolicy(audit_timeout_s=30.0))
+        barrier.evaluate(E.READ_ONLY)
+        self.assertTrue(sink.entered.wait(10), "the sink was never entered")
+        barrier.retire()
+        began = time.perf_counter()
+        stop = barrier.request_emergency_stop()
+        self.assertLess(time.perf_counter() - began, 0.5)
+        self.expect(stop, V.STOP_BYPASS, R.EMERGENCY_STOP)
+        state = barrier.snapshot()
+        self.assertEqual((state.stopped, state.pending_audit, state.pending_stop_markers), (True, 1, ()))
+        sink.release.set()
+        barrier._worker.join(10)
+        self.assertEqual([r.seq for r in sink.records], [1])
+        self.assert_nothing_stranded(barrier)
+
+    def test_a_second_retire_adds_nothing(self) -> None:
+        sink = Hung()
+        barrier = self.make(P.REMOTE, sink, SoundgatePolicy(audit_timeout_s=30.0))
+        releaser, out = self.call_in_thread(barrier.release_session_hold)
+        self.assertTrue(sink.entered.wait(10), "the sink was never entered")
+        barrier.retire()
+        barrier.retire()
+        releaser.join(5)
+        self.assertEqual(out, [False])
+        sink.release.set()
+        barrier.retire(timeout=10)
+        self.assertEqual(self.trail(sink.records), [(1, "release", V.ALLOW, R.HOLD_RELEASED, None),
+                                                    (2, "override", V.DENY, R.RETIRED, 1)])
+        self.assertEqual(barrier.snapshot().dropped, 0)
+        self.assert_nothing_stranded(barrier)
+
+    def test_racing_effects_stops_releases_and_retires_allow_nothing_after_retirement(self) -> None:
+        for round_ in range(20):
+            with self.subTest(round_=round_):
+                self.race_once(round_)
+
+    def race_once(self, round_) -> None:
+        sink = Recorder()
+        barrier = self.make(P.REMOTE, sink, SoundgatePolicy(audit_timeout_s=5.0))
+        retired = threading.Event()
+        stops = round_ % 2 == 1
+        workers = 4 + 1 + 2 + int(stops)
+        gate = threading.Barrier(workers)
+        effects = (E.READ_ONLY,) + MUTATING
+        decisions: list = [[] for _ in range(4)]
+        released: list = []
+        deadline = time.monotonic() + 30.0
+
+        def evaluate(index):
+            gate.wait(10)
+            n = late = 0
+            while late < 10 and time.monotonic() < deadline:
+                after = retired.is_set()
+                decisions[index].append((after, barrier.evaluate(effects[(index + n) % len(effects)],
+                                                                 approved=n % 2 == 0)))
+                late += after
+                n += 1
+
+        def release():
+            gate.wait(10)
+            for _ in range(5):
+                released.append(barrier.release_session_hold())
+
+        def stop():
+            gate.wait(10)
+            time.sleep(0.0005 * (round_ % 5))
+            barrier.request_emergency_stop()
+
+        def retire():
+            gate.wait(10)
+            time.sleep(0.001 * (round_ % 4))
+            barrier.retire(timeout=2.0)
+            retired.set()
+
+        targets = [lambda i=i: evaluate(i) for i in range(4)] + [release, retire, retire] + ([stop] if stops else [])
+        threads = [threading.Thread(target=target) for target in targets]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+            self.assertFalse(thread.is_alive(), "a thread is stuck")
+        barrier._worker.join(2.0)
+        rows = [row for per_thread in decisions for row in per_thread]
+        self.assertEqual(sum(after for after, _ in rows), 40, "a caller ran out of time before the retirement")
+        self.assertEqual({d.verdict for after, d in rows if after}, {V.DENY})
+        taken = {r.seq: r for r in sink.records}
+        overridden = {r.refers_to for r in sink.records if r.kind == "override"}
+        seqs = [r.seq for r in sink.records]
+        self.assertEqual(seqs, sorted(set(seqs)))
+        for record in sink.records:
+            if record.kind == "override":
+                self.assertIn(record.refers_to, taken)
+                self.assertLess(record.refers_to, record.seq)
+        for _, decision in rows:
+            if decision.verdict in (V.ALLOW, V.HOLD_FOR_APPROVAL) and decision.reason is not R.READ_DIRECT:
+                self.assertIn(decision.seq, taken, "an effect was returned before the sink took its record")
+                self.assertNotIn(decision.seq, overridden, "an effect was returned after it was overridden")
+            if decision.reason is R.RETIRED and decision.seq in taken:
+                self.assertEqual(taken[decision.seq].kind, "override")
+        standing = [r for r in sink.records if r.kind == "release" and r.seq not in overridden]
+        self.assertEqual(len(standing), released.count(True))
+        self.assertLessEqual(len(standing), 1)
+        self.assertEqual(barrier.snapshot().session_held, not standing)
+        self.assert_nothing_stranded(barrier)
 
 
 if __name__ == "__main__":

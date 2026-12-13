@@ -35,6 +35,11 @@ const APPROVAL_STATES = new Set(["pending", "approved", "denied", "expired", "co
 
 export class ActionError extends Error {}
 
+// A rendered line the approval region draws: views.js draws a mapping and nothing else.
+function drawnLine(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 function need(ok, what) {
   if (!ok) throw new ActionError(what);
 }
@@ -173,7 +178,8 @@ export function makeActions(mint = commandIdMinter()) {
     // neither the lines that were shown nor the digest, and is refused.
     "approval.answer": ({ approval, answer }) => {
       need(approval !== null && typeof approval === "object", "an answer needs the opened request");
-      need(Array.isArray(approval.rendered) && approval.rendered.length > 0, "an answer needs the request as it was shown");
+      need(Array.isArray(approval.rendered) && approval.rendered.some(drawnLine),
+        "an answer needs the request as it was shown");
       need(answer === "approve" || answer === "deny", "the answer is approve or deny");
       return request("approval.answer", {
         command_id: mint(),

@@ -57,16 +57,25 @@ export class OutputSanitizer {
     this.buf = [];
     this.len = 0;
     this.cr = false;
+    this.high = "";
   }
 
   feed(text) {
     const out = [];
+    text = this.high + text;
+    const last = text.charCodeAt(text.length - 1);
+    this.high = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : "";
+    if (this.high) text = text.slice(0, -1);
     for (const ch of text) this.step(ch, out);
     return out.join("");
   }
 
   flush() {
     const out = [];
+    if (this.high) {
+      this.step(this.high, out);
+      this.high = "";
+    }
     if (this.cr) {
       out.push(marker("CR"));
       this.cr = false;

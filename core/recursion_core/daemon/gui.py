@@ -29,6 +29,7 @@ from socketserver import ThreadingMixIn
 from threading import Lock, Thread
 import time
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+from urllib.parse import unquote
 
 from recursion_core.gui import compose
 from recursion_core.gui.client import ControlClient, ControlError
@@ -165,7 +166,9 @@ class _Server(ThreadingMixIn, WSGIServer):
         allowance like any other Stop and tracked until it is done. Its connection was shut when it
         was evicted, so its client sees a closed connection and no answer.
         """
-        stop = (method, path.split("?", 1)[0]) == ("POST", "/stop")
+        # Match wsgiref's PATH_INFO decoding before deciding whether Stop owns a slot.
+        path_info = unquote(path.split("?", 1)[0], encoding="iso-8859-1")
+        stop = (method, path_info) == ("POST", "/stop")
         with self._gate:
             if request not in self._reading and not stop:
                 return False  # evicted: never dispatch a buffered GET/POST past the thread cap

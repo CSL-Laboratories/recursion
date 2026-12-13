@@ -137,7 +137,7 @@ from .protocol import HOST
 __all__ = [
     "CALL_NAMES", "CHANNEL", "INVENTORY", "MAX_FRAME_BYTES", "MAX_LOAD_FRAME_BYTES", "MESSAGE_TYPES",
     "RESERVED_CALL_NAMES", "RESERVED_DAEMON_CALL_NAMES", "RESERVED_EVENT_TYPES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
-    "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_message", "decode", "encode",
+    "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_call", "check_message", "decode", "encode",
     "frame_limit", "refusal",
 ]
 
@@ -790,12 +790,41 @@ def _unsendable(kind: str, problem: str) -> str:
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
     """The bytes of one answer's frame body around its one variable field (written as ``encode_frame`` writes)."""
+    if type(id_) is int and 0 <= id_ <= MAX_ID and type(kind) is str and type(field) is str:
+        # Compact JSON with one decimal digit reserved for the id.
+        if kind == "result" and field == "value" and empty is None:
+            return len('{"type":"result","id":0,"value":null}') - 1 + len(str(id_))
+        if kind == "core" and field == "bytes_b64" and type(empty) is str and empty == "":
+            return len('{"type":"core","id":0,"bytes_b64":""}') - 1 + len(str(id_))
     return len(json.dumps({"type": kind, "id": id_, field: empty}, separators=(",", ":")).encode("utf-8"))
 
 
 def _too_large(what: str, size: int) -> str:
     return (f"{what} is {size} bytes as a frame; a frame holds at most {MAX_FRAME_BYTES} bytes (MAX_FRAME_BYTES), "
             "so it is too large to send and nothing of it was sent. Ask for less at a time")
+
+
+# The arguments whose type the channel itself knows: each is non-empty text. Every other argument is the plugin's own
+# JSON value, checked by whoever reads it (the operator command by daemon/plugins.py, against o7.operator.v0).
+_TEXT_ARGS = {"surface": ("kind", "name")}
+
+
+def check_call(message: dict) -> None:
+    """Refuse a ``call`` message whose name or arguments are not the channel's own, before any handler is looked
+    up or run: a reserved name (``call_reserved``), a name not on the list (``call_unknown``), arguments that are
+    not an object holding exactly the call's names, or an argument the channel types that is not non-empty text
+    (``call_args_invalid``). Raises ChannelRefusal; returns None when the call may go on. Both ends check with it:
+    the daemon before it sends (daemon/host_units.py) and the host before it answers (``answer_call``)."""
+    name, args = message["name"], message["args"]
+    if name in RESERVED_CALL_NAMES:
+        raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
+    if name not in CALL_NAMES:
+        raise ChannelRefusal("call_unknown", name)
+    if type(args) is not dict or set(args) != set(CALL_NAMES[name]):
+        raise ChannelRefusal("call_args_invalid", f"{name} takes: {', '.join(CALL_NAMES[name]) or 'nothing'}")
+    for arg in _TEXT_ARGS.get(name, ()):
+        if type(args[arg]) is not str or not args[arg]:
+            raise ChannelRefusal("call_args_invalid", f"{name}: {arg} is non-empty text")
 
 
 def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> dict:
@@ -821,12 +850,7 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
     """
     name, args = message["name"], message["args"]
     try:
-        if name in RESERVED_CALL_NAMES:
-            raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
-        if name not in CALL_NAMES:
-            raise ChannelRefusal("call_unknown", name)
-        if set(args) != set(CALL_NAMES[name]):
-            raise ChannelRefusal("call_args_invalid", f"{name} takes: {', '.join(CALL_NAMES[name]) or 'nothing'}")
+        check_call(message)
         handler = handlers.get(name)
         if not callable(handler):
             raise ChannelRefusal("call_not_offered", name)

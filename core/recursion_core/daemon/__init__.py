@@ -20,7 +20,7 @@ import sysconfig
 import threading
 import time
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -44,7 +44,7 @@ _SUPERVISED_SLICE = 'app.slice'
 # Any other error reading cgroup.procs or /proc/<pid>/stat is unknown, not death.
 # lost_reboot: the run belongs to an earlier boot (boot_id changed). Its processes
 # cannot exist in this kernel, but nothing saw them end, so it is not "terminated".
-# Nothing is relaunched: workload restart after reboot needs a founder policy.
+# Nothing is relaunched: workload restart after reboot needs an operator policy.
 TERMINAL = frozenset({'terminated', 'lost_reboot'})
 SCHEMA_VERSION = 1
 # A delegated unit cgroup is shallow. Past either bound the walk is not a
@@ -396,12 +396,16 @@ class Registry:
         tmp = self._temp_path()
         self._discard(tmp)
         _create_private_file(tmp)
-        dest = sqlite3.connect(tmp, check_same_thread=False, isolation_level=None)
-        dest.execute('PRAGMA synchronous=FULL')
-        # No rollback journal and no WAL sidecar. The temp file is discarded
-        # unless the publish below renames it, so a crash cannot tear the live file.
-        dest.execute('PRAGMA journal_mode=OFF')
-        return tmp, dest
+        with ExitStack() as cleanup:
+            cleanup.callback(self._discard, tmp)
+            dest = sqlite3.connect(tmp, check_same_thread=False, isolation_level=None)
+            cleanup.enter_context(closing(dest))
+            dest.execute('PRAGMA synchronous=FULL')
+            # No rollback journal and no WAL sidecar. The temp file is discarded
+            # unless the publish below renames it, so a crash cannot tear the live file.
+            dest.execute('PRAGMA journal_mode=OFF')
+            cleanup.pop_all()
+            return tmp, dest
 
     def _require_intact(self, conn):
         verdict = conn.execute('PRAGMA integrity_check').fetchone()
@@ -532,11 +536,13 @@ class Registry:
             try:
                 conn.execute('PRAGMA query_only=OFF')
                 row = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-            except sqlite3.Error as exc:
+            except BaseException as exc:
                 try:
                     conn.execute('PRAGMA query_only=ON')
                 except sqlite3.Error:
                     pass
+                if not isinstance(exc, sqlite3.Error):
+                    raise
                 raise RegistryIntegrityError('registry checkpoint failed') from exc
             if row is None or row[0]:
                 try:
@@ -564,9 +570,12 @@ class Registry:
         if drop_sidecars:
             self._drop_live_sidecars()
         try:
-            conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-            conn.execute('PRAGMA synchronous=FULL')
-            conn.execute('PRAGMA query_only=ON')
+            with ExitStack() as cleanup:
+                conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+                cleanup.enter_context(closing(conn))
+                conn.execute('PRAGMA synchronous=FULL')
+                conn.execute('PRAGMA query_only=ON')
+                cleanup.pop_all()
         except sqlite3.Error as exc:
             self.db = None
             self._open_error = exc
@@ -620,6 +629,7 @@ class Registry:
                 dest.close()
                 dest = None
                 self._checkpoint_and_drop_journals()
+                self._dir_durable = False
                 try:
                     self._publish(tmp)
                 except BaseException:
@@ -628,12 +638,7 @@ class Registry:
                 published = True
                 # Barrier: the rename is visible. Do not reopen, and do not
                 # return, until the directory entry is durable.
-                try:
-                    _sync_directory(self.directory)
-                except RegistryDurabilityError:
-                    self._dir_durable = False
-                    raise
-                self._dir_durable = True
+                self._require_dir_durable()
                 try:
                     self._reopen()
                 except sqlite3.Error as exc:
@@ -945,7 +950,7 @@ class Daemon:
                 # The last request failed and its wait is not over: only look, and keep saying why.
                 detail = detail or run.detail
             observation = self.manager.observe(run.unit)
-            ended_itself = observation == 'empty'  # the unit's own end, not one a Stop brought about
+            ended_itself = observation == 'empty' and not stopped
             # A gone (not-found) unit is terminated only with a recorded Stop and either
             # this reconcile's stop returning (systemctl stop waits for inactive, then
             # systemd garbage-collects the unit) or systemd answering that stop with "not

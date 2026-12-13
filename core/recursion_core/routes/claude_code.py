@@ -236,11 +236,11 @@ class ClaudeCodeAdapter(RouteAdapter):
         rid, model = request["request_id"], request["route"]["model"]
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
-        process.close_stdin()
         conn = c.connection_key(request["route"])
         unread = result_usage_event(None, conn, model)
         seen: dict = {"subscription": request["route"]["connection"]["kind"] == "subscription"}
         try:
+            process.close_stdin()
             res = self._until_result(process, rid, model, deadline_at, events, seen)
         except BaseException:
             events.append(unread)  # a deadline or a protocol error: its result reads ``events``

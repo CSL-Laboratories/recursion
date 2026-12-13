@@ -1046,10 +1046,11 @@ class FakeStore(EventStore):
 
     # -- for assertions only
 
+    @contextlib.contextmanager
     def _reader(self):
-        conn = sqlite3.connect(self._path, isolation_level=None)
-        conn.execute('PRAGMA query_only=ON')
-        return contextlib.closing(conn)
+        with contextlib.closing(sqlite3.connect(self._path, isolation_level=None)) as conn:
+            conn.execute('PRAGMA query_only=ON')
+            yield conn
 
     def _read(self, sql: str, params=()) -> list:
         with self._reader() as conn:
@@ -1088,6 +1089,7 @@ class FakeStore(EventStore):
         """Every row of every table declared in this process: ``{(table, its first column): {the other columns}}``."""
         out = {}
         with self._reader() as conn:
+            conn.execute('BEGIN')  # Keep one read snapshot across all tables.
             for table in sorted(self._lane_tables):
                 cursor = conn.execute(f'SELECT * FROM "{table}"')
                 names = [column[0] for column in cursor.description]

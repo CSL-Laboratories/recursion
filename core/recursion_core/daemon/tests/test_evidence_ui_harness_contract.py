@@ -896,6 +896,154 @@ process.stdout.write(JSON.stringify(out));
         self.assertEqual(progress["latency_ms"]["gui_stop_under_load_max"], 2500)
 
 
+# The checkout's HEAD as the tests above see it. They run main() on the synthetic COMMIT, so for the length of this
+# module the harness reads COMMIT as the HEAD; TheReceiptCommitIsTheCheckoutsHead puts the real reader back and
+# runs it against checkouts it makes.
+REAL_CHECKOUT_HEAD = h.checkout_head
+_HEAD_PIN = []
+
+
+def setUpModule():
+    pin = mock.patch.object(h, "checkout_head", return_value=COMMIT)
+    pin.start()
+    _HEAD_PIN.append(pin)
+
+
+def tearDownModule():
+    _HEAD_PIN.pop().stop()
+
+
+class TheReceiptCommitIsTheCheckoutsHead(unittest.TestCase):
+    """--commit (or RECURSION_COMMIT) is read against the checkout's own HEAD (git rev-parse HEAD) before either leg
+    runs. A well formed commit of another candidate, or one left in RECURSION_COMMIT by an earlier run, is refused
+    with exit 2, no leg started and nothing written; a HEAD that cannot be read refuses every commit, the true one
+    too. Each test makes its own checkout, so it holds on an exported tree with no .git as well."""
+
+    STALE = "0" * 40
+
+    def git(self, folder, *args):
+        env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+        done = subprocess.run(["git", "-C", str(folder), "-c", "user.name=ui", "-c", "user.email=ui", "-c",
+                               "commit.gpgsign=false", *args], env=env, capture_output=True, text=True, check=True,
+                              timeout=60)
+        return done.stdout.strip()
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.work = Path(work.name)
+        self.checkout = self.work / "checkout"
+        self.checkout.mkdir()
+        self.git(self.checkout, "init", "-q")
+        self.git(self.checkout, "commit", "-q", "--allow-empty", "--no-verify", "-m", "earlier")
+        self.earlier = self.git(self.checkout, "rev-parse", "HEAD")
+        self.git(self.checkout, "commit", "-q", "--allow-empty", "--no-verify", "-m", "candidate")
+        self.head = self.git(self.checkout, "rev-parse", "HEAD")
+        self.assertRegex(self.head, r"^[0-9a-f]{40}$")
+        self.assertNotEqual(self.head, self.earlier)
+        self.out = self.work / "out"
+        self.out.mkdir()
+        self.legs = []
+        for patcher in (mock.patch.object(h, "checkout_head", REAL_CHECKOUT_HEAD),
+                        mock.patch.object(h, "REPO_ROOT", self.checkout),
+                        mock.patch.object(h, "platform_word", return_value="linux"),
+                        mock.patch.object(h, "run_pty_leg", side_effect=self.pty_leg),
+                        mock.patch.object(h, "run_browser_leg", side_effect=self.browser_leg),
+                        mock.patch.dict(os.environ, {"RECURSION_COMMIT": ""})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pty_leg(self, out, **kwargs):
+        self.legs.append("pty")
+        return Path(out) / "pty-results.jsonl"
+
+    def browser_leg(self, out, browsers, **kwargs):
+        self.legs.append("browser")
+        return Path(out) / "browser-results.jsonl", None
+
+    def run_main(self, *extra):
+        import io
+
+        said = io.StringIO()
+        with mock.patch.object(h.sys, "stderr", said):
+            code = h.main(["--out", str(self.out), *extra])
+        return code, said.getvalue()
+
+    def assert_refused(self, code, said, commit):
+        self.assertEqual(code, 2)
+        self.assertEqual(self.legs, [])
+        self.assertEqual(list(self.out.iterdir()), [])
+        self.assertIn("refused: --commit (or RECURSION_COMMIT) " + commit, said)
+        self.assertIn("nothing was run", said)
+
+    def test_the_reader_gives_the_checkouts_own_head(self):
+        self.assertEqual(h.checkout_head(self.checkout), self.head)
+        # A GIT_DIR left in the environment does not point the read at another repository.
+        other = self.work / "other"
+        other.mkdir()
+        self.git(other, "init", "-q")
+        self.git(other, "commit", "-q", "--allow-empty", "--no-verify", "-m", "other")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+            self.assertEqual(h.checkout_head(self.checkout), self.head)
+
+    def test_the_head_given_by_commit_runs_both_legs_and_is_the_receipts_commit(self):
+        code, said = self.run_main("--commit", self.head)
+        self.assertEqual((code, said), (0, ""))
+        self.assertEqual(self.legs, ["pty", "browser"])
+        value = json.loads((self.out / h.RECEIPT_NAME).read_text(encoding="ascii"))
+        self.assertEqual(value["recursion_commit"], self.head)
+        self.assertEqual(value["verdict"], "incomplete")
+
+    def test_the_head_given_by_recursion_commit_runs_both_legs_and_is_the_receipts_commit(self):
+        with mock.patch.dict(os.environ, {"RECURSION_COMMIT": self.head}):
+            code, said = self.run_main()
+        self.assertEqual((code, said), (0, ""))
+        self.assertEqual(self.legs, ["pty", "browser"])
+        value = json.loads((self.out / h.RECEIPT_NAME).read_text(encoding="ascii"))
+        self.assertEqual(value["recursion_commit"], self.head)
+
+    def test_a_commit_flag_that_is_not_the_head_is_refused_before_either_leg(self):
+        for commit in (self.STALE, self.earlier, COMMIT):
+            for legs in ("pty,browser", "pty", "browser"):
+                with self.subTest(commit=commit, legs=legs):
+                    code, said = self.run_main("--commit", commit, "--legs", legs, "--gate", "ga")
+                    self.assert_refused(code, said, commit)
+                    self.assertIn("is " + self.head, said)
+
+    def test_a_stale_recursion_commit_is_refused_before_either_leg(self):
+        for commit in (self.STALE, self.earlier):
+            with self.subTest(commit=commit), mock.patch.dict(os.environ, {"RECURSION_COMMIT": commit}):
+                code, said = self.run_main()
+                self.assert_refused(code, said, commit)
+                self.assertIn("is " + self.head, said)
+
+    def test_a_head_that_cannot_be_read_refuses_every_commit_before_either_leg(self):
+        unborn = self.work / "unborn"
+        unborn.mkdir()
+        self.git(unborn, "init", "-q")
+        bare_folder = self.work / "no-repository"
+        bare_folder.mkdir()
+        inside = self.checkout / "tree"  # a tree inside another checkout: its HEAD is not this tree's
+        inside.mkdir()
+        roots = {"unborn": unborn, "no_repository": bare_folder, "inside_another_checkout": inside}
+        for name, root in roots.items():
+            with self.subTest(case=name), mock.patch.object(h, "REPO_ROOT", root):
+                self.assertIsNone(h.checkout_head(root))
+                for commit in (self.head, self.STALE):
+                    code, said = self.run_main("--commit", commit)
+                    self.assert_refused(code, said, commit)
+                    self.assertIn("could not be read (git rev-parse HEAD)", said)
+        failing = {"git_missing": FileNotFoundError("git"),
+                   "git_timed_out": subprocess.TimeoutExpired(["git"], 60),
+                   "git_failed": subprocess.CompletedProcess(["git"], 128, "", "fatal"),
+                   "git_short_commit": subprocess.CompletedProcess(["git"], 0, f"{self.checkout}\n{self.head[:12]}\n")}
+        for name, effect in failing.items():
+            with self.subTest(case=name), mock.patch.object(h.subprocess, "run", side_effect=[effect]):
+                code, said = self.run_main("--commit", self.head)
+                self.assert_refused(code, said, self.head)
+                self.assertIn("could not be read (git rev-parse HEAD)", said)
+
+
 def _strings(value):
     if isinstance(value, str):
         yield value

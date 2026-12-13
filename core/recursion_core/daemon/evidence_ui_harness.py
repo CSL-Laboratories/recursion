@@ -18,6 +18,9 @@ What keeps a green receipt honest (UH-1 to UH-3):
 * a check of a leg that ``--legs`` left out stays in the receipt as NOT_RUN ``leg_omitted``, so a partial run
   is never green and ``--gate ga`` turns it red;
 * ``--gate ga`` turns an incomplete receipt red and enforces the latency budgets;
+* the receipt's ``recursion_commit`` is the checkout's own HEAD: ``--commit`` (or ``RECURSION_COMMIT``) is read
+  against ``git rev-parse HEAD`` of the checkout before either leg runs, and a run whose HEAD cannot be read, or
+  whose commit names another one (a ``RECURSION_COMMIT`` left from an earlier run), is refused;
 * ``--out`` is made absolute (``os.path.realpath``) before it is checked against the checkout and before either
   leg is given it, so every child writes to the very folder that was checked (UI-11).
 
@@ -492,6 +495,26 @@ def outside_checkout(out: Path, root: Path = REPO_ROOT) -> bool:
     return out != root and root not in out.parents
 
 
+def checkout_head(root: Path = REPO_ROOT) -> str | None:
+    """The 40-hex commit checked out at ``root`` (``git rev-parse HEAD``), or None when it cannot be read: no git,
+    no repository, an unborn HEAD, or a repository whose top folder is not ``root`` (a tree unpacked inside another
+    checkout would give that one's HEAD). The caller's GIT_* variables are left out, so a GIT_DIR of an earlier
+    shell cannot point the read at another repository."""
+    env = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+    try:
+        done = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=60, check=False)
+        lines = done.stdout.splitlines()
+        if done.returncode != 0 or len(lines) != 2 or not COMMIT_RE.match(lines[1]):
+            return None
+        if not os.path.samefile(lines[0], root):
+            return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return lines[1]
+
+
 def absolute_dir(value) -> Path:
     """``--out`` as an absolute path with ``~`` expanded and its links followed, taken against the current folder
     once, here. The legs run with other working folders (the browser leg's is desktop/tests/e2e), so a relative
@@ -580,6 +603,15 @@ def main(argv=None) -> int:
     legs = {part.strip() for part in args.legs.split(",") if part.strip()}
     if not legs or not legs <= {"pty", "browser"}:
         print("refused: --legs takes pty and browser", file=sys.stderr)
+        return 2
+    # The receipt names the commit it tested, so that commit must be the checkout's own HEAD, read here before
+    # either leg runs. A commit that is only well formed (a RECURSION_COMMIT left from an earlier run, a --commit of
+    # another candidate) is refused, and so is every commit when the HEAD cannot be read.
+    head = checkout_head(REPO_ROOT)
+    if head is None or args.commit != head:
+        seen = "could not be read (git rev-parse HEAD)" if head is None else f"is {head}"
+        print(f"refused: --commit (or RECURSION_COMMIT) {args.commit} is not the checkout's HEAD, which {seen}; "
+              "nothing was run", file=sys.stderr)
         return 2
     out.mkdir(parents=True, exist_ok=True)
     started = time.time()

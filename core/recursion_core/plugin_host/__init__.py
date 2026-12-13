@@ -667,7 +667,7 @@ class _Package:
 def _check_json(value):
     """Check the return value before the encoder can coerce tuples or keys."""
     kind = type(value)
-    if value is None or any(kind is scalar for scalar in (str, bool, int, float)):
+    if value is None or kind is str or kind is bool or kind is int or kind is float:
         return
     if kind is list:
         for item in value:

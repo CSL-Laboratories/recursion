@@ -469,10 +469,12 @@ class OperatorReadsServer:
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
-            conn.close()
-            with self._lock:
-                self._conns.discard(conn)
-            self._slots.release()
+            try:
+                conn.close()
+            finally:
+                with self._lock:
+                    self._conns.discard(conn)
+                self._slots.release()
 
     def _refuse(self, code: str, detail: str | None = None) -> dict:
         return refusal(code, detail=detail, profile=self._reads.profile)
@@ -572,7 +574,9 @@ class OperatorReadsClient:
             except OSError:
                 pass  # the server may already have answered (busy, peer_refused); read what is there
             buf = bytearray()
-            while b"\n" not in buf:
+            scanned = 0
+            while buf.find(b"\n", scanned) < 0:
+                scanned = len(buf)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return _local(CONTROL_API_UNAVAILABLE, "unknown", "reply_timeout")

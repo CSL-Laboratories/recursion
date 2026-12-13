@@ -146,8 +146,10 @@ def _wire_size(value):
     rewritten with ``_frame_scalar`` before an answer carries it. Other text keeps the same
     length as a strict UTF-8 encode.
     """
-    return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
-        'utf-8', 'surrogatepass'))
+    text = json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str)
+    if text.isascii():
+        return len(text)
+    return len(text.encode('utf-8', 'surrogatepass'))
 
 
 def _frame_scalar(value):
@@ -255,12 +257,22 @@ def _fit_chars(short, key, *, force=False):
     other member is what does not fit, and emptying this one would only throw away a short value.
     """
     text = short.get(key)
-    if not isinstance(text, str) or _wire_size(short) <= RESULT_STATUS_BYTES:
+    if not isinstance(text, str):
+        return
+    plain = (type(text) is str and type(key) is str and type(short) is dict
+             and all(type(k) is str and (type(v) is str or v is None) for k, v in short.items()))
+    size = _wire_size(short)
+    if size <= RESULT_STATUS_BYTES:
         return
     if not force:
         short[key] = ''
-        if _wire_size(short) > RESULT_STATUS_BYTES:
+        empty = _wire_size(short)
+        if empty > RESULT_STATUS_BYTES:
             short[key] = text
+            return
+        # Each character costs at least one byte. Equality rules out escapes and multibyte text.
+        if plain and size - empty == len(text):
+            short[key] = text[:RESULT_STATUS_BYTES - empty]
             return
     lo, hi, best = 0, len(text), 0
     while lo <= hi:
@@ -1065,7 +1077,14 @@ class DaemonControl:
             data = data[data.find(b'\n') + 1:] if b'\n' in data else b''
         cut = data.rfind(b'\n')
         whole = data if not live else data[:cut + 1]  # a last line with no newline is complete once the engine is gone
-        lines = [line.decode('utf-8', 'replace') for line in whole.splitlines()[-OUTPUT_TAIL_LINES:]]
+        # Keep one extra part for a final LF. A CR needs splitlines' CR and CRLF rules.
+        if type(whole) is bytes and b'\r' not in whole:
+            tail = whole.rsplit(b'\n', OUTPUT_TAIL_LINES + 1)
+            if not tail[-1]:
+                tail.pop()
+        else:
+            tail = whole.splitlines()
+        lines = [line.decode('utf-8', 'replace') for line in tail[-OUTPUT_TAIL_LINES:]]
         return {'bytes': size, 'lines': lines, 'complete': not live}
 
     # -- recovery ------------------------------------------------------------------------------

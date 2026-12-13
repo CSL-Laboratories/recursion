@@ -561,6 +561,179 @@ class RunnerContractTests(unittest.TestCase):
         self.assertLess(kinds.index("check A6.6"), kinds.index("a6_tear_down"))
         self.assertEqual([rid for kind, rid, _ in events if kind == "a6_tear_down"], every)
 
+    @staticmethod
+    def _doctor():
+        """The live recursion_core.setup.doctor, from this checkout when the package is not on the path."""
+        try:
+            return importlib.import_module("recursion_core.setup.doctor")
+        except ImportError:
+            pass
+        core = str(REPO / "core")
+        sys.path.insert(0, core)
+        try:
+            return importlib.import_module("recursion_core.setup.doctor")
+        finally:
+            sys.path.remove(core)
+
+    @staticmethod
+    def _live_report(doctor, rows=1):
+        """doctor.run() on the live path (every _IDS and _LIVE_ONLY_IDS row), with stand-in probes only."""
+        body = {"state": "warn", "detail": "stand-in"}
+        probes = {name: (lambda: [dict(body) for _ in range(rows)]) for name in doctor._LIVE}
+        with mock.patch.dict(doctor._LIVE, probes):
+            return doctor.run()
+
+    def test_doctor_ids_are_every_id_the_live_doctor_emits(self):
+        doctor = self._doctor()
+        declared = set(doctor._IDS) | set(doctor._LIVE_ONLY_IDS)
+        self.assertEqual(set(doctor._LIVE), declared)
+        self.assertEqual(set(M.DOCTOR_IDS), declared)
+        self.assertLessEqual({"backend.cryptography", "adapter.telemetry"}, M.DOCTOR_IDS)
+        emitted = {row["id"] for row in self._live_report(doctor, rows=2)["checks"]}
+        self.assertEqual(emitted, declared)
+
+    def test_a2_1_takes_a_live_doctor_report_and_refuses_an_unknown_id(self):
+        report = self._live_report(self._doctor())
+        drifted = report["checks"] + [dict(report["checks"][0], id="doctor.unlisted_row")]
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top, "sandbox")
+            try:
+                for name, checks, want in (("live", report["checks"], ("PASS", "ok")),
+                                           ("unknown_id", drifted, ("FAIL", "doctor_id_unknown"))):
+                    with self.subTest(report=name):
+                        harness.results = {}
+                        text = json.dumps(dict(report, checks=checks))
+                        harness.rd = lambda *argv, **kw: SimpleNamespace(returncode=1, stdout=text, stderr="", ms=40)
+                        harness.a2_1()
+                        got = harness.results["A2.1"]
+                        self.assertEqual((got["verdict"], got["code"]), want)
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
+
+    def _host_main(self, top, *, up, stop, rd_code=0):
+        """CleanroomHarness.main() on the host lane, every stage but A3 stubbed, then main()'s stop_leftovers().
+
+        ``up`` is whether the control socket answers; ``stop`` is what the systemctl stop of the unit gives
+        (a bool, or an exception it raises); ``rd_code`` is the exit of `recursiond up`."""
+        harness = self._harness(top, "disposable_host")
+        harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+        harness.engine = Path(top) / "claude"
+        os.mkdir(harness.env["HOME"])
+        events = []
+        harness.step = lambda name, **kw: events.append((name, kw))
+        harness.rd = lambda *argv, **kw: (events.append(("rd", argv))
+                                          or SimpleNamespace(returncode=rd_code if argv == ("up",) else 0))
+
+        def stop_h():
+            events.append(("systemctl_stop", {}))
+            if isinstance(stop, Exception):
+                raise stop
+            return stop
+
+        harness.daemon_stop_h = stop_h
+        real_take_down = harness.take_down
+
+        def take_down():
+            events.append(("take_down", {}))
+            return real_take_down()
+
+        harness.take_down = take_down
+        harness.prepare = harness.stage_a2 = lambda: None
+        harness.daemon_runs_here = lambda: None
+        harness.stage_a1 = lambda: harness.passed("A1.2")
+        harness.a3_1 = lambda: harness.passed("A3.1")
+        for name in ("net_watch", "a3_3", "a3_4", "a3_5", "a3_6", "a3_7", "stage_a4", "stage_a5", "stage_b",
+                     "stage_a6", "a3_8", "a4_6", "a5_2_down", "a5_1", "a7_4", "stage_a7_sandboxes", "a7_7", "a7_5",
+                     "a7_6"):
+            setattr(harness, name, (lambda label: lambda *a, **kw: events.append(("stage", label)))(name))
+        if up:
+            harness.wait_socket = lambda child=None, seconds=None: True
+
+            def a3_2():
+                harness.ran_daemon = True
+                harness.daemon_ok = harness.bring_up()
+                harness.passed("A3.2")
+
+            harness.a3_2 = a3_2
+        error = None
+        try:
+            with mock.patch.dict(M.BUDGET_MS, {"socket": 200}):
+                harness.main()
+            after_main = len(events)
+            harness.stop_leftovers()
+        except Exception as exc:  # noqa: BLE001 - the test asserts none escapes
+            error, after_main = exc, len(events)
+        finally:
+            shutil.rmtree(harness.root, ignore_errors=True)
+        results = {k: (v["verdict"], v["code"]) for k, v in harness.results.items()}
+        return harness, results, events, after_main, error
+
+    def test_host_lane_stops_the_unit_when_the_socket_never_answers(self):
+        cases = (("stopped", True, 0, 1), ("stop_refused", False, 0, 2), ("stop_raises", OSError("bus gone"), 0, 2),
+                 ("up_refused", True, 1, 1))
+        for name, stop, rd_code, stops in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as top:
+                harness, results, events, after_main, error = self._host_main(top, up=False, stop=stop,
+                                                                              rd_code=rd_code)
+                self.assertIsNone(error)
+                self.assertEqual(results["A3.2"], ("FAIL", "daemon_no_socket"))
+                self.assertNotIn("harness_exception", [kind for kind, _ in events])
+                kinds = [kind for kind, _ in events]
+                self.assertEqual([kw for kind, kw in events if kind == "rd"], [("install",), ("up",)])
+                self.assertEqual(kinds[:after_main].count("take_down"), 1)
+                self.assertLess(kinds.index("take_down"), events.index(("stage", "a5_1")))
+                self.assertLess(kinds.index("take_down"), events.index(("stage", "a7_6")))
+                self.assertEqual(kinds.count("systemctl_stop"), stops)
+                self.assertEqual(harness.host_started, stop is not True)
+                reports = [kw for kind, kw in events if kind == "host_take_down"]
+                self.assertEqual(len(reports), stops)
+                self.assertEqual(reports[0]["ok"], stop is True)
+                if isinstance(stop, Exception):
+                    self.assertEqual(reports[0]["error"], "OSError: bus gone")
+                for cid, (verdict, code) in results.items():
+                    if cid not in ("A1.2", "A3.1"):
+                        self.assertNotEqual(verdict, "PASS", cid)
+
+    def test_host_lane_green_run_stops_the_unit_once(self):
+        with tempfile.TemporaryDirectory() as top:
+            harness, results, events, after_main, error = self._host_main(top, up=True, stop=True)
+        self.assertIsNone(error)
+        self.assertEqual(results, {"A1.2": ("PASS", "ok"), "A3.1": ("PASS", "ok"), "A3.2": ("PASS", "ok")})
+        kinds = [kind for kind, _ in events]
+        self.assertEqual(kinds.count("take_down"), 1)
+        self.assertEqual(kinds.count("systemctl_stop"), 1)
+        self.assertEqual(len(kinds), after_main)
+        self.assertLess(events.index(("stage", "stage_a6")), kinds.index("take_down"))
+        self.assertLess(kinds.index("take_down"), events.index(("stage", "a5_2_down")))
+        self.assertNotIn("host_take_down", kinds)
+        self.assertNotIn("harness_exception", kinds)
+        self.assertFalse(harness.host_started)
+
+    def test_main_stops_the_host_unit_when_the_harness_raises_after_start(self):
+        seen = {"stops": [], "steps": []}
+
+        def crash(harness):
+            seen["harness"] = harness
+            harness.step = lambda name, **kw: seen["steps"].append(name)
+            harness.daemon_stop_h = lambda: seen["stops"].append(1) or True
+            harness.host_started = True
+            raise RuntimeError("stage A4 went wrong")
+
+        def finish(harness):
+            shutil.rmtree(harness.root, ignore_errors=True)
+            return 0
+
+        with tempfile.TemporaryDirectory() as top, mock.patch.object(M.CleanroomHarness, "main", crash), \
+                mock.patch.object(M.CleanroomHarness, "finish", finish), \
+                mock.patch.object(M, "blank_home_problems", return_value=[]):
+            code = M.main(["--out", os.path.join(top, "out"), "--python", sys.executable,
+                           "--wheel", os.path.join(top, "w.whl"), "--lane", "disposable_host", "--disposable-host"])
+        self.assertEqual(code, 0)
+        self.assertEqual(seen["stops"], [1])
+        self.assertFalse(seen["harness"].host_started)
+        self.assertEqual(seen["harness"].results["A3.2"]["code"], "harness_exception")
+        self.assertLess(seen["steps"].index("harness_exception"), seen["steps"].index("host_take_down"))
+
     def test_neither_the_wheel_nor_the_sdist_ships_it(self):
         build = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["uv"]["build-backend"]
         self.assertTrue(any(fnmatch.fnmatch("recursion_core/daemon/evidence_cleanroom_day1.py", p)

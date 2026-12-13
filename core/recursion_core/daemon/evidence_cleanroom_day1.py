@@ -37,9 +37,12 @@ HARNESS_VERSION = "1.0.0"
 TENANT = "cleanroom"
 BUDGET_MS = {"version": 3000, "doctor": 10000, "socket": 30000, "shutdown": 10000, "second_daemon": 10000,
              "stream": 10000, "stop": 10000, "tui": 5000}
+# Every id a live `recursiond doctor` report carries: setup/doctor.py's _IDS, then its _LIVE_ONLY_IDS (the
+# backend, plugin and posture rows). A test holds this set equal to that module's, so a new row cannot drift out.
 DOCTOR_IDS = frozenset({"platform.linux", "interpreter.free_threaded", "systemd.user_manager", "systemd.linger",
                         "daemon.unit", "daemon.socket", "store.ledger", "store.breaker", "engine.binary",
-                        "plugin.config", "plugin.revocation", "plugin.installed"})
+                        "backend.cryptography", "plugin.config", "plugin.revocation", "plugin.installed",
+                        "adapter.telemetry"})
 MANDATORY_METHODS = frozenset({"run.start", "run.status", "run.list", "run.stop", "route.list", "plugin.list",
                                "methods.list"})
 # Flipped to True only by the PR that lands the pillar (H-3); --gate ga is red while any is False.
@@ -382,6 +385,7 @@ class CleanroomHarness(e2e.Harness):
         self.use_strace = False
         self.ran_daemon = False
         self.daemon_ok = False
+        self.host_started = False  # host lane: install or up ran, and no stop of the unit has succeeded since
         self.unavailable = None   # why the daemon checks did not run (a NOT_RUN code), when they did not
         self.before_outside = {}
         self.home = Path(os.path.expanduser("~"))
@@ -815,6 +819,7 @@ class CleanroomHarness(e2e.Harness):
 
     def daemon_start_h(self):
         self.ensure_standin_routes()
+        self.host_started = True  # before install: a failed install, up or socket wait may leave the unit running
         for argv in (("install",), ("up",)):
             done = self.rd(*argv, timeout=180)
             if done.returncode != 0:
@@ -850,7 +855,33 @@ class CleanroomHarness(e2e.Harness):
     def take_down(self):
         if self.lane == "sandbox":
             return self.daemon_stop_s(self.daemon) if self.daemon is not None else True
-        return self.daemon_stop_h()
+        stopped = self.daemon_stop_h()
+        if stopped:
+            self.host_started = False
+        return stopped
+
+    def take_down_host(self):
+        """Best effort: stop the host unit once install or up ran and no stop has succeeded since.
+
+        It never raises, so a stop that goes wrong cannot hide the check that failed first; a step says how it went.
+        """
+        if not self.host_started:
+            return True
+        try:
+            stopped = bool(self.take_down())
+        except Exception as exc:  # noqa: BLE001 - the earlier failure is the verdict; this stop only logs
+            self.step("host_take_down", ok=False, error=f"{type(exc).__name__}: {exc}"[:400])
+            return False
+        self.step("host_take_down", ok=stopped)
+        return stopped
+
+    def stop_leftovers(self):
+        """main()'s last word: stop a sandbox daemon still running and a host unit no stop has ended yet."""
+        try:
+            if self.daemon is not None and self.daemon.poll() is None:
+                self.daemon_stop_s(self.daemon)
+        finally:
+            self.take_down_host()
 
     def systemd_reachable(self):
         return self.run(["systemctl", "--user", "is-system-running"], timeout=30).returncode in (0, 1) and \
@@ -1545,6 +1576,7 @@ class CleanroomHarness(e2e.Harness):
                 self.take_down()
                 self.guarded(("A5.2",), self.a5_2_down)
             else:
+                self.take_down_host()  # install and up may have run though A3.2 failed; the down checks follow
                 code = self.unavailable or "daemon_not_started"
                 self.guarded(("A5.1",), self.a5_1)
                 self.not_run([c for c in CHECK_IDS if c[:2] in ("A3", "A4", "A5", "A6")], code)
@@ -1662,8 +1694,7 @@ def main(argv=None):
             if cid not in harness.results:
                 harness.failed(cid, "harness_exception")
     finally:
-        if harness.daemon is not None and harness.daemon.poll() is None:
-            harness.daemon_stop_s(harness.daemon)
+        harness.stop_leftovers()
     return harness.finish()
 
 

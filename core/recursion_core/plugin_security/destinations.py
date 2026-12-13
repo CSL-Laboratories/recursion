@@ -170,7 +170,7 @@ def check_destination(destination: str, granted, reserved: ReservedEffects, addr
         raise TypeError("granted and addresses are lists of strings")
 
     asked = _split(destination)
-    if asked is None or asked not in {_split(g) for g in granted} - {None}:
+    if asked is None or asked not in map(_split, granted):
         raise Refused("destination_not_granted")
     if reserved.host_reserved(destination):
         raise Refused("destination_reserved")

@@ -110,6 +110,9 @@ def canonical(value: object) -> bytes:
     """Return the canonical bytes of ``value`` or refuse."""
     try:
         check_value(value)
+        if type(value) is str:
+            # A checked string needs only the ASCII encoder used by json.dumps.
+            return json.encoder.encode_basestring_ascii(value).encode("ascii")
         if type(value) not in (dict, list, tuple):
             # An exact checked scalar cannot change while it is encoded.
             return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,

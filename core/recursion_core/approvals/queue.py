@@ -151,7 +151,9 @@ def _tell(fn, *args) -> bool:
     was given) and never reaches the code that committed. True when it took the call."""
     try:
         fn(*args)
-    except Exception as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
         log.error("an approval subscriber failed: %s", type(exc).__name__)
         return False
     return True
@@ -591,7 +593,7 @@ class ApprovalQueue:
                     log.error("approval %s could not be set aside (%s)", approval_id, type(exc).__name__)
                     failure = failure or exc
                     continue
-                self._wake_waiters([approval_id])  # set aside, it is never resolved: its waiters are told now
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             except Exception as exc:  # noqa: BLE001 - one row's failure holds back no other deadline
                 log.error("approval %s could not be expired (%s)", approval_id, type(exc).__name__)
@@ -694,6 +696,7 @@ class ApprovalQueue:
                 log.error("approval %s cannot be read at start (%s); set aside", approval_id, refused.code)
                 with self._store.transaction() as tx:
                     rows.set_aside(tx, approval_id)
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             self._resolved(held, binding)
         expired = self.sweep()

@@ -90,9 +90,9 @@ record and is answered ``conflict``/``already_resolved``. A store that lets two 
 refuses the second one's write instead; the dispatcher then answers ``unavailable``, keeps no receipt, and
 the same command retried is ``already_resolved``. In both, one answer wins and none is taken twice.
 
-Deadlines, PROVISIONAL (the brief's question to Lucas, not yet answered; built with its recommendation
-(b), marked here so one line changes): 15 minutes for an engine's tool call, 300 seconds for a plugin's
-effect.
+Deadlines, PROVISIONAL (recommended, not decided; pending owner policy on option (b), non-normative until
+ratified per AGENTS.md; configurable at ``DEADLINE_SECONDS`` below so one line changes): 15 minutes for
+an engine's tool call, 300 seconds for a plugin's effect.
 """
 
 from __future__ import annotations
@@ -124,8 +124,8 @@ __all__ = ["DEADLINE_SECONDS", "START_SAYS", "ApprovalQueue", "timestamp_of"]
 
 log = logging.getLogger(__name__)
 
-# PROVISIONAL: the brief's question (b) to Lucas, not yet answered. A plugin effect's deadline is the gate's one
-# named value, so the gate and the queue cannot disagree on it.
+# PROVISIONAL (recommended, not decided; pending owner policy on option (b), per AGENTS.md). A plugin
+# effect's deadline is the gate's one named value, so the gate and the queue cannot disagree on it.
 DEADLINE_SECONDS = {"engine_tool": 15 * 60, "plugin_effect": APPROVAL_DEADLINE_SECONDS}
 RETRY_SECONDS = 1.0  # the deadline worker's pause after a failure before it tries again
 _CONSUME_ATTEMPTS = 12  # a consumption refused by a concurrent writer is read again this many times (about 0.4 s)
@@ -151,7 +151,9 @@ def _tell(fn, *args) -> bool:
     was given) and never reaches the code that committed. True when it took the call."""
     try:
         fn(*args)
-    except Exception as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
         log.error("an approval subscriber failed: %s", type(exc).__name__)
         return False
     return True
@@ -591,7 +593,7 @@ class ApprovalQueue:
                     log.error("approval %s could not be set aside (%s)", approval_id, type(exc).__name__)
                     failure = failure or exc
                     continue
-                self._wake_waiters([approval_id])  # set aside, it is never resolved: its waiters are told now
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             except Exception as exc:  # noqa: BLE001 - one row's failure holds back no other deadline
                 log.error("approval %s could not be expired (%s)", approval_id, type(exc).__name__)
@@ -694,6 +696,7 @@ class ApprovalQueue:
                 log.error("approval %s cannot be read at start (%s); set aside", approval_id, refused.code)
                 with self._store.transaction() as tx:
                     rows.set_aside(tx, approval_id)
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             self._resolved(held, binding)
         expired = self.sweep()

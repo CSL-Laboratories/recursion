@@ -7,7 +7,7 @@ import json
 import re
 import sys
 from datetime import datetime
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, Context, Decimal, localcontext
 from pathlib import Path
 
 # CSL-255 planning assumptions, checked 2026-10-17. No credits deducted.
@@ -30,6 +30,12 @@ def timestamp(value: str) -> datetime:
 
 def estimate(records: list[dict]) -> dict:
     """Keep all events/outcomes; reject contradictory duplicate job evidence."""
+    # Minute rounding and subtotals must not inherit the caller's precision.
+    with localcontext(Context(prec=28)):
+        return _estimate(records)
+
+
+def _estimate(records: list[dict]) -> dict:
     if not isinstance(records, list) or not records:
         raise ValueError("expected a nonempty list of job records")
     seen = {}

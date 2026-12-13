@@ -219,6 +219,8 @@ class Release:
         if not re.fullmatch(f"[0-9a-f]{{{n}}}", source or ""):  # guard: the source is a full id
             raise Refusal(f"'{source}' is not the full id of a commit: a full id is {n} characters "
                           "of 0-9 and a-f. On the branch you review, git rev-parse HEAD prints it")
+        if self.args.confirm_length > n:
+            raise Refusal(f"--confirm-length cannot exceed the {n} characters of a commit id")
         self.check_no_object_is_missing()
         found = self.text("cat-file", "--batch-check", stdin=f"{source}\n".encode()).split()
         if found[1:2] == ["missing"]:  # guard: the source id names an object of this repository
@@ -472,7 +474,7 @@ class Release:
             self.run_scope_gate(release)
             self.secret_scan(release)
             warning = self.warning()
-        except Refusal as refusal:
+        except (Refusal, OSError) as refusal:
             gone = self.git("update-ref", "-d", self.ref, release, ok=(0, 1, 128)).returncode == 0  # guard: a failed release is removed
             if gone:
                 raise Refusal(f"{refusal}. The release branch this run made was removed again", "kept")

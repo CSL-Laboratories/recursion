@@ -42,7 +42,8 @@ def _unsafe_text(text: str) -> bool:
 
 def _printable(text: object) -> str:
     """Escape whatever print() could not encode (a lone surrogate) and any NUL."""
-    return str(text).encode("utf-8", "backslashreplace").decode("utf-8").replace("\0", "\\x00")
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    return str(text).encode(encoding, "backslashreplace").decode(encoding).replace("\0", "\\x00")
 
 
 def errors(pin: object) -> list[str]:

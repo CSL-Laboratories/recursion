@@ -493,20 +493,44 @@ class U36PlainCrossOs(_Leg):
         self.assertNotIn("Traceback", done.stderr)
         self.assertNotIn("\x1b", done.stdout, "plain mode writes no escape")
 
-    def test_recursiond_tui_refuses_off_linux_and_plain_works_on_linux(self) -> None:
-        platform = self.child_platform()
-        env = dict(os.environ, PYTHONPATH=str(CORE), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1")
+    def recursiond(self, *argv: str, stdin: str = "") -> subprocess.CompletedProcess:
+        """``recursiond <argv>`` in a child with no daemon to reach: its runtime and config folders are private."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        env = dict(os.environ, PYTHONPATH=str(CORE), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
+                   XDG_RUNTIME_DIR=folder.name, XDG_CONFIG_HOME=str(Path(folder.name) / "config"), HOME=folder.name)
         env.pop("RECURSION_UI_RESULTS", None)
-        code = "import sys; from recursion_core import _entrypoints; sys.exit(_entrypoints.main(['tui', '--help']))"
-        done = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, env=env,
-                              timeout=60, encoding="utf-8", errors="replace")
-        if platform == "linux":
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertIn("usage", (done.stdout + done.stderr).lower())
-        else:
-            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-            self.assertIn("platform_unsupported", done.stdout + done.stderr)
-        self.assertNotIn("Traceback", done.stderr)
+        code = "import sys; from recursion_core import _entrypoints; sys.exit(_entrypoints.main(sys.argv[1:]))"
+        return subprocess.run([sys.executable, "-B", "-c", code, *argv], input=stdin, capture_output=True,
+                              text=True, env=env, timeout=60, encoding="utf-8", errors="replace")
+
+    def test_recursiond_tui_help_prints_on_every_system(self) -> None:
+        # ``tui --help`` and ``-h`` are answered before the Linux check, as ``--version`` is: usage, exit 0.
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                done = self.recursiond("tui", flag)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue(done.stdout.startswith("usage: recursion-tui"), done.stdout)
+                self.assertNotIn("platform_unsupported", done.stdout + done.stderr)
+                self.assertNotIn("Traceback", done.stderr)
+
+    def test_recursiond_tui_refuses_off_linux_and_plain_works_on_linux(self) -> None:
+        # The TUI itself, not its help: off Linux it is refused before it starts; on Linux it runs line by line.
+        platform = self.child_platform()
+        for argv in (("tui", "--plain"), ("tui",)):
+            with self.subTest(argv=argv):
+                done = self.recursiond(*argv, stdin="list\nconditions\nq\n")
+                if platform == "linux":
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("UNAVAILABLE", done.stdout)
+                    self.assertIn("control_api_unavailable", done.stdout)
+                    self.assertNotIn("platform_unsupported", done.stdout + done.stderr)
+                    self.assertNotIn("\x1b", done.stdout, "plain mode writes no escape")
+                else:
+                    self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                    self.assertIn("platform_unsupported", done.stdout + done.stderr)
+                    self.assertNotIn("UNAVAILABLE", done.stdout, "a refused TUI shows no screen")
+                self.assertNotIn("Traceback", done.stderr)
 
 
 @unittest.skipUnless(sys.platform == "win32", "the refusal of the interactive driver is a win32 fact")

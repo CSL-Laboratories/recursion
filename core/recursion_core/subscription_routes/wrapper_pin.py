@@ -235,13 +235,32 @@ def _version(version: object) -> str:
     return version.strip()
 
 
+def _is_reparse_point(info: os.stat_result) -> bool:
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if not flag:
+        return False
+    return bool(getattr(info, "st_file_attributes", 0) & flag)
+
+
+def _is_link_or_reparse(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or _is_reparse_point(info)
+
+
 def _hash_launcher(path: str, install_root: str) -> str:
-    # Hash the script that would run: a symlink chain is followed and the resolved
-    # file's bytes are hashed. That file must sit under the install root.
-    digest = _hash_target(path, "launcher")
-    if not _within(os.path.realpath(path), os.path.realpath(install_root)):
+    # Hash the script that would run: follow links once, verify install-root
+    # containment before opening, and hash that same target file.
+    if not isinstance(path, str) or not path or not os.path.lexists(path):
+        raise WrapperPinRefused("wrapper_launcher_missing", "launcher")
+    real = os.path.realpath(path)
+    if _is_link_or_reparse(real) or not os.path.isfile(real):
+        raise WrapperPinRefused("wrapper_launcher_missing", "launcher")
+    if not _within(real, os.path.realpath(install_root)):
         raise WrapperPinRefused("launcher_outside_root", "")
-    return digest
+    return _hash_regular(real, "launcher")
 
 
 def _hash_target(path: str, detail: str) -> str:
@@ -299,7 +318,7 @@ def _require_owned_path(path: str, *, directory: bool, detail: str) -> None:
 
 def _manifest(install_root: str, allowed: tuple[str, ...], full_access: bool,
               *, require_owned: bool = False) -> tuple[tuple[str, str], ...]:
-    if not isinstance(install_root, str) or not os.path.isdir(install_root) or os.path.islink(install_root):
+    if not isinstance(install_root, str) or not os.path.isdir(install_root) or _is_link_or_reparse(install_root):
         raise WrapperPinRefused("wrapper_install_missing", "")
     real_root = os.path.realpath(install_root)
     rows: list[tuple[str, str]] = []
@@ -324,14 +343,9 @@ def _manifest(install_root: str, allowed: tuple[str, ...], full_access: bool,
             count += 1
             if count > _MAX_FILES:
                 raise WrapperPinRefused("wrapper_tree_too_large", str(count))
-            mode = os.lstat(path).st_mode
-            if stat.S_ISDIR(mode):
-                pending.append((path, rel + "/", above + (os.path.realpath(path),)))
-            elif stat.S_ISREG(mode):
-                if require_owned:
-                    _require_owned_path(path, directory=False, detail=rel)
-                rows.append((rel, _hash_regular(path, rel)))
-            elif stat.S_ISLNK(mode):
+            info = os.lstat(path)
+            mode = info.st_mode
+            if stat.S_ISLNK(mode) or _is_reparse_point(info):
                 real = os.path.realpath(path)
                 try:
                     target_mode = os.stat(real).st_mode
@@ -340,10 +354,14 @@ def _manifest(install_root: str, allowed: tuple[str, ...], full_access: bool,
                 inside = _within(real, real_root)
                 if not inside and not full_access and not any(_within(real, target) for target in allowed):
                     raise WrapperPinRefused("package_link_outside_root", rel)
-                # The link itself: its text and where it resolves. Retargeting it changes the pin
+                # The link itself: its text and its target path. Retargeting it changes the pin
                 # even when the new target holds the same bytes.
                 where = "in:" + os.path.relpath(real, real_root) if inside else "out:" + real
-                link = os.fsencode(os.readlink(path)) + b"\x00" + os.fsencode(where)
+                try:
+                    link_text = os.readlink(path)
+                except OSError:
+                    raise WrapperPinRefused("wrapper_package_not_a_file", rel) from None
+                link = os.fsencode(link_text) + b"\x00" + os.fsencode(where)
                 if stat.S_ISDIR(target_mode):
                     if require_owned:
                         _require_owned_path(path, directory=True, detail=rel)
@@ -358,6 +376,12 @@ def _manifest(install_root: str, allowed: tuple[str, ...], full_access: bool,
                     rows.append((rel, _link_digest(b"link-file", link + b"\x00" + _hash_regular(real, rel).encode())))
                 else:
                     raise WrapperPinRefused("wrapper_package_not_a_file", rel)
+            elif stat.S_ISDIR(mode):
+                pending.append((path, rel + "/", above + (os.path.realpath(path),)))
+            elif stat.S_ISREG(mode):
+                if require_owned:
+                    _require_owned_path(path, directory=False, detail=rel)
+                rows.append((rel, _hash_regular(path, rel)))
             else:
                 raise WrapperPinRefused("wrapper_package_not_a_file", rel)
     rows.sort()

@@ -68,6 +68,9 @@ class Prompt(NamedTuple):
 
     @property
     def data(self) -> bytes:
+        if (type(self) is Prompt and type(self.tiers) is tuple and len(self.tiers) == 4
+                and all(type(t) is bytes for t in self.tiers)):
+            return b"".join(self.tiers)
         return self.stable + self.tiers[3]
 
 
@@ -135,7 +138,13 @@ def breakpoints(profile: Profile, prompt: Prompt) -> tuple[int, ...]:
     """Byte offsets of the explicit cache marks, at most ``max_breakpoints``: the end of tier 2 first (the
     longest reuse), then the end of tier 1, then of tier 0. None for a provider that matches prefixes itself."""
 
-    ends = (len(prompt.stable), len(prompt.tiers[0]) + len(prompt.tiers[1]), len(prompt.tiers[0]))
+    if (type(prompt) is Prompt and type(prompt.tiers) is tuple and len(prompt.tiers) == 4
+            and all(type(t) is bytes for t in prompt.tiers)):
+        first = len(prompt.tiers[0])
+        pinned = first + len(prompt.tiers[1])
+        ends = (pinned + len(prompt.tiers[2]), pinned, first)
+    else:
+        ends = (len(prompt.stable), len(prompt.tiers[0]) + len(prompt.tiers[1]), len(prompt.tiers[0]))
     marks = sorted({end for end in ends[:profile.max_breakpoints] if end > 0})
     return tuple(marks)
 

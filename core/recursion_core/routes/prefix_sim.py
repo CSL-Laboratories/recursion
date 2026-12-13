@@ -29,6 +29,15 @@ def common_prefix(a: bytes, b: bytes) -> int:
     while at + CHUNK <= limit and a[at:at + CHUNK] == b[at:at + CHUNK]:
         at += CHUNK
     end = min(at + CHUNK, limit)
+    if (type(a) is bytes and type(b) is bytes and end - at > 16
+            and a[at:at + 16] == b[at:at + 16]):
+        at += 16
+        while end - at > 16:
+            mid = (at + end) // 2
+            if a[at:mid] == b[at:mid]:
+                at = mid
+            else:
+                end = mid
     while at < end and a[at] == b[at]:
         at += 1
     return at

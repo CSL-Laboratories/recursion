@@ -117,9 +117,14 @@ def plain(api, stdin: Iterable[str], stdout: TextIO, environ: Mapping[str, str],
         for line in reader.new_lines():
             print(line, file=stdout, flush=True)
 
+    def commands() -> Iterable[str]:
+        with contextlib.suppress(KeyboardInterrupt):
+            for line in stdin:
+                yield line
+
     app.open()
     flush()
-    for raw in stdin:
+    for raw in commands():
         line = raw.strip()
         if line.removeprefix("/") in ("q", "quit", "exit"):
             break
@@ -160,6 +165,14 @@ class Tty:
         self.fd = stdin.fileno()
 
     def size(self) -> os.terminal_size:
+        # Exported dimensions can outlive a resize. Prefer the live display.
+        try:
+            size = os.get_terminal_size()
+        except OSError:
+            pass
+        else:
+            if size.columns > 0 and size.lines > 0:
+                return size
         return shutil.get_terminal_size()
 
     @contextlib.contextmanager
@@ -291,12 +304,13 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
             write(clear + to_ansi(frame, app.color))
 
         loop = Loop(app, api, sink=paint, size=size)
-        write("\x1b[?1049h\x1b[?25l")
     else:  # the full-screen painter homes the cursor and clears below; inline mode never uses it
         painter, reader = InlinePainter(app.color), LogReader(app)
         loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
                     render=lambda: [], size=size)
     try:
+        if alt_screen:
+            write("\x1b[?1049h\x1b[?25l")
         with terminal.cbreak():
             write(PASTE_ON)
             loop.start()

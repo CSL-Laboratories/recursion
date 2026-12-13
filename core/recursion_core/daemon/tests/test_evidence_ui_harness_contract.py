@@ -9,7 +9,8 @@ module, and the two source rules: no POSIX-only module at module scope (UI-1) an
 GUI on darwin waits on its pillar, that ``--gate ga`` asks the PTY leg for its strict budgets, and that the live page
 is the shipped index.html byte for byte. It also pins the darwin GUI at both gates, the resize budget of U3.2 at
 GA, a U3.7 that no pipe or --plain run can turn PASS, and a relative --out made absolute before anything uses
-it. Standard library only.
+it. It also pins that a CSP violation or an unhandled rejection outlives the navigation that replaced its
+document, counted once, and that every .mjs of the browser leg passes node --check. Standard library only.
 """
 from __future__ import annotations
 
@@ -588,6 +589,110 @@ class ARelativeOutIsMadeAbsoluteFirst(unittest.TestCase):
                          (self.base / "rel" / "pty-results.jsonl", self.base / "rel" / "browser-results.jsonl"))
         node_args = self.calls[1][0]
         self.assertEqual(node_args[node_args.index("--out") + 1], str(self.base / "rel"))
+
+
+class ATrappedEventOutlivesItsDocument(unittest.TestCase):
+    """UH-1 across documents: a CSP violation or an unhandled rejection seen by a document that a navigation or a
+    reload replaced, or by a page no longer open, still reaches the run's counters, and no event counts twice. Node
+    runs the leg's own environment().open() and TRAPS against a stand-in browser whose documents are node:vm realms;
+    each "n" is a new document whose init script runs again, as in a real navigation."""
+
+    # c: a CSP violation, r: an unhandled rejection, n: a new document, q: a new document whose reports never
+    # arrive (done() must read it), g: the page leaves context.pages() before done().
+    STEPS = {"navigated": "c n", "both": "c c r n c c c r", "unreported": "q c c r", "gone": "c r g",
+             "reloads": "c n c n n"}
+    WANT = {"navigated": [1, 0], "both": [5, 2], "unreported": [2, 1], "gone": [1, 1], "reloads": [2, 0]}
+    SCRIPT = """import vm from "node:vm";
+import { environment } from "MODULE_URL";
+
+const stub = (target) => new Proxy(target, {
+  get: (t, k) => (k in t || k === "then" ? t[k] : async () => {}),
+});
+
+class Page {
+  constructor(context) { this.context = context; this.doc = null; }
+  on() {}
+  navigate(reporting = true) {
+    const target = new EventTarget();
+    const realm = { addEventListener: (...a) => target.addEventListener(...a) };
+    const binding = this.context.bindings.get("__uiE2eReport");
+    if (binding && reporting) {
+      realm.__uiE2eReport = (...a) => {
+        binding({ context: this.context, page: this }, ...a);
+        return Promise.reject(new Error("the reply finds no document"));
+      };
+    }
+    vm.createContext(realm);
+    for (const script of this.context.scripts) vm.runInContext(`(${script})()`, realm);
+    this.doc = { realm, fire: (type) => target.dispatchEvent(new Event(type)) };
+  }
+  async evaluate(fn) { return vm.runInContext(`(${fn})()`, this.doc.realm); }
+}
+
+class Context {
+  constructor() { this.bindings = new Map(); this.scripts = []; this.live = []; }
+  async exposeBinding(name, callback) { this.bindings.set(name, callback); }
+  async addInitScript(script) { this.scripts.push(String(script)); }
+  async newPage() { const page = stub(new Page(this)); page.navigate(); this.live.push(page); return page; }
+  pages() { return this.live; }
+}
+
+async function run(steps) {
+  const made = [];
+  const browser = { newContext: async () => { const c = stub(new Context()); made.push(c); return c; } };
+  const env = environment(browser, "chromium", { screenshots: false, stages: {} }, { ui_port: 1, gui_port: 2 });
+  const opened = await env.open();
+  for (const step of steps.split(" ")) {
+    if (step === "c") opened.page.doc.fire("securitypolicyviolation");
+    else if (step === "r") opened.page.doc.fire("unhandledrejection");
+    else if (step === "n") opened.page.navigate();
+    else if (step === "q") opened.page.navigate(false);
+    else if (step === "g") made[0].live.length = 0;
+  }
+  await opened.done(null);
+  return env.counters;
+}
+
+const out = {};
+for (const [name, steps] of Object.entries(STEPS_JSON)) out[name] = await run(steps);
+process.stdout.write(JSON.stringify(out));
+"""
+
+    def node(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        return node
+
+    def test_every_mjs_of_the_leg_passes_node_check_and_stays_ascii_lf(self):
+        node = self.node()
+        names = sorted(p.name for p in E2E.glob("*.mjs"))
+        self.assertEqual(names, ["check_e2e_a11y.mjs", "check_e2e_desktop.mjs", "check_e2e_gui.mjs",
+                                 "run_ui_e2e.mjs"])
+        for name in names:
+            with self.subTest(name=name):
+                data = (E2E / name).read_bytes()
+                self.assertTrue(all(byte < 128 for byte in data))
+                self.assertNotIn(b"\r", data)
+                done = subprocess.run([node, "--check", str(E2E / name)], capture_output=True, text=True,
+                                      timeout=60)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_an_event_before_a_navigation_is_kept_and_none_counts_twice(self):
+        node = self.node()
+        script = self.SCRIPT.replace("MODULE_URL", (E2E / "run_ui_e2e.mjs").as_uri())
+        script = script.replace("STEPS_JSON", json.dumps(self.STEPS))
+        done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)  # an unhandled reply rejection would end node non-zero
+        counted = json.loads(done.stdout)
+        got = {name: [c["csp_violations"], c["unhandled_rejections"]] for name, c in counted.items()}
+        self.assertEqual(got, self.WANT)
+        for name, c in counted.items():
+            with self.subTest(name=name):
+                self.assertEqual({k: v for k, v in c.items() if k not in ("csp_violations", "unhandled_rejections")},
+                                 {"console_errors": 0, "page_errors": 0, "d48_blocked_requests": 0,
+                                  "axe_critical_serious": 0})
 
 
 def _strings(value):

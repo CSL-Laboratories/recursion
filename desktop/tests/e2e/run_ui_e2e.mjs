@@ -99,11 +99,48 @@ function launchOptions(engine) {
 // console error; the checks assert those statuses themselves, so such a line is not a runtime error of the page.
 export const RESPONSE_STATUS_LINE = /^Failed to load resource: the server responded with a status of [45][0-9][0-9]\b/;
 
+// UH-1 across documents: each CSP violation and unhandled rejection is reported to the context the moment it fires,
+// under its document's own random name and its number there, so the count outlives the navigation or reload that
+// replaces that document. done() also reads every live document, for an event whose report did not arrive.
 const TRAPS = () => {
-  globalThis.__uiE2e = { csp: 0, rejections: 0 };
-  globalThis.addEventListener("securitypolicyviolation", () => { globalThis.__uiE2e.csp += 1; });
-  globalThis.addEventListener("unhandledrejection", () => { globalThis.__uiE2e.rejections += 1; });
+  const seen = { doc: `${Date.now().toString(36)}.${Math.random().toString(36).slice(2)}`, csp: 0, rejections: 0 };
+  globalThis.__uiE2e = seen;
+  const count = (kind) => {
+    seen[kind] += 1;
+    try {
+      const sent = globalThis.__uiE2eReport(kind, seen.doc, seen[kind]);
+      if (sent && typeof sent.catch === "function") sent.catch(() => {});
+    } catch {
+      // no binding in this document: done() reads its count instead
+    }
+  };
+  globalThis.addEventListener("securitypolicyviolation", () => count("csp"));
+  globalThis.addEventListener("unhandledrejection", () => count("rejections"));
 };
+
+// Counts each trapped event once, keyed by its document and its number there, whether the binding reported it,
+// done() read it, or both.
+function trapCounter(counters) {
+  const fields = { csp: "csp_violations", rejections: "unhandled_rejections" };
+  const keys = new Set();
+  const add = (kind, doc, n) => {
+    if (!Object.hasOwn(fields, kind) || typeof doc !== "string" || !Number.isInteger(n) || n < 1) return;
+    const key = `${kind}/${doc}/${n}`;
+    if (keys.has(key)) return;
+    keys.add(key);
+    counters[fields[kind]] += 1;
+  };
+  return {
+    report: add,
+    read(seen) {
+      if (!seen || typeof seen.doc !== "string") return;
+      for (const kind of Object.keys(fields)) {
+        const total = Number.isInteger(seen[kind]) ? seen[kind] : 0;
+        for (let n = 1; n <= total; n += 1) add(kind, seen.doc, n);
+      }
+    },
+  };
+}
 
 export function environment(browser, engine, args, info) {
   const counters = Object.fromEntries(COUNTERS.map((name) => [name, 0]));
@@ -141,6 +178,8 @@ export function environment(browser, engine, args, info) {
       if (cookie && info.token) {
         await context.addCookies([{ name: "recursion_device", value: info.token, domain: "127.0.0.1", path: "/" }]);
       }
+      const traps = trapCounter(counters);
+      await context.exposeBinding("__uiE2eReport", (source, kind, doc, n) => { traps.report(kind, doc, n); });
       await context.addInitScript(TRAPS);
       const page = await context.newPage();
       page.on("console", (message) => {
@@ -153,11 +192,9 @@ export function environment(browser, engine, args, info) {
         async done(name) {
           for (const open of context.pages()) {
             try {
-              const seen = await open.evaluate(() => globalThis.__uiE2e ?? { csp: 0, rejections: 0 });
-              counters.csp_violations += seen.csp;
-              counters.unhandled_rejections += seen.rejections;
+              traps.read(await open.evaluate(() => globalThis.__uiE2e ?? null));
             } catch {
-              // a page that navigated away or closed keeps no count to read
+              // a page between documents has none to read; its earlier documents reported as their events fired
             }
           }
           if (args.screenshots && name) {

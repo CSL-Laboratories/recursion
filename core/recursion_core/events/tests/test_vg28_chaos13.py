@@ -434,6 +434,35 @@ class ObserveTests(unittest.TestCase):
         self.assertTrue(observe._stat_is_reparse(os.lstat(link)))
         self.assertFalse(observe._real_dir(link))
 
+    def test_the_record_mode_is_set_while_its_path_lock_is_held(self) -> None:
+        path = os.path.join(_scratch(self), "record.json")
+        real_chmod, held = os.chmod, []
+
+        def spy_chmod(target, mode, *args, **kwargs):
+            if target == path:
+                held.append(observe._nt_lock_key(path) in observe._NT_PATH_LOCKS)
+            return real_chmod(target, mode, *args, **kwargs)
+
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "chmod", side_effect=spy_chmod):
+            observe._write_bytes(path, b"{}\n", dir_fd=None)
+        self.assertEqual(held, [True])
+        with open(path, "rb") as handle:
+            self.assertEqual(handle.read(), b"{}\n")
+
+    def test_a_record_path_seen_as_a_junction_keeps_its_mode(self) -> None:
+        path = os.path.join(_scratch(self), "record.json")
+        real_chmod, real_check, touched = os.chmod, observe._path_is_link_or_junction, []
+
+        def spy_chmod(target, mode, *args, **kwargs):
+            if target == path:
+                touched.append(mode)
+            return real_chmod(target, mode, *args, **kwargs)
+
+        with mock.patch.object(os, "name", "nt"), mock.patch.object(os, "chmod", side_effect=spy_chmod), \
+                mock.patch.object(observe, "_path_is_link_or_junction", side_effect=lambda p: p == path or real_check(p)):
+            observe._write_bytes(path, b"{}\n", dir_fd=None)
+        self.assertEqual(touched, [])
+
 
 # ----------------------------------------------------------------------------- BUG-11 and V-3: setup/deny.py
 class DenyTests(unittest.TestCase):

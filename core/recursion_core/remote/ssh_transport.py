@@ -60,8 +60,8 @@ from recursion_core.control.client import DEFAULT_TIMEOUT_S as SOCKET_TIMEOUT_S
 from recursion_core.control_transport.errors import PeerNotAdmitted, TransportBusy, TransportRefused
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_frame
 
-from .codec import (BUSY_MESSAGE, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_VERSION, UNAVAILABLE, Message, frame_refusal,
-                    read_message, relay_error_of)
+from .codec import (BUSY_MESSAGE, HELLO_MAX_FRAME_BYTES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_VERSION, UNAVAILABLE,
+                    Message, frame_refusal, read_message, relay_error_of)
 from .relay import RELAY_COMMAND
 
 HELLO_TIMEOUT_S = 30.0
@@ -306,6 +306,10 @@ class SshRelayClient:
     not read or copy, which carries none. ``close_grace_s`` is how long ending the session waits before it
     kills (``None``: ``CLOSE_GRACE_S``; ``0``: kill at once). ``spawn`` (``subprocess.Popen``) and ``ssh``
     (the argv prefix) are injectable, so tests run a fake ssh and never a real one.
+
+    ``max_frame_bytes`` bounds every frame read after the hello. The relay writes its hello whole whatever
+    its own size setting (``Relay.serve``), so the hello alone is read under ``HELLO_MAX_FRAME_BYTES`` when
+    that is more: a client set to 128 bytes still comes up against a relay set to 128 bytes.
     """
 
     def __init__(
@@ -573,9 +577,14 @@ class SshRelayClient:
         return True
 
     def _read_replies(self, stdout: Any) -> None:
+        # The first frame answers the hello, which the relay writes whole whatever its own size setting
+        # (``Relay.serve``): it is read under the handshake's own bound, and every later one under this
+        # client's limit.
+        limit = max(self._max_frame_bytes, HELLO_MAX_FRAME_BYTES)
         try:
             while True:
-                message = read_message(stdout, max_bytes=self._max_frame_bytes)
+                message = read_message(stdout, max_bytes=limit)
+                limit = self._max_frame_bytes
                 if message is None:
                     self._put(("eof", "eof"))
                     return

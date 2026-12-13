@@ -102,6 +102,7 @@ from recursion_core.shown_address import shown_address
 from .codec import (BUSY_MESSAGE, DELIVERED_VALUES, HELLO_OP, NOT_ADMITTED_MESSAGE, RELAY_LAYER, RELAY_OP_PREFIX,
                     RELAY_VERSION, UNAVAILABLE, Message, RefusedFrame, ascii_text, copyable_id, daemon_reply, fitted,
                     frame_refusal, read_message, relay_error, relay_error_of, write_message)
+from .codec import HELLO_MAX_FRAME_BYTES
 from .pairing import DEVICE_SCOPES, PairingRefused, device_scopes
 from .relay_store import KeyWindow, RefusalRecord, RelayStateRefused, relay_folder
 from .rights import NEEDS_ALL, key_rights, needs
@@ -348,6 +349,11 @@ class Relay:
         # setting below it would refuse every session before its first request (the hello stays bounded: a
         # label, an address, the rights and the caps).
         self._hello_bytes = len(encode_frame(self.hello())) - HEADER.size
+        if self._hello_bytes > HELLO_MAX_FRAME_BYTES:
+            # A client set to a smaller frame reads no longer hello (codec.HELLO_MAX_FRAME_BYTES): every
+            # session of such a client would fail its handshake, so the relay does not start.
+            raise ValueError(f"the relay's hello takes {self._hello_bytes} bytes, above {HELLO_MAX_FRAME_BYTES},"
+                             " the most a client reads of it: name fewer rights or set smaller caps")
 
     def grant(self) -> dict:
         """What this key reaches, for status: the device, its rights and the caps (``None`` is no limit)."""

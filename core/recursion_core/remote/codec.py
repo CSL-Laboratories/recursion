@@ -38,6 +38,12 @@ RELAY_VERSION = 1
 RELAY_LAYER = "relay"
 RELAY_OP_PREFIX = "relay_"
 HELLO_OP = "relay_hello"
+# The most a client reads of the relay's answer to its hello. The relay writes that answer whole whatever
+# its frame size setting (``Relay.serve``), so a client set below this reads the hello alone under this
+# bound and every later frame under its own limit. The longest hello the relay's command line can make (a
+# 64-character label, every right of the table, 18-digit caps) is about 1 KiB; a relay whose hello would
+# be longer than this refuses to start.
+HELLO_MAX_FRAME_BYTES = 4096
 # The word the CLI's socket client answers with when the control API cannot be reached (control.client).
 UNAVAILABLE = "control_api_unavailable"
 DELIVERED_VALUES = (False, "unknown", True)

@@ -69,18 +69,21 @@ def main():
             [sys.executable, '-I', '-c',
              'import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); time.sleep(3600)'],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        emit(type='system', subtype='stand_in_helper', helper_pid=helper.pid,
-             note='helper ignores SIGINT and sits in its own session: only a tree kill ends it')
-    match = re.search(r'ticks=(\d+)', prompt)
-    ticks = int(match.group(1)) if match else None
-    count = 0
-    while ticks is None or count < ticks:
-        count += 1
-        emit(type='assistant', message={'content': [{'type': 'text', 'text': f'stand-in engine tick {count}'}]})
-        time.sleep(0.05 if 'fast=1' in prompt else 0.5)
-    if helper is not None:
-        helper.kill()
-        helper.wait()
+    try:
+        if helper is not None:
+            emit(type='system', subtype='stand_in_helper', helper_pid=helper.pid,
+                 note='helper ignores SIGINT and sits in its own session: only a tree kill ends it')
+        match = re.search(r'ticks=(\d+)', prompt)
+        ticks = int(match.group(1)) if match else None
+        count = 0
+        while ticks is None or count < ticks:
+            count += 1
+            emit(type='assistant', message={'content': [{'type': 'text', 'text': f'stand-in engine tick {count}'}]})
+            time.sleep(0.05 if 'fast=1' in prompt else 0.5)
+    finally:
+        if helper is not None:
+            helper.kill()
+            helper.wait()
     emit(type='result', subtype='success', is_error=False, result=f'stand-in engine finished after {count} ticks')
     return 0
 

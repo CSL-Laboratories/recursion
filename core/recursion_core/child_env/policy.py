@@ -92,6 +92,8 @@ from types import MappingProxyType
 __all__ = [
     "BASE_NAMES",
     "ENGINE_PROFILES",
+    "ROUTE_PROFILES",
+    "profile_for",
     "EngineProfile",
     "AUTH_MODES",
     "ChildRoute",
@@ -316,6 +318,27 @@ ENGINE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
     }
 )
 
+# R7 engines that run their own vendor CLI directly (not through subscription_routes). Kept apart from
+# ENGINE_PROFILES, whose two rows the B1 tests pin by name (tests/test_child_env.py:187-188); build_child_env
+# applies every rule to both tables alike, and tests/test_route_profiles.py runs the generic ENGINE_PROFILES
+# invariants over this table. Hosts are compared only (NO_PROXY bypass check); never connected to.
+_GROK_SCRUB = ("XAI_API_KEY", "GROK_HOME", "XAI_BASE_URL")
+_GEMINI_SCRUB = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_CLI_HOME", "GOOGLE_APPLICATION_CREDENTIALS")
+ROUTE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
+    {
+        "grok": EngineProfile("grok", BASE_NAMES, ("api.x.ai",), _GROK_SCRUB, key_name="XAI_API_KEY"),
+        "gemini_cli": EngineProfile("gemini_cli", BASE_NAMES, ("generativelanguage.googleapis.com",),
+                                    _GEMINI_SCRUB, key_name="GEMINI_API_KEY"),
+    }
+)
+
+
+def profile_for(engine: object) -> EngineProfile | None:
+    """The child-env profile of an engine: ENGINE_PROFILES first, then ROUTE_PROFILES; None otherwise."""
+    if not isinstance(engine, str):
+        return None
+    return ENGINE_PROFILES.get(engine) or ROUTE_PROFILES.get(engine)
+
 
 class ValidatedEnv(Mapping[str, str]):
     """An environment ``build_child_env`` produced. Only this type is accepted by the launch boundary."""
@@ -392,7 +415,7 @@ def build_child_env(
         return _build_nt_child_env(engine, home=home, auth_mode=auth_mode, route=route, parent=parent, overrides=overrides)
     if not _posix_supported():
         raise EnvRefused(None, "platform_unsupported")
-    profile = ENGINE_PROFILES.get(engine) if isinstance(engine, str) else None
+    profile = profile_for(engine)
     if profile is None:
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
@@ -699,7 +722,7 @@ def _build_nt_child_env(
     ``home`` and are not a parent value and not an override.
     """
 
-    profile = ENGINE_PROFILES.get(engine) if isinstance(engine, str) else None
+    profile = profile_for(engine)
     if profile is None:
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:

@@ -670,8 +670,13 @@ def _check_json(value):
     if value is None or kind is str or kind is bool or kind is int or kind is float:
         return
     if kind is list:
+        # Visit the first item recursively to preserve the nesting limit at this depth.
+        visited = False
         for item in value:
+            if visited and type(item) is str:
+                continue
             _check_json(item)
+            visited = True
         return
     if kind is dict:
         for key, item in value.items():

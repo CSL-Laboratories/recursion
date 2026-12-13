@@ -102,6 +102,7 @@ class OwnerLockTable:
         self._cv = threading.Condition()
         self._owner: dict[str, str] = {}
         self._count: dict[str, int] = {}
+        self._held_by_owner: dict[str, set[str]] | None = {}
 
     def acquire(self, owner: str, keys: list[str]) -> None:
         if not isinstance(owner, str) or not owner:
@@ -110,7 +111,12 @@ class OwnerLockTable:
         if not ordered:
             return
         with self._cv:
-            held = [key for key, who in self._owner.items() if who == owner]
+            # Exact strings have stable equality and hashes. Preserve the original comparison
+            # behavior for subclasses and other key types by falling back to the scan.
+            if type(owner) is not str or any(type(key) is not str for key in ordered):
+                self._held_by_owner = None
+            held = (self._held_by_owner.get(owner, ()) if self._held_by_owner is not None
+                    else [key for key, who in self._owner.items() if who == owner])
             fresh = [key for key in ordered if self._owner.get(key) != owner]
             if held and fresh and min(fresh) < max(held):
                 raise LockOrderError(min(fresh), max(held))
@@ -122,6 +128,11 @@ class OwnerLockTable:
                 else:
                     self._owner[key] = owner
                     self._count[key] = 1
+                    if self._held_by_owner is not None:
+                        held = self._held_by_owner.get(owner)
+                        if held is None:
+                            held = self._held_by_owner[owner] = set()
+                        held.add(key)
 
     def release(self, owner: str, keys: list[str]) -> None:
         with self._cv:
@@ -133,7 +144,13 @@ class OwnerLockTable:
                 self._count[key] -= 1
                 if self._count[key] == 0:
                     del self._count[key]
+                    actual_owner = self._owner[key]
                     del self._owner[key]
+                    if self._held_by_owner is not None:
+                        held = self._held_by_owner[actual_owner]
+                        held.remove(key)
+                        if not held:
+                            del self._held_by_owner[actual_owner]
             self._cv.notify_all()
 
     def held_keys(self) -> list[str]:
@@ -203,7 +220,8 @@ class KillTree(Protocol):
     whatever is left after the grace period, via ``cgroup.kill`` and pidfds); ``confirm`` is not a
     read-only check: it may end what is still in the run's cgroup before it answers (the daemon's
     ``UnitKillTree`` does so through ``cgroup_clear``), with ``timeout_s`` as its deadline, and then
-    answers whether the cgroup is empty, or whether this Stop removed it. Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
+    answers whether the cgroup is empty, or whether this Stop removed it.
+    Never ``PR_SET_PDEATHSIG`` or ``preexec_fn``."""
 
     def request_stop(self, cgroup: str) -> None: ...
 
@@ -513,7 +531,8 @@ class InMemoryRunRegistry:
             members = [_member(m) for m in current.get("members") or []]
         if stored.get("state") == "stopped":
             attestation = stored.get("stop_attestation")
-            minted = current is None or current.get("cgroup") != stored.get("cgroup") or not current.get("cgroup_marker")
+            minted = (current is None or current.get("cgroup") != stored.get("cgroup")
+                      or not current.get("cgroup_marker"))
             if (minted and isinstance(attestation, dict) and attestation.get("cgroup_marker") is None
                     and attestation.get("cgroup") == stored.get("cgroup")):
                 attestation["cgroup_marker"] = stored.get("cgroup_marker")

@@ -628,9 +628,14 @@ def _one_line(value: object, limit: int) -> bool:
 
 
 def _deeper_than(body: bytes, limit: int) -> bool:
-    """Whether ``body`` opens more than ``limit`` arrays and objects inside one another. One pass over the line,
-    no recursion and no JSON read; brackets inside a string are text. A line that is not JSON may be counted
+    """Whether ``body`` opens more than ``limit`` arrays and objects inside one another. No recursion and
+    no JSON read; brackets inside a string are text. A line that is not JSON may be counted
     oddly here, and is ``not_json`` either way."""
+    # Even counting brackets in strings, this is an upper bound on nesting.
+    if type(body) is bytes and type(limit) is int and (
+        len(body) <= limit or body.count(b"[") + body.count(b"{") <= limit
+    ):
+        return False
     depth = 0
     for token in _NESTING.finditer(body):
         kind = token.lastindex

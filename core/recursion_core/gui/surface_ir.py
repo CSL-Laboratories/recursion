@@ -21,7 +21,9 @@ write the same leaves under compare-and-swap on ``state_rev``. A stale agent get
 intervening patches; a human edit wins over intervening agent edits and loses only to another
 human edit of the same leaf. Either side may pin a leaf; a human pin blocks the agent, an agent
 pin never blocks the human. Every human edit becomes a ``surface.user_delta`` event stamped as
-untrusted UI data for the model's volatile tail.
+untrusted UI data for the model's volatile tail. A caller more than ``HISTORY_MAX`` edits behind
+gets ``RESYNC_REQUIRED`` with the whole current state, one replace per leaf, never a partial
+list of patches that could read as all of them.
 
 Effectful actions (E2) are host bindings only. Their approval lines and any session hold bind the
 surface's ``state_rev`` and the host's ``workspace_tree_epoch``, so a change to either needs a new
@@ -696,7 +698,11 @@ def _bound(item):
 
 
 def render_desktop(doc, leaves=None) -> list:
-    """Desktop projection: inert nodes (tag, textContent, data-* attrs, aria) inside #workspace."""
+    """Desktop projection: inert nodes (tag, textContent, data-* attrs, aria) inside #workspace.
+
+    A select carries its admitted options as ``option`` children, each read like its value, and
+    a stepper its ``data-min``, ``data-max`` and ``data-step``, so a client can offer valid edits.
+    """
     doc = admit_document(doc)
     values = _leaf_values(doc, leaves)
     nodes = []
@@ -729,9 +735,15 @@ def render_desktop(doc, leaves=None) -> list:
         else:
             kids.append(_node("p", f"diff +{w['added_lines']} -{w['removed_lines']} ({w['reversibility']})"))
             for c in w["controls"]:
-                kids.append(_node("output", _reading(values[c["id"]], ascii_only=False),
-                                  attrs={**_bound(c), "data-key": c["id"], "data-kind": c["type"]},
-                                  aria={"label": escape_text(c["label"])}))
+                attrs = {**_bound(c), "data-key": c["id"], "data-kind": c["type"]}
+                options = []
+                if c["type"] == "stepper":
+                    attrs.update({"data-min": c["min"], "data-max": c["max"], "data-step": c["step"]})
+                elif c["type"] == "select":
+                    options = [_node("option", _reading(o, ascii_only=False), attrs={"data-index": j})
+                               for j, o in enumerate(c["options"])]
+                kids.append(_node("output", _reading(values[c["id"]], ascii_only=False), attrs=attrs,
+                                  aria={"label": escape_text(c["label"])}, children=options))
             for b in w["actions"]:
                 kids.append(_node("button", escape_text(b["label"]), attrs={**_bound(b), "type": "button"},
                                   aria={"label": escape_text(b["label"])}))
@@ -976,7 +988,7 @@ class VetoLedger:
 class _Surface:
     __slots__ = ("surface_id", "doc", "digest", "run_id", "human", "lifecycle", "rev", "leaves",
                  "controls", "control_by_action", "buttons", "host_local", "bindings", "grant",
-                 "pins", "history", "undone", "holds")
+                 "pins", "history", "undone", "holds", "written")
 
     def __init__(self, surface_id, doc, digest, run_id, human, grant, bindings):
         self.surface_id = surface_id
@@ -1007,6 +1019,8 @@ class _Surface:
         self.history = deque(maxlen=HISTORY_MAX)
         self.undone = set()
         self.holds = {}
+        # The history entry of each leaf's last write; a leaf absent here holds its admitted value.
+        self.written = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1505,6 +1519,11 @@ class SurfaceAuthority:
             since = [e for e in s.history if e["rev"] > expected_rev]
             oldest = s.history[0]["rev"] if s.history else s.rev + 1
             lost = expected_rev + 1 < oldest
+            if lost:
+                # Some edit after expected_rev has left the history, so the patches since are not all
+                # of them and would leave an older leaf stale. Ask for a full reread and carry the
+                # whole current state instead.
+                return _operate_reply("RESYNC_REQUIRED", s.rev, self._snapshot(s))
             human_clash = any(e["by"] == HUMAN and e["leaf"] == leaf for e in since)
             if principal == AGENT or lost or human_clash:
                 return _operate_reply("CONFLICT", s.rev, [self._delta(s, e) for e in since])
@@ -1525,6 +1544,7 @@ class SurfaceAuthority:
             s.leaves[leaf] = value
             s.history.append({"rev": s.rev, "leaf": leaf, "old": old, "new": value, "by": principal,
                               "kind": kind})
+            s.written[leaf] = s.history[-1]
         if principal == HUMAN:
             if s.pins.get(leaf) == AGENT:
                 del s.pins[leaf]
@@ -1546,6 +1566,22 @@ class SurfaceAuthority:
         by = "untrusted_ui:" + s.surface_id if e["by"] == HUMAN else AGENT
         return {"op": "replace", "path": "/leaves/" + e["leaf"], "value": e["new"], "rev": e["rev"],
                 "principal": by, "data_class": DATA_CLASS}
+
+    def _snapshot(self, s) -> list:
+        """The whole current state for RESYNC_REQUIRED: one replace per leaf, in document order.
+
+        A written leaf keeps the rev and principal of its last write; a leaf never written reads
+        at rev 1 from the agent, whose document admitted it.
+        """
+        out = []
+        for leaf in s.controls:
+            entry = s.written.get(leaf)
+            if entry is None:
+                out.append({"op": "replace", "path": "/leaves/" + leaf, "value": s.leaves[leaf],
+                            "rev": 1, "principal": AGENT, "data_class": DATA_CLASS})
+            else:
+                out.append(self._delta(s, entry))
+        return out
 
     def _authorize(self, s, binding):
         required = frozenset(binding.capabilities)

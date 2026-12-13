@@ -1662,5 +1662,197 @@ class CitationPlainSourceTests(unittest.TestCase):
         self.assertIn("<query not shown>", self.source_line("https://venue.example.org/hours?line=" + secret))
 
 
+
+class HistoryLostResyncTests(unittest.TestCase):
+    """More than HISTORY_MAX intervening edits: an explicit reread signal and the whole state."""
+
+    def setUp(self):
+        self.auth = authority()
+        self.sid = emitted(self.auth)
+        self.base = self.auth.read(self.sid)["leaves"]
+
+    def toggle_notify(self, times):
+        for n in range(times):
+            rev = self.auth.read(self.sid)["state_rev"]
+            self.assertEqual(self.auth.operate(self.sid, rev, "set_notify", n % 2 == 0)["status"], "OK")
+
+    def applied(self, leaves, patches):
+        leaves = dict(leaves)
+        for patch in patches:
+            root, name = patch["path"].rsplit("/", 1)
+            self.assertEqual(root, "/leaves")
+            leaves[name] = patch["value"]
+        return leaves
+
+    def test_note_then_history_max_toggles_asks_a_stale_agent_to_reread(self):
+        self.assertEqual(self.auth.operate(self.sid, 1, "set_note", "Late arrival")["state_rev"], 2)
+        self.toggle_notify(ir.HISTORY_MAX)
+        current = self.auth.read(self.sid)
+        self.assertEqual(current["state_rev"], 2 + ir.HISTORY_MAX)
+        reply = self.auth.operate(self.sid, 1, "set_party", 3)
+        self.assertEqual(tuple(reply), ir.TOOL_RETURNS["surface.operate"])
+        self.assertEqual((reply["status"], reply["state_rev"]), ("RESYNC_REQUIRED", 2 + ir.HISTORY_MAX))
+        self.assertEqual((reply["ticket"], reply["lines"]), (None, None))
+        self.assertEqual([d["path"] for d in reply["conflict"]],
+                         ["/leaves/notify", "/leaves/seat", "/leaves/note", "/leaves/party"])
+        self.assertEqual([(d["value"], d["rev"], d["principal"]) for d in reply["conflict"]],
+                         [(False, 2 + ir.HISTORY_MAX, "agent"), ("Aisle", 1, "agent"),
+                          ("Late arrival", 2, "agent"), (2, 1, "agent")])
+        self.assertTrue(all(d["op"] == "replace" and d["data_class"] == "TOOL_DATA_ONLY"
+                            for d in reply["conflict"]))
+        self.assertEqual(self.applied(self.base, reply["conflict"]), current["leaves"])
+        self.assertEqual(self.applied(self.base, reply["conflict"])["note"], "Late arrival")
+        after = self.auth.read(self.sid)
+        self.assertEqual((after["state_rev"], after["leaves"]), (current["state_rev"], current["leaves"]))
+
+    def test_one_more_than_history_max_toggles_also_asks_for_a_reread(self):
+        self.auth.operate(self.sid, 1, "set_note", "Late arrival")
+        self.toggle_notify(ir.HISTORY_MAX + 1)
+        reply = self.auth.operate(self.sid, 1, "set_party", 3)
+        self.assertEqual(reply["status"], "RESYNC_REQUIRED")
+        self.assertEqual(self.applied(self.base, reply["conflict"]), self.auth.read(self.sid)["leaves"])
+        reply = self.auth.operate(self.sid, 2, "set_party", 3)
+        self.assertEqual(reply["status"], "RESYNC_REQUIRED")
+        self.assertEqual(reply["conflict"][0], {"op": "replace", "path": "/leaves/notify", "value": True,
+                                                "rev": 3 + ir.HISTORY_MAX, "principal": "agent",
+                                                "data_class": "TOOL_DATA_ONLY"})
+
+    def test_a_stale_human_is_asked_to_reread_and_nothing_lands(self):
+        self.auth.operate(self.sid, 1, "set_note", "Late arrival")
+        self.toggle_notify(ir.HISTORY_MAX)
+        before = self.auth.read(self.sid)
+        reply = self.auth.user_delta(self.sid, 1, "party", 5, human=HUMAN)
+        self.assertEqual((reply["status"], reply["state_rev"]), ("RESYNC_REQUIRED", before["state_rev"]))
+        self.assertEqual(self.applied(self.base, reply["conflict"]), before["leaves"])
+        self.assertEqual(self.auth.read(self.sid)["leaves"], before["leaves"])
+        self.assertEqual(self.auth.events(), [])
+
+    def test_a_human_written_leaf_keeps_its_untrusted_stamp_in_the_state(self):
+        self.assertEqual(self.auth.user_delta(self.sid, 1, "note", "Late arrival", human=HUMAN)["status"], "OK")
+        self.toggle_notify(ir.HISTORY_MAX)
+        reply = self.auth.operate(self.sid, 1, "set_party", 3)
+        self.assertEqual(reply["status"], "RESYNC_REQUIRED")
+        note = next(d for d in reply["conflict"] if d["path"] == "/leaves/note")
+        self.assertEqual(note, {"op": "replace", "path": "/leaves/note", "value": "Late arrival", "rev": 2,
+                                "principal": "untrusted_ui:" + self.sid, "data_class": "TOOL_DATA_ONLY"})
+
+    def test_complete_history_stays_an_exact_conflict(self):
+        self.auth.operate(self.sid, 1, "set_note", "Late arrival")
+        self.toggle_notify(ir.HISTORY_MAX)
+        reply = self.auth.operate(self.sid, 2, "set_party", 3)
+        self.assertEqual((reply["status"], reply["state_rev"]), ("CONFLICT", 2 + ir.HISTORY_MAX))
+        self.assertEqual([d["rev"] for d in reply["conflict"]], list(range(3, 3 + ir.HISTORY_MAX)))
+        self.assertEqual({d["path"] for d in reply["conflict"]}, {"/leaves/notify"})
+        at_two = dict(self.base, note="Late arrival")
+        self.assertEqual(self.applied(at_two, reply["conflict"]), self.auth.read(self.sid)["leaves"])
+        reply = self.auth.user_delta(self.sid, 2, "party", 5, human=HUMAN)
+        self.assertEqual((reply["status"], reply["state_rev"]), ("OK", 3 + ir.HISTORY_MAX))
+
+    def test_a_reread_lets_the_caller_write_again(self):
+        self.auth.operate(self.sid, 1, "set_note", "Late arrival")
+        self.toggle_notify(ir.HISTORY_MAX)
+        self.assertEqual(self.auth.operate(self.sid, 1, "set_party", 3)["status"], "RESYNC_REQUIRED")
+        rev = self.auth.read(self.sid)["state_rev"]
+        self.assertEqual(self.auth.operate(self.sid, rev, "set_party", 3), {
+            "status": "OK", "state_rev": rev + 1, "conflict": None, "ticket": None, "lines": None})
+
+
+class DesktopControlMetadataTests(unittest.TestCase):
+    """Select options and stepper bounds reach the inert desktop projection."""
+
+    @staticmethod
+    def outputs(doc):
+        return {n["attrs"]["data-key"]: n for n in walk(render_desktop(doc)) if n["tag"] == "output"}
+
+    @staticmethod
+    def control(doc, cid):
+        return next(c for c in widget(doc, "booking")["controls"] if c["id"] == cid)
+
+    def test_select_carries_its_options(self):
+        seat = self.outputs(sample())["seat"]
+        self.assertEqual(seat["attrs"]["data-kind"], "select")
+        self.assertEqual(seat["children"], [
+            {"tag": "option", "textContent": '"Aisle"', "attrs": {"data-index": 0}, "aria": {},
+             "scope": "#workspace", "children": []},
+            {"tag": "option", "textContent": '"Window"', "attrs": {"data-index": 1}, "aria": {},
+             "scope": "#workspace", "children": []}])
+        self.assertIn(seat["textContent"], [o["textContent"] for o in seat["children"]])
+
+    def test_changing_select_options_changes_the_projection(self):
+        first = json.dumps(render_desktop(sample()), sort_keys=True)
+        doc = sample()
+        self.control(doc, "seat")["options"] = ["Aisle", "Window", "Middle"]
+        second = render_desktop(doc)
+        self.assertNotEqual(json.dumps(second, sort_keys=True), first)
+        seat = next(n for n in walk(second) if n["tag"] == "output" and n["attrs"]["data-key"] == "seat")
+        self.assertEqual([o["textContent"] for o in seat["children"]], ['"Aisle"', '"Window"', '"Middle"'])
+        doc = sample()
+        self.control(doc, "seat")["options"] = ["Window", "Aisle"]
+        self.assertNotEqual(json.dumps(render_desktop(doc), sort_keys=True), first)
+
+    def test_option_text_is_read_and_escaped_like_values(self):
+        doc = sample()
+        odd = 'Row "A" \\ 2'
+        self.control(doc, "seat").update(options=[odd, "Caf\u00e9"], value=odd)
+        seat = self.outputs(doc)["seat"]
+        self.assertEqual([o["textContent"] for o in seat["children"]], ['"Row \\"A\\" \\\\ 2"', '"Caf\u00e9"'])
+        self.assertEqual(seat["textContent"], seat["children"][0]["textContent"])
+        for option in ("\x1b[31mred", "\x9b31m", "<script>x", "java" + "script:x", "a\u202eb", "a\u200bb",
+                       "x onclick=y", "a\x00b"):
+            doc = sample()
+            self.control(doc, "seat")["options"] = ["Aisle", option]
+            with self.subTest(option=ascii(option)):
+                self.assertRaises(AdmissionError, render_desktop, doc)
+
+    def test_stepper_carries_its_bounds(self):
+        party = self.outputs(sample())["party"]
+        self.assertEqual((party["attrs"]["data-min"], party["attrs"]["data-max"], party["attrs"]["data-step"]),
+                         (1, 9, 1))
+        self.assertEqual(party["children"], [])
+        doc = sample()
+        self.control(doc, "party").update({"min": -4, "max": 10, "step": 2})
+        party = self.outputs(doc)["party"]
+        self.assertEqual({k: party["attrs"][k] for k in ("data-min", "data-max", "data-step")},
+                         {"data-min": -4, "data-max": 10, "data-step": 2})
+        self.assertEqual(party["textContent"], "2")
+
+    def test_each_stepper_bound_changes_the_projection(self):
+        reference = {"min": 1, "max": 9, "step": 1, "value": 3}
+        doc = sample()
+        self.control(doc, "party").update(reference)
+        seen = {json.dumps(render_desktop(doc), sort_keys=True)}
+        for change in ({"min": 0}, {"max": 7}, {"step": 2}):
+            doc = sample()
+            self.control(doc, "party").update(reference, **change)
+            with self.subTest(change=change):
+                dump = json.dumps(render_desktop(doc), sort_keys=True)
+                self.assertNotIn(dump, seen)
+                seen.add(dump)
+
+    def test_toggle_and_text_input_are_unchanged(self):
+        nodes = self.outputs(sample())
+        base = {"data-action", "data-width", "data-height", "data-key", "data-kind"}
+        for key, reading in (("notify", "no"), ("note", '""')):
+            with self.subTest(key=key):
+                self.assertEqual(set(nodes[key]["attrs"]), base)
+                self.assertEqual((nodes[key]["textContent"], nodes[key]["children"]), (reading, []))
+        self.assertEqual(set(nodes["seat"]["attrs"]), base)
+        self.assertEqual(set(nodes["party"]["attrs"]), base | {"data-min", "data-max", "data-step"})
+
+    def test_metadata_nodes_stay_inert(self):
+        doc = sample()
+        self.control(doc, "seat").update(options=["Aisle", "Window", "Caf\u00e9 \\ door"])
+        self.control(doc, "party").update({"min": 0, "max": 12, "step": 3, "value": 3})
+        allowed = {"tag", "textContent", "attrs", "aria", "scope", "children"}
+        for node in walk(render_desktop(doc)):
+            self.assertEqual(set(node), allowed)
+            self.assertEqual(node["scope"], "#workspace")
+            for key in node["attrs"]:
+                self.assertTrue(key.startswith("data-") or key == "type", key)
+        dump = json.dumps(render_desktop(doc))
+        for word in ("innerHTML", "href", "src", "onclick", "style"):
+            self.assertNotIn(word, dump)
+        self.assertEqual(render_plain(doc), render_plain(copy.deepcopy(doc)))
+
 if __name__ == "__main__":
     unittest.main()

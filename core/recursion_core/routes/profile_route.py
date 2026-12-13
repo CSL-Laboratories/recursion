@@ -15,7 +15,8 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol
-from recursion_core.subscription_routes import ENGINES, SAFE_ENV, SubscriptionRouteRefused, guard_then_spawn
+from recursion_core.subscription_routes import (ENGINES, SAFE_ENV, SubscriptionRouteRefused, WrapperInstall,
+                                                guard_then_spawn)
 
 # driver(process, request, deadline_at, events) -> contract result
 Driver = Callable[..., dict]
@@ -23,11 +24,14 @@ Driver = Callable[..., dict]
 
 class ProfileRouteAdapter(RouteAdapter):
     def __init__(self, engine: str, *args, argv: Callable[[dict], list[str]], driver: Driver,
-                 operator_home: str | None = None, **kwargs) -> None:
+                 operator_home: str | None = None, wrapper: WrapperInstall | None = None, **kwargs) -> None:
         if engine not in c.PROFILE_ENGINES:
             raise ValueError(engine)
+        if wrapper is not None and not isinstance(wrapper, WrapperInstall):
+            raise TypeError("wrapper must be a WrapperInstall or None")
         super().__init__(*args, **kwargs)
-        self.engine, self._argv, self._driver, self._operator_home = engine, argv, driver, operator_home
+        self.engine, self._argv, self._driver = engine, argv, driver
+        self._operator_home, self._wrapper = operator_home, wrapper
 
     def run(self, request: dict, deadline_at: float) -> dict:
         rid, route = request["request_id"], request["route"]
@@ -54,12 +58,17 @@ class ProfileRouteAdapter(RouteAdapter):
                 return c.result(rid, c.LAUNCH_REFUSED, detail=f"no credential for {conn['id']}")
             env[name] = value
         try:
+            argv = self._argv(request)
+            # The route stays pure JSON: a pin given to the adapter wins; a caller may still pass route["wrapper"].
+            wrapper = self._wrapper if self._wrapper is not None else route.get("wrapper")
             # Pi and Hermes refuse without the wrapper pin CSL-786 measures. OpenCode leaves it unset.
             _decision, process = guard_then_spawn(
-                self._launcher, self._argv(request), self.engine, dict(route["profile"]), env,
+                self._launcher, argv, self.engine, dict(route["profile"]), env,
                 route_home=home if isinstance(home, str) else "", parent_env=self._parent_env,
-                operator_home=self._operator_home, wrapper=route.get("wrapper"),
+                operator_home=self._operator_home, wrapper=wrapper,
             )
+        except c.RouteError as err:
+            return c.result(rid, err.code, detail=err.detail)
         except SubscriptionRouteRefused as err:
             return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail=err.cause)
         except OSError as err:

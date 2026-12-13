@@ -1,0 +1,127 @@
+"""Cursor and Antigravity routes through their subscription_routes wrapper guards (R7, ENG-0).
+
+Every launch goes through ``guard_cursor_then_spawn`` or ``guard_antigravity_then_spawn``: the pin, the
+route home and the child env are checked before the launcher is called, and a refusal comes back as
+``subscription_route_refused`` with the policy's cause. Both guards put no credential in the child env,
+so a route whose connection is not ``subscription`` is refused ``launch_refused`` before any check.
+``driver`` owns the run once the guard has passed, as in profile_route.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from recursion_core.routes import contract as c
+from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol
+from recursion_core.subscription_routes import (
+    SAFE_ENV,
+    AntigravityPin,
+    SubscriptionRouteRefused,
+    WrapperInstall,
+    guard_antigravity_then_spawn,
+    guard_cursor_then_spawn,
+)
+
+WRAPPER_ENGINES = ("cursor", "antigravity")
+Driver = Callable[..., dict]
+
+
+class WrapperRouteAdapter(RouteAdapter):
+    """Cursor and Antigravity adapter bound to its verified pin and optional 0-arg pre_launch hook."""
+
+    def __init__(
+        self,
+        engine: str,
+        *args,
+        argv: Callable[[dict], list[str]],
+        driver: Driver,
+        pin: WrapperInstall | tuple[str, str, str, AntigravityPin],
+        operator_home: str | None = None,
+        pre_launch: Callable[[], None] | None = None,
+        **kwargs,
+    ) -> None:
+        if engine not in WRAPPER_ENGINES:
+            raise ValueError(engine)
+        if engine == "cursor":
+            if not isinstance(pin, WrapperInstall):
+                raise TypeError("cursor pin must be a WrapperInstall")
+        else:
+            if (
+                not isinstance(pin, tuple)
+                or len(pin) != 4
+                or not all(isinstance(part, str) and part for part in pin[:3])
+                or not isinstance(pin[3], AntigravityPin)
+            ):
+                raise TypeError("antigravity pin must be (version, binary_path, launcher_path, AntigravityPin)")
+        if pre_launch is not None and not callable(pre_launch):
+            raise TypeError("pre_launch must be a 0-arg callable or None")
+        super().__init__(*args, **kwargs)
+        self.engine = engine
+        self._argv = argv
+        self._driver = driver
+        self._pin = pin
+        self._operator_home = operator_home
+        self._pre_launch = pre_launch
+
+    def run(self, request: dict, deadline_at: float) -> dict:
+        rid, route = request["request_id"], request["route"]
+        if self._pre_launch is not None:
+            try:
+                self._pre_launch()
+            except c.RouteError as err:
+                return c.result(rid, err.code, detail=err.detail)
+        conn = route["connection"]
+        if conn["kind"] != "subscription":
+            return c.result(rid, c.LAUNCH_REFUSED, detail="wrapper route carries no credential")
+        home = route.get("home")
+        if not isinstance(home, str) or not home:
+            return c.result(rid, c.LAUNCH_REFUSED, detail="route.home")
+        env = {name: self._parent_env[name] for name in SAFE_ENV if name in self._parent_env and name != "HOME"}
+        env["HOME"] = home
+        try:
+            argv = self._argv(request)
+            if self.engine == "cursor":
+                _decision, process = guard_cursor_then_spawn(
+                    self._launcher,
+                    argv,
+                    env,
+                    route_home=home,
+                    wrapper=self._pin,
+                    parent_env=self._parent_env,
+                    operator_home=self._operator_home,
+                )
+            else:
+                version, binary_path, launcher_path, agy_pin = self._pin
+                _decision, process = guard_antigravity_then_spawn(
+                    self._launcher,
+                    argv,
+                    env,
+                    version=version,
+                    binary_path=binary_path,
+                    launcher_path=launcher_path,
+                    pin=agy_pin,
+                    route_home=home,
+                    parent_env=self._parent_env,
+                    operator_home=self._operator_home,
+                )
+        except c.RouteError as err:
+            return c.result(rid, err.code, detail=err.detail)
+        except SubscriptionRouteRefused as err:
+            return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail=err.cause)
+        except OSError as err:
+            return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
+        events: list[dict] = []
+        try:
+            return self._driver(process, request, deadline_at, events)
+        except Deadline:
+            process.fence("deadline")
+            return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
+        except _Protocol as err:
+            process.fence("protocol_error")
+            return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+        except OSError as err:
+            process.fence("io_error")
+            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+        except BaseException:
+            process.fence("unexpected_error")
+            raise

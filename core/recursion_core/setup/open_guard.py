@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 
 from recursion_core.setup.deny import denied_paths, is_denied
 
@@ -182,6 +183,17 @@ def inside_root(path: str, root: str) -> bool:
     return real is not None and _inside_real(real, root)
 
 
+def _norm_compare(path: str) -> str:
+    """Normalize case and NTFS ADS for deny-side prefix matching in ``_nested`` only."""
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(path)
+        parts = [part.split(":", 1)[0].rstrip(". ") for part in rest.replace("/", os.sep).split(os.sep)]
+        return (drive + os.sep.join(parts)).casefold()
+    if sys.platform == "darwin":
+        return path.casefold()
+    return path
+
+
 def _inside_real(real: str, root: str) -> bool:
     try:
         real_root = os.path.realpath(root)
@@ -222,7 +234,9 @@ def _real_denied(path: str, home: str, real: str | None) -> bool:
 def _nested(path: str, root: str) -> bool:
     if type(path) is not str or type(root) is not str or not root:
         return False
-    if path == root:
+    path_cmp = _norm_compare(path)
+    root_cmp = _norm_compare(root)
+    if path_cmp == root_cmp:
         return True
-    prefix = root if root.endswith(os.sep) else root + os.sep
-    return path.startswith(prefix)
+    prefix = root_cmp if root_cmp.endswith(os.sep) else root_cmp + os.sep
+    return path_cmp.startswith(prefix)

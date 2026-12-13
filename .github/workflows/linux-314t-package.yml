@@ -1,0 +1,115 @@
+# Free-threaded CPython 3.14 on Linux, the daemon's runtime, plus the wheel build (Ruling 4, D29).
+# Separate from ci.yml so its job layout, pinned by tools/test_ci_scheduling.py, stays as it is.
+# linux-314t informs until its first green run on master; then its continue-on-error line is removed.
+# Every action is pinned to a full commit SHA; every pip install takes wheels only, with -P.
+name: Linux 3.14t and package
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: pkg-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  linux-314t:
+    name: linux-314t
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    # Tracked 3.14t test-harness items: test_p3_cgroup.py, test_adapter_logs.py,
+    # test_host_start.py, test_wall_linux_futex.py. package job stays blocking.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up free-threaded Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+
+      - name: Install dependencies
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_CI: ${{ github.workspace }}/requirements-ci.txt
+        shell: bash
+        run: 'python -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_CI"'
+
+      - name: Record the interpreter and its SQLite
+        run: python -X utf8 -B -c "import sys, sqlite3, sysconfig; print(sys.version); print('Py_GIL_DISABLED', sysconfig.get_config_var('Py_GIL_DISABLED')); print('gil_enabled', sys._is_gil_enabled()); print('sqlite', sqlite3.sqlite_version)"
+
+      - name: Provider-free gate
+        env:
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python -X utf8 -B tools/ci_gate.py --force
+
+  package:
+    name: package
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python for the release tools
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the release tools into their own environment
+        working-directory: ${{ runner.temp }}
+        env:
+          REQUIREMENTS_RELEASE: ${{ github.workspace }}/requirements-release.txt
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/release-tools"
+          "$RUNNER_TEMP/release-tools/bin/python" -P -m pip install --only-binary=:all: --require-hashes -r "$REQUIREMENTS_RELEASE"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+
+      - name: Set up free-threaded Python 3.14
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14t"
+
+      - name: Build the wheel and the sdist offline
+        shell: bash
+        run: uv build --offline --no-config --out-dir "$RUNNER_TEMP/dist"
+
+      - name: Check the archives
+        shell: bash
+        run: '"$RUNNER_TEMP/release-tools/bin/python" -P -m twine check --strict "$RUNNER_TEMP"/dist/*'
+
+      - name: Built-wheel and archive tests, no skip allowed
+        working-directory: core
+        shell: bash
+        run: |
+          set -euo pipefail
+          RECURSION_PACKAGING_UV="$(command -v uv)"
+          export RECURSION_PACKAGING_UV
+          python -X utf8 -B -m unittest -v recursion_core.setup.tests.test_packaging recursion_core.setup.tests.test_release_surface recursion_core.setup.tests.test_packaging_release 2>&1 | tee "$RUNNER_TEMP/wheel-tests.txt"
+          if grep -E " \.\.\. skipped" "$RUNNER_TEMP/wheel-tests.txt"; then
+            echo "::error::a built-wheel test was skipped"
+            exit 1
+          fi

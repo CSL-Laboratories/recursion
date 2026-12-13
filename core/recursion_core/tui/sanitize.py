@@ -18,10 +18,37 @@ swallow later output.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import codecs
+import re
+import threading
 import unicodedata
 
 MAX_SEQ = 4096
+
+# Pinned Unicode 15.0.0 floor for cross-runtime parity (CPython 3.12 = 15.0.0, 3.13 = 15.1.0,
+# 3.14t = 16.0.0). The 5,812 code points assigned in Unicode 15.1/16.0 are unassigned (Cn) on 3.12;
+# marking them on newer runtimes keeps every supported runtime on the exact same 965,359-code-point
+# marked set in the safe direction (mark more, never less).
+UNIDATA_FLOOR = "15.0.0"
+UNIDATA_VERSION = unicodedata.unidata_version
+_POST_15_0_RANGES = (
+    (0x0897, 0x0897), (0x1B4E, 0x1B4F), (0x1B7F, 0x1B7F), (0x1C89, 0x1C8A), (0x2427, 0x2429),
+    (0x2FFC, 0x2FFF), (0x31E4, 0x31E5), (0x31EF, 0x31EF), (0xA7CB, 0xA7CD), (0xA7DA, 0xA7DC),
+    (0x105C0, 0x105F3), (0x10D40, 0x10D65), (0x10D69, 0x10D85), (0x10D8E, 0x10D8F), (0x10EC2, 0x10EC4),
+    (0x10EFC, 0x10EFC), (0x11380, 0x11389), (0x1138B, 0x1138B), (0x1138E, 0x1138E), (0x11390, 0x113B5),
+    (0x113B7, 0x113C0), (0x113C2, 0x113C2), (0x113C5, 0x113C5), (0x113C7, 0x113CA), (0x113CC, 0x113D5),
+    (0x113D7, 0x113D8), (0x113E1, 0x113E2), (0x116D0, 0x116E3), (0x11BC0, 0x11BE1), (0x11BF0, 0x11BF9),
+    (0x11F5A, 0x11F5A), (0x13460, 0x143FA), (0x16100, 0x16139), (0x16D40, 0x16D79), (0x18CFF, 0x18CFF),
+    (0x1CC00, 0x1CCF9), (0x1CD00, 0x1CEB3), (0x1E5D0, 0x1E5FA), (0x1E5FF, 0x1E5FF), (0x1F8B2, 0x1F8BB),
+    (0x1F8C0, 0x1F8C1), (0x1FA89, 0x1FA89), (0x1FA8F, 0x1FA8F), (0x1FABE, 0x1FABE), (0x1FAC6, 0x1FAC6),
+    (0x1FADC, 0x1FADC), (0x1FADF, 0x1FADF), (0x1FAE9, 0x1FAE9), (0x1FBCB, 0x1FBEF), (0x2EBF0, 0x2EE5D),
+)
+_POST_15_0_STARTS = tuple(lo for lo, _ in _POST_15_0_RANGES)
+_POST_15_0_ENDS = tuple(hi for _, hi in _POST_15_0_RANGES)
+_POST_15_0_MIN = _POST_15_0_STARTS[0]
+_POST_15_0_MAX = _POST_15_0_ENDS[-1]
+_APPLY_POST_15_0 = tuple(int(p) for p in UNIDATA_VERSION.split(".")) > (15, 0, 0)
 
 # Not Cf/Co/Cn, but blank or invisible. U+034F and U+FE0F are the code points measured in the
 # t1435u review; the rest of each variation-selector block is the same mechanism. U+115F and
@@ -56,6 +83,10 @@ def _marked(ch: str) -> bool:
         return False
     if ch in _EXTRA:
         return True
+    if _APPLY_POST_15_0 and _POST_15_0_MIN <= o <= _POST_15_0_MAX:
+        idx = bisect_right(_POST_15_0_STARTS, o) - 1
+        if idx >= 0 and o <= _POST_15_0_ENDS[idx]:
+            return True
     return unicodedata.category(ch) in ("Cf", "Co", "Cs", "Cn", *_SEPARATORS)
 
 
@@ -65,20 +96,47 @@ def visible(ch: str) -> bool:
     return not _marked(ch)
 
 
+# The characters a paste keeps as they are or turns into a space: printable ASCII, tab, LF and CR. A paste of only
+# these needs no per-character decision (``_marked`` passes every one of them).
+_PLAIN_PASTE = re.compile(r"[^\x20-\x7e\t\n\r]")
+_PASTE_SPACES = str.maketrans("\t\n\r", "   ")
+
+
 def printable_only(text: str) -> str:
     """Pasted text for a one-line field: each line break or tab becomes a space, and every other
     character the sanitizer would mark (controls, ESC, bidi and invisible characters) is dropped, so
     nothing in a paste can act as a key or hide part of the line."""
 
     text = text.replace("\r\n", "\n")
+    if _PLAIN_PASTE.search(text) is None:  # every character is kept; each line break or tab becomes a space
+        return text.translate(_PASTE_SPACES)
     return "".join(" " if ch in "\r\n\t" else ch for ch in text if ch in "\r\n\t" or not _marked(ch))
+
+
+# Printable ASCII (U+0020..U+007E) is never marked, so the search skips it at C speed and ``_marked`` decides
+# only the characters outside it.
+_OUTSIDE_PRINTABLE_ASCII = re.compile(r"[^\x20-\x7e]")
+# A whole CSI sequence (ESC [, the characters _step grows, a final byte) no longer than MAX_SEQ: _step ends it with
+# the plain CSI marker, so the ground state takes it in one match. A sequence cut by the chunk end, aborted or
+# overlong still goes through _step.
+_CSI_WHOLE = re.compile(r"\x1b\[[^\x40-\x7e\x18\x1a\x1b]{0,%d}[\x40-\x7e]" % MAX_SEQ)
+_CSI_MARKER = _marker("CSI")
 
 
 def _next_marked(text: str, start: int) -> int:
     n = len(text)
     i = start
+    search = _OUTSIDE_PRINTABLE_ASCII.search
+    marked = _marked
     while i < n:
-        if _marked(text[i]):
+        ch = text[i]
+        if ch <= "~" and ch >= " ":
+            found = search(text, i)
+            if found is None:
+                return n
+            i = found.start()
+            ch = text[i]
+        if marked(ch):
             return i
         i += 1
     return n
@@ -99,11 +157,12 @@ class OutputSanitizer:
     """Feed str or bytes chunks; get back text holding only printable characters and ``\\n``."""
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._state, self._kind, self._buf, self._len = _GROUND, "", "", 0
         self._cr = False
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
-    def feed(self, chunk: str | bytes) -> str:
+    def _feed_locked(self, chunk: str | bytes) -> str:
         text = self._decoder.decode(chunk) if isinstance(chunk, (bytes, bytearray)) else chunk
         out: list[str] = []
         i, n = 0, len(text)
@@ -114,24 +173,44 @@ class OutputSanitizer:
                     out.append(text[i:end])
                     i = end
                     continue
+                ch = text[i]
+                if ch == "\x1b":  # a whole CSI sequence (a colour, a cursor move) is one marker, as _step makes it
+                    found = _CSI_WHOLE.match(text, i)
+                    if found is not None:
+                        out.append(_CSI_MARKER)
+                        i = found.end()
+                        continue
+                elif ch == "\n":
+                    out.append("\n")
+                    i += 1
+                    continue
+                elif ch == "\r" and text.startswith("\n", i + 1):  # CR LF is one line end, as _step reads it
+                    out.append("\n")
+                    i += 2
+                    continue
             self._step(text[i], out)
             i += 1
         return "".join(out)
+
+    def feed(self, chunk: str | bytes) -> str:
+        with self._lock:
+            return self._feed_locked(chunk)
 
     def flush(self) -> str:
         """End of stream: an unfinished sequence, a trailing CR, or bytes that end inside a UTF-8
         character (shown as U+FFFD; R2 finding 11) are shown, not dropped."""
 
-        out: list[str] = []
-        tail = self._decoder.decode(b"", final=True)
-        if tail:
-            out.append(self.feed(tail))
-        if self._cr:
-            out.append(_marker("CR"))
-            self._cr = False
-        if self._state != _GROUND:
-            self._end(out, "unterminated")
-        return "".join(out)
+        with self._lock:
+            out: list[str] = []
+            tail = self._decoder.decode(b"", final=True)
+            if tail:
+                out.append(self._feed_locked(tail))
+            if self._cr:
+                out.append(_marker("CR"))
+                self._cr = False
+            if self._state != _GROUND:
+                self._end(out, "unterminated")
+            return "".join(out)
 
     # -- state machine --------------------------------------------------------------------------
     def _step(self, ch: str, out: list[str]) -> None:
@@ -256,9 +335,14 @@ def cell_width(ch: str) -> int:
 def wrap(line: str, width: int) -> list[str]:
     """Split one sanitized line into rows of at most ``width`` terminal cells."""
 
+    if type(line) is str and type(width) is int and line.isascii():
+        # Every ASCII character is one cell (``cell_width``: none is combining or wide), so the rows are
+        # slices of ``width`` characters; a width under 1 gives one character a row, as the loop does.
+        step = width if width > 1 else 1
+        return [line[i:i + step] for i in range(0, len(line), step)] or [""]
     rows, cur, used = [], [], 0
     for ch in line:
-        w = cell_width(ch)
+        w = 1 if ch < "\x80" else cell_width(ch)  # ASCII is one cell (cell_width says so too)
         if used + w > width and cur:
             rows.append("".join(cur))
             cur, used = [], 0
@@ -269,4 +353,17 @@ def wrap(line: str, width: int) -> list[str]:
 
 
 def clip(line: str, width: int) -> str:
-    return wrap(line, width)[0] if line else ""
+    """The first row ``wrap`` would make, measured only as far as that row reaches."""
+
+    if not line:
+        return ""
+    if type(line) is str and type(width) is int and line.isascii():
+        return line[:width if width > 1 else 1]
+    cur, used = [], 0
+    for ch in line:
+        w = 1 if ch < "\x80" else cell_width(ch)
+        if used + w > width and cur:
+            break
+        cur.append(ch)
+        used += w
+    return "".join(cur)

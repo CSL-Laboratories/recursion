@@ -12,6 +12,7 @@ import os
 import tempfile
 import threading
 import unittest
+from unittest import skipIf
 from pathlib import Path
 
 from recursion_core.events import db as D
@@ -44,7 +45,7 @@ def on_thread(fn):
     return out['value']
 
 
-@unittest.skipIf(D.fcntl is None, 'EventStore requires POSIX flock')
+@skipIf(D.fcntl is None, 'EventStore requires POSIX flock')
 class ReaderPathAfterChdirTests(unittest.TestCase):
     def setUp(self) -> None:
         self._old_cwd = os.getcwd()

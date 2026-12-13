@@ -91,11 +91,14 @@ RAW_BYTE_FILES = (SCOPE_GATE, SELF_PATH)
 # of a gate that does not pass is a gate that could not read the commit.
 GATE_FINDING = "FAIL: other-project identifiers present in commit "
 
-# The secret scan, the runbook's git grep for key shapes. A hit is printed; nothing stops on it.
+# The secret scan, the runbook's git grep for key shapes, read without regard to case. A hit is printed; nothing
+# stops on it. A key may hold '-' and '_' after its prefix (sk-ant-..., sk-proj-...), so the prefix stands alone
+# (no letter, digit, '-' or '_' before it): 'task-...' is no key.
 SECRET_PATTERN = (
-    r"sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"(password|passwd|api[_-]?key|client[_-]?secret)[[:space:]]*[:=][[:space:]]*"
-    r"[\"']?[A-Za-z0-9/_-]{12,}"
+    r"(^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|xox[abposr]-[A-Za-z0-9-]{10,})|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"(password|passwd|api[_-]?key|client[_-]?secret|auth[_-]?token|access[_-]?token)[[:space:]]*[:=][[:space:]]*"
+    r"[\"']?[A-Za-z0-9/_+.-]{12,}"
 )
 
 # The id formats git knows: the length of a full id and the hash that makes it (git's own formats,
@@ -395,7 +398,7 @@ class Release:
                       "step one again when the gate can run")
 
     def secret_scan(self, release: str) -> None:
-        result = self.git("grep", "-nIE", SECRET_PATTERN, release, "--", ok=(0, 1))
+        result = self.git("grep", "-inIE", SECRET_PATTERN, release, "--", ok=(0, 1))
         hits = result.stdout.decode("utf-8", "replace").splitlines()
         print(f"secret scan of the release commit: {len(hits)} lines have the shape of a key; read "
               "each one (nothing stops on them):", flush=True)

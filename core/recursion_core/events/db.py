@@ -243,9 +243,13 @@ def _wire(value) -> str:
     return _dumps(value)
 
 
+# Only the options are shared. Each encode builds its own circular-reference markers.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+
 def _dumps(value) -> str:
     """The stored text of a value already checked as one: the one place the serialiser's arguments are set."""
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return _ENCODER.encode(value)
 
 
 def _timestamp(seconds: float) -> str:
@@ -295,6 +299,7 @@ def _envelope(event) -> dict:
     of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
     if not isinstance(event, dict):
         raise TypeError('an event is an object')
+    event = dict.copy(event)
     for key in ('seq', 'time'):
         if key in event:
             raise ValueError(f'assigned_by_the_store:{key}')
@@ -1035,7 +1040,12 @@ class EventStore:
         slot = getattr(self._readers, 'slot', None)
         if slot is None:
             self._refuse_closed_or_failed()
-            slot = _Reader(self._reader_connect())
+            try:
+                slot = _Reader(self._reader_connect())
+            except sqlite3.Error as exc:        # _reader_connect has let its connection go already
+                if _fatal(exc):
+                    self._fail(exc)
+                raise
             with self._guard:
                 closed = self._closed
                 if not closed:          # the reader of a thread that ended is gone: drop its reference
@@ -1053,6 +1063,10 @@ class EventStore:
             slot.busy = True
         try:
             return slot.conn.execute(sql, params).fetchall()
+        except sqlite3.Error as exc:            # found as the statement began or while its rows were fetched
+            if _fatal(exc):
+                self._fail(exc)                 # takes the guard: never called while it is held
+            raise
         finally:
             with self._guard:
                 slot.busy = False
@@ -1320,6 +1334,19 @@ def _has_sql(statement: str) -> bool:
 
 
 def _statements(ddl: str):
+    if type(ddl) is str:
+        start = pos = 0
+        while (end := ddl.find(';', pos)) >= 0:
+            pos = end + 1
+            statement = ddl[start:pos]
+            if sqlite3.complete_statement(statement):
+                yield statement
+                start = pos
+        tail = ddl[start:]
+        if tail.strip():
+            yield tail
+        return
+
     statement = ''
     for line in ddl.splitlines(keepends=True):
         for char in line:

@@ -85,7 +85,7 @@ def build_schema() -> dict:
 
     d["id"] = {
         "type": "string",
-        "pattern": r"^[A-Z][A-Z0-9]*(?:-[A-Za-z0-9][A-Za-z0-9._-]*)+$",
+        "pattern": r"^[A-Z][A-Z0-9]*-[A-Za-z0-9][A-Za-z0-9._-]*$",
         "minLength": 3,
         "maxLength": 128,
     }

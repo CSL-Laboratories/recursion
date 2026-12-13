@@ -20,6 +20,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import skipUnless
 import pathlib
 
 from recursion_core.events import db as D
@@ -435,7 +436,7 @@ class GroupCommitTest(unittest.TestCase):
         self.assertEqual(store._ready[0], D.collections.deque())
 
 
-@unittest.skipUnless(POSIX, 'the crash cut kills a real store with SIGKILL semantics (os._exit) on POSIX')
+@skipUnless(POSIX, 'the crash cut kills a real store with SIGKILL semantics (os._exit) on POSIX')
 class CrashCutTest(unittest.TestCase):
     def test_a_killed_writer_never_loses_an_acknowledged_seq(self) -> None:
         rng = random.Random(SEED)

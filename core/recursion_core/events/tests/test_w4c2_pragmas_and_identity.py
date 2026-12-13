@@ -16,7 +16,7 @@ import shutil
 import sqlite3
 import tempfile
 import unittest
-from unittest import mock
+from unittest import mock, skipUnless
 
 from recursion_core.events import db as D
 
@@ -148,7 +148,7 @@ class IdentityTest(Stores, unittest.TestCase):
                 self.assertRegex(source_id, re.compile(r'^[0-9]{4}-[0-9]{2}-[0-9]{2} '))
 
 
-@unittest.skipUnless(POSIX, 'the real store runs where fcntl does')
+@skipUnless(POSIX, 'the real store runs where fcntl does')
 class PageSizeRefusalTest(Stores, unittest.TestCase):
     def store_file(self, page_size: int) -> str:
         """A file that is this store's in every other way (helper tables, application_id, user_version)."""

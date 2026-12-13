@@ -148,10 +148,10 @@ class UriTest(unittest.TestCase):
 
     def test_a_windows_drive_path_gets_a_leading_slash(self) -> None:
         with mock.patch.object(D.os, 'path', ntpath), mock.patch.object(D.os, 'sep', '\\'):
-            self.assertEqual(D._reader_uri('C:\\Users\\a b\\events.sqlite3'),
-                             'file:///C:/Users/a%20b/events.sqlite3?mode=ro')
-            self.assertEqual(D._reader_uri('C:\\Users\\a b\\e?#%-\u00e9.sqlite3'),
-                             'file:///C:/Users/a%20b/e%3F%23%25-%C3%A9.sqlite3?mode=ro')
+            self.assertEqual(D._reader_uri('C:\\Data\\a b\\events.sqlite3'),
+                             'file:///C:/Data/a%20b/events.sqlite3?mode=ro')
+            self.assertEqual(D._reader_uri('C:\\Data\\a b\\e?#%-\u00e9.sqlite3'),
+                             'file:///C:/Data/a%20b/e%3F%23%25-%C3%A9.sqlite3?mode=ro')
 
     def test_sqlite_opens_the_quoted_uri_of_an_odd_folder(self) -> None:
         # '?' is illegal in Windows NTFS folder names, so omit it on nt and still verify '?' quoting below.
@@ -169,6 +169,281 @@ class UriTest(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             reader.execute('INSERT INTO t VALUES (1)')
 
+
+
+def ioerr(text: str = 'disk I/O error') -> sqlite3.OperationalError:
+    """An I/O error as SQLite's own module raises it: the code and its name are set on the instance."""
+    exc = sqlite3.OperationalError(text)
+    exc.sqlite_errorcode, exc.sqlite_errorname = sqlite3.SQLITE_IOERR, 'SQLITE_IOERR'
+    return exc
+
+
+class _Rows:
+    """A cursor whose rows fail part way: the statement began, and fetching its rows raises ``error``."""
+
+    def __init__(self, cursor, error) -> None:
+        self.cursor, self.error = cursor, error
+
+    def fetchall(self):
+        raise self.error
+
+
+class _BreaksOnFetch:
+    """A reader connection whose statements begin as SQLite runs them and then fail while their rows are fetched."""
+
+    def __init__(self, conn, error) -> None:
+        self.conn, self.error = conn, error
+
+    def execute(self, sql, params=()):
+        return _Rows(self.conn.execute(sql, params), self.error)
+
+
+class _BreaksOnPragma:
+    """A reader connection SQLite opened whose first statement (``PRAGMA query_only=ON``) raises ``error``."""
+
+    def __init__(self, conn, error) -> None:
+        self.conn, self.error, self.released = conn, error, False
+
+    def execute(self, sql, params=()):
+        raise self.error
+
+    def close(self) -> None:
+        self.released = True
+        self.conn.close()
+
+
+class FatalReadFailsTheStoreTest(unittest.TestCase):
+    """A read that finds I/O errors or corruption fails the store, as the writer's statements do (``_fatal``)."""
+
+    def lane_store(self, store, rows: int) -> None:
+        """A lane table of ``rows`` rows, an event, every frame copied into the file and the WAL emptied."""
+        self.addCleanup(store.close)
+        store.register_tables('broken', 1, 'CREATE TABLE broken_rows (id INTEGER PRIMARY KEY, v TEXT)')
+        with store.transaction() as tx:
+            tx.append(event(1))
+        with store.transaction() as tx:
+            for i in range(rows):
+                tx.execute('INSERT INTO broken_rows VALUES (?, ?)', (i, 'v' * 500))
+        self.assertEqual(store._query('PRAGMA wal_checkpoint(TRUNCATE)')[0][0], 0)
+
+    def overwrite_page(self, store, page: int) -> None:
+        with open(store._path, 'r+b') as file:
+            file.seek((page - 1) * D._PAGE_SIZE)
+            file.write(b'\xff' * D._PAGE_SIZE)
+            file.flush()
+            os.fsync(file.fileno())
+
+    def append_one(self, store) -> None:
+        with store.transaction() as tx:
+            tx.append(event(9))
+
+    def assert_refuses_everything(self, store) -> None:
+        for name, call in (('read', lambda: store.read('SELECT count(*) FROM event_log')),
+                           ('read on a new thread', lambda: on_thread(lambda: store.read('SELECT 1'))),
+                           ('transaction', lambda: self.append_one(store)),
+                           ('commit_ready', lambda: store.commit_ready([event(9)]))):
+            with self.subTest(call=name):
+                with self.assertRaises(D.StoreError) as caught:
+                    call()
+                self.assertEqual(str(caught.exception), 'store_failed')
+        self.assertEqual(store._open_count, 0)
+
+    def corrupt_lane_table_then_read(self, store) -> None:
+        self.lane_store(store, 1)
+        (root,), = store._query("SELECT rootpage FROM sqlite_master WHERE name = 'broken_rows'")
+        self.overwrite_page(store, root)
+        self.assertEqual(store.read('SELECT count(*) FROM event_log'), [(1,)])    # a healthy table still reads
+        self.assertIsNone(store._failed)
+        with self.assertRaises(sqlite3.DatabaseError) as caught:
+            store.read('SELECT v FROM broken_rows')
+        self.assertEqual(caught.exception.sqlite_errorcode & 0xFF, sqlite3.SQLITE_CORRUPT)
+        self.assertIsNotNone(store._failed)
+        self.assertTrue(store._failed.startswith('SQLITE_CORRUPT'), store._failed)
+        self.assertFalse(store._readers.slot.busy)
+        self.assert_refuses_everything(store)
+
+    def test_a_corrupt_lane_table_found_by_a_read_fails_the_store(self) -> None:
+        self.corrupt_lane_table_then_read(D.FakeStore())
+
+    def test_a_corrupt_lane_table_found_by_a_read_fails_the_real_store(self) -> None:
+        if not POSIX:
+            self.skipTest('the real store runs where fcntl does')
+        folder = tempfile.mkdtemp(None, 'w4c2-fatal-read-')
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.corrupt_lane_table_then_read(D.EventStore(os.path.join(folder, 'events.sqlite3')))
+
+    def test_corruption_found_while_rows_are_fetched_fails_the_store(self) -> None:
+        store = D.FakeStore()
+        self.lane_store(store, 64)
+        (pages,), = store._query('PRAGMA page_count')
+        self.overwrite_page(store, pages)          # the last leaf of the lane table: its first rows are whole
+        probe = sqlite3.connect(D._reader_uri(store._path), uri=True)
+        try:
+            cursor = probe.execute('SELECT v FROM broken_rows ORDER BY id')
+            self.assertEqual(len(cursor.fetchone()[0]), 500)  # the statement began and gave a row
+            with self.assertRaises(sqlite3.DatabaseError):
+                cursor.fetchall()
+        finally:
+            probe.close()
+        self.assertIsNone(store._failed)
+        with self.assertRaises(sqlite3.DatabaseError) as caught:
+            store.read('SELECT v FROM broken_rows ORDER BY id')
+        self.assertEqual(caught.exception.sqlite_errorcode & 0xFF, sqlite3.SQLITE_CORRUPT)
+        self.assertIsNotNone(store._failed)
+        self.assertTrue(store._failed.startswith('SQLITE_CORRUPT'), store._failed)
+        self.assert_refuses_everything(store)
+
+    def test_an_io_error_while_rows_are_fetched_fails_the_store_and_is_raised_itself(self) -> None:
+        store = D.FakeStore()
+        self.addCleanup(store.close)
+        self.assertEqual(store.read('SELECT 1'), [(1,)])
+        slot = store._readers.slot
+        conn, error = slot.conn, ioerr()
+        slot.conn = _BreaksOnFetch(conn, error)
+        try:
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                store.read('SELECT count(*) FROM event_log')
+        finally:
+            slot.conn = conn
+        self.assertIs(caught.exception, error)
+        self.assertEqual(store._failed, 'SQLITE_IOERR')
+        self.assertFalse(slot.busy)
+        self.assert_refuses_everything(store)
+
+    def test_a_reader_that_cannot_open_the_file_fails_the_store(self) -> None:
+        store = D.FakeStore()
+        self.addCleanup(store.close)
+        store._reader_path = os.path.join(os.path.dirname(store._path), 'gone', 'events.sqlite3')
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            on_thread(lambda: store.read('SELECT 1'))
+        self.assertEqual(caught.exception.sqlite_errorcode & 0xFF, sqlite3.SQLITE_CANTOPEN)
+        self.assertEqual(store._failed, 'SQLITE_CANTOPEN')
+        self.assertEqual(store._reader_conns, [])
+        self.assert_refuses_everything(store)
+
+    def test_a_fatal_error_on_a_new_reader_releases_it_and_fails_the_store(self) -> None:
+        store = D.FakeStore()
+        self.addCleanup(store.close)
+        connect, opened, error = sqlite3.connect, [], ioerr()
+
+        def broken(*args, **kwargs):
+            opened.append(_BreaksOnPragma(connect(*args, **kwargs), error))
+            return opened[-1]
+        with mock.patch.object(D.sqlite3, 'connect', broken), self.assertRaises(sqlite3.OperationalError) as caught:
+            on_thread(lambda: store.read('SELECT 1'))
+        self.assertIs(caught.exception, error)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].released)
+        with self.assertRaises(sqlite3.ProgrammingError):    # the connection SQLite opened is gone
+            opened[0].conn.execute('SELECT 1')
+        self.assertEqual(store._failed, 'SQLITE_IOERR')
+        self.assertEqual(store._reader_conns, [])
+        self.assert_refuses_everything(store)
+
+    def test_errors_a_caller_can_cause_leave_the_store_working(self) -> None:
+        store = D.FakeStore()
+        self.lane_store(store, 2)
+        refused = sqlite3.SQLITE_AUTH
+        for sql, code in (('SELEC 1', sqlite3.SQLITE_ERROR), ('SELECT * FROM nothing_here', sqlite3.SQLITE_ERROR),
+                          ("SELECT json('{')", sqlite3.SQLITE_ERROR),
+                          ('SELECT zeroblob(2000000000)', sqlite3.SQLITE_TOOBIG),
+                          ("INSERT INTO broken_rows VALUES (9, 'w')", refused), ('DELETE FROM broken_rows', refused),
+                          ("INSERT INTO event_log (log_id, seq, event) VALUES ('x', 1, '{}')", refused),
+                          ('CREATE TEMP TABLE t (v)', refused), ("ATTACH DATABASE ':memory:' AS other", refused),
+                          ('PRAGMA query_only=OFF', refused), ('PRAGMA journal_mode', refused),
+                          ('BEGIN IMMEDIATE', refused), ('VACUUM', refused), ('SELECT * FROM receipts', refused),
+                          ('SELECT name FROM sqlite_master', refused)):
+            with self.subTest(sql=sql):
+                self.assertIsNone(store._failed)
+                with self.assertRaises(sqlite3.DatabaseError) as caught:
+                    store.read(sql)
+                self.assertEqual(caught.exception.sqlite_errorcode, code)
+                self.assertFalse(D._fatal(caught.exception))
+                self.assertIsNone(store._failed)
+        self.assertIsNone(store._failed)
+        conn = store._readers.slot.conn
+        self.assertEqual(store.read('SELECT count(*) FROM broken_rows'), [(2,)])
+        self.assertIs(store._readers.slot.conn, conn)
+        self.assertEqual(on_thread(lambda: store.read('SELECT count(*) FROM event_log')), [(1,)])
+        with store.transaction() as tx:
+            self.assertEqual(tx.append(event(2)), 2)
+        self.assertEqual(store.commit_ready([event(3)]), (3,))
+        self.assertEqual(store.read('SELECT max(seq) FROM event_log'), [(3,)])
+        self.assertIsNone(store._failed)
+
+    def test_writers_and_readers_racing_a_fatal_read_all_stop_on_store_failed(self) -> None:
+        store = D.FakeStore()
+        self.lane_store(store, 1)
+        (root,), = store._query("SELECT rootpage FROM sqlite_master WHERE name = 'broken_rows'")
+        self.overwrite_page(store, root)
+        start, found = threading.Barrier(9, timeout=BOUND_S), threading.Event()
+        outcomes, raised = {}, []
+
+        def writer(k: int) -> None:
+            start.wait()
+            while True:
+                after = found.is_set()           # the store failed before this attempt began
+                try:
+                    if k % 2:
+                        store.commit_ready([event(k)])
+                    else:
+                        with store.transaction() as tx:
+                            tx.append(event(k))
+                except D.StoreError as exc:
+                    outcomes[k] = str(exc)
+                    return
+                except BaseException as exc:    # noqa: BLE001 - reported by the assertion below
+                    outcomes[k] = repr(exc)
+                    return
+                if after:
+                    outcomes[k] = 'written_after_the_store_failed'
+                    return
+
+        def reader(k: int) -> None:
+            start.wait()
+            while True:
+                after = found.is_set()
+                try:
+                    store.read('SELECT count(*) FROM event_log')
+                except D.StoreError as exc:
+                    outcomes[k] = str(exc)
+                    return
+                except BaseException as exc:    # noqa: BLE001 - reported by the assertion below
+                    outcomes[k] = repr(exc)
+                    return
+                if after:
+                    outcomes[k] = 'read_after_the_store_failed'
+                    return
+
+        def breaker() -> None:
+            start.wait()
+            try:
+                for _ in range(20):
+                    store.read('SELECT count(*) FROM event_log')
+                store.read('SELECT v FROM broken_rows')
+            except BaseException as exc:        # noqa: BLE001 - checked below
+                raised.append(exc)
+            finally:
+                found.set()
+        threads = [threading.Thread(target=writer, args=(k,), daemon=True) for k in range(6)]
+        threads += [threading.Thread(target=reader, args=(k,), daemon=True) for k in range(6, 8)]
+        threads.append(threading.Thread(target=breaker, daemon=True))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(BOUND_S)
+        self.assertEqual([thread for thread in threads if thread.is_alive()], [])
+        self.assertEqual(len(raised), 1)
+        self.assertIsInstance(raised[0], sqlite3.DatabaseError)
+        self.assertEqual(raised[0].sqlite_errorcode & 0xFF, sqlite3.SQLITE_CORRUPT)
+        self.assertEqual(outcomes, {k: 'store_failed' for k in range(8)})
+        self.assertTrue(store._failed.startswith('SQLITE_CORRUPT'), store._failed)
+        self.assertTrue(store._guard.acquire(timeout=BOUND_S))      # nothing kept the guard
+        store._guard.release()
+        self.assertTrue(store._lock.acquire(timeout=BOUND_S))       # nor the writer's lock
+        store._lock.release()
+        self.assertEqual(store._open_count, 0)
+        self.assert_refuses_everything(store)
 
 if __name__ == '__main__':
     unittest.main()

@@ -276,6 +276,12 @@ daemon. The entry point lives in `control/` because this package's import bounda
 With the daemon down every call answers `control_api_unavailable` and the TUI shows `UNAVAILABLE`; nothing
 raises, and a Stop with no answer is never shown as stopped.
 
+`recursiond tui [TUI options]` runs the same entry: everything after `tui` goes to the TUI untouched, and off
+Linux it is refused `platform_unsupported` like every other `recursiond` command. `--help` (or `-h`) and
+`--version` as the first argument are answered before the settings file, the socket client and the terminal
+are touched. Until the `recursion-tui` console script ships, a usage error under `recursiond tui` prints the
+TUI's own `usage: recursion-tui ...` line.
+
 ## Tests
 
 Fake driver only; no terminal, process, network or provider. From the repository root:

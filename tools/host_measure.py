@@ -13,6 +13,7 @@ import math
 import os
 import platform
 import queue
+import re
 import reprlib
 import select
 import statistics
@@ -68,10 +69,20 @@ def builtin_command() -> list[str]:
     return [sys.executable, "-I", "-X", "utf8", "-B", "-c", program]
 
 
+# Match the same boundaries as str.splitlines(), including a final unterminated line.
+_LINE_ENDS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_MEMORY_LINE = re.compile(r"Vm(?:RSS|HWM):[^" + _LINE_ENDS + "]*")
+
+
 def parse_status(text: str) -> tuple[int, int]:
     """Extract (VmRSS, VmHWM), converting proc's kB labels to integer KiB."""
     values = {}
-    for line in text.splitlines():
+    if type(text) is str:
+        lines = (m[0] for m in _MEMORY_LINE.finditer(text)
+                 if m.start() == 0 or text[m.start() - 1] in _LINE_ENDS)
+    else:
+        lines = text.splitlines()
+    for line in lines:
         key, separator, raw = line.partition(":")
         fields = raw.split()
         if separator and key in ("VmRSS", "VmHWM") and len(fields) == 2 and fields[1] == "kB":

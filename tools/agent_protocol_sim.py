@@ -192,8 +192,11 @@ def expect_list(value: Any, where: str) -> list[Any]:
 
 def agent_header(body: str) -> tuple[str, str] | None:
     """Return (session, developer) for an agent-prefixed body, else None."""
-    first = body.split("\n", 1)[0]
-    match = AGENT_PREFIX.match(first)
+    if type(body) is str:
+        end = body.find("\n")
+        match = AGENT_PREFIX.match(body, 0, len(body) if end < 0 else end)
+    else:
+        match = AGENT_PREFIX.match(body.split("\n", 1)[0])
     if not match:
         return None
     inner = match.group(1)
@@ -1265,7 +1268,10 @@ class Evaluation:
             ):
                 continue
             for revision in comment.revisions:
-                for line in (part.strip() for part in revision.body.split("\n")):
+                body = revision.body
+                if type(body) is str and "HOLD" not in body:
+                    continue
+                for line in (part.strip() for part in body.split("\n")):
                     match = HOLD.match(line)
                     if match and match.group(1) == issue_id and present_at(comment, line, at):
                         reason = f"HOLD by comment {comment.id}"

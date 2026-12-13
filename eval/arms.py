@@ -346,7 +346,7 @@ def parse_stream_json(stdout: bytes, *, cost_basis: str) -> dict:
         failure = "auth_failed"
     detail = error if isinstance(error, str) else result.get("subtype")
     return {"has_result": True, "claimed_done": False, "failure": failure or "engine_error",
-            "detail": str(detail) if detail is not None else None, "usage": usage}
+            "detail": str(detail) if detail not in (None, "") else None, "usage": usage}
 
 
 class Arm:
@@ -359,6 +359,7 @@ class Arm:
         if permission_mode is not None and permission_mode not in PERMISSION_MODES:
             raise ArmRefused(f"{self.name} arm: permission mode {permission_mode!r} is not one of "
                              f"{', '.join(PERMISSION_MODES)}")
+        extra_args = list(extra_args)
         overriding = [a for a in extra_args if isinstance(a, str) and a.split("=", 1)[0] in OVERRIDING_ARGS]
         if overriding:
             raise ArmRefused(f"{self.name} arm: extra engine arguments {overriding} would set what a named setting "
@@ -368,7 +369,7 @@ class Arm:
         self.route = route
         self.effort = effort
         self.permission_mode = permission_mode
-        self.extra_args = list(extra_args)
+        self.extra_args = extra_args
 
     def settings(self) -> dict:
         """The settings BOTH arms of a comparison must share. No arm name, binary path or passed

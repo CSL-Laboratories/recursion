@@ -418,7 +418,13 @@ def _refuse_constant(name):
 
 
 def loads(text: str):
-    return json.loads(text, parse_constant=_refuse_constant)
+    def finite(token):
+        number = float(token)
+        if not math.isfinite(number):
+            raise ValueError("number outside the finite float range")
+        return number
+
+    return json.loads(text, parse_constant=_refuse_constant, parse_float=finite)
 
 
 def dumps(record: dict) -> str:

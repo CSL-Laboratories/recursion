@@ -300,6 +300,8 @@ def check_plan(suite, arms: list, *, k, attempts, replacements, label: str, arti
             raise RunRefused(f"a {label} keeps every trial's diff, test log and engine output: give --artifacts")
     if label in record_mod.FROZEN_LABELS and not suite.frozen:
         raise RunRefused(f"a {label} runs a frozen suite")
+    if not arms:
+        raise RunRefused("at least one arm is required")
 
 
 def evaluated_commit_matches(commit: str, root: Path = REPO_ROOT) -> str | None:

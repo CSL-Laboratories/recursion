@@ -110,6 +110,9 @@ def _unparsed(exc: ValueError) -> str:
 
 
 def _odd(text: str) -> bool:
+    if type(text) is str:
+        # Space is the only printable whitespace character.
+        return " " in text or not text.isprintable()
     return any(not ch.isprintable() or ch.isspace() for ch in text)
 
 
@@ -124,6 +127,8 @@ def holds_sign_in(value: object) -> bool:
         if not isinstance(value, str):
             return False
         text = value.strip().strip(_STRIPPED_BY_THE_LIBRARY)
+        if type(text) is str and "@" not in text:
+            return False
         for ch in _DELETED_BY_THE_LIBRARY:
             text = text.replace(ch, "")
         front = _AUTHORITY_START.match(text)
@@ -177,7 +182,11 @@ def _path(path: str, plain_path: bool) -> tuple[str, list[str]]:
     if not plain_path:
         return "", [_PATH_NOT_SHOWN]
     plain, semicolon, _ = path.partition(";")
-    if any(ch not in _PLAIN_PATH for ch in plain):
+    if type(plain) is str:
+        allowed = _PLAIN_PATH.issuperset(plain)
+    else:
+        allowed = not any(ch not in _PLAIN_PATH for ch in plain)
+    if not allowed:
         return "", [_PATH_NOT_SHOWN]
     return plain, [_PARAMETERS_NOT_SHOWN] if semicolon else []
 
@@ -224,7 +233,12 @@ def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> 
         notes.insert(0, HIDDEN_SIGN_IN)
     shown_path, path_notes = _path(parts.path, plain_path)
     notes += path_notes
-    if "?" in text.split("#", 1)[0]:  # the scheme, the authority and the path never hold a ?
+    if type(text) is str:
+        query = text.find("?")
+        has_query = query >= 0 and text.find("#", 0, query) < 0
+    else:
+        has_query = "?" in text.split("#", 1)[0]
+    if has_query:
         notes.append(_QUERY_NOT_SHOWN)
     if "#" in text:
         notes.append(_FRAGMENT_NOT_SHOWN)

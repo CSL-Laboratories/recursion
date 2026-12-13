@@ -383,6 +383,7 @@ class CleanroomHarness(e2e.Harness):
         self.daemon_log = self.out / "daemon.log"
         self.peers, self.connects, self.watching = set(), [], False
         self.use_strace = False
+        self.net_traces = []  # every strace -o file this run wrote, one per traced daemon launch, in order
         self.ran_daemon = False
         self.daemon_ok = False
         self.host_started = False  # host lane: install or up ran, and no stop of the unit has succeeded since
@@ -783,7 +784,10 @@ class CleanroomHarness(e2e.Harness):
         env = env or self.env
         argv = [self.recursiond, "serve", "--gui-port", str(free_port()), "--sweep-seconds", "1"]
         if trace:
-            argv = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg", "-o", str(self.out / "net.trace"),
+            # A4.6 starts a second traced daemon: each launch gets its own file, so none truncates another's.
+            name = "net.trace" if not self.net_traces else f"net.{len(self.net_traces) + 1}.trace"
+            self.net_traces.append(self.out / name)
+            argv = ["strace", "-f", "-qq", "-e", "trace=connect,sendto,sendmsg", "-o", str(self.out / name),
                     *argv]
         log = open(log_path or self.daemon_log, "ab")
         child = subprocess.Popen(argv, env=env, cwd=str(self.workdir), stdout=log, stderr=log,
@@ -1492,9 +1496,9 @@ class CleanroomHarness(e2e.Harness):
     def a7_4(self):
         if not self.ran_daemon or self.unavailable:
             return self.not_run(("A7.4",), self.unavailable or self.daemon_runs_here() or "daemon_not_started")
-        trace = self.out / "net.trace"
-        if self.use_strace and trace.exists():
-            self.connects = outside_connects(trace.read_text(errors="replace"))
+        traces = [trace for trace in self.net_traces if trace.exists()]
+        if self.use_strace and traces:
+            self.connects = [ip for trace in traces for ip in outside_connects(trace.read_text(errors="replace"))]
         self.step("network", outside_peers=sorted(self.peers), outside_connects=self.connects,
                   strace=self.use_strace)
         if self.peers:

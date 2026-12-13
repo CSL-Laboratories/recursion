@@ -1172,5 +1172,98 @@ class A6LoadReadinessTests(unittest.TestCase):
                 shutil.rmtree(harness.root, ignore_errors=True)
 
 
+class DaemonRestartNetTraceTests(unittest.TestCase):
+    """A4.6 starts the sandbox daemon a second time under strace. A7.4 reads what both launches traced: an outside
+    connect attempt in either launch fails it, the restart never truncates the first launch's trace, and a trace
+    file an earlier run left in the output directory is never read."""
+
+    OUTSIDE = 'connect(7, {sa_family=AF_INET, sin_port=htons(443), sin_addr=inet_addr("192.0.2.7")}, 16) = -1\n'
+    LOOPBACK = ('connect(7, {sa_family=AF_INET, sin_port=htons(8080), sin_addr=inet_addr("127.0.0.1")}, 16) = 0\n'
+                'connect(8, {sa_family=AF_INET6, sin6_port=htons(8080), sin6_flowinfo=htonl(0), '
+                'inet_pton(AF_INET6, "::1", &sin6_addr), sin6_scope_id=0}, 28) = 0\n')
+
+    def _run(self, top, launches, stale=None):
+        """Bring the sandbox daemon up once per entry of ``launches`` (the text its strace writes), as A3.2 and A4.6
+        do, through a strace stand-in that opens its -o file as strace does (truncating, or appending under -A);
+        then run A7.4. ``stale`` maps file names to text an earlier run left in the output directory."""
+        harness = RunnerContractTests._harness(top, "sandbox")
+        os.makedirs(harness.out)
+        for name, text in (stale or {}).items():
+            (harness.out / name).write_text(text, encoding="utf-8")
+        harness.use_strace = True
+        harness.wait_socket = lambda child=None, seconds=None: True
+        texts, outputs = list(launches), []
+
+        def popen(argv, **kw):
+            self.assertEqual(argv[0], "strace")
+            head = argv[:argv.index(harness.recursiond)]
+            target = head[head.index("-o") + 1]
+            outputs.append(target)
+            with open(target, "a" if "-A" in head else "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(texts.pop(0))
+            return SimpleNamespace(pid=4000 + len(outputs), poll=lambda: None)
+
+        try:
+            with mock.patch.object(M.subprocess, "Popen", popen):
+                for _ in launches:
+                    self.assertTrue(harness.bring_up())
+            harness.ran_daemon = True
+            harness.a7_4()
+            files = {path.name: path.read_text(encoding="utf-8") for path in harness.out.iterdir()
+                     if path.name.endswith(".trace")}
+        finally:
+            shutil.rmtree(harness.root, ignore_errors=True)
+        verdict = (harness.results["A7.4"]["verdict"], harness.results["A7.4"]["code"])
+        return verdict, harness.connects, outputs, files
+
+    def test_restart_keeps_the_first_launch_trace_beside_the_second(self):
+        first, second = "launch one\n" + self.LOOPBACK, "launch two\n" + self.LOOPBACK
+        with tempfile.TemporaryDirectory() as top:
+            verdict, connects, outputs, files = self._run(top, [first, second])
+        self.assertEqual(len(outputs), 2)
+        self.assertNotEqual(os.path.normcase(outputs[0]), os.path.normcase(outputs[1]))
+        self.assertEqual(sorted(files.values()), sorted([first, second]))
+        self.assertEqual(files[os.path.basename(outputs[0])], first)
+        self.assertEqual(files[os.path.basename(outputs[1])], second)
+        self.assertEqual((verdict, connects), (("PASS", "ok"), []))
+
+    def test_outside_connect_only_before_the_restart_fails_a7_4(self):
+        for after in ("", self.LOOPBACK):
+            with self.subTest(after=bool(after)), tempfile.TemporaryDirectory() as top:
+                verdict, connects, _, _ = self._run(top, [self.LOOPBACK + self.OUTSIDE, after])
+                self.assertEqual(verdict, ("FAIL", "outside_connect_attempt"))
+                self.assertEqual(connects, ["192.0.2.7"])
+
+    def test_outside_connect_only_after_the_restart_fails_a7_4(self):
+        for before in ("", self.LOOPBACK):
+            with self.subTest(before=bool(before)), tempfile.TemporaryDirectory() as top:
+                verdict, connects, _, _ = self._run(top, [before, self.LOOPBACK + self.OUTSIDE])
+                self.assertEqual(verdict, ("FAIL", "outside_connect_attempt"))
+                self.assertEqual(connects, ["192.0.2.7"])
+
+    def test_outside_connects_in_both_launches_are_all_reported(self):
+        with tempfile.TemporaryDirectory() as top:
+            verdict, connects, _, _ = self._run(top, [self.OUTSIDE, self.OUTSIDE.replace("192.0.2.7", "198.51.100.4")])
+        self.assertEqual(verdict, ("FAIL", "outside_connect_attempt"))
+        self.assertEqual(connects, ["192.0.2.7", "198.51.100.4"])
+
+    def test_loopback_only_in_both_launches_passes_a7_4(self):
+        with tempfile.TemporaryDirectory() as top:
+            verdict, connects, outputs, files = self._run(top, [self.LOOPBACK, self.LOOPBACK])
+        self.assertEqual((verdict, connects), (("PASS", "ok"), []))
+        self.assertEqual(len(outputs), 2)
+        self.assertEqual(len(files), 2)
+
+    def test_trace_files_an_earlier_run_left_are_never_read(self):
+        stale = {name: self.OUTSIDE for name in ("net.trace", "net.2.trace", "net.3.trace", "net.1.trace")}
+        for count in (1, 2):
+            with self.subTest(launches=count), tempfile.TemporaryDirectory() as top:
+                verdict, connects, outputs, files = self._run(top, [self.LOOPBACK] * count, stale=stale)
+                self.assertEqual((verdict, connects), (("PASS", "ok"), []))
+                self.assertEqual(len({os.path.normcase(path) for path in outputs}), count)
+                for path in outputs:
+                    self.assertEqual(files[os.path.basename(path)], self.LOOPBACK)
+
+
 if __name__ == "__main__":
     unittest.main()

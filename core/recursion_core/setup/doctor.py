@@ -29,6 +29,13 @@ directory that cannot be searched, an unexpected error while checking it) is not
 as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
 
+On the live host only, ``adapter.telemetry`` is one row per engine CLI adapter
+(``claude``, ``codex``, ``gemini``, ``opencode``): its local telemetry posture, read by
+``adapter_posture`` from the documented opt-out environment variables and one settings
+file per adapter. No adapter runs, nothing is written and no sign-in path is opened.
+Besides those switches only ``PATH`` (to find the commands) and the home folder are read. Its state is ok (hardened), warn (partial or default_enabled) or
+unknown (not_detected or unparseable), never fail, so it never changes the exit code.
+
 Recursion installs no engine. A missing engine binary is unknown, not ok.
 """
 
@@ -78,8 +85,11 @@ _COMMANDS = {
     "opencode": "opencode",
 }
 _ENGINE_NEXT = "install the engine the operator configured; Recursion installs no engine"
-# Live host only. A probe map stands in for ``_IDS`` and does not invent plugin rows.
+# Live host only. A probe map stands in for ``_IDS`` and does not invent plugin or backend rows.
 _PLUGIN_IDS = ("plugin.config", "plugin.revocation", "plugin.installed")
+# Live host only, after the plugin rows. Its rows are never fail.
+_POSTURE_IDS = ("adapter.telemetry",)
+_LIVE_ONLY_IDS = ("backend.cryptography",) + _PLUGIN_IDS + _POSTURE_IDS
 _TRUST_CODES = frozenset({
     "signature_valid_trusted_key",
     "signature_invalid",
@@ -124,7 +134,7 @@ def _collect(probes) -> dict:
     for check_id in _IDS:
         checks.extend(_invoke(check_id, probes))
     if probes is None:
-        for check_id in _PLUGIN_IDS:
+        for check_id in _LIVE_ONLY_IDS:
             checks.extend(_invoke(check_id, None))
     return {"generated_at": _now(), "checks": checks}
 
@@ -273,6 +283,7 @@ def _probe_user_manager():
             ["systemctl", "--user", "is-system-running"],
             capture_output=True, text=True, timeout=_MANAGER_TIMEOUT_S,
             stdin=subprocess.DEVNULL, check=False,
+            env={**os.environ, "PATH": _absolute_path(os.environ.get("PATH", os.defpath))},
         )
     except FileNotFoundError:
         return _body("fail", "systemctl is not on PATH", "install systemd and start a user manager")
@@ -306,6 +317,8 @@ def _probe_linger():
         except OSError as exc:
             return _body("unknown", f"{type(exc).__name__}: {exc}")
         return _body("unknown", "linger was not asked; the doctor root is set")
+    if not sys.platform.startswith("linux"):
+        return _body("unknown", f"linger is Linux-only (this system is {sys.platform})")
     import getpass
 
     from recursion_core.daemon import check_operator_linger
@@ -327,8 +340,12 @@ def _probe_linger():
 
 
 def _account_home():
-    import pwd
-
+    try:
+        import pwd
+    except ImportError:
+        return None
+    if not hasattr(os, "geteuid"):
+        return None
     try:
         home = pwd.getpwuid(os.geteuid()).pw_dir
     except (KeyError, OSError):
@@ -417,13 +434,27 @@ def _probe_store(filename: str, magic: str):
     if folder is None:
         return _body("unknown", "XDG_STATE_HOME is not an absolute path")
     path = os.path.join(folder, filename)
+    if _denied(folder) or _denied(path) or any(_denied(path + side) for side in ("-wal", "-shm", "-journal")):
+        return _body("unknown", "the store is not read: its path is a sign-in path")
     from recursion_core.plugin_security.errors import Refused
     from recursion_core.plugin_security.stores import check_store
     try:
         check_store(path, magic)
     except Refused as exc:
-        return _body("fail", f"{exc.code}: {exc.detail}",
-                     "the installer creates this store; run `recursiond install`")
+        step = "the installer creates this store; run `recursiond install`"
+        if filename == _LEDGER_FILE and exc.code == "ledger_missing":
+            from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+
+            if not backend_available():
+                other = unavailable_reason()
+                step = (
+                    'install cryptography into the Python that runs recursiond '
+                    '(`python3 -m pip install "cryptography>=50.0.2"`), '
+                    "then run `recursiond install`"
+                    if other is None
+                    else "check crypto.verifier_backend in settings.toml, then run `recursiond install`"
+                )
+        return _body("fail", f"{exc.code}: {exc.detail}", step)
     except Exception as exc:
         return _body("unknown", f"{type(exc).__name__}: {exc}")
     return _body("ok", path)
@@ -447,7 +478,7 @@ def _denied(path) -> bool:
     try:
         home = str(Path.home())
     except (OSError, RuntimeError):
-        return False
+        return True
     from recursion_core.setup.deny import is_denied
 
     return is_denied(path, home)
@@ -779,6 +810,26 @@ def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id, labels
     return _body(state, _one_line(detail, 500), step, plugin_id)
 
 
+def _probe_crypto_backend():
+    from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+
+    if backend_available():
+        return _body("ok", "signature backend available (cryptography)")
+    other = unavailable_reason()
+    if other is None:
+        return _body(
+            "fail",
+            "signature_backend_unavailable: cryptography package is not installed",
+            'install cryptography into the Python that runs recursiond: '
+            '`python3 -m pip install "cryptography>=50.0.2"`',
+        )
+    return _body(
+        "fail",
+        f"signature_backend_unavailable: {other}; see crypto.verifier_backend",
+        "check crypto.verifier_backend in settings.toml",
+    )
+
+
 def _probe_plugin_config():
     kind, _path, detail, step, _names = _folder_status()
     if kind in ("absent", "ok"):
@@ -862,9 +913,48 @@ def _probe_plugins():
         trust.close()
 
 
+def _windows_paths() -> bool:
+    """True when this host reads Windows paths: drives, ``PATHEXT`` and backslash separators.
+
+    ``os.name`` alone is not enough: the simulated-Windows tests set it to ``"nt"`` on a POSIX
+    host, whose paths stay POSIX (``/usr/bin`` has no drive there and is still absolute).
+    """
+    return os.name == "nt" and os.sep == "\\"
+
+
+def _is_trusted_path_entry(entry: str) -> bool:
+    if not entry or "\x00" in entry:
+        return False
+    if _windows_paths():
+        drive, _ = os.path.splitdrive(entry)
+        return bool(drive) and os.path.isabs(entry)
+    return os.path.isabs(entry)
+
+
 def _absolute_path(value: str) -> str:
-    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
-    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
+    """PATH without empty, relative, or drive-relative entries."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if _is_trusted_path_entry(entry))
+
+
+def _which_no_cwd(command: str, search: str) -> str | None:
+    """Locate ``command`` strictly inside ``search`` without searching the current folder."""
+    if not command or not search or os.path.dirname(command):
+        return None
+    if _windows_paths():
+        exts = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_cmd = command.lower()
+        names = [command] if any(lower_cmd.endswith(ext.lower()) for ext in exts) else [command + ext for ext in exts]
+    else:
+        names = [command]
+    mode = os.F_OK | os.X_OK
+    for folder in search.split(os.pathsep):
+        if not _is_trusted_path_entry(folder):
+            continue
+        for name in names:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, mode):
+                return candidate
+    return None
 
 
 def _probe_engines():
@@ -877,8 +967,8 @@ def _probe_engines():
             rows.append(_body("unknown", "no command name is known for this engine", None, engine))
             continue
         search = _absolute_path(os.environ.get("PATH", os.defpath))
-        found = shutil.which(command, path=search) if search else None
-        if not found or not os.path.isabs(found):
+        found = _which_no_cwd(command, search) if search else None
+        if not found or not _is_trusted_path_entry(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
         rows.append(_version(engine, found))
@@ -895,11 +985,16 @@ def _version(engine: str, binary: str):
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+        if os.name == "nt":
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
+            pathext = os.environ.get("PATHEXT")
+            if pathext:
+                env["PATHEXT"] = pathext
         try:
             done = subprocess.run(
                 [binary, "--version"],
                 capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
-                stdin=subprocess.DEVNULL, env=env, check=False,
+                stdin=subprocess.DEVNULL, cwd=scratch, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
@@ -914,6 +1009,29 @@ def _version(engine: str, binary: str):
     return _body("ok", shown or "no version text", None, engine)
 
 
+def _probe_adapter_telemetry():
+    """One row per engine CLI adapter: its local telemetry posture. Nothing runs or is written.
+
+    A doctor root is the home read, as for the account probes. ``shutil.which`` looks
+    only at the absolute ``PATH`` entries.
+    """
+
+    import recursion_core.setup.adapter_posture as adapter_posture
+
+    asked, home = _injected_home()
+    if not asked:
+        try:
+            home = str(Path.home())
+        except (OSError, RuntimeError):
+            home = None
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+
+    def which(command):
+        return shutil.which(command, path=search) if search else None
+
+    return adapter_posture.rows(adapter_posture.inspect(home, os.environ, which))
+
+
 _LIVE = {
     "platform.linux": _probe_linux,
     "interpreter.free_threaded": _probe_interpreter,
@@ -924,7 +1042,9 @@ _LIVE = {
     "store.ledger": _probe_ledger,
     "store.breaker": _probe_breaker,
     "engine.binary": _probe_engines,
+    "backend.cryptography": _probe_crypto_backend,
     "plugin.config": _probe_plugin_config,
     "plugin.revocation": _probe_revocation,
     "plugin.installed": _probe_plugins,
+    "adapter.telemetry": _probe_adapter_telemetry,
 }

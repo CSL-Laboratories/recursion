@@ -695,6 +695,207 @@ process.stdout.write(JSON.stringify(out));
                                   "axe_critical_serious": 0})
 
 
+class AnOmittedLegStaysInTheReceipt(unittest.TestCase):
+    """A run of one leg (--legs pty or --legs browser): every check of the leg left out stays in the receipt as
+    NOT_RUN leg_omitted, so the run is never green, --gate ga turns it red, and each browser the receipt names has
+    its checks there. The legs that ran keep what they gave; a run of both legs gives no leg_omitted at all."""
+
+    def child(self, args, **kwargs):
+        if "--results" in args:  # the browser leg: every check of every engine asked, PASS, and zero counters
+            engines = args[args.index("--browsers") + 1].split(",")
+            lines = [{"id": check_id, "engine": engine, "verdict": "PASS", "word": "ok", "ms": 5}
+                     for check_id, engine in h.expected_checks(engines) if engine in h.BROWSER_ENGINES]
+            lines += [{"engine": engine, "counters": dict.fromkeys(h.COUNTERS, 0)} for engine in engines]
+            Path(args[args.index("--results") + 1]).write_text("".join(json.dumps(line) + "\n" for line in lines),
+                                                               encoding="utf-8")
+        else:  # the TUI leg passes every check it gives on Linux (it writes no U3.7 line)
+            with mock.patch.dict(os.environ, {h.RESULTS_ENV: kwargs["env"][h.RESULTS_ENV]}):
+                for check_id, engine in h.PTY_ENGINE.items():
+                    if check_id != "U3.7":
+                        pty_leg.record(check_id, engine, "PASS", 5)
+        return subprocess.CompletedProcess(args, 0)
+
+    def run_main(self, legs, gate, browsers="chromium,webkit", stages=None):
+        with tempfile.TemporaryDirectory() as outside, \
+                mock.patch.object(h, "platform_word", return_value="linux"), \
+                mock.patch.object(h.shutil, "which", return_value="node"), \
+                mock.patch.dict(h.UI_STAGE_CAPS, stages or {}), \
+                mock.patch.object(h.subprocess, "run", side_effect=self.child):
+            code = h.main(["--out", outside, "--commit", COMMIT, "--legs", legs, "--gate", gate,
+                           "--browsers", browsers])
+            value = json.loads((Path(outside) / h.RECEIPT_NAME).read_text(encoding="ascii"))
+        h.validate(value, h.load_rules(REPO))
+        return code, value
+
+    def omitted(self, value):
+        return sorted((c["id"], c["engine"]) for c in value["checks"] if c["code"] == h.LEG_OMITTED)
+
+    def test_a_pty_run_at_ga_is_red_and_keeps_every_browser_check_as_not_run(self):
+        code, value = self.run_main("pty", "ga")
+        self.assertEqual((code, value["verdict"]), (1, "red"))
+        browser = [c for c in value["checks"] if c["engine"] in h.BROWSER_ENGINES]
+        self.assertEqual({(c["verdict"], c["code"]) for c in browser}, {("NOT_RUN", h.LEG_OMITTED)})
+        self.assertEqual(self.omitted(value), sorted(
+            pair for pair in h.expected_checks(["chromium", "webkit"]) if pair[1] in h.BROWSER_ENGINES))
+        self.assertEqual({c["surface"] for c in browser}, {"gui", "desktop", "cross"})
+        self.assertEqual(value["totals"], {"pass": 6, "fail": 0, "not_run": 52, "not_applicable": 1})
+        tui = sorted((c["id"], c["verdict"], c["code"]) for c in value["checks"] if c["surface"] == "tui")
+        self.assertEqual(tui, [(f"U3.{n}", "PASS", "ok") for n in range(1, 7)]
+                         + [("U3.7", "NOT_APPLICABLE", "conpty_is_win32_only")])
+        # The browsers the receipt names are the ones asked, and each has all its checks there, none of them run.
+        self.assertEqual(value["browsers"], ["chromium", "webkit"])
+        for engine in value["browsers"]:
+            with self.subTest(engine=engine):
+                self.assertEqual(sum(1 for c in browser if c["engine"] == engine), 8 + 11 + 7)
+
+    def test_a_pty_run_at_progress_is_incomplete_never_green(self):
+        code, value = self.run_main("pty", "progress")
+        self.assertEqual((code, value["verdict"]), (0, "incomplete"))
+        self.assertEqual(value["totals"], {"pass": 6, "fail": 0, "not_run": 52, "not_applicable": 1})
+        self.assertEqual(len(self.omitted(value)), 52)
+        self.assertEqual(value["browsers"], ["chromium", "webkit"])
+
+    def test_a_browser_run_at_ga_is_red_and_keeps_every_tui_check_as_not_run(self):
+        built = dict.fromkeys(h.UI_STAGE_CAPS, True)  # every pillar on, so each browser PASS stays a PASS
+        code, value = self.run_main("browser", "ga", browsers="chromium", stages=built)
+        self.assertEqual((code, value["verdict"]), (1, "red"))
+        tui = sorted((c["id"], c["engine"], c["verdict"], c["code"]) for c in value["checks"] if c["surface"] == "tui")
+        self.assertEqual(tui, sorted((check_id, engine, "NOT_RUN", h.LEG_OMITTED)
+                                     for check_id, engine in h.PTY_ENGINE.items()))
+        self.assertEqual(value["totals"], {"pass": 26, "fail": 0, "not_run": 7, "not_applicable": 0})
+        self.assertEqual(value["browsers"], ["chromium"])
+        # "gui" is no leg name: it is still refused before anything runs.
+        with tempfile.TemporaryDirectory() as outside:
+            self.assertEqual(h.main(["--out", outside, "--commit", COMMIT, "--legs", "gui", "--gate", "ga"]), 2)
+            self.assertEqual(list(Path(outside).iterdir()), [])
+
+    def test_a_browser_run_at_progress_is_incomplete_never_green(self):
+        built = dict.fromkeys(h.UI_STAGE_CAPS, True)
+        code, value = self.run_main("browser", "progress", browsers="chromium", stages=built)
+        self.assertEqual((code, value["verdict"]), (0, "incomplete"))
+        self.assertEqual(self.omitted(value), sorted(h.PTY_ENGINE.items()))
+
+    def test_a_run_of_both_legs_gives_no_leg_omitted_and_can_be_green_at_ga(self):
+        built = dict.fromkeys(h.UI_STAGE_CAPS, True)
+        code, value = self.run_main("pty,browser", "ga", stages=built)
+        self.assertEqual((code, value["verdict"]), (0, "green"))
+        self.assertEqual(self.omitted(value), [])
+        self.assertEqual(value["totals"], {"pass": 58, "fail": 0, "not_run": 0, "not_applicable": 1})
+
+
+class TheGuiStopBudgetIsHeldAtGaOnly(unittest.TestCase):
+    """U1.5 measures its Stop under load at every gate and holds it to GUI_PAGE_MS at GA only, as enforce_latency
+    does in the harness (UH-6); its status, the Stop shown and the Stop counted once stay asserted at every gate.
+    The harness hands the leg its --gate; the leg's own default is progress."""
+
+    SCRIPT = """import net from "node:net";
+
+let clock = 0;
+Object.defineProperty(globalThis, "performance", { value: { now: () => clock }, configurable: true, writable: true });
+const { run } = await import("GUI_URL");
+const { environment, parseArgs } = await import("RUN_URL");
+
+const server = net.createServer((socket) => { socket.on("error", () => {}); socket.unref(); });
+await new Promise((go) => server.listen(0, "127.0.0.1", go));
+server.unref();
+
+async function leg(gate, stopMs, status) {
+  const stops = [];
+  const waits = [];
+  const records = [];
+  const latency = {};
+  const answer = { status: () => status, headers: () => ({}) };
+  const page = new Proxy({
+    goto: async () => answer,
+    waitForNavigation: async (options) => { waits.push(options?.timeout ?? null); return answer; },
+    click: async (selector) => { if (selector.startsWith("#stop-h")) { clock += stopMs; stops.push(gate); } },
+    textContent: async (selector) => (selector === '[role="status"]' ? "Stop state: stopped" : ""),
+  }, { get: (t, k) => (k in t || k === "then" ? t[k] : async () => {}) });
+  const env = {
+    engine: "chromium", args: { gate }, records,
+    info: { gui_port: server.address().port, platform: "linux", token: "t" },
+    gui: (path) => path, ui: (path) => path,
+    mode: async () => {}, state: async () => ({ stops: [...stops] }),
+    open: async () => ({ page, done: async () => {} }),
+    record: (id, verdict, word, ms) => { records.push({ id, verdict, word, ms: Math.round(ms) }); },
+    measure: (name, value) => { latency[name] = Math.max(latency[name] ?? 0, Math.round(value)); },
+  };
+  await run(env);
+  return { u15: records.filter((r) => r.id === "U1.5"), latency, waits: waits.filter((w) => w !== null) };
+}
+
+const base = ["--python", "p", "--out", "o", "--results", "r"];
+const out = {
+  progress_slow: await leg("progress", 2500, 200),
+  ga_slow: await leg("ga", 2500, 200),
+  ga_quick: await leg("ga", 1500, 200),
+  progress_refused: await leg("progress", 2500, 503),
+  default_gate: environment({}, "chromium", parseArgs(base), { ui_port: 1 }).args.gate,
+  ga_gate: environment({}, "chromium", parseArgs([...base, "--gate", "ga"]), { ui_port: 1 }).args.gate,
+};
+process.stdout.write(JSON.stringify(out));
+"""
+
+    def test_the_budget_assert_waits_for_ga_in_the_source(self):
+        source = (E2E / "check_e2e_gui.mjs").read_text(encoding="utf-8")
+        held = 'if (env.args.gate === "ga") need(took <= STOP_UNDER_LOAD_MS, "gui_stop_starved", '
+        self.assertEqual(source.count("need(took <= STOP_UNDER_LOAD_MS"), 1)
+        self.assertEqual(source.count(held), 1)
+        self.assertLess(source.index('env.measure("gui_stop_under_load_max", took);'), source.index(held))
+        for kept in ("timeout: STOP_UNDER_LOAD_MS * 3", 'need(answer.status() === 200, "gui_stop_starved"',
+                     '"Stop not counted once"', "const STOP_UNDER_LOAD_MS = 2000; // GUI_PAGE_MS"):
+            with self.subTest(kept=kept):
+                self.assertEqual(source.count(kept), 1)
+        self.assertEqual((h.GUI_PAGE_MS, h.LATENCY_OWNERS["gui_stop_under_load_max"]), (2000, "U1.5"))
+        # The other latency asserts of the legs already wait for GA: U2.6 here, U3.2 and U3.4 under PERF.
+        desktop = (E2E / "check_e2e_desktop.mjs").read_text(encoding="utf-8")
+        self.assertIn('if (env.args.gate === "ga" && p95 > STOP_CONFIRM_P95_MS) {', desktop)
+        pty = PTY_TEST.read_text(encoding="utf-8")
+        self.assertEqual(pty.count("        if PERF:\n            self.assertLessEqual("), 2)
+
+    def test_the_harness_hands_its_gate_to_the_browser_leg(self):
+        seen = []
+
+        def child(args, **kwargs):
+            seen.append(args[args.index("--gate") + 1])
+            return subprocess.CompletedProcess(args, 0)
+
+        with tempfile.TemporaryDirectory() as outside, mock.patch.object(h.subprocess, "run", side_effect=child):
+            for gate in ("progress", "ga"):
+                h.run_browser_leg(Path(outside), ["chromium"], screenshots=False, gate=gate, node="node")
+        self.assertEqual(seen, ["progress", "ga"])
+
+    def test_a_slow_stop_passes_progress_and_fails_ga_as_node_runs_it(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not on PATH")
+        script = self.SCRIPT.replace("GUI_URL", (E2E / "check_e2e_gui.mjs").as_uri())
+        script = script.replace("RUN_URL", (E2E / "run_ui_e2e.mjs").as_uri())
+        done = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        said = json.loads(done.stdout)
+
+        def u15(verdict, word, ms):
+            return {"u15": [{"id": "U1.5", "verdict": verdict, "word": word, "ms": ms}],
+                    "latency": {"gui_stop_under_load_max": ms}, "waits": [6000]}
+
+        self.assertEqual(said["progress_slow"], u15("PASS", "ok", 2500))
+        self.assertEqual(said["ga_slow"], u15("FAIL", "gui_stop_starved", 2500))
+        self.assertEqual(said["ga_quick"], u15("PASS", "ok", 1500))
+        self.assertEqual(said["progress_refused"], u15("FAIL", "gui_stop_starved", 2500))
+        self.assertEqual((said["default_gate"], said["ga_gate"]), ("progress", "ga"))
+        # The parent reads the same lines: green at progress, and the measured 2500 ms fails U1.5 at GA.
+        checks = h.normalize([dict(r, engine="chromium") for r in said["progress_slow"]["u15"]], "linux")
+        latency = said["progress_slow"]["latency"]
+        progress = receipt(checks, latency=latency)
+        at_ga = receipt(checks, latency=latency, gate="ga")
+        self.assertEqual((progress["verdict"], progress["checks"][0]["verdict"]), ("green", "PASS"))
+        self.assertEqual((at_ga["verdict"], at_ga["checks"][0]["verdict"], at_ga["checks"][0]["code"]),
+                         ("red", "FAIL", "gui_stop_starved"))
+        self.assertEqual(progress["latency_ms"]["gui_stop_under_load_max"], 2500)
+
+
 def _strings(value):
     if isinstance(value, str):
         yield value

@@ -121,7 +121,9 @@ export async function run(env) {
       const took = performance.now() - began;
       env.measure("gui_stop_under_load_max", took);
       need(answer.status() === 200, "gui_stop_starved", `status ${answer.status()}`);
-      need(took <= STOP_UNDER_LOAD_MS, "gui_stop_starved", `${Math.round(took)} ms`);
+      // UH-6: measured at every gate, held to its budget at GA only (as enforce_latency holds it in the harness);
+      // the status, the Stop shown and the Stop counted once stay asserted at every gate.
+      if (env.args.gate === "ga") need(took <= STOP_UNDER_LOAD_MS, "gui_stop_starved", `${Math.round(took)} ms`);
       const shown = await p.textContent('[role="status"]');
       need(/stopped|pending/.test(shown) && !/terminated/.test(shown), "gui_stop_starved", shown);
       need((await env.state()).stops.length === before + 1, "gui_stop_starved", "Stop not counted once");

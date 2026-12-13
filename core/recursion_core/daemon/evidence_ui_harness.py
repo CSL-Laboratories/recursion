@@ -15,6 +15,8 @@ What keeps a green receipt honest (UH-1 to UH-3):
   declared built whose surface still answers absent is a FAIL ``pillar_declared_but_absent``;
 * a check the run was to give and did not is NOT_RUN ``result_absent`` (``pillar_absent`` where its platform's
   pillar, PLATFORM_STAGES, is not on master), never a silent gap;
+* a check of a leg that ``--legs`` left out stays in the receipt as NOT_RUN ``leg_omitted``, so a partial run
+  is never green and ``--gate ga`` turns it red;
 * ``--gate ga`` turns an incomplete receipt red and enforces the latency budgets;
 * ``--out`` is made absolute (``os.path.realpath``) before it is checked against the checkout and before either
   leg is given it, so every child writes to the very folder that was checked (UI-11).
@@ -268,6 +270,7 @@ PILLAR_ABSENT = "pillar_absent"
 PILLAR_DECLARED_BUT_ABSENT = "pillar_declared_but_absent"
 NOT_APPLICABLE_UNLISTED = "not_applicable_unlisted"
 RESULT_ABSENT = "result_absent"
+LEG_OMITTED = "leg_omitted"  # a check of a leg that --legs left out (UH-1)
 LEG_ABSENT = {"node": "node_absent", "playwright": "playwright_absent", "browser": "browser_absent"}
 OK_WORD = "ok"
 CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -597,9 +600,12 @@ def main(argv=None) -> int:
             for name, value in measured.items():
                 latency[name] = max(latency.get(name, 0), value)
     platform = platform_word()
-    expected = [(check_id, engine) for check_id, engine in expected_checks(browsers)
-                if ("browser" if engine in BROWSER_ENGINES else "pty") in legs]
-    checks = fill_missing(normalize(results, platform), expected, platform)
+    expected = expected_checks(browsers)
+    # A leg that --legs left out keeps every check it would give, each NOT_RUN leg_omitted: a partial run is
+    # never green, and --gate ga turns it red (UH-1), whatever the legs that ran gave.
+    omitted = [_word_check(check_id, engine, "NOT_RUN", 0, LEG_OMITTED) for check_id, engine in expected
+               if ("browser" if engine in BROWSER_ENGINES else "pty") not in legs]
+    checks = fill_missing(normalize(results, platform) + omitted, expected, platform)
     receipt = build_receipt(checks, commit=args.commit, gate=args.gate, browsers=browsers, counters=counters,
                             latency=latency, started=started, ended=time.time(), platform=platform)
     try:

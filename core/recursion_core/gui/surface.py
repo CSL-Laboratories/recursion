@@ -485,6 +485,11 @@ class Application:
         try:
             data = self._client.stop_run(form["run_id"])
         except ControlError as exc:
+            if exc.code == "run_id_invalid":
+                return "Stop not sent", '<p role="status">Stop not sent: %s</p>' % escape(exc.code)
+            if exc.refused is not None:
+                return "Stop refused", ('<p role="status">Stop refused by the control API (%s).</p>'
+                                        % escape(exc.refused))
             return "Stop not confirmed", ('<p role="status">Stop state: unknown. The control API did not '
                                           "answer (%s). Check the run before assuming it stopped.</p>"
                                           % escape(exc.code))

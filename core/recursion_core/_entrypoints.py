@@ -2,7 +2,8 @@
 
     recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
     recursiond provision                        unit, stores and the route homes' custody root
-    recursiond doctor [--json]                  report this machine; no daemon is required
+    recursiond doctor [--json] [--show-remediation]
+                                                report this machine; no daemon is required
     recursiond observe [--json]                 local tool setup, owner-only record
     recursiond import --from codex|claude|cursor --dry-run
                                                 print a proposed config and write nothing
@@ -14,7 +15,9 @@
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
 before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
 provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
-it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
+it prints one line per check. ``--show-remediation`` adds settings to copy for each adapter
+whose telemetry is not turned off (a ``remediation`` key with ``--json``); it writes no file.
+``observe`` prints one JSON object with or without ``--json``;
 secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
 one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
 answer, 2 a usage error.
@@ -50,16 +53,30 @@ _DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
 def _configure_doctor(parser) -> None:
     parser.add_argument("--json", action="store_true",
                         help="print one doctor report; without this, print one line per check")
+    parser.add_argument("--show-remediation", dest="show_remediation", action="store_true",
+                        help="also print settings that turn off each adapter's telemetry; "
+                             "Recursion writes no adapter config")
 
 
 def _handle_doctor(args) -> int:
     import recursion_core.setup.doctor as doctor
 
     report = doctor.run(None)
+    # Printed from the report's rows: nothing is read again and no adapter file is written.
+    show = getattr(args, "show_remediation", False) is True
     if args.json:
-        print(json.dumps(report, sort_keys=True))
+        if show:
+            import recursion_core.setup.adapter_posture as adapter_posture
+
+            print(json.dumps({**report, "remediation": adapter_posture.remediation(report)}, sort_keys=True))
+        else:
+            print(json.dumps(report, sort_keys=True))
     else:
         sys.stdout.write(doctor.text(report))
+        if show:
+            import recursion_core.setup.adapter_posture as adapter_posture
+
+            sys.stdout.write(adapter_posture.remediation_text(report))
     return doctor.exit_code(report)
 
 

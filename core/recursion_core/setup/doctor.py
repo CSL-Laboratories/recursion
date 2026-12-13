@@ -29,6 +29,13 @@ directory that cannot be searched, an unexpected error while checking it) is not
 as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
 
+On the live host only, ``adapter.telemetry`` is one row per engine CLI adapter
+(``claude``, ``codex``, ``gemini``, ``opencode``): its local telemetry posture, read by
+``adapter_posture`` from the documented opt-out environment variables and one settings
+file per adapter. No adapter runs, nothing is written and no sign-in path is opened.
+Besides those switches only ``PATH`` (to find the commands) and the home folder are read. Its state is ok (hardened), warn (partial or default_enabled) or
+unknown (not_detected or unparseable), never fail, so it never changes the exit code.
+
 Recursion installs no engine. A missing engine binary is unknown, not ok.
 """
 
@@ -80,7 +87,9 @@ _COMMANDS = {
 _ENGINE_NEXT = "install the engine the operator configured; Recursion installs no engine"
 # Live host only. A probe map stands in for ``_IDS`` and does not invent plugin or backend rows.
 _PLUGIN_IDS = ("plugin.config", "plugin.revocation", "plugin.installed")
-_LIVE_ONLY_IDS = ("backend.cryptography",) + _PLUGIN_IDS
+# Live host only, after the plugin rows. Its rows are never fail.
+_POSTURE_IDS = ("adapter.telemetry",)
+_LIVE_ONLY_IDS = ("backend.cryptography",) + _PLUGIN_IDS + _POSTURE_IDS
 _TRUST_CODES = frozenset({
     "signature_valid_trusted_key",
     "signature_invalid",
@@ -956,6 +965,29 @@ def _version(engine: str, binary: str):
     return _body("ok", shown or "no version text", None, engine)
 
 
+def _probe_adapter_telemetry():
+    """One row per engine CLI adapter: its local telemetry posture. Nothing runs or is written.
+
+    A doctor root is the home read, as for the account probes. ``shutil.which`` looks
+    only at the absolute ``PATH`` entries.
+    """
+
+    import recursion_core.setup.adapter_posture as adapter_posture
+
+    asked, home = _injected_home()
+    if not asked:
+        try:
+            home = str(Path.home())
+        except (OSError, RuntimeError):
+            home = None
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+
+    def which(command):
+        return shutil.which(command, path=search) if search else None
+
+    return adapter_posture.rows(adapter_posture.inspect(home, os.environ, which))
+
+
 _LIVE = {
     "platform.linux": _probe_linux,
     "interpreter.free_threaded": _probe_interpreter,
@@ -970,4 +1002,5 @@ _LIVE = {
     "plugin.config": _probe_plugin_config,
     "plugin.revocation": _probe_revocation,
     "plugin.installed": _probe_plugins,
+    "adapter.telemetry": _probe_adapter_telemetry,
 }

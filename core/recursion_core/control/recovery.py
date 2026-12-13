@@ -2822,6 +2822,78 @@ CATALOGUE = {
             "say:Install another release its publisher lists as active; do not install this one.",
         ),
     ),
+    "agent_loaded": (
+        _C,
+        "The LaunchAgent is loaded, or launchctl could not say whether it is, so its plist was left in place.",
+        (
+            "say:If detail names a bootout target, run launchctl bootout with that target, then uninstall again.",
+            "say:Otherwise see whether it is loaded with launchctl print gui/$(id -u)/recursiond (the default "
+            "label).",
+        ),
+    ),
+    "plist_differs": (
+        _C,
+        "The installed LaunchAgent plist differs from what this version writes; it was left as it is.",
+        (
+            "K4",
+        ),
+    ),
+    "plist_untrusted": (
+        _C,
+        "The installed LaunchAgent plist is another user's, or group or world can write it; nothing was made.",
+        (
+            "K15",
+            "K4",
+        ),
+    ),
+    "plist_missing": (
+        _C,
+        "No Recursion LaunchAgent plist is installed, so there is nothing to upgrade.",
+        (
+            "K3",
+        ),
+    ),
+    "plist_state_elsewhere": (
+        _C,
+        "The installed LaunchAgent plist keeps state in another folder than this command would use, or does not "
+        "say where; nothing was made.",
+        (
+            "say:Read the plist named in detail with plutil -p and note its XDG_STATE_HOME.",
+            "say:If it names a folder, run the command with that same XDG_STATE_HOME.",
+        ),
+    ),
+    "plist_not_ours": (
+        _C,
+        "The LaunchAgent plist at that path does not carry Recursion's installer marker, so it was left in place.",
+        (
+            "say:Read the plist named in detail with plutil -p to see what it starts.",
+            "say:Remove it yourself only if you know it is not needed.",
+        ),
+    ),
+    "label_invalid": (
+        _O,
+        "An internal argument check failed; this is a bug or a damaged install.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
+    "plist": (
+        _O,
+        "An internal argument check failed; this is a bug or a damaged install.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
+    "uid": (
+        _O,
+        "An internal argument check failed; this is a bug or a damaged install.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
     "code_unknown": (
         _C,
         "explain does not know that code.",

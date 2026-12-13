@@ -584,3 +584,83 @@ class StdinValueShapeTests(unittest.TestCase):
                                 self.assertEqual(json.loads(out)["code"], "ok")
                         self.assertTrue(recovery.render_answer(answer).isascii())
                         self.assertTrue(recovery.render_output(json.dumps(answer) + "\n").isascii())
+
+
+class LaunchAgentRowsTests(unittest.TestCase):
+    """The refusals daemon_install/launchd.py raises (the macOS LaunchAgent plist and its launchctl plan) each have a
+    row: a plist row keeps its systemd unit twin's audience and names no systemd step, and the three argument checks
+    share the internal argument row."""
+
+    SOURCE = "daemon_install/launchd.py"
+    TWINS = {"agent_loaded": "unit_enabled", "plist_differs": "unit_differs", "plist_missing": "unit_missing",
+             "plist_not_ours": "unit_not_ours", "plist_state_elsewhere": "unit_state_elsewhere",
+             "plist_untrusted": "unit_untrusted"}
+    ARGUMENTS = ("label_invalid", "plist", "uid")
+    COMMANDS = {"plist_differs": "K4", "plist_untrusted": "K4", "plist_missing": "K3"}
+    SYSTEMD = re.compile(r"systemctl|journalctl|loginctl|systemd|\.service\b")
+
+    def _codes(self):
+        return sorted(set(self.TWINS) | set(self.ARGUMENTS))
+
+    def test_each_code_is_raised_by_launchd_and_has_a_row(self):
+        self.assertEqual(len(self._codes()), 9)
+        text = (CORE / self.SOURCE).read_text(encoding="utf-8")
+        for code in self._codes():
+            with self.subTest(code=code):
+                self.assertIn(code, SCANNED)
+                self.assertRegex(text, "InstallRefused\\(\\s*\"%s\"" % re.escape(code))
+                self.assertNotIn(code, recovery.EXCLUDED)
+                self.assertIn(code, recovery.CATALOGUE)
+
+    def test_a_plist_row_keeps_its_unit_twins_audience_and_names_no_systemd_step(self):
+        for code, twin in self.TWINS.items():
+            with self.subTest(code=code):
+                hint = recovery.lookup(code)
+                self.assertIsNotNone(hint)
+                self.assertEqual(hint["audience_hint"], recovery.CATALOGUE[twin][0])
+                shown = [hint["summary"]] + hint["next_steps"]
+                self.assertEqual([text for text in shown if self.SYSTEMD.search(text)], [])
+
+    def test_a_plist_row_names_the_command_its_detail_names(self):
+        text = (CORE / self.SOURCE).read_text(encoding="utf-8")
+        for code, key in self.COMMANDS.items():
+            with self.subTest(code=code):
+                spelled = (re.escape(code), re.escape(recovery._K[key]))
+                self.assertRegex(text, "InstallRefused\\(\\s*\"%s\",\\s*f\"[^\"\\n]*`%s`" % spelled)
+                self.assertIn(key, recovery.CATALOGUE.get(code, (None, None, ()))[2])
+
+    def test_an_argument_check_shares_the_internal_argument_row(self):
+        for code in self.ARGUMENTS:
+            with self.subTest(code=code):
+                self.assertEqual(recovery.CATALOGUE.get(code), recovery.CATALOGUE["action"])
+
+    def test_the_refusals_launchd_raises_render_with_their_rows(self):
+        from recursion_core.daemon_install import launchd
+        from recursion_core.daemon_install.errors import InstallRefused
+
+        def raises(argv):
+            raise OSError(argv)
+
+        calls = [(launchd._check_label, ("../x",)), (launchd._check_uid, (-1,)),
+                 (launchd._check_plist_path, ("a\nb",)), (launchd._print_says_loaded, (None, 501, "recursiond")),
+                 (launchd._print_says_loaded, (raises, 501, "recursiond")),
+                 (launchd._print_says_loaded, (lambda argv: 5, 501, "recursiond")),
+                 (launchd._print_says_loaded, (lambda argv: "0", 501, "recursiond"))]
+        kinds = set()
+        for function, args in calls:
+            with self.subTest(function=function.__name__, args=args):
+                with self.assertRaises(InstallRefused) as caught:
+                    function(*args)
+                kind = caught.exception.kind
+                kinds.add(kind)
+                answer = {"code": kind, "action": "uninstall", "detail": caught.exception.detail}
+                hint = recovery.lookup(kind, answer)
+                self.assertIsNotNone(hint, kind)
+                text = recovery.render_answer(answer)
+                self.assertTrue(text.startswith("Refused: %s\n" % kind), text)
+                self.assertIn("  What happened: " + hint["summary"] + "\n", text)
+                for number, step in enumerate(hint["next_steps"], 1):
+                    self.assertIn("    %d. %s\n" % (number, step), text)
+                self.assertTrue(text.endswith("  For: %s\n" % hint["audience_hint"]))
+                self.assertTrue(text.isascii())
+        self.assertEqual(kinds, {"agent_loaded", "label_invalid", "plist", "uid"})

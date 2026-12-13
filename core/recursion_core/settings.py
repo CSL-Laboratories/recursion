@@ -395,7 +395,10 @@ def load(environ) -> Loaded:
     if path is None:
         note = Note(UNREADABLE, "no absolute XDG_CONFIG_HOME or HOME; every default is in force")
         return Loaded(None, MappingProxyType(values), (note,))
-    doc, why = _read(path)
+    try:
+        doc, why = _read(path)
+    except OSError as exc:
+        doc, why = None, f"cannot be read ({type(exc).__name__})"
     if why is not None:
         note = Note(UNREADABLE, f"{path} {why}; every default is in force", warns=True)
         return Loaded(str(path), MappingProxyType(values), (note,))

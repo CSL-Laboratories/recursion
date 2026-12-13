@@ -1867,5 +1867,270 @@ class DesktopControlMetadataTests(unittest.TestCase):
             self.assertNotIn(word, dump)
         self.assertEqual(render_plain(doc), render_plain(copy.deepcopy(doc)))
 
+
+class _StoreLog(dict):
+    """A dict that notes the authority's Stop epoch at every store an ``approved`` check picks out."""
+
+    def __init__(self, auth, log, approved, *args):
+        super().__init__(*args)
+        self.auth, self.log, self.approved = auth, log, approved
+
+    def __setitem__(self, key, value):
+        if self.approved(value):
+            self.log.append(self.auth._epoch)
+        super().__setitem__(key, value)
+
+
+class ApproveStopFenceTests(unittest.TestCase):
+    """A Stop that lands while approve() runs grants nothing: no hold, no approved ticket, no READY."""
+
+    ROUNDS = 20
+    APPROVERS = 6
+    PER = 24
+
+    def stop_while_approving(self, auth, entered, release, ticket):
+        out, stopped = [], []
+        worker = threading.Thread(target=lambda: out.append(auth.approve(ticket, human=HUMAN)), daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(10))
+        stopper = threading.Thread(target=lambda: stopped.append(auth.stop()), daemon=True)
+        stopper.start()
+        stopper.join(5)
+        self.assertEqual(stopped, [1], "stop() waited on a parked approval")
+        self.assertTrue(worker.is_alive())
+        release.set()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        return out
+
+    def assert_nothing_granted(self, auth, sid, ticket):
+        self.assertEqual(auth._surfaces[sid].holds, {})
+        self.assertIsNone(auth._pending[ticket].approved_until)
+        self.assertEqual(auth.commit(ticket), {"status": "STOPPED"})
+        self.assertEqual(auth.effects(), [])
+        self.assertEqual(auth.stop_epoch, 1)
+
+    def test_a_stop_while_approve_reads_the_clock_grants_no_hold_and_no_ticket(self):
+        entered, release = threading.Event(), threading.Event()
+        park = []
+
+        def clock():
+            if park and park.pop():
+                entered.set()
+                release.wait(10)
+            return 100.0
+
+        auth = authority(clock=clock)
+        sid = emitted(auth)
+        ticket = auth.operate(sid, 1, "book")["ticket"]
+        park.append(True)
+        out = self.stop_while_approving(auth, entered, release, ticket)
+        self.assertEqual(out, [{"status": "STOPPED"}])
+        self.assert_nothing_granted(auth, sid, ticket)
+
+    def test_a_per_call_approval_parked_after_its_stop_check_grants_nothing(self):
+        auth = authority(mode="PER_CALL")
+        sid = emitted(auth)
+        ticket = auth.operate(sid, 1, "book")["ticket"]
+        entered, release = threading.Event(), threading.Event()
+        real = auth._valid
+
+        def held(*args, **kw):
+            entered.set()
+            release.wait(10)
+            return real(*args, **kw)
+
+        auth._valid = held
+        out = self.stop_while_approving(auth, entered, release, ticket)
+        del auth._valid
+        self.assertEqual(out, [{"status": "STOPPED"}])
+        self.assert_nothing_granted(auth, sid, ticket)
+
+    def test_the_clock_is_read_outside_the_fence(self):
+        held = []
+
+        def clock():
+            held.append(auth._fence.locked())
+            return 100.0
+
+        auth = authority(clock=clock)
+        sid = emitted(auth)
+        self.assertEqual(auth.approve(auth.operate(sid, 1, "book")["ticket"], human=HUMAN)["status"], "READY")
+        self.assertEqual(held, [False])
+        self.assertEqual(list(auth._surfaces[sid].holds.values()), [400.0])
+
+    def test_an_approval_before_stop_still_holds_and_a_later_one_is_refused(self):
+        auth = authority()
+        sid = emitted(auth)
+        first, second = (auth.operate(sid, 1, "book")["ticket"] for _ in range(2))
+        self.assertEqual(auth.approve(first, human=HUMAN), {"status": "READY"})
+        self.assertEqual(len(auth._surfaces[sid].holds), 1)
+        auth.stop()
+        self.assertEqual(auth.approve(second, human=HUMAN), {"status": "STOPPED"})
+        self.assertIsNone(auth._pending[second].approved_until)
+        self.assertEqual(auth.commit(first), {"status": "STOPPED"})
+
+    def test_approvers_race_stop(self):
+        if sys._xoptions.get("gil") == "0" and hasattr(sys, "_is_gil_enabled"):
+            self.assertFalse(sys._is_gil_enabled())
+        for number in range(self.ROUNDS):
+            with self.subTest(round=number):
+                self.race(number)
+
+    def race(self, number):
+        def clock():
+            time.sleep(0)
+            return 100.0
+
+        auth = authority(clock=clock)
+        sid = emitted(auth)
+        tickets = [auth.operate(sid, 1, "book")["ticket"] for _ in range(self.APPROVERS * (self.PER + 1))]
+        stores, holds = [], []
+        auth._pending = _StoreLog(auth, stores, lambda t: t.approved_until is not None, auth._pending)
+        surface = auth._surfaces[sid]
+        surface.holds = _StoreLog(auth, holds, lambda until: True)
+        start = threading.Barrier(self.APPROVERS + 1)
+        stopped = threading.Event()
+        lock = threading.Lock()
+        replies, late, errors = [], [], []
+
+        def approver(index):
+            try:
+                mine = tickets[index * (self.PER + 1):(index + 1) * (self.PER + 1)]
+                start.wait(10)
+                for ticket in mine[:-1]:
+                    after = stopped.is_set()
+                    reply = auth.approve(ticket, human=HUMAN)
+                    with lock:
+                        replies.append(reply["status"])
+                        if after:
+                            late.append(reply["status"])
+                stopped.wait(10)
+                reply = auth.approve(mine[-1], human=HUMAN)
+                with lock:
+                    replies.append(reply["status"])
+                    late.append(reply["status"])
+            except Exception as error:
+                errors.append(repr(error))
+
+        def stopper():
+            start.wait(10)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with lock:
+                    if replies.count("READY") >= 1 + number % 9:
+                        break
+                time.sleep(0)
+            auth.stop()
+            stopped.set()
+
+        threads = [threading.Thread(target=approver, args=(i,), daemon=True) for i in range(self.APPROVERS)]
+        threads.append(threading.Thread(target=stopper, daemon=True))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertFalse([t for t in threads if t.is_alive()], "an approver or stop() never returned")
+        self.assertEqual(errors, [])
+        self.assertEqual(auth.stop_epoch, 1)
+        self.assertLessEqual(set(replies), {"READY", "STOPPED"})
+        self.assertEqual(len(replies), len(tickets))
+        self.assertEqual(set(late), {"STOPPED"})
+        self.assertEqual([epoch for epoch in stores + holds if epoch != 0], [])
+        approved = [t for t in auth._pending.values() if t.approved_until is not None]
+        self.assertEqual(len(approved), replies.count("READY"))
+        self.assertEqual(len(stores), replies.count("READY"))
+        self.assertEqual(len(holds), replies.count("READY"))
+        self.assertEqual(len(surface.holds), 1 if approved else 0)
+        self.assertEqual([auth.commit(t)["status"] for t in tickets[:2]], ["STOPPED", "STOPPED"])
+        self.assertEqual(auth.effects(), [])
+
+
+class ComparisonProvenanceTests(unittest.TestCase):
+    """Each ComparisonTable row's admitted provenance reaches both projections."""
+
+    URLS = {"walk": "https://transit.example.org/walk", "shuttle": "https://transit.example.org/shuttle",
+            "bus": "https://transit.example.org/bus?line=12"}
+
+    def rows(self, doc):
+        return [n for n in walk(render_desktop(doc)) if n["tag"] == "tr" and "data-key" in n["attrs"]]
+
+    def shown(self, url):
+        return shown_address(url, schemes=("https",), plain_path=True)
+
+    def provenance_lines(self, doc):
+        return [line for line in render_plain(doc).splitlines() if line.startswith("row ")]
+
+    def test_desktop_rows_carry_their_provenance(self):
+        rows = self.rows(sample())
+        self.assertEqual({r["attrs"]["data-key"]: r["attrs"].get("data-provenance") for r in rows}, self.URLS)
+        for r in rows:
+            self.assertEqual(set(r["attrs"]), {"data-key", "data-provenance"})
+            self.assertEqual([c["tag"] for c in r["children"]], ["td", "td", "td"])
+        head = [n for n in walk(render_desktop(sample())) if n["tag"] == "tr" and "data-key" not in n["attrs"]]
+        self.assertEqual([(h["attrs"], [c["tag"] for c in h["children"]]) for h in head], [({}, ["th"] * 3)])
+
+    def test_plain_rows_carry_their_shown_provenance(self):
+        lines = render_plain(sample()).splitlines()
+        for reading, key in (('"Walk" | 0 | yes', "walk"), ('"Bus 12" | 2.5 | yes', "bus"),
+                             ('"Shuttle" | Unknown | Unknown', "shuttle")):
+            with self.subTest(row=key):
+                at = lines.index(reading)
+                self.assertEqual(lines[at + 1], "row %s provenance: %s" % (key, self.shown(self.URLS[key])))
+        self.assertEqual(self.provenance_lines(sample()), [
+            "row walk provenance: https://transit.example.org/walk",
+            "row bus provenance: " + self.shown(self.URLS["bus"]),
+            "row shuttle provenance: https://transit.example.org/shuttle"])
+        self.assertIn("<query not shown>", self.provenance_lines(sample())[1])
+
+    def test_a_changed_row_source_changes_both_projections(self):
+        before_desktop = json.dumps(render_desktop(sample()), sort_keys=True)
+        before_plain = render_plain(sample())
+        doc = sample()
+        url = "https://archive.example.net/walk/2026"
+        widget(doc, "routes")["rows"][0]["provenance"] = url
+        self.assertNotEqual(json.dumps(render_desktop(doc), sort_keys=True), before_desktop)
+        self.assertNotEqual(render_plain(doc), before_plain)
+        self.assertEqual({r["attrs"]["data-key"]: r["attrs"].get("data-provenance") for r in self.rows(doc)},
+                         dict(self.URLS, walk=url))
+        self.assertIn("row walk provenance: " + url, self.provenance_lines(doc))
+        self.assertNotIn("row walk provenance: " + self.URLS["walk"], self.provenance_lines(doc))
+
+    def test_terminal_output_follows_the_address_display_rules(self):
+        secret = "s3cr" + "et42"
+        for url in ("https://transit.example.org/walk?line=" + secret,
+                    "https://transit.example.org/~" + secret + "/walk"):
+            doc = sample()
+            widget(doc, "routes")["rows"][0]["provenance"] = url
+            with self.subTest(url=url):
+                lines = self.provenance_lines(doc)
+                self.assertEqual(lines[:1], ["row walk provenance: " + self.shown(url)])
+                self.assertNotIn(secret, render_plain(doc))
+                self.assertTrue(render_plain(doc).isascii())
+                self.assertEqual(self.rows(doc)[0]["attrs"].get("data-provenance"), url)
+
+    def test_unsafe_provenance_is_refused_before_either_projection(self):
+        bad = ("http://transit.example.org/walk", "https://user" + AT + "transit.example.org/walk",
+               "javascript" + ":alert(1)", "https://transit.example.org/wa\u202elk",
+               "https://transit.example.org/wa\nlk", "https://transit.example.org/walk#top",
+               "https://127.0.0.1/walk", "https://xn--80ak6aa92e.example.org/walk",
+               "https://transit.example.org:8443/walk", "https://transit.example.org/%2e%2e/walk",
+               "https://TRANSIT.example.org/walk", "https://transit.example.org/caf\u00e9", "", None, 7)
+        for value in bad:
+            doc = sample()
+            widget(doc, "routes")["rows"][0]["provenance"] = value
+            with self.subTest(value=ascii(value)):
+                self.assertTrue(raises_only(AdmissionError, render_plain, doc))
+                self.assertTrue(raises_only(AdmissionError, render_desktop, doc))
+
+    def test_provenance_nodes_stay_inert(self):
+        dump = json.dumps(render_desktop(sample()))
+        for word in ("innerHTML", "href", "src", "onclick", "style"):
+            self.assertNotIn(word, dump)
+        for node in self.rows(sample()):
+            self.assertEqual(node["scope"], "#workspace")
+            self.assertEqual(node["textContent"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

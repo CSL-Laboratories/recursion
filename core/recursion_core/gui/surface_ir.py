@@ -655,6 +655,10 @@ def render_plain(doc, leaves=None, *, ascii_only=True) -> str:
             out.append(" | ".join(escape_text(c["label"], ascii_only=ascii_only) for c in w["columns"]))
             for r in _ordered_rows(w):
                 out.append(" | ".join(_reading(v, ascii_only=ascii_only) for v in r["cells"]))
+                # Each row's admitted provenance is put into words through shown_address, like a
+                # citation source, so a changed source changes the terminal reading too.
+                shown = shown_address(r["provenance"], schemes=("https",), plain_path=True)
+                out.append(f"row {r['id']} provenance: {shown}")
         elif w["type"] == "DataChart":
             if w["axis_break_shown"]:
                 out.append("(axis does not start at zero)")
@@ -710,8 +714,10 @@ def render_desktop(doc, leaves=None) -> list:
         kids = [_node("h2", escape_text(w["title"]))]
         if w["type"] == "ComparisonTable":
             head = [_node("th", escape_text(c["label"]), attrs=_bound(c)) for c in w["columns"]]
+            # Each row carries its admitted provenance as inert data, as a citation carries its url.
             rows = [_node("tr", children=[_node("td", _reading(v, ascii_only=False)) for v in r["cells"]],
-                          attrs={"data-key": r["id"]}) for r in _ordered_rows(w)]
+                          attrs={"data-key": r["id"], "data-provenance": r["provenance"]})
+                    for r in _ordered_rows(w)]
             kids.append(_node("table", children=[_node("tr", children=head), *rows]))
         elif w["type"] == "DataChart":
             if w["axis_break_shown"]:
@@ -1333,11 +1339,18 @@ class SurfaceAuthority:
                 return {"status": "ALREADY_APPROVED"}
             until = float("inf")
             if self._mode == "SESSION_HOLD":
+                # The clock is read before the fence, so a slow clock never holds up stop().
                 until = self._clock() + self._hold_ttl
-                s.holds[item.scope] = until
-            self._pending[ticket] = _Ticket(item.surface_id, item.action_id, item.state_rev,
-                                            item.workspace_tree_epoch, item.epoch, item.lines,
-                                            item.scope, until)
+            approved = _Ticket(item.surface_id, item.action_id, item.state_rev,
+                               item.workspace_tree_epoch, item.epoch, item.lines, item.scope, until)
+            with self._fence:
+                # A Stop may have landed since the check above; recheck it, then store the hold and
+                # the approved ticket together, so no approval is granted once stop() has returned.
+                if self._epoch != item.epoch:
+                    return {"status": "STOPPED"}
+                if self._mode == "SESSION_HOLD":
+                    s.holds[item.scope] = until
+                self._pending[ticket] = approved
             return {"status": "READY"}
 
     def deny(self, ticket, *, human) -> dict:

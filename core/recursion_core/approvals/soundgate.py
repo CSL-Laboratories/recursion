@@ -1,0 +1,421 @@
+"""The effect barrier: one decision for every effect a session asks to carry out, and a stop that never waits.
+
+A session acts for one principal (``PrincipalKind``). Each effect it asks for is named by its class
+(``EffectClass``) and passes through ``SoundgateBarrier.evaluate``, which returns one immutable
+``BarrierDecision``: ``ALLOW``, ``HOLD_FOR_APPROVAL``, ``DENY`` or ``STOP_BYPASS``, with a stable reason code and
+a sequence number that only grows.
+
+What the barrier holds:
+
+* The mode of a principal is a setting (``SoundgatePolicy``) with a default. A session of a ``REMOTE``, ``VOICE``
+  or ``CONNECTOR`` principal starts under ``SESSION_HOLD``: every effect, a read included, is held for approval
+  until an operator releases the hold. ``LOCAL_READONLY``, ``LOCAL_INTERACTIVE`` and ``PLUGIN`` are ``PER_CALL``:
+  a read is allowed at once and every other effect is held for its own approval. An operator may set another
+  mode for any principal; the policy refuses a table that is not complete and well typed.
+* A principal the policy does not name, or an effect class that is not one of ours, is denied. A
+  ``LOCAL_READONLY`` session is denied every effect that is not a read, approved or not.
+* An effect that may run (``ALLOW``) or that opens a pending approval (``HOLD_FOR_APPROVAL``) is returned only
+  after the audit sink has taken its record. If the sink raises, does not answer within the policy's timeout,
+  or has too many records waiting, the effect is denied: an unrecorded effect never runs. A read allowed
+  directly and every denial are recorded without waiting, since waiting could not make them safer.
+* ``EMERGENCY_STOP`` (or ``request_emergency_stop``) never waits on the sink. It sets the session's stop latch
+  at once, wakes every caller still waiting on the sink (each of them is then denied), and leaves a stop marker
+  that stays pending until the sink takes it. After the latch every other effect is denied.
+* The sink is called on the barrier's own audit thread, in sequence order, with no lock of the barrier held. A
+  sink may call ``snapshot`` or ``request_emergency_stop`` without deadlock; a sink that calls ``evaluate`` or
+  ``release_session_hold`` is answered at once with a denial, a read included, since it would otherwise wait on
+  itself. That answer is numbered but not handed back to the sink, which would otherwise feed itself.
+* A release of the session hold that does not take effect (the sink failed or did not answer, or the stop latch
+  was set or the barrier retired while it waited) is followed by an override that names it, so the record of a
+  release is never left standing for a hold that was kept.
+
+Standard library only. Nothing is sent anywhere but to the sink the caller hands in.
+"""
+
+from __future__ import annotations
+
+import enum
+import itertools
+import math
+import queue
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+
+__all__ = [
+    "DEFAULT_AUDIT_TIMEOUT_S", "DEFAULT_MAX_PENDING_AUDIT", "MAX_AUDIT_TIMEOUT_S", "AuditRecord", "BarrierDecision",
+    "BarrierMode", "BarrierSnapshot", "EffectClass", "PrincipalKind", "Reason", "SoundgateBarrier",
+    "SoundgateConfigError", "SoundgatePolicy", "Verdict",
+]
+
+DEFAULT_AUDIT_TIMEOUT_S = 2.0      # how long an effect that may run waits for the sink to take its record
+MAX_AUDIT_TIMEOUT_S = 60.0         # the longest wait a policy may set
+DEFAULT_MAX_PENDING_AUDIT = 1024   # records handed to the sink and not yet taken; past this a waiting effect is denied
+
+
+class PrincipalKind(enum.Enum):
+    LOCAL_READONLY = "local_readonly"
+    LOCAL_INTERACTIVE = "local_interactive"
+    REMOTE = "remote"
+    VOICE = "voice"
+    CONNECTOR = "connector"
+    PLUGIN = "plugin"
+
+
+class EffectClass(enum.Enum):
+    READ_ONLY = "read_only"
+    WORKSPACE_WRITE = "workspace_write"
+    PROCESS_EXEC = "process_exec"
+    NETWORK_EGRESS = "network_egress"
+    CREDENTIAL_ACCESS = "credential_access"
+    EXTERNAL_SIDE_EFFECT = "external_side_effect"
+    EMERGENCY_STOP = "emergency_stop"
+
+
+class BarrierMode(enum.Enum):
+    PER_CALL = "per_call"
+    SESSION_HOLD = "session_hold"
+
+
+class Verdict(enum.Enum):
+    ALLOW = "allow"
+    HOLD_FOR_APPROVAL = "hold_for_approval"
+    DENY = "deny"
+    STOP_BYPASS = "stop_bypass"
+
+
+class Reason(enum.Enum):
+    READ_DIRECT = "read_direct"
+    APPROVED = "approved"
+    AUTO_ALLOW = "auto_allow"
+    PER_CALL_APPROVAL = "per_call_approval"
+    SESSION_HOLD = "session_hold"
+    UNKNOWN_PRINCIPAL = "unknown_principal"
+    UNKNOWN_EFFECT = "unknown_effect"
+    READ_ONLY_PRINCIPAL = "read_only_principal"
+    STOPPED = "stopped"
+    RETIRED = "retired"
+    AUDIT_FAILED = "audit_failed"
+    AUDIT_TIMEOUT = "audit_timeout"
+    AUDIT_BACKLOG = "audit_backlog"
+    AUDIT_REENTRY = "audit_reentry"
+    EMERGENCY_STOP = "emergency_stop"
+    HOLD_RELEASED = "hold_released"
+
+
+class SoundgateConfigError(ValueError):
+    """A policy that is not complete and well typed. The barrier is never built from one."""
+
+
+_DEFAULT_MODES = (
+    (PrincipalKind.LOCAL_READONLY, BarrierMode.PER_CALL),
+    (PrincipalKind.LOCAL_INTERACTIVE, BarrierMode.PER_CALL),
+    (PrincipalKind.REMOTE, BarrierMode.SESSION_HOLD),
+    (PrincipalKind.VOICE, BarrierMode.SESSION_HOLD),
+    (PrincipalKind.CONNECTOR, BarrierMode.SESSION_HOLD),
+    (PrincipalKind.PLUGIN, BarrierMode.PER_CALL),
+)
+
+
+def _timeout_ok(value: object) -> bool:
+    return (type(value) in (int, float) and math.isfinite(value) and 0 < value <= MAX_AUDIT_TIMEOUT_S)
+
+
+@dataclass(frozen=True, slots=True)
+class SoundgatePolicy:
+    """The barrier's settings, each with a default. ``modes`` names every principal exactly once.
+
+    ``auto_allow`` lists (principal, effect) pairs an operator lets run under ``PER_CALL`` without a per-call
+    approval; it never applies under ``SESSION_HOLD``, to ``EMERGENCY_STOP``, or to a ``LOCAL_READONLY``
+    principal's non-read effect.
+    """
+
+    modes: object = _DEFAULT_MODES
+    auto_allow: object = frozenset()
+    audit_timeout_s: float = DEFAULT_AUDIT_TIMEOUT_S
+    max_pending_audit: int = DEFAULT_MAX_PENDING_AUDIT
+    _by_principal: Mapping = field(init=False, repr=False, compare=False, hash=False, default=None)
+
+    def __post_init__(self) -> None:
+        pairs = tuple(self.modes.items()) if isinstance(self.modes, Mapping) else self.modes
+        if type(pairs) is not tuple or any(type(pair) is not tuple or len(pair) != 2 for pair in pairs):
+            raise SoundgateConfigError("modes: a mapping or a tuple of (principal, mode) pairs")
+        by_principal: dict = {}
+        for principal, mode in pairs:
+            if type(principal) is not PrincipalKind or type(mode) is not BarrierMode:
+                raise SoundgateConfigError("modes: a principal or a mode is not one of ours")
+            if principal in by_principal:
+                raise SoundgateConfigError(f"modes: {principal.value} is named twice")
+            by_principal[principal] = mode
+        if set(by_principal) != set(PrincipalKind):
+            raise SoundgateConfigError("modes: every principal must be named")
+        if type(self.auto_allow) not in (frozenset, set, tuple, list):
+            raise SoundgateConfigError("auto_allow: a set of (principal, effect) pairs")
+        items = tuple(self.auto_allow)  # every element is checked before any is hashed
+        for pair in items:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise SoundgateConfigError("auto_allow: a set of (principal, effect) pairs")
+            principal, effect = pair
+            if type(principal) is not PrincipalKind or type(effect) is not EffectClass:
+                raise SoundgateConfigError("auto_allow: a principal or an effect is not one of ours")
+            if effect is EffectClass.EMERGENCY_STOP:
+                raise SoundgateConfigError("auto_allow: a stop is never mediated")
+            if principal is PrincipalKind.LOCAL_READONLY and effect is not EffectClass.READ_ONLY:
+                raise SoundgateConfigError("auto_allow: a read-only principal only reads")
+        allowed = frozenset(items)
+        if not _timeout_ok(self.audit_timeout_s):
+            raise SoundgateConfigError(f"audit_timeout_s: a number of seconds in (0, {MAX_AUDIT_TIMEOUT_S:g}]")
+        if type(self.max_pending_audit) is not int or not 1 <= self.max_pending_audit <= 1_000_000:
+            raise SoundgateConfigError("max_pending_audit: a whole number in [1, 1000000]")
+        object.__setattr__(self, "modes", tuple(sorted(by_principal.items(), key=lambda pair: pair[0].value)))
+        object.__setattr__(self, "auto_allow", allowed)
+        object.__setattr__(self, "_by_principal", MappingProxyType(by_principal))
+
+    def mode_for(self, principal: object) -> BarrierMode | None:
+        """The mode of ``principal``, or None for a principal that is not one of ours."""
+        return self._by_principal.get(principal) if type(principal) is PrincipalKind else None
+
+    def with_mode(self, principal: PrincipalKind, mode: BarrierMode) -> SoundgatePolicy:
+        """A copy of this policy with ``principal`` under ``mode``; validated like any other."""
+        modes = dict(self._by_principal)
+        modes[principal] = mode
+        return SoundgatePolicy(modes=modes, auto_allow=self.auto_allow, audit_timeout_s=self.audit_timeout_s,
+                               max_pending_audit=self.max_pending_audit)
+
+
+@dataclass(frozen=True, slots=True)
+class BarrierDecision:
+    verdict: Verdict
+    reason: Reason
+    seq: int
+    principal: object
+    effect: object
+    mode: BarrierMode | None
+
+
+@dataclass(frozen=True, slots=True)
+class AuditRecord:
+    """What the sink is handed. ``kind`` is ``decision``, ``stop``, ``override`` or ``release``; an override
+    names in ``refers_to`` the decision it replaced after the sink failed or the stop latch was set, or the
+    release that did not take effect."""
+
+    seq: int
+    kind: str
+    verdict: Verdict
+    reason: Reason
+    principal: object
+    effect: object
+    refers_to: int | None
+    monotonic_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class BarrierSnapshot:
+    """``dropped`` counts numbered records never handed to the sink: past the backlog bound, or a sink's own call."""
+
+    stopped: bool
+    retired: bool
+    session_held: bool
+    mode: BarrierMode | None
+    last_seq: int
+    pending_audit: int
+    pending_stop_markers: tuple
+    delivered: int
+    audit_failures: int
+    dropped: int
+
+
+class _Ticket:
+    __slots__ = ("record", "done", "ok")
+
+    def __init__(self, record: AuditRecord) -> None:
+        self.record = record
+        self.done = threading.Event()
+        self.ok = False
+
+
+_RETIRE = object()
+
+
+class SoundgateBarrier:
+    """The barrier of one session. ``sink`` takes one ``AuditRecord`` per call, on the barrier's audit thread."""
+
+    def __init__(self, principal: object, sink: Callable[[AuditRecord], object],
+                 policy: SoundgatePolicy | None = None) -> None:
+        if policy is None:
+            policy = SoundgatePolicy()
+        if type(policy) is not SoundgatePolicy:
+            raise SoundgateConfigError("policy: a SoundgatePolicy")
+        if not callable(sink):
+            raise SoundgateConfigError("sink: a callable that takes an AuditRecord")
+        self._principal = principal
+        self._policy = policy
+        self._sink = sink
+        self._mode = policy.mode_for(principal)
+        self._lock = threading.RLock()
+        self._seq = itertools.count(1)
+        self._last_seq = 0
+        self._held = self._mode is BarrierMode.SESSION_HOLD
+        self._stopped = False
+        self._retired = False
+        self._waiting: set = set()
+        self._releasing: _Ticket | None = None
+        self._pending = 0
+        self._stop_markers: dict = {}
+        self._delivered = 0
+        self._failures = 0
+        self._dropped = 0
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._worker = threading.Thread(target=self._drain, name="soundgate-audit", daemon=True)
+        self._worker.start()
+
+    # ----------------------------------------------------------------------------------- the audit thread
+
+    def _drain(self) -> None:
+        while True:
+            ticket = self._queue.get()
+            if ticket is _RETIRE:
+                return
+            try:
+                self._sink(ticket.record)
+                ok = True
+            except BaseException:  # a failing sink is a refusal, never a crash of the barrier
+                ok = False
+            with self._lock:
+                self._pending -= 1
+                if ok:
+                    self._delivered += 1
+                    self._stop_markers.pop(ticket.record.seq, None)
+                else:
+                    self._failures += 1
+            ticket.ok = ok
+            ticket.done.set()
+
+    def _record(self, kind: str, verdict: Verdict, reason: Reason, effect: object,
+                refers_to: int | None = None, *, keep: bool = False, quiet: bool = False) -> _Ticket:
+        """Number a record and hand it to the audit thread. Call with the lock held: the number and the place
+        in the queue are taken together, so the sink sees the numbers in order. Never blocks."""
+        seq = next(self._seq)
+        self._last_seq = seq
+        record = AuditRecord(seq, kind, verdict, reason, self._principal, effect, refers_to, time.monotonic_ns())
+        if quiet or (self._pending >= self._policy.max_pending_audit and not keep):
+            self._dropped += 1
+            return _Ticket(record)
+        self._pending += 1
+        ticket = _Ticket(record)
+        self._queue.put(ticket)
+        return ticket
+
+    def _decide(self, verdict: Verdict, reason: Reason, effect: object,
+                refers_to: int | None = None) -> BarrierDecision:
+        ticket = self._record("decision" if refers_to is None else "override", verdict, reason, effect, refers_to,
+                              quiet=threading.get_ident() == self._worker.ident)  # the sink is not fed its own call
+        return BarrierDecision(verdict, reason, ticket.record.seq, self._principal, effect, self._mode)
+
+    # ----------------------------------------------------------------------------------------- the spine
+
+    def evaluate(self, effect: object, *, approved: bool = False) -> BarrierDecision:
+        """The decision on one effect. ``approved`` is True only when this exact call was approved."""
+        if effect is EffectClass.EMERGENCY_STOP:
+            return self.request_emergency_stop()
+        on_worker = threading.get_ident() == self._worker.ident
+        with self._lock:
+            if self._stopped:
+                return self._decide(Verdict.DENY, Reason.STOPPED, effect)
+            if self._retired:
+                return self._decide(Verdict.DENY, Reason.RETIRED, effect)
+            if on_worker:
+                return self._decide(Verdict.DENY, Reason.AUDIT_REENTRY, effect)
+            if self._mode is None:
+                return self._decide(Verdict.DENY, Reason.UNKNOWN_PRINCIPAL, effect)
+            if type(effect) is not EffectClass:
+                return self._decide(Verdict.DENY, Reason.UNKNOWN_EFFECT, effect)
+            reads = effect is EffectClass.READ_ONLY
+            if self._principal is PrincipalKind.LOCAL_READONLY and not reads:
+                return self._decide(Verdict.DENY, Reason.READ_ONLY_PRINCIPAL, effect)
+            if approved is True:
+                verdict, reason = Verdict.ALLOW, Reason.APPROVED
+            elif self._held:
+                verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.SESSION_HOLD
+            elif reads:
+                return self._decide(Verdict.ALLOW, Reason.READ_DIRECT, effect)
+            elif (self._principal, effect) in self._policy.auto_allow:
+                verdict, reason = Verdict.ALLOW, Reason.AUTO_ALLOW
+            else:
+                verdict, reason = Verdict.HOLD_FOR_APPROVAL, Reason.PER_CALL_APPROVAL
+            if self._pending >= self._policy.max_pending_audit:
+                return self._decide(Verdict.DENY, Reason.AUDIT_BACKLOG, effect)
+            ticket = self._record("decision", verdict, reason, effect)
+            self._waiting.add(ticket)
+        return self._confirm(ticket, verdict, reason, effect)
+
+    def _confirm(self, ticket: _Ticket, verdict: Verdict, reason: Reason, effect: object) -> BarrierDecision:
+        """Wait, with no lock held, for the sink to take the record; deny on a failure, a timeout or a stop."""
+        taken = ticket.done.wait(self._policy.audit_timeout_s)
+        seq = ticket.record.seq
+        with self._lock:
+            self._waiting.discard(ticket)
+            if self._stopped:
+                return self._decide(Verdict.DENY, Reason.STOPPED, effect, refers_to=seq)
+            if not taken:
+                return self._decide(Verdict.DENY, Reason.AUDIT_TIMEOUT, effect, refers_to=seq)
+            if not ticket.ok:
+                return self._decide(Verdict.DENY, Reason.AUDIT_FAILED, effect, refers_to=seq)
+        return BarrierDecision(verdict, reason, seq, self._principal, effect, self._mode)
+
+    def request_emergency_stop(self) -> BarrierDecision:
+        """Set the stop latch now. Never waits on the sink; the stop marker is delivered when the sink can take it."""
+        with self._lock:
+            self._stopped = True
+            ticket = self._record("stop", Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, EffectClass.EMERGENCY_STOP,
+                                  keep=True)
+            self._stop_markers[ticket.record.seq] = ticket.record
+            waiting, self._waiting = self._waiting, set()
+        for other in waiting:
+            other.done.set()
+        return BarrierDecision(Verdict.STOP_BYPASS, Reason.EMERGENCY_STOP, ticket.record.seq, self._principal,
+                               EffectClass.EMERGENCY_STOP, self._mode)
+
+    def release_session_hold(self) -> bool:
+        """An operator's release of the session hold. True once the sink has taken the record of it. One release
+        is in flight at a time; one that does not take effect is followed by an override that names it."""
+        if threading.get_ident() == self._worker.ident:
+            return False
+        with self._lock:
+            if self._stopped or self._retired or self._mode is None or not self._held:
+                return False
+            if self._releasing is not None or self._pending >= self._policy.max_pending_audit:
+                return False
+            ticket = self._releasing = self._record("release", Verdict.ALLOW, Reason.HOLD_RELEASED, None)
+            self._waiting.add(ticket)
+        taken = ticket.done.wait(self._policy.audit_timeout_s)
+        with self._lock:
+            self._waiting.discard(ticket)
+            self._releasing = None
+            if self._retired:  # retire() already named this release in an override
+                return False
+            if self._stopped or not taken or not ticket.ok:
+                reason = (Reason.STOPPED if self._stopped else Reason.AUDIT_TIMEOUT if not taken
+                          else Reason.AUDIT_FAILED)
+                self._record("override", Verdict.DENY, reason, None, ticket.record.seq, keep=True)
+                return False
+            self._held = False
+        return True
+
+    def snapshot(self) -> BarrierSnapshot:
+        with self._lock:
+            state = (self._stopped, self._retired, self._held, self._mode, self._last_seq, self._pending,
+                     tuple(sorted(self._stop_markers)), self._delivered, self._failures, self._dropped)
+        return BarrierSnapshot(*state)
+
+    def retire(self, timeout: float | None = None) -> None:
+        """Deny every later effect and let the audit thread finish what it holds. Never blocks past ``timeout``."""
+        with self._lock:
+            self._retired = True
+            if self._releasing is not None:  # named before the end marker, so the sink still takes it
+                self._record("override", Verdict.DENY, Reason.RETIRED, None, self._releasing.record.seq, keep=True)
+            self._queue.put(_RETIRE)
+        if timeout is not None and threading.get_ident() != self._worker.ident:
+            self._worker.join(timeout)

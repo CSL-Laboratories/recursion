@@ -613,7 +613,7 @@ class ImportTests(unittest.TestCase):
     def test_the_module_text_is_ascii_with_line_feeds(self):
         data = MODULE.read_bytes()
         self.assertTrue(data.isascii())
-        self.assertNotIn(b"\r", data)
+        self.assertNotIn(b"\r", data.replace(b"\r\n", b"\n"))  # a Windows checkout writes CRLF
         self.assertNotIn(b"\t", data)
 
 

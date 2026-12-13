@@ -1,6 +1,6 @@
-"""VG-28 chaos round: one regression case per hardened path (CSL-238).
+"""Edge-case round: one regression case per hardened path (CSL-238).
 
-Each class names the bug it holds. Every case runs on a POSIX host, on a Windows host and under
+Each section names the path it holds. Every case runs on a POSIX host, on a Windows host and under
 ``child_env/tests/test_simulated_windows.py``: the store cases open the database through
 ``EventStore._open`` directly (the constructor's ``flock`` is POSIX only), the NT spellings are read with
 ``os.name`` set for the call, and nothing here needs ``cryptography`` or ``jsonschema``.
@@ -36,7 +36,7 @@ NAN, INF = float("nan"), float("inf")
 
 
 def _scratch(case: unittest.TestCase) -> str:
-    folder = tempfile.mkdtemp(prefix="vg28-")
+    folder = tempfile.mkdtemp(prefix="edge-")
     case.addCleanup(shutil.rmtree, folder, True)
     return folder
 
@@ -57,7 +57,7 @@ def _nested(depth: int, leaf, wrap):
     return value
 
 
-# ----------------------------------------------------------------------------- BUG-1: a damaged store
+# ----------------------------------------------------------------------------- a damaged store
 class StoreCorruptTests(unittest.TestCase):
     def _open(self, path: str) -> D.EventStore:
         store = object.__new__(D.EventStore)
@@ -115,7 +115,7 @@ class StoreCorruptTests(unittest.TestCase):
         self._refused(self._made("DELETE FROM store_meta WHERE key = 'epoch'"))
 
 
-# ----------------------------------------------------------------------------- BUG-2: timestamps with no platform clock
+# ----------------------------------------------------------------------------- timestamps with no platform clock
 class TimestampTests(unittest.TestCase):
     CASES = {
         0: "1970-01-01T00:00:00.000Z",
@@ -157,7 +157,7 @@ class TimestampTests(unittest.TestCase):
                 Q.timestamp_of(seconds)
 
 
-# ----------------------------------------------------------------------------- BUG-3: the authority's clock and rollback
+# ----------------------------------------------------------------------------- the authority's clock and rollback
 ANCHOR = "11" * 32
 SOURCE = b"VALUE = 42\n"
 
@@ -259,7 +259,7 @@ class AuthorityChargeTests(unittest.TestCase):
         self.assertEqual(self._charge(key="idem-2")["spent_minor"], 1)
 
 
-# ----------------------------------------------------------------------------- BUG-4: trust store rows and grant flags
+# ----------------------------------------------------------------------------- trust store rows and grant flags
 KID = "ed25519:" + "ab" * 16
 
 
@@ -301,7 +301,7 @@ class TrustStoreRowTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "grant_invalid")
 
 
-# ----------------------------------------------------------------------------- BUG-5: the published set's cold start
+# ----------------------------------------------------------------------------- the published set's cold start
 class ColdStartRaceTests(unittest.TestCase):
     REF = "common.v1.json#/$defs/epoch_seconds"
 
@@ -332,7 +332,7 @@ class ColdStartRaceTests(unittest.TestCase):
                 self.assertEqual(answers, [True] * 8)
 
 
-# ----------------------------------------------------------------------------- BUG-6, BUG-7, BUG-8 and V-2: fits() and friends
+# ----------------------------------------------------------------------------- fits() and friends
 class FitsTests(unittest.TestCase):
     def setUp(self) -> None:
         self.rules = _rules()
@@ -396,7 +396,7 @@ class FitsTests(unittest.TestCase):
                 self.assertIn("opened_by", self.rules.approval_problems(record))
 
 
-# ----------------------------------------------------------------------------- BUG-9 and BUG-10: setup/observe.py
+# ----------------------------------------------------------------------------- setup/observe.py
 class ObserveTests(unittest.TestCase):
     def _require(self, state_home: str) -> None:
         folder = _scratch(self)
@@ -464,7 +464,7 @@ class ObserveTests(unittest.TestCase):
         self.assertEqual(touched, [])
 
 
-# ----------------------------------------------------------------------------- BUG-11 and V-3: setup/deny.py
+# ----------------------------------------------------------------------------- setup/deny.py
 class DenyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.home = os.path.realpath(_scratch(self))
@@ -509,9 +509,9 @@ class DenyTests(unittest.TestCase):
         self.assertFalse(deny._alias(os.path.join(_scratch(self), "elsewhere", ".credentials.json"), entries))
 
 
-# ----------------------------------------------------------------------------- BUG-12: settings._bounded
+# ----------------------------------------------------------------------------- settings._bounded
 class BoundedTests(unittest.TestCase):
-    ROW = S.Setting("vg28.flag", bool, False, "A flag for the test.")
+    ROW = S.Setting("edge.flag", bool, False, "A flag for the test.")
 
     def test_extreme_offsets_are_quoted_not_an_overflow(self) -> None:
         for text in ("9999-12-31T23:59:59-23:59", "0001-01-01T00:00:00+23:59"):
@@ -526,7 +526,7 @@ class BoundedTests(unittest.TestCase):
         self.assertEqual(moment, datetime.datetime(2026, 12, 11, 8, 0, tzinfo=datetime.timezone.utc))
 
 
-# ----------------------------------------------------------------------------- BUG-13: control/registry.py
+# ----------------------------------------------------------------------------- control/registry.py
 class RegistryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.registry = InMemoryRunRegistry()

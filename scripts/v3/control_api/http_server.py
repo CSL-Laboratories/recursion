@@ -327,7 +327,8 @@ class _Handler(BaseHTTPRequestHandler):
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != "HEAD":
+            self.wfile.write(payload)
         self.wfile.flush()
 
     def do_HEAD(self) -> None:
@@ -368,8 +369,13 @@ class ControlHTTPServer:
         return self._server.server_address[1]
 
     def start(self) -> ControlHTTPServer:
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
+        try:
+            thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+            thread.start()
+        except Exception:
+            self.stop()
+            raise
+        self._thread = thread
         return self
 
     def close(self) -> None:

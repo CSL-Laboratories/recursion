@@ -109,7 +109,9 @@ def _client(args: argparse.Namespace) -> ControlClient:
 
 
 def _call(args: argparse.Namespace) -> int:
-    params = json.loads(args.params) if args.params else {}
+    params = {} if args.params is None else json.loads(args.params)
+    if not isinstance(params, dict):
+        raise ValueError("params must be a JSON object")
     status, response = _client(args).exchange(args.method, params)
     print(json.dumps({"http_status": status, "response": response}, sort_keys=True))
     return 0 if "error" not in response else 1

@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import stat
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -197,6 +198,7 @@ class ControlClient:
         self._token = token
         self._timeout_s = timeout_s
         self._next_id = 0
+        self._id_lock = threading.Lock()
 
     def request(
         self,
@@ -237,8 +239,10 @@ class ControlClient:
     def exchange(self, method: str, params: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
         """One JSON-RPC call. Returns the HTTP status and the decoded response object."""
 
-        self._next_id += 1
-        message = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params or {}}
+        with self._id_lock:
+            self._next_id += 1
+            request_id = self._next_id
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
         status, _, raw = self.request("POST", "/v1/rpc", json.dumps(message).encode("utf-8"))
         return status, json.loads(raw.decode("utf-8"))
 

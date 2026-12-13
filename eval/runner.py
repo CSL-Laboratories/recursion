@@ -117,7 +117,7 @@ def not_run_trial(trial_id: str, task_id: str, index: int) -> dict:
 
 
 def _set_error(trial: dict, cls: str, detail: str | None) -> None:
-    trial["error"] = {"class": cls, "tier": record_mod.CLASS_TIER[cls], "detail": detail}
+    trial["error"] = {"class": cls, "tier": record_mod.CLASS_TIER[cls], "detail": detail or None}
 
 
 def grade(task, work: Path, scratch) -> dict:
@@ -326,7 +326,7 @@ def _pinned_settings_problem(suite, arm) -> str | None:
     if not isinstance(pinned, dict):
         return f"the frozen suite pins no settings for engine {arm.engine!r} (arms.{arm.engine})"
     if arm.engine not in record_mod.ORACLE_ENGINES:
-        absent = [key for key in REAL_ENGINE_PINS if pinned.get(key) in (None, "")]
+        absent = [key for key in REAL_ENGINE_PINS if not isinstance(pinned.get(key), str) or not pinned[key]]
         if absent:
             return (f"the frozen suite must pin the complete settings of a real engine: arms.{arm.engine} "
                     f"has no {', '.join(absent)}")
@@ -509,6 +509,8 @@ def load_suite(name: str, tasks: str | None):
 
 
 def make_arms(names: list, suite, args) -> list:
+    if not names:
+        raise RunRefused("select at least one arm")
     pinned = dict(suite.arms.get(args.engine) or {})
     overrides = {"model": args.model, "effort": args.effort, "permission_mode": args.permission_mode}
     if suite.frozen and any(v is not None for v in overrides.values()):

@@ -35,6 +35,18 @@ import subprocess
 import sys
 import time
 
+def _safe_git_argv(repo: Path | str, *args: str) -> list[str]:
+    return [
+        'git',
+        '-c', 'safe.bareRepository=explicit',
+        '-c', 'core.fsmonitor=',
+        '-c', 'core.hooksPath=' + os.devnull,
+        '-c', 'core.sshCommand=',
+        '-C', str(repo),
+        *args,
+    ]
+
+
 CORE = Path(__file__).resolve().parents[2]
 STANDIN = Path(__file__).with_name('evidence_standin_engine.py')
 TENANT = 'evidence'
@@ -621,8 +633,8 @@ class Harness:
             if line.split():
                 self.run(['systemctl', '--user', 'stop', '--', line.split()[0]])
         failed = [c for c in self.checks if not c['ok']]
-        head = self.run(['git', '-C', str(CORE), 'rev-parse', 'HEAD']).stdout.strip()
-        dirty = bool(self.run(['git', '-C', str(CORE), 'status', '--porcelain']).stdout.strip())
+        head = self.run(_safe_git_argv(CORE, 'rev-parse', 'HEAD')).stdout.strip()
+        dirty = bool(self.run(_safe_git_argv(CORE, 'status', '--porcelain')).stdout.strip())
         report = {'harness': 'recursion_core/daemon/evidence_e2e.py', 'commit': head, 'worktree_dirty': dirty,
                   'spec': 'PRODUCT.md d84cdd26 (CSLR-D-012)', 'passed': len(self.checks) - len(failed),
                   'failed': len(failed), 'checks': self.checks, 'steps': self.steps,

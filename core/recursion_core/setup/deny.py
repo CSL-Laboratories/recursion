@@ -26,9 +26,10 @@ This module reads names, resolved names and file identities. It opens nothing.
 
 from __future__ import annotations
 
-import contextlib
 import contextvars
 import os
+import sys
+from contextlib import contextmanager
 
 # Both stand in setup.signin_stores, which imports nothing; daemon.engine_user and subscription_routes.policy
 # re-export the same objects. Read from there, a setup check imports neither the daemon nor the subscription routes.
@@ -44,7 +45,7 @@ _CLAUDE_CREDENTIALS = ".claude/.credentials.json"
 _SCOPE: contextvars.ContextVar = contextvars.ContextVar("recursion_deny_scope", default=None)
 
 
-@contextlib.contextmanager
+@contextmanager
 def scope():
     token = _SCOPE.set({})
     try:
@@ -139,6 +140,9 @@ def _spellings(text: str) -> tuple[tuple[str, ...], str]:
 
 
 def _within(name: str, denied: str) -> bool:
+    # NTFS and the default APFS compare names without case: C:\h\.CODEX\AUTH.JSON is the denied file.
+    if os.name == "nt" or sys.platform == "darwin":
+        name, denied = name.casefold(), denied.casefold()
     if name == denied:
         return True
     prefix = denied if denied.endswith(os.sep) else denied + os.sep

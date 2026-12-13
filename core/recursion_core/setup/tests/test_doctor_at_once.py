@@ -56,13 +56,33 @@ class AtOnceTest(unittest.TestCase):
             return run
 
         live = {check_id: probe(check_id) for check_id in doctor._IDS}
-        live.update({check_id: list for check_id in doctor._PLUGIN_IDS})
+        live.update({check_id: list for check_id in doctor._LIVE_ONLY_IDS})
         with mock.patch.dict(doctor._LIVE, live):
             report = doctor.run(None)
         self.assertEqual([row["id"] for row in report["checks"]], list(doctor._IDS))
         self.assertEqual([row["detail"] for row in report["checks"]], list(doctor._IDS))
         self.assertTrue(all(where[c] != caller for c in doctor._AT_ONCE))
         self.assertTrue(all(where[c] == caller for c in doctor._IDS if c not in doctor._AT_ONCE))
+
+    def test_the_live_only_rows_follow_in_turn_on_the_callers_thread(self):
+        caller, where = threading.get_ident(), {}
+
+        def probe(check_id):
+            def run():
+                where[check_id] = threading.get_ident()
+                return doctor._body("ok", check_id)
+            return run
+
+        ids = tuple(doctor._IDS) + tuple(doctor._LIVE_ONLY_IDS)
+        with mock.patch.dict(doctor._LIVE, {check_id: probe(check_id) for check_id in ids}):
+            report = doctor.run(None)
+        self.assertEqual([row["id"] for row in report["checks"]], list(ids))
+        self.assertEqual([row["detail"] for row in report["checks"]], list(ids))
+        self.assertIn("backend.cryptography", doctor._LIVE_ONLY_IDS)
+        self.assertIn("adapter.telemetry", doctor._LIVE_ONLY_IDS)
+        self.assertEqual(set(doctor._AT_ONCE) & set(doctor._LIVE_ONLY_IDS), set())
+        self.assertTrue(all(where[c] == caller for c in doctor._LIVE_ONLY_IDS))
+        self.assertTrue(all(where[c] != caller for c in doctor._AT_ONCE))
 
     def test_injected_probes_run_in_turn_on_the_callers_thread(self):
         order, caller = [], threading.get_ident()
@@ -82,13 +102,13 @@ class AtOnceTest(unittest.TestCase):
         # Built with os.path and os.pathsep, so the folder is absolute and the PATH splits on every OS.
         abs_dir = os.path.abspath("opt-bin")
 
-        def which(name, path=None):  # the doctor passes path=: the PATH with its absolute folders only
-            searched.append(path)
+        def which(name, search):  # the doctor passes the PATH with its absolute folders only
+            searched.append(search)
             return os.path.join(abs_dir, name)
 
         path_value = os.pathsep.join([abs_dir, os.path.join("relative", "bin"), ""])
         with mock.patch.dict(os.environ, {"PATH": path_value}), \
-                mock.patch.object(doctor.shutil, "which", which), \
+                mock.patch.object(doctor, "_which_no_cwd", which), \
                 mock.patch.object(doctor, "_version", version):
             rows = doctor._probe_engines()
         self.assertEqual([row["subject"] for row in rows], list(ENGINES))

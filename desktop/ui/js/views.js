@@ -268,6 +268,7 @@ export function contrast(a, b) {
 
 export function applyTheme(workspace, tokens) {
   if (!isMapping(tokens)) return { applied: false, reason: "a theme is a set of named colours" };
+  tokens = { ...tokens };
   for (const [name, value] of Object.entries(tokens)) {
     if (!THEME_TOKENS.includes(name)) return { applied: false, reason: `unknown token ${field(name)}` };
     if (typeof value !== "string" || !COLOUR.test(value)) return { applied: false, reason: `${name} is not a colour` };

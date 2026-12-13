@@ -236,11 +236,11 @@ class ClaudeCodeAdapter(RouteAdapter):
         rid, model = request["request_id"], request["route"]["model"]
         process.send(json.dumps({"type": "user", "message": {"role": "user", "content": [
             {"type": "text", "text": request["prompt"]}]}}))
-        process.close_stdin()
         conn = c.connection_key(request["route"])
         unread = result_usage_event(None, conn, model)
         seen: dict = {"subscription": request["route"]["connection"]["kind"] == "subscription"}
         try:
+            process.close_stdin()
             res = self._until_result(process, rid, model, deadline_at, events, seen)
         except BaseException:
             events.append(unread)  # a deadline or a protocol error: its result reads ``events``
@@ -360,6 +360,7 @@ def _classify_result(rid: str, msg: dict, limit: dict | None, events: list, mode
     if msg.get("error") in ("authentication_failed", "oauth_token_expired") or msg.get("api_error_status") == 401:
         return c.result(rid, c.AUTH_FAILED, events=events, detail=str(msg.get("error") or "401"))
     text = msg.get("result")
-    if c.sounds_like_quota(text) or any(c.sounds_like_quota(e) for e in msg.get("errors") or [] if isinstance(e, str)):
+    errors = msg.get("errors")
+    if c.sounds_like_quota(text) or any(c.sounds_like_quota(e) for e in (errors if isinstance(errors, list) else []) if isinstance(e, str)):
         return c.result(rid, c.SHORT_FAULT, events=events, detail=f"untyped quota-like text on {model}")
     return c.result(rid, c.ENGINE_ERROR, events=events, detail=str(scalar(msg.get("subtype")) or "error"))

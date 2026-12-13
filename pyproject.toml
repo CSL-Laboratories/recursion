@@ -2,9 +2,8 @@
 # the recursion-control command (the control client of a running daemon).
 # The owner, 2026-11-11: the distribution is csl-recursion and the daemon command is recursiond.
 # Nothing is published to any package index ("Do not publish anything to a registry").
-# The licence metadata fields are left out on purpose until the owner names the holder (lane RELEASE fills
-# them). LICENSE and NOTICE still go with every archive: the sdist takes the root files (source-include
-# below) and the wheel takes their byte-equal copies in core/recursion_core/.
+# Licence: Apache-2.0, as PEP 639 metadata below. LICENSE and NOTICE also ride as byte-equal package copies in
+# core/recursion_core/ and as root files in the sdist (source-include), as before.
 
 [build-system]
 # uv's own backend. The uv binary builds this project offline with it ("uv build"); pip and other
@@ -17,6 +16,8 @@ name = "csl-recursion"
 version = "0.1.0"
 description = "Recursion: a provider-neutral core with a per-user Linux daemon and its control clients."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 # The control clients run on 3.12 and later (hosted CI runs 3.12). The daemon needs free-threaded
 # CPython 3.14; recursiond checks that itself, as package metadata cannot express a build.
 requires-python = ">=3.12"
@@ -60,6 +61,8 @@ source-exclude = [
     "core/recursion_core/plugin_security/requirements.txt",
     "core/recursion_core/daemon/evidence_*",
     "core/recursion_core/cgroup_leaf/b6_evidence.py",
+    "core/recursion_core/routes/engines/fixtures",
+    "core/recursion_core/routes/tools",
 ]
 wheel-exclude = [
     "**/tests",
@@ -71,4 +74,6 @@ wheel-exclude = [
     "recursion_core/plugin_security/requirements.txt",
     "recursion_core/daemon/evidence_*",
     "recursion_core/cgroup_leaf/b6_evidence.py",
+    "recursion_core/routes/engines/fixtures",
+    "recursion_core/routes/tools",
 ]

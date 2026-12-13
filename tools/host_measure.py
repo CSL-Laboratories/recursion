@@ -89,7 +89,7 @@ def read_memory(pid: int, proc_root: str | Path = "/proc") -> tuple[int, int]:
     """Read resident and peak resident memory for pid beneath proc_root."""
     path = Path(proc_root) / str(pid) / "status"
     try:
-        return parse_status(path.read_text(encoding="utf-8"))
+        return parse_status(path.read_text(encoding="utf-8", errors="surrogateescape"))
     except OSError as exc:
         raise ValueError(f"cannot read status file {path}: {exc}") from exc
 
@@ -527,6 +527,8 @@ def measure_once(
         try:
             remaining = max(0.0, started + ready_timeout_s - time.monotonic())
             line, printed_at = ready_lines.get(timeout=remaining)
+            if printed_at - started > ready_timeout_s:
+                raise queue.Empty
         except queue.Empty:
             return None, None, None, f"no ready line within {ready_timeout_s:g} seconds"
         if isinstance(line, Exception):

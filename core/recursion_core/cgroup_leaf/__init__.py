@@ -162,9 +162,9 @@ class Cgroup2:
     def member(self, pid: int) -> Path | None:
         """The cgroup v2 directory holding pid, or None when unreadable."""
         try:
-            for line in Path(f'/proc/{pid}/cgroup').read_text().splitlines():
-                if line.startswith('0::/'):
-                    return self.mount / line[4:].lstrip('/')
+            for line in Path(f'/proc/{pid}/cgroup').read_bytes().split(b'\n'):
+                if line.startswith(b'0::/'):
+                    return self.mount / os.fsdecode(line[4:].lstrip(b'/'))
         except OSError:
             pass
         return None

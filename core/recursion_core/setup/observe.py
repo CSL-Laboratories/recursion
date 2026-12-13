@@ -420,6 +420,8 @@ def _allow_git(data: bytes):
             name_present = True
         elif key == "email":
             email_present = True
+        if name_present and email_present:
+            break
     return {"user_email_present": email_present, "user_name_present": name_present}
 
 

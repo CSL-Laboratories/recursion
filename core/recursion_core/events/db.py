@@ -1063,7 +1063,11 @@ class FakeStore(EventStore):
     @property
     def events(self) -> list:
         """Every committed event, in the order of the commits."""
-        return [json.loads(text) for (text,) in self._read('SELECT event FROM event_log ORDER BY position')]
+        # Reuse the private result list so decoded events replace their wire text.
+        rows = self._read('SELECT event FROM event_log ORDER BY position')
+        for index, (text,) in enumerate(rows):
+            rows[index] = json.loads(text)
+        return rows
 
     @property
     def rows(self) -> dict:

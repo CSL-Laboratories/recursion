@@ -117,6 +117,12 @@ def ordered_results(results: Iterable[tuple[int, object]]) -> list:
 
 def compile_prompt(*, system: str, tools: Sequence[Mapping], facts: Mapping, rules: Sequence[str],
                    history: Sequence[Mapping], tail: Mapping, epoch: tuple[int, int, int] = (0, 0, 0)) -> Prompt:
+    def snapshot(record: Mapping) -> dict:
+        if not isinstance(record, Mapping):
+            raise ValueError("a tool or history record must be a mapping")
+        return dict(record)
+
+    tools = [snapshot(tool) for tool in tools]
     names = [tool.get("name") for tool in tools]
     if not all(isinstance(name, str) for name in names) or len(set(names)) != len(names):
         raise ValueError("every tool needs its own name")
@@ -126,7 +132,7 @@ def compile_prompt(*, system: str, tools: Sequence[Mapping], facts: Mapping, rul
         raise ValueError("epoch is three whole numbers")
     tier0 = _stable(0, {"system": system, "tools": sorted(tools, key=lambda tool: tool["name"])})
     tier1 = _stable(1, {"facts": dict(facts), "rules": list(rules)})
-    tier2 = b"".join(_stable(2, record) for record in history)
+    tier2 = b"".join(_stable(2, snapshot(record)) for record in history)
     tier3 = canonical(dict(tail)) + b"\n"
     return Prompt((tier0, tier1, tier2, tier3), epoch)
 
@@ -136,8 +142,8 @@ def breakpoints(profile: Profile, prompt: Prompt) -> tuple[int, ...]:
     longest reuse), then the end of tier 1, then of tier 0. None for a provider that matches prefixes itself."""
 
     ends = (len(prompt.stable), len(prompt.tiers[0]) + len(prompt.tiers[1]), len(prompt.tiers[0]))
-    marks = sorted({end for end in ends[:profile.max_breakpoints] if end > 0})
-    return tuple(marks)
+    marks = sorted({end for end in ends if end > 0})
+    return tuple(marks[-profile.max_breakpoints:]) if profile.max_breakpoints else ()
 
 
 def affinity_key(install_key: bytes, session_id: str, profile_id: str, prompt: Prompt) -> str:

@@ -196,6 +196,7 @@ class _Rpc:
         self.events, self.model, self.connection_id = events, model, connection_id
         self.next_id, self.limit, self.text = 1, None, []
         self.turn_started = self.usage_seen = self.usage_ended = False
+        self._early_completion: dict | None = None
 
     def end_usage(self) -> None:
         """Once, after a turn started: a turn that gave no token update leaves its figures ``unknown``."""
@@ -219,11 +220,18 @@ class _Rpc:
                         raise _Protocol("JSON-RPC error must be an object")
                     raise _RpcError(msg["error"])
                 return msg.get("result")
-            self._notification(msg)
+            if method == "turn/start" and msg.get("method") == "turn/completed" and "id" not in msg:
+                if self._early_completion is None:
+                    self._early_completion = msg
+            else:
+                self._notification(msg)
 
     def until_turn_completed(self, rid: str) -> dict:
         while True:
-            msg = self._next()
+            if self._early_completion is not None:
+                msg, self._early_completion = self._early_completion, None
+            else:
+                msg = self._next()
             if "id" not in msg and msg.get("method") == "turn/completed":
                 self.end_usage()
                 params = msg.get("params")
@@ -347,7 +355,7 @@ def _error_info(error: dict) -> object:
 
     data = error.get("data") if isinstance(error.get("data"), dict) else {}
     info = _discriminant(error.get("codexErrorInfo"))
-    return _discriminant(data.get("codexErrorInfo")) if info is None else info
+    return _discriminant(data.get("codexErrorInfo")) if info in (None, "") else info
 
 
 def _error_detail(info: object, code: object) -> str:

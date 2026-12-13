@@ -331,8 +331,9 @@ def build_candidate(repo_cfg: dict, commit: str, issues: dict) -> tuple:
 
 def write_task(folder: Path, candidate: dict) -> None:
     folder.mkdir(parents=True)
-    (folder / "task.json").write_text(json.dumps(candidate["meta"], indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    (folder / "prompt.md").write_text(candidate["prompt"], encoding="utf-8")
+    (folder / "task.json").write_text(json.dumps(candidate["meta"], indent=1, sort_keys=True) + "\n",
+                                      encoding="utf-8", newline="\n")
+    (folder / "prompt.md").write_text(candidate["prompt"], encoding="utf-8", newline="\n")
     (folder / "start.tar").write_bytes(task_mod.tar_of_files(candidate["start"]))
     for sub in ("hidden", "solution"):
         for name, data in candidate[sub].items():
@@ -375,7 +376,7 @@ def harvest(repos_path: Path, not_before: str, out: Path, *, suite_id: str, vers
         head = _git(repo, "rev-parse", repo_cfg["branch"]).decode().strip()
         heads.append({"name": repo_cfg["name"], "branch": repo_cfg["branch"], "head": head})
         kept = 0
-        for commit in candidate_commits(repo, repo_cfg["branch"], not_before):
+        for commit in candidate_commits(repo, head, not_before):
             if max_per_repo is not None and kept >= max_per_repo:
                 break
             candidate, reason = build_candidate(repo_cfg, commit, issues)

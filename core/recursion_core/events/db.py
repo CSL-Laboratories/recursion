@@ -218,9 +218,13 @@ def _wire(value) -> str:
     return _dumps(value)
 
 
+# Only the options are shared. Each encode builds its own circular-reference markers.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+
 def _dumps(value) -> str:
     """The stored text of a value already checked as one: the one place the serialiser's arguments are set."""
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return _ENCODER.encode(value)
 
 
 def _timestamp(seconds: float) -> str:
@@ -270,6 +274,7 @@ def _envelope(event) -> dict:
     of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
     if not isinstance(event, dict):
         raise TypeError('an event is an object')
+    event = dict.copy(event)
     for key in ('seq', 'time'):
         if key in event:
             raise ValueError(f'assigned_by_the_store:{key}')

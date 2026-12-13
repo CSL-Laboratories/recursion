@@ -49,12 +49,12 @@ class UserLock:
             raise Win32Refused("already_running")
         real = backend(self._api)
         state, folder = open_state_dir(real)
-        sid = real.current_user_sid()
-        sddl = protected_sddl(sid)
         opened: object | None = None
         held: object | None = None
         try:
             try:
+                sid = real.current_user_sid()
+                sddl = protected_sddl(sid)
                 opened = real.open_lock(folder, LOCK_NAME, sddl)
             finally:
                 real.release_handle(folder)
@@ -74,8 +74,11 @@ class UserLock:
                 held = real.lock(opened)
             except SharingViolation:
                 raise Win32Refused("already_running") from None
+            path = _join(state, LOCK_NAME)
+            temporary, opened = opened, None
+            real.release_handle(temporary)
+            self.path = path
             self._handle, self._real, held = held, real, None
-            self.path = _join(state, LOCK_NAME)
             return self
         finally:
             if held is not None:

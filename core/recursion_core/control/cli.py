@@ -45,6 +45,8 @@ class _Usage(Exception):
 
 def _parser() -> argparse.ArgumentParser:
     p = _Parser(prog="recursion-control")
+    p.add_argument("--version", action="store_true",
+                   help="print the installed csl-recursion version and exit")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     sub.add_parser("status").add_argument("run_id")
@@ -72,6 +74,8 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
     except _Usage as exc:
         print(f"usage error: {exc}", file=err)
         return EXIT_USAGE
+    except SystemExit as exc:  # --help
+        return exc.code if isinstance(exc.code, int) else EXIT_USAGE
     if ns.command == "conditions":  # no state between invocations, so read the list, then show its conditions
         result = list_all_runs(api.call)
         shown = [{"label": label, "text": text} for label, text in answer_conditions(result)]
@@ -96,7 +100,8 @@ def main(argv: list[str], api, out: TextIO | None = None, err: TextIO | None = N
 def run(argv: list[str], api_factory: Callable[[], object] | None) -> int:
     """Entry point for a packaged command: the daemon client factory is injected by the caller."""
 
-    if list(argv[:1]) == ["--version"]:  # before the factory: no socket is named or reached
+    if (list(argv[:1]) in (["-h"], ["--help"], ["--version"])
+            or (len(argv) == 2 and argv[1] in ("-h", "--help"))):  # before the factory: no socket is named or reached
         return main(argv, None)
     if api_factory is None:
         print(json.dumps({"code": "control_api_unavailable"}), file=sys.stdout)

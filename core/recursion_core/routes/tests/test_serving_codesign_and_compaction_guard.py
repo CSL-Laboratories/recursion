@@ -534,6 +534,129 @@ class CompactionHysteresisTests(unittest.TestCase):
                          compact_fn=noop_compact)
         self.assertEqual(calls, 2)
 
+    def _raising_compactor_setup(self, max_attempts: int):
+        profile = sp.PROFILES["anthropic_messages_v1"]
+        prev = build_prompt(turns=2)
+        cand = build_prompt(turns=10, tail_tag="t10")
+        t_prev = proxy_prompt_tokens(prev)
+        t_cand = proxy_prompt_tokens(cand)
+        marks = cg.CompactionWatermarks(
+            low_water=t_prev - 50,
+            soft_water=t_prev,
+            high_water=t_cand - 10,
+            hard_water=t_cand,
+            cooldown_turns=0,
+            min_gain_tokens=10,
+            max_attempts=max_attempts,
+        )
+        return cg.CompactionController(profile, marks), prev, cand
+
+    def test_raising_compactor_counts_toward_max_attempts_and_reaches_context_full(self):
+        for max_attempts in (1, 2):
+            for exc_type in (RuntimeError, TimeoutError):
+                with self.subTest(max_attempts=max_attempts, exc_type=exc_type.__name__):
+                    ctrl, prev, cand = self._raising_compactor_setup(max_attempts)
+                    before = ctrl.snapshot()
+                    calls = 0
+
+                    def failing_compact(_prompt: sp.Prompt) -> sp.Prompt:
+                        nonlocal calls
+                        calls += 1
+                        raise exc_type("summarizer failed")
+
+                    for expected_attempts in range(1, max_attempts + 1):
+                        with self.assertRaisesRegex(exc_type, "summarizer failed"):
+                            ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=proxy_prompt_tokens,
+                                         compact_fn=failing_compact)
+                        snap = ctrl.snapshot()
+                        self.assertEqual(snap["consecutive_attempts"], expected_attempts)
+                        # Only the attempt counter moves; the committed state is untouched.
+                        self.assertEqual(
+                            {k: v for k, v in snap.items() if k != "consecutive_attempts"},
+                            {k: v for k, v in before.items() if k != "consecutive_attempts"},
+                        )
+                    self.assertEqual(calls, max_attempts)
+                    for _ in range(3):
+                        with self.assertRaisesRegex(cg.CompactionRefused, "context full"):
+                            ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=proxy_prompt_tokens,
+                                         compact_fn=failing_compact)
+                    self.assertEqual(calls, max_attempts)
+                    self.assertEqual(ctrl.snapshot()["consecutive_attempts"], max_attempts)
+
+    def test_compactor_base_exception_counts_and_propagates(self):
+        class _Cancelled(BaseException):
+            pass
+
+        ctrl, prev, cand = self._raising_compactor_setup(1)
+
+        def cancelled_compact(_prompt: sp.Prompt) -> sp.Prompt:
+            raise _Cancelled()
+
+        with self.assertRaises(_Cancelled):
+            ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=proxy_prompt_tokens,
+                         compact_fn=cancelled_compact)
+        self.assertEqual(ctrl.snapshot()["consecutive_attempts"], 1)
+        with self.assertRaisesRegex(cg.CompactionRefused, "context full"):
+            ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=proxy_prompt_tokens,
+                         compact_fn=cancelled_compact)
+
+    def test_failure_before_compactor_invocation_is_not_counted(self):
+        ctrl, prev, cand = self._raising_compactor_setup(1)
+        calls = 0
+
+        def counting_compact(prompt: sp.Prompt) -> sp.Prompt:
+            nonlocal calls
+            calls += 1
+            return prompt
+
+        def broken_counter(_prompt: sp.Prompt) -> int:
+            raise RuntimeError("counter offline")
+
+        for _ in range(3):
+            with self.assertRaisesRegex(RuntimeError, "counter offline"):
+                ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=broken_counter,
+                             compact_fn=counting_compact)
+        self.assertEqual((calls, ctrl.snapshot()["consecutive_attempts"]), (0, 0))
+
+    def test_concurrent_raising_compactor_is_bounded_by_max_attempts(self):
+        max_attempts = 3
+        ctrl, prev, cand = self._raising_compactor_setup(max_attempts)
+        calls: list[int] = []
+        calls_lock = threading.Lock()
+        outcomes: list[str] = []
+        outcomes_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def failing_compact(_prompt: sp.Prompt) -> sp.Prompt:
+            with calls_lock:
+                calls.append(1)
+            raise RuntimeError("summarizer failed")
+
+        def worker() -> None:
+            barrier.wait()
+            for _ in range(4):
+                try:
+                    ctrl.advance(prev, cand, inter_turn_gap_s=5, token_counter=proxy_prompt_tokens,
+                                 compact_fn=failing_compact)
+                    kind = "ok"
+                except cg.CompactionRefused:
+                    kind = "full"
+                except RuntimeError:
+                    kind = "raised"
+                with outcomes_lock:
+                    outcomes.append(kind)
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertFalse(any(t.is_alive() for t in threads))
+        self.assertEqual(len(calls), max_attempts)
+        self.assertEqual(outcomes.count("raised"), max_attempts)
+        self.assertEqual(outcomes.count("full"), 32 - max_attempts)
+        self.assertEqual(ctrl.snapshot()["consecutive_attempts"], max_attempts)
+
     def test_controller_callbacks_may_reenter_snapshot_without_deadlock(self):
         profile = sp.PROFILES["anthropic_messages_v1"]
         prev = build_prompt(turns=2)

@@ -363,7 +363,9 @@ class CompactionController:
                     required_pinned_rules=required_pinned_rules,
                     revision=next_revision,
                 )
-            except CompactionRefused:
+            except BaseException:
+                # Any failure after the callback ran (refusal, summarizer error, cancellation)
+                # spends one attempt, so a failing compactor cannot be retried without bound.
                 if attempted:
                     self._consecutive_attempts += 1
                 raise

@@ -316,6 +316,9 @@ class RunnerContractTests(unittest.TestCase):
         harness.ctl = ctl
         harness.unit_props = lambda unit: {}
         harness.helper_pid = lambda rid: None
+        # a run under load with a live helper that its Stop ends; A6LoadReadinessTests drives the real reads
+        harness.engine_load = lambda run_id, base: ("ok", 4242)
+        harness.pid_exists = lambda pid: False
         harness.wait_for = lambda pred, seconds: pred()
         harness.cgroup_pids = lambda group: []
         harness.cleanup_view = lambda *a: {}
@@ -462,6 +465,9 @@ class RunnerContractTests(unittest.TestCase):
         harness.ctl = ctl
         harness.unit_props = lambda unit: {}
         harness.helper_pid = lambda rid: None
+        # a run under load with a live helper that its Stop ends; A6LoadReadinessTests drives the real reads
+        harness.engine_load = lambda run_id, base: ("ok", 4242)
+        harness.pid_exists = lambda pid: False
         harness.wait_for = wait_for or (lambda pred, seconds: pred())
         harness.cgroup_pids = lambda cgroup: []
         harness.cleanup_view = lambda *a: {}
@@ -970,6 +976,200 @@ class RunServiceWatchTests(unittest.TestCase):
                 self.assertEqual(harness.peers, set())
                 self.assertEqual((harness.results["A7.4"]["verdict"], harness.results["A7.4"]["code"]),
                                  ("PASS", "ok"))
+
+
+class A6LoadReadinessTests(unittest.TestCase):
+    """A6.2 asks for a run under load before any Stop: stand-in tick lines that keep coming after stdin EOF (the
+    engine prints its init line before it reads stdin, so output bytes alone show nothing) and a live stand-in
+    helper. A run stuck at its init line, a stalled stream, or a stream with no helper fails A6.2, issues no
+    Stop check, and is still stopped on the way out."""
+
+    EVERY = ["r0", "r1", "r2", "r3"]
+
+    @staticmethod
+    def _line(**fields):
+        return json.dumps({"stand_in_engine": True, **fields}) + "\n"
+
+    def _a6(self, top, mode, survive=False):
+        """A6 against a stub control CLI and a fake engine that writes each run's real stdout.jsonl. ``mode``:
+        ``init_only`` (the init line and nothing more), ``pre_eof`` (lines grow but stdin never ends), ``stalled``
+        (EOF, a live helper and three ticks at start, then nothing), ``no_helper`` (ticks, never a helper) or
+        ``loaded`` (ticks and a live helper; ``survive`` keeps the helper alive past its Stop). Every poll of
+        ``wait_for`` lets the engine run one step. Returns (results, events, stopped, at_stop, live): ``at_stop``
+        maps a run to (ticks, helper alive) when its first Stop came, ``live`` the helper pids left alive."""
+        harness = RunnerContractTests._harness(top, "disposable_host")
+        harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+        harness.engine = Path(top) / "claude"
+        events, stopped, live, helper_of, ticks_of, at_stop, count = [], [], set(), {}, {}, {}, [0]
+        harness.step = lambda name, **kw: events.append((name, kw.get("run_id")))
+        line = self._line
+
+        def output(rid):
+            return harness.state_dir / "runs" / rid / "stdout.jsonl"
+
+        def write(rid, text):
+            with open(output(rid), "a", encoding="utf-8", newline="\n") as handle:
+                handle.write(text)
+
+        def group(rid):
+            return f"/user.slice/recursion-run-{rid}.service"
+
+        def stdin_ends(rid, helper):
+            write(rid, line(type="system", subtype="stand_in_stdin_eof"))
+            if helper:
+                helper_of[rid] = 7000 + int(rid[1:])
+                live.add(helper_of[rid])
+                write(rid, line(type="system", subtype="stand_in_helper", helper_pid=helper_of[rid]))
+
+        def tick(rid):
+            ticks_of[rid] = ticks_of.get(rid, 0) + 1
+            text = f"stand-in engine tick {ticks_of[rid]}"
+            write(rid, line(type="assistant", message={"content": [{"type": "text", "text": text}]}))
+
+        def advance():
+            for rid in [f"r{n}" for n in range(count[0])]:
+                if rid in stopped or mode in ("init_only", "stalled"):
+                    continue
+                if mode == "pre_eof":
+                    write(rid, line(type="system", subtype="stand_in_bad_input"))
+                    continue
+                if rid not in ticks_of:
+                    stdin_ends(rid, mode != "no_helper")
+                tick(rid)
+
+        def ctl(*argv, **kw):
+            verb = argv[0]
+            if verb == "start":
+                rid = f"r{count[0]}"
+                count[0] += 1
+                output(rid).parent.mkdir(parents=True)
+                write(rid, line(type="system", subtype="init", note="stand-in engine"))
+                if mode == "stalled":
+                    stdin_ends(rid, True)
+                    for _ in range(3):
+                        tick(rid)
+                out = {"code": "started", "run": {"run_id": rid, "state": "running", "cgroup": group(rid)}}
+            elif verb == "stop":
+                rid = argv[1]
+                events.append(("stop", rid))
+                at_stop.setdefault(rid, (ticks_of.get(rid, 0), helper_of.get(rid) in live))
+                if not survive:
+                    live.discard(helper_of.get(rid))
+                out = {"code": "stopped", "run_id": rid, "state": "stopped", "repeat": rid in stopped}
+                if rid not in stopped:
+                    stopped.append(rid)
+            elif verb == "status":
+                rid = argv[1]
+                run = {"run_id": rid, "state": "stopped" if rid in stopped else "running",
+                       "output": {"bytes": output(rid).stat().st_size}}
+                if rid in stopped:
+                    run["stop_attestation"] = {"proof": "removed", "cgroup": group(rid)}
+                out = {"code": "ok", "run": run}
+            else:
+                out = {"code": "ok"}
+            return SimpleNamespace(returncode=0, stdout=json.dumps(out), ms=1)
+
+        def wait_for(pred, seconds):
+            for _ in range(6):
+                value = pred()
+                if value:
+                    return value
+                advance()
+            return pred()
+
+        harness.ctl = ctl
+        harness.wait_for = wait_for
+        harness.pid_exists = lambda pid: pid in live
+        harness.unit_props = lambda unit: {}
+        harness.cgroup_pids = lambda cgroup: []
+        harness.cleanup_view = lambda *a: {}
+        harness.is_clean = lambda view: True
+        harness.systemctl = lambda *a: ""
+        try:
+            with mock.patch.object(M.os, "listdir", return_value=[]):
+                harness.a6()
+        finally:
+            shutil.rmtree(harness.root, ignore_errors=True)
+        results = {k: (v["verdict"], v["code"]) for k, v in harness.results.items()}
+        return results, events, stopped, at_stop, live
+
+    def _failed_a6_2(self, mode, code):
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, at_stop, live = self._a6(top, mode)
+        self.assertEqual(results, {"A6.1": ("PASS", "ok"), "A6.2": ("FAIL", code)})
+        kinds = [kind for kind, _ in events]
+        # no Stop check ran: the only Stops are the tear-down's, after the A6.2 verdict, and they end every run
+        self.assertLess(kinds.index("check A6.2"), kinds.index("stop"))
+        self.assertNotIn("check A6.3", kinds)
+        self.assertEqual([rid for kind, rid in events if kind == "a6_tear_down"], self.EVERY)
+        self.assertEqual(stopped, self.EVERY)
+        self.assertEqual(live, set())
+        return at_stop
+
+    def test_a6_2_fails_a_run_stuck_at_its_init_line(self):
+        for mode in ("init_only", "pre_eof"):
+            with self.subTest(mode=mode):
+                at_stop = self._failed_a6_2(mode, "output_not_growing")
+                self.assertEqual(at_stop, {rid: (0, False) for rid in self.EVERY})
+
+    def test_a6_2_fails_a_stalled_stream_with_a_live_helper(self):
+        at_stop = self._failed_a6_2("stalled", "output_not_growing")
+        self.assertEqual(at_stop, {rid: (3, True) for rid in self.EVERY})
+
+    def test_a6_2_fails_a_growing_stream_with_no_helper(self):
+        at_stop = self._failed_a6_2("no_helper", "helper_not_live")
+        self.assertEqual(sorted(at_stop), self.EVERY)
+        self.assertTrue(all(ticks >= 1 and not alive for ticks, alive in at_stop.values()), at_stop)
+
+    def test_a6_passes_with_growing_output_and_a_live_helper_its_stop_ends(self):
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, at_stop, live = self._a6(top, "loaded")
+        self.assertEqual(results, {f"A6.{i}": ("PASS", "ok") for i in range(1, 7)})
+        kinds = [kind for kind, _ in events]
+        self.assertLess(kinds.index("check A6.2"), kinds.index("stop"))
+        self.assertLess(kinds.index("stop"), kinds.index("check A6.3"))
+        self.assertEqual(sorted(at_stop), self.EVERY)
+        self.assertTrue(all(ticks >= 1 and alive for ticks, alive in at_stop.values()), at_stop)
+        self.assertEqual(stopped, self.EVERY)
+        self.assertEqual(live, set())
+
+    def test_a6_3_fails_when_the_helper_outlives_its_stop(self):
+        with tempfile.TemporaryDirectory() as top:
+            results, events, stopped, at_stop, live = self._a6(top, "loaded", survive=True)
+        self.assertEqual(results, {"A6.1": ("PASS", "ok"), "A6.2": ("PASS", "ok"),
+                                   "A6.3": ("FAIL", "helper_survived")})
+        self.assertEqual(stopped, self.EVERY)
+        self.assertEqual(len(live), 4)
+
+    def test_stream_ticks_counts_only_lines_after_stdin_eof_and_engine_load_wants_a_live_int_pid(self):
+        line = self._line
+        tick = line(type="assistant", message={"content": [{"type": "text", "text": "stand-in engine tick 1"}]})
+        with tempfile.TemporaryDirectory() as top:
+            harness = RunnerContractTests._harness(top, "disposable_host")
+            try:
+                harness.env = {"HOME": os.path.join(top, "home"), "XDG_RUNTIME_DIR": os.path.join(top, "run")}
+                path = harness.state_dir / "runs" / "r0" / "stdout.jsonl"
+                self.assertEqual(harness.stream_ticks("r0"), 0)
+                path.parent.mkdir(parents=True)
+                live = {7000}
+                harness.pid_exists = lambda pid: pid in live
+                seen = []
+                eof = "\n" + line(type="system", subtype="stand_in_stdin_eof")
+                for text in (line(type="system", subtype="init"), tick, "{\"type\": \"assis", eof, tick,
+                             tick + "not json\n" + tick):
+                    with open(path, "a", encoding="utf-8", newline="\n") as handle:
+                        handle.write(text)
+                    seen.append(harness.stream_ticks("r0"))
+                self.assertEqual(seen, [0, 0, 0, 0, 1, 3])
+                self.assertEqual(harness.engine_load("r0", 3), ("output_not_growing", None))
+                self.assertEqual(harness.engine_load("r0", 2), ("helper_not_live", None))
+                for pid, want in ((True, ("helper_not_live", None)), (0, ("helper_not_live", None)),
+                                  (7001, ("helper_not_live", None)), (7000, ("ok", 7000))):
+                    with self.subTest(pid=pid):
+                        harness.helper_pid = lambda rid, pid=pid: pid
+                        self.assertEqual(harness.engine_load("r0", 2), want)
+            finally:
+                shutil.rmtree(harness.root, ignore_errors=True)
 
 
 if __name__ == "__main__":

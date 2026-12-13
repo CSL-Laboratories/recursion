@@ -1287,10 +1287,20 @@ class CleanroomHarness(e2e.Harness):
                                                        .get("bytes") or 0) > 0, BUDGET_MS["stream"] / 1000)
             if not streaming:
                 return self.failed("A6.2", "not_streaming", (time.monotonic() - began) * 1000)
+        helpers = {}
+        for run in runs:
+            # Bytes alone do not show a run under load: the engine prints its init line before it reads stdin. Wait
+            # for tick lines past a first sample and a live helper, so each Stop meets a busy tree, not an idle one.
+            base = self.stream_ticks(run["run_id"])
+            self.wait_for(lambda run=run, base=base: self.engine_load(run["run_id"], base)[0] == "ok",
+                          BUDGET_MS["stream"] / 1000)
+            code, helpers[run["run_id"]] = self.engine_load(run["run_id"], base)
+            if code != "ok":
+                return self.failed("A6.2", code, (time.monotonic() - began) * 1000)
         self.passed("A6.2", (time.monotonic() - began) * 1000)
         stop_ms, empty_ms = [], []
         for run in runs:
-            helper = self.helper_pid(run["run_id"])
+            helper = helpers[run["run_id"]]
             t0 = time.monotonic()
             done = self.ctl("stop", run["run_id"])
             t1 = time.monotonic()
@@ -1310,7 +1320,7 @@ class CleanroomHarness(e2e.Harness):
             empty_ms.append((time.monotonic() - t0) * 1000)
             if not emptied:
                 return self.failed("A6.3", "tree_not_empty", (t1 - t0) * 1000)
-            if helper and self.pid_exists(helper):
+            if self.pid_exists(helper):
                 return self.failed("A6.3", "helper_survived", (t1 - t0) * 1000)
             stop_ms.append((t1 - t0) * 1000)
         if max(empty_ms) > BUDGET_MS["stop"]:
@@ -1354,6 +1364,34 @@ class CleanroomHarness(e2e.Harness):
                 value = (answer_of(found) or {}).get("helper_pid")
                 return value if isinstance(value, int) else _deep_get(answer_of(line), "helper_pid")
         return None
+
+    def stream_ticks(self, run_id):
+        """How many ``assistant`` lines the run's output holds after the engine's ``stand_in_stdin_eof`` line; 0
+        while there is none. The init line comes before stdin is read, so only these ticks show streaming."""
+        path = self.state_dir / "runs" / run_id / "stdout.jsonl"
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return 0
+        ticks, eof = 0, False
+        for line in lines:
+            value = answer_of(line) or {}
+            if value.get("subtype") == "stand_in_stdin_eof":
+                eof = True
+            elif eof and value.get("type") == "assistant":
+                ticks += 1
+        return ticks
+
+    def engine_load(self, run_id, base):
+        """``("ok", helper pid)`` once the run is under load: more ticks than ``base`` (a sample taken before the
+        wait) and a ``stand_in_helper`` line whose pid is alive. Else ``("output_not_growing", None)`` or
+        ``("helper_not_live", None)``: A6.2 fails on a missing helper, it never skips the helper."""
+        if self.stream_ticks(run_id) <= base:
+            return "output_not_growing", None
+        helper = self.helper_pid(run_id)
+        if not isinstance(helper, int) or isinstance(helper, bool) or helper <= 0 or not self.pid_exists(helper):
+            return "helper_not_live", None
+        return "ok", helper
 
     # -- A7 security and privacy -------------------------------------------------------------------
     def net_watch(self):

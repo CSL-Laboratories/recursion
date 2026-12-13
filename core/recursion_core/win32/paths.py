@@ -24,6 +24,8 @@ import re
 from dataclasses import dataclass
 
 STATE_NAME = "Recursion"
+_INVALID_CHARS = '<>:"|?*'
+_INVALID_SET = frozenset(_INVALID_CHARS)
 _SID = re.compile(r"^S-\d+(-\d+)+$", re.IGNORECASE)
 _ACE = re.compile(r"\(([^)]*)\)")
 _BANNED_ACCOUNTS = frozenset({"WD", "AU", "S-1-1-0", "S-1-5-11"})
@@ -101,6 +103,12 @@ def normalize_windows_path(path: str) -> str:
         rest = rest[1:]
     elif rest != "":
         raise Win32Refused("path_refused")
+    # A nonempty run of ordinary components needs no splitting or rebuilding.
+    if (type(body) is str and rest and not rest.startswith("\\")
+            and not rest.endswith(("\\", ".", " ")) and "\\\\" not in rest
+            and ".\\" not in rest and " \\" not in rest and _INVALID_SET.isdisjoint(rest)):
+        built = drive.upper() + ":\\" + rest
+        return "\\\\?\\" + built if extended else built
     parts: list[str] = []
     for part in rest.split("\\"):
         if part == "":
@@ -111,7 +119,7 @@ def normalize_windows_path(path: str) -> str:
             raise Win32Refused("path_refused")
         if part.endswith(" ") or part.endswith("."):
             raise Win32Refused("path_refused")
-        if any(ch in part for ch in '<>:"|?*'):
+        if any(ch in part for ch in _INVALID_CHARS):
             raise Win32Refused("path_refused")
         parts.append(part)
     built = drive.upper() + ":\\" + "\\".join(parts) if parts else drive.upper() + ":\\"

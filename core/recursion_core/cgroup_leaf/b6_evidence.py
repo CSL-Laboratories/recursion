@@ -69,6 +69,9 @@ def _canonical(path):
         return False
     if path != '/' and (path.endswith('/') or '//' in path):
         return False
+    if type(path) is str:
+        # With a single root and no empty parts, only dot components remain.
+        return '/./' not in path and '/../' not in path and not path.endswith(('/.', '/..'))
     parts = PurePosixPath(path).parts
     return '..' not in parts and '.' not in path.split('/') and str(PurePosixPath(path)) == path
 
@@ -76,6 +79,8 @@ def _canonical(path):
 def _inside(path, leaf):
     if not (_canonical(path) and _canonical(leaf)):
         return False
+    if type(path) is str and type(leaf) is str:
+        return path == leaf or leaf == '/' or path.startswith(leaf + '/')
     p, l = PurePosixPath(path), PurePosixPath(leaf)
     return p == l or l in p.parents
 

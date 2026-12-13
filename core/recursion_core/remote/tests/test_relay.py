@@ -438,7 +438,7 @@ class RelayMainTests(unittest.TestCase):
         self.assertIn("usage error", err.getvalue())
 
     def test_a_runtime_directory_that_is_a_file_is_refused_not_raised(self) -> None:
-        runtime = os.path.join(support.scratch_dir(self), "runtime-file")
+        runtime = os.path.join(support.short_scratch_dir(self), "runtime-file")
         with open(runtime, "w", encoding="ascii"):
             pass
         out, err = io.BytesIO(), io.StringIO()
@@ -1706,7 +1706,7 @@ class RelayStopWindowSessionTests(unittest.TestCase):
             patcher = mock.patch.object(relay_module, name, lambda *args, **kw: None)
             patcher.start()
             self.addCleanup(patcher.stop)
-        path = os.path.join(support.scratch_dir(self), "recursion", "control.sock")
+        path = os.path.join(support.short_scratch_dir(self), "recursion", "control.sock")
         relay = Relay(path, environ={}, uid=1000, cap_scope="session", record_max=0,
                       connect=echo_connect(seen), **kwargs)
         return relay, seen
@@ -1765,6 +1765,24 @@ class RelayStopWindowSessionTests(unittest.TestCase):
                       {"op": "control", "method": ["run.stop"]}):
             with self.subTest(frame=frame):
                 self.assertFalse(relay_module.is_stop_frame(frame))
+
+    @unittest.skipUnless(os.path.isdir("/tmp"), "the short scratch folder is /tmp; a host without one keeps TMPDIR")
+    def test_the_socket_path_fits_sun_path_under_a_temp_folder_as_long_as_the_macos_runners(self) -> None:
+        """GitHub's macOS TMPDIR is about 60 bytes and the simulated-Windows check puts its own scratch folder
+        (34 bytes) inside it: under a TMPDIR that long, the session's socket path still fits macOS's 103 bytes."""
+        import tempfile
+        from unittest import mock
+
+        base = support.scratch_dir(self)
+        long_tmp = os.path.join(base, "t" * max(1, 93 - len(base)))  # 94 bytes or more
+        os.makedirs(long_tmp)
+        # The scratch_dir layout under it is past even Linux's 107 bytes, the transport's own bound.
+        self.assertGreater(len(os.fsencode(os.path.join(long_tmp, "rmt-12345678", "recursion", "control.sock"))), 107)
+        with mock.patch.object(tempfile, "tempdir", long_tmp):
+            relay, seen = self.relay(clock=support.FakeClock())
+        self.assertLessEqual(len(os.fsencode(relay.socket_path)), 103)
+        self.assertEqual(relay.handle(stop(1)), {"ok": True, "result": {"code": "ok", "method": "run.stop"}})
+        self.assertEqual([message["id"] for message in seen], [1])
 
 
 @unittest.skipUnless(POSIX, "the relay needs the AF_UNIX control socket (POSIX)")

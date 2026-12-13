@@ -40,6 +40,17 @@ def scratch_dir(test, prefix: str = "rmt-") -> str:
     return path
 
 
+def short_scratch_dir(test, prefix: str = "rmt-") -> str:
+    """``scratch_dir`` under /tmp where the host has one, for a socket path that must fit ``sun_path``.
+
+    TMPDIR can be too long for one: macOS's (/var/folders/...) is about 50 bytes, and the simulated-Windows check
+    puts its own scratch folder inside it. A host without /tmp (Windows) keeps TMPDIR.
+    """
+    path = os.path.realpath(tempfile.mkdtemp(prefix=prefix, dir="/tmp" if os.path.isdir("/tmp") else None))
+    test.addCleanup(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
 class SocketDaemon:
     """A real owner-only control socket under a scratch runtime directory, standing in for the daemon.
 

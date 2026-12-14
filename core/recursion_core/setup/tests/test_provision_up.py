@@ -28,6 +28,7 @@ import recursion_core
 from recursion_core import _entrypoints as entry
 from recursion_core.control.commands import setup
 from recursion_core.daemon_install import UNIT_NAME, Roots
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 
 PY = "/opt/recursion/venv/bin/python3.14t"
 PACKAGE = recursion_core.__file__
@@ -467,6 +468,5 @@ class ProvisionAndUpOffLinuxTests(unittest.TestCase):
                 self.assertEqual(calls, [])
 
 
-from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

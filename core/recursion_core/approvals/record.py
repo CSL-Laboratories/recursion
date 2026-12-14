@@ -37,6 +37,8 @@ RECORD_FIELDS = ("approval_id", "session_id", "run_id", "turn_id", "source", "ef
                  "answered_by", "answer", "answered_at", "revision")
 SUMMARY_FIELDS = ("approval_id", "session_id", "run_id", "turn_id", "source", "state", "requested_at",
                   "expires_at", "revision")
+_RECORD_FIELD_SET = frozenset(RECORD_FIELDS)
+_EPOCH_ORDINAL = 719163  # datetime.date(1970, 1, 1).toordinal()
 
 
 class TimestampRefused(Exception):
@@ -55,7 +57,7 @@ def milliseconds(timestamp: object) -> int:
         raise TimestampRefused(timestamp)
     try:
         days = (datetime.date(int(timestamp[0:4]), int(timestamp[5:7]), int(timestamp[8:10])).toordinal()
-                - datetime.date(1970, 1, 1).toordinal())
+                - _EPOCH_ORDINAL)
     except ValueError:
         raise TimestampRefused(timestamp) from None
     hour, minute, second, milli = (int(timestamp[11:13]), int(timestamp[14:16]), int(timestamp[17:19]),
@@ -178,7 +180,7 @@ def _lines_problem(items, where: str, low: int, high: int, fields: tuple, label:
 
 def shape_problem(record: object):
     """The first place ``record`` leaves ``approval.v1``'s shape, or ``None`` when it fits."""
-    if type(record) is not dict or set(record) != set(RECORD_FIELDS):
+    if type(record) is not dict or set(record) != _RECORD_FIELD_SET:
         return "fields"
     if not _id(record["approval_id"], _APPROVAL_ID):
         return "approval_id"

@@ -25,13 +25,13 @@ CORE = Path(D.__file__).resolve().parents[1]
 # first. A new connect makes this test red until it is guarded and named here.
 GUARDED = {
     ("events/db.py", "EventStore._open"): ("events/db.py", "EventStore.__init__", "_refuse_sqlite_wal_bug"),
+    ("events/db.py", "EventStore._reader_connect"):
+        ("events/db.py", "EventStore._reader_connect", "_refuse_sqlite_wal_bug"),
     ("events/db.py", "FakeStore._reader"): None,   # FakeStore: a temporary file for tests, durability off
     ("plugin_security/authority.py", "create_ledger"): ("plugin_security/authority.py", "create_ledger", None),
-    ("plugin_security/authority.py", "Authority.__init__"): ("plugin_security/authority.py", "Authority.__init__", None),
     ("plugin_security/breaker.py", "create_breaker_store"): ("plugin_security/breaker.py", "create_breaker_store", None),
     ("plugin_security/manifest.py", "create_revocation_store"):
         ("plugin_security/manifest.py", "create_revocation_store", None),
-    ("plugin_security/manifest.py", "TrustStore._open_store"): ("plugin_security/manifest.py", "TrustStore._open_store", None),
     ("plugin_security/manifest.py", "TrustStore._read_store_readonly"):
         ("plugin_security/manifest.py", "TrustStore._read_store_readonly", None),
     ("plugin_security/stores.py", "open_store"): ("plugin_security/stores.py", "open_store", None),

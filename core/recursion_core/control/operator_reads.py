@@ -118,13 +118,50 @@ class _Refused(Exception):
         self.code, self.detail = code, detail
 
 
+_PROFILE_COPY_DEPTH = 64  # past this nesting a profile takes the JSON round trip, as before
+_PROFILE_INT_BITS = 64    # a longer int takes the round trip too (str() of a very long int is refused there)
+
+
+class _NotPlain(Exception):
+    """A profile value ``_profile_copy`` leaves to the JSON round trip."""
+
+
+def _plain_profile(value, depth: int):
+    kind = type(value)
+    if kind is str or kind is float or kind is bool or value is None:
+        return value
+    if kind is int and value.bit_length() <= _PROFILE_INT_BITS:
+        return value
+    if depth >= _PROFILE_COPY_DEPTH or kind is int:
+        raise _NotPlain
+    if kind is dict:
+        copied = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NotPlain
+            copied[key] = _plain_profile(item, depth + 1)
+        return copied
+    if kind is list:
+        return [_plain_profile(item, depth + 1) for item in value]
+    raise _NotPlain
+
+
+def _profile_copy(profile):
+    """``json.loads(json.dumps(profile))`` without the text in between, for a profile of plain JSON values (what
+    ``OperatorReads`` keeps after its own round trip). Any other profile takes the round trip as before."""
+    try:
+        return _plain_profile(profile, 0)
+    except _NotPlain:
+        return json.loads(json.dumps(profile))
+
+
 def _envelope(command, code: str, profile: Mapping, *, result=None, detail=None, stale=False,
               unreconciled=False, empty_reason=None, served_at=None) -> dict:
     out = {
         "api_version": API_VERSION,
         "command": command if type(command) is str and len(command) <= _COMMAND_MAX else None,
         "request_id": "req_" + uuid.uuid4().hex,
-        "profile": json.loads(json.dumps(profile)),
+        "profile": _profile_copy(profile),
         "authority_effect": "none",
         "order_path": "none",
         "code": code,
@@ -209,7 +246,7 @@ class OperatorReads:
 
     @property
     def profile(self) -> dict:
-        return json.loads(json.dumps(self._profile))
+        return _profile_copy(self._profile)
 
     def call(self, method: str, params: dict | None = None) -> dict:
         """Answer one read. Never raises; every failure is a typed code in the envelope."""

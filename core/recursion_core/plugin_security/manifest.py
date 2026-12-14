@@ -7,20 +7,20 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
 * Two forms are read. ``csl-plugin-manifest/1`` (SPINE's draft schema
   ``schemas/plugin/v1/manifest.v1.json``) adds ``runtime``, ``interface`` and ``files``:
   every file of the package with its SHA-256, so the signed bytes name the whole package.
-  ``csl-plugin-manifest/vNext`` names ``plugin.py`` only; Lucas's rule (Nov 11, 2026) is
+  ``csl-plugin-manifest/vNext`` names ``plugin.py`` only; the owner's rule (2026-11-11) is
   that such a signature is not enough for non-paper authority. Parsing ``files`` does not
   verify the package. A signed load from a package folder does (``loader._verify_package``):
   every listed file present, its SHA-256 the manifest's, it and its folders the operator's
   alone, and nothing unlisted in the folder, before any plugin code runs. The loader runs
   only ``plugin.py``; the plugin imports its other files itself, after that check.
 * Grants are bound to the developer key they were given for (review R4, finding 6, under
-  Lucas's D0, Nov 12, 2026): a grant naming another developer key grants nothing, and so
+  owner decision D0, 2026-11-12): a grant naming another developer key grants nothing, and so
   does a manual grant that names none, in either form (grant again). The loader refuses
   a permission-requesting plugin with an unbound manual grant before its code runs.
 * Installer configuration is refused unless it is in normal form: a reserved host is a
   lower-case host name with no port, no trailing dot and no IP address; a reserved
   credential prefix is lower case. A declared destination's port is 1 to 65535, and a
-  manifest may not name a raw IP address (Lucas's decision B44, Nov 14, 2026).
+  manifest may not name a raw IP address (owner decision B44, 2026-11-14).
 * "Signed" means signed by a key on *this install's* trusted list. A signature by any
   other key, a revoked key, or a malformed signature loads as unsigned; it does not
   refuse the plugin. Verified (the registry's mark) is a label, never a gate.
@@ -37,6 +37,7 @@ PRODUCT.md 4.1 and 4.3 (at 055cc7a5, CSLR-D-011), as implemented here:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import re
 import sqlite3
@@ -51,6 +52,7 @@ from .canonical import parse
 from .errors import Refused, refuse_sqlite_wal_bug
 from .limits import MAX_MANIFEST_BYTES
 from .signing import key_id, parse_public_key, verify
+from .stores import check_store, open_store
 
 __all__ = [
     "ENTRY_FILE",
@@ -70,7 +72,7 @@ __all__ = [
 ]
 
 # The form whose signature covers plugin.py only. Still read; not enough for non-paper
-# authority (Lucas, Nov 11, 2026: sign the whole package first).
+# authority (the owner, 2026-11-11: sign the whole package first).
 MANIFEST_SCHEMA = "csl-plugin-manifest/vNext"
 # The form that names every file of the package (SPINE's manifest.v1.json, a draft).
 MANIFEST_SCHEMA_V1 = "csl-plugin-manifest/1"
@@ -79,8 +81,9 @@ MANIFEST_SCHEMA_V1 = "csl-plugin-manifest/1"
 # seven. install.json may name PERMISSIONS_V1 (daemon/plugins.py, read_install).
 PERMISSIONS = ("read", "propose", "panel", "network", "credential", "process", "order")
 # Version 1 only appends: an existing name never changes its place, so the signed bytes
-# for an existing set never change. The five new names and their order are PROVISIONAL
-# until Lucas answers DEC F12 (schemas/plugin/v1/README.md); a vNext manifest refuses them.
+# for an existing set never change. The five v1 permission names and their order are
+# PROVISIONAL (recommended, not decided; pending owner decision on DEC F12, see
+# schemas/plugin/v1/README.md); a vNext manifest refuses them.
 PERMISSIONS_V1 = PERMISSIONS + ("surface", "command", "subscribe", "tool", "run")
 # Runtimes, only ever appended to: a later runtime is a new name, under unchanged plugins.
 # python-sandboxed/1 names Python run by a host of its own outside the daemon; that host is not in this
@@ -124,8 +127,8 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 # - a label is 1 to 63 characters (the vNext pattern, and SPINE's draft copy, allowed 64);
 # - the last label begins with a letter. That refuses a raw IP address in every spelling a
 #   resolver reads as IPv4 ("10.0.0.1", "127.1", "0x7f.1", "0177.0.0.1", "2130706433"): each ends
-#   in a part that begins with a digit, and no top-level domain does (RFC 3696, section 2). Lucas's
-#   decision B44, Nov 14, 2026: a plugin's manifest may not name a raw IP address. IPv6 never
+#   in a part that begins with a digit, and no top-level domain does (RFC 3696, section 2). Owner
+#   decision B44, 2026-11-14: a plugin's manifest may not name a raw IP address. IPv6 never
 #   matches (no ':' inside a host, no '[');
 # - a host name is at most 253 characters (the lookahead);
 # - a port is 1 to 65535, with no sign and no leading zero.
@@ -157,6 +160,26 @@ _KEY_ID = re.compile(r"ed25519:[0-9a-f]{32}")
 def developer_key_id_ok(value: object) -> bool:
     """True for null or a key id. Any other shape is not a developer key id."""
     return value is None or (type(value) is str and _KEY_ID.fullmatch(value) is not None)
+
+
+# install.json's grant fields that name a key, and the one rule that reads each: null or a key id
+# (install.v1.json's key_id). read_install (daemon/plugins.py) and Grant both read through this table,
+# so no reader of a key id can disagree with another; a test fails when the install schema calls a
+# grant field a key id that is not here.
+GRANT_KEY_ID_RULES = MappingProxyType({
+    "developer_key_id": developer_key_id_ok,
+    "order_after_revoked_key": developer_key_id_ok,
+    "signer_key_id": developer_key_id_ok,
+})
+_KEY_ID_SHAPE = "null, or a developer key ID (ed25519: and 32 lower-case hex digits)"
+_GRANT_KEY_ID_REFUSED = MappingProxyType({
+    "developer_key_id": "developer_key_id",
+    "order_after_revoked_key": "order_after_revoked_key: " + _KEY_ID_SHAPE,
+    "signer_key_id": "signer_key_id: " + _KEY_ID_SHAPE,
+})
+# How much of a refused value a refusal shows, in characters, after it is made ASCII. A settings row to
+# come; until then this one value is used by every refusal here that shows a value.
+SHOWN_VALUE_CHARS = 100
 
 
 @dataclass(frozen=True)
@@ -192,7 +215,7 @@ class Manifest:
 
 def host_in_normal_form(host: object) -> bool:
     """True for a lower-case host name of two or more labels whose last label begins with a
-    letter: no port, no trailing dot, no IP address (Lucas's decision B44)."""
+    letter: no port, no trailing dot, no IP address (owner decision B44)."""
     return type(host) is str and _HOSTNAME.fullmatch(host) is not None
 
 
@@ -242,11 +265,12 @@ def _parse_files(value: object, artifact: str) -> tuple:
             raise Refused("manifest_files_conflict", "%s and %s differ only in case" % (folded[lowered], path))
         folded[lowered] = path
     for lowered, path in folded.items():
-        parts = lowered.split("/")
-        for depth in range(1, len(parts)):
-            parent = "/".join(parts[:depth])
+        end = lowered.find("/")
+        while end != -1:
+            parent = lowered[:end]
             if parent in folded:
                 raise Refused("manifest_files_conflict", "%s is a file and a folder of %s" % (folded[parent], path))
+            end = lowered.find("/", end + 1)
     if value.get(ENTRY_FILE) != artifact:
         raise Refused("manifest_files_entry", "%s must be listed with artifact_sha256" % ENTRY_FILE)
     return tuple(sorted(entries))
@@ -257,7 +281,7 @@ def parse_manifest(raw: bytes) -> Manifest:
 
     ``csl-plugin-manifest/1`` is told apart by its ``schema``; anything else is read as
     vNext. A vNext manifest is checked as before except for its declared destinations, which
-    now follow ``_HOST`` (D0 and Lucas's B44): a raw IP address, a port outside 1 to 65535 or
+    now follow ``_HOST`` (D0 and owner decision B44): a raw IP address, a port outside 1 to 65535 or
     with a leading zero, a label of 64 characters or more and a host of more than 253 are
     refused, as ``manifest_network_destinations``, where the earlier parser accepted them.
 
@@ -418,24 +442,19 @@ class TrustStore:
 
     @staticmethod
     def _open_store(path: str) -> sqlite3.Connection:
-        if not os.path.isfile(path):
-            raise Refused("revocation_store_missing")
-        refuse_sqlite_wal_bug()  # before SQLite opens the file
-        db = None
         try:
-            db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
-            db.execute("PRAGMA synchronous=FULL")
+            db = open_store(path, _REVOCATION_MAGIC)  # store rules held, magic read; never created (mode=rw)
+        except Refused as refusal:
+            if refusal.code in ("revocation_store_missing", "revocation_store_invalid"):
+                raise Refused(refusal.code) from None
+            raise
+        try:
             db.execute("PRAGMA busy_timeout=30000")
-            meta = dict(db.execute("SELECT k, v FROM meta").fetchall())
             db.execute("SELECT key_id FROM revoked LIMIT 1").fetchall()
             columns = [row[1] for row in db.execute("PRAGMA table_info(revoked)")]
         except sqlite3.Error:
-            if db is not None:
-                db.close()
-            raise Refused("revocation_store_invalid") from None
-        if meta.get("magic") != _REVOCATION_MAGIC:
             db.close()
-            raise Refused("revocation_store_invalid")
+            raise Refused("revocation_store_invalid") from None
         if "generation" not in columns:
             try:
                 db.execute(
@@ -565,8 +584,14 @@ class TrustStore:
         (magic ``csl-revocation-store/v0``, table ``revoked(key_id)`` only) raises
         ``revocation_store_legacy``.
         """
-        if not os.path.isfile(path):
-            raise Refused("revocation_store_missing")
+        try:
+            check_store(path, _REVOCATION_MAGIC)  # the store rules, before any byte of it is copied
+        except Refused as refusal:
+            # The doctor's read reports a store it may not read (a link, another owner, a side file that is a
+            # link) as it always has: revocation_store_invalid; only an absent store is missing.
+            if refusal.code == "revocation_store_missing":
+                raise Refused("revocation_store_missing") from None
+            raise Refused("revocation_store_invalid") from None
         refuse_sqlite_wal_bug()  # before the snapshot folder is made; the doctor reports the refusal as a finding
         rows = None
         for attempt in range(_SNAPSHOT_MAX_ATTEMPTS):
@@ -779,6 +804,10 @@ class TrustStore:
             return "unsigned", None, "signer_key_revoked"
         if kid not in self._keys:
             return "unsigned", None, "signer_not_on_trusted_list"
+        # The key id is a 128-bit truncation, so it only finds the stored key: trust needs the full trusted key
+        # to be the manifest's key, byte for byte (compared in constant time). Revocation stays by key id.
+        if not hmac.compare_digest(parse_public_key(self._keys[kid][1]), parse_public_key(manifest.developer_key)):
+            return "unsigned", None, "signer_key_id_collision"
         if not verify(manifest.developer_key, signature, manifest.raw):
             return "unsigned", None, "signature_invalid"
         return "signed", kid, "signature_valid_trusted_key"
@@ -807,15 +836,13 @@ class Grant:
     # either manifest form: the user grants again, for the key the manifest names now.
     # The loader refuses an unbound manual grant when the plugin requests permissions.
     # Null, or a key id (``ed25519:`` and 32 lower-case hex). Anything else is refused, and
-    # ``order_after_revoked_key`` is held to the same shape.
+    # ``order_after_revoked_key`` and ``signer_key_id`` are held to the same shape (GRANT_KEY_ID_RULES).
     developer_key_id: str | None = None
 
     def __post_init__(self) -> None:
-        if not developer_key_id_ok(self.developer_key_id):
-            raise Refused("grant_invalid", "developer_key_id")
-        if not developer_key_id_ok(self.order_after_revoked_key):
-            raise Refused("grant_invalid", "order_after_revoked_key: null, or a developer key ID "
-                                           "(ed25519: and 32 lower-case hex digits)")
+        for name, rule in GRANT_KEY_ID_RULES.items():
+            if not rule(getattr(self, name)):
+                raise Refused("grant_invalid", _GRANT_KEY_ID_REFUSED[name])
 
 
 def _bound_developer_key(grant: Grant) -> str | None:
@@ -825,7 +852,7 @@ def _bound_developer_key(grant: Grant) -> str | None:
     that is not a key id is no binding."""
     if grant.developer_key_id is not None:
         return grant.developer_key_id
-    if grant.signer_key_id is None and developer_key_id_ok(grant.order_after_revoked_key):
+    if grant.signer_key_id is None and GRANT_KEY_ID_RULES["order_after_revoked_key"](grant.order_after_revoked_key):
         return grant.order_after_revoked_key
     return None
 
@@ -857,12 +884,13 @@ class ReservedEffects:
         for host in hosts:
             if not host_in_normal_form(host):
                 raise Refused("plugin_install_config_invalid",
-                              "reserved host %s is not in normal form (%s)" % (ascii(host)[:100], _RESERVED_SHAPE))
+                              "reserved host %s is not in normal form (%s)" % (ascii(host)[:SHOWN_VALUE_CHARS],
+                                                                                 _RESERVED_SHAPE))
         for prefix in prefixes:
             if type(prefix) is not str or not _CRED_PREFIX.fullmatch(prefix):
                 raise Refused("plugin_install_config_invalid",
                               "reserved credential prefix %s is not in normal form (lower case, as a "
-                              "credential name begins)" % ascii(prefix)[:100])
+                              "credential name begins)" % ascii(prefix)[:SHOWN_VALUE_CHARS])
         object.__setattr__(self, "hosts", frozenset(hosts))
         object.__setattr__(self, "credential_prefixes", prefixes)
 

@@ -55,7 +55,7 @@ import os
 import stat
 import sys
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -534,19 +534,85 @@ class Policy:
     locked: frozenset
     longest_hours: int | None
     notes: tuple = ()
+    # ``[tiers.first_tier]``: the cap per class of a plugin's own rows, ``{class: tier}`` (settings.tier_in_force).
+    first_tier: MappingProxyType = field(default_factory=lambda: MappingProxyType({}))
 
 
-def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platform: str | None = None) -> Policy:
+def _policy_first_tier(doc: dict, path: str, notes: list) -> dict:
+    """The policy's ``[tiers.first_tier]`` caps, ``{class: tier}``. A cap only narrows, so a line that would let a
+    model move more than the class's shipped value is skipped, with a note that names the file."""
+    tiers = doc.get("tiers")
+    table = tiers.get("first_tier") if isinstance(tiers, dict) else None
+    if table is None:
+        return {}
+    if not isinstance(table, dict):
+        notes.append(f"the policy file {path}: [tiers.first_tier] must be a table; it is skipped")
+        return {}
+    caps = {}
+    for key, value in table.items():
+        row = settings.DECLARED.get(settings.FIRST_TIER + key) if key in settings.CLASSES else None
+        if row is None:
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} names no class this version knows "
+                         f"({', '.join(settings.CLASSES)}); it is skipped")
+        elif not isinstance(value, str) or value not in settings.TIERS:
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} must be one of "
+                         f"{', '.join(settings.TIERS)}; it is skipped")
+        elif settings.TIER_ORDER.index(value) < settings.TIER_ORDER.index(row.default):
+            notes.append(f"the policy file {path}: [tiers.first_tier] {key} = \"{value}\" would let a model move "
+                         f"more than {row.default}, the shipped value; a policy only narrows, so the line is skipped "
+                         "and its administrator can write a stricter one")
+        else:
+            caps[key] = value
+    return caps
+
+
+def _expand_windows_policy_path(template: str, environ=None) -> str | None:
+    """Expand ``%ProgramData%`` in ``template``, or return None when ProgramData is unset."""
+    prefix = "%ProgramData%"
+    if not template.startswith(prefix):
+        return template
+    env = os.environ if environ is None else environ
+    base = next((value for key, value in env.items() if key.lower() == "programdata" and value), None)
+    if not base:
+        return None
+    return base.rstrip("\\/") + template[len(prefix):]
+
+
+def read_policy(
+    path: str | None = None,
+    *,
+    system_uid: int = SYSTEM_UID,
+    platform: str | None = None,
+    environ=None,
+) -> Policy:
     """The policy file's ``[accept_risk]`` table: the rows locked off and the longest bound in hours.
 
     The file is honoured only when it is a plain file owned by ``system_uid``, its folder too, and no other account
-    can write either; a link or any other file is ignored and the one note says why. No file is no policy."""
+    can write either; a link or any other file is ignored and the one note says why. On a system with no uid
+    (Windows), nothing is read: an absent file is no policy, and a file present at the path is ignored with one note
+    saying so. No file is no policy."""
+    target_platform = platform or sys.platform
     if path is None:
-        path = POLICY_PATHS.get(platform or sys.platform)
+        template = POLICY_PATHS.get(target_platform)
+        if template is None:
+            return Policy(None, False, frozenset(), None)
+        if target_platform == "win32":
+            expanded = _expand_windows_policy_path(template, environ)
+            if expanded is None:
+                return Policy(template, False, frozenset(), None)
+            path = expanded
+        else:
+            path = template
+    elif target_platform == "win32" and path.startswith("%ProgramData%"):
+        expanded = _expand_windows_policy_path(path, environ)
+        if expanded is None:
+            return Policy(path, False, frozenset(), None)
+        path = expanded
     none = Policy(path, False, frozenset(), None)
-    if path is None or not hasattr(os, "geteuid"):
-        return none
-    data, why = _read_owned(path, owner=system_uid, limit=settings.MAX_BYTES)
+    if not hasattr(os, "geteuid") or target_platform == "win32":
+        data, why = _read_owned(path, owner=-1, limit=settings.MAX_BYTES)
+    else:
+        data, why = _read_owned(path, owner=system_uid, limit=settings.MAX_BYTES)
     if data is None and why is None:
         return none
     if data is None and why.startswith(("it cannot be read", "it is too large", "it cannot be opened",
@@ -565,7 +631,8 @@ def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platfo
     if not isinstance(doc, dict):
         # A policy that cannot be read locks every row of the family: an administrator's lock never fails open.
         return Policy(path, True, frozenset(row.name for row in rows()), None, (
-            f"the policy file {path} cannot be read ({why}); every accepted risk is locked off until it is mended",))
+            f"the policy file {path} cannot be read ({why}); every accepted risk is locked off until it is mended",),
+            MappingProxyType({cls: settings.PERSON_ONLY for cls in settings.CLASSES}))
     table = doc.get(FAMILY) if isinstance(doc.get(FAMILY), dict) else {}
     names = {short(row.name): row.name for row in rows()}
     locked, notes, hours = set(), [], None
@@ -582,7 +649,8 @@ def read_policy(path: str | None = None, *, system_uid: int = SYSTEM_UID, platfo
             notes.append(f"the policy file {path}: {key} may only be \"{LOCKED_OFF}\"; it is skipped")
         else:
             notes.append(f"the policy file {path}: {key} names no row this version knows; it is skipped")
-    return Policy(path, True, frozenset(locked), hours, tuple(notes))
+    first_tier = _policy_first_tier(doc, path, notes)
+    return Policy(path, True, frozenset(locked), hours, tuple(notes), MappingProxyType(first_tier))
 
 
 # ---- one row's state ----------------------------------------------------------------------------------------

@@ -34,6 +34,7 @@ it is not a Windows run. Every value is fake; no engine, provider or network is 
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -41,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -48,6 +50,7 @@ from pathlib import Path
 
 _FLAG = "--simulate-windows"
 _MARK = "SIMULATED_WINDOWS_RESULT "
+_WANTED_ENV = "_SIMULATED_WINDOWS_WANTED"
 # Names Windows CPython 3.12 has no ``os`` attribute for, among those core/ and its tests read.
 POSIX_ONLY_OS_NAMES = (
     "geteuid", "getuid", "getegid", "getgid", "getgroups", "getresuid", "getresgid", "seteuid", "setuid",
@@ -82,25 +85,83 @@ SHARES = 6
 SHARE_FILE = re.compile(r"test_simulated_windows_share_(\d+)\.py")
 
 
+_WANTED_LOCK = threading.Lock()
+_WANTED_CACHE: tuple[tuple[str, ...], str] | None = None
+
+
+def _file_imports(path: Path) -> set[str]:
+    """Non-relative import targets in ``path``, walking statement blocks only (AST-exact)."""
+
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: set[str] = set()
+    stack: list[ast.AST] = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, ast.Import):
+            found.update(alias.name for alias in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom):
+            if stmt.module and not stmt.level:
+                found.add(stmt.module)
+        else:
+            for attr in ("body", "orelse", "finalbody"):
+                sub = getattr(stmt, attr, None)
+                if sub:
+                    stack.extend(sub)
+            handlers = getattr(stmt, "handlers", None)
+            if handlers:
+                for handler in handlers:
+                    stack.extend(handler.body)
+            cases = getattr(stmt, "cases", None)
+            if cases:
+                for case in cases:
+                    stack.extend(case.body)
+    return found
+
+
+def _wanted_pair() -> tuple[tuple[str, ...], str]:
+    """Compute ``(sorted_modules, json_text)`` once per process, published atomically."""
+
+    global _WANTED_CACHE
+    cached = _WANTED_CACHE
+    if cached is not None:
+        return cached
+    with _WANTED_LOCK:
+        cached = _WANTED_CACHE
+        if cached is None:
+            wanted: set[str] = set()
+            for path in CORE.glob("recursion_core/**/*.py"):
+                wanted.update(_file_imports(path))
+            mods = tuple(sorted(name for name in wanted if name.split(".")[0] != "recursion_core"))
+            cached = (mods, json.dumps(mods))
+            _WANTED_CACHE = cached
+        return cached
+
+
+def _wanted_modules() -> tuple[str, ...]:
+    """Every non-core module imported anywhere under ``core/recursion_core/``, computed once per process."""
+
+    return _wanted_pair()[0]
+
+
+def _wanted_modules_json() -> str:
+    return _wanted_pair()[1]
+
+
 def _apply() -> None:
-    import argparse, ast, difflib, importlib, pathlib, pprint, shutil, socket, sysconfig, tempfile  # noqa: E401,F401
+    import argparse, difflib, importlib, pathlib, pprint, shutil, socket, sysconfig, tempfile  # noqa: E401,F401
     import traceback  # noqa: F401
 
     # Every module core/ imports anywhere is imported now, as this host has it: one that chose its
-    # implementation from os.name at import would otherwise look for nt-only modules.
-    wanted: set[str] = set()
-    for path in CORE.glob("recursion_core/**/*.py"):
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Import):
-                wanted.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                wanted.add(node.module)
-    for name in sorted(wanted):
-        if name.split(".")[0] != "recursion_core":
-            try:
-                importlib.import_module(name)
-            except Exception:  # noqa: BLE001  an optional or absent module stays absent
-                pass
+    # implementation from os.name at import would otherwise look for nt-only modules. The parent
+    # computes the module list once and passes it through _WANTED_ENV (popped here so child suites
+    # never see it), avoiding re-parsing the full core AST tree in every child subprocess.
+    raw_wanted = os.environ.pop(_WANTED_ENV, None)
+    wanted = json.loads(raw_wanted) if raw_wanted is not None else _wanted_modules()
+    for name in wanted:
+        try:
+            importlib.import_module(name)
+        except Exception:  # noqa: BLE001  an optional or absent module stays absent
+            pass
     tempfile.gettempdir()  # cache TMPDIR (the parent's scratch) before os.name changes the candidate list
     sysconfig.get_config_vars()  # likewise cached now: its first call picks the nt reader from os.name
     host_which = shutil.which
@@ -240,6 +301,7 @@ def simulate(*args: str) -> dict:
 
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(part for part in (str(CORE), env.get("PYTHONPATH", "")) if part)
+    env[_WANTED_ENV] = _wanted_modules_json()
     scratch = tempfile.mkdtemp(prefix="csl785-simulated-windows-")  # the child's temp files; removed here
     env["TMPDIR"] = scratch
     try:
@@ -315,11 +377,14 @@ class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
         self.assertLess(result["skipped"], result["run"])
 
     def test_windows_refusal_tests_pass_and_skip_nothing_on_simulated_windows(self) -> None:
-        for path in _windows_refusal_files(CORE):
+        paths = _windows_refusal_files(CORE)
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            futures = {path: pool.submit(simulate, str(path)) for path in paths if path.is_file()}
+        for path in paths:
             area = path.parents[1].relative_to(CORE / "recursion_core").as_posix()
             with self.subTest(area=area):
                 self.assertTrue(path.is_file(), path)
-                result = simulate(str(path))
+                result = futures[path].result()
                 self._assert_clean(result)
                 self.assertGreater(result["run"], 0)
                 self.assertEqual([], result["skipped_tests"])

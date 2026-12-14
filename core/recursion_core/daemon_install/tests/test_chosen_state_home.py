@@ -25,6 +25,7 @@ from recursion_core.control.commands import setup
 from recursion_core.daemon_install import InstallRefused, Roots, install, leftovers, owned_paths, render_unit, uninstall, upgrade
 from recursion_core.daemon_install.install import ensure_ledger
 from recursion_core.daemon_install.tests.test_daemon_install import EXEC, EXEC_NEXT, POSIX_PATHS, PY
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.daemon_install.unit import UNIT_NAME, state_elsewhere
 from recursion_core.plugin_security import stores
 
@@ -594,6 +595,5 @@ class ChosenStateHomeTests(unittest.TestCase):
         self.assertIn("finish or stop active runs", readme)
         self.assertIn(disable_cmd, readme)
 
-from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

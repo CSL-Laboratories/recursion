@@ -105,8 +105,11 @@ def _results_valid(raw: bytes) -> bool:
                     if (not isinstance(values, dict) or not values or values.keys() - keys
                             or not all(_count(v) and v <= 9007199254740991 for v in values.values())):
                         return False
+            if "engine" in item and item["engine"] not in ("chromium", "webkit", "pty", "plain", "conpty", "contract"):
+                return False
             if "id" not in item:
-                if not item.keys() - {"schema"} or item.keys() - {"schema", "counters", "latency"}:
+                if not (item.keys() & {"counters", "latency"}) or item.keys() - {
+                        "schema", "engine", "counters", "latency"}:
                     return False
                 continue
             if not isinstance(item.get("id"), str) or not re.fullmatch(r"U[1-4][.][0-9]{1,2}", item["id"]):
@@ -114,8 +117,6 @@ def _results_valid(raw: bytes) -> bool:
             if item.get("verdict") not in ("PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE"):
                 return False
             if not _count(item.get("ms")) or item["ms"] > 9007199254740991:
-                return False
-            if "engine" in item and item["engine"] not in ("chromium", "webkit", "pty", "plain", "conpty", "contract"):
                 return False
             if "word" in item and (not isinstance(item["word"], str)
                                    or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", item["word"])):

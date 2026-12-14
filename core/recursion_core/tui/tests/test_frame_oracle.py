@@ -121,6 +121,27 @@ class FrameOracleTests(unittest.TestCase):
             files.write(frame_oracle.make_sidecar(s.stats(), RESULTS))
             self.assertEqual(files.code(), 0)
 
+    def test_engine_tagged_metric_records_accepted_and_validated(self) -> None:
+        browser = (
+            b'{"id": "U1.1", "verdict": "PASS", "ms": 34, "engine": "chromium"}\n'
+            b'{"engine": "chromium", "counters": {"console_errors": 0, "page_errors": 0}}\n'
+            b'{"engine": "webkit", "latency": {"desktop_stop_confirm_p95": 18}}\n'
+        )
+        verdict = frame_oracle.judge(sidecar([10] * 10, results=browser), browser)
+        self.assertEqual(verdict.code, frame_oracle.PASS, verdict.reasons)
+        bad_engine = (
+            b'{"id": "U1.1", "verdict": "PASS", "ms": 34, "engine": "chromium"}\n'
+            b'{"engine": "bogus", "counters": {"console_errors": 0}}\n'
+        )
+        self.assertEqual(frame_oracle.judge(sidecar([10] * 10, results=bad_engine), bad_engine).code,
+                         frame_oracle.FAIL)
+        engine_only = (
+            b'{"id": "U1.1", "verdict": "PASS", "ms": 34, "engine": "chromium"}\n'
+            b'{"engine": "chromium"}\n'
+        )
+        self.assertEqual(frame_oracle.judge(sidecar([10] * 10, results=engine_only), engine_only).code,
+                         frame_oracle.FAIL)
+
     def test_ui_e2e_receipt_schema_sha256_unchanged(self) -> None:
         from recursion_core.daemon import evidence_ui_harness as harness  # read here only: the gate's own module
 

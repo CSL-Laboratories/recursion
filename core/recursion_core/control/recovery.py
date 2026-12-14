@@ -2916,6 +2916,8 @@ INDIRECT = {
     "host_gil_enabled": "plugin_security/host_channel.py",
     "host_start_refused": "plugin_security/host_channel.py",
     "plugin_wall_unproven": "plugin_security/host_channel.py",
+    # stores.open_store builds it from the store's prefix; Authority raises it again from the tuple it spells.
+    "ledger_missing": "plugin_security/authority.py",
 }
 
 # Codes an open pull request adds; their rows stand before the code does.

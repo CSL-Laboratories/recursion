@@ -505,12 +505,15 @@ class _Cell:
         self.widget = None
         self.lock = threading.Lock()
 
+    def _check_deadline(self):
+        if self.clock() - self.start > self.budget.deadline_s:
+            raise _Refusal("DEADLINE_EXCEEDED")
+
     def step(self):
         if self.steps >= self.budget.max_steps:
             raise _Refusal("STEP_LIMIT")
         self.steps += 1
-        if self.clock() - self.start > self.budget.deadline_s:
-            raise _Refusal("DEADLINE_EXCEEDED")
+        self._check_deadline()
 
     def bounded_range(self, *args):
         r = range(*args)
@@ -535,14 +538,17 @@ class _Cell:
             raise _Refusal("TOOL_NOT_GRANTED")
         if type(args) is not dict:
             raise _Refusal("ARGS_NOT_JSON")
-        return name, canonical_json(args, "ARGS_NOT_JSON")
+        arg_limit = max(self.budget.max_tool_bytes, MAX_WIDGET_BYTES)
+        return name, _encode_bounded(args, "ARGS_NOT_JSON", max_bytes=arg_limit,
+                                     limit_code="ARGS_NOT_JSON", deadline_check=self._check_deadline)
 
     def invoke(self, name, encoded_args):
         try:
             output = self.tools[name](json.loads(encoded_args))
         except Exception:
             raise _Refusal("TOOL_ERROR") from None
-        return canonical_json(output, "TOOL_OUTPUT_NOT_JSON")
+        return _encode_bounded(output, "TOOL_OUTPUT_NOT_JSON", max_bytes=self.budget.max_tool_bytes,
+                               limit_code="TOOL_BYTES", deadline_check=self._check_deadline)
 
     def settle(self, name, encoded_args, encoded_output):
         with self.lock:
@@ -600,9 +606,8 @@ class _Cell:
         archetype = KIT_ARCHETYPES.get(kind)
         if archetype is not None and "widget." + archetype.lower() not in self.caps:
             raise _Refusal("WIDGET_NOT_GRANTED")
-        encoded = canonical_json(widget, "WIDGET_INVALID")
-        if len(encoded) > MAX_WIDGET_BYTES:
-            raise _Refusal("WIDGET_INVALID")
+        encoded = _encode_bounded(widget, "WIDGET_INVALID", max_bytes=MAX_WIDGET_BYTES,
+                                  limit_code="WIDGET_INVALID", deadline_check=self._check_deadline)
         self.widget = json.loads(encoded)
         return None
 

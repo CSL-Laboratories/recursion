@@ -371,6 +371,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(timed.refused, "DEADLINE_EXCEEDED")
         self.assertEqual(timed.payload, b"")
 
+    def test_bounded_widget_and_tool_encoding_refuses_aliased_dag_early(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            w_out = cell("row = [0] * 1024\nrows = [row] * 1024\n"
+                         "emit_widget({'kind': 'progress', 'extra': rows})\nresult = 1")
+            _, w_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(w_out.refused, "WIDGET_INVALID")
+        self.assertEqual((w_out.payload, w_out.widget), (b"", None))
+        self.assertLess(w_peak, 512 * 1024)
+        now = [0.0]
+
+        def slow_clock():
+            now[0] += 0.0002
+            return now[0]
+
+        timed = cell("emit_widget({'kind': 'progress', 'extra': [1] * 200})\nresult = 1",
+                     budget=CellBudget(deadline_s=0.0005), clock=slow_clock)
+        self.assertEqual(timed.refused, "DEADLINE_EXCEEDED")
+        self.assertEqual((timed.payload, timed.widget), (b"", None))
+        echo = Counting()
+        arg_out = cell("row = [0] * 1024\nrows = [row] * 1024\nresult = call('echo', {'extra': rows})",
+                       caps=("tool.echo",), tools={"echo": echo}, budget=CellBudget(max_tool_bytes=1024))
+        self.assertEqual(arg_out.refused, "ARGS_NOT_JSON")
+        self.assertEqual(echo.calls, 0)
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

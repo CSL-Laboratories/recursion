@@ -39,8 +39,8 @@ PINNED = {
     "claim": "Recursion product contract, candidate.",
 }
 # The committed contract/PRODUCT.pin.json names exactly these csl-research bytes.
-COMMITTED_COMMIT = "2e8ff6d9beb96d0a245818003177f01021253ffe"
-COMMITTED_SHA256 = "dbbbf81bf1fb3f9f2809d14b441f909eb4a7b53253f63e8542a28b175ffaeff5"
+COMMITTED_COMMIT = "43c17cf0576eb941c6554c20c81751ea706292f4"
+COMMITTED_SHA256 = "4fec56c8233644339b83a9543a90a63177cef00345124ecdc740d4dd6f1dbea8"
 # One NUL, one other control character and one lone surrogate: none can be passed to git or printed raw.
 UNSAFE_PATHS = ("contracts/PRO\x00DUCT.md", "contracts/PRO\nDUCT.md", "contracts/PRO\ud800DUCT.md")
 UNSAFE_PATH = "path must not contain control characters or lone surrogates"

@@ -118,7 +118,7 @@ on the Linear issue. The Linear issue comment is the canonical escalation;
 
 For a research or evidence task:
 
-1. Choose one question from `RESEARCH-AGENDA.md` (or a named open item in a spec).
+1. Choose one question the Linear issue names (or a named open item in a spec).
 2. Write a short SPEC + finite domain + a falsifier before writing code.
 3. Publish the research body to
    [CSL-Laboratories/csl-research](https://github.com/CSL-Laboratories/csl-research)
@@ -213,7 +213,7 @@ are not re-signed.
 
 ## Run a gate
 
-From the repository root, with Python 3.11+ and Git, run the gate named by your task. The
+From the repository root, with Python 3.12+ and Git, run the gate named by your task. The
 provider-free repository gate is `tools/ci_gate.py`, and a task may name a narrower
 check, for example:
 

@@ -67,6 +67,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
         for line in accept_risk.start_lines(loaded, os.environ):  # a locked or ignored policy, the line while on
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
+        for line in settings.tier_lines(loaded):  # who may change each row, after every `settings: ` line
+            log.info('%s', line)
         injected = client is not None or door is not None
         daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())
         gui = composed = None

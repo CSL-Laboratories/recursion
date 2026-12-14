@@ -92,6 +92,8 @@ from types import MappingProxyType
 __all__ = [
     "BASE_NAMES",
     "ENGINE_PROFILES",
+    "ROUTE_PROFILES",
+    "profile_for",
     "EngineProfile",
     "AUTH_MODES",
     "ChildRoute",
@@ -316,6 +318,27 @@ ENGINE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
     }
 )
 
+# R7 engines that run their own vendor CLI directly (not through subscription_routes). Kept apart from
+# ENGINE_PROFILES, whose two rows the B1 tests pin by name (tests/test_child_env.py:187-188); build_child_env
+# applies every rule to both tables alike, and tests/test_route_profiles.py runs the generic ENGINE_PROFILES
+# invariants over this table. Hosts are compared only (NO_PROXY bypass check); never connected to.
+_GROK_SCRUB = ("XAI_API_KEY", "GROK_HOME", "XAI_BASE_URL")
+_GEMINI_SCRUB = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_CLI_HOME", "GOOGLE_APPLICATION_CREDENTIALS")
+ROUTE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
+    {
+        "grok": EngineProfile("grok", BASE_NAMES, ("api.x.ai",), _GROK_SCRUB, key_name="XAI_API_KEY"),
+        "gemini_cli": EngineProfile("gemini_cli", BASE_NAMES, ("generativelanguage.googleapis.com",),
+                                    _GEMINI_SCRUB, key_name="GEMINI_API_KEY"),
+    }
+)
+
+
+def profile_for(engine: object) -> EngineProfile | None:
+    """The child-env profile of an engine: ENGINE_PROFILES first, then ROUTE_PROFILES; None otherwise."""
+    if not isinstance(engine, str):
+        return None
+    return ENGINE_PROFILES.get(engine) or ROUTE_PROFILES.get(engine)
+
 
 class ValidatedEnv(Mapping[str, str]):
     """An environment ``build_child_env`` produced. Only this type is accepted by the launch boundary."""
@@ -392,7 +415,7 @@ def build_child_env(
         return _build_nt_child_env(engine, home=home, auth_mode=auth_mode, route=route, parent=parent, overrides=overrides)
     if not _posix_supported():
         raise EnvRefused(None, "platform_unsupported")
-    profile = ENGINE_PROFILES.get(engine) if isinstance(engine, str) else None
+    profile = profile_for(engine)
     if profile is None:
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
@@ -699,7 +722,7 @@ def _build_nt_child_env(
     ``home`` and are not a parent value and not an override.
     """
 
-    profile = ENGINE_PROFILES.get(engine) if isinstance(engine, str) else None
+    profile = profile_for(engine)
     if profile is None:
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
@@ -1386,7 +1409,46 @@ def _unsafe_proxy(value: str, schemes: tuple[str, ...] = ("http", "https")) -> s
     return None
 
 
+# One wrapper-pin walk's answers (path -> bool), set by ``owned_chain_scope`` for that walk only; None elsewhere.
+class _ChainScope(threading.local):
+    def get(self):
+        return getattr(self, "memo", None)
+
+
+_CHAIN_SCOPE = _ChainScope()
+
+
+class _OwnedChainScope:
+    """Context manager for ``owned_chain_scope`` (no extra module imports; ``child_env`` import gate stays intact)."""
+
+    def __init__(self) -> None:
+        self._previous = None
+
+    def __enter__(self) -> None:
+        self._previous = _CHAIN_SCOPE.get()
+        _CHAIN_SCOPE.memo = {}
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _CHAIN_SCOPE.memo = self._previous
+        self._previous = None
+
+
+def owned_chain_scope() -> _OwnedChainScope:
+    """Answer ``_owned_chain`` once per path inside the block, from a dict that ends with it: for one walk of a
+    tree this process only reads (``wrapper_pin._manifest``). Never held across a launch, never an lru_cache."""
+    return _OwnedChainScope()
+
+
 def _owned_chain(path: str) -> bool:
+    memo = _CHAIN_SCOPE.get()
+    if memo is None:
+        return _owned_chain_walk(path)
+    if path not in memo:
+        memo[path] = _owned_chain_walk(path)
+    return memo[path]
+
+
+def _owned_chain_walk(path: str) -> bool:
     """Every directory from / to ``path`` is root's or ours, and no one else can rename what is in it.
 
     A root-owned sticky directory above it (``/tmp``) may be world-writable: there only an entry's owner can

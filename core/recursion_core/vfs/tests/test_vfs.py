@@ -212,6 +212,37 @@ class CaptureTests(TreeCase):
         self.assertEqual(base.files["/d.txt"].sha256, capture.make_blob(b"other").sha256)
         self.assertEqual(capture.capture_tree(self.root, exclude=()).names[0], "/.git/HEAD")
 
+    @unittest.skipIf(os.name == "nt", POSIX_ONLY)
+    def test_vfs_capture_bounds_open_dir_descriptors(self):
+        self.make({"d%03d/f.txt" % i: b"x" for i in range(90)})
+        open_dirs = 0
+        peak_dirs = 0
+        real_open = os.open
+        real_close = os.close
+        tracked = set()
+
+        def count_open(path, flags, *args, **kwargs):
+            nonlocal open_dirs, peak_dirs
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & getattr(os, "O_DIRECTORY", 0):
+                tracked.add(fd)
+                open_dirs += 1
+                peak_dirs = max(peak_dirs, open_dirs)
+            return fd
+
+        def count_close(fd):
+            nonlocal open_dirs
+            if fd in tracked:
+                tracked.remove(fd)
+                open_dirs -= 1
+            return real_close(fd)
+
+        with mock.patch.object(capture.os, "open", count_open), mock.patch.object(capture.os, "close", count_close):
+            snap = capture.capture_tree(self.root, by_fd=True)
+        self.assertEqual(len(snap.files), 90)
+        self.assertEqual(open_dirs, 0)
+        self.assertLessEqual(peak_dirs, 4)
+
     def test_vfs_base_readonly(self):
         self.make({"README.md": b"hello\n", "src/a.py": b"a = 1\n"})
         base = capture.capture_tree(self.root)

@@ -531,6 +531,7 @@ def _publish_path_guarded(plan, nonce, guard):
     current = plan.root
     made = []
     temp = None
+    displaced = None
     try:
         for part in parts[:-1]:
             current = os.path.join(current, part)
@@ -548,31 +549,51 @@ def _publish_path_guarded(plan, nonce, guard):
             guard.pin(current)
         target = os.path.join(current, parts[-1])
 
-        def check() -> None:
+        def check_file(path, expected_id=None):
+            guard.verify()
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                raise PublishRefused("host_changed", "%s is gone from the host" % change.name) from None
+            if not _plain(info, path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise PublishRefused("host_changed", "%s is no longer a plain file" % change.name)
+            fd = os.open(path, os.O_RDONLY | flags)
+            try:
+                guard.verify_fd(fd)
+                held = os.fstat(fd)
+                ident = (held.st_dev, held.st_ino)
+                same = ident == (info.st_dev, info.st_ino)
+                if expected_id is not None and ident != expected_id:
+                    same = False
+                if not same or _sha_of_fd(fd) != change.old_sha256:
+                    raise PublishRefused("host_changed", "%s changed on the host during review" % change.name)
+                return ident
+            finally:
+                os.close(fd)
+
+        def check():
             guard.verify()
             if change.action == "add":
                 if os.path.lexists(target):
                     raise PublishRefused("host_changed", "%s appeared on the host" % change.name)
-                return
-            try:
-                info = os.lstat(target)
-            except FileNotFoundError:
-                raise PublishRefused("host_changed", "%s is gone from the host" % change.name) from None
-            if not _plain(info, target) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise PublishRefused("host_changed", "%s is no longer a plain file" % change.name)
-            fd = os.open(target, os.O_RDONLY | flags)
-            try:
-                guard.verify_fd(fd)
-                held = os.fstat(fd)
-                same = (held.st_dev, held.st_ino) == (info.st_dev, info.st_ino)
-                if not same or _sha_of_fd(fd) != change.old_sha256:
-                    raise PublishRefused("host_changed", "%s changed on the host during review" % change.name)
-            finally:
-                os.close(fd)
+                return None
+            return check_file(target)
 
-        check()
+        def move_without_overwrite(src, dst) -> None:
+            if os.name == "nt":
+                os.rename(src, dst)
+            else:
+                os.link(src, dst)
+                os.unlink(src)
+
+        expected_id = check()
         if change.action == "delete":
-            os.remove(target)
+            backup = os.path.join(current, STAGE_PREFIX + nonce + ".bak")
+            os.rename(target, backup)
+            displaced = backup
+            check_file(backup, expected_id)
+            os.remove(backup)
+            displaced = None
             return "remove"
         temp = os.path.join(current, STAGE_PREFIX + nonce + ".tmp")
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, STAGE_FILE_MODE)
@@ -584,14 +605,32 @@ def _publish_path_guarded(plan, nonce, guard):
             os.fsync(fd)
         finally:
             os.close(fd)
-        check()
+        expected_id = check()
         if change.action == "add":
-            os.rename(temp, target)
-        else:
-            os.replace(temp, target)
+            move_without_overwrite(temp, target)
+            temp = None
+            return "replace"
+        backup = os.path.join(current, STAGE_PREFIX + nonce + ".bak")
+        os.rename(target, backup)
+        displaced = backup
+        check_file(backup, expected_id)
+        move_without_overwrite(temp, target)
         temp = None
+        os.remove(backup)
+        displaced = None
         return "replace"
     except BaseException as exc:
+        restored_err = None
+        if displaced is not None:
+            try:
+                if os.name == "nt":
+                    os.rename(displaced, target)
+                else:
+                    os.link(displaced, target)
+                    os.unlink(displaced)
+                displaced = None
+            except OSError as err:
+                restored_err = err
         if temp is not None:
             try:
                 os.remove(temp)
@@ -602,6 +641,10 @@ def _publish_path_guarded(plan, nonce, guard):
                 os.rmdir(path)
             except OSError:
                 pass
-        if isinstance(exc, PublishRefused) or not isinstance(exc, Exception):
+        if not isinstance(exc, Exception):
+            raise
+        if restored_err is not None:
+            raise PublishRefused("rollback_incomplete", "recovery=" + displaced) from None
+        if isinstance(exc, PublishRefused):
             raise
         raise PublishRefused("rolled_back", type(exc).__name__) from None

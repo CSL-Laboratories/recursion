@@ -241,59 +241,66 @@ def _capture_by_fd(root: str, exclude, budget: _Budget, table: BlobTable):
     if not stat.S_ISDIR(looked.st_mode):
         raise CaptureRefused("not_directory", "the root is not a directory")
     root_fd = os.open(root, dir_flags)
-    pending = [(root_fd, names.ROOT)]
+    stack = [(root_fd, names.ROOT, None)]
     found = {}
     try:
         held = os.fstat(root_fd)
         if not _same(held, looked):
             raise CaptureRefused("changed", "the root moved while it was opened")
         identity = (held.st_dev, held.st_ino)
-        while pending:
-            dir_fd, vdir = pending.pop()
-            try:
-                for entry in sorted(os.listdir(dir_fd)):
-                    if vdir == names.ROOT and entry in exclude:
-                        continue
-                    vname = _child(vdir, entry)
-                    budget.encounter(vname)
-                    info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
-                    if _is_link(info):
-                        raise CaptureRefused("link", "%s is a link" % vname)
-                    if stat.S_ISDIR(info.st_mode):
-                        try:
-                            child = os.open(entry, dir_flags, dir_fd=dir_fd)
-                        except OSError as exc:
-                            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                                raise CaptureRefused("changed", "%s changed while it was opened" % vname) from None
-                            raise
-                        pending.append((child, vname))
-                        if not _same(os.fstat(child), info):
-                            raise CaptureRefused("changed", "%s moved while it was opened" % vname)
-                        continue
-                    if not stat.S_ISREG(info.st_mode):
-                        raise CaptureRefused("special", "%s is not a regular file" % vname)
-                    if info.st_nlink != 1:
-                        raise CaptureRefused("hardlink", "%s has %d links" % (vname, info.st_nlink))
-                    try:
-                        fd = os.open(entry, file_flags, dir_fd=dir_fd)
-                    except OSError as exc:
-                        if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EWOULDBLOCK):
-                            raise CaptureRefused("changed", "%s changed while it was opened" % vname) from None
-                        raise
-                    try:
-                        now = os.fstat(fd)
-                        if not _same(now, info) or now.st_nlink != 1:
-                            raise CaptureRefused("changed", "%s moved while it was opened" % vname)
-                        if now.st_size != info.st_size:
-                            raise CaptureRefused("changed", "file size changed before opening")
-                        budget.admit(vname, now.st_size)
-                        found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
-                    finally:
-                        os.close(fd)
-            finally:
+        stack[0] = (root_fd, names.ROOT, iter(sorted(os.listdir(root_fd))))
+        while stack:
+            dir_fd, vdir, entries = stack[-1]
+            entry = next(entries, None)
+            if entry is None:
+                stack.pop()
                 os.close(dir_fd)
+                continue
+            if vdir == names.ROOT and entry in exclude:
+                continue
+            vname = _child(vdir, entry)
+            budget.encounter(vname)
+            info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
+            if _is_link(info):
+                raise CaptureRefused("link", "%s is a link" % vname)
+            if stat.S_ISDIR(info.st_mode):
+                try:
+                    child = os.open(entry, dir_flags, dir_fd=dir_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise CaptureRefused("changed", "%s changed while it was opened" % vname) from None
+                    raise
+                try:
+                    if not _same(os.fstat(child), info):
+                        raise CaptureRefused("changed", "%s moved while it was opened" % vname)
+                    child_entries = iter(sorted(os.listdir(child)))
+                except BaseException:
+                    os.close(child)
+                    raise
+                stack.append((child, vname, child_entries))
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise CaptureRefused("special", "%s is not a regular file" % vname)
+            if info.st_nlink != 1:
+                raise CaptureRefused("hardlink", "%s has %d links" % (vname, info.st_nlink))
+            try:
+                fd = os.open(entry, file_flags, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EWOULDBLOCK):
+                    raise CaptureRefused("changed", "%s changed while it was opened" % vname) from None
+                raise
+            try:
+                now = os.fstat(fd)
+                if not _same(now, info) or now.st_nlink != 1:
+                    raise CaptureRefused("changed", "%s moved while it was opened" % vname)
+                if now.st_size != info.st_size:
+                    raise CaptureRefused("changed", "file size changed before opening")
+                budget.admit(vname, now.st_size)
+                found[vname] = table.intern(_read_fd(fd, vname, now.st_size, budget))
+            finally:
+                os.close(fd)
     finally:
-        for dir_fd, _ in pending:
+        for dir_fd, _, _ in reversed(stack):
             os.close(dir_fd)
     return identity, found
 

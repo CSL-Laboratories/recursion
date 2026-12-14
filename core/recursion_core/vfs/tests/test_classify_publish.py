@@ -223,6 +223,34 @@ class PublishTests(PublishCase):
                 self.assertEqual(ctx.exception.code, "excluded_path")
                 self.assertEqual(self.mount.tokens, {})
 
+    def test_publish_windows_preserves_concurrent_edit_on_modify_and_delete(self):
+        for action, changes in (("modify", {"/src/a.py": b"approved\n"}), ("delete", {"/src/a.py": None})):
+            with self.subTest(action=action):
+                case_root = self.sub("win_race_" + action)
+                self.make({"src/a.py": b"original\n"}, case_root)
+                mount = overlay.Mount(capture.capture_tree(case_root))
+                branch = mount.fork(mount.main)
+                branch.commit(changes, 0)
+                plan = publish.prepare_publish(mount, branch, case_root)
+                token = publish.issue_approval(plan, approved=True)
+                raced = []
+                real_rename = os.rename
+
+                def race_before_displace(src, dst, *args, **kwargs):
+                    if not raced and str(dst).endswith(".bak"):
+                        raced.append(True)
+                        write(case_root, "src/a.py", b"concurrent_edit\n")
+                    return real_rename(src, dst, *args, **kwargs)
+
+                with mock.patch.object(publish.os, "rename", race_before_displace):
+                    with self.assertRaises(PublishRefused) as ctx:
+                        publish.materialize(plan, token, platform="nt")
+                self.assertTrue(raced)
+                self.assertEqual(ctx.exception.code, "host_changed")
+                self.assertEqual(read(case_root, "src/a.py"), b"concurrent_edit\n")
+                self.assertFalse(any(name.startswith(publish.STAGE_PREFIX)
+                                     for name in os.listdir(os.path.join(case_root, "src"))))
+
 
 @unittest.skipIf(os.name == "nt", POSIX_ONLY)
 class PosixPublishTests(PublishCase):

@@ -440,6 +440,24 @@ class TurnLogFaultTests(unittest.TestCase):
         reader_log.close()
         self.assertEqual(S.outcome(lambda: T.TurnLog(reader_log.path)),
                          ('refused', 'frame_refused:predecessor_mismatch'))
+        # Re-trying a turn whose persisted frame is damaged must trip the latch and block subsequent commits.
+        corrupt = S.reopen(self, tmp, name='corrupt-retry.db')
+        corrupt.append_turn(S.turn('turn-c1', n=1))
+        conn_raw = T._open_conn(corrupt.path)
+        try:
+            conn_raw.execute('DROP TRIGGER turns_append_only_u')
+            conn_raw.execute("UPDATE turns SET frame = substr(frame, 1, 8) WHERE turn_id = 'turn-c1'")
+        finally:
+            conn_raw.close()
+        self.assertEqual(S.outcome(lambda: corrupt.append_turn(S.turn('turn-c1', n=1))),
+                         ('refused', 'frame_refused:frame_truncated'))
+        self.assertEqual(corrupt.fault, 'writer:frame_refused:frame_truncated')
+        ticket = T.EffectTicket()
+        self.assertEqual(S.outcome(lambda: corrupt.append_turn(S.turn('turn-c2', kind='effect'), ticket=ticket)),
+                         ('refused', 'fault_latched:writer:frame_refused:frame_truncated'))
+        self.assertFalse(ticket.settled)
+        self.assertEqual(S.count(corrupt.path, 'SELECT count(*) FROM turns'), 1)
+        corrupt.close()
         # A reopened file that is whole starts unlatched.
         log.close()
         fresh = S.reopen(self, tmp)

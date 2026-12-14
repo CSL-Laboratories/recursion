@@ -102,6 +102,14 @@ class TurnConflict(TurnLogRefusal):
     """A turn_id that is kept already, with another body."""
 
 
+class _StoreCorrupt(RuntimeError):
+    """Persisted log corruption discovered during writer execution; always trips the latch."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 # ------------------------------------------------------------------------------- tracked connections
 
 _OPEN_LOCK = threading.Lock()
@@ -691,14 +699,18 @@ class TurnLog:
                 conn.execute('COMMIT')    # the group is durable from here on
         except BaseException as exc:
             self._rollback()
-            self._trip('commit_failed' if not _fatal(exc) else 'store_fault')
+            if isinstance(exc, _StoreCorrupt):
+                self._trip(f'writer:{exc.reason}')
+                refusal = TurnLogRefusal(exc.reason)
+            else:
+                self._trip('commit_failed' if not _fatal(exc) else 'store_fault')
+                if isinstance(exc, TurnLogRefusal) and exc.reason.startswith('fault_latched:'):
+                    refusal = exc
+                else:
+                    refusal = TurnLogRefusal('commit_failed')
+                    refusal.__cause__ = exc
             for request in accepted:
                 request.result = None
-            if isinstance(exc, TurnLogRefusal) and exc.reason.startswith('fault_latched:'):
-                refusal = exc
-            else:
-                refusal = TurnLogRefusal('commit_failed')
-                refusal.__cause__ = exc
             for request in group:
                 if request.error is None:
                     request.error = refusal
@@ -730,14 +742,19 @@ class TurnLog:
     def _apply(self, conn, items, tent: dict) -> list:
         seqs = []
         for index, item in enumerate(items):
-            rows = conn.execute('SELECT seq, frame FROM turns WHERE turn_id = ?', (item.turn_id,)).fetchall()
+            rows = conn.execute('SELECT seq, frame, digest FROM turns WHERE turn_id = ?', (item.turn_id,)).fetchall()
             existing = rows[0] if rows else None
             if existing is not None:
-                kept = C.decode_frame(existing[1], self._prev_digest(conn, existing[0]))
+                row_seq, frame, row_digest = existing
+                try:
+                    prev = self._prev_digest(conn, row_seq)
+                    kept = self._checked(row_seq, item.turn_id, frame, row_digest, prev, row_seq)
+                except (TurnLogRefusal, C.TurnFrameError, TypeError, ValueError) as exc:
+                    raise _StoreCorrupt(getattr(exc, 'reason', 'frame_row_corrupt')) from None
                 kept_body = {'kind': kept['kind'], 'payload': kept['payload'], 'refs': kept['refs']}
                 if C.canonical(kept_body) != item.body_bytes:
                     raise TurnConflict('turn_id_conflict')
-                seqs.append(existing[0])
+                seqs.append(row_seq)
                 continue
             seq = tent['seq'] + 1
             for digest, data in item.blobs:

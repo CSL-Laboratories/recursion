@@ -5,7 +5,7 @@
 // The approval region is the core's: only renderApproval draws in it, only from the opened request's
 // rendered lines, and no theme or panel reaches it (applyTheme writes to the workspace element alone).
 
-import { field, sanitize } from "./sanitize.js";
+import { field, pyStr, sanitize } from "./sanitize.js";
 import { conditionsFor, deliveryNote, stopUnconfirmed } from "./model.js";
 
 function el(doc, tag, attrs = {}, text = undefined) {
@@ -71,6 +71,16 @@ export function renderRuns(doc, box, answer, onAction) {
 export const FOLLOW_TIMED_OUT = "No new lines: the wait ended before anything was written.";
 export const EPOCH_ADVANCED = "The daemon restarted since this place in the log was read; what was kept from before may be stale.";
 
+// A line's text as String() writes it. A value String() cannot write (from JSON, an object whose "toString"
+// is not a function) is written as pyStr writes it, so one odd line never stops the transcript being drawn.
+function lineText(value) {
+  try {
+    return String(value ?? "");
+  } catch (_) {
+    return pyStr(value);
+  }
+}
+
 export function renderTranscript(doc, list, answer) {
   const lines = isMapping(answer) && Array.isArray(answer.lines) ? answer.lines.filter(isMapping) : [];
   const items = lines.map((line) => {
@@ -78,7 +88,7 @@ export function renderTranscript(doc, list, answer) {
     const item = el(doc, "li", { class: "line", "data-trust": trusted ? "trusted" : "untrusted" });
     item.appendChild(el(doc, "span", { class: "meta" }, `${field(line.seq)} ${field(line.source)}`));
     if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
-    item.appendChild(el(doc, "span", { class: "text" }, sanitize(String(line.text ?? ""))));
+    item.appendChild(el(doc, "span", { class: "text" }, sanitize(lineText(line.text))));
     return item;
   });
   if (isMapping(answer) && answer.epoch_advanced === true) items.unshift(el(doc, "li", { class: "note" }, EPOCH_ADVANCED));
@@ -176,6 +186,11 @@ export function renderApproval(doc, region, approval, { held = null, onAnswer = 
     if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
     item.appendChild(el(doc, "span", { class: "text" }, field(line.text)));
     list.appendChild(item);
+  }
+  if (!list.children.length) {  // no line was drawn: nothing a person could approve or deny was shown
+    parts.push(el(doc, "p", { class: "empty" }, APPROVAL_EMPTY));
+    region.replaceChildren(...parts);
+    return 0;
   }
   parts.push(list);
   const buttons = el(doc, "div", { class: "answers" });

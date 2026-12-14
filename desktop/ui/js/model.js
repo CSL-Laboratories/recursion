@@ -134,8 +134,9 @@ export async function listAllRuns(call, params = {}) {
   const base = { ...params };
   let answer = await call("run.list", { ...base });
   if (!isMapping(answer) || answer.code !== "ok" || !has(answer, "next_after")) return answer;
-  const joined = {};
-  for (const [k, v] of Object.entries(answer)) if (k !== "next_after") joined[k] = v;
+  // Own keys, each defined as data: a key named "__proto__" (JSON.parse keeps it as an own key) is copied as a
+  // key, never taken as the prototype of the joined answer.
+  const joined = Object.fromEntries(Object.entries(answer).filter(([k]) => k !== "next_after"));
   const runs = [];
   const seen = new Set();
   let cursor = null;

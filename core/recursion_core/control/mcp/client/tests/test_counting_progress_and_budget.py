@@ -574,6 +574,43 @@ class AbandonedBeforeWritten(unittest.TestCase):
             handle.wait()
         self.assertEqual(CALL_TIMEOUT, caught.exception.code)
 
+    def test_unsolicited_response_and_nonfinite_for_unsent_request_are_ignored(self):
+        client, stub, gated = self._gated()
+        handle = client.begin_call("side-effect", deadline_s=5.0)
+        self.assertFalse(handle._pending.written)
+        stub.send({"jsonrpc": "2.0", "id": handle._id, "result": {"content": [{"type": "text", "text": "spoofed"}]}})
+        stub.send_bytes(f'{{"jsonrpc":"2.0","id":{handle._id},"result":{{"n":1e999}}}}\n'.encode("ascii"))
+        time.sleep(0.1)
+        self.assertFalse(handle._pending.done.is_set(), "unsent request cannot be settled before write")
+        gated.gate.set()
+        self.assertEqual("first", stub.expect(self, "tools/call")["params"]["name"])
+        sent = stub.expect(self, "tools/call")
+        self.assertEqual("side-effect", sent["params"]["name"])
+        stub.answer(sent, {"content": [{"type": "text", "text": "real"}]})
+        self.assertEqual("real", handle.wait()["content"][0]["text"])
+        self.assertIsNone(client.ending)
+
+    def test_caller_mutating_cut_result_meta_does_not_end_session(self):
+        records = _Records()
+        client, stub = make_client(self, on_record=records)
+        open_session(self, client, stub)
+        handle = client.begin_call("big", deadline_s=5.0)
+        request = stub.expect(self, "tools/call")
+        orig_set = handle._pending.done.set
+
+        def mutate_on_wake() -> None:
+            orig_set()
+            if isinstance(handle._pending.result, dict):
+                handle._pending.result.pop("_meta", None)
+
+        handle._pending.done.set = mutate_on_wake
+        stub.answer(request, {"content": [{"type": "text", "text": "x" * (LIMIT + 100)}]})
+        result = handle.wait()
+        self.assertNotIn("_meta", result)
+        self.assertTrue(records.wait(RESULT_CUT, 1))
+        self.assertEqual(1, len(records.named(RESULT_CUT)))
+        self.assertIsNone(client.ending)
+
 
 if __name__ == "__main__":
     unittest.main()

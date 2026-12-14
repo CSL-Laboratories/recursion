@@ -794,7 +794,9 @@ class McpClient:
             return
         with self._cond:
             pending = self._pending.get(request_id)
-            late = pending is not None and pending.cancel and pending.deadline <= time.monotonic()
+            if pending is None or not pending.written:
+                return
+            late = pending.cancel and pending.deadline <= time.monotonic()
             if not late:
                 pending = self._pending.pop(request_id, None)
         if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
@@ -819,7 +821,9 @@ class McpClient:
             return
         with self._cond:
             pending = self._pending.get(request_id)
-            late = pending is not None and pending.cancel and pending.deadline <= time.monotonic()
+            if pending is None or not pending.written:
+                return
+            late = pending.cancel and pending.deadline <= time.monotonic()
             if not late:
                 pending = self._pending.pop(request_id, None)
         if late:  # its deadline passed before the timer saw it: the call ends as a timeout, the answer dropped
@@ -844,12 +848,12 @@ class McpClient:
                     if meta:  # a _meta that held only the look-alike is gone with it
                         pending.result["_meta"] = meta
                 cut = _cut_result(pending.result)
-                if cut is not None:  # the caller woken first, then the record; mended by the cut, not counted
-                    pending.result = cut
-                    pending.done.set()
+                if cut is not None:  # record snapshotted before wake, caller woken before on_record
                     record = {"record": RESULT_CUT, **cut["_meta"][RESULT_CUT]}
                     if "left_out" in record:
                         record["left_out"] = list(record["left_out"])
+                    pending.result = cut
+                    pending.done.set()
                     self._callback(self._on_record, record)
                     return
         else:
@@ -863,8 +867,10 @@ class McpClient:
         value = params.get("progress")
         with self._cond:
             pending = self._pending.get(token)
-            late = pending is not None and pending.cancel and pending.deadline <= time.monotonic()
-            sound = (pending is not None and isinstance(value, (int, float)) and not isinstance(value, bool)
+            if pending is None or not pending.written:
+                return
+            late = pending.cancel and pending.deadline <= time.monotonic()
+            sound = (isinstance(value, (int, float)) and not isinstance(value, bool)
                      and (pending.progress is None or value > pending.progress))
             if sound:
                 pending.progress = value

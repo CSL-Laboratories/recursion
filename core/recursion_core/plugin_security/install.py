@@ -161,7 +161,7 @@ from pathlib import Path
 from .errors import Refused
 from .git_source import SourceRefused, fetch_plugin_source
 from .loader import CoreHealth, PluginLoader
-from .manifest import PERMISSIONS, Grant, ReservedEffects, TrustStore, parse_manifest
+from .manifest import PERMISSIONS_V1, Grant, ReservedEffects, TrustStore, parse_manifest
 from .registry import check_registry, platform_gap
 from .signing import key_id
 
@@ -2526,7 +2526,7 @@ def _parse_grant(item: object) -> Grant:
     generation = item.get("order_after_revocation_generation")
     developer = item.get("developer_key_id")
     if (not isinstance(item["plugin_id"], str) or not isinstance(item["artifact_sha256"], str)
-            or not isinstance(perms, list) or any(perm not in PERMISSIONS for perm in perms)
+            or not isinstance(perms, list) or any(perm not in PERMISSIONS_V1 for perm in perms)
             or not (signer is None or (isinstance(signer, str) and _KEY_ID.fullmatch(signer) is not None))
             or not (developer is None or (isinstance(developer, str) and _KEY_ID.fullmatch(developer) is not None))
             or type(item.get("unsigned_order_acknowledged", False)) is not bool

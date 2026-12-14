@@ -1,0 +1,303 @@
+"""A 120 Hz frame budget for the full-screen TUI (CSL-238, W1.2, candidate). Opt-in: ``frame_hz=120``.
+
+One presentation slot is ``SLOT_NS_120HZ`` nanoseconds (1e9 / 120, rounded down). ``FrameScheduler`` hands
+out a fixed number of work units ("ops") per slot to five fixed-priority FIFO lanes, served strictly in the
+order of ``LANES``: ``input_echo``, ``stop_approve``, ``viewport``, ``prefetch``, ``housekeeping``. A lane is
+served only when every lane before it is empty.
+
+Each slice of a piece of work is given ``min(remaining, quantum, unspent_ops, time_left_ops)``: what the
+work still needs, the per-slice quantum, what is left of this frame's op budget and (when a cost per op is
+given) how many ops still fit before the slot's deadline by the clock. Work that is not finished is put back
+at the HEAD of its lane with its offset kept, so it continues where it stopped, before anything queued
+behind it.
+
+Stop is an epoch fence. ``stop()`` retires the active epoch: queued work of that epoch is dropped, every
+later offer naming it is refused for good, and ``resume()`` always opens a new epoch, never the stopped one.
+The next presentation after a stop is a full repaint (``take_full_repaint``).
+
+Token updates for the viewport coalesce: however many arrive before a frame, the frame runs one viewport
+patch. The counters (slots elapsed, late completions, skipped slots, ops per frame, tokens, patches,
+coalesced tokens, refused offers) are what ``frame_oracle`` reads from a ``hz120.frames.v1`` sidecar.
+
+Pure standard library; no I/O. The clock is injected (``VirtualClock`` in tests), in nanoseconds.
+"""
+
+from __future__ import annotations
+
+import collections
+import threading
+import time
+from collections.abc import Callable
+
+SLOT_NS_120HZ = 8_333_333  # one 120 Hz slot in nanoseconds (a 60 Hz slot would be 16_666_667)
+FRAME_HZ = 120
+DEFAULT_BUDGET_OPS = 2048  # ops per frame when no cost per op is given
+DEFAULT_QUANTUM = 256  # the largest slice one share gives
+
+INPUT_ECHO = "input_echo"
+STOP_CONFIRM = "stop_approve"
+VIEWPORT = "viewport"
+PREFETCH = "prefetch"
+HOUSEKEEPING = "housekeeping"
+LANES = (INPUT_ECHO, STOP_CONFIRM, VIEWPORT, PREFETCH, HOUSEKEEPING)  # strict priority, first served first
+
+Run = Callable[[int, int], None]  # run(offset, count): do ``count`` ops starting at ``offset``
+
+
+class VirtualClock:
+    """A clock for tests: ``clock()`` is the time in nanoseconds; only ``advance`` moves it."""
+
+    def __init__(self, start_ns: int = 0) -> None:
+        self.now_ns = int(start_ns)
+
+    def __call__(self) -> int:
+        return self.now_ns
+
+    def advance(self, ns: int) -> int:
+        if ns < 0:
+            raise ValueError("a clock does not go back")
+        self.now_ns += int(ns)
+        return self.now_ns
+
+
+class Work:
+    """One piece of work in a lane: ``total`` ops, ``offset`` of them done, in epoch ``epoch``."""
+
+    __slots__ = ("lane", "key", "total", "offset", "epoch", "run")
+
+    def __init__(self, lane: str, key: object, total: int, epoch: int, run: Run) -> None:
+        self.lane, self.key, self.total, self.offset, self.epoch, self.run = lane, key, total, 0, epoch, run
+
+
+class FrameScheduler:
+    """Fixed-priority FIFO lanes with a per-frame op budget, a stop epoch fence and frame counters.
+
+    ``offer`` and ``note_token`` may be called from any thread; ``run_frame`` runs on the presenting thread.
+    The work callables run outside the scheduler's lock, so one may offer more work."""
+
+    def __init__(self, period_ns: int = SLOT_NS_120HZ, cost_ns_per_op: int | None = None,
+                 clock: Callable[[], int] | None = None, *, budget_ops: int | None = None,
+                 quantum: int = DEFAULT_QUANTUM, history: int = 65536) -> None:
+        if isinstance(period_ns, bool) or not isinstance(period_ns, int) or period_ns <= 0:
+            raise ValueError("period_ns must be a positive integer")
+        if cost_ns_per_op is not None and (isinstance(cost_ns_per_op, bool) or not isinstance(cost_ns_per_op, int)
+                                           or cost_ns_per_op <= 0):
+            raise ValueError("cost_ns_per_op must be a positive integer or None")
+        if isinstance(quantum, bool) or not isinstance(quantum, int) or quantum <= 0:
+            raise ValueError("quantum must be a positive integer")
+        self.period_ns = period_ns
+        self.cost_ns_per_op = cost_ns_per_op
+        self._clock = clock or time.monotonic_ns
+        if budget_ops is None:
+            budget_ops = max(1, period_ns // cost_ns_per_op) if cost_ns_per_op else DEFAULT_BUDGET_OPS
+        if isinstance(budget_ops, bool) or not isinstance(budget_ops, int) or budget_ops <= 0:
+            raise ValueError("budget_ops must be a positive integer")
+        self.budget_ops = budget_ops
+        self.quantum = quantum
+        self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._running: tuple[int, int] | None = None  # epoch and presenting thread
+        self._lanes: dict[str, collections.deque[Work]] = {name: collections.deque() for name in LANES}
+        self._epochs = 1  # the last epoch opened
+        self.active: int | None = 1  # the epoch offers join; None while stopped
+        self._retired: set[int] = set()
+        self._force_full = True  # the first presentation paints everything
+        self._patch_pending = False
+        self._frame_patch_count = 0  # viewport patches run in the frame under way
+        self._last_slot: int | None = None
+        # counters
+        self.attempts = 0  # frames run
+        self.slots_elapsed = 0
+        self.late = 0  # frames whose work ended after their slot's deadline
+        self.skipped = 0  # slots that passed with no frame run in them
+        self.refused = 0  # offers refused by the epoch fence
+        self.dropped = 0  # queued work dropped because its epoch was stopped
+        self.tokens = 0
+        self.coalesced = 0  # tokens that joined a viewport patch already queued
+        self.patches = 0
+        self.frame_ops: collections.deque[int] = collections.deque(maxlen=history)
+        self.frame_patches: collections.deque[int] = collections.deque(maxlen=history)
+        self.slices: collections.deque[tuple[str, object, int, int]] = collections.deque(maxlen=history)
+        self.on_patch: Callable[[], None] | None = None
+
+    # -- offers (any thread) --------------------------------------------------------------------
+    def _open(self, epoch: int | None) -> int | None:
+        """The epoch an offer joins, or None when the fence refuses it. Called under the lock."""
+
+        chosen = self.active if epoch is None else epoch
+        if chosen is None or chosen in self._retired or chosen != self.active:
+            self.refused += 1
+            return None
+        return chosen
+
+    def offer(self, lane: str, key: object, ops: int, run: Run, *, epoch: int | None = None) -> bool:
+        """Queue ``ops`` ops of work at the tail of ``lane``; False when the epoch fence refuses it."""
+
+        if lane not in self._lanes:
+            raise ValueError(f"unknown lane {lane!r}")
+        if isinstance(ops, bool) or not isinstance(ops, int) or ops <= 0:
+            raise ValueError("ops must be a positive integer")
+        with self._lock:
+            chosen = self._open(epoch)
+            if chosen is None:
+                return False
+            self._lanes[lane].append(Work(lane, key, ops, chosen, run))
+            return True
+
+    def note_token(self, *, epoch: int | None = None) -> bool:
+        """A token update for the viewport. Every token before the next frame shares one viewport patch."""
+
+        with self._lock:
+            chosen = self._open(epoch)
+            if chosen is None:
+                return False
+            self.tokens += 1
+            if self._patch_pending:
+                self.coalesced += 1
+                return True
+            self._patch_pending = True
+            self._lanes[VIEWPORT].append(Work(VIEWPORT, "patch", 1, chosen, self._patch))
+            return True
+
+    def _patch(self, _offset: int, _count: int) -> None:
+        with self._lock:
+            self._patch_pending = False
+            self.patches += 1
+            self._frame_patch_count += 1
+        if self.on_patch is not None:
+            self.on_patch()
+
+    # -- the epoch fence ------------------------------------------------------------------------
+    def stop(self) -> int | None:
+        """Retire the active epoch for good; its queued work is dropped. Returns the epoch retired."""
+
+        with self._idle:
+            stopped = self.active
+            if stopped is None:
+                self._wait_idle()
+                return None
+            self._retired.add(stopped)
+            for lane in self._lanes.values():
+                kept = [w for w in lane if w.epoch != stopped]
+                self.dropped += len(lane) - len(kept)
+                lane.clear()
+                lane.extend(kept)
+            self.active = None
+            self._patch_pending = False
+            self._force_full = True
+            self._wait_idle()
+            return stopped
+
+    def _wait_idle(self) -> None:
+        # A callback may stop itself; it is already executing and cannot wait for itself.
+        # External callers wait even when another caller already retired the epoch.
+        while (self._running is not None and self._running[0] in self._retired
+               and self._running[1] != threading.get_ident()):
+            self._idle.wait()
+
+    def resume(self) -> int:
+        """Open a new epoch after a stop (a stopped epoch never opens again); the active one otherwise."""
+
+        with self._lock:
+            if self.active is None:
+                self._epochs += 1
+                self.active = self._epochs
+            return self.active
+
+    def retired(self, epoch: int) -> bool:
+        with self._lock:
+            return epoch in self._retired
+
+    def take_full_repaint(self) -> bool:
+        """True once for the first presentation and once for the first presentation after each stop."""
+
+        with self._lock:
+            full, self._force_full = self._force_full, False
+            return full
+
+    # -- frames (the presenting thread) ---------------------------------------------------------
+    def pending(self) -> int:
+        with self._lock:
+            return sum(len(lane) for lane in self._lanes.values())
+
+    def _next(self) -> Work | None:
+        """The head of the first lane that has work, in ``LANES`` order. Called under the lock."""
+
+        for name in LANES:
+            lane = self._lanes[name]
+            while lane:
+                if lane[0].run == self._patch and self._frame_patch_count:
+                    break  # tokens received during painting belong to the next frame
+                work = lane.popleft()
+                if work.epoch in self._retired:  # stopped while queued
+                    self.dropped += 1
+                    continue
+                return work
+        return None
+
+    def run_frame(self) -> int:
+        """Run one frame's work in the current slot; returns the ops spent."""
+
+        start = self._clock()
+        slot = start // self.period_ns
+        if self._last_slot is None:
+            self.slots_elapsed += 1
+        elif slot > self._last_slot:
+            self.slots_elapsed += slot - self._last_slot
+            self.skipped += slot - self._last_slot - 1
+        self._last_slot = slot if self._last_slot is None else max(slot, self._last_slot)
+        deadline = (slot + 1) * self.period_ns
+        spent = 0
+        self._frame_patch_count = 0
+        while True:
+            with self._lock:
+                work = self._next()
+            if work is None:
+                break
+            remaining = work.total - work.offset
+            unspent_ops = self.budget_ops - spent
+            if self.cost_ns_per_op:
+                time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
+            else:
+                time_left_ops = remaining
+            share = min(remaining, self.quantum, unspent_ops, time_left_ops)
+            if share <= 0:  # nothing more fits this frame: the work waits at its lane's head
+                with self._lock:
+                    if work.epoch not in self._retired:
+                        self._lanes[work.lane].appendleft(work)
+                break
+            start_at = work.offset
+            with self._idle:
+                if work.epoch in self._retired:
+                    self.dropped += 1
+                    continue
+                self._running = (work.epoch, threading.get_ident())
+            try:
+                work.run(start_at, share)
+            finally:
+                with self._idle:
+                    self._running = None
+                    self._idle.notify_all()
+            work.offset = start_at + share
+            spent += share
+            self.slices.append((work.lane, work.key, start_at, share))
+            if work.offset < work.total:
+                with self._lock:
+                    if work.epoch not in self._retired:
+                        self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
+        end = self._clock()
+        self.attempts += 1
+        if end > deadline:
+            self.late += 1
+        self.frame_ops.append(spent)
+        self.frame_patches.append(self._frame_patch_count)
+        return spent
+
+    def stats(self) -> dict:
+        """The counters, as a ``hz120.frames.v1`` sidecar carries them (less the results binding)."""
+
+        ops = list(self.frame_ops)
+        return {"period_ns": self.period_ns, "budget_ops": self.budget_ops, "attempts": self.attempts,
+                "slots_elapsed": self.slots_elapsed, "late": self.late, "skipped": self.skipped,
+                "refused": self.refused, "dropped": self.dropped, "tokens": self.tokens,
+                "coalesced": self.coalesced, "patches": self.patches, "frame_ops": ops}

@@ -438,7 +438,7 @@ class TheSessionHoldsTheDeadline(unittest.TestCase):
     def test_a_late_answer_to_a_call_nobody_waited_on_is_not_taken(self):
         client, stub = make_client(self)
         open_session(self, client, stub)
-        handle = client.begin_call("slow", deadline_s=0.05)
+        handle = client.begin_call("slow", deadline_s=0.3)
         request = stub.expect(self, "tools/call")
         self.assertEqual(request["id"], stub.expect(self, "notifications/cancelled")["params"]["requestId"])
         stub.answer(request, {"content": [{"type": "text", "text": "late"}]})
@@ -450,7 +450,7 @@ class TheSessionHoldsTheDeadline(unittest.TestCase):
     def test_a_call_nobody_waits_on_is_cancelled_at_its_deadline(self):
         client, stub = make_client(self)
         open_session(self, client, stub)
-        client.begin_call("never-answered", deadline_s=0.05)
+        client.begin_call("never-answered", deadline_s=0.3)
         request = stub.expect(self, "tools/call")
         cancelled = stub.next(timeout=5.0)  # before anything else, with nobody waiting
         self.assertEqual("notifications/cancelled", cancelled.get("method"), cancelled)

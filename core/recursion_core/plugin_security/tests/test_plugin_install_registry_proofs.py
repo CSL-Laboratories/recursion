@@ -180,5 +180,8 @@ class FilesMapTests(PublicCase):
         self.assert_refused("release_files", _PLUGIN, "--registry", self.pinned())
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

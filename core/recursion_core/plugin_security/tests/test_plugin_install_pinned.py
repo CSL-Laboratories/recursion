@@ -413,5 +413,8 @@ class UpgradeTests(_PinCase):
         self.assertEqual(self.pinned_to(signer, "1.2.0"), self.live_json().get("pins"))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

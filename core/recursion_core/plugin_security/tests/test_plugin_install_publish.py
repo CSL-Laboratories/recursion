@@ -580,5 +580,8 @@ class TrustRuleTests(PublishCase):
         self.assertEqual(b"VALUE = 11\n", (self.config / "plugins" / "fixture.unsigned" / "plugin.py").read_bytes())
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

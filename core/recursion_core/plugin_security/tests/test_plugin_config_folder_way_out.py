@@ -68,5 +68,8 @@ class ConfigFolderWayOutTests(LiveCase):
                     self.assertEqual(0o700, stat.S_IMODE(os.lstat(folder).st_mode), folder)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

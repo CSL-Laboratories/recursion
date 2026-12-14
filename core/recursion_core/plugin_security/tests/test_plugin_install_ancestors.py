@@ -117,3 +117,6 @@ class InstallAncestorTests(ProfileCase):
                 self.install()
         self.assertEqual(caught.exception.code, "plugin_directory_untrusted")
         self.assertFalse(self.config.exists())
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

@@ -257,5 +257,8 @@ class RefusalTests(RegistryCase):
         (self.registry / "registry" / "index.json").write_bytes(index_bytes(build_index([entry])))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

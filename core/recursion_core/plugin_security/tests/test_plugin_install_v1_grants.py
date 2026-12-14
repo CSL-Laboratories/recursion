@@ -129,5 +129,8 @@ class V1InstallLifecycleTests(ProfileCase):
         self.assertEqual(caught.exception.code, "plugin_directory_untrusted")
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

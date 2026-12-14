@@ -135,7 +135,10 @@ class PrintedCommandTests(_PinCase):
         self.assertEqual(1, status, said)
         printed = shlex.split(said.split("or run: ", 1)[1].split(" (it asks", 1)[0])
         self.assertEqual([*MODULE, "plugin", "unpin", PLUGIN, "--config", str(self.config.absolute())], printed)
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(CORE), os.environ.get("PYTHONPATH")))))
+        stub = self.state.parent / "sqlite-stub"
+        stub.mkdir(exist_ok=True)
+        (stub / "sitecustomize.py").write_text('import sqlite3\nsqlite3.sqlite_version = "3.53.1"\n', encoding="ascii")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(stub), str(CORE), os.environ.get("PYTHONPATH")))))
         ran = subprocess.run([sys.executable, *printed[1:], "--state", str(self.state)], input="yes\n",
                              capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(0, ran.returncode, ran.stderr)
@@ -168,12 +171,18 @@ class PrintedCommandTests(_PinCase):
         self.assertEqual([*MODULE, "plugin", "quarantine", "accept", PLUGIN,
                           "--config", str(self.config.absolute()), "--state", str(self.state.absolute())],
                          printed)
-        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(CORE), os.environ.get("PYTHONPATH")))))
+        stub = self.state.parent / "sqlite-stub"
+        stub.mkdir(exist_ok=True)
+        (stub / "sitecustomize.py").write_text('import sqlite3\nsqlite3.sqlite_version = "3.53.1"\n', encoding="ascii")
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, (str(stub), str(CORE), os.environ.get("PYTHONPATH")))))
         ran = subprocess.run([sys.executable, *printed[1:]], input="yes\n",
                              capture_output=True, text=True, env=env, timeout=60)
         self.assertEqual(0, ran.returncode, ran.stderr)
         self.assertNotIn("revocation_store_missing", ran.stderr)
         self.assertEqual("1.1.0", self.live_json()["pins"][PLUGIN]["version"])
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 
 
 if __name__ == "__main__":

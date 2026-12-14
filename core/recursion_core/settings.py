@@ -616,10 +616,11 @@ def _class_ceiling(cls: str, bounded: bool, harm: str) -> str:
 def tier_in_force(plugin_id: str, cls: str, loaded: Loaded, *, tier: str | None = None, bounded: bool = False,
                   harm: str = "some", policy_caps=None) -> str:
     """The tier a row of a plugin's own declaration takes: the strictest of (a) its declared ``tier``, or, where it
-    declares none, the value in force of ``tiers.first_tier.<cls>``; (b) the person's cap, present only where the
-    person set it: the plugin's own line of the table per plugin, else the person's value of that row (a row at its
-    shipped value caps nothing); (c) the policy's cap for the class (``policy_caps``, ``{class: tier}``). It is never
-    looser than the class's ceiling; a declared tier above that ceiling raises ``TierAboveClass``."""
+    declares none, the value in force of ``tiers.first_tier.<cls>``; (b) the person's caps, each present only where
+    the person set it: the person's value of that row (a row at its shipped value caps nothing) and the plugin's own
+    line of the table per plugin, so the plugin's line only narrows the class's row, never widens it; (c) the
+    policy's cap for the class (``policy_caps``, ``{class: tier}``). It is never looser than the class's ceiling; a
+    declared tier above that ceiling raises ``TierAboveClass``."""
     if cls not in CLASSES:
         raise ValueError(f"{cls!r} is not a class of a plugin's rows; use one of " + ", ".join(CLASSES))
     ceiling = _class_ceiling(cls, bounded, harm)
@@ -635,9 +636,11 @@ def tier_in_force(plugin_id: str, cls: str, loaded: Loaded, *, tier: str | None 
                              + "); declare it at most that, or the plugin does not load")
     else:
         found = [tier]
+    # Each of the person's caps counts where the person wrote it: the class's row caps every plugin, and the plugin's
+    # own line only narrows that plugin further; it never lets a model move more than the class's row allows.
+    if loaded.values[row].source == SOURCE_FILE:
+        found.append(loaded[row])
     person = loaded.plugin_tiers.get(plugin_id, {}).get(cls)
-    if person is None and loaded.values[row].source == SOURCE_FILE:
-        person = loaded[row]
     if person is not None:
         found.append(person)
     cap = (policy_caps or {}).get(cls)

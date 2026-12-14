@@ -341,6 +341,46 @@ class TheClassFirstValuesAreRowsThePersonSets(_Person):
         self.assertEqual("person_only", self.resolve(loaded, "look", "csl.one", tier="model_tunes"))
         self.assertEqual("model_tunes", self.resolve(loaded, "look", "csl.two", tier="model_tunes"))
 
+    def test_a_plugin_line_looser_than_the_class_row_does_not_loosen_it(self) -> None:
+        loaded = self.person('[tiers.first_tier]\nlook = "person_only"\n'
+                             '[tiers.first_tier.plugins."csl.one"]\nlook = "model_sets"\n')
+        self.assertEqual([], [n.code for n in loaded.notes])
+        self.assertEqual("person_only", self.resolve(loaded, "look", "csl.one", tier="model_tunes"))
+        self.assertEqual("person_only", self.resolve(loaded, "look", "csl.one"))
+        self.assertEqual("person_only", self.resolve(loaded, "look", "csl.two", tier="model_tunes"))
+        loaded = self.person('[tiers.first_tier]\nwork = "model_sets"\n'
+                             '[tiers.first_tier.plugins."csl.one"]\nwork = "model_tunes"\n')
+        declared = dict(tier="model_tunes", bounded=True, harm="none")
+        self.assertEqual("model_sets", self.resolve(loaded, "work", "csl.one", **declared))
+        self.assertEqual("model_sets", self.resolve(loaded, "work", "csl.two", **declared))
+
+    def test_a_plugin_line_stricter_than_the_class_row_narrows_that_plugin_only(self) -> None:
+        loaded = self.person('[tiers.first_tier]\nlook = "model_tunes"\n'
+                             '[tiers.first_tier.plugins."csl.one"]\nlook = "model_sets"\n')
+        self.assertEqual("model_sets", self.resolve(loaded, "look", "csl.one", tier="model_tunes"))
+        self.assertEqual("model_tunes", self.resolve(loaded, "look", "csl.two", tier="model_tunes"))
+        loaded = self.person('[tiers.first_tier]\nwork = "model_sets"\n'
+                             '[tiers.first_tier.plugins."csl.one"]\nwork = "person_only"\n')
+        declared = dict(tier="model_tunes", bounded=True, harm="none")
+        self.assertEqual("person_only", self.resolve(loaded, "work", "csl.one", **declared))
+        self.assertEqual("model_sets", self.resolve(loaded, "work", "csl.two", **declared))
+
+    def test_the_strictest_of_the_class_row_and_the_plugin_line_for_every_pair(self) -> None:
+        tiers = (None, "model_tunes", "model_sets", "person_only")  # None: not written
+        for row in tiers:
+            for line in tiers:
+                text = "" if row is None else f'[tiers.first_tier]\nlook = "{row}"\n'
+                text += "" if line is None else f'[tiers.first_tier.plugins."csl.one"]\nlook = "{line}"\n'
+                loaded = self.person(text)
+                written = [t for t in (row, line) if t is not None]
+                with self.subTest(row=row, line=line):
+                    self.assertEqual(settings.strictest("model_tunes", *written),
+                                     self.resolve(loaded, "look", "csl.one", tier="model_tunes"))
+                    self.assertEqual(settings.strictest("model_tunes", *([] if row is None else [row])),
+                                     self.resolve(loaded, "look", "csl.two", tier="model_tunes"))
+                    self.assertEqual(settings.strictest(row or "model_sets", *written),
+                                     self.resolve(loaded, "look", "csl.one"))
+
     def test_the_table_per_plugin_is_checked_by_the_class_row_and_says_what_it_skips(self) -> None:
         loaded = self.person('[tiers.first_tier.plugins."csl.one"]\nlook = "everyone"\nreach = "model_sets"\n'
                              '[tiers.first_tier.plugins."Not An Id"]\nlook = "person_only"\n')

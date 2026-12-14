@@ -78,7 +78,9 @@ version added.
   of any plugin is moved by a model, whatever the plugin declares. A row left at its shipped value caps
   nothing.
 - One plugin only: `[tiers.first_tier.plugins."<plugin id>"]` with `look` or `work` caps that plugin's
-  settings of the class and no other plugin's. An id that names no installed plugin changes nothing.
+  settings of the class and no other plugin's. It only narrows: the class's row you wrote above still caps that
+  plugin too, so a plugin's line looser than it changes nothing. An id that names no installed plugin changes
+  nothing.
 - The organization's policy file may narrow the same classes (`[tiers.first_tier] work = "person_only"`); a
   policy line that would let a model move more than the class's shipped value is skipped, and the start log
   says so with the policy file's path. A policy file that cannot be read caps every class at `person_only`.

@@ -260,6 +260,9 @@ def lint(source) -> ast.Module:
                 raise _Refusal("LINT_PRIVATE_ATTRIBUTE")
             if not isinstance(node.ctx, ast.Load):
                 raise _Refusal("LINT_ATTRIBUTE_STORE")
+        if isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            if isinstance(node.slice, ast.Slice):
+                raise _Refusal("LINT_NODE")
         if not isinstance(node, _ALLOWED):
             raise _Refusal("LINT_NODE")
         if isinstance(node, ast.Constant) and type(node.value) is bytes:
@@ -663,16 +666,84 @@ class _Cell:
                 raise _Refusal("ARITH_LIMIT")
         return total
 
+    def bounded_filter_substr(self, rows, field, needle):
+        limit = self.budget.max_result_bytes
+        out = []
+        count = 0
+        for r in rows:
+            count += 1
+            if (count & 63) == 0:
+                self._check_deadline()
+            if type(r) is dict and type(r.get(field)) is str and needle in r[field]:
+                out.append(r)
+                if len(out) > limit:
+                    raise _Refusal("RESULT_BYTES")
+        return out
+
+    def bounded_project_fields(self, rows, fields):
+        limit = self.budget.max_result_bytes
+        field_list = []
+        for idx, f in enumerate(fields):
+            if (idx & 63) == 0:
+                self._check_deadline()
+            field_list.append(f)
+            if len(field_list) > limit:
+                raise _Refusal("RESULT_BYTES")
+        out = []
+        entries = 0
+        steps = 0
+        for r in rows:
+            steps += 1
+            if (steps & 63) == 0:
+                self._check_deadline()
+            if type(r) is not dict:
+                continue
+            row = {}
+            for f in field_list:
+                steps += 1
+                if (steps & 63) == 0:
+                    self._check_deadline()
+                if f in r:
+                    row[f] = r[f]
+                    entries += 1
+                    if entries > limit:
+                        raise _Refusal("RESULT_BYTES")
+            out.append(row)
+            if len(out) > limit:
+                raise _Refusal("RESULT_BYTES")
+        return out
+
     def bounded_group_by(self, rows, field):
+        limit = self.budget.max_result_bytes
         groups = {}
         count = 0
+        kept = 0
         for r in rows:
             count += 1
             if (count & 63) == 0:
                 self._check_deadline()
             if type(r) is dict and field in r:
                 groups.setdefault(self.bounded_str(r[field]), []).append(r)
+                kept += 1
+                if kept > limit:
+                    raise _Refusal("RESULT_BYTES")
         return groups
+
+    def bounded_top_k_numeric(self, rows, field, k):
+        if type(k) is not int or k < 0:
+            raise _Refusal("REDUCER_ARGS")
+        limit = self.budget.max_result_bytes
+        scored = []
+        for i, r in enumerate(rows):
+            if (i & 63) == 0:
+                self._check_deadline()
+            if type(r) is dict and (type(r.get(field)) is int or (
+                    type(r.get(field)) is float and math.isfinite(r[field]))):
+                scored.append((i, r))
+                if len(scored) > limit:
+                    raise _Refusal("RESULT_BYTES")
+        scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
+        return [r for _, r in scored[:k]]
 
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""
@@ -819,8 +890,9 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
                              "isinstance": state.bounded_isinstance, "sum": state.bounded_sum},
             "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
-            "emit_widget": state.emit_widget, "filter_substr": filter_substr,
-            "project_fields": project_fields, "group_by": state.bounded_group_by, "top_k_numeric": top_k_numeric,
+            "emit_widget": state.emit_widget, "filter_substr": state.bounded_filter_substr,
+            "project_fields": state.bounded_project_fields, "group_by": state.bounded_group_by,
+            "top_k_numeric": state.bounded_top_k_numeric,
         })
         try:
             exec(code, g)

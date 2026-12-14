@@ -450,6 +450,25 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIsNone(ok.refused)
         self.assertEqual(json.loads(ok.payload), [6, [1, 2], {"1": [{"k": 1}, {"k": 1}]}])
 
+    def test_slice_store_refused_and_project_fields_bounded(self):
+        slice_out = cell("result = [0] * 10\nresult[len(result):] = result")
+        self.assertEqual(slice_out.refused, "LINT_NODE")
+        # Read-only slicing remains allowed.
+        self.assertEqual(json.loads(cell("a = [1, 2, 3]\nresult = a[1:3]").payload), [2, 3])
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            proj_out = cell(
+                "row = {}\nfor i in range(1024):\n    row['k' + str(i)] = i\n"
+                "fields = list(row)\nrows = [row] * 1024\nresult = project_fields(rows, fields)",
+                budget=CellBudget(max_result_bytes=1024),
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(proj_out.refused, "RESULT_BYTES")
+        self.assertLess(peak, 1024 * 1024)
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

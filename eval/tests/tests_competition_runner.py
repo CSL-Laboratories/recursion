@@ -388,6 +388,10 @@ class CompetitionTests(unittest.TestCase):
                                                   0, "primary", Path(scratch))
                 self.assertEqual(outcome["status"], "timeout")
                 self.assertFalse(outcome["passed"])
+                self.assertGreaterEqual(outcome["elapsed_ms"], task.time_ms)
+                if phase in ("grade", "teardown"):
+                    self.assertGreater(outcome["turns_used"], 0)
+                    self.assertGreater(outcome["cost_micros"], 0)
                 self.assertTrue(returned.wait(2))
                 # Wait for teardown and directory removal before leaving this test's scratch root.
                 until = time.monotonic() + 2

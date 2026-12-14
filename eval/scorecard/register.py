@@ -31,6 +31,7 @@ RECEIPT_KEYS = ("schema", "marker", "arm", "policy", "suite", "task_id", "task_d
                 "seed", "status", "error", "passed", "agent_claim", "turns_used", "elapsed_ms", "cost_micros")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 _FRACTION = re.compile(r"[0-9]+/[1-9][0-9]*")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 class PlanError(ValueError):
@@ -94,8 +95,14 @@ def validate_plan(plan) -> dict:
     tasks = plan["tasks"]
     _need(isinstance(tasks, list) and tasks, "tasks")
     for task in tasks:
-        _need(isinstance(task, dict) and sorted(task) == ["suite", "task_id"], "task_keys")
-        _need(all(isinstance(task[key], str) and _NAME.fullmatch(task[key]) for key in task), "task_keys")
+        _need(isinstance(task, dict) and sorted(task) == ["recipe_digest", "suite", "task_digest", "task_id"],
+              "task_keys")
+        _need(isinstance(task["suite"], str) and _NAME.fullmatch(task["suite"]) is not None, "task_keys")
+        _need(isinstance(task["task_id"], str) and _NAME.fullmatch(task["task_id"]) is not None, "task_keys")
+        _need(isinstance(task["task_digest"], str) and _HEX64.fullmatch(task["task_digest"]) is not None,
+              "task_digest")
+        _need(isinstance(task["recipe_digest"], str) and _HEX64.fullmatch(task["recipe_digest"]) is not None,
+              "recipe_digest")
     _need(len({(t["suite"], t["task_id"]) for t in tasks}) == len(tasks), "task_duplicate")
     _need(_is_int(plan["k"], 1), "k")
     planned = {(arm, t["suite"], t["task_id"], index) for arm in arms for t in tasks for index in range(plan["k"])}
@@ -136,11 +143,23 @@ def validate_plan(plan) -> dict:
     return plan
 
 
+def _task_row(entry) -> dict:
+    if isinstance(entry, dict):
+        return dict(entry)
+    if all(hasattr(entry, attr) for attr in ("suite", "id", "digest", "recipe_digest")):
+        return {"suite": entry.suite, "task_id": entry.id, "task_digest": entry.digest(),
+                "recipe_digest": entry.recipe_digest}
+    if isinstance(entry, (tuple, list)) and len(entry) == 4:
+        suite, task_id, task_digest, recipe_digest = entry
+        return {"suite": suite, "task_id": task_id, "task_digest": task_digest, "recipe_digest": recipe_digest}
+    raise PlanError("task_keys")
+
+
 def make_plan(plan_id: str, arms, tasks, k: int, *, reruns=(), comparisons=None, alpha: str = "1/20",
               resamples: int = 400, seed: str = "00c0ffee00c0ffee", level: str = "19/20") -> dict:
-    """A plan with the full primary product listed; ``tasks`` is [(suite, task_id), ...]."""
+    """A plan with the full primary product and pinned task digests listed."""
     arms = list(arms)
-    task_rows = [{"suite": suite, "task_id": task_id} for suite, task_id in tasks]
+    task_rows = [_task_row(entry) for entry in tasks]
     primaries = [{"arm": arm, "suite": t["suite"], "task_id": t["task_id"], "attempt_index": index}
                  for arm in arms for t in task_rows for index in range(k)]
     plan = {"schema": PLAN_SCHEMA, "plan_id": plan_id, "arms": arms, "tasks": task_rows, "k": k,
@@ -217,7 +236,7 @@ def audit(plan: dict, receipts) -> None:
         if allowed.get(key) != reason or key in seen:
             raise AuditError("rerun_not_preregistered")
         seen.add(key)
-    digests = {}
+    expected_digests = {(t["suite"], t["task_id"]): (t["task_digest"], t["recipe_digest"]) for t in plan["tasks"]}
     for receipt in receipts:
         try:
             validate_receipt(receipt)
@@ -225,5 +244,5 @@ def audit(plan: dict, receipts) -> None:
             raise AuditError("receipt_semantics") from err
         identity = (receipt["suite"], receipt["task_id"])
         pair = (receipt["task_digest"], receipt["recipe_digest"])
-        if digests.setdefault(identity, pair) != pair:
+        if expected_digests.get(identity) != pair:
             raise AuditError("receipt_digest_mismatch")

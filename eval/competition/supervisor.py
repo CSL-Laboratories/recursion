@@ -65,6 +65,8 @@ def run_once(adapter, task: TaskSpec, policy, attempt_index: int, replay_kind: s
     """
     deadline = time.monotonic() + task.time_ms / 1000
     cancelled = threading.Event()
+    acct_lock = threading.Lock()
+    acct = {"turns_used": 0, "cost_micros": 0, "clock_ms": 0}
     result = []
 
     def check():
@@ -72,21 +74,25 @@ def run_once(adapter, task: TaskSpec, policy, attempt_index: int, replay_kind: s
             raise TimeoutError("parent_deadline")
 
     def work():
-        result.append(_run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check))
+        result.append(_run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check, acct_lock, acct))
 
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
     worker.join(max(0, deadline - time.monotonic()))
     if worker.is_alive() or time.monotonic() > deadline:
         cancelled.set()
+        with acct_lock:
+            turns = acct["turns_used"]
+            cost = acct["cost_micros"]
+            elapsed = max(acct["clock_ms"], task.time_ms)
         return {"run_id": f"{derive_seed(task, attempt_index, replay_kind):016x}",
                 "seed": f"{derive_seed(task, attempt_index, 'primary'):016x}", "replay_kind": replay_kind,
                 "status": "timeout", "error": None, "passed": False, "agent_claim": None,
-                "turns_used": 0, "elapsed_ms": 0, "cost_micros": 0}
+                "turns_used": turns, "elapsed_ms": elapsed, "cost_micros": cost}
     return result[0]
 
 
-def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check) -> dict:
+def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check, acct_lock, acct) -> dict:
     """One attempt or replay under the parent-owned lifecycle; returns its outcome (no paths, no wall time)."""
     seed = derive_seed(task, attempt_index, "primary")  # every replay of an attempt reuses its seed
     run_id = derive_seed(task, attempt_index, replay_kind)
@@ -94,6 +100,13 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check)
     clock = SimClock()
     status, error, passed, claim, turns_used, cost = "finished", None, False, None, 0, 0
     env = None
+
+    def sync_acct():
+        with acct_lock:
+            acct["turns_used"] = turns_used
+            acct["cost_micros"] = cost
+            acct["clock_ms"] = clock.ms
+
     try:
         check()
         policy = fresh_policy(policy)
@@ -105,6 +118,7 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check)
         grader = adapter.new_grader(task)
         check()
         env.setup(workdir, clock)
+        sync_acct()
         check()
         history = []
         for turn in range(task.turns):
@@ -113,9 +127,11 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check)
             check()
             turns_used += 1
             cost += action.cost
+            sync_acct()
             if action.is_finish:
                 break
             observation = env.step(action)
+            sync_acct()
             check()
             history.append((action.tool, observation.ok, observation.text))
             if clock.ms > task.time_ms:
@@ -129,6 +145,7 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check)
         check()
         claim = snapshot.agent_claim()  # audit only
         clock.advance(getattr(adapter, "grade_ms", 3))
+        sync_acct()
         passed = bool(grader.grade(task, snapshot))
         check()
     except TimeoutError:
@@ -145,9 +162,10 @@ def _run_once(adapter, task, policy, attempt_index, replay_kind, scratch, check)
         shutil.rmtree(workdir, ignore_errors=True)
     if clock.ms > task.time_ms and status != "infra_error":
         status, passed = "timeout", False
+    elapsed = max(clock.ms, task.time_ms) if status == "timeout" else clock.ms
     return {"run_id": f"{run_id:016x}", "seed": f"{seed:016x}", "replay_kind": replay_kind, "status": status,
             "error": error, "passed": passed, "agent_claim": claim, "turns_used": turns_used,
-            "elapsed_ms": clock.ms, "cost_micros": cost}
+            "elapsed_ms": elapsed, "cost_micros": cost}
 
 
 def run_job(adapter, task: TaskSpec, policy, attempt_index: int, scratch: Path, *, arm: str,

@@ -24,7 +24,7 @@ from eval.scorecard import bundle, register, stats, verify_bundle
 
 KEY = register.EXAMPLE_FIXTURE_KEY
 # Pinned across Windows and Linux, 3.12 and 3.14t (-X gil=0), and any PYTHONHASHSEED.
-GOLDEN_BUNDLE_SHA256 = 'c20aee660bd3a17c07f80b4c95f1911be3a254edb8b9dc4bde51558e5fe1670b'
+GOLDEN_BUNDLE_SHA256 = '8a2227a6540a5db970287b03d8ad970f07e1252bbc5d96174ee215bdb99bf670'
 
 
 @functools.lru_cache(maxsize=1)
@@ -34,7 +34,8 @@ def _fixture_text() -> str:
     for arm, permille, workers in (("baseline", 450, 1), ("candidate", 150, 8)):
         policy = ReferencePolicy(adapters, fail_permille=permille, name=arm, cost_base=40 if arm < "c" else 55)
         receipts += supervisor.run_suite(adapters, policy, arm=arm, k=3, workers=workers)
-    tasks = [(task.suite, task.id) for adapter in adapters for task in adapter.tasks()]
+    tasks = [(task.suite, task.id, task.digest(), task.recipe_digest)
+             for adapter in adapters for task in adapter.tasks()]
     plan = register.make_plan("fixture-plan", ["baseline", "candidate"], tasks, 3,
                               comparisons=[["candidate", "baseline"]], resamples=300)
     return json.dumps({"plan": register.sign(plan, KEY), "receipts": receipts})
@@ -103,16 +104,32 @@ class ScorecardTests(unittest.TestCase):
         self.assertFalse(register.signature_ok(signed, KEY, "changed"))
 
     def tests_scorecard_seed_and_comparison_identity(self):
+        task_ref = ("terminal_bench", "t", "0" * 64, "1" * 64)
         with self.assertRaisesRegex(register.PlanError, "bootstrap_seed"):
-            register.make_plan("odd", ["a", "b"], [("terminal_bench", "t")], 1, seed="a" * 17)
+            register.make_plan("odd", ["a", "b"], [task_ref], 1, seed="a" * 17)
         arms = ["a-vs-b", "c", "a", "b-vs-c"]
-        plan = register.make_plan("pairs", arms, [("terminal_bench", "t")], 1,
+        plan = register.make_plan("pairs", arms, [task_ref], 1,
                                   comparisons=[["a-vs-b", "c"], ["a", "b-vs-c"]], resamples=5)
         rows = [{**entry, "attempt_kind": "primary", "passed": True} for entry in plan["primary_attempts"]]
         with mock.patch.object(stats, "paired_bootstrap", wraps=stats.paired_bootstrap) as boot:
             comparisons = bundle.comparison_rows(plan, rows)
         self.assertEqual(len({r["comparison"] for r in comparisons}), 2)
         self.assertNotEqual(boot.call_args_list[0].kwargs["seed"], boot.call_args_list[1].kwargs["seed"])
+
+    def tests_scorecard_plan_pins_task_digests(self):
+        plan, receipts = fixture()
+        # Changing a task's digest/recipe across ALL receipts after signing the plan is still refused.
+        tampered = copy.deepcopy(receipts)
+        for r in tampered:
+            if (r["suite"], r["task_id"]) == ("terminal_bench", "tb-count"):
+                r["task_digest"] = "f" * 64
+                r["recipe_digest"] = "e" * 64
+        with self.assertRaisesRegex(register.AuditError, "receipt_digest_mismatch"):
+            register.audit(plan, tampered)
+        entries = bundle.bundle_entries(plan, receipts, KEY)
+        entries["receipts.jsonl"] = b"".join(canonical_json(r) + b"\n" for r in tampered)
+        resign(entries)
+        self.assertRefused(rezip(entries), "audit")
 
     def tests_scorecard_extreme_confidence(self):
         for a, b in (([1, 1], [0, 0]), ([0, 1, 2], [1, 0, 0])):

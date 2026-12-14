@@ -2901,6 +2901,35 @@ CATALOGUE = {
             "say:Check the spelling against the answer; a code is words joined by underscores.",
         ),
     ),
+    # The Control MCP stdio server (python -m recursion_core.control.mcp), one JSON line on its stderr each.
+    "usage": (
+        _C,
+        "The Control MCP server takes no arguments; it was given some, so it did not start.",
+        (
+            "say:Remove the arguments from the MCP client's entry for this server and let the client start it "
+            "again.",
+        ),
+    ),
+    "socket_check_failed": (
+        _C,
+        "The Control MCP server did not start: the daemon's control socket failed a check (reason names which); "
+        "no client request was forwarded.",
+        (
+            "K2",
+            "K1",
+            "say:When reason is daemon_unreachable, start the daemon and let the MCP client start the server "
+            "again; when reason is platform_unsupported, this host has no Unix control socket; any other reason "
+            "names the socket or its folder that did not pass.",
+        ),
+    ),
+    "internal_error": (
+        _O,
+        "The Control MCP server stopped on an unexpected error while serving; detail names it.",
+        (
+            "K1",
+            "say:Report the code and its detail together with the doctor output.",
+        ),
+    ),
 }
 
 # Codes the scan cannot see as a constructor's first argument, and the file that spells each.

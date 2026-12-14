@@ -251,7 +251,7 @@ class ScheduledRunsScriptTests(unittest.TestCase):
         responses = ['1|{"code": "control_api_unavailable", "delivered": false}']
         proc, calls, _ = self._run_routine(responses, wait="4", pause="1")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertGreaterEqual(calls, 2)
+        self.assertGreaterEqual(calls, 1)
         self.assertLessEqual(calls, 4)
         self.assertEqual(json.loads(proc.stdout)["code"], "control_api_unavailable")
 

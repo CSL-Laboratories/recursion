@@ -57,7 +57,7 @@ def manifest_for(source, developer_key, *, plugin_id='fixture.operator', permiss
 def write_plugin(directory, source=OPERATOR_SOURCE, *, key=None, manifest=None, signature='from key', **manifest_fields):
     """Write ``manifest.json``, ``plugin.py`` and (when signed) ``manifest.sig``. Returns the manifest bytes."""
     directory = Path(directory)
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _owner_only_folders(directory)
     os.chmod(directory, 0o700)
     if manifest is None:
         manifest = manifest_for(source, key.public if key is not None else FAKE_DEVELOPER_KEY, **manifest_fields)
@@ -126,7 +126,7 @@ def ensure_revocation_store(state_dir):
                 return None
     except OSError:
         return None
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    _owner_only_folders(directory)
     os.chmod(directory, 0o700)
     create_revocation_store(str(path))
     return str(path)

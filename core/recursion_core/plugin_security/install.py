@@ -1394,7 +1394,7 @@ def _first_install(config: Path, store: Path) -> bool:
     """True only when this profile has never had a store, a generation, or an install record."""
     if _lexists(store):
         return False
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         if _lexists(Path(str(store) + suffix)):
             return False
     if _lexists(config / "plugin-generations"):
@@ -1413,7 +1413,7 @@ def _blocked_store_state(config: Path, store: Path) -> str:
         names.append("install.json")
     if _lexists(store):
         names.append("revoked.sqlite3")
-    for suffix in ("-wal", "-shm"):
+    for suffix in ("-wal", "-shm", "-journal"):
         if _lexists(Path(str(store) + suffix)):
             names.append("revoked.sqlite3" + suffix)
     if not names:

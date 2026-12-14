@@ -845,6 +845,24 @@ class InstallCommandTests(ProfileCase):
         self.assertFalse(self._store_path().exists())
         self.assertFalse((self.config / "plugin-generations").exists())
 
+    def test_a_leftover_rollback_journal_and_no_store_is_refused(self):
+        self.write_registry()
+        self.state.mkdir(mode=0o700)
+        os.chmod(self.state, 0o700)
+        directory = self.state / "plugin-security"
+        directory.mkdir(mode=0o700)
+        os.chmod(directory, 0o700)
+        journal = Path(str(self._store_path()) + "-journal")
+        journal.write_bytes(b"")
+        os.chmod(journal, 0o600)
+        from recursion_core.plugin_security.install import InstallRefused
+        with self.assertRaises(InstallRefused) as caught:
+            self.install()
+        self.assertEqual(caught.exception.code, "revocation_store_missing")
+        self.assertIn("revoked.sqlite3-journal", caught.exception.detail)
+        self.assertFalse(self._store_path().exists())
+        self.assertFalse((self.config / "plugin-generations").exists())
+
     def test_a_group_writable_store_folder_on_a_fresh_profile_is_not_written(self):
         self.write_registry()
         self.state.mkdir(parents=True, mode=0o700)

@@ -232,6 +232,8 @@ def _header_application_id(path: str):
 
 
 def _take_lock(path: str) -> int:
+    if fcntl is None and msvcrt is None:
+        raise TurnLogRefusal('file_lock_unsupported')
     flags = os.O_RDWR | os.O_CREAT | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_NOINHERIT', 0)
     fd = os.open(path, flags, 0o600)
     try:
@@ -251,7 +253,7 @@ def _take_lock(path: str) -> int:
 
 def _drop_lock(fd: int) -> None:
     try:
-        if fcntl is None:
+        if fcntl is None and msvcrt is not None:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     finally:

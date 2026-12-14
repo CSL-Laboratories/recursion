@@ -89,6 +89,7 @@ def _run_child(path: str, point: str):
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=BOUND_S, check=False)
 
 
+@unittest.skipIf(T.fcntl is None and T.msvcrt is None, 'needs POSIX fcntl or Windows msvcrt file locking')
 class TurnLogFaultTests(unittest.TestCase):
     def test_payload_detached_before_queue_and_after_return(self) -> None:
         log, _tmp = S.open_log(self, k=2)

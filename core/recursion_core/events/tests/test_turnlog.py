@@ -52,6 +52,16 @@ def ratio_workload(log, baseline_path: str, turns: int = 256) -> tuple:
     return sizes[0], sizes[1]
 
 
+class TurnLogLockGuardTests(unittest.TestCase):
+    def test_take_lock_refuses_when_no_platform_lock_module(self) -> None:
+        from unittest import mock
+        with mock.patch.object(T, 'fcntl', None), mock.patch.object(T, 'msvcrt', None):
+            with self.assertRaises(T.TurnLogRefusal) as caught:
+                T._take_lock('unused.lock')
+        self.assertEqual(caught.exception.reason, 'file_lock_unsupported')
+
+
+@unittest.skipIf(T.fcntl is None and T.msvcrt is None, 'needs POSIX fcntl or Windows msvcrt file locking')
 class TurnLogTests(unittest.TestCase):
     def test_turnlog_write_ratio(self) -> None:
         log, tmp = S.open_log(self)

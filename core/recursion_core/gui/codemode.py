@@ -196,15 +196,18 @@ def lint(source) -> ast.Module:
             if any(isinstance(a, ast.Starred) for a in node.args) or any(
                     k.arg is None or not isinstance(k.value, ast.Constant) for k in node.keywords):
                 raise _Refusal("LINT_CALL_ARGS")
-    def check_loops(node, depth=0):
-        if isinstance(node, (ast.Break, ast.Continue)) and not depth:
+    stack = [(tree, 0, 0)]
+    while stack:
+        node, loop_depth, ast_depth = stack.pop()
+        if ast_depth > 64:
+            raise _Refusal("LINT_DEPTH")
+        if isinstance(node, (ast.Break, ast.Continue)) and not loop_depth:
             raise _Refusal("LINT_SYNTAX")
         for field, value in ast.iter_fields(node):
-            nested = depth + int(isinstance(node, (ast.For, ast.While)) and field == "body")
+            nested = loop_depth + int(isinstance(node, (ast.For, ast.While)) and field == "body")
             for child in value if isinstance(value, list) else [value]:
                 if isinstance(child, ast.AST):
-                    check_loops(child, nested)
-    check_loops(tree)
+                    stack.append((child, nested, ast_depth + 1))
     return tree
 
 
@@ -251,11 +254,13 @@ class _Instrument(ast.NodeTransformer):
 
 def _compile(source):
     tree = lint(source)
-    tree = ast.fix_missing_locations(_Instrument().visit(tree))
     try:
+        tree = ast.fix_missing_locations(_Instrument().visit(tree))
         return compile(tree, "<cell>", "exec")
     except SyntaxError:
         raise _Refusal("LINT_SYNTAX") from None
+    except (RecursionError, MemoryError):
+        raise _Refusal("LINT_DEPTH") from None
 
 
 def _arith_guard(limit):

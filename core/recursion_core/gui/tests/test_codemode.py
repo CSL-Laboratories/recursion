@@ -469,6 +469,17 @@ class InvariantTests(unittest.TestCase):
         self.assertEqual(polyglot_abi.RESERVED_SPACE, "host")
         self.assertLessEqual(set(codemode.KIT_ARCHETYPES.values()), set(ir.ARCHETYPES))
 
+    def test_cell_deep_ast_refused_in_process_and_worker(self):
+        deep = "result = " + "-" * 500 + "1"
+        out = cell(deep)
+        self.assertEqual(out.refused, "LINT_DEPTH")
+        with CodeModeWorker() as worker:
+            bad = worker.run(deep, {}, grant=HostGrant())
+            self.assertEqual(bad.refused, "LINT_DEPTH")
+            ok = worker.run("result = 7", {}, grant=HostGrant())
+            self.assertIsNone(ok.refused)
+            self.assertEqual(json.loads(ok.payload.decode("ascii")), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

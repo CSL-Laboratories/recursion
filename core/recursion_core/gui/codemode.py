@@ -145,6 +145,82 @@ def _check_json(value, depth, code):
         raise _Refusal(code)
 
 
+def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESULT_BYTES",
+                    deadline_check=None) -> bytes:
+    """Incrementally validate and serialize canonical ASCII JSON, refusing over ``max_bytes`` early."""
+    chunks: list[bytes] = []
+    total = 0
+    nodes = 0
+
+    def emit(piece: bytes) -> None:
+        nonlocal total
+        total += len(piece)
+        if total > max_bytes:
+            raise _Refusal(limit_code)
+        chunks.append(piece)
+
+    def walk(item, depth: int) -> None:
+        nonlocal nodes
+        if depth > MAX_JSON_DEPTH:
+            raise _Refusal(code)
+        nodes += 1
+        if deadline_check is not None and (nodes & 63) == 0:
+            deadline_check()
+        t = type(item)
+        if t is dict:
+            n = len(item)
+            if n and total + 6 * n + 1 > max_bytes:
+                raise _Refusal(limit_code)
+            keys = list(item.keys())
+            if not all(type(k) is str for k in keys):
+                raise _Refusal(code)
+            keys.sort()
+            emit(b"{")
+            for idx, k in enumerate(keys):
+                if idx:
+                    emit(b",")
+                if len(k) + 2 > max_bytes - total:
+                    raise _Refusal(limit_code)
+                emit(json.dumps(k, ensure_ascii=True).encode("ascii"))
+                emit(b":")
+                walk(item[k], depth + 1)
+            emit(b"}")
+        elif t is list or t is tuple:
+            n = len(item)
+            if n and total + 2 * n + 1 > max_bytes:
+                raise _Refusal(limit_code)
+            emit(b"[")
+            for idx, elem in enumerate(item):
+                if idx:
+                    emit(b",")
+                walk(elem, depth + 1)
+            emit(b"]")
+        elif t is str:
+            if len(item) + 2 > max_bytes - total:
+                raise _Refusal(limit_code)
+            emit(json.dumps(item, ensure_ascii=True).encode("ascii"))
+        elif t is bool:
+            emit(b"true" if item else b"false")
+        elif item is None:
+            emit(b"null")
+        elif t is int:
+            if item.bit_length() > MAX_INT_BITS:
+                raise _Refusal(code)
+            emit(str(item).encode("ascii"))
+        elif t is float:
+            if not math.isfinite(item):
+                raise _Refusal(code)
+            emit(json.dumps(item, ensure_ascii=True, allow_nan=False).encode("ascii"))
+        else:
+            raise _Refusal(code)
+
+    try:
+        walk(value, 0)
+    except RecursionError:
+        raise _Refusal(code) from None
+    return b"".join(chunks)
+
+
 def canonical_json(value, code="NOT_JSON") -> bytes:
     """Sorted-key, compact, ASCII JSON of exact JSON types; refuses anything else with ``code``."""
     _check_json(value, 0, code)
@@ -339,9 +415,9 @@ class SpanStore:
         self._size = 0
         self._lock = threading.Lock()
 
-    def put(self, digest: str, raw: bytes) -> None:
-        if len(raw) > self._max_bytes:
-            return
+    def put(self, digest: str, raw: bytes) -> bool:
+        if len(raw) > self._max_bytes or self._max_entries <= 0:
+            return False
         with self._lock:
             old = self._items.pop(digest, None)
             if old is not None:
@@ -351,6 +427,7 @@ class SpanStore:
             while len(self._items) > self._max_entries or self._size > self._max_bytes:
                 _, dropped = self._items.popitem(last=False)
                 self._size -= len(dropped)
+            return digest in self._items
 
     def get(self, digest: str) -> bytes | None:
         with self._lock:
@@ -377,7 +454,8 @@ def read_span(receipt: dict, index: int = 0, *, store: SpanStore | None = None) 
 def _elide(raw: bytes, cap: int, store: SpanStore):
     """A summary of ``raw`` in at most ``cap`` bytes, and its span."""
     digest = hashlib.sha256(raw).hexdigest()
-    store.put(digest, raw)
+    if not store.put(digest, raw):
+        raise _Refusal("RESULT_BYTES")
     span = {"start": 0, "end": len(raw), "sha256": digest}
 
     def summary(head):
@@ -593,9 +671,13 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
             raise _Refusal("CELL_ERROR") from None
         if clock() - state.start > budget.deadline_s:
             raise _Refusal("DEADLINE_EXCEEDED")
-        raw = canonical_json(g.get("result"), "RESULT_NOT_JSON")
-        if len(raw) > budget.max_result_bytes:
-            raise _Refusal("RESULT_BYTES")
+
+        def _check_deadline():
+            if clock() - state.start > budget.deadline_s:
+                raise _Refusal("DEADLINE_EXCEEDED")
+
+        raw = _encode_bounded(g.get("result"), "RESULT_NOT_JSON", max_bytes=budget.max_result_bytes,
+                              deadline_check=_check_deadline)
         if len(raw) > budget.max_payload_bytes:
             payload, span = _elide(raw, budget.max_payload_bytes, store)
             receipt["elision_spans"].append(span)

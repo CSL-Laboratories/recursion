@@ -337,6 +337,40 @@ class ReviewRegressionTests(unittest.TestCase):
                 self.assertEqual([c["tool"] for c in outcome.receipt["calls"]], ["ok"])
                 self.assertGreater(outcome.receipt["tool_bytes"], 0)
 
+    def test_elision_refused_when_span_store_cannot_retain(self):
+        small_store = SpanStore(max_entries=4, max_bytes=600)
+        outcome = cell("result = 'x' * 700", spans=small_store)
+        self.assertEqual(outcome.refused, "RESULT_BYTES")
+        self.assertEqual((outcome.payload, outcome.widget, outcome.receipt["elision_spans"]), (b"", None, []))
+        zero_entries = SpanStore(max_entries=0, max_bytes=64 << 20)
+        outcome2 = cell("result = 'x' * 700", spans=zero_entries)
+        self.assertEqual(outcome2.refused, "RESULT_BYTES")
+        self.assertEqual(outcome2.receipt["elision_spans"], [])
+
+    def test_bounded_result_encoding_refuses_aliased_dag_early(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            outcome = cell("row = [0] * 1024\nresult = [row] * 1024",
+                           budget=CellBudget(max_result_bytes=1024, deadline_s=5.0))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(outcome.refused, "RESULT_BYTES")
+        self.assertEqual(outcome.payload, b"")
+        self.assertLess(peak, 512 * 1024)
+        # Deadline is also checked during incremental encoding of large valid structures.
+        now = [0.0]
+
+        def slow_clock():
+            now[0] += 0.0002
+            return now[0]
+
+        timed = cell("result = [1] * 200", budget=CellBudget(max_result_bytes=10000, deadline_s=0.0005),
+                     clock=slow_clock)
+        self.assertEqual(timed.refused, "DEADLINE_EXCEEDED")
+        self.assertEqual(timed.payload, b"")
+
     def test_range_budget_boundary_and_overflow(self):
         budget = CellBudget(max_steps=10)
         for expression in ("range(12)", "range(10000000)", "range(10 ** 100)", "range(24, 0, -2)"):

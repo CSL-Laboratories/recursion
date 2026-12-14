@@ -185,6 +185,11 @@ def host_env(environ, venv_bin):
     return env
 
 
+def runtime_dir(environ):
+    """Match LinuxHooks' unset/empty fallback; Windows has no user-id API."""
+    return Path(environ.get("XDG_RUNTIME_DIR") or f"/run/user/{getattr(os, 'getuid', lambda: 0)()}")
+
+
 def free_port():
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -469,7 +474,7 @@ class CleanroomHarness(e2e.Harness):
 
     @property
     def runtime(self):
-        return Path(self.env["XDG_RUNTIME_DIR"])
+        return runtime_dir(self.env)
 
     @property
     def sock_path(self):
@@ -541,10 +546,8 @@ class CleanroomHarness(e2e.Harness):
         if self.lane == "disposable_host" and self.env:
             mine.add(os.path.normpath(str(self.config_dir)))
             mine.add(os.path.normpath(str(self.state_dir)))
-            runtime = self.env.get("XDG_RUNTIME_DIR") or (f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else "")
-            if runtime:
-                mine.add(os.path.normpath(os.path.join(runtime, "recursion")))
-                mine.add(os.path.normpath(os.path.join(runtime, "recursion-daemon.lock")))
+            mine.add(os.path.normpath(str(self.runtime / "recursion")))
+            mine.add(os.path.normpath(str(self.runtime / "recursion-daemon.lock")))
         return mine
 
     def _outside_now(self):
@@ -1722,7 +1725,7 @@ def refuse(code, detail):
 
 def blank_home_problems(environ):
     home = Path(os.path.expanduser("~"))
-    runtime = environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}" if hasattr(os, "getuid") else "")
+    runtime = runtime_dir(environ)
     names = [home / ".config" / "recursion", home / ".local" / "state" / "recursion",
              Path(runtime) / "recursion", home / ".config" / "systemd" / "user" / "recursion-daemon.service"]
     return [str(p) for p in names if os.path.lexists(p)]

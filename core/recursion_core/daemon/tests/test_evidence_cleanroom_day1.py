@@ -1405,5 +1405,41 @@ class DaemonRestartNetTraceTests(unittest.TestCase):
                     self.assertEqual(files[os.path.basename(path)], self.LOOPBACK)
 
 
+class HostRuntimeDirectoryTests(unittest.TestCase):
+    def _check_runtime(self, runtime_env, expected):
+        hooks = _load("cleanroom_hostos_under_test", REPO / "core" / "recursion_core" / "hostos" / "__init__.py")
+        with tempfile.TemporaryDirectory() as top:
+            harness = RunnerContractTests._harness(top, "disposable_host")
+            self.addCleanup(shutil.rmtree, harness.root, ignore_errors=True)
+            harness.env = M.host_env({"HOME": top, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/test/bus",
+                                      **runtime_env}, "/test/bin")
+            with mock.patch.object(M.os, "getuid", return_value=1234, create=True):
+                self.assertEqual(harness.runtime, expected)
+                self.assertEqual(harness.runtime, Path(hooks.LinuxHooks().runtime_dir(harness.env)))
+                self.assertEqual(harness.sock_path, expected / "recursion" / "control.sock")
+                self.assertIn(os.path.normpath(str(expected / "recursion")), harness._allowed_outside())
+                self.assertIn(os.path.normpath(str(expected / "recursion-daemon.lock")),
+                              harness._allowed_outside())
+                with mock.patch.object(M.os.path, "lexists", return_value=False) as exists:
+                    self.assertEqual(M.blank_home_problems(harness.env), [])
+                self.assertIn(mock.call(expected / "recursion"), exists.call_args_list)
+
+    def test_host_runtime_unset_uses_linux_fallback(self):
+        self._check_runtime({}, Path("/run/user/1234"))
+
+    def test_host_runtime_empty_uses_linux_fallback(self):
+        self._check_runtime({"XDG_RUNTIME_DIR": ""}, Path("/run/user/1234"))
+
+    def test_host_runtime_explicit_path_is_preserved(self):
+        self._check_runtime({"XDG_RUNTIME_DIR": "/custom/runtime"}, Path("/custom/runtime"))
+
+    def test_runtime_without_posix_user_id_apis_is_safe(self):
+        with mock.patch.object(M, "os", SimpleNamespace()):
+            for env in ({}, {"XDG_RUNTIME_DIR": ""}):
+                with self.subTest(env=env):
+                    self.assertEqual(M.runtime_dir(env), Path("/run/user/0"))
+            self.assertEqual(M.runtime_dir({"XDG_RUNTIME_DIR": "/custom/runtime"}), Path("/custom/runtime"))
+
+
 if __name__ == "__main__":
     unittest.main()

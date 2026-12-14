@@ -54,6 +54,7 @@ MAX_JSON_DEPTH = 32
 MAX_STEPS = 100_000_000
 MAX_SHIFT = 65536
 MAX_INT_BITS = 1 << 20
+MAX_KEY_NODES = 4096
 RECEIPT_KEYS = ("schema", "day", "input_sha256", "calls", "tool_bytes", "context_bytes", "steps",
                 "refusal_codes", "context_sha256", "elision_spans")
 
@@ -360,6 +361,23 @@ class _Instrument(ast.NodeTransformer):
                 parts.append(ast.Call(ast.Name("_cmp", ast.Load()), [ast.Constant(op), left, right], []))
         return ast.BoolOp(ast.And(), parts)
 
+    def visit_Set(self, node):
+        self.generic_visit(node)
+        return ast.Call(ast.Name("_set", ast.Load()), [ast.Tuple(node.elts, ast.Load())], [])
+
+    def visit_Dict(self, node):
+        self.generic_visit(node)
+        entries = [ast.Tuple([v], ast.Load()) if k is None else ast.Tuple([k, v], ast.Load())
+                   for k, v in zip(node.keys, node.values)]
+        return ast.Call(ast.Name("_dict", ast.Load()), [ast.Tuple(entries, ast.Load())], [])
+
+    def visit_Subscript(self, node):
+        self.generic_visit(node)
+        if isinstance(node.slice, ast.Slice):
+            return node
+        node.slice = ast.Call(ast.Name("_key", ast.Load()), [node.slice], [])
+        return node
+
 
 def _compile(source):
     tree = lint(source)
@@ -650,6 +668,10 @@ class _Cell:
                 return str
             if tp == self.bounded_range:
                 return range
+            if tp == self.bounded_set:
+                return set
+            if tp == self.bounded_dict:
+                return dict
             if type(tp) is tuple:
                 return tuple(unwrap(x) for x in tp)
             return tp
@@ -771,6 +793,114 @@ class _Cell:
                     raise _Refusal("RESULT_BYTES")
         scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
         return [r for _, r in scored[:k]]
+
+    def _bound_hashable(self, obj):
+        t0 = type(obj)
+        if obj is None or t0 in (bool, int, float, str):
+            return obj
+        cap = min(self.budget.max_result_bytes, MAX_KEY_NODES)
+        nodes = 0
+        stack = [(obj, 0)]
+        while stack:
+            item, depth = stack.pop()
+            if depth > MAX_JSON_DEPTH:
+                raise _Refusal("ARITH_LIMIT")
+            nodes += 1
+            if nodes > cap:
+                raise _Refusal("ARITH_LIMIT")
+            if (nodes & 63) == 0:
+                self._check_deadline()
+            t = type(item)
+            if t is tuple:
+                if nodes + len(item) > cap:
+                    raise _Refusal("ARITH_LIMIT")
+                for elem in item:
+                    stack.append((elem, depth + 1))
+            elif t in (list, dict, set):
+                raise _Refusal("CELL_ERROR")
+        self._check_deadline()
+        return obj
+
+    def bounded_key(self, key):
+        return self._bound_hashable(key)
+
+    def bounded_set_literal(self, elts):
+        limit = self.budget.max_result_bytes
+        out = set()
+        for idx, elem in enumerate(elts):
+            if (idx & 63) == 0:
+                self._check_deadline()
+            self._bound_hashable(elem)
+            out.add(elem)
+            if len(out) > limit:
+                raise _Refusal("ARITH_LIMIT")
+        return out
+
+    def bounded_set(self, iterable=()):
+        return self.bounded_set_literal(iterable)
+
+    def bounded_dict_literal(self, entries):
+        limit = self.budget.max_result_bytes
+        out = {}
+        count = 0
+        for entry in entries:
+            count += 1
+            if (count & 63) == 0:
+                self._check_deadline()
+            if len(entry) == 1:
+                mapping = entry[0]
+                if not isinstance(mapping, Mapping):
+                    raise _Refusal("CELL_ERROR")
+                for k, v in mapping.items():
+                    count += 1
+                    if (count & 63) == 0:
+                        self._check_deadline()
+                    self._bound_hashable(k)
+                    out[k] = v
+                    if len(out) > limit:
+                        raise _Refusal("ARITH_LIMIT")
+            else:
+                k, v = entry
+                self._bound_hashable(k)
+                out[k] = v
+                if len(out) > limit:
+                    raise _Refusal("ARITH_LIMIT")
+        return out
+
+    def bounded_dict(self, *args, **kwargs):
+        if len(args) > 1:
+            raise _Refusal("CELL_ERROR")
+        limit = self.budget.max_result_bytes
+        out = {}
+        count = 0
+        if args:
+            src = args[0]
+            if isinstance(src, Mapping):
+                for k, v in src.items():
+                    count += 1
+                    if (count & 63) == 0:
+                        self._check_deadline()
+                    self._bound_hashable(k)
+                    out[k] = v
+                    if len(out) > limit:
+                        raise _Refusal("ARITH_LIMIT")
+            else:
+                for item in src:
+                    count += 1
+                    if (count & 63) == 0:
+                        self._check_deadline()
+                    pair = tuple(item)
+                    if len(pair) != 2:
+                        raise _Refusal("CELL_ERROR")
+                    self._bound_hashable(pair[0])
+                    out[pair[0]] = pair[1]
+                    if len(out) > limit:
+                        raise _Refusal("ARITH_LIMIT")
+        for k, v in kwargs.items():
+            out[k] = v
+            if len(out) > limit:
+                raise _Refusal("ARITH_LIMIT")
+        return out
 
     def _bound_container(self, obj, limit=None):
         t0 = type(obj)
@@ -998,9 +1128,11 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
             "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
                              "range": state.bounded_range, "str": state.bounded_str,
                              "isinstance": state.bounded_isinstance, "sum": state.bounded_sum,
-                             "sorted": state.bounded_sorted, "min": state.bounded_min, "max": state.bounded_max},
+                             "sorted": state.bounded_sorted, "min": state.bounded_min, "max": state.bounded_max,
+                             "set": state.bounded_set, "dict": state.bounded_dict},
             "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
-            "_cmp": state.bounded_compare,
+            "_cmp": state.bounded_compare, "_set": state.bounded_set_literal, "_dict": state.bounded_dict_literal,
+            "_key": state.bounded_key,
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
             "emit_widget": state.emit_widget, "filter_substr": state.bounded_filter_substr,
             "project_fields": state.bounded_project_fields, "group_by": state.bounded_group_by,

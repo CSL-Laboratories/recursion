@@ -17,11 +17,13 @@ import threading
 import traceback
 
 from recursion_core.events.db import EventStore
+from recursion_core.events.tests import sqlite_wal_stub
 
 LOG = 'run:w4c2-crash'
 
 
 def main(argv: list[str]) -> int:
+    sqlite_wal_stub.setUpModule()
     path, threads, stop_after, seed = argv[0], int(argv[1]), int(argv[2]), int(argv[3])
     store = EventStore(path)
     printed, lock = [0], threading.Lock()

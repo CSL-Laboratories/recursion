@@ -174,6 +174,26 @@ class EachStoreRefusesAndMakesNothing(unittest.TestCase):
             store = D.FakeStore()
         store.close()
 
+    def test_the_fake_store_for_tests_reads_on_affected_sqlite(self) -> None:
+        with stub(AFFECTED):
+            store = D.FakeStore()
+            try:
+                self.assertEqual([], store.read("SELECT * FROM event_log"))
+            finally:
+                store.close()
+
+    @unittest.skipIf(D.fcntl is None, "EventStore refuses unsupported_platform first where there is no fcntl")
+    def test_the_event_store_reader_refuses_affected_sqlite(self) -> None:
+        path = os.path.join(self.folder, "events.sqlite3")
+        with stub(REPAIRED):
+            store = D.EventStore(path)
+        try:
+            with stub(AFFECTED), self.assertRaises(D.StoreError) as caught:
+                store.read("SELECT * FROM event_log")
+            self.assertEqual(D.SQLITE_WAL_BUG, str(caught.exception))
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

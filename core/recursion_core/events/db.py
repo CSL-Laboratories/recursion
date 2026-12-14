@@ -700,6 +700,7 @@ class EventStore:
 
     _SYNCHRONOUS = 'FULL'
     _SYNCHRONOUS_LEVEL = 2
+    _CHECK_SQLITE_WAL_BUG = True
 
     def __init__(self, path, *, clock: Callable[[], float] | None = None) -> None:
         if fcntl is None:
@@ -1269,7 +1270,8 @@ class EventStore:
                 raise StoreError('store_failed')
 
     def _reader_connect(self):
-        _refuse_sqlite_wal_bug()
+        if self._CHECK_SQLITE_WAL_BUG:
+            _refuse_sqlite_wal_bug()
         conn = sqlite3.connect(_reader_uri(self._reader_path), uri=True, isolation_level=None, check_same_thread=False,
                                timeout=_READ_TIMEOUT_S)
         try:
@@ -1561,6 +1563,7 @@ class FakeStore(EventStore):
 
     _SYNCHRONOUS = 'OFF'
     _SYNCHRONOUS_LEVEL = 0
+    _CHECK_SQLITE_WAL_BUG = False
 
     def __init__(self, log: list | None = None, *, clock: Callable[[], float] | None = None) -> None:
         folder = tempfile.mkdtemp(prefix='events-fake-store-')

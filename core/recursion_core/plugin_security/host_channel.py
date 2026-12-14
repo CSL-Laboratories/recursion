@@ -137,7 +137,7 @@ from .protocol import HOST
 __all__ = [
     "CALL_NAMES", "CHANNEL", "INVENTORY", "MAX_FRAME_BYTES", "MAX_LOAD_FRAME_BYTES", "MESSAGE_TYPES",
     "RESERVED_CALL_NAMES", "RESERVED_DAEMON_CALL_NAMES", "RESERVED_EVENT_TYPES", "RESERVED_MESSAGE_TYPES", "RESERVED_RUN_ORIGINS", "RESERVED_TEXT", "REFUSAL_CODES",
-    "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_message", "decode", "encode",
+    "ChannelReentered", "ChannelRefusal", "DaemonEnd", "HostEnd", "answer_call", "check_call", "check_message", "decode", "encode",
     "frame_limit", "refusal",
 ]
 
@@ -156,6 +156,10 @@ MESSAGE_TYPES: dict[str, tuple[frozenset, frozenset]] = {
 }
 # (message type, sender) -> fields that sender may add. host.v1.json x-message-types.optional_from.
 OPTIONAL_MESSAGE_FIELDS = {("hello", "daemon"): frozenset({"gil_check"}), ("hello", "host"): frozenset({"wall"})}
+# The fields a daemon may add to a load (host.v1.json x-message-types.load.optional_from), kept apart from the hello
+# table above: a load with an id is answered with one result or one refusal that carries that id, and a load without
+# one is answered as at draft 10.
+LOAD_OPTIONAL_FIELDS = frozenset({"id"})
 
 # The ONE append-only list of call names, each with the arguments it takes, in order. host.v1.json
 # x-call-names. A later surface kind is a new name here, never a new message type.
@@ -193,7 +197,11 @@ INVENTORY: dict[str, tuple[str, str | None]] = {
 }
 REFUSAL_CODES = ("message_invalid", "message_unknown", "message_reserved", "message_wrong_side", "caller_forged",
                  "call_unknown", "call_reserved", "call_args_invalid", "call_not_offered", "call_failed",
-                 "host_gil_enabled", "host_start_refused", "plugin_wall_unproven", "load_too_large")
+                 "host_gil_enabled", "host_start_refused", "plugin_wall_unproven", "core_unavailable",
+                 "load_too_large")
+# The detail of a core_unavailable refusal: the daemon has no core boundary, so no core request reaches a core.
+CORE_UNAVAILABLE_DETAIL = ("this daemon has no core boundary (its breaker store could not be opened), so no core "
+                           "request of a plugin reaches a core")
 # The detail of a host_gil_enabled refusal: whether the load or call it answers ran in this host (host.v1.json
 # x-refusal-codes). "ran": it ran and the GIL was read as enabled after it, so its effects are not known to the host and
 # its result is withheld; the daemon never sends such work again by itself. "not_run": that load or call was refused
@@ -382,6 +390,8 @@ def _check_fields(kind: str, message: dict) -> None:
         if "wall" in message and type(message["wall"]) is not dict:
             raise bad("wall")
     elif kind == "load":
+        if "id" in message and not _is_id(message["id"]):
+            raise bad("id")
         plugin_id = message["plugin_id"]
         if type(plugin_id) is not str or not _PLUGIN_ID.fullmatch(plugin_id) or plugin_id == HOST:
             raise bad("plugin_id")
@@ -466,6 +476,8 @@ def check_message(message: object, *, receiver: str) -> dict:
     if kind == "core" and set(message) & _CALLER_FIELDS:
         raise ChannelRefusal("caller_forged", "the caller is set from the channel, never from a message")
     optional = OPTIONAL_MESSAGE_FIELDS.get((kind, sender), frozenset())
+    if kind == "load":  # only the daemon sends a load: the wrong side is refused above
+        optional = optional | LOAD_OPTIONAL_FIELDS
     if not fields <= message.keys() <= (fields | optional):
         detail = f"{kind}: fields must be {', '.join(sorted(fields))}"
         if optional:
@@ -643,6 +655,69 @@ def _plain_copy(value: object) -> tuple[str | None, object]:
             parent[1].append(frame[1])
 
 
+_EXACT_DEPTH = 256  # the nesting _exact_copy takes; a deeper value is left to _plain_copy, which keeps its own stack
+
+
+class _NotExact(Exception):
+    """``_exact_copy`` met a value it does not copy itself; ``_plain_copy`` copies the whole value instead."""
+
+
+_EXACT_IN_PROGRESS = object()
+
+
+def _exact_copy(value: object, depth: int = 0, seen: dict[int, object] | None = None,
+                keep: list[object] | None = None) -> object:
+    """The copy ``_plain_copy`` makes, for a value built only of exact ``dict`` (every key an exact ``str``),
+    ``list``, ``tuple``, ``str``, ``int``, ``float``, ``bool`` and ``None``, nested at most ``_EXACT_DEPTH`` deep.
+    Anything else raises ``_NotExact`` before any code of it runs: a subclass, another key or type, a cycle, or
+    deeper nesting. Types are compared by identity only, so no code of a class or of its metaclass runs. Shared
+    containers are memoized by identity (matching ``_plain_copy``) while kept alive for the call, so a shared DAG
+    copies each distinct container once instead of expanding exponentially."""
+    kind = type(value)
+    if kind is dict:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
+        copy = {}
+        for key, item in dict.items(value):
+            if type(key) is not str:
+                raise _NotExact
+            held = type(item)
+            copy[key] = (item if held is str or held is int or held is float or held is bool or item is None
+                         else _exact_copy(item, depth + 1, seen, keep))
+        seen[vid] = copy
+        return copy
+    if kind is list or kind is tuple:
+        if depth >= _EXACT_DEPTH:
+            raise _NotExact
+        vid = id(value)
+        if seen is None:
+            seen, keep = {}, []
+        elif vid in seen:
+            cached = seen[vid]
+            if cached is _EXACT_IN_PROGRESS:
+                raise _NotExact
+            return cached
+        keep.append(value)
+        seen[vid] = _EXACT_IN_PROGRESS
+        copy = [item if (held := type(item)) is str or held is int or held is float or held is bool or item is None
+                else _exact_copy(item, depth + 1, seen, keep) for item in value]
+        seen[vid] = copy
+        return copy
+    if kind is str or kind is int or kind is float or kind is bool or value is None:
+        return value
+    raise _NotExact
+
+
 def _encoder_fault(exc: BaseException) -> str | None:
     """The name of what the JSON writer itself could not write in a plain copy (``_plain_copy``), read from its
     own exception by its exact type and its own words (its arguments, never its ``str``), or None. No code of the
@@ -668,7 +743,10 @@ def _as_json(value: object) -> tuple[str | None, bytes]:
     exception the value's own code raises while it is copied (a ``dict`` subclass's ``items``, or the iteration
     of what it returns), a ``TypeError`` or a ``ValueError`` too, passes to the caller: ``answer_call`` runs this
     inside its guard and names it by its type; ``_frame_of`` lets it pass on, and nothing of the end is kept."""
-    problem, plain = _plain_copy(value)
+    try:  # the exact-type copy first; on anything it does not copy itself, the full copy from the top
+        problem, plain = None, _exact_copy(value)
+    except (_NotExact, RecursionError):
+        problem, plain = _plain_copy(value)
     if problem is not None:
         return problem, b""
     try:
@@ -712,12 +790,41 @@ def _unsendable(kind: str, problem: str) -> str:
 
 def _envelope(kind: str, field: str, id_: int, empty: object) -> int:
     """The bytes of one answer's frame body around its one variable field (written as ``encode_frame`` writes)."""
+    if type(id_) is int and 0 <= id_ <= MAX_ID and type(kind) is str and type(field) is str:
+        # Compact JSON with one decimal digit reserved for the id.
+        if kind == "result" and field == "value" and empty is None:
+            return len('{"type":"result","id":0,"value":null}') - 1 + len(str(id_))
+        if kind == "core" and field == "bytes_b64" and type(empty) is str and empty == "":
+            return len('{"type":"core","id":0,"bytes_b64":""}') - 1 + len(str(id_))
     return len(json.dumps({"type": kind, "id": id_, field: empty}, separators=(",", ":")).encode("utf-8"))
 
 
 def _too_large(what: str, size: int) -> str:
     return (f"{what} is {size} bytes as a frame; a frame holds at most {MAX_FRAME_BYTES} bytes (MAX_FRAME_BYTES), "
             "so it is too large to send and nothing of it was sent. Ask for less at a time")
+
+
+# The arguments whose type the channel itself knows: each is non-empty text. Every other argument is the plugin's own
+# JSON value, checked by whoever reads it (the operator command by daemon/plugins.py, against o7.operator.v0).
+_TEXT_ARGS = {"surface": ("kind", "name")}
+
+
+def check_call(message: dict) -> None:
+    """Refuse a ``call`` message whose name or arguments are not the channel's own, before any handler is looked
+    up or run: a reserved name (``call_reserved``), a name not on the list (``call_unknown``), arguments that are
+    not an object holding exactly the call's names, or an argument the channel types that is not non-empty text
+    (``call_args_invalid``). Raises ChannelRefusal; returns None when the call may go on. Both ends check with it:
+    the daemon before it sends (daemon/host_units.py) and the host before it answers (``answer_call``)."""
+    name, args = message["name"], message["args"]
+    if name in RESERVED_CALL_NAMES:
+        raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
+    if name not in CALL_NAMES:
+        raise ChannelRefusal("call_unknown", name)
+    if type(args) is not dict or set(args) != set(CALL_NAMES[name]):
+        raise ChannelRefusal("call_args_invalid", f"{name} takes: {', '.join(CALL_NAMES[name]) or 'nothing'}")
+    for arg in _TEXT_ARGS.get(name, ()):
+        if type(args[arg]) is not str or not args[arg]:
+            raise ChannelRefusal("call_args_invalid", f"{name}: {arg} is non-empty text")
 
 
 def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> dict:
@@ -743,12 +850,7 @@ def answer_call(message: dict, handlers: Mapping[str, Callable[..., Any]]) -> di
     """
     name, args = message["name"], message["args"]
     try:
-        if name in RESERVED_CALL_NAMES:
-            raise ChannelRefusal("call_reserved", f"{name}: {RESERVED_TEXT}")
-        if name not in CALL_NAMES:
-            raise ChannelRefusal("call_unknown", name)
-        if set(args) != set(CALL_NAMES[name]):
-            raise ChannelRefusal("call_args_invalid", f"{name} takes: {', '.join(CALL_NAMES[name]) or 'nothing'}")
+        check_call(message)
         handler = handlers.get(name)
         if not callable(handler):
             raise ChannelRefusal("call_not_offered", name)
@@ -911,6 +1013,9 @@ class DaemonEnd(_Order):
     end sends no call either, so every ``result`` is for an id it never called and is refused
     ``message_invalid``, as at a host. The channel's order (``bye``, a second ``hello``) and the one lock
     are as the module header says; the core request runs outside the lock.
+
+    ``core`` None is a daemon with no core boundary (no breaker store): every ``core`` message is then answered
+    ``core_unavailable`` with ``CORE_UNAVAILABLE_DETAIL``, and nothing reaches a core.
     """
 
     def __init__(self, plugin_id: str, core: Any) -> None:
@@ -918,13 +1023,18 @@ class DaemonEnd(_Order):
             raise ValueError("a plugin host's channel is opened for one plugin id, never for the host")
         super().__init__("daemon")
         self.plugin_id = plugin_id
-        self._core = core.client_for(plugin_id)
+        self._core = None if core is None else core.client_for(plugin_id)
 
-    def load(self, plugin_id: str, manifest: bytes, files: Mapping[str, bytes]) -> bytes:
+    def load(self, plugin_id: str, manifest: bytes, files: Mapping[str, bytes], *, id_: int | None = None) -> bytes:
         """The frame of one ``load`` for this channel's plugin; any other plugin id is refused (one channel
         per loaded plugin). The channel holds the package sizes itself: a manifest over ``MAX_MANIFEST_BYTES``
         or a file over ``MAX_ARTIFACT_BYTES`` is ``load_too_large`` before any frame is built, and so is a
-        package that does not fit one load frame. After a ``bye`` nothing is sent (``ValueError``)."""
+        package that does not fit one load frame. After a ``bye`` nothing is sent (``ValueError``).
+
+        ``id_``: the load's own id (host.v1.json draft 11), drawn by the caller from the ids of its calls on this
+        channel; the host answers such a load with one ``result`` or one ``refusal`` carrying it. None builds the
+        load of draft 10, byte for byte. An id that is not a whole number from 0 to ``MAX_ID`` is
+        ``message_invalid`` (``load: id``) and nothing is built."""
         if plugin_id != self.plugin_id:
             raise ValueError("one channel per loaded plugin: a load names the plugin the channel was opened for")
         inside = self._inside
@@ -945,6 +1055,8 @@ class DaemonEnd(_Order):
                 raise _file_too_large(path, len(data))
         message = {"type": "load", "plugin_id": plugin_id, "manifest_b64": base64.b64encode(manifest).decode("ascii"),
                    "files": {path: base64.b64encode(data).decode("ascii") for path, data in files.items()}}
+        if id_ is not None:
+            message["id"] = id_
         return encode(check_message(message, receiver="host"))
 
     def receive(self, message: object) -> dict | None:
@@ -963,6 +1075,8 @@ class DaemonEnd(_Order):
             return refusal(message, exc)
         if checked["type"] != "core":
             return None
+        if self._core is None:
+            return refusal(message, ChannelRefusal("core_unavailable", CORE_UNAVAILABLE_DETAIL))
         answer = base64.b64encode(self._core(base64.b64decode(checked["bytes_b64"], validate=True))).decode("ascii")
         size = _envelope("core", "bytes_b64", checked["id"], "") + len(answer)
         if size > MAX_FRAME_BYTES:

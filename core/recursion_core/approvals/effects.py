@@ -1,9 +1,9 @@
 """The one accessor of an approval's effect: what is approved, its digest and its lines, from one value.
 
-Lucas decided the form (A22, Nov 13, 2026, about 2:48 AM PST: "I agree with your recommendations, be sure
+The owner decided the form (A22, 2026-11-13: "I agree with your recommendations, be sure
 to mark the decisions for follow up research just in-case they need to be refactored in the future"): an
 engine-tool effect is canonicalised with RFC 8785 (``rfc8785/v1``), engine effects only; a plugin effect
-keeps ``csl-cj/v0``; the digest form is named in the record. Marked by him for follow-up research, so the
+keeps ``csl-cj/v0``; the digest form is named in the record. Marked for follow-up research, so the
 form is kept replaceable here, behind ``bind``: this module is the only code in the core that reads an
 effect to digest or draw it, and it produces the bytes, the digest and the rendered lines together from
 one private copy of the effect, so they cannot disagree.
@@ -28,8 +28,9 @@ The rules are the published ones (SPINE's #368: ``approval.v1``, ``conformance/r
   that needs more than 200 lines, or a call larger than 262,144 bytes, is refused and no approval is made of
   it.
 
-PROPOSED, not decided by Lucas (the brief's "what a prompt does when an input is too long to show"): such
-an effect is refused with a typed code and never truncated, which is what the published rules say too.
+PROPOSED, not decided by the owner (PROVISIONAL pending policy on "what a prompt does when an input is
+too long to show"; non-normative until ratified per AGENTS.md): such an effect is refused with a typed
+code and never truncated, which is what the published rules say too.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import copy
 import decimal
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 
 from recursion_core.approvals.record import effect_problem
@@ -52,9 +54,9 @@ __all__ = [
 
 MAX_INT = 2**53 - 1
 MAX_DEPTH = 64
-# PROVISIONAL (not decided by Lucas: the size limit of an effect, and what a prompt does when an input is
-# too long to show). Built as the brief proposes: past these limits the effect is refused with a typed
-# code (too_large, too_many_lines) and never truncated.
+# PROVISIONAL (recommended, not decided by the owner; pending policy per AGENTS.md on the size limit of
+# an effect and what a prompt does when an input is too long to show): past these limits the effect is
+# refused with a typed code (too_large, too_many_lines) and never truncated.
 CALL_MAX = 262144
 LINE_PIECE = 4000  # characters of text on one line; a continuation line adds its two spaces before them
 LINE_MAX = 4096
@@ -130,13 +132,16 @@ def read_json_strict(text: object):
     return value
 
 
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+
+
 def _check_value(value, depth: int) -> None:
     if depth > MAX_DEPTH:
         raise EffectRefused("too_deep")
     if value is None or type(value) is bool:
         return
     if type(value) is str:
-        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        if not value.isascii() and _SURROGATE.search(value):
             raise EffectRefused("lone_surrogate")
     elif type(value) is int:
         if not -MAX_INT <= value <= MAX_INT:
@@ -261,7 +266,38 @@ def _u_escape(point: int) -> str:
     return "\\u%04x" % point
 
 
+# Built once (as control/methods ``_TEXT``). Without ``display`` a str is CPython's text with ensure_ascii=False,
+# which writes exactly the escapes below; a lone surrogate stays raw there as it does here.
+_TEXT = json.JSONEncoder(ensure_ascii=False)
+
+
+def _ranges_class(ranges) -> str:
+    return "".join("\\U%08x" % first if first == last else "\\U%08x-\\U%08x" % (first, last) for first, last in ranges)
+
+
+# What ``display`` writes as an escape: the two printable short escapes, then every range of _NOT_SHOWN_RAW,
+# generated from the list so the two cannot drift. A control takes its short escape first, as below.
+_DISPLAY_ESCAPED = re.compile("[\\x22\\x5c" + _ranges_class(_NOT_SHOWN_RAW) + "]")
+
+
+def _display_escape(found) -> str:
+    point = ord(found.group())
+    short = _SHORT_ESCAPES.get(point)
+    return short if short is not None else _u_escape(point)
+
+
 def _string_text(text: str, display: bool) -> str:
+    if type(text) is not str:
+        return _string_text_by_character(text, display)
+    if not display:
+        return _TEXT.encode(text)
+    if _DISPLAY_ESCAPED.search(text) is None:
+        return '"' + text + '"'
+    return '"' + _DISPLAY_ESCAPED.sub(_display_escape, text) + '"'
+
+
+def _string_text_by_character(text: str, display: bool) -> str:
+    """A ``str`` subclass (a dict key may be one) is written as before, one character at a time."""
     out = ['"']
     for ch in text:
         point = ord(ch)

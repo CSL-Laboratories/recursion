@@ -20,7 +20,7 @@ import sysconfig
 import threading
 import time
 import urllib.parse
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from typing import Callable, Protocol
 
@@ -44,7 +44,7 @@ _SUPERVISED_SLICE = 'app.slice'
 # Any other error reading cgroup.procs or /proc/<pid>/stat is unknown, not death.
 # lost_reboot: the run belongs to an earlier boot (boot_id changed). Its processes
 # cannot exist in this kernel, but nothing saw them end, so it is not "terminated".
-# Nothing is relaunched: workload restart after reboot needs a founder policy.
+# Nothing is relaunched: workload restart after reboot needs an operator policy.
 TERMINAL = frozenset({'terminated', 'lost_reboot'})
 SCHEMA_VERSION = 1
 # A delegated unit cgroup is shallow. Past either bound the walk is not a
@@ -144,11 +144,14 @@ class UserLock:
 
     def __enter__(self):
         require_posix()
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        _require_private_dir(self.path.parent)  # parents 0700 whatever the umask; a link or another owner refused
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
         try:
-            if os.fstat(fd).st_uid != os.getuid():
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
                 raise PermissionError('Runtime lock must be owned by operator')
+            if info.st_mode & 0o077:
+                os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BaseException as exc:
             os.close(fd)
@@ -396,12 +399,16 @@ class Registry:
         tmp = self._temp_path()
         self._discard(tmp)
         _create_private_file(tmp)
-        dest = sqlite3.connect(tmp, check_same_thread=False, isolation_level=None)
-        dest.execute('PRAGMA synchronous=FULL')
-        # No rollback journal and no WAL sidecar. The temp file is discarded
-        # unless the publish below renames it, so a crash cannot tear the live file.
-        dest.execute('PRAGMA journal_mode=OFF')
-        return tmp, dest
+        with ExitStack() as cleanup:
+            cleanup.callback(self._discard, tmp)
+            dest = sqlite3.connect(tmp, check_same_thread=False, isolation_level=None)
+            cleanup.enter_context(closing(dest))
+            dest.execute('PRAGMA synchronous=FULL')
+            # No rollback journal and no WAL sidecar. The temp file is discarded
+            # unless the publish below renames it, so a crash cannot tear the live file.
+            dest.execute('PRAGMA journal_mode=OFF')
+            cleanup.pop_all()
+            return tmp, dest
 
     def _require_intact(self, conn):
         verdict = conn.execute('PRAGMA integrity_check').fetchone()
@@ -532,11 +539,13 @@ class Registry:
             try:
                 conn.execute('PRAGMA query_only=OFF')
                 row = conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-            except sqlite3.Error as exc:
+            except BaseException as exc:
                 try:
                     conn.execute('PRAGMA query_only=ON')
                 except sqlite3.Error:
                     pass
+                if not isinstance(exc, sqlite3.Error):
+                    raise
                 raise RegistryIntegrityError('registry checkpoint failed') from exc
             if row is None or row[0]:
                 try:
@@ -564,9 +573,12 @@ class Registry:
         if drop_sidecars:
             self._drop_live_sidecars()
         try:
-            conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
-            conn.execute('PRAGMA synchronous=FULL')
-            conn.execute('PRAGMA query_only=ON')
+            with ExitStack() as cleanup:
+                conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+                cleanup.enter_context(closing(conn))
+                conn.execute('PRAGMA synchronous=FULL')
+                conn.execute('PRAGMA query_only=ON')
+                cleanup.pop_all()
         except sqlite3.Error as exc:
             self.db = None
             self._open_error = exc
@@ -620,6 +632,7 @@ class Registry:
                 dest.close()
                 dest = None
                 self._checkpoint_and_drop_journals()
+                self._dir_durable = False
                 try:
                     self._publish(tmp)
                 except BaseException:
@@ -628,12 +641,7 @@ class Registry:
                 published = True
                 # Barrier: the rename is visible. Do not reopen, and do not
                 # return, until the directory entry is durable.
-                try:
-                    _sync_directory(self.directory)
-                except RegistryDurabilityError:
-                    self._dir_durable = False
-                    raise
-                self._dir_durable = True
+                self._require_dir_durable()
                 try:
                     self._reopen()
                 except sqlite3.Error as exc:
@@ -918,7 +926,7 @@ class Daemon:
         wait = STOP_RESEND_BASE_S if held is None else min(held[1] * 2, STOP_RESEND_MAX_S)
         self._stop_resend[run_id] = (self.clock() + wait, wait)
 
-    def _reconcile(self, run, detail='', send_stop=False, cgroup=None):
+    def _reconcile(self, run, detail='', send_stop=False, cgroup=None, observed=None):
         if run.state in TERMINAL:
             self._stop_resend.pop(run.run_id, None)
             return
@@ -944,8 +952,12 @@ class Daemon:
             elif run.stop_requested:
                 # The last request failed and its wait is not over: only look, and keep saying why.
                 detail = detail or run.detail
-            observation = self.manager.observe(run.unit)
-            ended_itself = observation == 'empty'  # the unit's own end, not one a Stop brought about
+            # The sweep's one read of every unit (``observed``) stands in only for a run with no recorded Stop,
+            # whose reconcile only looks; an answer that read did not decide is read here, as before.
+            observation = None if observed is None or run.stop_requested else observed.get(run.unit)
+            if observation not in ('running', 'empty', 'gone'):
+                observation = self.manager.observe(run.unit)
+            ended_itself = observation == 'empty' and not stopped
             # A gone (not-found) unit is terminated only with a recorded Stop and either
             # this reconcile's stop returning (systemctl stop waits for inactive, then
             # systemd garbage-collects the unit) or systemd answering that stop with "not
@@ -1036,6 +1048,7 @@ class Daemon:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, run_dir / END_RECORD)
+            _fsync_dir(run_dir)  # the rename is durable only once the run's folder is
         except (OSError, TypeError, ValueError) as exc:
             log.error('the end record of %s was not written (%s)', run_id, type(exc).__name__)
 
@@ -1094,13 +1107,30 @@ class Daemon:
             log.exception('termination attestation for %s failed', unit)
             return False
 
+    def _observe_many(self, runs):
+        """One read of the units the sweep will only look at, from a manager that offers ``observe_many``; {} from
+        any other (every stand-in) or when that read fails. A terminal run is not looked at, and a run with a
+        recorded Stop is left out: its reconcile sends the stop first and must look after it."""
+        many = getattr(self.manager, 'observe_many', None)
+        units = [run.unit for run in runs if run.state not in TERMINAL and not run.stop_requested]
+        if not callable(many) or not units:
+            return {}
+        try:
+            seen = many(units)
+        except Exception:  # noqa: BLE001 - each unit is then read on its own, as before
+            log.exception('reading the run units at once failed; each is read on its own')
+            return {}
+        return seen if isinstance(seen, dict) else {}
+
     def sweep(self):
         """Startup and periodic sweep: re-adopt, replay Stop, stop reserved-name orphans."""
         with self.lock:
             self._open()
-            for run in self.registry.all():
+            swept = self.registry.all()
+            observed = self._observe_many(swept)
+            for run in swept:
                 try:
-                    self._reconcile(run)
+                    self._reconcile(run, observed=observed)
                 except Exception:
                     log.exception('reconcile of %s failed', run.run_id)
             runs = self.registry.all()
@@ -1273,8 +1303,11 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
     newline and a field ends at an ASCII space. The kernel writes a space, tab, newline or
     backslash inside a name as an octal escape and every other byte as it is, so a mount
     point that holds a carriage return, a Unicode line break or a no-break space can start
-    no line and add no field.
+    no line and add no field. The table is read and split by the one shared reader
+    (``daemon_install.mountinfo``, CSL-973); no other product module parses it.
     """
+    from recursion_core.daemon_install.mountinfo import mount_lines, read_mountinfo
+
     major_of = getattr(os, 'major', None)
     minor_of = getattr(os, 'minor', None)
     if major_of is None or minor_of is None:
@@ -1284,21 +1317,15 @@ def held_cgroup2_mount(dir_fd, mountinfo=None):
         if not stat.S_ISDIR(info.st_mode):
             return False
         wanted = f'{major_of(info.st_dev)}:{minor_of(info.st_dev)}'.encode('ascii')
-        source = CGROUP2_MOUNTINFO if mountinfo is None else mountinfo
-        with open(source, 'rb') as handle:
-            raw = handle.read()
+        raw = read_mountinfo(CGROUP2_MOUNTINFO if mountinfo is None else mountinfo)
     except (OSError, ValueError, TypeError, OverflowError):
         return False
-    for line in raw.split(b'\n'):
-        # id parent major:minor root mount-point options [optional fields] - type source options
-        fields = line.split(b' ')
-        try:
-            separator = fields.index(b'-', 6)
-        except ValueError:
-            continue
-        if fields[2] == wanted and len(fields) > separator + 1 and fields[separator + 1] == b'cgroup2':
-            return True
-    return False
+    return any(line.device == wanted and line.fstype == b'cgroup2' for line in mount_lines(raw))
+
+
+# What ``observe`` reads of a unit, in the order its command line names them.
+_OBSERVED = ('LoadState', 'ActiveState', 'SubState', 'ControlGroup', 'Job', 'InvocationID',
+             'ExecMainStartTimestampMonotonic', 'MainPID')
 
 
 class SystemdUserManager:
@@ -1786,10 +1813,15 @@ class SystemdUserManager:
         is gone (garbage-collected or never launched).
         """
         try:
-            text = self._call(['systemctl', '--user', 'show', '--property=LoadState,'
-                               'ActiveState,SubState,ControlGroup,Job,InvocationID,'
-                               'ExecMainStartTimestampMonotonic,MainPID', '--', unit])
+            text = self._call(['systemctl', '--user', 'show', '--property=' + ','.join(_OBSERVED), '--', unit])
             props = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 'unknown'
+        return self._observed(props)
+
+    def _observed(self, props):
+        """What ``observe`` decides from systemd's view of one unit, read by it or by ``observe_many``."""
+        try:
             group = props.get('ControlGroup', '')
             if not group:
                 load, active = props.get('LoadState'), props.get('ActiveState')
@@ -1822,13 +1854,46 @@ class SystemdUserManager:
             pass
         return 'unknown'
 
+    def observe_many(self, units):
+        """``observe`` of each of ``units`` from ONE ``systemctl show``: a dict by unit of running, empty, gone or
+        unknown, each decided by ``observe``'s own code from the same eight properties.
+
+        Optional (``ServiceManager`` does not name it): the sweep asks for it by name. Only what the read showed
+        whole is answered. A unit missing from it, shown twice, or shown without one of the eight is left out,
+        and so is every unit when the read fails; the caller observes those one at a time, so one missing or
+        transient unit never turns the others unknown. A stand-in that scripts ``_call``, ``observe`` or
+        ``_observed`` (by subclass or on the instance) answers nothing here and is observed per unit, as before.
+        """
+        units = list(dict.fromkeys(units))
+        if not units or not self._reads_systemd_itself():
+            return {}
+        try:
+            text = self._call(['systemctl', '--user', 'show', '--property=Id,' + ','.join(_OBSERVED), '--', *units])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return {}
+        wanted, shown, twice = set(units), {}, set()
+        for block in text.split('\n\n'):
+            props = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+            unit = props.pop('Id', '')
+            if unit in shown:
+                twice.add(unit)
+            elif unit in wanted and all(name in props for name in _OBSERVED):
+                shown[unit] = props
+        return {unit: self._observed(props) for unit, props in shown.items() if unit not in twice}
+
+    def _reads_systemd_itself(self):
+        cls = type(self)
+        return (cls._call is SystemdUserManager._call and cls.observe is SystemdUserManager.observe
+                and cls._observed is SystemdUserManager._observed
+                and not {'_call', 'observe', '_observed'} & set(vars(self)))
+
     def owned_units(self):
         text = self._call(['systemctl', '--user', 'list-units', '--all', '--plain',
                            '--no-legend', 'recursion-run-*.service'])
         return {line.split()[0] for line in text.splitlines() if line.split()}
 
 
-def check_operator_linger(user, call=subprocess.run):
+def check_operator_linger(user, call=None):
     """Read-only B9 check for the operator only; never enables or disables lingering.
 
     Operator Linger=yes keeps the operator's user manager, and so this daemon and its
@@ -1836,17 +1901,19 @@ def check_operator_linger(user, call=subprocess.run):
     engine user: a lingering engine user manager can start units outside an operator
     leaf (owner-reported host evidence on CSL-728/CSL-738, Nov 7), so the future
     cross-uid path requires the engine user to have no user manager during runs.
+
+    A caller that passes ``call`` passes the loginctl read, and gets that read on
+    every host. With no ``call``, Darwin runs the LaunchAgent read and every other
+    platform the loginctl read. On win32, main refuses in require_posix before it
+    calls this, with the same text as before.
     """
-    refusal = f'Linger=yes required for operator {user}; founder host setup needed'
-    try:
-        result = call(['loginctl', 'show-user', user, '--property=Linger', '--value'],
-                      check=True, text=True, capture_output=True, timeout=15)
-    except (OSError, subprocess.SubprocessError) as exc:
-        # logind unknown user, logind not running, loginctl missing or hung: fail closed
-        # with the named refusal, not a raw traceback.
-        raise RuntimeError(f'{refusal} (linger probe failed: {type(exc).__name__}: {exc})') from exc
-    if result.stdout.strip() != 'yes':
-        raise RuntimeError(refusal)
+    from recursion_core.hostos import select
+
+    # main and the doctor pass no call. The daemon tests pass a loginctl stand in and
+    # run on the macOS jobs too, so an injected read is never swapped for launchctl.
+    if call is None and sys.platform == 'darwin':
+        return select('darwin').check_operator(user)
+    return select('linux').check_operator(user, call)
 
 
 def refuse_engine_user(environ):

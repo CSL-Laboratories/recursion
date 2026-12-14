@@ -23,6 +23,7 @@ import zipfile
 
 import recursion_core
 from recursion_core import _entrypoints
+from recursion_core.daemon_install.tests import mount_stub
 
 PACKAGE_DIR = os.path.dirname(os.path.abspath(recursion_core.__file__))
 REPO = os.path.dirname(os.path.dirname(PACKAGE_DIR))
@@ -51,7 +52,8 @@ def _must_not_ship(name: str) -> bool:
     parts = name.split("/")
     base = parts[-1]
     return ("tests" in parts or "__pycache__" in parts or base.endswith((".md", ".pyc", "_test.py", "_tests.py", ".test.py"))
-            or base.startswith("test_") or base.startswith("evidence_") or base in ("b6_evidence.py", "requirements.txt"))
+            or base.startswith("test_") or base.startswith("evidence_") or base in ("b6_evidence.py", "requirements.txt")
+            or "fixtures" in parts or name.startswith("recursion_core/routes/tools/"))
 
 
 class PyprojectTests(unittest.TestCase):
@@ -63,9 +65,9 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual(project["dependencies"], [])
         self.assertEqual(project["optional-dependencies"], {"plugins": ["cryptography>=43"]})
         self.assertEqual(project["requires-python"], ">=3.12")
-        # Left for Lucas: the licence holder is not named yet.
-        self.assertNotIn("license", project)
-        self.assertNotIn("license-files", project)
+        # PEP 639 licence metadata: an SPDX expression and the two files it rides with.
+        self.assertEqual(project["license"], "Apache-2.0")
+        self.assertEqual(project["license-files"], ["LICENSE", "NOTICE"])
 
     def test_the_plugins_extra_is_the_plugin_requirements_file(self):
         with open(os.path.join(PACKAGE_DIR, "plugin_security", "requirements.txt"), encoding="utf-8") as handle:
@@ -147,7 +149,8 @@ class BuiltWheelTests(unittest.TestCase):
         self.assertIn("Requires-Python: >=3.12", lines)
         self.assertEqual([line for line in lines if line.startswith("Requires-Dist:")],
                          ["Requires-Dist: cryptography>=43 ; extra == 'plugins'"])
-        self.assertFalse([line for line in lines if line.startswith(("License", "Classifier: License"))])
+        self.assertEqual([line for line in lines if line.startswith(("License", "Classifier: License"))],
+                         ["License-Expression: Apache-2.0", "License-File: LICENSE", "License-File: NOTICE"])
 
     def test_the_sdist_holds_the_source_without_tests_or_evidence(self):
         with tarfile.open(self.sdist) as sdist:
@@ -187,10 +190,13 @@ class BuiltWheelTests(unittest.TestCase):
 
         home = os.path.join(self.tmp, "home")
         os.mkdir(home, 0o700)
-        script = ("import sys, recursion_core; from recursion_core.control.commands import setup; "
+        table = mount_stub.write_table(self.tmp)  # the install reads a stand-in mount table, never the machine's
+        script = ("import importlib, sys, recursion_core; from recursion_core.control.commands import setup; "
+                  "importlib.import_module('recursion_core.daemon_install.install')._MOUNTINFO = sys.argv[2]; "
                   "sys.exit(setup.run('install', out=sys.stdout, roots=setup.Roots(home=sys.argv[1]), "
                   "interpreter=sys.executable, package=recursion_core.__file__))")
-        installed = subprocess.run([python, "-I", "-c", script, home], cwd="/", env=clean, capture_output=True, text=True)
+        installed = subprocess.run([python, "-I", "-c", script, home, table], cwd="/", env=clean, capture_output=True,
+                                   text=True)
         self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
         answer = json.loads(installed.stdout)
         self.assertEqual((answer["code"], answer["interpreter"]), ("ok", python))

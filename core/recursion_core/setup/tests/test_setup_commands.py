@@ -20,6 +20,7 @@ import recursion_core
 from recursion_core import _entrypoints as entry
 from recursion_core.control.commands import setup
 from recursion_core.daemon_install import UNIT_NAME, Roots, service_fields
+from recursion_core.daemon_install.tests.mount_stub import setUpModule, tearDownModule  # noqa: F401
 from recursion_core.plugin_security.signing import backend_available
 
 PY = "/opt/recursion/venv/bin/python3.14t"
@@ -542,6 +543,133 @@ class CommandFamilyShapeTests(unittest.TestCase):
                 run.assert_not_called()
                 roots.assert_not_called()
 
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
+class FilesystemErrorNotesTests(unittest.TestCase):
+    """The sentences an error carries as notes (``add_note``: what a failed step could not remove, and why) are in
+    the JSON detail the command prints, after the error and its folder, on the same line."""
+
+    NOTE = ("This run could not remove what it made at /x/state: remove it once nothing uses it, then run the command "
+            "again.")
+
+    def test_the_detail_holds_the_notes_of_the_error(self):
+        exc = OSError(errno.ENOSPC, "No space left on device")
+        exc.add_note(self.NOTE)
+        detail = setup._filesystem_detail(exc, Roots(home="/nonexistent-home-of-the-test"))
+        self.assertEqual(detail, "OSError: [Errno 28] No space left on device (in "
+                                 f"{os.path.realpath('/nonexistent-home-of-the-test')}/.config/systemd/user) {self.NOTE}")
+        named = PermissionError(errno.EACCES, "Permission denied", "/x")
+        named.add_note(self.NOTE)
+        named.add_note("A second sentence.")
+        self.assertEqual(setup._filesystem_detail(named, Roots(home="/h")),
+                         f"PermissionError: [Errno 13] Permission denied: '/x' {self.NOTE} A second sentence.")
+
+    def test_an_error_without_notes_reads_as_before(self):
+        exc = PermissionError(errno.EACCES, "Permission denied", "/x")
+        self.assertEqual(setup._filesystem_detail(exc, Roots(home="/h")), "PermissionError: [Errno 13] Permission denied: '/x'")
+
+    def test_a_failed_install_prints_the_paths_it_could_not_remove(self):
+        import importlib
+        from recursion_core.daemon_install import owned_paths
+
+        install_module = importlib.import_module("recursion_core.daemon_install.install")
+        with tempfile.TemporaryDirectory(prefix="setup-notes-") as tmp:
+            home = os.path.join(os.path.realpath(tmp), "home")
+            os.mkdir(home, 0o700)
+            paths = owned_paths(Roots(home=home))
+            real = install_module.write_exclusive
+
+            def failing(path, *args, **kwargs):
+                if path == paths.unit:
+                    open(os.path.join(paths.store_dir, "kept.txt"), "w").close()  # another's file: kept
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real(path, *args, **kwargs)
+
+            out = io.StringIO()
+            with mock.patch.object(install_module, "write_exclusive", failing):
+                code = setup.run("install", out=out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                 probe=_probe(), environ={})
+            lines = out.getvalue().splitlines()
+            self.assertEqual(len(lines), 1, lines)
+            answer = json.loads(lines[0])
+            self.assertEqual((code, answer["code"], answer["action"]), (1, "filesystem_error", "install"))
+            self.assertTrue(answer["detail"].startswith("OSError: [Errno 28] No space left on device (in "), answer)
+            self.assertIn(f" This run could not remove what it made at {paths.store_dir}", answer["detail"])
+            self.assertIn("then run the command again.", answer["detail"])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the installer is Linux-only")
+class SetupFilesystemWarningsTests(unittest.TestCase):
+    """Non-fatal store-ground and profile-lock warnings in ``Plan.filesystem`` appear in ``setup.run`` and
+    ``setup.provision`` JSON output, while a clean install omits the key."""
+
+    def test_unreadable_mount_table_warnings_appear_in_setup_run_and_provision_json(self):
+        import importlib
+
+        install_module = importlib.import_module("recursion_core.daemon_install.install")
+        with tempfile.TemporaryDirectory(prefix="setup-fs-warn-") as tmp:
+            root = os.path.realpath(tmp)
+            os.chmod(root, 0o700)
+            home = os.path.join(root, "home")
+            os.mkdir(home, 0o700)
+            missing = os.path.join(root, "no-such-mountinfo")
+
+            # Clean install omits "filesystem"
+            clean_out = io.StringIO()
+            clean_code = setup.run("install", out=clean_out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                   probe=_probe(), environ={}, err=io.StringIO())
+            clean_answer = json.loads(clean_out.getvalue())
+            self.assertEqual((clean_code, clean_answer["code"]), (0, "ok"))
+            self.assertNotIn("filesystem", clean_answer)
+
+            # Unreadable mountinfo on upgrade surfaces Plan.filesystem warnings in JSON
+            with mock.patch.object(install_module, "_MOUNTINFO", missing):
+                up_out = io.StringIO()
+                up_code = setup.run("upgrade", out=up_out, roots=Roots(home=home), interpreter=PY_NEXT, package=PACKAGE,
+                                    probe=_probe(), environ={}, err=io.StringIO())
+            up_answer = json.loads(up_out.getvalue())
+            self.assertEqual((up_code, up_answer["code"]), (0, "ok"))
+            self.assertIn("filesystem", up_answer)
+            self.assertIsInstance(up_answer["filesystem"], list)
+            self.assertTrue(any("was not read" in line for line in up_answer["filesystem"]), up_answer["filesystem"])
+
+            # Fresh home with unreadable mountinfo on install and provision
+            home2 = os.path.join(root, "home2")
+            os.mkdir(home2, 0o700)
+            with mock.patch.object(install_module, "_MOUNTINFO", missing):
+                in_out = io.StringIO()
+                in_code = setup.run("install", out=in_out, roots=Roots(home=home2), interpreter=PY, package=PACKAGE,
+                                    probe=_probe(), environ={}, err=io.StringIO())
+                prov_out = io.StringIO()
+                prov_code = setup.provision(prov_out, roots=Roots(home=home2), interpreter=PY, package=PACKAGE,
+                                            probe=_probe(), environ={})
+            in_answer = json.loads(in_out.getvalue())
+            prov_answer = json.loads(prov_out.getvalue())
+            self.assertEqual((in_code, in_answer["code"]), (0, "ok"))
+            self.assertTrue(any("was not read" in line for line in in_answer.get("filesystem", ())), in_answer)
+            self.assertEqual((prov_code, prov_answer["code"]), (0, "ok"))
+            self.assertTrue(any("was not read" in line for line in prov_answer.get("filesystem", ())), prov_answer)
+
+    def test_profile_lock_warning_appears_in_setup_run_json(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory(prefix="setup-lock-warn-") as tmp:
+            root = os.path.realpath(tmp)
+            os.chmod(root, 0o700)
+            home = os.path.join(root, "home")
+            os.mkdir(home, 0o700)
+
+            def no_locks(fd, op):
+                raise OSError(errno.ENOLCK, "No locks available")
+
+            out = io.StringIO()
+            with mock.patch.object(fcntl, "flock", no_locks):
+                code = setup.run("install", out=out, roots=Roots(home=home), interpreter=PY, package=PACKAGE,
+                                 probe=_probe(), environ={}, err=io.StringIO())
+            answer = json.loads(out.getvalue())
+            self.assertEqual((code, answer["code"]), (0, "ok"))
+            self.assertIn("filesystem", answer)
+            self.assertTrue(any("ENOLCK" in line for line in answer["filesystem"]), answer["filesystem"])
 
 if __name__ == "__main__":
     unittest.main()

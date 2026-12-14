@@ -1071,6 +1071,10 @@ class HeldDescriptorTests(unittest.TestCase):
         secret = os.path.join(folder, "core-own-file.txt")
         with open(secret, "w", encoding="utf-8") as handle:
             handle.write("a file of the core, never meant for a plugin")
+        # Opened before anything is closed (CSL-974): the swap below then never leaves x's number free, so no
+        # other thread of the test process can be handed that number between the close and the open.
+        core_file = os.open(secret, os.O_RDONLY | os.O_CLOEXEC)
+        self.addCleanup(os.close, core_file)
         a, host_end = socket.socketpair()
         self.addCleanup(a.close)
         self.addCleanup(host_end.close)
@@ -1080,16 +1084,15 @@ class HeldDescriptorTests(unittest.TestCase):
         taken = []
 
         class Swapping(socket.socket):
-            """While the first send waits, the caller's other thread closes ``x`` and its number goes to a file."""
+            """While the first send waits, the caller's other thread closes ``x`` and its number goes to a file.
+
+            ``dup2`` closes x's descriptor and puts the file at its number in one step: the number is never free
+            in between, so the file, and nothing another thread opened, stands at it afterwards."""
 
             def sendmsg(self, buffers, ancdata=(), flags=0, *rest):
                 if not taken:
-                    number = x.fileno()
-                    x.close()
-                    fd = os.open(secret, os.O_RDONLY)
-                    if fd != number:
-                        os.dup2(fd, number)
-                        os.close(fd)
+                    number = x.detach()  # x gives the number up without a close of its own
+                    os.dup2(core_file, number)
                     taken.append(number)
                     raise BlockingIOError(11, "full")
                 return super().sendmsg(buffers, ancdata, flags, *rest)
@@ -1118,6 +1121,7 @@ class HeldDescriptorTests(unittest.TestCase):
         got.settimeout(2)
         y.sendall(b"ok")
         self.assertEqual(b"ok", got.recv(2))  # the very connection the caller gave
+        self.assertEqual(os.fstat(core_file)[1:3], os.fstat(taken[0])[1:3])  # the number still holds the file
         self.assertEqual("a file of the core, never meant for a plugin", os.pread(taken[0], 80, 0).decode())
 
 

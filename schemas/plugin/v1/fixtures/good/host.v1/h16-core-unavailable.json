@@ -1,0 +1,6 @@
+{
+  "type": "refusal",
+  "id": 3,
+  "code": "core_unavailable",
+  "detail": "this daemon has no core boundary (its breaker store could not be opened), so no core request of a plugin reaches a core"
+}

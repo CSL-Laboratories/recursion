@@ -168,6 +168,19 @@ survive the daemon, runs live outside its unit), section 3.4 S6 (line 888) and s
   left its unit's cgroup passes this check (see Limits). Finer scopes do not exist yet.
 - **CLI.** `python -m recursion_core.control list|status|stop|start|conditions` talks to that
   socket. Daemon down: `{"code": "control_api_unavailable", "delivered": false}`, exit 1.
+- **Method table (seams S1, S5, S13).** `compose_control` calls `control.hooks.compose()` once,
+  after the installed-profile refusal and before any store is opened: every installed lane's
+  registrant registers and the tables freeze (a registrant that fails stops the start). The event
+  store `events.sqlite3` (owner-only, WAL, its own lock file) is opened in the state folder and the
+  services (the approval queue and its deadline worker) start before the socket serves. A name the
+  table answers (`methods.list`, `approval.list`, `approval.open`, `approval.answer`, `doctor`) is
+  admitted once through the composition's gate, authorized, then dispatched; every other name keeps
+  the control API's path, so `run.kill` stays `method_unknown`. A store that cannot be opened is
+  logged once and the daemon still starts: the approval methods answer `unavailable` /
+  `store_absent`, so nothing can be approved, and reads and Stop keep working. A request a relay
+  forwards for a paired key (`relayed_for`) reaches no table method (`scope_refused` / `relayed`)
+  until each key has a principal and a scope of its own. Closing admits no new table call, closes
+  the socket, waits for admitted calls, stops the services in reverse and closes the store.
 - **`run.list` fits the frame (ADV1-5).** Spec: PRODUCT.md d84cdd26 (CSLR-D-012), section 3.6.
   Control records are never pruned, and at about 975 bytes per listed run a full list passed the
   1 MiB frame near 1075 runs (`daemon:response_too_large`). `DaemonControl` now observes the runs of
@@ -274,9 +287,11 @@ whose key comes from the user's `apiKeyHelper`, `"key_source": "api_key_helper"`
 OpenCode, the Control MCP transport, a browser pairing step for the device token, a second
 launch per run (a fallback route refuses `run_already_launched`), re-attaching the route
 driver to a run that outlived a daemon (its output file keeps growing and is readable; its
-route result is not produced), bar evidence for any route, the O7 interventions, a surface
-that can approve or veto an effect, and an installer for the plugin files, the authority
-ledger and the breaker store.
+route result is not produced), bar evidence for any route, the O7 interventions, a producer
+that puts a plugin effect or an engine tool call in the approval queue (the daemon answers
+`approval.list`, `approval.open` and `approval.answer` over the socket from the event store in
+the state folder; nothing in production asks yet), and an installer for the plugin files, the
+authority ledger and the breaker store.
 
 Also not done: defects found in review on Nov 12, 2026, left as they are on this branch for
 the Stop lane on master.

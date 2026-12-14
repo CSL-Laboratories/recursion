@@ -118,6 +118,7 @@ APPLICATION_ID = 0x52634576      # 'RcEv' in the file header: a file that is not
 SCHEMA_VERSION = 1               # of the helper's own tables (PRAGMA user_version)
 EVENT_SCHEMA = 'event.v1 1.0-draft.7 (SPINE #368 at c77aa2e0)'    # the envelope rules below are read from it
 MAX_DEPTH = 64                   # of a stored value
+_JOURNAL_SIZE_LIMIT = 64 * 1024 * 1024
 
 _HELPER_DDL = (
     'CREATE TABLE store_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
@@ -215,7 +216,16 @@ def _wire(value) -> str:
     with a lone surrogate is refused when it is written: SQLite's binding cannot encode it (UnicodeEncodeError,
     a ValueError), and the transaction it was in is rolled back by its block."""
     _check_value(value)
-    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+    return _dumps(value)
+
+
+# Only the options are shared. Each encode builds its own circular-reference markers.
+_ENCODER = json.JSONEncoder(sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+
+def _dumps(value) -> str:
+    """The stored text of a value already checked as one: the one place the serialiser's arguments are set."""
+    return _ENCODER.encode(value)
 
 
 def _timestamp(seconds: float) -> str:
@@ -265,6 +275,7 @@ def _envelope(event) -> dict:
     of the envelope. A caller never supplies ``seq`` or ``time``: the helper assigns both."""
     if not isinstance(event, dict):
         raise TypeError('an event is an object')
+    event = dict.copy(event)
     for key in ('seq', 'time'):
         if key in event:
             raise ValueError(f'assigned_by_the_store:{key}')
@@ -366,7 +377,9 @@ class Transaction:
         seq = highest + 1
         record['seq'] = seq
         record['time'] = _timestamp(self._store._clock())
-        text = _wire(record)
+        # ``record`` is _envelope's own decoded copy, already checked as a stored value, plus an int seq and an
+        # ASCII time: the check is not walked again, and the text is _wire's own (the same _dumps).
+        text = _dumps(record)
         self._run('INSERT INTO event_log (log_id, seq, event) VALUES (?, ?, ?)', (log, seq, text))
         self._events.append(text)
         return seq
@@ -501,11 +514,11 @@ class EventStore:
     @staticmethod
     def _make_file(path: str) -> None:
         """The database file: made here, 0600, with its directory synced; or one that exists, that is a regular
-        file of this user, not a link, and open to nobody else, and so are the WAL and shared-memory files
+        file of this user, not a link, and open to nobody else, and so are the WAL, shared-memory and rollback-journal files
         beside it if they exist (SQLite gives those the database file's mode). A file open to others is
         refused, never quietly narrowed: what it held may already have been read. The sidecars are checked
         first, whether the database file exists or is about to be made: SQLite would open either."""
-        for suffix in ('-wal', '-shm'):
+        for suffix in ('-wal', '-shm', '-journal'):
             try:
                 info = os.lstat(path + suffix)
             except FileNotFoundError:
@@ -524,8 +537,11 @@ class EventStore:
             os.close(folder)
 
     def _open(self) -> None:
-        conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=0)
+        # A bounded busy wait, as the plugin-security stores use: another connection holding the write lock
+        # for a moment makes BEGIN IMMEDIATE wait for it instead of failing at once with 'database is locked'.
+        conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False, timeout=30.0)
         try:
+            conn.execute('PRAGMA busy_timeout=30000')    # the same wait, said in SQL too; it changes nothing on disk
             # First, read only: a file that is not this store is refused before anything in it is changed (its
             # journal mode included).
             try:
@@ -551,6 +567,7 @@ class EventStore:
                 raise StoreError('synchronous_not_set')
             conn.execute('PRAGMA foreign_keys=ON')
             conn.execute('PRAGMA trusted_schema=OFF')
+            conn.execute(f'PRAGMA journal_size_limit={_JOURNAL_SIZE_LIMIT}')  # a WAL that grew is cut back
             if conn.execute('PRAGMA foreign_keys').fetchone()[0] != 1:
                 raise StoreError('foreign_keys_not_set')
             if fresh:
@@ -969,6 +986,19 @@ def _has_sql(statement: str) -> bool:
 
 
 def _statements(ddl: str):
+    if type(ddl) is str:
+        start = pos = 0
+        while (end := ddl.find(';', pos)) >= 0:
+            pos = end + 1
+            statement = ddl[start:pos]
+            if sqlite3.complete_statement(statement):
+                yield statement
+                start = pos
+        tail = ddl[start:]
+        if tail.strip():
+            yield tail
+        return
+
     statement = ''
     for line in ddl.splitlines(keepends=True):
         for char in line:

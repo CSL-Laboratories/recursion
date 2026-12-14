@@ -29,14 +29,35 @@ its own profile table (``daemon.launcher.ENGINE_PROFILES``); that entry is asked
 Nothing here imports an adapter until a table is made, so this module can be imported from anywhere in
 ``routes`` without a cycle. This module delays its own adapter lookup until table construction; importing
 the existing routes package may load its eager adapter exports.
+
+``MATURITY`` is R7's capability tag of each routed engine (``supported`` or ``beta``). It changes no answer of the
+table: registration still needs a catalogue name, and launch still needs a profile.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from types import MappingProxyType
 
 CATALOGUE = ('claude_code', 'codex', 'opencode', 'grok', 'antigravity', 'cursor', 'gemini_cli', 'pi', 'hermes',
              'recursion_loop')
 SEEDED = ('claude_code', 'codex')   # the engines a daemon builds an adapter for today, in today's order
+# R7 (decisions 2026-12-09): 1.0 routes every engine above except recursion_loop, each with a capability
+# maturity tag. 'supported': the six conformance + live-run routes; 'beta': the three conformance routes. This is
+# the product tier only: the route inventory's evidence rubric (gui/inventory.py, O50) still shows a row beta until
+# its bars pass, and a supported engine is called supported in a release only after its live run.
+SUPPORTED, BETA = 'supported', 'beta'
+MATURITY = MappingProxyType({
+    'claude_code': SUPPORTED, 'codex': SUPPORTED, 'opencode': SUPPORTED, 'grok': SUPPORTED,
+    'antigravity': SUPPORTED, 'gemini_cli': SUPPORTED,
+    'cursor': BETA, 'pi': BETA, 'hermes': BETA,
+})
+ROUTED = tuple(name for name in CATALOGUE if name in MATURITY)   # catalogue order; recursion_loop is not one
+MAX_ARG_BYTES = 128 * 1024 - 1   # one argv element on Linux (MAX_ARG_STRLEN less the NUL)
+
+
+def maturity(name: object) -> str | None:
+    """The R7 tag of a routed engine, or None for any other value."""
+    return MATURITY.get(name) if isinstance(name, str) else None
 
 
 class EngineTableError(Exception):

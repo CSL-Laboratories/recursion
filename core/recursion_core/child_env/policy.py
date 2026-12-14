@@ -14,7 +14,7 @@ replacement. It builds the child environment from nothing:
   ``submissions/20261103-csl678-envpath-path-noproxy-01``, rule N5i): file, directory,
   proxy, ``TZ``, perspective-path, private temp root, ``PATH`` and per-engine
   ``NO_PROXY`` checks, refused before any spawn;
-* the names PRODUCT.md 2e8ff6d9 section 11.5 says the Nov 5 list dropped (C1-46, csl-research
+* the names PRODUCT.md 43c17cf0 section 11.5 says the Nov 5 list dropped (C1-46, csl-research
   ``20261102-csl653-quota-credential-hardening-grounding-01`` section 5.8): ``ALL_PROXY`` /
   ``all_proxy`` and ``XDG_RUNTIME_DIR`` for both engines, and Claude Code's mTLS and cert-store
   names (``CLAUDE_CODE_CLIENT_CERT``, ``_CLIENT_KEY``, ``_CLIENT_KEY_PASSPHRASE``,
@@ -58,10 +58,17 @@ replacement. It builds the child environment from nothing:
 The engine is an explicit profile id, never inferred from argv (ledger CX-082: a
 first-token guess let wrapped or renamed argv through). An unknown engine refuses.
 
-POSIX only. On Windows the ownership checks the rules rely on do not exist here, so
-every call refuses (``platform_unsupported``) instead of passing values unchecked.
-The same holds for any build without ``os.geteuid``, and the owner helpers refuse
-(``owner_check_unsupported``, or a false owned-chain / private-dir result) there.
+On Windows (``os.name == "nt"``) the ownership checks do not run. ``build_child_env``
+returns an allow-list instead of passing the parent through: ``SystemRoot``, ``windir``,
+``PATHEXT``, ``ComSpec``, ``TEMP``, ``TMP``, ``NUMBER_OF_PROCESSORS`` and
+``PROCESSOR_ARCHITECTURE`` are copied when the parent has them, and ``USERPROFILE``,
+``APPDATA`` and ``LOCALAPPDATA`` are set from the route home. Every other parent name is
+dropped and recorded, as on Linux. Names are compared case-insensitively; two spellings of
+one name refuse with ``env_name_ambiguous``. ``spawn`` still refuses ``platform_unsupported``
+on Windows, because there is no Windows launcher here. A build whose ``os.name`` is not
+``nt`` and which has no ``os.geteuid`` still refuses ``platform_unsupported``. The owner
+helpers refuse (``owner_check_unsupported``, or a false owned-chain / private-dir result)
+without ``os.geteuid``.
 
 Candidate policy code used by the daemon and subscription-route launch helpers.
 Policy validation itself starts no engine and makes no provider or network call.
@@ -85,6 +92,8 @@ from types import MappingProxyType
 __all__ = [
     "BASE_NAMES",
     "ENGINE_PROFILES",
+    "ROUTE_PROFILES",
+    "profile_for",
     "EngineProfile",
     "AUTH_MODES",
     "ChildRoute",
@@ -115,7 +124,7 @@ class EnvRefused(Exception):
 
 # The 29 names the Nov 5 tree's route allowlist carried (csl-research
 # 20261102-csl672-a4-child-env-values-grounding-01 section 5.1: PATH, HOME and 27 more), plus the three
-# engine-neutral names PRODUCT.md 2e8ff6d9 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
+# engine-neutral names PRODUCT.md 43c17cf0 section 11.5 says it dropped (C1-46): ALL_PROXY, all_proxy and
 # XDG_RUNTIME_DIR. 32 names.
 BASE_NAMES = (
     "PATH",
@@ -151,6 +160,21 @@ BASE_NAMES = (
     "USERPROFILE",
     "XDG_RUNTIME_DIR",
 )
+# Windows parent names ``build_child_env`` copies when ``os.name == "nt"``. Spellings are the
+# canonical ones written into the child; a parent key matches case-insensitively.
+NT_INHERITED_NAMES = (
+    "SystemRoot",
+    "windir",
+    "PATHEXT",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
+# Set from the route home, never copied from the parent. APPDATA and LOCALAPPDATA are the
+# Windows locations of those variables, under that home.
+NT_HOME_NAMES = ("USERPROFILE", "APPDATA", "LOCALAPPDATA")
 # Claude Code's mTLS and cert-store names (C1-46; network-config.md:64-105, env-vars.md:219-223).
 CLAUDE_TLS_NAMES = (
     "CLAUDE_CODE_CLIENT_CERT",
@@ -187,7 +211,7 @@ _CARRIED_ONLY_NAMES = frozenset({"CLAUDE_CODE_CLIENT_CERT"})
 _PERSPECTIVE = re.compile(r"^/(?:proc|dev/fd|dev/std(?:in|out|err))(?:/|$)")
 _PROXY_URL = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://)?(?P<userinfo>[^@/]*@)?"
-    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?$"
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(?P<port>[0-9]{1,5}))?/?\Z"
 )
 # A route base URL: http(s)://host[:port][/path]. No user name or password, no query, no fragment.
 _BASE_URL = re.compile(
@@ -294,6 +318,27 @@ ENGINE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
     }
 )
 
+# R7 engines that run their own vendor CLI directly (not through subscription_routes). Kept apart from
+# ENGINE_PROFILES, whose two rows the B1 tests pin by name (tests/test_child_env.py:187-188); build_child_env
+# applies every rule to both tables alike, and tests/test_route_profiles.py runs the generic ENGINE_PROFILES
+# invariants over this table. Hosts are compared only (NO_PROXY bypass check); never connected to.
+_GROK_SCRUB = ("XAI_API_KEY", "GROK_HOME", "XAI_BASE_URL")
+_GEMINI_SCRUB = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_CLI_HOME", "GOOGLE_APPLICATION_CREDENTIALS")
+ROUTE_PROFILES: Mapping[str, EngineProfile] = MappingProxyType(
+    {
+        "grok": EngineProfile("grok", BASE_NAMES, ("api.x.ai",), _GROK_SCRUB, key_name="XAI_API_KEY"),
+        "gemini_cli": EngineProfile("gemini_cli", BASE_NAMES, ("generativelanguage.googleapis.com",),
+                                    _GEMINI_SCRUB, key_name="GEMINI_API_KEY"),
+    }
+)
+
+
+def profile_for(engine: object) -> EngineProfile | None:
+    """The child-env profile of an engine: ENGINE_PROFILES first, then ROUTE_PROFILES; None otherwise."""
+    if not isinstance(engine, str):
+        return None
+    return ENGINE_PROFILES.get(engine) or ROUTE_PROFILES.get(engine)
+
 
 class ValidatedEnv(Mapping[str, str]):
     """An environment ``build_child_env`` produced. Only this type is accepted by the launch boundary."""
@@ -343,6 +388,10 @@ def build_child_env(
     ``subscription`` route a base URL that is not Anthropic's own, not in the route's trusted list and not under
     an acknowledged full-access run refuses with ``route_base_url_untrusted``.
     ``home`` is the route-owned private home the child gets as HOME; the parent's HOME is never passed.
+    On Windows (``os.name == "nt"``) the same argument is ``USERPROFILE``, and ``APPDATA`` /
+    ``LOCALAPPDATA`` are its ``AppData/Roaming`` and ``AppData/Local`` subfolders. The parent
+    allow-list there is ``NT_INHERITED_NAMES``; every other parent name is dropped. ``spawn``
+    still refuses ``platform_unsupported`` on Windows.
     ``overrides`` are values the core itself sets. An override may only set a name already on this engine's
     allowlist (never HOME, PATH, a credential or a scrubbed name), and it is merged before the checks, so it
     meets exactly the value, PATH, NO_PROXY and temp rules an inherited value meets. While a proxy is set, a
@@ -362,9 +411,11 @@ def build_child_env(
     with ``no_proxy_unparseable`` on any route.
     """
 
+    if os.name == "nt":
+        return _build_nt_child_env(engine, home=home, auth_mode=auth_mode, route=route, parent=parent, overrides=overrides)
     if not _posix_supported():
         raise EnvRefused(None, "platform_unsupported")
-    profile = ENGINE_PROFILES.get(engine) if isinstance(engine, str) else None
+    profile = profile_for(engine)
     if profile is None:
         raise EnvRefused(None, "unknown_engine")
     if auth_mode is None:
@@ -600,10 +651,124 @@ def _unsafe_value(name: str, value: str) -> str | None:
 def _posix_supported() -> bool:
     """False on Windows (``os.name == "nt"``) and on any build without ``os.geteuid``.
 
-    The public entry points refuse ``platform_unsupported`` there instead of raising ``AttributeError``.
+    ``spawn`` refuses ``platform_unsupported`` there instead of raising ``AttributeError``.
+    ``build_child_env`` does that only when ``os.name`` is not ``nt``; on ``nt`` it builds
+    ``NT_INHERITED_NAMES`` rather than passing the parent through.
     """
 
     return os.name != "nt" and hasattr(os, "geteuid")
+
+
+def _nt_parts(path: str) -> list[str]:
+    """The names of ``path`` after its drive, split at ``os.path.sep`` and ``os.path.altsep`` by string.
+
+    No ``pathlib`` here: ``os.path`` is the module the host reads paths with (``ntpath`` on Windows), so
+    the split and ``os.path.isabs`` never disagree on what a separator is.
+    """
+
+    rest = os.path.splitdrive(path)[1]
+    if os.path.altsep:
+        rest = rest.replace(os.path.altsep, os.path.sep)
+    return [part for part in rest.split(os.path.sep) if part]
+
+
+def _nt_home_ok(home: str) -> bool:
+    """Structural route-home check for Windows. Owner bits are not available without ``os.geteuid``."""
+
+    if not isinstance(home, str) or not home or "\0" in home or not os.path.isabs(home):
+        return False
+    if ".." in _nt_parts(home):
+        return False
+    entry = _lexical_dir(home)
+    # A final ".." names no entry of its own, and a root is not a route home.
+    return os.path.basename(entry) != ".." and os.path.dirname(entry) != entry
+
+
+def _nt_profile_paths(home: str) -> dict[str, str]:
+    return {
+        "USERPROFILE": home,
+        "APPDATA": os.path.join(home, "AppData", "Roaming"),
+        "LOCALAPPDATA": os.path.join(home, "AppData", "Local"),
+    }
+
+
+def _nt_refuse_ambiguous(mapping: Mapping) -> None:
+    """Refuse a mapping that holds two spellings of one name. Windows env names are one name each."""
+
+    groups: dict[str, list[str]] = {}
+    for name in mapping:
+        if not isinstance(name, str) or not name or "\0" in name or "=" in name:
+            raise EnvRefused(None, "value_malformed")
+        groups.setdefault(name.casefold(), []).append(name)
+    dupes = sorted(fold for fold, names in groups.items() if len(names) > 1)
+    if dupes:
+        raise EnvRefused(dupes[0].upper(), "env_name_ambiguous")
+
+
+def _build_nt_child_env(
+    engine: str,
+    *,
+    home: str,
+    auth_mode: str | None,
+    route: ChildRoute | None,
+    parent: Mapping[str, str] | None,
+    overrides: Mapping[str, str] | None,
+) -> ValidatedEnv:
+    """Windows allow-list. No POSIX owner check, and no value is copied unless its name is listed.
+
+    Route-owned names (the vendor key, the base URL, the provider switches) are still taken from
+    ``route`` after the parent is filtered, as on Linux. The parent's own copies of those names
+    stay in ``dropped``. ``USERPROFILE``, ``APPDATA`` and ``LOCALAPPDATA`` are written from
+    ``home`` and are not a parent value and not an override.
+    """
+
+    profile = profile_for(engine)
+    if profile is None:
+        raise EnvRefused(None, "unknown_engine")
+    if auth_mode is None:
+        raise EnvRefused(None, "auth_mode_missing")
+    if not isinstance(auth_mode, str) or auth_mode not in AUTH_MODES:
+        raise EnvRefused(None, "auth_mode_unknown")
+    route_env = _route_env(profile, auth_mode, route)  # refuses before anything is read from the parent
+    if not _nt_home_ok(home):
+        raise EnvRefused("HOME", "home_unsafe")
+    source = dict(os.environ if parent is None else parent)
+    _nt_refuse_ambiguous(source)
+    inherited = {name.casefold(): name for name in NT_INHERITED_NAMES}
+    home_folds = {name.casefold() for name in NT_HOME_NAMES}
+    # Windows names are one name in any case, so an override is held to the denied names in any case too.
+    denied_folds = {name.casefold() for name in (*_OVERRIDE_DENIED_NAMES, *profile.scrub, *profile.passthrough)}
+    found: dict[str, object] = {}
+    for name, value in source.items():
+        canonical = inherited.get(name.casefold())
+        if canonical is not None:
+            found[canonical] = value
+    for name, value in (overrides or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
+            raise EnvRefused(None, "override_malformed")
+    if overrides:
+        _nt_refuse_ambiguous(overrides)
+    for name, value in (overrides or {}).items():
+        fold = name.casefold()
+        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
+            raise EnvRefused(name, "override_denied")
+        canonical = inherited.get(fold)
+        if canonical is None:
+            raise EnvRefused(name, "override_not_allowed")
+        found[canonical] = value
+    for name, value in found.items():
+        if not isinstance(value, str) or "\0" in value:
+            raise EnvRefused(name, "value_malformed")
+    env: dict[str, str] = {name: value for name, value in found.items()}  # checked str above
+    kept = {name.casefold() for name in env} | home_folds
+    dropped = tuple(sorted(name for name in source if isinstance(name, str) and name.casefold() not in kept))
+    env.update(_nt_profile_paths(home))
+    leaked = sorted(name for name in env if name in profile.scrub
+                    or (name not in NT_INHERITED_NAMES and name not in NT_HOME_NAMES and _DENIED.search(name)))
+    if leaked:  # unreachable by construction; kept so a later edit to the allow-list fails closed
+        raise EnvRefused(leaked[0], "scrub_failed")
+    env.update(route_env)  # last: only what this call's route named, never a parent or override value
+    return ValidatedEnv(env, engine, dropped, auth_mode=auth_mode, _seal=ValidatedEnv._seal)
 
 
 def _posix_euid() -> int | None:
@@ -626,6 +791,8 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
     component ends the walk: the rest cannot be a link yet, and the caller decides whether that is safe.
     """
 
+    if "\0" in path:
+        return None, False, "value_malformed"
     if not os.path.isabs(path):
         return None, False, "value_relative"
     if _PERSPECTIVE.match(path):
@@ -661,6 +828,8 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
         except OSError:
             return None, False, "value_unreadable"
         if not stat.S_ISLNK(st.st_mode):
+            if pending and not stat.S_ISDIR(st.st_mode):
+                return None, False, "value_unreadable"  # the child cannot walk on through a non-directory
             current = candidate
             continue
         hops += 1
@@ -668,7 +837,10 @@ def _resolve(path: str) -> tuple[str | None, bool, str | None]:
             return None, False, "value_link_loop"
         if st.st_uid not in (0, euid) or not _owned_chain(current):
             return None, False, "value_chain_unsafe"
-        target = os.readlink(candidate)
+        try:
+            target = os.readlink(candidate)
+        except OSError:
+            return None, False, "value_unreadable"
         if os.path.isabs(target):
             if _PERSPECTIVE.match(target):
                 return None, False, "value_perspective"
@@ -681,9 +853,14 @@ def _unsafe_file(path: str) -> str | None:
     real, missing, cause = _resolve(path)
     if cause is not None:
         return cause
+    if path.endswith(("/", "/.")):  # names a directory, which the parts of the path no longer show
+        return "value_file_unsafe"
     if missing:  # harmless only where no one else can create it
         return None if _owned_chain(_existing_ancestor(real)) else "value_missing"
-    st = os.stat(real)
+    try:
+        st = os.lstat(real)
+    except OSError:
+        return "value_unreadable"
     euid = _posix_euid()
     if euid is None:
         return "owner_check_unsupported"
@@ -700,7 +877,11 @@ def _unsafe_dir(path: str) -> str | None:
         return cause
     if missing:
         return None if _owned_chain(_existing_ancestor(real)) else "value_missing"
-    if not stat.S_ISDIR(os.stat(real).st_mode):
+    try:
+        mode = os.lstat(real).st_mode
+    except OSError:
+        return "value_unreadable"
+    if not stat.S_ISDIR(mode):
         return "value_dir_unsafe"
     return None if _owned_chain(real) else "value_chain_unsafe"
 
@@ -930,6 +1111,8 @@ def _star_match(pattern: str, text: str) -> bool:
     kept so that every input gives the result it gave before.
     """
 
+    if "\n" not in pattern and "\n" not in text:
+        return _star_match_line(pattern, text)
     lines, texts = pattern.split("\n"), text.split("\n")
     return len(lines) == len(texts) and all(map(_star_match_line, lines, texts))
 
@@ -1100,9 +1283,11 @@ def _no_proxy_ip(entry: str):
         text = entry
     elif not re.fullmatch(r"0|[1-9][0-9]*", prefix):
         return None
-    bracketed = re.fullmatch(r"\[([^\]]*)\](?::[0-9]*)?", text)
+    bracketed = re.fullmatch(r"\[([^\]]*)\](?::([0-9]*))?", text)
     if bracketed:
-        text = bracketed[1]
+        text, port = bracketed[1], bracketed[2]
+        if slash and port is not None and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) < 65536):
+            return None
     elif text.count(":") == 1:  # ip:port; two or more colons are a bare IPv6 address
         text, port = text.split(":")
         if slash and not (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) < 65536):
@@ -1224,7 +1409,46 @@ def _unsafe_proxy(value: str, schemes: tuple[str, ...] = ("http", "https")) -> s
     return None
 
 
+# One wrapper-pin walk's answers (path -> bool), set by ``owned_chain_scope`` for that walk only; None elsewhere.
+class _ChainScope(threading.local):
+    def get(self):
+        return getattr(self, "memo", None)
+
+
+_CHAIN_SCOPE = _ChainScope()
+
+
+class _OwnedChainScope:
+    """Context manager for ``owned_chain_scope`` (no extra module imports; ``child_env`` import gate stays intact)."""
+
+    def __init__(self) -> None:
+        self._previous = None
+
+    def __enter__(self) -> None:
+        self._previous = _CHAIN_SCOPE.get()
+        _CHAIN_SCOPE.memo = {}
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        _CHAIN_SCOPE.memo = self._previous
+        self._previous = None
+
+
+def owned_chain_scope() -> _OwnedChainScope:
+    """Answer ``_owned_chain`` once per path inside the block, from a dict that ends with it: for one walk of a
+    tree this process only reads (``wrapper_pin._manifest``). Never held across a launch, never an lru_cache."""
+    return _OwnedChainScope()
+
+
 def _owned_chain(path: str) -> bool:
+    memo = _CHAIN_SCOPE.get()
+    if memo is None:
+        return _owned_chain_walk(path)
+    if path not in memo:
+        memo[path] = _owned_chain_walk(path)
+    return memo[path]
+
+
+def _owned_chain_walk(path: str) -> bool:
     """Every directory from / to ``path`` is root's or ours, and no one else can rename what is in it.
 
     A root-owned sticky directory above it (``/tmp``) may be world-writable: there only an entry's owner can
@@ -1259,8 +1483,17 @@ def _lexical_dir(path: str) -> str:
     (Devin r4508023438), so ``link`` and ``link/`` have to name the same entry. ``Path``
     does that lexically and does not collapse ``..``, which would drop an intermediate symlink.
     A path that still ends in ``..`` names no entry of its own; ``_private_dir`` refuses it.
+    On Windows (``os.name == "nt"``) the same is done by string with ``os.path``: the drive and
+    the root are kept, and the names are joined by ``os.path.sep`` with empty and ``.`` names left out.
     """
 
+    if os.name == "nt":
+        drive, rest = os.path.splitdrive(path)
+        if os.path.altsep:
+            rest = rest.replace(os.path.altsep, os.path.sep)
+        root = os.path.sep if rest.startswith(os.path.sep) else ""
+        names = [part for part in _nt_parts(path) if part != "."]
+        return (drive + root + os.path.sep.join(names)) or "."
     return str(Path(path))
 
 
@@ -1297,13 +1530,35 @@ def _tmp_bases() -> list[str]:
     return [tempfile.gettempdir(), "/tmp"]
 
 
+def _private_parent(path: str) -> bool:
+    """Every folder from / to ``path`` may hold a private child: root's or ours, and writable by others only
+    where root owns it and it is sticky (/tmp). ``_owned_chain`` refuses a world-writable LAST folder, so it
+    cannot be asked of the base itself."""
+    euid, parts = _posix_euid(), Path(path).parts
+    if euid is None:
+        return False
+    try:
+        for i in range(1, len(parts) + 1):
+            st = os.lstat(os.path.join(*parts[:i]))
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, euid):
+                return False
+            if st.st_mode & 0o022 and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _make_route_tmp() -> str:
     # The daemon's own TMPDIR may name a directory someone else can write (Devin r4503135904). Make the root,
     # then keep it only if its whole resolved chain passes the owned-chain rule; otherwise remove it and try
     # the next base. No safe base refuses rather than handing children a root another user could swap.
     for base in _tmp_bases():
+        real = os.path.realpath(base)
+        if not _private_parent(real):
+            continue
         try:
-            path = tempfile.mkdtemp(prefix="recursion-child-tmp-", dir=os.path.realpath(base))
+            path = tempfile.mkdtemp(prefix="recursion-child-tmp-", dir=real)
         except OSError:
             continue
         if _owned_chain(path):

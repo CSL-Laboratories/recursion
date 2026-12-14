@@ -29,6 +29,7 @@ from socketserver import ThreadingMixIn
 from threading import Lock, Thread
 import time
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+from urllib.parse import unquote
 
 from recursion_core.gui import compose
 from recursion_core.gui.client import ControlClient, ControlError
@@ -63,6 +64,7 @@ STOP_RESERVED_THREADS = 2  # beyond MAX_REQUEST_THREADS, for POST /stop only
 RECV_TIMEOUT_S = 2.0      # one read or write
 HEADER_DEADLINE_S = 5.0   # the request line and every header, from the accept
 BODY_DEADLINE_S = 10.0    # the rest of the request, once the headers are in
+MAX_LIVE_THREADS = 64     # connection threads alive at once, those of connections closed to make room included
 
 
 class _DeadlineReader(io.RawIOBase):
@@ -98,6 +100,11 @@ class _Handler(WSGIRequestHandler):
 
     def parse_request(self):
         parsed = super().parse_request()
+        if parsed and self.request_version == "HTTP/0.9":
+            # A request line with no version: http.server reads no headers for it on 3.13 and later (a plain
+            # dict stands in), so there is no Host or token to check. Refused before any header is read.
+            self.send_error(400, "a request needs an HTTP version")
+            return False
         if parsed and (len(self.headers.get_all("Content-Length", ())) > 1
                        or self.headers.get("Transfer-Encoding") is not None):
             # One Content-Length and no transfer coding: this server reads a body by its length only.
@@ -120,6 +127,7 @@ class _Server(ThreadingMixIn, WSGIServer):
 
     def __init__(self, *args):
         self._gate = Lock()
+        self._live = 0        # connection threads started and not yet ended (MAX_LIVE_THREADS)
         self._reading = {}    # connections still sending headers, oldest first
         self._working = {}    # connections whose request is being answered -> is it a Stop
         super().__init__(*args)
@@ -127,21 +135,26 @@ class _Server(ThreadingMixIn, WSGIServer):
     def process_request(self, request, client_address):
         evicted = None
         with self._gate:
+            # A connection closed to make room keeps its thread until that thread sees the end of its read.
+            # Past MAX_LIVE_THREADS a new connection is refused at once, so a flood of connects never grows the
+            # threads without bound, whatever the platform does with a read on a shut socket.
+            spare = self._live < MAX_LIVE_THREADS
             # Readers fill what answering leaves free, and never fewer than Stop's reserve.
             readers = max(MAX_REQUEST_THREADS - len(self._working), STOP_RESERVED_THREADS)
-            full = len(self._reading) >= readers
-            if full and self._reading:
+            full = not spare or len(self._reading) >= readers
+            if full and spare and self._reading:
                 evicted = next(iter(self._reading))
                 del self._reading[evicted]
                 full = False
             if not full:
                 self._reading[request] = None
+                self._live += 1
         if evicted is not None:
             try:
                 evicted.shutdown(socket.SHUT_RDWR)  # its thread sees the end of the read and leaves
             except OSError:
                 pass
-        if full:  # every thread is answering a request: refuse this one, never queue behind them
+        if full:  # no thread may start for it now: refuse this one, never queue it
             self.shutdown_request(request)
             return
         try:
@@ -165,7 +178,9 @@ class _Server(ThreadingMixIn, WSGIServer):
         allowance like any other Stop and tracked until it is done. Its connection was shut when it
         was evicted, so its client sees a closed connection and no answer.
         """
-        stop = (method, path.split("?", 1)[0]) == ("POST", "/stop")
+        # Match wsgiref's PATH_INFO decoding before deciding whether Stop owns a slot.
+        path_info = unquote(path.split("?", 1)[0], encoding="iso-8859-1")
+        stop = (method, path_info) == ("POST", "/stop")
         with self._gate:
             if request not in self._reading and not stop:
                 return False  # evicted: never dispatch a buffered GET/POST past the thread cap
@@ -177,9 +192,11 @@ class _Server(ThreadingMixIn, WSGIServer):
             return True
 
     def _forget(self, request):
+        """Once for each connection given a thread: when that thread ends, or when it could not be started."""
         with self._gate:
             self._reading.pop(request, None)
             self._working.pop(request, None)
+            self._live -= 1
 
 
 class LoopbackGUI:

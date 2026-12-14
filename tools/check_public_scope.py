@@ -41,7 +41,20 @@ FORBIDDEN = [
     r"guerra-construction",
     r"santa-clara",
 ]
-PATTERN = re.compile("|".join(FORBIDDEN), re.IGNORECASE)
+
+
+def _spellings(entry: str) -> str:
+    """ENTRY widened to the spellings code uses: words joined by '-', '_', ' ' or nothing (snake_case,
+    CamelCase, joined), and a word edge that only a letter or digit breaks, so '_' is an edge too."""
+    core = entry.replace("[- ]", "-")
+    lead, trail = core.startswith(r"\b"), core.endswith(r"\b")
+    core = core.removeprefix(r"\b").removesuffix(r"\b").replace("-", "[-_ ]?")
+    return (r"(?<![a-z0-9])" if lead else "") + core + (r"(?![a-z0-9])" if trail else "")
+
+
+PATTERN = re.compile("|".join(_spellings(entry) for entry in FORBIDDEN), re.IGNORECASE)
+_BOMS = ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16"))
 
 SKIP_DIRS = {".git", "__pycache__", ".ruff_cache", ".codex-tmp", "node_modules"}
 SKIP_SUFFIX = {
@@ -119,6 +132,26 @@ def iter_commit_files(commit: str):
         pos = start + size + 1
 
 
+def decode(data: bytes) -> str:
+    """The text the scan reads from DATA, whatever its encoding: a UTF-32 or UTF-16 byte-order mark is
+    honoured, NUL bytes are dropped (UTF-16 without a mark), and a byte that is not UTF-8 becomes U+FFFD,
+    so every ASCII letter of the file is read and no text file is skipped."""
+    for bom, codec in _BOMS:
+        if data.startswith(bom):
+            try:
+                return data.decode(codec)
+            except UnicodeDecodeError:
+                break
+    return data.replace(b"\0", b"").decode("utf-8", "replace")
+
+
+def scan_path(rel: str, violations: list[str]) -> None:
+    """The file's own path is scanned too: a module or folder name is an identifier."""
+    match = PATTERN.search(rel)
+    if match:
+        violations.append(f"{rel}: '{match.group(0)}': in the path")
+
+
 def scan_text(rel: str, text: str, violations: list[str]) -> None:
     for number, line in enumerate(text.splitlines(), 1):
         match = PATTERN.search(line)
@@ -128,18 +161,28 @@ def scan_text(rel: str, text: str, violations: list[str]) -> None:
 
 def main_working_tree() -> int:
     violations: list[str] = []
+    unread: list[str] = []
     for path in iter_files():
+        rel = path.relative_to(ROOT).as_posix()
+        scan_path(rel, violations)
         try:
-            text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+            data = path.read_bytes()
+        except OSError as error:
+            unread.append(f"{rel}: {type(error).__name__}")
             continue
-        scan_text(str(path.relative_to(ROOT)), text, violations)
+        scan_text(rel, decode(data), violations)
 
+    if unread:
+        print(f"FAIL: {len(unread)} file(s) could not be read, so the scope gate cannot pass")
+        for item in unread:
+            print(" -", item)
     if violations:
         print("FAIL: other-project identifiers present in the public repository")
         for violation in violations:
             print(" -", violation)
         print(f"\n{len(violations)} violation(s)")
+        return 1
+    if unread:
         return 1
 
     print("PASS: no other-project identifiers found in repository text files")
@@ -158,11 +201,8 @@ def main_commit(rev: str) -> int:
     print(f"scope gate: reading the files of commit {commit} ('{rev}'), not the working tree")
     violations: list[str] = []
     for rel, data in files:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        scan_text(rel, text, violations)
+        scan_path(rel, violations)
+        scan_text(rel, decode(data), violations)
 
     if violations:
         print(f"FAIL: other-project identifiers present in commit {commit}")

@@ -43,7 +43,8 @@ def spawn(
         raise EnvRefused(None, "platform_unsupported")
     if type(env) is not ValidatedEnv:
         raise TypeError("spawn needs the ValidatedEnv build_child_env returned, not a plain mapping")
-    if isinstance(argv, (str, bytes)) or not argv or not all(isinstance(item, str) for item in argv):
+    if (isinstance(argv, (str, bytes)) or not argv or not all(isinstance(item, str) for item in argv)
+            or any("\0" in item for item in argv)):
         raise EnvRefused(None, "argv_malformed")
     bad = sorted(_FORBIDDEN.intersection(popen_kwargs))
     if "start_new_session" in popen_kwargs and popen_kwargs["start_new_session"] is not True:

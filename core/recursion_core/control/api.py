@@ -121,6 +121,64 @@ class _RegistryError(Exception):
     pass
 
 
+class ArgumentError(ValueError):
+    """One refused argument of a built-in method: ``str(err)`` is the field's name, or ``arguments_invalid``."""
+
+
+ARGUMENTS_INVALID = "arguments_invalid"
+# method -> (required fields in the order the method checks them, optional fields in the same order)
+_FIELDS = {
+    "run.start": (("tenant", "engine", "prompt"), ("client_key",)),
+    "run.stop": (("run_id",), ()),
+    "run.status": (("run_id",), ()),
+    "run.list": ((), ("limit", "after")),
+}
+
+
+def _text(value, *, empty: bool = False) -> bool:
+    if type(value) is not str or not (value or empty):
+        return False
+    try:
+        value.encode("utf-8")  # JSON can carry an unpaired surrogate
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def control_params(method: str, params: Mapping | None) -> dict:
+    """A fresh ``dict`` of ``params`` for ``method`` once every field is checked, or ArgumentError naming the first
+    field refused, in the words the method gives when it checks that field itself (``tenant``, ``limit``, ...).
+
+    Nothing is coerced: the container is a mapping with text keys (never a list of pairs made into one), every name
+    is the method's own, and every value has its type. None is no arguments, and an optional field given as None is
+    the same as one left out. An empty ``client_key`` is a key like any other (the start path dedupes on any text),
+    so it goes through; every other text field must be non-empty. A method this table does not name is passed
+    through as a copy, for it to answer."""
+    if params is None:
+        params = {}
+    if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
+        raise ArgumentError(ARGUMENTS_INVALID)
+    params = dict(params)
+    if method not in _FIELDS:
+        return params
+    required, optional = _FIELDS[method]
+    for name in required:
+        if not _text(params.get(name)):
+            raise ArgumentError(name)
+    for name in optional:
+        value = params.get(name)
+        if value is None:
+            continue
+        if name == "limit":
+            if type(value) is not int or not 1 <= value <= LIST_LIMIT_MAX:
+                raise ArgumentError(name)
+        elif not _text(value, empty=name == "client_key"):
+            raise ArgumentError(name)
+    if not params.keys() <= set(required + optional):
+        raise ArgumentError(ARGUMENTS_INVALID)
+    return params
+
+
 def _new_run_id() -> str:
     return f"run-{uuid.uuid4().hex}"
 
@@ -151,8 +209,12 @@ class ControlAPI:
         self._failed: set[str] = set()  # starts that raised but whose start_failed write failed
 
     def call(self, method: str, params: Mapping | None = None) -> dict:
+        try:  # every argument is checked before anything acts on any of them
+            params = control_params(method, params)
+        except ArgumentError as err:
+            return {"code": REQUEST_INVALID, "detail": str(err)}
         try:
-            return self._call(method, dict(params or {}))
+            return self._call(method, params)
         except _RegistryError as err:  # every method answers with a typed code (red-team r2 finding 1)
             return {"code": REGISTRY_UNAVAILABLE, "detail": str(err)}
 
@@ -189,16 +251,38 @@ class ControlAPI:
             return {"code": REQUEST_INVALID, "detail": "limit"}
         if after is not None and (not isinstance(after, str) or not after):
             return {"code": REQUEST_INVALID, "detail": "after"}
-        runs = self._reg("list")
-        if after is not None:
-            at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
-            if at is None:
+        page = self._page(after, limit)
+        if page is not None:
+            known, runs = page
+            if not known:
                 return {"code": REQUEST_INVALID, "detail": "after_unknown"}
-            runs = runs[at + 1:]
+        else:
+            runs = self._reg("list")
+            if after is not None:
+                at = next((i for i, rec in enumerate(runs) if rec.get("run_id") == after), None)
+                if at is None:
+                    return {"code": REQUEST_INVALID, "detail": "after_unknown"}
+                runs = runs[at + 1:]
         if limit is not None and len(runs) > limit:
             runs = runs[:limit]
             return {"code": OK, "runs": runs, "next_after": runs[-1]["run_id"]}
         return {"code": OK, "runs": runs}
+
+    def _page(self, after, limit):
+        """``(after_known, runs)`` from a registry that pages itself (``list_page``): at most ``limit + 1`` runs,
+        so one more than ``limit`` still means a next page. None with no limit, or when the registry does not page
+        itself (it has only ``list``, or answers None): the caller pages ``list()`` as before. A failure is reported
+        as a failure of ``list``, the read this call stands for."""
+        pager = getattr(self._registry, "list_page", None) if limit is not None else None
+        if not callable(pager):
+            return None
+        try:
+            page = pager(after, limit)
+        except Exception as err:
+            raise _RegistryError(f"list:{type(err).__name__}") from err
+        if type(page) is not tuple or len(page) != 2 or type(page[1]) is not list:
+            return None
+        return page
 
     # -- start --------------------------------------------------------------------------------
     def start(self, params: Mapping) -> dict:
@@ -222,11 +306,13 @@ class ControlAPI:
                     self._start_locks[slot_key] = slot
                 slot[1] += 1
             lock_key = _start_lock_key(slot_key)
-            self._locks.acquire(self._local.owner, [lock_key])
-            try:
-                return self._start(params)
+            try:  # the count is dropped even when the wait for the lock is interrupted
+                self._locks.acquire(self._local.owner, [lock_key])
+                try:
+                    return self._start(params)
+                finally:
+                    self._locks.release(self._local.owner, [lock_key])
             finally:
-                self._locks.release(self._local.owner, [lock_key])
                 with self._locks_lock:
                     slot[1] -= 1
                     if slot[1] == 0 and self._start_locks.get(slot_key) is slot:

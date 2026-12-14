@@ -1,48 +1,145 @@
 # Recursion
 
-**Recursion v3** is a provider-neutral agent platform: a harness with its own client,
-execution kernel, context/compaction engine and multi-node fabric, plus adapters for
-supported upstream harnesses. The v3 specifications, research and decision log that used to
-live under `docs/` and `state/` moved to csl-research under CSL-536: see
-[`contracts/recursion/history/`](https://github.com/CSL-Laboratories/csl-research/tree/f9d8526acbaf02abb227b38d88ed95e170a1f6d4/contracts/recursion/history). The next product contract
-will be a `PRODUCT.md` in csl-research.
+Recursion supervises coding agent sessions on one Linux machine. A per-user daemon,
+`recursiond`, starts each session in its own systemd user unit and records it.
+`recursion-control` is its command-line client. A Stop answers `stopped` only with proof
+that the session's control group is empty or removed; otherwise it answers `pending`.
 
-V1/v2 — the previous Hermes-based supervisor and control plane — are **retired**. They were
-removed from the trunk on 2026-09-28 and remain recoverable from the
-`pre-v3-clean-cut-20260928` tag.
+This build runs on Linux only. On Windows and macOS every `recursiond` command answers
+`platform_unsupported` and changes nothing. Nothing is published to a package index: you
+install from a checkout of this repository.
 
-Start here:
+## Requirements
 
-- [csl-research `contracts/recursion/history/`](https://github.com/CSL-Laboratories/csl-research/tree/f9d8526acbaf02abb227b38d88ed95e170a1f6d4/contracts/recursion/history) — the former `docs/` and `state/` records, byte for byte
-- [CONTRIBUTING.md](CONTRIBUTING.md) — how to contribute
-- [ANCHOR.md](ANCHOR.md) — why the work exists; [CONTROL_PLANE.md](CONTROL_PLANE.md) — who decides
+- Linux with a systemd user manager.
+- Lingering for your account, so your user units keep running after you log out:
+  `loginctl enable-linger "$USER"` (some systems ask for `sudo`).
+- Free-threaded CPython 3.14 (`python3.14t`). On such a build
+  `python3.14t -c 'import sys; print(sys._is_gil_enabled())'` prints `False`.
+- An agent CLI on this machine: Claude Code (`claude`) or Codex (`codex`). Recursion
+  installs no engine and signs nothing in. Each supervised engine runs with `HOME` set
+  to its own private home (`~/.local/state/recursion/homes/<engine>`, or under
+  `$XDG_STATE_HOME/recursion/homes/<engine>`) and with `CLAUDE_CONFIG_DIR` and
+  `CODEX_HOME` scrubbed, so a normal login under your account `$HOME` is not shared.
+  Before your first session, sign the engine in with `HOME` pointed at that private
+  home (for example `HOME="$HOME/.local/state/recursion/homes/claude_code" claude`).
+- Access to a package index for the build backend (`uv_build`) and for `cryptography`.
 
-> Governance note: `CONTROL_PLANE.md` and `ANCHOR.md` are the operative authority and scope
-> records. They already describe Recursion v3 (D-017, 2026-09-28); the older claim that they
-> "still describe the pre-v3 control plane" was stale. Neither file is edited in the
-> 2026-10-24 spec amendment (`ANCHOR.md` is a protected path with no founder authoring
-> session). GUI-timing supersession for ANCHOR's "terminal first, GUI later" is already
-> D-038; additions beyond D-038 live in `docs/v3/AMENDMENT-2026-10-24.md` (now in csl-research
-> history, see above). Status:
-> amendment proposed (2026-10-24); acceptance is a human decision by the owner.
+## Install
 
-## Layout
+From the top folder of a checkout:
+
+```bash
+python3.14t -m venv ~/.local/share/recursion/venv
+~/.local/share/recursion/venv/bin/pip install ".[plugins]"
+export PATH="$HOME/.local/share/recursion/venv/bin:$PATH"
+```
+
+The `plugins` extra installs `cryptography`. Without it, `recursiond install` makes no
+authority key and no ledger, and every plugin is refused.
+
+`recursiond install` writes this environment's interpreter into the unit. Keep the
+environment where it is; after you move or rebuild it, run `recursiond upgrade`.
+
+## Check the machine
+
+```bash
+recursiond doctor
+```
+
+One line per check: `ok`, `warn`, `fail` or `unknown`, with the next step for a `fail`.
+Before `recursiond install` and `recursiond up`, the checks `daemon.unit`, `daemon.socket`,
+`store.ledger` and `store.breaker` can be `fail`. The exit status is 0 only when no check
+is `fail`.
+
+## Set up and start
+
+```bash
+recursiond install
+```
+
+It prints one JSON object. It creates the daemon's stores, makes this install's authority
+key under `~/.config/recursion/authority/` (owner-only; it cannot be recovered), and writes
+the user unit `~/.config/systemd/user/recursion-daemon.service`. Running it again changes
+nothing.
+
+`install` refuses `folder_untrusted` when `~/.config`, `~/.local` or a folder it uses below
+them can be written by group or others; the answer names the folder. Run `chmod go-w` on
+that folder, then `recursiond install` again.
+
+Name the route for each engine you use in `~/.config/recursion/routes.json`. The file must
+not be writable by group or others (`chmod 600`). Nothing is defaulted: an engine with no
+entry is refused `route_not_configured`. For Claude Code:
+
+```json
+{"routes": {"claude_code": {"model": "<model name>",
+  "connection": {"kind": "subscription", "id": "<a name for this login>"},
+  "api_key_helper": "absent", "deadline_s": 3600, "binary": "/absolute/path/to/claude"}}}
+```
+
+`core/recursion_core/daemon/README.md` lists the route fields and what this build refuses,
+API-key routes among them.
+
+```bash
+recursiond up
+```
+
+`up` refuses while any doctor check other than `daemon.socket` is `fail`. On success it
+prints `{"code": "ok", "gui": "http://127.0.0.1:8765"}` once the control socket answers.
+How a browser receives its device token for that page is not settled in this build, so
+this README does not use it.
+
+## Verify
+
+```bash
+recursiond doctor
+recursion-control list
+```
+
+Both exit 0 when the daemon is up.
+
+## First session
+
+```bash
+recursion-control start --tenant me --engine claude_code --prompt "say hello"
+recursion-control status <run_id>
+recursion-control stop <run_id>
+```
+
+`start` prints the run with its `run_id`. Exit codes: 0 ok, started or stopped; 3 pending
+(the Stop is not confirmed yet); 4 unknown run; 1 any other error; 2 a usage error.
+`recursion-control conditions` lists what is refused, uncertain, stale, unreconciled or
+unavailable.
+
+## Remove
+
+```bash
+systemctl --user disable --now recursion-daemon.service
+recursiond uninstall
+~/.local/share/recursion/venv/bin/pip uninstall csl-recursion
+```
+
+`uninstall` removes only the unit it wrote, and refuses while the unit is still enabled.
+The state folder (`~/.local/state/recursion`, or `$XDG_STATE_HOME/recursion`) and
+`~/.config/recursion`, with the authority key and `routes.json`, stay; delete them by hand.
+
+## Repository layout
 
 | Path | What it is |
 |---|---|
-| `docs/` | only the operational files this repository's code, a gate or CI reads (`docs/ci-event-contract.md`, `docs/v3/x1/`). Every other doc goes to [csl-research](https://github.com/CSL-Laboratories/csl-research) (CSL-536). |
-| `experiments/v3/` | runnable product checks only. Earlier runs are kept as evidence in csl-research [`contracts/recursion/evidence/experiments/v3/`](https://github.com/CSL-Laboratories/csl-research/tree/d29bb4a4bec86fb6637eaa7ec3afeaab083eb0e0/contracts/recursion/evidence/experiments/v3) (CSL-596). |
+| `core/recursion_core/` | the Python package: daemon, installer, control clients and plugin checks |
+| `pyproject.toml` | the `csl-recursion` distribution and its two commands |
+| `contract/PRODUCT.pin.json` | pin to the product contract in csl-research (repository, full commit, path, SHA-256); `tools/check_product_pin.py` checks it (CSL-585) |
+| `tools/` | the repository gate (`tools/ci_gate.py`) and its checks |
 | `schemas/control-plane/v3/` | v3 contract schemas (planning, execution, integrity) |
 | `scripts/v3/` | v3 planning replay and validation |
 | `scripts/tests/v3/` | v3 M1 test programs and fixtures |
-| `state/` | `INBOX.md` (optional escalation) and `PROPOSALS.md` (protected-change proposals). The frozen decision log moved to csl-research history. |
-| `contract/PRODUCT.pin.json` | pin to the product contract in csl-research (repository, full commit, path, SHA-256); `tools/check_product_pin.py` checks it (CSL-585) |
+| `state/` | `INBOX.md` (optional escalation) and `PROPOSALS.md` (protected-change proposals) |
 
-## Retired
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute. [SECURITY.md](SECURITY.md) is the
+security policy, still a draft. [ANCHOR.md](ANCHOR.md) says why the work exists;
+[CONTROL_PLANE.md](CONTROL_PLANE.md) says who decides.
 
-The v1/v2 custom harness — the Hermes executive, supervisor loop, decision queue, project
-pilot and reconciler, `work.sh`/`publish.sh`, the MVP contract kernel, execution fabric,
-remote adapters, and their configs and deployment units — was removed from the trunk on
-2026-09-28 because it contributed no dependency to v3.
-Nothing is lost: the complete prior tree is at tag `pre-v3-clean-cut-20260928` and in git
-history.
+## Licence
+
+Apache License 2.0. See `LICENSE` and `NOTICE`.

@@ -1438,8 +1438,7 @@ def _create_first_store(path: Path) -> None:
             info = directory.stat()
             if stat.S_IMODE(info.st_mode) & 0o077 or not os.access(directory, os.W_OK | os.X_OK):
                 raise InstallRefused("revocation_store_invalid")
-        directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(directory, 0o700)
+        _make_profile_dirs(directory, "revocation_store_invalid")
         info = os.lstat(directory)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise InstallRefused("revocation_store_invalid")
@@ -1515,10 +1514,86 @@ def _require_config(config: Path) -> None:
     # lstat first: a link, a non-directory, another owner or group or other write refuses, and nothing
     # is changed. Only a directory this call created gets its mode set.
     if not _lexists(config):
-        config.parent.mkdir(parents=True, exist_ok=True)
-        _make_dir(config)
+        _make_profile_dirs(config)
     _require_owner_only_config(config)
     _require_owned_dir(config)
+    _require_directory_way(config)
+
+
+def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted", *, absent_ok=False) -> tuple[Path, tuple[str, ...]]:
+    """Match daemon.plugins.plugin_directory_verdict without importing the daemon.
+
+    Walk link targets and '..' as the kernel does. A writable sticky ancestor
+    is trusted only when its next entry already exists and belongs to us.
+    Return the resolved existing directory and any safe missing components.
+    """
+    def refuse(where, reason):
+        raise InstallRefused(code, detail=f"{where}: {reason}", show_detail=True)
+
+    def components(text):
+        return [part for part in text.split("/") if part not in ("", ".")]
+
+    try:
+        text = os.fspath(path)
+        if not text.startswith("/"):
+            text = os.path.join(os.getcwd(), text)
+        todo = components(text)
+        way = [("/", os.lstat("/"))]
+        links = set()
+        while todo:
+            name = todo.pop(0)
+            if name == "..":
+                if len(way) > 1:
+                    way.pop()
+                continue
+            folder, info = way[-1]
+            below = os.path.join(folder, name)
+            try:
+                entry = os.lstat(below)
+            except (FileNotFoundError, NotADirectoryError):
+                entry = None
+            if info.st_uid not in (0, os.geteuid()):
+                refuse(folder, "owned by another user")
+            if info.st_mode & 0o022 and not (
+                    info.st_mode & stat.S_ISVTX and entry is not None and entry.st_uid == os.geteuid()):
+                refuse(folder, "writable by group or world without a trusted sticky entry")
+            if entry is None:
+                if absent_ok and ".." not in todo:
+                    return Path(folder), (name, *todo)
+                refuse(below, "no directory at that path")
+            if todo and not stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode):
+                refuse(below, "no directory at that path")
+            if not todo:
+                _require_owned_dir(Path(below), code)
+                return Path(below), ()
+            if stat.S_ISLNK(entry.st_mode):
+                identity = (entry.st_dev, entry.st_ino)
+                if identity in links:
+                    refuse(below, "a loop of symbolic links")
+                links.add(identity)
+                target = os.readlink(below)
+                if target.startswith("/"):
+                    del way[1:]
+                todo[:0] = components(target)
+            else:
+                way.append((below, entry))
+        _require_owned_dir(Path(way[-1][0]), code)
+        return Path(way[-1][0]), ()
+    except OSError as exc:
+        refuse(path, type(exc).__name__)
+
+
+def _make_profile_dirs(path: Path, code: str = "plugin_directory_untrusted") -> None:
+    """Create each missing component privately, leaving existing permissions alone."""
+    directory, missing = _require_directory_way(path, code, absent_ok=True)
+    for name in missing:
+        directory = directory / name
+        try:
+            _make_dir(directory)
+        except OSError as exc:
+            raise InstallRefused(code, detail=type(exc).__name__) from None
+        _require_directory_way(directory, code)
+    _require_directory_way(path, code)
 
 
 def _require_owner_only_config(config: Path) -> None:

@@ -2967,11 +2967,12 @@ INDIRECT = {
     "host_gil_enabled": "plugin_security/host_channel.py",
     "host_start_refused": "plugin_security/host_channel.py",
     "plugin_wall_unproven": "plugin_security/host_channel.py",
+    # stores.open_store builds it from the store's prefix; Authority raises it again from the tuple it spells.
+    "ledger_missing": "plugin_security/authority.py",
 }
 
 # Codes an open pull request adds; their rows stand before the code does.
 PENDING = {
-    "state_dir_not_a_folder": "#720 events/hooks.py",
     "GIL_REENABLED_FAULT": "W4c-1 daemon/runtime_policy.py",
     "page_size_unexpected": "#726 events/db.py",
     "read_in_transaction": "#726 events/db.py",

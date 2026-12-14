@@ -9,7 +9,8 @@ failing file, so this harness lets the Linux gate see the same thing first.
 Each simulation is a child interpreter. Before any ``recursion_core`` import it applies:
 
 * ``os.name = "nt"`` and ``sys.platform = "win32"``, which the skips and the platform guards read;
-* the ``os`` and ``socket`` names Windows CPython lacks that core/ reads are deleted;
+* the ``os`` and ``socket`` names Windows CPython lacks that core/ reads are deleted, and ``socket.socketpair``
+  becomes Windows' loopback TCP pair (this host's needs the deleted ``AF_UNIX``);
 * POSIX-only modules (``fcntl``, ``termios``, ``pwd``, ``grp``, ``resource``) are hidden through
   ``sys.modules``, so importing one raises ImportError as on Windows;
 * ``Path(...)`` keeps making ``PosixPath``. With ``os.name`` set to ``"nt"`` it would make
@@ -35,10 +36,15 @@ it is not a Windows run. Every value is fake; no engine, provider or network is 
 from __future__ import annotations
 
 import ast
+import contextlib
+import inspect
 import json
 import os
 import re
+import select
+import selectors
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -47,6 +53,7 @@ import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 _FLAG = "--simulate-windows"
 _MARK = "SIMULATED_WINDOWS_RESULT "
@@ -68,10 +75,6 @@ REFUSAL_AREAS = ("cgroup_leaf", "child_env", "control", "control_transport", "da
 # Cases where this host's standard library, not the code under test, decides the outcome under the simulation.
 # Excused by exact test name; any other error or failure in those files still fails.
 HOST_LIMITED = {
-    "recursion_core/control_transport/tests/test_transport.py": {
-        "FrameDeadlineTests.test_read_frame_deadline_bounds_the_whole_frame_not_each_recv":
-            "this host's socket.socketpair() is the POSIX one and needs AF_UNIX; Windows' builds a loopback pair",
-    },
     "recursion_core/plugin_security/tests/test_authority.py": {
         "AuthorityTests.test_process_concurrency_never_overspends":
             "multiprocessing picks its Windows backend (_winapi) from sys.platform, which this host lacks",
@@ -147,6 +150,46 @@ def _wanted_modules_json() -> str:
     return _wanted_pair()[1]
 
 
+def _loopback_socketpair(family=socket.AF_INET, type=socket.SOCK_STREAM, proto=0):
+    """``socket.socketpair`` as Windows CPython has it: a connected TCP pair over loopback, made with no thread.
+
+    Windows' ``_socket`` has no ``socketpair``, so its ``Lib/socket.py`` binds ``socketpair`` to its
+    ``_fallback_socketpair``; this does what that function does, step for step. This host's ``socketpair``
+    needs ``AF_UNIX``: once the simulation deletes the name, it asks ``_socket`` for an ``AF_INET`` pair and gets
+    ``OSError`` (errno 95 on Linux). The host's own copy is not called: some 3.12 releases do not have it.
+    No socket outlives a call that raises: the listener is always released, the pair too on any error.
+    """
+
+    if family == socket.AF_INET:
+        host = "127.0.0.1"
+    elif family == socket.AF_INET6:
+        host = "::1"
+    else:
+        raise ValueError("Only AF_INET and AF_INET6 socket address families are supported")
+    if type != socket.SOCK_STREAM:
+        raise ValueError("Only SOCK_STREAM socket type is supported")
+    if proto != 0:
+        raise ValueError("Only protocol zero is supported")
+    with contextlib.ExitStack() as pair:
+        with socket.socket(family, type, proto) as listener:
+            listener.bind((host, 0))
+            listener.listen()
+            addr, port = listener.getsockname()[:2]  # on IPv6, flow info and scope id are left out
+            csock = pair.enter_context(socket.socket(family, type, proto))
+            csock.setblocking(False)  # connect without a thread: accept below completes it
+            try:
+                csock.connect((addr, port))
+            except (BlockingIOError, InterruptedError):
+                pass
+            csock.setblocking(True)
+            ssock = pair.enter_context(listener.accept()[0])
+        # Only our own two ends may be paired: another process could have connected to the port first.
+        if ssock.getsockname() != csock.getpeername() or csock.getsockname() != ssock.getpeername():
+            raise ConnectionError("Unexpected peer connection")
+        pair.pop_all()
+    return ssock, csock
+
+
 def _apply() -> None:
     import argparse, difflib, importlib, pathlib, pprint, shutil, socket, sysconfig, tempfile  # noqa: E401,F401
     import traceback  # noqa: F401
@@ -187,6 +230,7 @@ def _apply() -> None:
         for name in names:
             if hasattr(module, name):
                 delattr(module, name)
+    socket.socketpair = _loopback_socketpair  # the host's one would now ask _socket for an AF_INET pair and fail
     for name in POSIX_ONLY_MODULES:
         sys.modules[name] = None
 
@@ -201,6 +245,12 @@ def _probe() -> dict:
         except ImportError:
             out[name] = "ImportError"
     out["Path"] = type(Path("/x")).__name__
+    left, right = socket.socketpair()
+    with left, right, selectors.DefaultSelector() as ready:
+        ready.register(right, selectors.EVENT_READ)
+        left.sendall(b"ping")
+        ready.select(5)
+        out["socketpair"] = [left.family.name, right.recv(4).decode("ascii")]
     return out
 
 
@@ -362,7 +412,7 @@ class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
     def test_the_simulation_is_in_force(self) -> None:
         self.assertEqual(
             {"os.name": "nt", "sys.platform": "win32", "geteuid": False, "getuid": False, "fcntl": "ImportError",
-             "pwd": "ImportError", "termios": "ImportError", "Path": "PosixPath"},
+             "pwd": "ImportError", "termios": "ImportError", "Path": "PosixPath", "socketpair": ["AF_INET", "ping"]},
             simulate("--probe"),
         )
 
@@ -446,7 +496,105 @@ class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
             self.assertEqual(sorted(listed | {root / name for name in made[:3]}), _windows_refusal_files(root))
 
 
+class LoopbackSocketpairTests(unittest.TestCase):
+    """``_loopback_socketpair``, the ``socket.socketpair`` the simulation installs. These run on every host."""
+
+    @staticmethod
+    def _recording(**methods):
+        """A patch that records every socket made while it is in force; ``methods`` replace socket methods."""
+
+        made = []
+
+        class Recorded(socket.socket):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                made.append(self)
+
+        for name, value in methods.items():
+            setattr(Recorded, name, value)
+        return made, mock.patch.object(socket, "socket", Recorded)
+
+    def test_the_pair_is_a_connected_blocking_loopback_tcp_pair(self) -> None:
+        left, right = _loopback_socketpair()
+        with left, right, selectors.DefaultSelector() as ready:
+            for end in (left, right):
+                self.assertEqual((socket.AF_INET, socket.SOCK_STREAM, "127.0.0.1"),
+                                 (end.family, end.type, end.getsockname()[0]))
+                self.assertIsNone(end.gettimeout())
+            self.assertEqual(left.getsockname(), right.getpeername())
+            self.assertEqual(right.getsockname(), left.getpeername())
+            ready.register(right, selectors.EVENT_READ)
+            self.assertEqual([], ready.select(0))
+            left.sendall(b"ping")
+            self.assertEqual([right], [key.fileobj for key, _ in ready.select(5)])
+            self.assertEqual(([right], [], []), select.select([right], [], [], 5))
+            self.assertEqual(b"ping", right.recv(4))
+            right.sendall(b"pong")
+            self.assertEqual(b"pong", left.recv(4))
+
+    def test_an_ipv6_pair_is_made_on_the_ipv6_loopback(self) -> None:
+        try:
+            left, right = _loopback_socketpair(socket.AF_INET6)
+        except OSError as error:
+            self.skipTest(f"this host has no IPv6 loopback: {error}")
+        with left, right:
+            self.assertEqual(("::1", socket.AF_INET6), (left.getsockname()[0], left.family))
+            left.sendall(b"v6")
+            self.assertEqual(b"v6", right.recv(2))
+
+    def test_what_windows_refuses_is_refused_in_its_words_and_makes_no_socket(self) -> None:
+        families = "Only AF_INET and AF_INET6 socket address families are supported"
+        cases = (((getattr(socket, "AF_UNIX", 1),), families), ((None,), families),
+                 ((socket.AF_INET, socket.SOCK_DGRAM), "Only SOCK_STREAM socket type is supported"),
+                 ((socket.AF_INET, socket.SOCK_STREAM, 6), "Only protocol zero is supported"))
+        reference = getattr(socket, "_fallback_socketpair", None)  # CPython's own, where this host has it
+        for args, words in cases:
+            with self.subTest(args=args):
+                made, recording = self._recording()
+                with recording, self.assertRaises(ValueError) as ours:
+                    _loopback_socketpair(*args)
+                self.assertEqual((words, []), (str(ours.exception), made))
+                if reference is not None:
+                    with self.assertRaises(ValueError) as theirs:
+                        reference(*args)
+                    self.assertEqual(words, str(theirs.exception))
+
+    def test_it_takes_what_windows_socketpair_takes(self) -> None:
+        reference = getattr(socket, "_fallback_socketpair", None)
+        if reference is None:
+            self.skipTest("this host's socket module has no _fallback_socketpair to compare with")
+        self.assertEqual(inspect.signature(reference), inspect.signature(_loopback_socketpair))
+        if os.name == "nt":  # the reference is the one Windows hands out as socketpair
+            self.assertIs(reference, socket.socketpair)
+
+    def test_only_the_pair_outlives_a_call(self) -> None:
+        made, recording = self._recording()
+        with recording:
+            left, right = _loopback_socketpair()
+        with left, right:
+            self.assertEqual(3, len(made))
+            self.assertEqual([-1], [end.fileno() for end in made if end is not left and end is not right])
+
+    def test_no_socket_outlives_a_call_that_raises(self) -> None:
+        def refused(self, address):
+            raise ConnectionRefusedError("refused here")
+
+        def stranger(self):
+            return ("127.0.0.1", 9)
+
+        for step, method, made_count, words in (("connect", refused, 2, "refused here"),
+                                                ("getpeername", stranger, 3, "Unexpected peer connection")):
+            with self.subTest(step=step):
+                made, recording = self._recording(**{step: method})
+                with recording, self.assertRaises(ConnectionError) as caught:
+                    _loopback_socketpair()
+                self.assertEqual(words, str(caught.exception))
+                self.assertEqual([-1] * made_count, [end.fileno() for end in made])
+
+
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == [_FLAG]:
         raise SystemExit(_child_main(sys.argv[2:]))

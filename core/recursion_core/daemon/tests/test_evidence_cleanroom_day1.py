@@ -770,6 +770,146 @@ class RunnerContractTests(unittest.TestCase):
         self.assertEqual(json.loads(done.stdout), [])
 
 
+# The real recursiond entry point in a child process, with _linux() answering as argv[1] says ("0" or "1").
+ENTRY_CHILD = ("import sys\n"
+               "sys.path.insert(0, sys.argv[1])\n"
+               "from unittest import mock\n"
+               "import recursion_core._entrypoints as entry\n"
+               "with mock.patch.object(entry, '_linux', return_value=sys.argv[2] == '1'):\n"
+               "    code = entry.main(sys.argv[3:])\n"
+               "sys.stdout.flush()\n"
+               "sys.exit(code)\n")
+
+
+class A5TuiHelpTests(unittest.TestCase):
+    """A5.1 on every platform: `recursiond tui --help` and `tui --version` print and exit 0 on Linux, macOS and
+    Windows alike (the entry point answers them before its platform refusal); off Linux a TUI session is then
+    refused platform_unsupported, and A5.2-A5.4 are NOT_APPLICABLE as PLATFORM_CAPS lists."""
+
+    VERSION = "9.9.9"
+    HELP = "usage: recursion-tui [--plain] [--print-keys]\n\nThe terminal UI.\n"
+    REFUSED = json.dumps({"code": "platform_unsupported", "detail": "stand-in"}) + "\n"
+
+    def _harness(self, top, platform):
+        harness = M.CleanroomHarness(os.path.join(top, "out"), None, sys.executable, "sandbox", "progress", False,
+                                     "off", None)
+        harness.step = lambda name, **kw: None
+        harness.platform = platform
+        harness.python_info = {"tag": "cp312", "free_threaded": False, "gil_enabled": True}
+        self.addCleanup(shutil.rmtree, harness.root, True)
+        return harness
+
+    def _stubbed(self, platform, answers):
+        """A5.1 with `recursiond` stood in by ``answers``: argv tuple -> (returncode, stdout, stderr)."""
+        calls = []
+        with tempfile.TemporaryDirectory() as top:
+            harness = self._harness(top, platform)
+            harness.version = self.VERSION
+
+            def rd(*argv, **kw):
+                calls.append(argv)
+                code, out, err = answers[argv]
+                return SimpleNamespace(returncode=code, stdout=out, stderr=err, ms=5)
+
+            harness.rd = rd
+            harness.a5_1()
+        got = harness.results["A5.1"]
+        return (got["verdict"], got["code"]), calls
+
+    def _answers(self, **changes):
+        answers = {("tui", "--help"): (0, self.HELP, ""),
+                   ("tui", "--version"): (0, self.VERSION + "\n", ""),
+                   ("tui", "--plain"): (1, self.REFUSED, "")}
+        answers.update({tuple(k.split("_")): v for k, v in changes.items()})
+        return answers
+
+    def test_help_and_version_pass_off_linux_and_a_session_is_refused(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform):
+                got, calls = self._stubbed(platform, self._answers())
+                self.assertEqual(got, ("PASS", "ok"))
+                self.assertEqual(calls, [("tui", "--help"), ("tui", "--version"), ("tui", "--plain")])
+
+    def test_linux_runs_no_session_inside_a5_1(self):
+        got, calls = self._stubbed("linux", self._answers())
+        self.assertEqual(got, ("PASS", "ok"))
+        self.assertEqual(calls, [("tui", "--help"), ("tui", "--version")])
+
+    def test_a_refused_help_fails_off_linux(self):
+        for platform in ("darwin", "win32", "linux"):
+            with self.subTest(platform=platform):
+                got, _ = self._stubbed(platform, self._answers(**{"tui_--help": (1, self.REFUSED, "")}))
+                self.assertEqual(got, ("FAIL", "tui_help_failed"))
+
+    def test_help_and_version_mutants_fail_off_linux(self):
+        mutants = {"help_text": {"tui_--help": (0, "Usage: something else\n", "")},
+                   "version_exit": {"tui_--version": (1, self.REFUSED, "")},
+                   "version_text": {"tui_--version": (0, "0.0.1\n", "")}}
+        for name, change in mutants.items():
+            for platform in ("darwin", "win32"):
+                with self.subTest(mutant=name, platform=platform):
+                    got, _ = self._stubbed(platform, self._answers(**change))
+                    self.assertEqual(got, ("FAIL", "tui_help_failed"))
+
+    def test_an_unrefused_session_fails_off_linux(self):
+        mutants = {"opened": (0, "", ""),
+                   "other_code": (1, json.dumps({"code": "control_api_unavailable"}), ""),
+                   "unparsed": (1, "not json", ""),
+                   "traceback": (1, self.REFUSED, "Traceback (most recent call last):\n")}
+        for name, answer in mutants.items():
+            for platform in ("darwin", "win32"):
+                with self.subTest(mutant=name, platform=platform):
+                    got, _ = self._stubbed(platform, self._answers(**{"tui_--plain": answer}))
+                    self.assertEqual(got, ("FAIL", "platform_refusal_missing"))
+
+    def test_stage_a5_off_linux_passes_a5_1_and_caps_the_rest(self):
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as top:
+                harness = self._harness(top, platform)
+                harness.version = self.VERSION
+                answers = self._answers()
+                harness.rd = lambda *argv, **kw: SimpleNamespace(returncode=answers[argv][0],
+                                                                 stdout=answers[argv][1], stderr=answers[argv][2],
+                                                                 ms=5)
+                harness.stage_a5()
+                got = {cid: (row["verdict"], row["code"]) for cid, row in harness.results.items()}
+                self.assertEqual(got["A5.1"], ("PASS", "ok"))
+                for cid in ("A5.2", "A5.3", "A5.4"):
+                    self.assertEqual(got[cid], ("NOT_APPLICABLE", M.PLATFORM_CAPS[(cid, platform)]))
+
+    def test_the_real_entry_point_passes_a5_1_off_linux(self):
+        """A5.1 through the harness's own run(), against recursion_core._entrypoints.main with _linux() False."""
+        core = str(REPO / "core")
+        for platform in ("darwin", "win32"):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as top:
+                harness = self._harness(top, platform)
+                env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+                env.pop("PYTHONPATH", None)
+                child = [sys.executable, "-B", "-c", ENTRY_CHILD, core, "0"]
+                probe = subprocess.run([sys.executable, "-B", "-c",
+                                        "import sys; sys.path.insert(0, sys.argv[1]); import recursion_core; "
+                                        "print(recursion_core.__version__)", core],
+                                       capture_output=True, text=True, timeout=60, env=env,
+                                       stdin=subprocess.DEVNULL)
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+                harness.version = probe.stdout.strip()
+                seen = []
+
+                def rd(*argv, **kw):
+                    done = harness.run([*child, *argv], env=env, cwd=top, **kw)
+                    seen.append((argv, done.returncode, done.stdout, done.stderr))
+                    return done
+
+                harness.rd = rd
+                harness.a5_1()
+                got = harness.results["A5.1"]
+                self.assertEqual((got["verdict"], got["code"]), ("PASS", "ok"), seen)
+                self.assertEqual([s[:2] for s in seen], [(("tui", "--help"), 0), (("tui", "--version"), 0),
+                                                         (("tui", "--plain"), 1)])
+                self.assertTrue(seen[0][2].startswith("usage: recursion-tui"), seen[0])
+                self.assertEqual(json.loads(seen[2][2])["code"], "platform_unsupported")
+
+
 class RunServiceWatchTests(unittest.TestCase):
     """A7.4's watch on the host lane samples the independent recursion-run-*.service units A6 starts outside the
     daemon's cgroup, with their helpers, as well as the daemon's own tree; a run unit that ends never stops it."""

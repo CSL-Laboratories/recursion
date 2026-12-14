@@ -1118,16 +1118,22 @@ class CleanroomHarness(e2e.Harness):
         self.guarded(("A5.4",), self.a5_4)
 
     def a5_1(self):
+        # `recursiond tui --help` and `tui --version` print on every system (the entry point answers them before
+        # its platform refusal); off Linux a TUI session is then refused platform_unsupported (an A2.3 row here).
         helped, versioned = self.rd("tui", "--help"), self.rd("tui", "--version")
-        if self.platform != "linux":  # the refusal is the oracle off Linux (an A2.3 row inside A5.1)
-            ok = helped.returncode == 1 and (answer_of(helped.stdout) or {}).get("code") == "platform_unsupported"
-            return self.passed("A5.1", helped.ms) if ok else self.failed("A5.1", "tui_help_failed", helped.ms)
+        ms = helped.ms + versioned.ms
         if helped.returncode == 2 and "invalid choice" in helped.stderr:
             return self.failed("A5.1", "usage_error", helped.ms)
         if helped.returncode != 0 or not helped.stdout.startswith("usage: recursion-tui") or \
                 versioned.returncode != 0 or versioned.stdout.strip() != self.version:
-            return self.failed("A5.1", "tui_help_failed", helped.ms + versioned.ms)
-        self.passed("A5.1", helped.ms + versioned.ms)
+            return self.failed("A5.1", "tui_help_failed", ms)
+        if self.platform != "linux":
+            opened = self.rd("tui", "--plain", input="q\n", timeout=60)
+            ms += opened.ms
+            if opened.returncode != 1 or (answer_of(opened.stdout) or {}).get("code") != "platform_unsupported" or \
+                    "Traceback" in opened.stderr:
+                return self.failed("A5.1", "platform_refusal_missing", ms)
+        self.passed("A5.1", ms)
 
     def tui_plain(self):
         return self.rd("tui", "--plain", input="list\nq\n", timeout=60)

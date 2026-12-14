@@ -221,5 +221,8 @@ class LargePayloadSigningTests(unittest.TestCase):
                          [boundary - 1, boundary - 1, boundary, boundary, boundary + 1, boundary + 1])
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == "__main__":
     unittest.main()

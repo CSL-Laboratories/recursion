@@ -463,5 +463,8 @@ class CrashCutTest(unittest.TestCase):
                 self.assertEqual(seqs, list(range(1, len(seqs) + 1)), 'gapless')
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

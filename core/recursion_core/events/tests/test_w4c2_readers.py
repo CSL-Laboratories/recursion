@@ -445,5 +445,8 @@ class FatalReadFailsTheStoreTest(unittest.TestCase):
         self.assertEqual(store._open_count, 0)
         self.assert_refuses_everything(store)
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

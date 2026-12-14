@@ -188,5 +188,8 @@ class RemoveStillRefusesTests(_RemoveCase):
         self.assertEqual("2\n", self.current())
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,5 +125,8 @@ class ReaderThreadCleanupTest(unittest.TestCase):
         self.assertEqual(out.get('error'), 'store_closed')
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

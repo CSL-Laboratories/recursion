@@ -37,7 +37,7 @@ import threading
 import time
 from typing import Callable
 
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .stores import open_store
 
 __all__ = ["ConnectionBreaker", "TYPED_LIMITS", "create_breaker_store"]
@@ -69,6 +69,7 @@ def _check_model(value: object) -> str:
 
 def create_breaker_store(path: str) -> None:
     """Installer step: create the breaker store. Refuses if it exists."""
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)

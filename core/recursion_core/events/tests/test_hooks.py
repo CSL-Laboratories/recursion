@@ -227,5 +227,8 @@ class EventsRegistrantTest(unittest.TestCase):
         self.assertNotEqual(first._path, second._path)
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

@@ -247,6 +247,7 @@ class Adv2BreakerTests(unittest.TestCase):
 
     def test_trip_survives_sigkill_of_the_writer(self):
         code = ('import os, signal, sys; from recursion_core.daemon import breaker as b\n'
+                'import sqlite3; sqlite3.sqlite_version = "3.53.1"\n'
                 's, _ = b.open_breaker_store(sys.argv[1], clock=lambda: 0.0)\n'
                 's.report(%r, "plan_limit"); s.bind_run("run-k", %r, "host", "claude_code", "m"); s.fault_run("run-k")\n'
                 'os.kill(os.getpid(), signal.SIGKILL)\n' % (CONN, CONN))
@@ -432,5 +433,6 @@ class Adv2StarterTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'breaker_connection_unrepresentable')
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

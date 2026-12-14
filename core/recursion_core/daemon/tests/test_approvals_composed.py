@@ -292,5 +292,8 @@ class NestedTableAdmissionTests(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertEqual(result["ans"]["nested"], {"code": "scope_refused", "detail": "nested_denied"})
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == "__main__":
     unittest.main()

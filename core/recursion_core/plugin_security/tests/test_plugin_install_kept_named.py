@@ -435,5 +435,8 @@ class BorderTests(_KeptCase):
         self.assertEqual(entries(self.gens() / "2"), entries(self.live()))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -49,7 +49,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from .canonical import parse
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .limits import MAX_MANIFEST_BYTES
 from .signing import key_id, parse_public_key, verify
 from .stores import check_store, open_store
@@ -355,6 +355,7 @@ class _SnapshotChanged(Exception):
 
 def create_revocation_store(path: str) -> None:
     """Installer step: create the durable revoked-key store. Refuses if it exists."""
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)
@@ -591,6 +592,7 @@ class TrustStore:
             if refusal.code == "revocation_store_missing":
                 raise Refused("revocation_store_missing") from None
             raise Refused("revocation_store_invalid") from None
+        refuse_sqlite_wal_bug()  # before the snapshot folder is made; the doctor reports the refusal as a finding
         rows = None
         for attempt in range(_SNAPSHOT_MAX_ATTEMPTS):
             try:

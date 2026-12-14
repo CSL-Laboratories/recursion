@@ -15,6 +15,8 @@ import importlib
 import os
 import tempfile
 
+from recursion_core.events.tests import sqlite_wal_stub
+
 INSTALL = importlib.import_module("recursion_core.daemon_install.install")
 # One mount, / on ext4, in the kernel's mountinfo form.
 LOCAL_ROOT = "20 1 0:20 / / rw,relatime shared:1 - ext4 src0 rw\n"
@@ -40,6 +42,7 @@ def setUpModule():
         raise
     _held.append((tmp, INSTALL._MOUNTINFO))
     INSTALL._MOUNTINFO = path
+    sqlite_wal_stub.setUpModule()
 
 
 def tearDownModule():

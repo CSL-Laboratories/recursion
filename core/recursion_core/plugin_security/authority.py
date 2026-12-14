@@ -60,7 +60,7 @@ from typing import Callable, ContextManager
 from .approval import SCOPE_FIELDS
 from .breaker import ConnectionBreaker
 from .canonical import MAX_INT, canonical, parse
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .signing import key_id, parse_public_key, verify
 from .stores import open_store
 
@@ -99,6 +99,7 @@ def _model_version_ok(value: object) -> bool:
 def create_ledger(path: str, anchor_public_key: str) -> None:
     """Installer step: create the ledger bound to one anchor. Refuses if it exists."""
     parse_public_key(anchor_public_key)
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)

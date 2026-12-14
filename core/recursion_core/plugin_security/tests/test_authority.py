@@ -26,6 +26,7 @@ def _charge(auth: Authority, envelope, amount, key, scope=None, **overrides):
 
 
 def _child_charges(path: str, anchor: str, envelope: dict, prefix: str, count: int, out) -> None:
+    import sqlite3; sqlite3.sqlite_version = "3.53.1"  # a spawned child (macOS, Windows) has no stub of its own
     auth = Authority(anchor, path, lambda: 1_000_000)
     ok = 0
     for i in range(count):
@@ -197,5 +198,6 @@ class AuthorityTests(unittest.TestCase):
         self.assertEqual(sum(out.get(timeout=10) for _ in procs), 10)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

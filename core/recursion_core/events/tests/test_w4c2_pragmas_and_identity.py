@@ -188,5 +188,8 @@ class PageSizeRefusalTest(Stores, unittest.TestCase):
         self.assertEqual((again.epoch, again._conn.execute('PRAGMA page_size').fetchone()[0]), (2, 4096))
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

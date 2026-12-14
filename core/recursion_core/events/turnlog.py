@@ -1025,12 +1025,19 @@ class TurnLog:
         try:
             read = self._set_level(conn, _SYNC['FULL'])
             conn.execute('BEGIN IMMEDIATE')
-            snaps = conn.execute('SELECT seq, blob_digests FROM snapshot ORDER BY seq DESC').fetchall()
+            snaps = conn.execute('SELECT seq, state, blob_digests FROM snapshot ORDER BY seq DESC').fetchall()
             kept, dropped = snaps[:retain], snaps[retain:]
             horizon = kept[-1][0] if kept else 0
             reachable = set()
-            for _seq, digests_text in kept:
-                reachable.update(self._parse_snapshot_refs(digests_text))
+            for snap_seq, raw_state, digests_text in kept:
+                obj = self._decode_snapshot(raw_state)
+                head = conn.execute('SELECT digest FROM turns WHERE seq = ?', (snap_seq,)).fetchall()
+                if not head or bytes(head[0][0]).hex() != obj['head']:
+                    raise TurnLogRefusal('snapshot_head_mismatch')
+                digests = self._parse_snapshot_refs(digests_text)
+                if digests != _state_refs(obj['state']):
+                    raise TurnLogRefusal('snapshot_refs_mismatch')
+                reachable.update(digests)
             prev = self._prev_digest(conn, horizon + 1)
             expected = horizon + 1
             for row_seq, turn_id, frame, digest in conn.execute(
@@ -1038,7 +1045,7 @@ class TurnLog:
                 record = self._checked(row_seq, turn_id, frame, digest, prev, expected)
                 reachable.update(ref['sha256'] for ref in record['refs'].values())
                 prev, expected = bytes(digest), row_seq + 1
-            for snap_seq, _digests in dropped:
+            for snap_seq, _raw_state, _digests in dropped:
                 conn.execute('DELETE FROM snapshot WHERE seq = ?', (snap_seq,))
             swept = 0
             for (digest,) in conn.execute('SELECT digest FROM blobs ORDER BY digest').fetchall():

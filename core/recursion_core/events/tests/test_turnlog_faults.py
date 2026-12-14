@@ -458,6 +458,16 @@ class TurnLogFaultTests(unittest.TestCase):
         self.assertFalse(ticket.settled)
         self.assertEqual(S.count(corrupt.path, 'SELECT count(*) FROM turns'), 1)
         corrupt.close()
+        # GC must validate retained snapshot blob_digests against decoded state before sweeping any blob.
+        bad_gc = S.reopen(self, tmp, name='bad-gc.db', k=1)
+        bad_gc.append_turn(S.turn('turn-g1', doc=DOC))
+        S.write_raw(bad_gc.path, "UPDATE snapshot SET blob_digests = '[]' WHERE seq = 1")
+        self.assertEqual(S.outcome(lambda: bad_gc.gc(retain=1)), ('refused', 'gc_failed'))
+        self.assertEqual(bad_gc.fault, 'gc_failed')
+        self.assertEqual(S.count(bad_gc.path, 'SELECT count(*) FROM blobs'), 1)
+        self.assertEqual(S.outcome(lambda: bad_gc.append_turn(S.turn('turn-g2'))),
+                         ('refused', 'fault_latched:gc_failed'))
+        bad_gc.close()
         # A reopened file that is whole starts unlatched.
         log.close()
         fresh = S.reopen(self, tmp)

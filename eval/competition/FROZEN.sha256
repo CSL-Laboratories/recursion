@@ -1,0 +1,8 @@
+# SHA-256 (LF-normalised bytes) of the competition protocol and the code that scores it, paths under eval/.
+# A SEPARATE manifest from eval/FROZEN.sha256. A change to any file below is a new protocol version:
+# update this file and the Versions section of COMPETITION-PROTOCOL.md in the same commit.
+e276e8b8afc99996ce35982f1ec6988833593060540ea0e289c0e1f930c95320  competition/COMPETITION-PROTOCOL.md
+8fedbfab4b303ae96bdfb8bcbd9670668b1fee58ccb03e8573b67ec21f80aa25  competition/attribution.py
+b7a8aa41ee7b5da0bc61d5fb2d3e0a0026164b8ec263e2860b84d0ddca726e9a  competition/receipt.py
+caadb90367488be641a2bda2ddc55df5d4deb439f9c7a21efec05621be18d52e  competition/supervisor.py
+8f99a4d319b3374f9af06d2367adffe42726fd4f8d5a2604f2448f62152e10f9  scorecard/stats.py

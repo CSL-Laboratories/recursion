@@ -360,6 +360,8 @@ def _nt_open(root: object, name: str, access: int, disposition: int, options: in
 
     buffer = ctypes.create_unicode_buffer(name)
     unit = ctypes.sizeof(ctypes.c_wchar)
+    if len(buffer) * unit > 0xFFFF:  # UNICODE_STRING counts bytes in 16 bits: a longer name would wrap, not fail
+        raise Win32Refused("path_refused")
     text = _UNICODE_STRING((len(buffer) - 1) * unit, len(buffer) * unit, ctypes.addressof(buffer))
     attrs = _OBJECT_ATTRIBUTES()
     attrs.Length = ctypes.sizeof(_OBJECT_ATTRIBUTES)

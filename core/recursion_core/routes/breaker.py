@@ -63,6 +63,7 @@ class ConnectionBreaker:
         # contains "#model:" collide with another connection's model bucket.
         self._keys: dict[tuple, dict] = {}
         self._short: dict[tuple[str, str, str], float] = {}  # (connection, model, tenant) -> until
+        self._next_sweep = float("-inf")
         self._tokens = itertools.count(1)
 
     # -- keys ---------------------------------------------------------------------------------
@@ -142,6 +143,9 @@ class ConnectionBreaker:
                     outcome["retry_at"] = until  # the cooldown the notice can tell the user to wait for
                 return "opened"
             if code == c.SHORT_FAULT:
+                if now >= self._next_sweep:
+                    self._short = {k: end for k, end in self._short.items() if end > now}
+                    self._next_sweep = now + self._short_s
                 self._short[(connection, model, tenant)] = now + self._short_s
                 return self._release(probe, now) or "short_fault"
             if code is None:
@@ -158,7 +162,8 @@ class ConnectionBreaker:
         self._release(probe, now)
         rec = self._keys.setdefault(slot, {"state": CLOSED, "failures": 0, "probe": None, "lease_until": None})
         rec["failures"] += 1
-        backoff = min(self._cooldown_s * 2 ** (rec["failures"] - 1), self._max_cooldown_s)
+        shift = min(rec["failures"] - 1, 1000)  # 2**1000 is a float; 2**1024 is not (OverflowError from 1025 on)
+        backoff = min(self._cooldown_s * 2 ** shift, self._max_cooldown_s)
         reset_at = signal.get("reset_at")
         # reset_at is already on this clock. A raw vendor epoch that was not translated is far past
         # now + max_open_s and is capped here; adapters translate so a real reset is not the cap.

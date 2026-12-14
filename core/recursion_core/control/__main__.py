@@ -11,7 +11,7 @@ from recursion_core.control.client import SocketAPI
 
 
 def main(argv: list[str] | None = None) -> int:
-    return cli.run(sys.argv[1:] if argv is None else argv, SocketAPI)
+    return cli.run(sys.argv[1:] if argv is None else argv, SocketAPI, commands=cli.shipped_commands)
 
 
 if __name__ == "__main__":

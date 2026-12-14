@@ -97,8 +97,7 @@ class LogReader:
         self.app, self.seq = app, 0
 
     def new_lines(self) -> list[str]:
-        events, skipped = self.app.log.since(self.seq)
-        self.seq = self.app.log.last_seq
+        events, skipped, self.seq = self.app.log.since_cursor(self.seq)
         head = [f"({skipped} events not shown: the log moved past them)"] if skipped else []
         return head + speech_lines(events)
 

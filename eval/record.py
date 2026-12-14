@@ -173,7 +173,7 @@ def _trial(errors: _Errors, where: str, trial) -> None:
         if cls is not None and cls in CLASS_TIER and CLASS_TIER[cls] != tier:
             errors.add(f"{where}.error", f"class {cls} belongs to tier {CLASS_TIER[cls]}, not {tier}")
 
-    if isinstance(grade, dict) and isinstance(error, dict):
+    if isinstance(grade, dict) and isinstance(error, dict) and isinstance(grade.get("verdict"), str):
         verdict, tier = grade.get("verdict"), error.get("tier")
         allowed = {"resolved": ("none",), "unresolved": ("agent", "infra"),
                    "not_graded": ("infra", "grader", "unknown")}.get(verdict)

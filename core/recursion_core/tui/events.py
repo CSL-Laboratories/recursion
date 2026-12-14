@@ -77,38 +77,47 @@ class EventLog:
         return event
 
     def __iter__(self) -> Iterator[Event]:
-        return iter(self._events)
+        with self._lock:
+            return iter(tuple(self._events))
 
     def __len__(self) -> int:
-        return len(self._events)
+        with self._lock:
+            return len(self._events)
 
     def since(self, seq: int) -> tuple[list[Event], int]:
         """Events after ``seq``, oldest first, and how many of them already left the bounded log."""
 
-        newer: list[Event] = []
-        for event in reversed(self._events):  # O(new events), not O(log)
-            if event.seq <= seq:
-                break
-            newer.append(event)
-        newer.reverse()
-        first = newer[0].seq if newer else self.last_seq + 1
-        return newer, max(0, first - seq - 1)
+        events, skipped, _ = self.since_cursor(seq)
+        return events, skipped
+
+    def since_cursor(self, seq: int) -> tuple[list[Event], int, int]:
+        """``since(seq)`` and ``last_seq``, read together under the lock: a reader that moves to that cursor
+        skips nothing appended meanwhile."""
+
+        with self._lock:
+            newer: list[Event] = []
+            for event in reversed(self._events):  # O(new events), not O(log)
+                if event.seq <= seq:
+                    break
+                newer.append(event)
+            newer.reverse()
+            first = newer[0].seq if newer else self.last_seq + 1
+            return newer, max(0, first - seq - 1), self.last_seq
 
     def latest(self, event_type: str) -> Event | None:
-        for event in reversed(self._events):
-            if event.event_type == event_type:
-                return event
+        with self._lock:
+            for event in reversed(self._events):
+                if event.event_type == event_type:
+                    return event
         return None
 
 
 # U+2028 and U+2029 end a line for str.splitlines and for JavaScript, so a record that held one raw
 # would read as two (R2 finding 11). The writer escapes them; JSON allows the escape inside a string,
 # which is the only place a non-ASCII character can be.
-_SEPARATOR_ESCAPES = {0x2028: "\\" + "u2028", 0x2029: "\\" + "u2029"}
-
-
 def to_jsonl(events: Iterable[Event]) -> str:
-    return "".join(json.dumps(e.as_dict(), ensure_ascii=False).translate(_SEPARATOR_ESCAPES) + "\n"
+    return "".join(json.dumps(e.as_dict(), ensure_ascii=False)
+                   .replace("\u2028", r"\u2028").replace("\u2029", r"\u2029") + "\n"
                    for e in events)
 
 

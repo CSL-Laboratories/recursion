@@ -413,7 +413,9 @@ from recursion_core.plugin_host import wall_linux as w
 w.apply_wall(spec["paths"], keep_descriptors=(1, 2), shared_wait=spec["choice"])
 work = spec["work"]
 try:
-    if work == "thread_join":  # the thread still runs when the join begins, so the join waits
+    # thread_join: the join first waits on the thread's private event; the C library's shared wait follows only if
+    # the thread has not yet left the kernel
+    if work == "thread_join":
         thread = threading.Thread(target=time.sleep, args=(0.3,))
         thread.start()
         thread.join()
@@ -440,6 +442,34 @@ except Exception as exc:
     print(json.dumps({"outcome": "raises " + type(exc).__name__}), flush=True)
 os._exit(0)
 '''
+JOIN_CHILD = r'''
+import ctypes, json, os, sys
+spec = json.loads(sys.argv[1])
+sys.path.insert(0, spec["core"])
+from recursion_core.plugin_host import wall_linux as w
+libc = ctypes.CDLL(None, use_errno=True)
+create, join = libc.pthread_create, libc.pthread_join
+create.argtypes = (ctypes.POINTER(ctypes.c_ulong), ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+create.restype = ctypes.c_int
+join.argtypes = (ctypes.c_ulong, ctypes.c_void_p)
+join.restype = ctypes.c_int
+# The joined thread runs the C library's own sleep(3): no Python code, no callback and no interpreter state on it
+# (its one argument and its result travel in the same register as a start routine's on x86_64 and aarch64).
+start = ctypes.cast(libc.sleep, ctypes.c_void_p)
+w.apply_wall(spec["paths"], keep_descriptors=(1, 2), shared_wait=spec["choice"])
+thread = ctypes.c_ulong(0)
+made = create(ctypes.byref(thread), None, start, ctypes.c_void_p(spec["seconds"]))
+if made != 0:
+    print(json.dumps({"outcome": "raises pthread_create %d" % made}), flush=True)
+    os._exit(0)
+# clone sets the thread's id in its descriptor before pthread_create returns, and the kernel clears it only when the
+# thread leaves, seconds later: this join always finds the thread running and waits on that id, the wait that is
+# not private.
+joined = join(thread, None)
+print(json.dumps({"outcome": "works" if joined == 0 else "raises pthread_join %d" % joined}), flush=True)
+os._exit(0)
+'''
+JOIN_SLEEP_S = 2  # how long the joined C thread sleeps; test-side only, not a product figure
 SOMETIMES_TRIES = 12  # runs of a workload measured to end the host in some runs, until one ends; test-side only
 
 
@@ -465,6 +495,34 @@ def _workload(choice: str, work: str) -> str:
     return json.loads(lines[-1])["outcome"] if child.returncode == 0 and lines else "ends"
 
 
+def _join(choice: str) -> tuple[str, str]:
+    """(works, raises <call> <code>, ends or hangs; the child's standard error) for one C join in a walled child."""
+    with tempfile.TemporaryDirectory() as top:
+        spec = {"core": str(CORE), "paths": sorted({sys.base_prefix, sys.prefix}), "choice": choice,
+                "seconds": JOIN_SLEEP_S}
+        try:
+            child = subprocess.run(_interpreter() + ["-c", JOIN_CHILD, json.dumps(spec)], capture_output=True,
+                                   text=True, stdin=subprocess.DEVNULL, timeout=WORKLOAD_TIMEOUT_S, cwd=top,
+                                   env={"HOME": top, "TMPDIR": top})
+        except subprocess.TimeoutExpired:
+            return "hangs", ""
+    lines = child.stdout.strip().splitlines()
+    return (json.loads(lines[-1])["outcome"] if child.returncode == 0 and lines else "ends"), child.stderr
+
+
+@unittest.skipIf(_why_not_here(), _why_not_here() or "")
+class AJoinOfARunningThreadTests(unittest.TestCase):
+    """The C library's join of a thread still running waits on the thread's id with the one wait that is not private:
+    under refuse the filter answers it EPERM and the C library ends the process; under keep the join works. Nothing is
+    timed and no Python code runs on the joined thread, so each outcome is the same on every run and every host."""
+
+    def test_refuse_ends_the_process_at_the_join_and_keep_lets_it_work(self):
+        outcome, errors = _join("refuse")
+        self.assertEqual("ends", outcome, errors)
+        self.assertIn("The futex facility returned an unexpected error code.", errors)
+        self.assertEqual("works", _join("keep")[0])
+
+
 @unittest.skipIf(_why_not_here(), _why_not_here() or "")
 class WhatRefusingCostsAsMeasuredTests(unittest.TestCase):
 
@@ -475,12 +533,13 @@ class WhatRefusingCostsAsMeasuredTests(unittest.TestCase):
         for work in wall_linux.SHARED_WAIT_WORKLOADS:
             measured = wall_linux.SHARED_WAIT_REFUSE_MEASURED[key][work]
             with self.subTest(work=work, measured=measured):
-                if measured.startswith("ends "):  # ends in some runs only: each run works or ends, and one ends
+                # ends in some runs only: each run works or ends; the end itself is proven on every run by
+                # AJoinOfARunningThreadTests
+                if measured.startswith("ends "):
                     seen = []
                     while len(seen) < SOMETIMES_TRIES and "ends" not in seen:
                         seen.append(_workload("refuse", work))
                     self.assertLessEqual(set(seen), {"works", "ends"}, seen)
-                    self.assertIn("ends", seen, f"no run of {len(seen)} ended the host")
                 else:
                     self.assertEqual(_workload("refuse", work), measured)
                 self.assertEqual(_workload("keep", work), "works", "under keep every workload works")

@@ -16,7 +16,9 @@ d84cdd26, CSLR-D-012, section 3.4 S6 line 888):
   been carried out; read the run's status before retrying.
 
 On a platform without the Unix transport (Windows) every call answers ``control_api_unavailable``
-with ``delivered: false`` and ``detail: "platform_unsupported"``; nothing is connected.
+with ``delivered: false`` and ``detail: "platform_unsupported"``; nothing is connected. On macOS a
+runtime folder that is not the daemon's private 0700 one answers the same with
+``detail: "runtime_dir_refused"``; the client only checks it, and never makes or chmods it.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from collections.abc import Mapping
 from recursion_core.control_transport import (FrameError, PeerNotAdmitted, PlatformNotSupported, TransportBusy,
                                               TransportRefused, UnixControlClient)
 from recursion_core.control_transport.framing import encode_frame
+from recursion_core.hostos import RuntimeDirRefused, select
 
 SOCKET_DIR = "recursion"  # $XDG_RUNTIME_DIR/recursion/control.sock
 UNAVAILABLE = "control_api_unavailable"
@@ -53,7 +56,7 @@ def socket_directory(environ=None) -> str:
         raise PlatformNotSupported(
             "platform_unsupported: the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)"
         )
-    runtime = environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    runtime = select().runtime_dir(environ, create=False)  # check only: the daemon makes it
     return _joined(runtime, SOCKET_DIR)
 
 
@@ -61,17 +64,53 @@ def socket_path(environ=None) -> str:
     return _joined(socket_directory(environ), "control.sock")
 
 
+def state_directory(environ=None) -> str:
+    """The daemon's state folder, from the installer's one resolver (``daemon_install.layout.state_folder``):
+    ``$XDG_STATE_HOME/recursion``, or ``~/.local/state/recursion`` when it is unset or empty.
+
+    The daemon's start reads the same resolver (``daemon/__main__.py`` ``state_dir``), so the relay and the
+    daemon name one folder. With ``environ`` given, ``HOME`` is read from it too, and a mapping with neither
+    ``XDG_STATE_HOME`` nor ``HOME`` is refused: nothing then falls back to the home folder of the process.
+    Every refusal is a ``ValueError`` that names the resolver's kind (``state_home_relative``,
+    ``folder_untrusted``, ``platform_unsupported``), so the relay's start prints it and exits refused.
+    """
+    # Imported here, as daemon/__main__.py does: importing this module loads no installer code and no pathlib.
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.layout import state_folder
+
+    if environ is None:
+        home, value = os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME")
+    else:
+        home, value = environ.get("HOME"), environ.get("XDG_STATE_HOME")
+        if not home and not value:
+            raise ValueError("no state folder: neither XDG_STATE_HOME nor HOME is set")
+        if not home:
+            if not os.path.isabs(value):
+                raise ValueError(f"no state folder: state_home_relative: XDG_STATE_HOME is {value}, a relative "
+                                 "path, and HOME is not set: set XDG_STATE_HOME to an absolute path")
+            # No HOME in the mapping, so no default place to compare with: the chosen place stands as its own
+            # home, whose default (<chosen>/.local/state) is never the chosen place.
+            home = value
+    try:
+        return state_folder(home, value)
+    except InstallRefused as exc:
+        raise ValueError(f"no state folder: {exc.kind}: {exc.detail}") from None
+
+
 class SocketAPI:
     def __init__(self, path: str | None = None, *, timeout_s: float = DEFAULT_TIMEOUT_S, connect=UnixControlClient) -> None:
+        self._unavailable = "platform_unsupported"
         try:
             self.path = path if path is not None else socket_path()
         except PlatformNotSupported:  # Windows: there is no socket to name; every call answers the typed refusal
             self.path = None
+        except RuntimeDirRefused:  # macOS: the runtime folder is not the daemon's private one; nothing connects
+            self.path, self._unavailable = None, "runtime_dir_refused"
         self._timeout_s, self._connect = timeout_s, connect
 
     def call(self, method: str, params: dict | None = None) -> dict:
         if self.path is None:
-            return {"code": UNAVAILABLE, "delivered": False, "detail": "platform_unsupported"}
+            return {"code": UNAVAILABLE, "delivered": False, "detail": self._unavailable}
         if params is not None and not isinstance(params, Mapping):
             # The params are an object on the wire. Anything else is refused here, typed and before anything
             # is connected (the reads of #377 and #385 by DeepSeek V4.1 Flash, F9 and F6).

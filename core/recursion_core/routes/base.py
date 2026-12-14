@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
-from recursion_core.routes.launch import EngineProcess, Launcher, ReadTimeout
+from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
 
 # credentials(connection_id, env_name) -> secret value. Owned by the core's custody layer (A3), injected.
 Credentials = Callable[[str, str], str]
@@ -50,18 +50,30 @@ class RouteAdapter:
             return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
         events: list[dict] = []
         try:
-            return self.drive(process, request, deadline_at, events)
+            result = self.drive(process, request, deadline_at, events)
+            over = output_limit(process)
+            if over is not None:
+                if isinstance(result, dict) and isinstance(result.get("events"), list):
+                    events = result["events"]  # what the drive reported, its usage event included, stays
+                raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
+            return result
         except Deadline:
             process.fence("deadline")  # fenced for this request only; the breaker never hears of it
             return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
         except _Protocol as err:
             process.fence("protocol_error")
             return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+        except OutputLimit as err:
+            # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
+            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
         except OSError as err:
             # A child that exits before the request is written raises BrokenPipeError. That stays a
             # typed result, and the process is fenced, instead of escaping the route boundary.
             process.fence("io_error")
             return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+        except BaseException:
+            process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+            raise
 
     # -- subclass hooks -----------------------------------------------------------------------
     def argv(self, request: dict) -> list[str]:
@@ -105,11 +117,20 @@ class RouteAdapter:
             return None
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise _Protocol("stdout line is not JSON") from None
         if not isinstance(message, dict):
             raise _Protocol("stdout line is not a JSON object")
         return message
+
+
+def output_limit(process: EngineProcess) -> OutputLimit | None:
+    """The OutputLimit a process saw by the time its route has a result, or None. A process with no cap has no
+    ``output_limit`` and answers None."""
+
+    probe = getattr(process, "output_limit", None)
+    over = probe() if callable(probe) else None
+    return over if isinstance(over, OutputLimit) else None
 
 
 class _Protocol(Exception):

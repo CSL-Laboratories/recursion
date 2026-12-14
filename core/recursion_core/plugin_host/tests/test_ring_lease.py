@@ -411,6 +411,27 @@ class LeasedRingTest(unittest.TestCase):
         self.assertEqual(attempt(rl.LeasedRing, buffer, epoch=5, cap=16, slots=2, create=True),
                          ("refused", "stopped"))
 
+    def test_ring_lease_release_drops_pin_even_on_bad_cursor(self):
+        cap, slots = 16, 2
+        buffer = leased_buffer(cap, slots)
+        owner = rl.LeasedRing(buffer, epoch=3, cap=cap, slots=slots, create=True)
+        self.assertEqual(attempt(owner.put, b"hello"), ("ok", 0))
+        leased = attempt(owner.lease)
+        self.assertEqual(leased[0], "ok")
+        # Corrupt the wire W cursor from 1 to 2 while the lease is held.
+        struct.pack_into("<Q", buffer, 16, 2)
+        self.assertEqual(attempt(owner.release, leased[1]), ("refused", "bad_cursor"))
+        # Pin must be released without advancing the corrupted read cursor.
+        self.assertEqual(owner.sidecar()["pins"], (0, 0))
+        self.assertEqual(abi.HEADER.unpack_from(buffer)[3], 0)
+        self.assertEqual(attempt(owner.close), ("ok", None))
+        # A newer epoch can now be created cleanly without permanently refusing with busy.
+        recreated = attempt(rl.LeasedRing, buffer, epoch=4, cap=cap, slots=slots, create=True)
+        self.assertEqual(recreated[0], "ok")
+        self.assertEqual(attempt(recreated[1].put, b"fresh"), ("ok", 0))
+        self.assertEqual(attempt(take_one, recreated[1]), ("ok", b"fresh"))
+        self.assertEqual(attempt(recreated[1].close), ("ok", None))
+
     def test_slab_stale_free_refused(self):
         pool = rl.SlabPool(1, 64)
         first = attempt(pool.alloc)

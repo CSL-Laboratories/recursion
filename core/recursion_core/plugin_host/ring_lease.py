@@ -441,9 +441,9 @@ class LeasedRing:
         self._leases -= 1
         if not self._owns_epoch():
             return
-        self._sync()
         slot = lease.seq % self.slots
         self._set_count(self._pin_at, slot, max(self._count(self._pin_at, slot) - 1, 0))
+        self._sync()
         while self.read_seq < self._lease_seq:
             freed = self.read_seq % self.slots
             if self._count(self._pin_at, freed):

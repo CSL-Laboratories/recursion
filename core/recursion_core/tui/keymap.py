@@ -41,12 +41,14 @@ in an otherwise good file is skipped. Either way the reason is returned for the 
 
 from __future__ import annotations
 
+import _thread
 import copy
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 
+_BIND_LOCK = _thread.RLock()
 LEADER = "ctrl+x"
 CONTEXTS = ("global", "runs", "output", "command", "help")
 VIEWS = {"runs": ("runs", "global"), "output": ("output", "global"), "command": ("command",), "help": ("help",)}
@@ -284,7 +286,8 @@ class Keymap:
             seq = parse_sequence(seq_text, self.leader)
         except ValueError as exc:
             return str(exc)
-        return self._bind(context, seq, action)
+        with _BIND_LOCK:
+            return self._bind(context, seq, action)
 
     def _bind(self, context: str, seq: tuple[str, ...], action: str) -> str | None:
         table = self.bindings.setdefault(context, {})

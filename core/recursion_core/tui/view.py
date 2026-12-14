@@ -26,13 +26,13 @@ def to_text(frame: list[Row]) -> str:
 
 def _row(text: str, style: str | None, color: bool) -> str:
     code = _SGR.get(style or "") if color else None
-    return f"\x1b[{code}m{text}\x1b[0m\x1b[K" if code else f"{text}\x1b[K"
+    return f"\x1b[{code}m{text}\x1b[0m" if code else text
 
 
 def to_ansi(frame: list[Row], color: bool) -> str:
     """Alternate screen: home the cursor and repaint every row. Rows are already sanitized and clipped."""
 
-    return "\x1b[H" + "\r\n".join(_row(text, style, color) for text, style in frame) + "\x1b[J"
+    return "\x1b[H\x1b[J" + "\r\n".join(_row(text, style, color) for text, style in frame)
 
 
 class InlinePainter:
@@ -55,7 +55,7 @@ class InlinePainter:
         """Rows in ``live`` must already be clipped to less than the terminal width (no autowrap)."""
 
         out = self._erase_live() + "".join(f"{line}\r\n" for line in finished)
-        out += "\r\n".join(_row(text, style, self.color) for text, style in live)
+        out += "\r\n".join(_row(text, style, self.color) + "\x1b[K" for text, style in live)
         self.live_height = len(live)
         return out
 

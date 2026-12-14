@@ -280,6 +280,15 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
                 raise
             gone[0] = True
 
+    failures = []
+
+    def repaint(text: str) -> None:
+        try:
+            write(text)
+        except Exception as exc:
+            failures.append(exc)
+            app.close()
+
     if alt_screen:
         painted = [(app.width, app.height)]
 
@@ -287,13 +296,13 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
             now = (app.width, app.height)
             clear = "\x1b[2J" if now != painted[0] else ""  # a new size: no row of the old layout stays
             painted[0] = now
-            write(clear + to_ansi(frame, app.color))
+            repaint(clear + to_ansi(frame, app.color))
 
         loop = Loop(app, api, sink=paint, size=size)
         write("\x1b[?1049h\x1b[?25l")
     else:  # the full-screen painter homes the cursor and clears below; inline mode never uses it
         painter, reader = InlinePainter(app.color), LogReader(app)
-        loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
+        loop = Loop(app, api, sink=lambda frame: repaint(painter.paint(reader.new_lines(), app.live_rows())),
                     render=lambda: [], size=size)
     try:
         with terminal.cbreak():
@@ -313,11 +322,15 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         loop.shutdown()
         if not app.closed:
             app.close()
-        write(PASTE_OFF)
-        if alt_screen:
-            write("\x1b[?25h\x1b[?1049l")
-        else:
-            write(painter.end(reader.new_lines()))
+        try:
+            write(PASTE_OFF)
+            if alt_screen:
+                write("\x1b[?25h\x1b[?1049l")
+            else:
+                write(painter.end(reader.new_lines()))
+        except Exception:
+            if not failures:
+                raise
     if alt_screen:  # also after the screen hung up: stderr may be another stream that still works (a log file)
         err = stderr or sys.stderr
         try:
@@ -328,6 +341,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         except OSError as exc:  # the same hung-up terminal; anything else is raised
             if exc.errno != errno.EIO:
                 raise
+    if failures:
+        raise failures[0]
     return 0
 
 

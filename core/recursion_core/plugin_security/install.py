@@ -1550,7 +1550,7 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
             below = os.path.join(folder, name)
             try:
                 entry = os.lstat(below)
-            except (FileNotFoundError, NotADirectoryError):
+            except FileNotFoundError:
                 entry = None
             if info.st_uid not in (0, os.geteuid()):
                 refuse(folder, "owned by another user")
@@ -1562,6 +1562,8 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
                     return Path(folder), (name, *todo)
                 refuse(below, "no directory at that path")
             if todo and not stat.S_ISDIR(entry.st_mode) and not stat.S_ISLNK(entry.st_mode):
+                if absent_ok:
+                    raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), below)
                 refuse(below, "no directory at that path")
             if not todo:
                 _require_owned_dir(Path(below), code)
@@ -1580,6 +1582,8 @@ def _require_directory_way(path: Path, code: str = "plugin_directory_untrusted",
         _require_owned_dir(Path(way[-1][0]), code)
         return Path(way[-1][0]), ()
     except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ELOOP):
+            raise
         refuse(path, type(exc).__name__)
 
 
@@ -1588,10 +1592,7 @@ def _make_profile_dirs(path: Path, code: str = "plugin_directory_untrusted") -> 
     directory, missing = _require_directory_way(path, code, absent_ok=True)
     for name in missing:
         directory = directory / name
-        try:
-            _make_dir(directory)
-        except OSError as exc:
-            raise InstallRefused(code, detail=type(exc).__name__) from None
+        _make_dir(directory)
         _require_directory_way(directory, code)
     _require_directory_way(path, code)
 

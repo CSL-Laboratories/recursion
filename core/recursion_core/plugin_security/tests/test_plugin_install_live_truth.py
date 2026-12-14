@@ -37,6 +37,7 @@ class LiveCase(PublishCase):
 
     def write_live(self, data):
         live = self.live()
+        self.make_private_config_parents()
         live.mkdir(parents=True, mode=0o700, exist_ok=True)
         os.chmod(self.config, 0o700)
         os.chmod(live, 0o700)
@@ -314,7 +315,7 @@ class FilesystemRefusedTests(LiveCase):
 
     def test_a_config_path_that_is_a_regular_file_is_refused_with_an_installer_code(self):
         self.roots = self.registries()
-        self.config.parent.mkdir(parents=True)
+        self.config.parent.mkdir(mode=0o700)
         self.config.write_bytes(b"not a folder\n")
         for command in ("install", "list", "remove"):
             with self.subTest(command=command):

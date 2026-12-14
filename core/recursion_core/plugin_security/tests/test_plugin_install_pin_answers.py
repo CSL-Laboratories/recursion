@@ -46,6 +46,7 @@ class _AnswerCase(_PinCase):
     def use(self, name: str) -> None:
         """A profile, a state folder and registries of their own, under the test's own folder."""
         self.base = self.tmp / name
+        self.base.mkdir(mode=0o700)
         self.config = self.base / "config" / "recursion"
         self.state = self.base / "state"
         self.registry = self.base / "registry-root"
@@ -65,7 +66,7 @@ class _AnswerCase(_PinCase):
         self.write_live(data)
 
     def chdir(self, folder: Path) -> None:
-        folder.mkdir(parents=True, exist_ok=True)
+        folder.mkdir(mode=0o700, exist_ok=True)
         previous = os.getcwd()
         os.chdir(folder)
         self.addCleanup(os.chdir, previous)
@@ -152,7 +153,8 @@ class PrintedWayOutRunsTests(_AnswerCase):
 
     def test_the_chmod_way_out_runs_as_printed_for_a_path_with_a_space(self):
         folder = self.tmp / "with space" / "recursion"
-        folder.mkdir(parents=True)
+        folder.parent.mkdir(mode=0o700)
+        folder.mkdir()
         os.chmod(folder, 0o775)
         self.assert_chmod_way_out_runs(["plugin", "list", "--config", str(folder), "--state", str(self.state)],
                                        folder)

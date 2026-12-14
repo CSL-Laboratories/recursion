@@ -89,6 +89,16 @@ class _Stopper:
 
 @unittest.skipUnless(LINUX, LINUX_ONLY)
 class PublishCase(ProfileCase):
+    def make_private_config_parents(self):
+        # mkdir(parents=True) does not apply mode to intermediate directories.
+        missing = []
+        parent = self.config.parent
+        while not parent.exists():
+            missing.append(parent)
+            parent = parent.parent
+        for parent in reversed(missing):
+            parent.mkdir(mode=0o700)
+
     def use(self, name):
         self.config = self.tmp / name / "config" / "recursion"
 
@@ -354,7 +364,7 @@ class ConfigDirectoryTests(PublishCase):
         target = self.tmp / "target"
         target.mkdir()
         os.chmod(target, 0o755)
-        self.config.parent.mkdir(parents=True)
+        self.config.parent.mkdir(mode=0o700)
         self.config.symlink_to(target, target_is_directory=True)
         for command in self._commands():
             self.assertEqual("plugin_directory_untrusted", self.refused(command).code)
@@ -362,7 +372,8 @@ class ConfigDirectoryTests(PublishCase):
             self.assertEqual([], os.listdir(target))
 
     def test_a_group_writable_config_directory_refuses_and_is_not_narrowed(self):
-        self.config.mkdir(parents=True, mode=0o700)
+        self.config.parent.mkdir(mode=0o700)
+        self.config.mkdir(mode=0o700)
         os.chmod(self.config, 0o770)
         for command in self._commands():
             self.assertEqual("plugin_directory_untrusted", self.refused(command).code)
@@ -370,7 +381,7 @@ class ConfigDirectoryTests(PublishCase):
             self.assertEqual([], os.listdir(self.config))
 
     def test_a_config_path_that_is_a_file_refuses_typed(self):
-        self.config.parent.mkdir(parents=True)
+        self.config.parent.mkdir(mode=0o700)
         self.config.write_bytes(b"not a directory\n")
         for command in self._commands():
             self.assertEqual("plugin_directory_untrusted", self.refused(command).code)
@@ -446,6 +457,7 @@ class TrustRuleTests(PublishCase):
         """A live plugins/ tree placed before any install: an empty install.json and one plugin directory."""
         release = self.registry / "registry" / "fixture.unsigned" / "1.0.0"
         live = self.config / "plugins"
+        self.make_private_config_parents()
         (live / "fixture.unsigned").mkdir(parents=True, mode=0o700)
         os.chmod(self.config, 0o700)
         os.chmod(self.config.parent, 0o700)

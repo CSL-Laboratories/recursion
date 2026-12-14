@@ -27,8 +27,10 @@ class ConfigFolderWayOutTests(LiveCase):
         self.roots = self.registries()
         previous = os.umask(0o002)
         try:
+            self.config.parent.mkdir(mode=0o700)
+            self.assertEqual(0o700, stat.S_IMODE(os.lstat(self.config.parent).st_mode))
             # As a desktop user's session makes it: the mode comes from the process mask.
-            self.config.mkdir(parents=True)
+            self.config.mkdir()
             (self.config / "notes.txt").write_bytes(b"mine\n")
             made = stat.S_IMODE(os.lstat(self.config).st_mode)
             self.assertEqual(0o775, made)

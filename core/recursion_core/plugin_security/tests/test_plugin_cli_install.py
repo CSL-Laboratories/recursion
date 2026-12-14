@@ -451,6 +451,7 @@ class InstallCommandTests(ProfileCase):
         try:
             # The composed daemon reads the profile this test already removed the plugin from.
             config = Path(case.environ["XDG_CONFIG_HOME"]) / "recursion"
+            config.parent.mkdir(mode=0o700, exist_ok=True)
             shutil.rmtree(config, ignore_errors=True)
             shutil.copytree(self.config, config)
             _daemon, composed = case.boot(plugin_options={"gil_probe": FakeGilProbe()})
@@ -811,7 +812,8 @@ class InstallCommandTests(ProfileCase):
 
     def test_a_generations_folder_and_no_store_is_refused(self):
         self._host_health_registry()
-        self.config.mkdir(parents=True, mode=0o700)
+        self.config.parent.mkdir(mode=0o700)
+        self.config.mkdir(mode=0o700)
         os.chmod(self.config, 0o700)
         generations = self.config / "plugin-generations"
         generations.mkdir(mode=0o700)
@@ -937,6 +939,7 @@ class InstallCommandTests(ProfileCase):
         for answer in ("\n", "n\n", "no\n", "YES please\n"):
             with self.subTest(answer=answer):
                 root = self.tmp / ("no-" + str(abs(hash(answer))))
+                root.mkdir(mode=0o700)
                 self.config = root / "config"
                 self.state = root / "state"
                 self.registry = root / "registry"

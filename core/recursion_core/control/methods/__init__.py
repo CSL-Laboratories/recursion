@@ -406,7 +406,10 @@ def canonical_text(value, depth: int = 0) -> str:
     if isinstance(value, dict):
         if not all(isinstance(key, str) for key in value):
             raise NoCanonicalText('key')
-        keys = sorted(value, key=lambda key: key.encode('utf-16-be', 'surrogatepass'))
+        if all(type(key) is str and key.isascii() for key in value):
+            keys = sorted(value)  # ASCII text sorts the same by code point as by UTF-16 code unit
+        else:
+            keys = sorted(value, key=lambda key: key.encode('utf-16-be', 'surrogatepass'))
         return '{' + ','.join(_string(key) + ':' + canonical_text(value[key], depth + 1) for key in keys) + '}'
     raise NoCanonicalText('type')
 

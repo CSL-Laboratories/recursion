@@ -247,7 +247,7 @@ class Application:
 
     @staticmethod
     def _send(start_response, status: str, html: str) -> list[bytes]:
-        raw = html.encode("utf-8")
+        raw = html.encode("utf-8", errors="backslashreplace")
         start_response(status, [
             ("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(raw))),
             ("Cache-Control", "no-store"), ("Content-Security-Policy", _CSP),
@@ -335,10 +335,12 @@ class Application:
         return form
 
     def _form(self, env: dict, fields: set) -> dict:
-        try:
-            length = int(env.get("CONTENT_LENGTH") or "0")
-        except ValueError:
-            raise _BadRequest("length") from None
+        raw = env.get("CONTENT_LENGTH") or "0"
+        if type(raw) is not str or not raw.isascii() or not raw.isdigit():  # RFC 9110: 1*DIGIT, nothing else
+            raise _BadRequest("length")
+        if len(raw) > len(str(_MAX_BODY)):  # bound before int(): avoids Python's 4300-digit ValueError
+            raise _BadRequest("length")
+        length = int(raw)
         if not 0 < length <= _MAX_BODY:
             raise _BadRequest("length")
         if (env.get("CONTENT_TYPE") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":

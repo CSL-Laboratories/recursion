@@ -782,6 +782,14 @@ def _argv0_is_pinned(argv: list[str], pinned: tuple[str, ...]) -> bool:
 
 
 def _argv_binds_model(argv: list[str], model: str) -> bool:
+    """True when argv runs ``model``, and no ``--model`` before ``--`` names another one."""
+    stop = argv.index("--") if "--" in argv else len(argv)
+    for index, item in enumerate(argv[:stop]):
+        if item.startswith("--model="):
+            if item != f"--model={model}":
+                return False
+        elif item == "--model" and index + 1 < stop and argv[index + 1] != model:
+            return False
     if model in argv:
         return True
     for index, item in enumerate(argv):

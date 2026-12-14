@@ -177,7 +177,7 @@ class ReviewTests(TreeCase):
         spec.loader.exec_module(module)
         self.assertEqual(module._self_check(), 19)
 
-    @unittest.skipUnless(os.name == "nt", "Windows handle tests")
+    @unittest.skipUnless(guard._win_handle_supported(), "Windows handle tests")
     def test_windows_ancestor_handles_prevent_replacement(self):
         self.make({"dir/a": b"x"})
         directory = os.path.join(self.root, "dir")
@@ -204,7 +204,7 @@ class ReviewTests(TreeCase):
             finally:
                 os.close(fd)
 
-    @unittest.skipUnless(os.name == "nt", "Windows handle tests")
+    @unittest.skipUnless(guard._win_handle_supported(), "Windows handle tests")
     def test_windows_capture_and_publish_refuse_final_handle_escape(self):
         plan = self.plan()
         real_final = guard._final

@@ -4,9 +4,14 @@ import os
 from contextlib import AbstractContextManager
 
 
+def _win_handle_supported() -> bool:
+    import ctypes
+    return os.name == "nt" and hasattr(ctypes, "WinDLL")
+
+
 class PathGuard(AbstractContextManager):
     def __init__(self, root, enabled=True):
-        self.enabled = enabled and os.name == "nt"
+        self.enabled = enabled and _win_handle_supported()
         self.root = root
         self.handles = {}
         self.prefix = None

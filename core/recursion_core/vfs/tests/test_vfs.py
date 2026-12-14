@@ -135,7 +135,7 @@ class CaptureTests(TreeCase):
                     os.symlink(os.path.join(outside, "secret.txt"), link)
                 else:
                     os.symlink(outside, link, target_is_directory=True)
-            except (OSError, NotImplementedError):
+            except (OSError, NotImplementedError, ImportError):
                 continue  # Windows without the symlink privilege: the junction stands for links there.
             self.links.append(link)
             made += 1

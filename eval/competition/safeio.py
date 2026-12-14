@@ -81,20 +81,21 @@ def confined(root, name, *, write=False):
     parts = Path(name).parts
     if not parts or Path(name).is_absolute() or any(p in ("..", ".") or ":" in p for p in parts):
         raise ValueError("unsafe_path")
-    root = Path(root).absolute()
+    root = Path(os.path.realpath(root))
     with ExitStack() as stack:
         if os.name == "nt":
-            current = Path(root.anchor)
-            for part in root.parts[1:] + parts[:-1]:
+            current = root
+            stack.enter_context(_windows_handle(current, directory=True))
+            for part in parts[:-1]:
                 current /= part
                 if write:
                     current.mkdir(exist_ok=True)
                 stack.enter_context(_windows_handle(current, directory=True))
             fd = stack.enter_context(_windows_handle(current / parts[-1], write=write))
         else:
-            fd = os.open(root.anchor, os.O_RDONLY | os.O_DIRECTORY)
+            fd = os.open(os.fspath(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, fd)
-            for part in root.parts[1:] + parts[:-1]:
+            for part in parts[:-1]:
                 if write:
                     try:
                         os.mkdir(part, dir_fd=fd)

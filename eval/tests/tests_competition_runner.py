@@ -493,6 +493,16 @@ class CompetitionTests(unittest.TestCase):
                 for write in (False, True):
                     with self.assertRaises(OSError), safeio.confined(root, "link", write=write):
                         self.fail("link was admitted")
+                # A symlinked ancestor of the trusted scratch root (e.g. macOS /var -> /private/var) is allowed.
+                alias = root / "scratch-alias"
+                real_root = root / "real-scratch"
+                real_root.mkdir()
+                alias.symlink_to(real_root)
+                adapter = _one_adapter()
+                receipts = supervisor.run_suite([adapter], ReferencePolicy([adapter]), arm="a", k=1,
+                                                scratch_root=alias)
+                self.assertEqual(len(receipts), len(adapter.tasks()))
+                self.assertTrue(all(r["passed"] for r in receipts))
             self.assertEqual((root / "file").read_bytes(), b"original")
 
     def tests_competition_frozen(self):

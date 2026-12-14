@@ -1,0 +1,589 @@
+"""Code-mode cells: a linted Python subset that reduces tool output before it reaches context.
+
+A cell is source text in a small Python subset. ``run_cell`` parses it and refuses it on any node,
+name or call target outside the allowlist, before one statement runs. It then charges one step at
+every statement (loop bodies included), guards the arithmetic that can grow without bound, and runs
+the cell in a fresh namespace holding a detached copy of the granted inputs. A cell reads ``inputs``,
+may call ``call``, ``call_many``, ``emit_widget``, the four local reducers and 20 builtins, and sets
+``result``.
+
+Capabilities follow ``polyglot_abi``: ``tool.<name>`` lets a cell call a host handler, ``kv.<key>``
+shows it ``inputs[key]``, ``widget.<archetype_lower>`` lets it emit that widget. A grant that holds
+any tier S0 name (``host`` and its dotted names, the reserved marks) refuses the whole cell before it
+runs, and a registered handler whose ``tool.<name>`` is not granted is refused before it is invoked.
+
+The payload is the canonical JSON of ``result`` and is at most ``max_payload_bytes`` (511 at most, so
+every payload is under 512 bytes). A larger result is summarized to fit, with one elision span
+``[0, raw_bytes)`` carrying the SHA-256 of the full raw bytes, which stay retrievable from a bounded
+``SpanStore`` through ``read_span``. A refused cell returns no payload and no widget, only its receipt.
+
+Standard library only. No sockets; threads only inside ``call_many``'s bounded pool.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import datetime
+import hashlib
+import json
+import math
+import re
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+from ..plugin_host import polyglot_abi
+from ..plugin_host.polyglot_abi import HostGrant
+
+__all__ = [
+    "BUILTINS", "CellBudget", "CellOutcome", "KIT_ARCHETYPES", "PAYLOAD_CAP", "RECEIPT_KEYS",
+    "SCHEMA", "SpanStore", "SPANS", "canonical_json", "check_grant", "lint", "read_span",
+    "refused_outcome", "run_cell",
+]
+
+SCHEMA = "csl-codemode-cell/1"
+PAYLOAD_CAP = 511
+PAYLOAD_MIN = 192
+MAX_SOURCE_CHARS = 65536
+MAX_NODES = 4096
+MAX_JSON_DEPTH = 32
+MAX_STEPS = 100_000_000
+MAX_SHIFT = 65536
+MAX_INT_BITS = 1 << 20
+RECEIPT_KEYS = ("schema", "day", "input_sha256", "calls", "tool_bytes", "context_bytes", "steps",
+                "refusal_codes", "context_sha256", "elision_spans")
+
+BUILTINS = frozenset((
+    "len", "min", "max", "sum", "sorted",
+    "abs", "round", "int", "float",
+    "str", "bool", "dict", "list", "tuple", "set",
+    "range", "enumerate", "isinstance", "any", "all",
+))
+REDUCERS = ("filter_substr", "project_fields", "group_by", "top_k_numeric")
+HOST_CALLS = ("call", "call_many", "emit_widget")
+CALLABLE = BUILTINS | frozenset(REDUCERS) | frozenset(HOST_CALLS)
+# Never callable and never readable by name, whatever the builtin subset holds.
+DENIED_NAMES = frozenset(("open", "getattr", "setattr", "delattr", "globals", "locals", "vars", "type",
+                          "object", "compile", "eval", "exec", "__import__", "input", "breakpoint"))
+# Kit kinds that become an S1 archetype; their capability is ``widget.`` + the archetype lower cased.
+KIT_ARCHETYPES = {"table": "ComparisonTable", "metric": "DataChart", "diff": "DiffAndFormCard"}
+KIT_KINDS = frozenset(KIT_ARCHETYPES) | {"approval", "progress"}
+MAX_WIDGET_BYTES = 16384
+
+_ALLOWED = (
+    ast.Module, ast.Expr, ast.Assign, ast.AugAssign, ast.If, ast.For, ast.While, ast.Break,
+    ast.Continue, ast.Pass, ast.Name, ast.Load, ast.Store, ast.Constant, ast.BinOp, ast.UnaryOp,
+    ast.BoolOp, ast.Compare, ast.IfExp, ast.Call, ast.keyword, ast.Attribute, ast.Subscript, ast.Slice,
+    ast.Tuple, ast.List, ast.Dict, ast.Set, ast.operator, ast.unaryop, ast.boolop, ast.cmpop,
+)
+_KEY = re.compile(r"[a-z][a-z0-9_]{0,31}", re.ASCII)
+
+
+class _Refusal(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class CellBudget:
+    """Per-cell limits. Every field is an exact int (``deadline_s`` a finite positive number)."""
+    max_steps: int = 10_000
+    max_tool_bytes: int = 8 << 20
+    max_result_bytes: int = 8 << 20
+    max_payload_bytes: int = PAYLOAD_CAP
+    max_parallel: int = 32
+    deadline_s: float = 5.0
+
+    def __post_init__(self):
+        for name, low, high in (("max_steps", 1, MAX_STEPS), ("max_tool_bytes", 0, 1 << 30),
+                                ("max_result_bytes", 1, 1 << 30),
+                                ("max_payload_bytes", PAYLOAD_MIN, PAYLOAD_CAP), ("max_parallel", 1, 32)):
+            value = getattr(self, name)
+            if type(value) is not int or not low <= value <= high:
+                raise ValueError(f"{name} must be an int from {low} to {high}")
+        d = self.deadline_s
+        if type(d) not in (int, float) or not math.isfinite(d) or not 0 < d <= 3600:
+            raise ValueError("deadline_s must be a finite number of seconds in (0, 3600]")
+
+
+@dataclass(frozen=True, slots=True)
+class CellOutcome:
+    payload: bytes
+    payload_sha256: str
+    receipt: dict
+    widget: dict | None
+    refused: str | None
+
+
+# ---------------------------------------------------------------------------------------------
+# Canonical JSON, exact types only.
+
+def _check_json(value, depth, code):
+    if depth > MAX_JSON_DEPTH:
+        raise _Refusal(code)
+    t = type(value)
+    if t is dict:
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _Refusal(code)
+            _check_json(item, depth + 1, code)
+    elif t is list or t is tuple:
+        for item in value:
+            _check_json(item, depth + 1, code)
+    elif t is float:
+        if not math.isfinite(value):
+            raise _Refusal(code)
+    elif t is int:
+        if value.bit_length() > MAX_INT_BITS:
+            raise _Refusal(code)
+    elif value is not None and t is not str and t is not bool:
+        raise _Refusal(code)
+
+
+def canonical_json(value, code="NOT_JSON") -> bytes:
+    """Sorted-key, compact, ASCII JSON of exact JSON types; refuses anything else with ``code``."""
+    _check_json(value, 0, code)
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                          allow_nan=False).encode("ascii")
+    except (ValueError, TypeError, RecursionError):
+        raise _Refusal(code) from None
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------
+# Static lint and step instrumentation.
+
+def lint(source) -> ast.Module:
+    """Parse a cell and refuse anything outside the subset. Raises ``_Refusal`` with a LINT_ code."""
+    if type(source) is not str or len(source) > MAX_SOURCE_CHARS or not source.isascii():
+        raise _Refusal("LINT_SOURCE")
+    try:
+        tree = ast.parse(source, "<cell>", "exec")
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        raise _Refusal("LINT_SYNTAX") from None
+    nodes = list(ast.walk(tree))
+    if len(nodes) > MAX_NODES:
+        raise _Refusal("LINT_SIZE")
+    for node in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            raise _Refusal("LINT_IMPORT")
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_"):
+                raise _Refusal("LINT_PRIVATE_ATTRIBUTE")
+            if not isinstance(node.ctx, ast.Load):
+                raise _Refusal("LINT_ATTRIBUTE_STORE")
+        if not isinstance(node, _ALLOWED):
+            raise _Refusal("LINT_NODE")
+        if isinstance(node, ast.Constant) and type(node.value) is bytes:
+            raise _Refusal("LINT_NODE")
+        if isinstance(node, ast.Name):
+            if node.id.startswith("_") or node.id in DENIED_NAMES:
+                raise _Refusal("LINT_NAME")
+            if not isinstance(node.ctx, ast.Load) and node.id in CALLABLE:
+                raise _Refusal("LINT_REBIND")
+        elif isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in CALLABLE:
+                raise _Refusal("LINT_CALL_TARGET")
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                    k.arg is None or not isinstance(k.value, ast.Constant) for k in node.keywords):
+                raise _Refusal("LINT_CALL_ARGS")
+    def check_loops(node, depth=0):
+        if isinstance(node, (ast.Break, ast.Continue)) and not depth:
+            raise _Refusal("LINT_SYNTAX")
+        for field, value in ast.iter_fields(node):
+            nested = depth + int(isinstance(node, (ast.For, ast.While)) and field == "body")
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    check_loops(child, nested)
+    check_loops(tree)
+    return tree
+
+
+# Statement lists that get a step charge before each statement.
+_CHARGED_FIELDS = {
+    ast.Module: ("body",), ast.If: ("body", "orelse"),
+    ast.For: ("body", "orelse"), ast.While: ("body", "orelse"),
+}
+_GUARDED_OPS = {ast.Add: "add", ast.Mult: "mul", ast.Pow: "pow", ast.LShift: "lshift", ast.Mod: "mod"}
+
+
+def _charge():
+    return ast.Expr(ast.Call(ast.Name("_step", ast.Load()), [], []))
+
+
+class _Instrument(ast.NodeTransformer):
+    def generic_visit(self, node):
+        super().generic_visit(node)
+        for field in _CHARGED_FIELDS.get(type(node), ()):
+            charged = []
+            for stmt in getattr(node, field):
+                charged += [_charge(), stmt]
+            setattr(node, field, charged)
+        return node
+
+    def visit_BinOp(self, node):
+        self.generic_visit(node)
+        op = _GUARDED_OPS.get(type(node.op))
+        if op is None:
+            return node
+        return ast.Call(ast.Name("_arith", ast.Load()), [ast.Constant(op), node.left, node.right], [])
+
+    def visit_AugAssign(self, node):
+        self.generic_visit(node)
+        op = _GUARDED_OPS.get(type(node.op))
+        if op is None:
+            return node
+        load = ast.Name(node.target.id, ast.Load()) if isinstance(node.target, ast.Name) else None
+        if load is None:
+            raise _Refusal("LINT_NODE")
+        return ast.Assign([node.target], ast.Call(ast.Name("_arith", ast.Load()),
+                                                  [ast.Constant(op), load, node.value], []))
+
+
+def _compile(source):
+    tree = lint(source)
+    tree = ast.fix_missing_locations(_Instrument().visit(tree))
+    try:
+        return compile(tree, "<cell>", "exec")
+    except SyntaxError:
+        raise _Refusal("LINT_SYNTAX") from None
+
+
+def _arith_guard(limit):
+    def sized(value):
+        return len(value) if type(value) in (str, bytes, bytearray, list, tuple) else None
+
+    def arith(op, a, b):
+        if op == "add":
+            la, lb = sized(a), sized(b)
+            if la is not None and lb is not None and la + lb > limit:
+                raise _Refusal("ARITH_LIMIT")
+            return a + b
+        if op == "mul":
+            for seq, n in ((a, b), (b, a)):
+                if sized(seq) is not None and type(n) is int and sized(seq) * n > limit:
+                    raise _Refusal("ARITH_LIMIT")
+            if type(a) is int and type(b) is int and a.bit_length() + b.bit_length() > MAX_INT_BITS:
+                raise _Refusal("ARITH_LIMIT")
+            return a * b
+        if op == "pow":
+            if type(a) in (int, float) and type(b) is int and abs(a) > 1 and \
+                    abs(b) * max(int(abs(a)).bit_length(), 1) > MAX_INT_BITS:
+                raise _Refusal("ARITH_LIMIT")
+            return a ** b
+        if op == "lshift":
+            if type(b) is int and (b > MAX_SHIFT or (type(a) is int and a.bit_length() + b > MAX_INT_BITS)):
+                raise _Refusal("ARITH_LIMIT")
+            return a << b
+        if type(a) is str:
+            raise _Refusal("ARITH_LIMIT")  # printf formatting can widen without bound
+        return a % b
+    return arith
+
+
+# ---------------------------------------------------------------------------------------------
+# Reducers a cell may call. Plain data in, plain data out; none calls anything it is given.
+
+def filter_substr(rows, field, needle):
+    """Rows whose text ``field`` contains ``needle`` (case-sensitive), in order."""
+    return [r for r in rows if type(r) is dict and type(r.get(field)) is str and needle in r[field]]
+
+
+def project_fields(rows, fields):
+    """Each dict row cut to ``fields``, in that order; an absent field is left out."""
+    return [{f: r[f] for f in fields if f in r} for r in rows if type(r) is dict]
+
+
+def group_by(rows, field):
+    """Rows grouped by the text form of ``field``, groups in first-seen order."""
+    groups = {}
+    for r in rows:
+        if type(r) is dict and field in r:
+            groups.setdefault(str(r[field]), []).append(r)
+    return groups
+
+
+def top_k_numeric(rows, field, k):
+    """The ``k`` rows with the largest numeric ``field``; ties keep their input order."""
+    if type(k) is not int or k < 0:
+        raise _Refusal("REDUCER_ARGS")
+    scored = [(i, r) for i, r in enumerate(rows) if type(r) is dict and (type(r.get(field)) is int or (
+        type(r.get(field)) is float and math.isfinite(r[field])))]
+    scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
+    return [r for _, r in scored[:k]]
+
+
+# ---------------------------------------------------------------------------------------------
+# The span store: full raw bytes of elided results, bounded and keyed by their SHA-256.
+
+class SpanStore:
+    """Least recently used raw spans, at most ``max_entries`` and ``max_bytes`` in all."""
+
+    def __init__(self, *, max_entries=256, max_bytes=64 << 20):
+        self._max_entries, self._max_bytes = max_entries, max_bytes
+        self._items = OrderedDict()
+        self._size = 0
+        self._lock = threading.Lock()
+
+    def put(self, digest: str, raw: bytes) -> None:
+        if len(raw) > self._max_bytes:
+            return
+        with self._lock:
+            old = self._items.pop(digest, None)
+            if old is not None:
+                self._size -= len(old)
+            self._items[digest] = raw
+            self._size += len(raw)
+            while len(self._items) > self._max_entries or self._size > self._max_bytes:
+                _, dropped = self._items.popitem(last=False)
+                self._size -= len(dropped)
+
+    def get(self, digest: str) -> bytes | None:
+        with self._lock:
+            raw = self._items.get(digest)
+            if raw is not None:
+                self._items.move_to_end(digest)
+            return raw
+
+
+SPANS = SpanStore()
+
+
+def read_span(receipt: dict, index: int = 0, *, store: SpanStore | None = None) -> bytes:
+    """The full raw bytes behind one elision span, checked against the span's own SHA-256."""
+    span = receipt["elision_spans"][index]
+    raw = (SPANS if store is None else store).get(span["sha256"])
+    if raw is None:
+        raise KeyError("span no longer held")
+    if len(raw) != span["end"] - span["start"] or _sha(raw) != span["sha256"]:
+        raise ValueError("span bytes do not match their digest")
+    return raw
+
+
+def _elide(raw: bytes, cap: int, store: SpanStore):
+    """A summary of ``raw`` in at most ``cap`` bytes, and its span."""
+    digest = hashlib.sha256(raw).hexdigest()
+    store.put(digest, raw)
+    span = {"start": 0, "end": len(raw), "sha256": digest}
+
+    def summary(head):
+        return canonical_json({"elided": True, "head": head, "raw_bytes": len(raw), "raw_sha256": digest,
+                               "span": [0, len(raw)]})
+    room = cap - len(summary(""))
+    text = raw.decode("ascii")
+    used = 0
+    for count, ch in enumerate(text):
+        used += 2 if ch in '"\\' else 1
+        if used > room:
+            text = text[:count]
+            break
+    return summary(text), span
+
+
+# ---------------------------------------------------------------------------------------------
+# run_cell
+
+def _capabilities(grant) -> frozenset:
+    """The grant's names, refusing the whole cell on any tier S0 name (polyglot_abi.is_reserved)."""
+    if type(grant) is not HostGrant or type(grant.capabilities) is not frozenset:
+        raise _Refusal("BAD_GRANT")
+    names = set()
+    for name in sorted(grant.capabilities, key=repr):
+        try:
+            if polyglot_abi.is_reserved(name):
+                raise _Refusal("RESERVED_CAPABILITY")
+        except polyglot_abi.Refused:
+            raise _Refusal("BAD_GRANT") from None
+        names.add(name)
+    return frozenset(names)
+
+
+class _Cell:
+    """The per-call state of one cell. Nothing here is shared between calls."""
+
+    def __init__(self, budget, caps, tools, clock, store):
+        self.budget, self.caps, self.tools, self.clock, self.store = budget, caps, tools, clock, store
+        self.start = clock()
+        self.steps = 0
+        self.calls = []
+        self.tool_bytes = 0
+        self.widget = None
+        self.lock = threading.Lock()
+
+    def step(self):
+        if self.steps >= self.budget.max_steps:
+            raise _Refusal("STEP_LIMIT")
+        self.steps += 1
+        if self.clock() - self.start > self.budget.deadline_s:
+            raise _Refusal("DEADLINE_EXCEEDED")
+
+    def bounded_range(self, *args):
+        r = range(*args)
+        try:
+            size = len(r)
+        except OverflowError:
+            raise _Refusal("STEP_LIMIT") from None
+        if size > self.budget.max_steps + 1:
+            raise _Refusal("STEP_LIMIT")
+        return r
+
+    def admit_call(self, name, args):
+        """Check one request before any handler runs: known, granted, JSON arguments."""
+        try:
+            reserved = polyglot_abi.is_reserved(name)
+            polyglot_abi.is_reserved("tool." + name)
+        except polyglot_abi.Refused:
+            raise _Refusal("TOOL_UNKNOWN") from None
+        if reserved or name not in self.tools:
+            raise _Refusal("TOOL_UNKNOWN")
+        if "tool." + name not in self.caps:
+            raise _Refusal("TOOL_NOT_GRANTED")
+        if type(args) is not dict:
+            raise _Refusal("ARGS_NOT_JSON")
+        return name, canonical_json(args, "ARGS_NOT_JSON")
+
+    def invoke(self, name, encoded_args):
+        try:
+            output = self.tools[name](json.loads(encoded_args))
+        except Exception:
+            raise _Refusal("TOOL_ERROR") from None
+        return canonical_json(output, "TOOL_OUTPUT_NOT_JSON")
+
+    def settle(self, name, encoded_args, encoded_output):
+        with self.lock:
+            self.tool_bytes += len(encoded_output)
+            if self.tool_bytes > self.budget.max_tool_bytes:
+                raise _Refusal("TOOL_BYTES")
+            self.calls.append({"tool": name, "args_sha256": _sha(encoded_args),
+                               "output_sha256": _sha(encoded_output), "output_bytes": len(encoded_output)})
+        if self.clock() - self.start > self.budget.deadline_s:
+            raise _Refusal("DEADLINE_EXCEEDED")
+        return json.loads(encoded_output)
+
+    def call(self, name, args):
+        name, encoded = self.admit_call(name, args)
+        return self.settle(name, encoded, self.invoke(name, encoded))
+
+    def call_many(self, requests):
+        if type(requests) not in (list, tuple) or not all(
+                type(r) in (list, tuple) and len(r) == 2 for r in requests):
+            raise _Refusal("FANOUT_ARGS")
+        if len(requests) > self.budget.max_parallel:
+            raise _Refusal("FANOUT_LIMIT")
+        admitted = [self.admit_call(name, args) for name, args in requests]
+        if not admitted:
+            return []
+        with ThreadPoolExecutor(max_workers=min(len(admitted), self.budget.max_parallel)) as pool:
+            futures = [pool.submit(self.invoke, name, encoded) for name, encoded in admitted]
+            outputs = [f.result() for f in futures]
+        return [self.settle(name, encoded, out) for (name, encoded), out in zip(admitted, outputs)]
+
+    def emit_widget(self, widget):
+        if self.widget is not None:
+            raise _Refusal("WIDGET_LIMIT")
+        kind = widget.get("kind") if type(widget) is dict else None
+        if type(kind) is not str or kind not in KIT_KINDS:
+            raise _Refusal("WIDGET_INVALID")
+        archetype = KIT_ARCHETYPES.get(kind)
+        if archetype is not None and "widget." + archetype.lower() not in self.caps:
+            raise _Refusal("WIDGET_NOT_GRANTED")
+        encoded = canonical_json(widget, "WIDGET_INVALID")
+        if len(encoded) > MAX_WIDGET_BYTES:
+            raise _Refusal("WIDGET_INVALID")
+        self.widget = json.loads(encoded)
+        return None
+
+
+def _visible_inputs(inputs, caps):
+    if type(inputs) is not dict or not all(type(k) is str and _KEY.fullmatch(k) for k in inputs):
+        raise _Refusal("INPUT_INVALID")
+    return {k: v for k, v in inputs.items() if "kv." + k in caps}
+
+
+def _new_receipt(day):
+    day = datetime.datetime.now(datetime.timezone.utc).date().isoformat() if day is None else day
+    return {"schema": SCHEMA, "day": day, "input_sha256": None, "calls": [], "tool_bytes": 0,
+            "context_bytes": 0, "steps": 0, "refusal_codes": [], "context_sha256": _sha(b""),
+            "elision_spans": []}
+
+
+def refused_outcome(code: str, *, day: str | None = None) -> CellOutcome:
+    """An outcome that carries only a refusal: no payload, no widget, nothing from the cell."""
+    receipt = _new_receipt(day)
+    receipt["refusal_codes"].append(code)
+    return CellOutcome(b"", _sha(b""), receipt, None, code)
+
+
+def check_grant(grant) -> str | None:
+    """The refusal code ``run_cell`` gives this grant before it runs anything, or None."""
+    try:
+        _capabilities(grant)
+    except _Refusal as refusal:
+        return refusal.code
+    return None
+
+
+def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str, Callable],
+             budget: CellBudget | None = None, clock=time.monotonic, spans: SpanStore | None = None,
+             day: str | None = None) -> CellOutcome:
+    """Lint, instrument and run one cell; never raises for anything the cell or its tools do."""
+    budget = CellBudget() if budget is None else budget
+    if type(budget) is not CellBudget:
+        raise TypeError("budget must be a CellBudget")
+    store = SPANS if spans is None else spans
+    receipt = _new_receipt(day)
+    state = None
+    try:
+        caps = _capabilities(grant)
+        visible = _visible_inputs(inputs, caps)
+        encoded_inputs = canonical_json(visible, "INPUT_INVALID")
+        named = source if type(source) is str else None
+        receipt["input_sha256"] = _sha(canonical_json({"source": named, "inputs": visible}, "INPUT_INVALID"))
+        code = _compile(source)
+        handlers = dict(tools) if isinstance(tools, Mapping) else None
+        if handlers is None or not all(type(k) is str and callable(v) for k, v in handlers.items()):
+            raise _Refusal("BAD_TOOLS")
+        state = _Cell(budget, caps, handlers, clock, store)
+        g = {}
+        g.update({
+            "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
+                             "range": state.bounded_range},
+            "_step": state.step, "_arith": _arith_guard(budget.max_result_bytes),
+            "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
+            "emit_widget": state.emit_widget, "filter_substr": filter_substr,
+            "project_fields": project_fields, "group_by": group_by, "top_k_numeric": top_k_numeric,
+        })
+        try:
+            exec(code, g)
+        except _Refusal:
+            raise
+        except Exception:
+            raise _Refusal("CELL_ERROR") from None
+        if clock() - state.start > budget.deadline_s:
+            raise _Refusal("DEADLINE_EXCEEDED")
+        raw = canonical_json(g.get("result"), "RESULT_NOT_JSON")
+        if len(raw) > budget.max_result_bytes:
+            raise _Refusal("RESULT_BYTES")
+        if len(raw) > budget.max_payload_bytes:
+            payload, span = _elide(raw, budget.max_payload_bytes, store)
+            receipt["elision_spans"].append(span)
+        else:
+            payload = raw
+        widget, refused = state.widget, None
+    except _Refusal as refusal:
+        payload, widget, refused = b"", None, refusal.code
+        receipt["refusal_codes"].append(refusal.code)
+        receipt["elision_spans"] = []
+    if state is not None:
+        receipt.update(calls=list(state.calls), tool_bytes=state.tool_bytes, steps=state.steps)
+    receipt.update(context_bytes=len(payload), context_sha256=_sha(payload))
+    return CellOutcome(payload, _sha(payload), receipt, widget, refused)

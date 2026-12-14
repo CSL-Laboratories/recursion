@@ -863,6 +863,35 @@ class InstallCommandTests(ProfileCase):
         self.assertFalse(self._store_path().exists())
         self.assertFalse((self.config / "plugin-generations").exists())
 
+    def test_oversized_serialized_profile_refuses_before_advancing_current(self):
+        self.write_registry()
+        from recursion_core.daemon.tests import plugin_fixture as fx
+        from recursion_core.plugin_security.install import InstallRefused, _MAX_INSTALL
+
+        fx.ensure_revocation_store(self.state)
+        # Compact live install.json stays under _MAX_INSTALL, while pretty-printing grows over it.
+        trusted = {f"k{i:05d}": "11" * 32 for i in range(13100)}
+        payload = {"trusted_keys": trusted, "grants": []}
+        compact = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        pretty = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        self.assertLess(len(compact), _MAX_INSTALL)
+        self.assertGreater(len(pretty), _MAX_INSTALL)
+        plugins_dir = self.config / "plugins"
+        fx._owner_only_folders(plugins_dir)
+        os.chmod(plugins_dir, 0o700)
+        install_file = plugins_dir / "install.json"
+        install_file.write_bytes(compact)
+        os.chmod(install_file, 0o600)
+
+        with self.assertRaises(InstallRefused) as caught:
+            self.install()
+        self.assertEqual(caught.exception.code, "plugin_file_too_large")
+        generations = self.config / "plugin-generations"
+        self.assertFalse((generations / "current").exists())
+        self.assertFalse((generations / ".publishing").exists())
+        self.assertFalse((generations / "1").exists())
+        self.assertEqual(self.listed()["plugins"], [])
+
     def test_a_group_writable_store_folder_on_a_fresh_profile_is_not_written(self):
         self.write_registry()
         self.state.mkdir(parents=True, mode=0o700)

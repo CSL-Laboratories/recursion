@@ -2045,6 +2045,8 @@ def _commit(config: Path, snapshot: Snapshot, notes: list | None = None, report=
     lines = []
     try:
         _write_profile(partial, snapshot)
+        # Verify the staged generation reads back cleanly before publishing or advancing current.
+        _read_profile(partial, missing_install_ok=False)
         # Every live entry the swap would move is proven the installer's before anything is published.
         sources = [partial] + ([root / str(current)] if current is not None else [])
         installed = root / str(current) if current is not None else None
@@ -2540,7 +2542,13 @@ def _parse_grant(item: object) -> Grant:
 
 
 def _write_profile(directory: Path, snapshot: Snapshot) -> None:
-    _write_file(directory / "install.json", _dump_install(snapshot))
+    install_raw = _dump_install(snapshot)
+    if len(install_raw) > _MAX_INSTALL:
+        raise InstallRefused("plugin_file_too_large")
+    disabled_raw = _disabled_bytes(snapshot.disabled) if snapshot.disabled else None
+    if disabled_raw is not None and len(disabled_raw) > _MAX_INSTALL:
+        raise InstallRefused("plugin_file_too_large")
+    _write_file(directory / "install.json", install_raw)
     for plugin_id in sorted(snapshot.plugins):
         if not _plugin_id_ok(plugin_id):
             raise InstallRefused("plugin_directory_untrusted")
@@ -2553,8 +2561,8 @@ def _write_profile(directory: Path, snapshot: Snapshot) -> None:
         if plugin.signature is not None:
             _write_file(plugin_dir / "manifest.sig", plugin.signature)
         _sync_dir(plugin_dir)
-    if snapshot.disabled:
-        _write_file(directory / ".disabled", _disabled_bytes(snapshot.disabled))
+    if disabled_raw is not None:
+        _write_file(directory / ".disabled", disabled_raw)
     _sync_dir(directory)
 
 

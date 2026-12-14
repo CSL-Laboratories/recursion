@@ -125,8 +125,11 @@ has passed (no thread per call); a caller that waits ends its own call at the de
 first. While the writer is inside a write that the server does not read, a call nobody waits on ends when
 that write returns. The message is encoded on the caller's thread when the call is made:
 a value JSON cannot hold raises there and nothing is queued, and a later change to the caller's objects
-changes nothing that is sent. A cut result wakes its caller before its record is handed to ``on_record``. Every shared state is changed under one lock; nothing relies on a
-global interpreter lock. A callback (``on_progress``, ``on_tools``, ``on_record``) that raises is ignored.
+changes nothing that is sent. Timeout records are queued to one daemon dispatcher per session, including
+when the caller itself detects the deadline. It drains in order, even after close, and exits when empty;
+neither the caller nor close waits for the callback. A cut result wakes its caller before its record is
+handed to ``on_record``. Every shared state is changed under one lock; nothing relies on a global interpreter
+lock. A callback (``on_progress``, ``on_tools``, ``on_record``) that raises is ignored.
 
 ENDING. The session ends once, for the first of: a line over the bound, end of the server's output
 (``SERVER_GONE``), a write that fails or raises anything at all (``OUTPUT_FAILED``; an exception that is not
@@ -332,6 +335,8 @@ class McpClient:
         self._relist_at_open = False  # a change notice came after initialized, before open finished
         self._tools = ToolList()
         self._breach_times: collections.deque[float] = collections.deque()  # at most MAX_BREACHES, the newest
+        self._timeout_records: collections.deque[dict] = collections.deque()
+        self._record_thread: threading.Thread | None = None
         self._open = False  # open() has finished: requests other than initialize may go out
         self.ending: str | None = None
         self.protocol_version: str | None = None
@@ -396,7 +401,7 @@ class McpClient:
                              max(0.0, deadline - time.monotonic()), cancel=False)
         if start_bound and not call._pending.done.wait(max(0.0, deadline - time.monotonic())):
             self._end(SERVER_START_TIMEOUT)  # first: an answer that comes from now on is dropped, never returned
-            self._callback(self._on_record, {"record": SERVER_START_TIMEOUT, "limit_s": limit_s})
+            self._dispatch_timeout_records([{"record": SERVER_START_TIMEOUT, "limit_s": limit_s}])
             raise McpSessionEnded(self.ending)
         return call.wait()
 
@@ -452,14 +457,48 @@ class McpClient:
                 while len(times) > MAX_BREACHES:
                     times.popleft()
             breaches = len(self._breach_times)
-        cut_off = counted and breaches >= MAX_BREACHES
-        if cut_off:  # before any callback: a listing or a dropped answer stretch has no caller to wake
-            self._end(SERVER_CUT_OFF)
+            cut_off = counted and breaches >= MAX_BREACHES
+            if cut_off:  # before any callback: a listing or a dropped answer stretch has no caller to wake
+                self._end(SERVER_CUT_OFF)
+            records = [{"record": code, **detail}]
+            if cut_off:
+                records.append({"record": SERVER_CUT_OFF, "breaches": breaches})
+            if code == CALL_TIMEOUT:
+                # Counting, wake and enqueue are one transition: another timeout cannot overtake this batch.
+                if wake is not None:
+                    wake()
+                self._dispatch_timeout_records(records)
+                return
         if wake is not None:
             wake()
-        self._callback(self._on_record, {"record": code, **detail})
-        if cut_off:
-            self._callback(self._on_record, {"record": SERVER_CUT_OFF, "breaches": breaches})
+        for record in records:
+            self._callback(self._on_record, record)
+
+    def _dispatch_timeout_records(self, records: list[dict]) -> None:
+        """Queue the whole breach batch without running user code on a deadline's caller.
+
+        One worker drains all queued batches, including those queued after close. There is no thread per
+        timeout while a sink is blocked, no idle worker to shut down, and no callback under the state lock.
+        """
+
+        with self._cond:
+            self._timeout_records.extend(records)
+            if self._record_thread is None:
+                worker = threading.Thread(target=self._record_loop, name="mcp-client-record", daemon=True)
+                worker.start()
+                self._record_thread = worker
+
+    def _record_loop(self) -> None:
+        while True:
+            with self._cond:
+                if not self._timeout_records:
+                    self._record_thread = None
+                    return
+                record = self._timeout_records.popleft()
+            try:
+                self._callback(self._on_record, record)
+            except BaseException:  # a sink must not strand the remaining records or the worker slot
+                pass
 
     # -- tools -------------------------------------------------------------------------------------------
     @property

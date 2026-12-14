@@ -392,6 +392,25 @@ class LeasedRingTest(unittest.TestCase):
         self.assertEqual(attempt(stale.close), ("ok", None))
         self.assertEqual(attempt(newer.close), ("ok", None))
 
+    def test_ring_lease_stop_fence_survives_geometry_change(self):
+        buffer = leased_buffer(128, 2)
+        owner = rl.LeasedRing(buffer, epoch=5, cap=16, slots=2, create=True)
+        self.assertEqual(attempt(owner.put, b"one"), ("ok", 0))
+        self.assertEqual(attempt(owner.stop), ("ok", None))
+        self.assertEqual(attempt(owner.close), ("ok", None))
+        for epoch in (5, 4, 1):
+            self.assertEqual(attempt(rl.LeasedRing, buffer, epoch=epoch, cap=128, slots=2, create=True),
+                             ("refused", "stopped"))
+        fresh = attempt(rl.LeasedRing, buffer, epoch=6, cap=128, slots=2, create=True)
+        self.assertEqual(fresh[0], "ok")
+        self.assertEqual(attempt(fresh[1].put, b"after"), ("ok", 0))
+        self.assertEqual(attempt(take_one, fresh[1]), ("ok", b"after"))
+        self.assertEqual(attempt(fresh[1].close), ("ok", None))
+        self.assertEqual(attempt(rl.LeasedRing, buffer, epoch=5, cap=128, slots=2, create=True),
+                         ("refused", "stopped"))
+        self.assertEqual(attempt(rl.LeasedRing, buffer, epoch=5, cap=16, slots=2, create=True),
+                         ("refused", "stopped"))
+
     def test_slab_stale_free_refused(self):
         pool = rl.SlabPool(1, 64)
         first = attempt(pool.alloc)

@@ -214,12 +214,15 @@ class LeasedRing:
             self._side + sidecar_bytes(self.slots) - start)
 
     def _create(self) -> None:
+        old_stopped = 0
         old_magic, _, _, _, old_slots, old_cap = HEADER.unpack_from(self._view)
         if old_magic == MAGIC:
             try:
                 # Alignment is relative to the original buffer offset.
                 old_side = sidecar_offset(self._offset, old_cap, old_slots) - self._offset
-                magic, _, attached, _ = CONTROL.unpack_from(self._view, old_side)
+                magic, prev_stopped, attached, _ = CONTROL.unpack_from(self._view, old_side)
+                if magic == SIDE_MAGIC:
+                    old_stopped = prev_stopped
                 pins = old_side + LINE + LINE * _lines(COMMIT.size * old_slots)
                 if magic == SIDE_MAGIC and (attached or any(
                         COUNT.unpack_from(self._view, pins + COUNT.size * i)[0]
@@ -228,7 +231,7 @@ class LeasedRing:
             except (struct.error, OverflowError):
                 raise Refused("bad_header", "the previous queue sidecar does not fit") from None
         magic, stopped, _, _ = self._control()
-        retired_epoch = stopped if magic == SIDE_MAGIC else 0
+        retired_epoch = max(old_stopped, stopped if magic == SIDE_MAGIC else 0)
         if self.epoch <= retired_epoch:
             raise Refused("stopped", f"epoch {self.epoch} was stopped; start a later epoch")
         HEADER.pack_into(self._view, 0, MAGIC, self.epoch, 0, 0, self.slots, self.cap)

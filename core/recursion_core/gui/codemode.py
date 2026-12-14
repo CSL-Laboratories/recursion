@@ -663,19 +663,73 @@ class _Cell:
         return out
 
     def bounded_isinstance(self, obj, classinfo):
-        def unwrap(tp):
-            if tp == self.bounded_str:
-                return str
-            if tp == self.bounded_range:
-                return range
-            if tp == self.bounded_set:
-                return set
-            if tp == self.bounded_dict:
-                return dict
+        unwrap_map = (
+            (self.bounded_str, str),
+            (self.bounded_range, range),
+            (self.bounded_set, set),
+            (self.bounded_dict, dict),
+            (self.bounded_list, list),
+            (self.bounded_tuple, tuple),
+        )
+        cap = min(self.budget.max_result_bytes, MAX_KEY_NODES)
+        seen = set()
+        nodes = 0
+        stack = [(classinfo, 0)]
+        while stack:
+            tp, depth = stack.pop()
+            if depth > MAX_JSON_DEPTH:
+                raise _Refusal("ARITH_LIMIT")
+            nodes += 1
+            if nodes > cap:
+                raise _Refusal("ARITH_LIMIT")
+            if (nodes & 63) == 0:
+                self._check_deadline()
             if type(tp) is tuple:
-                return tuple(unwrap(x) for x in tp)
-            return tp
-        return isinstance(obj, unwrap(classinfo))
+                tid = id(tp)
+                if tid in seen:
+                    continue
+                seen.add(tid)
+                if nodes + len(tp) > cap:
+                    raise _Refusal("ARITH_LIMIT")
+                for elem in reversed(tp):
+                    stack.append((elem, depth + 1))
+                continue
+            target = tp
+            for bound_fn, real_cls in unwrap_map:
+                if tp == bound_fn:
+                    target = real_cls
+                    break
+            if isinstance(obj, target):
+                return True
+        return False
+
+    def _consume_bounded(self, iterable):
+        limit = self.budget.max_result_bytes
+        out = []
+        est = 2
+        for idx, item in enumerate(iterable):
+            if (idx & 63) == 0:
+                self._check_deadline()
+            t = type(item)
+            if t is str:
+                est += len(item) + 3
+            elif t is tuple or t is list or t is set:
+                est += 32 + 2 * len(item)
+            elif t is dict:
+                est += 32 + 4 * len(item)
+            else:
+                est += 2
+            if est > limit:
+                raise _Refusal("RESULT_BYTES")
+            out.append(item)
+        self._check_deadline()
+        return out
+
+    def bounded_list(self, iterable=()):
+        return self._consume_bounded(iterable)
+
+    def bounded_tuple(self, iterable=()):
+        return tuple(self._consume_bounded(iterable))
 
     def bounded_sum(self, iterable, start=0):
         limit = self.budget.max_result_bytes
@@ -1129,7 +1183,8 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
                              "range": state.bounded_range, "str": state.bounded_str,
                              "isinstance": state.bounded_isinstance, "sum": state.bounded_sum,
                              "sorted": state.bounded_sorted, "min": state.bounded_min, "max": state.bounded_max,
-                             "set": state.bounded_set, "dict": state.bounded_dict},
+                             "set": state.bounded_set, "dict": state.bounded_dict,
+                             "list": state.bounded_list, "tuple": state.bounded_tuple},
             "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
             "_cmp": state.bounded_compare, "_set": state.bounded_set_literal, "_dict": state.bounded_dict_literal,
             "_key": state.bounded_key,

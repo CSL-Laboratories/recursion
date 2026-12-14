@@ -505,6 +505,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIsNone(ok.refused)
         self.assertEqual(json.loads(ok.payload), [1, 3, 2, 2, 7, True, True])
 
+    def test_isinstance_dag_and_list_tuple_constructors_bounded(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            t0 = time.monotonic()
+            dag_ok = cell("tp = (str,)\nfor i in range(16):\n    tp = (tp, tp)\n"
+                          "result = [isinstance(1, tp), isinstance('a', tp), "
+                          "isinstance([1], list), isinstance((1,), tuple)]",
+                          budget=CellBudget(max_result_bytes=1024, deadline_s=0.1))
+            dt = time.monotonic() - t0
+            deep = cell("tp = (str,)\nfor i in range(40):\n    tp = (tp, tp)\n"
+                        "result = isinstance(1, tp)",
+                        budget=CellBudget(max_result_bytes=1024, deadline_s=0.1))
+            big_list = cell("result = list(enumerate(range(100001)))",
+                            budget=CellBudget(max_steps=100000, max_result_bytes=1024, deadline_s=0.1))
+            big_tup = cell("result = tuple(enumerate(range(100001)))",
+                           budget=CellBudget(max_steps=100000, max_result_bytes=1024, deadline_s=0.1))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertIsNone(dag_ok.refused)
+        self.assertEqual(json.loads(dag_ok.payload), [False, True, True, True])
+        self.assertLess(dt, 0.1)
+        self.assertEqual(deep.refused, "ARITH_LIMIT")
+        self.assertIn(big_list.refused, ("RESULT_BYTES", "DEADLINE_EXCEEDED"))
+        self.assertIn(big_tup.refused, ("RESULT_BYTES", "DEADLINE_EXCEEDED"))
+        self.assertLess(peak, 1024 * 1024)
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

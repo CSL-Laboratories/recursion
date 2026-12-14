@@ -1,0 +1,19 @@
+{
+  "schema": "recursion.control.import-budget/1",
+  "entry": "python -m recursion_core.control",
+  "lean_module": "recursion_core.control._lean",
+  "lean_verbs": ["status", "ping", "stop"],
+  "lean_imports": ["sys", "os", "socket", "struct", "errno", "recursion_core.control_transport.framing"],
+  "forbidden_roots": ["asyncio", "ssl", "sqlite3", "http", "email", "urllib", "argparse"],
+  "measured_argv": [["status", "r1"], ["ping"]],
+  "measure": "-S -B -X importtime (-X gil=0 if free-threaded), no runtime folder; count of import time lines",
+  "module_count_ceiling": {
+    "cp312": 110,
+    "cp314t": 112,
+    "default": 120
+  },
+  "measured": {
+    "windows-cp312": {"status": 94, "ping": 94, "cli_list": 130},
+    "windows-cp314t": {"status": 96, "ping": 96, "cli_list": 137}
+  }
+}

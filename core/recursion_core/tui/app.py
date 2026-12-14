@@ -36,6 +36,10 @@ from recursion_core.tui.view import Row, color_enabled
 Dispatch = Callable[[str, dict, Callable[[str, dict, dict], None]], None]
 OUTPUT_LINES = 2000  # per run; older engine lines leave the view (the run's own record is elsewhere)
 DEFAULT_CLOSE_STOP_WAIT_MS = 2000  # matches settings.SETTINGS["tui.close_stop_wait_ms"] default
+# W1.2: 0 keeps every frame and paint as before; 120 opts in to the 120 Hz frame budget (frame_budget.py), the
+# output pane's row index (projection.py) and damage paints (damage.py). Those modules are imported only then.
+FRAME_HZ_DEFAULT = 0
+FRAME_HZ_ALLOWED = (0, 120)
 PARTIAL_CAP = 8192  # unfinished line with no newline; older cells are marked, not stored
 RUN_ROWS = 5
 HELP_ROWS = 3  # entries the open keys show at least; they take rows from the run list for them
@@ -90,11 +94,23 @@ def _flow_rows(text: str, w: int, style: str | None) -> list[tuple[str, str | No
     return out
 
 
+def check_frame_hz(value: object) -> int:
+    """``frame_hz`` as given, when it is one of ``FRAME_HZ_ALLOWED``; a ValueError otherwise."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value not in FRAME_HZ_ALLOWED:
+        raise ValueError(f"frame_hz must be one of {FRAME_HZ_ALLOWED}")
+    return value
+
+
 def _fmt(params: Mapping) -> str:
     return " ".join(f"{k}={field(v)}" for k, v in sorted(params.items()))
 
 
 class _Output:
+    # With frame_hz=120 the app gives an engine output a projection.RowIndex over its finished lines, changed
+    # beside them under the app's lock; ``tail`` then reads the visible rows from it. None keeps it as before.
+    index = None
+
     def __init__(self, cap: int, run_id: str) -> None:
         self.lines: collections.deque[str] = collections.deque(maxlen=cap)
         self.partial = ""
@@ -144,10 +160,18 @@ class _Output:
         # beside as many new lines (round 3 of #404, Astra's required 1).
         width, self._width = self._width, -1
         self.lines.extend(done)
+        if self.index is not None:
+            self._index_lines(done)
         if width >= 0:  # the counts stay beside the lines: the same maxlen drops the same oldest ones
             self._rows.extend(len(wrap(line, width)) for line in done)
             self._width = width
         return chunk, done
+
+    def _index_lines(self, done: list[str]) -> None:
+        """The row index takes the lines just kept and drops the ones the deque dropped."""
+
+        self.index.extend(done)
+        self.index.keep_last(len(self.lines))
 
     def extend(self, rows: list[str]) -> None:
         """Rows that are display text already (a transcript's), kept as finished lines, counted as they are;
@@ -160,6 +184,8 @@ class _Output:
         # them (#404's round 3, Astra's required 1, for feed; the same order here).
         width, self._width = self._width, -1
         self.lines.extend(rows)
+        if self.index is not None:
+            self._index_lines(rows)
         if width >= 0:
             self._rows.extend(len(wrap(row, width)) for row in rows)
             self._width = width
@@ -177,6 +203,8 @@ class _Output:
 
         if not rows:
             return []
+        if self.index is not None:
+            return self._index_tail(rows, width, offset)
         if offset == 0 and rows > 0 and width == self._width and len(self._rows) == len(self.lines):
             # Following the stream needs only the visible suffix of a counted history.
             latest = wrap(self.partial, width) if self.partial else []
@@ -197,6 +225,21 @@ class _Output:
             if first <= start:
                 break
             top = first
+        return out
+
+    def _index_tail(self, rows: int, width: int, offset: int) -> list[str]:
+        """``tail`` read from the row index: the same rows, found by a tree descent (cold) or from the last
+        window (warm), never by wrapping or counting the whole history."""
+
+        self.index.set_width(width)  # nothing changes at the same width
+        kept = self.index.total_rows()
+        latest = wrap(self.partial, width) if self.partial else []
+        end = max(0, kept + len(latest) - offset)
+        start = max(0, end - rows)
+        out: list[str] = []
+        if start < kept:
+            out = self.index.project(start, min(end, kept) - start, width)[1]
+        out += latest[max(0, start - kept):max(0, end - kept)]
         return out
 
     def counts(self, width: int) -> list[int]:
@@ -223,9 +266,10 @@ class TuiApp:
                  width: int = 100, height: int = 30, stale_after_s: float = 10.0,
                  dispatch: Dispatch | None = None, output_lines: int = OUTPUT_LINES,
                  log_cap: int = LOG_CAP, keymap: Keymap | None = None,
-                 close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> None:
+                 close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS, frame_hz: int = FRAME_HZ_DEFAULT) -> None:
         if isinstance(close_stop_wait_ms, bool) or not isinstance(close_stop_wait_ms, int) or close_stop_wait_ms < 0:
             raise ValueError("close_stop_wait_ms must be a non-negative integer")
+        self.frame_hz = check_frame_hz(frame_hz)
         self._api, self._clock = api, clock
         self.close_stop_wait_ms = close_stop_wait_ms
         self.keymap = (keymap or Keymap.default()).for_client()  # its own pending sequence (review 1 of #404)
@@ -731,6 +775,10 @@ class TuiApp:
                             del self.outputs[old]
                             break
                 out = self.outputs[run_id] = _Output(self._output_lines, run_id)
+                if self.frame_hz:  # the row index is made and changed only here, under the lock
+                    from recursion_core.tui.projection import RowIndex
+
+                    out.index = RowIndex(self._pane_width())
             before = out.partial
             chunk, done = out.feed(text)
             if self.scroll and self.pane is None and run_id == self.attached:
@@ -1497,10 +1545,12 @@ class Loop:
     def __init__(self, app: TuiApp, api, *, sink: Callable[[list[Row]], None] | None = None,
                  tick_s: float = 1 / 60, drain_budget_s: float = 0.008, event_cap: int = 50_000,
                  render: Callable[[], list[Row]] | None = None,
-                 size: Callable[[], tuple[int, int]] | None = None) -> None:
+                 size: Callable[[], tuple[int, int]] | None = None,
+                 pace_slots: bool = False, clock: Callable[[], float] | None = None) -> None:
         self.app, self._api, self._sink, self._size = app, api, sink, size
         self._render = render or app.frame  # inline mode paints from the log and needs no frame
         self.tick_s, self.drain_budget_s, self.event_cap = tick_s, drain_budget_s, event_cap
+        self._pace_slots, self._clock = pace_slots, clock
         self._keys: queue.SimpleQueue = queue.SimpleQueue()
         self._answers: queue.SimpleQueue = queue.SimpleQueue()
         self._events: collections.deque = collections.deque()
@@ -1579,18 +1629,10 @@ class Loop:
                 break
             done(method, params, answer)
 
-    def run(self) -> None:
-        self.app.open()
-        while not self._halt.is_set() and not self.app.closed:
-            wait_s = self.tick_s
-            remaining = self.app.close_wait_remaining()
-            if remaining is not None:
-                wait_s = min(wait_s, remaining)
-            self._wake.wait(wait_s)
-            self._wake.clear()
-            self.tick()
+    def _now(self) -> float:
+        return time.monotonic() if self._clock is None else self._clock()
 
-    def tick(self) -> None:
+    def _drain_inputs(self) -> None:
         app = self.app
         self._drain_answers()  # 1. ready answers first: a same-tick Stop answer lands before quit
         while True:  # 2. keys before output: Stop never waits behind output
@@ -1604,8 +1646,52 @@ class Loop:
                 break
         self._drain_answers()
         app.finish_close_if_due()
-        deadline = time.monotonic() + self.drain_budget_s  # 3. engine output, time-sliced
-        while time.monotonic() < deadline:
+
+    def run(self) -> None:
+        self.app.open()
+        if not self._pace_slots:
+            while not self._halt.is_set() and not self.app.closed:
+                wait_s = self.tick_s
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                self._wake.wait(wait_s)
+                self._wake.clear()
+                self.tick()
+            return
+        slot_s = self.tick_s
+        next_slot = self._now()
+        while not self._halt.is_set() and not self.app.closed:
+            now = self._now()
+            if now < next_slot:
+                wait_s = next_slot - now
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                if wait_s > 0:
+                    self._wake.wait(wait_s)
+                self._wake.clear()
+                if self._halt.is_set() or self.app.closed:
+                    break
+                now = self._now()
+                if now < next_slot:
+                    self._drain_inputs()
+                    continue
+            missed = int((now - next_slot) // slot_s) + 1
+            next_slot += missed * slot_s
+            self.tick(slot_deadline=next_slot)
+
+    def tick(self, *, slot_deadline: float | None = None) -> None:
+        app = self.app
+        self._drain_inputs()
+        now = self._now()
+        if slot_deadline is not None:
+            reserve = min(self.tick_s * 0.25, 0.002)
+            drain_s = min(self.drain_budget_s, max(0.0, slot_deadline - now - reserve))
+            deadline = now + drain_s
+        else:
+            deadline = now + self.drain_budget_s  # 3. engine output, time-sliced
+        while self._now() < deadline:
             with self._events_lock:
                 event = self._events.popleft() if self._events else None
             if event is None:

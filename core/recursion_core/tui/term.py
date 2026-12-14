@@ -46,7 +46,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import TextIO
 
-from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, Loop, TuiApp
+from recursion_core.tui.app import DEFAULT_CLOSE_STOP_WAIT_MS, FRAME_HZ_DEFAULT, Loop, TuiApp, check_frame_hz
 from recursion_core.tui.events import speech_lines
 from recursion_core.tui.keymap import Keymap, default_toml, load
 from recursion_core.tui.keys import ESC_WAIT_S, Key, KeyDecoder
@@ -257,13 +257,21 @@ class Tty:
 
 def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, alt_screen: bool = True,
                 on_app: Callable[[TuiApp], None] | None = None, stderr: TextIO | None = None,
-                keymap: Keymap | None = None, close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> int:
+                keymap: Keymap | None = None, close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS,
+                frame_hz: int = FRAME_HZ_DEFAULT) -> int:
+    """The full-screen (or ``--no-alt-screen`` inline) driver. ``frame_hz`` 0 (the default) paints as it always
+    has: one ``view.to_ansi`` repaint per tick, keys polled every 0.1 s. 120 opts in to the 120 Hz frame budget:
+    ticks of one 120 Hz slot, keys polled every quarter slot, the output pane read through its row index, and
+    each frame painted as a ``damage`` plan (cursor-addressed rows) scheduled by a ``FrameScheduler``."""
+
+    frame_hz = check_frame_hz(frame_hz)
+
     def size() -> tuple[int, int]:  # polled every tick: a resize gets a frame that fits (no signal handler)
         now = terminal.size()
         return now.columns, now.lines
 
     app = TuiApp(api, clock=time.monotonic, environ=environ, width=size()[0], height=size()[1],
-                 keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)
+                 keymap=keymap, close_stop_wait_ms=close_stop_wait_ms, frame_hz=frame_hz)
     if on_app is not None:
         on_app(app)
 
@@ -280,7 +288,31 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
                 raise
             gone[0] = True
 
-    if alt_screen:
+    idle_s, sched, tick = 0.1, None, {}
+    if frame_hz:  # imported only when asked for: frame_hz=0 loads nothing new
+        from recursion_core.tui import damage, frame_budget
+
+        sched = frame_budget.FrameScheduler()
+        slot_s = frame_budget.SLOT_NS_120HZ / 1e9
+        idle_s = slot_s / 4
+        tick = {"tick_s": slot_s, "drain_budget_s": slot_s / 2, "pace_slots": True}
+    if alt_screen and sched is not None:
+        shown: list = [None, None]  # the rows painted last and the size they were painted at
+
+        def present(frame) -> None:
+            now = (app.width, app.height)
+            full = sched.take_full_repaint() or now != shown[1]  # first, resized, or after a stopped epoch
+            plan = damage.plan(None if full else shown[0], frame, *now)
+            shown[0], shown[1] = list(frame), now
+            write(damage.apply_ansi(plan, app.color))
+
+        def paint(frame) -> None:  # after sched.stop() the fence refuses every paint
+            if sched.offer(frame_budget.VIEWPORT, "frame", 1, lambda _at, _ops: present(frame)):
+                sched.run_frame()
+
+        loop = Loop(app, api, sink=paint, size=size, **tick)
+        write("\x1b[?1049h\x1b[?25l")
+    elif alt_screen:
         painted = [(app.width, app.height)]
 
         def paint(frame) -> None:
@@ -294,13 +326,13 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
     else:  # the full-screen painter homes the cursor and clears below; inline mode never uses it
         painter, reader = InlinePainter(app.color), LogReader(app)
         loop = Loop(app, api, sink=lambda frame: write(painter.paint(reader.new_lines(), app.live_rows())),
-                    render=lambda: [], size=size)
+                    render=lambda: [], size=size, **tick)
     try:
         with terminal.cbreak():
             write(PASTE_ON)
             loop.start()
             while not app.closed:
-                key = terminal.read_key(0.01 if app.closing else 0.1)
+                key = terminal.read_key(min(0.01, idle_s) if app.closing else idle_s)
                 if key:
                     loop.press(key, burst=bool(getattr(terminal, "burst", False)))
                 elif getattr(terminal, "eof", False) or gone[0]:
@@ -310,6 +342,8 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
     finally:
         # The loop paints nothing once shutdown() returns, even if its thread is still busy; the app
         # takes no event after close, so close is the last event whatever that thread does next.
+        if sched is not None:
+            sched.stop()
         loop.shutdown()
         if not app.closed:
             app.close()
@@ -334,7 +368,7 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
 def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: TextIO | None = None,
          stdout: TextIO | None = None, environ: Mapping[str, str] | None = None,
          clock: Callable[[], float] = time.monotonic, terminal=None, stderr: TextIO | None = None,
-         close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> int:
+         close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS, frame_hz: int = FRAME_HZ_DEFAULT) -> int:
     stdin, stdout, stderr = stdin or sys.stdin, stdout or sys.stdout, stderr or sys.stderr
     environ = os.environ if environ is None else environ
     args, keys_file, unknown, modes = list(argv), None, [], set()
@@ -384,4 +418,4 @@ def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: Te
         print(f"status={exc}; nothing sent; --plain works without it", file=stderr)
         return 1
     return interactive(api, stdout, environ, terminal, alt_screen="no_alt_screen" not in modes,
-                       stderr=stderr, keymap=keymap, close_stop_wait_ms=close_stop_wait_ms)
+                       stderr=stderr, keymap=keymap, close_stop_wait_ms=close_stop_wait_ms, frame_hz=frame_hz)

@@ -155,7 +155,7 @@ are not re-signed.
 
 # Naming the security contact is one edit of CONTACT and of SECURITY.md together; CONTACT may then
 # be the one address SECURITY.md holds.
-CONTACT = "<role mailbox address on the project's domain: to be filled in before the first release>"
+CONTACT = "contact@csl-laboratories.com"
 # Before a release a reporter must be able to write to CONTACT (see release_problems). A domain whose last
 # label, or last two labels, are one of these is kept for examples and tests (RFC 2606, RFC 6761).
 RESERVED_DOMAINS = frozenset({"example", "invalid", "localhost", "test", "example.com", "example.net", "example.org"})

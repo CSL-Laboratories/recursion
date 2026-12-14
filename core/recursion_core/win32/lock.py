@@ -40,6 +40,7 @@ LOCK_NAME = "recursion-daemon.lock"
 class UserLock:
     def __init__(self, api: object) -> None:
         self._api = api
+        self._real: object | None = None   # the backend that took the lock; release gives it back there
         self._handle: object | None = None
         self.path: str | None = None
 
@@ -48,12 +49,12 @@ class UserLock:
             raise Win32Refused("already_running")
         real = backend(self._api)
         state, folder = open_state_dir(real)
-        sid = real.current_user_sid()
-        sddl = protected_sddl(sid)
         opened: object | None = None
         held: object | None = None
         try:
             try:
+                sid = real.current_user_sid()
+                sddl = protected_sddl(sid)
                 opened = real.open_lock(folder, LOCK_NAME, sddl)
             finally:
                 real.release_handle(folder)
@@ -73,8 +74,11 @@ class UserLock:
                 held = real.lock(opened)
             except SharingViolation:
                 raise Win32Refused("already_running") from None
-            self._handle, held = held, None
-            self.path = _join(state, LOCK_NAME)
+            path = _join(state, LOCK_NAME)
+            temporary, opened = opened, None
+            real.release_handle(temporary)
+            self.path = path
+            self._handle, self._real, held = held, real, None
             return self
         finally:
             if held is not None:
@@ -83,10 +87,10 @@ class UserLock:
                 real.release_handle(opened)
 
     def release(self) -> None:
-        handle = self._handle
-        self._handle = None
+        handle, real = self._handle, self._real
+        self._handle = self._real = None
         if handle is not None:
-            backend(self._api).release_handle(handle)
+            real.release_handle(handle)
 
     def __enter__(self) -> UserLock:
         return self.acquire()

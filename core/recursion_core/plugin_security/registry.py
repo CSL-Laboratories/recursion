@@ -105,6 +105,10 @@ _RULES = frozenset({
     "manifest_credential_refs", "manifest_network_mismatch", "manifest_credential_mismatch",
     "manifest_install_scripts", "release_files", "release_file_outside", "release_file_missing",
     "release_file_extra", "release_file_digest_mismatch", "release_digest_mismatch",
+    # parse_manifest accepts both manifest forms, including their helper refusals.
+    "permission_reserved", "runtime_reserved", "plugin_file_too_large",
+    "manifest_runtime", "manifest_interface", "manifest_files", "manifest_files_path",
+    "manifest_files_envelope", "manifest_files_digest", "manifest_files_conflict", "manifest_files_entry",
 })
 _NOTES = frozenset({"signature_unchecked", "artifact_unchecked"})
 

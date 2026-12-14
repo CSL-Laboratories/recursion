@@ -97,11 +97,16 @@ class ReleaseChoiceTests(ProfileCase):
     # (P9) the pinned install.v1 fixtures, and developer_key_id kept.
 
     def test_every_good_install_fixture_is_read_and_every_bad_one_refused(self):
+        from recursion_core.daemon import plugins
         from recursion_core.plugin_security.install import InstallRefused
 
         good = sorted((FIXTURES / "good" / "install.v1").glob("*.json"))
         bad = sorted((FIXTURES / "bad" / "install.v1").glob("*.json"))
+        daemon_valid_v1_grants = frozenset({
+            "b08-a-grant-of-a-permission-the-reader-does-not-take-yet.json",
+        })
         self.assertTrue(good and bad)
+        self.assertTrue(daemon_valid_v1_grants <= {path.name for path in bad})
         for path in good + bad:
             with self.subTest(fixture=f"{path.parent.parent.name}/{path.name}"):
                 if self.config.parent.exists():
@@ -109,6 +114,12 @@ class ReleaseChoiceTests(ProfileCase):
                 self.write_live_install(json.loads(path.read_text(encoding="utf-8")))
                 if path in good:
                     self.assertEqual([], self.listed()["plugins"])
+                elif path.name in daemon_valid_v1_grants:
+                    # Schema draft.2 predates PERMISSIONS_V1; both daemon.plugins.read_install
+                    # and install._parse_grant now accept version-1 grants such as ("read", "run").
+                    self.assertEqual([], self.listed()["plugins"])
+                    loaded = plugins.read_install(self.config / "plugins")
+                    self.assertEqual({"read", "run"}, set(loaded["grants"]["notes.search"].permissions))
                 else:
                     with self.assertRaises(InstallRefused) as caught:
                         self.listed()

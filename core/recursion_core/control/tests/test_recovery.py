@@ -664,3 +664,80 @@ class LaunchAgentRowsTests(unittest.TestCase):
                 self.assertTrue(text.endswith("  For: %s\n" % hint["audience_hint"]))
                 self.assertTrue(text.isascii())
         self.assertEqual(kinds, {"agent_loaded", "label_invalid", "plist", "uid"})
+
+
+class CleanroomDay1RecoveryRowsTests(unittest.TestCase):
+    """The codes daemon/evidence_cleanroom_day1.py (the clean-room Day-1 harness) records or prints each have an
+    operator row; each row points at the harness's own evidence files and names no daemon command."""
+
+    SOURCE = "daemon/evidence_cleanroom_day1.py"
+    SPELLED = {"verdict_unknown": 'verdict, code = "FAIL", "verdict_unknown"',
+               "not_applicable_unlisted": 'verdict, code = "FAIL", "not_applicable_unlisted"',
+               "code_not_a_snake_word": 'verdict, code = "FAIL", "code_not_a_snake_word"',
+               "unparsed": '{"code": "unparsed", "rc": done.returncode}',
+               "receipt_refused": '{"code": "receipt_refused", "detail": "the receipt does not fit its schema"}'}
+    EVIDENCE = re.compile(r"steps\.jsonl|evidence\.md|daemon\.log")
+
+    def test_each_code_is_emitted_by_the_harness_and_has_an_operator_row(self):
+        self.assertEqual(len(self.SPELLED), 5)
+        text = (CORE / self.SOURCE).read_text(encoding="utf-8")
+        for code, spelled in self.SPELLED.items():
+            with self.subTest(code=code):
+                self.assertIn(spelled, text)
+                self.assertIn(code, SCANNED)
+                self.assertNotIn(code, recovery.EXCLUDED)
+                self.assertIn(code, recovery.CATALOGUE)
+                self.assertEqual(recovery.CATALOGUE.get(code, (None,))[0], recovery.OPERATOR)
+
+    def test_without_its_row_each_code_is_uncovered(self):
+        for code in self.SPELLED:
+            with self.subTest(code=code):
+                rows = set(recovery.CATALOGUE) - {code}
+                self.assertIn(code, SCANNED - rows - set(recovery.EXCLUDED))
+
+    def test_each_row_says_what_to_read_and_names_no_daemon_command(self):
+        for code in self.SPELLED:
+            with self.subTest(code=code):
+                steps = recovery.CATALOGUE.get(code, (None, None, ()))[2]
+                self.assertTrue(steps and all(step.startswith("say:") for step in steps), code)
+                hint = recovery.lookup(code)
+                self.assertIsNotNone(hint, code)
+                self.assertRegex(" ".join(hint["next_steps"]), self.EVIDENCE)
+                self.assertNotIn("recursiond", " ".join([hint["summary"]] + hint["next_steps"]))
+
+    def test_each_row_renders_as_a_refusal_with_its_steps(self):
+        for code in self.SPELLED:
+            with self.subTest(code=code):
+                hint = recovery.lookup(code)
+                self.assertIsNotNone(hint, code)
+                text = recovery.render_answer({"code": code, "detail": "check A1.3"})
+                self.assertTrue(text.startswith("Refused: %s\n" % code), text)
+                self.assertIn("  What happened: " + hint["summary"] + "\n", text)
+                self.assertIn("  Detail: check A1.3\n", text)
+                for number, step in enumerate(hint["next_steps"], 1):
+                    self.assertIn("    %d. %s\n" % (number, step), text)
+                self.assertTrue(text.endswith("  For: operator\n"))
+                self.assertTrue(text.isascii())
+
+    def test_explain_answers_each_code(self):
+        import io
+        for code in self.SPELLED:
+            with self.subTest(code=code):
+                out = io.StringIO()
+                self.assertEqual(recovery.explain_command(code, io.StringIO(), out, human=False, environ={}), 0)
+                answer = json.loads(out.getvalue())
+                self.assertEqual((answer["code"], answer["explained"], answer["audience_hint"]),
+                                 ("ok", code, recovery.OPERATOR))
+                out = io.StringIO()
+                self.assertEqual(recovery.explain_command(code, io.StringIO(), out, human=True, environ={}), 0)
+                self.assertTrue(out.getvalue().startswith("Refused: %s\n" % code), out.getvalue())
+
+    def test_explain_reads_the_answers_the_harness_writes(self):
+        import io
+        for answer in ({"code": "receipt_refused", "detail": "the receipt does not fit its schema"},
+                       {"code": "unparsed", "rc": 1}):
+            with self.subTest(code=answer["code"]):
+                out = io.StringIO()
+                stdin = io.StringIO(json.dumps(answer) + "\n")
+                self.assertEqual(recovery.explain_command("-", stdin, out, human=False, environ={}), 0)
+                self.assertEqual(json.loads(out.getvalue())["explained"], answer["code"])

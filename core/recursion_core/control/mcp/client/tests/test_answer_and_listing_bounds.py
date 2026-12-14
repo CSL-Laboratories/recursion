@@ -148,12 +148,15 @@ class UnsentAnswers(unittest.TestCase):
         self.assertNotIn("tools/call", methods, "its caller gave up before it was written: it is never sent")
         self.assertNotIn("notifications/cancelled", methods, "the server never saw it: no cancel")
 
-    def _stretch(self, client, stub, gated, marker, tag: str, wait_for: int) -> None:
-        """One stretch of a server that does not read: the gate shut, ten refused requests."""
-
+    def _wait_drained(self, client) -> None:
         written_by = time.monotonic() + HANG_GUARD_S
         while client._unsent_answer_bytes and time.monotonic() < written_by:  # the last answer counts until written
             time.sleep(0.01)
+
+    def _stretch(self, client, stub, gated, marker, tag: str, wait_for: int) -> None:
+        """One stretch of a server that does not read: the gate shut, ten refused requests."""
+
+        self._wait_drained(client)
         gated.gate.clear()
         for number in range(10):
             stub.send({"jsonrpc": "2.0", "id": f"{tag}-{number}", "method": f"vendor/{tag}-{number}"})
@@ -179,6 +182,7 @@ class UnsentAnswers(unittest.TestCase):
                 self.assertIsNone(client.ending)
                 gated.gate.set()  # the server reads again: the three answers held are written
                 self.assertEqual([f"s{stretch}-{n}" for n in range(3)], [stub.next()["id"] for _ in range(3)])
+                self._wait_drained(client)
                 stub.send({"jsonrpc": "2.0", "id": f"r{stretch}", "method": f"vendor/r{stretch}"})
                 self.assertTrue(marker.wait(f"vendor/r{stretch}"))
                 self.assertEqual(f"r{stretch}", stub.next()["id"], "the dropped answers are never written")

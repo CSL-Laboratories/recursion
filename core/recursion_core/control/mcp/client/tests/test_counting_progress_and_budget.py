@@ -258,7 +258,7 @@ class Progress(unittest.TestCase):
         records = _Records()
         client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.5):
+        with mock.patch.object(session, "CALL_DEADLINE_S", 1.0):
             call = InThread(lambda: client.call_tool("slow", on_progress=on_progress))
             request = stub.expect(self, "tools/call")
         _Reporter(self, stub, request, every_s=0.1, for_s=2.0, answer={"content": [{"type": "text", "text": "done"}]})

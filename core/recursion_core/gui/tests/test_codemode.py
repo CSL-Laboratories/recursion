@@ -309,6 +309,34 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(outcome.refused, "DEADLINE_EXCEEDED")
         self.assertEqual((outcome.payload, outcome.widget), (b"", None))
 
+    def test_post_serialization_deadline(self):
+        for source in ("result = [1, 2, 3]", "result = 'x' * 600"):
+            ticks = iter((0.0, 0.0, 0.0, 0.002))
+            outcome = cell(source, budget=CellBudget(deadline_s=0.001), clock=lambda: next(ticks))
+            self.assertEqual(outcome.refused, "DEADLINE_EXCEEDED")
+            self.assertEqual((outcome.payload, outcome.widget), (b"", None))
+            self.assertEqual(outcome.receipt["elision_spans"], [])
+
+    def test_fanout_partial_failure_keeps_completed_accounting(self):
+        def boom(_args):
+            raise RuntimeError("boom")
+
+        def bad_json(_args):
+            return {"bad": float("nan")}
+
+        for fail_name, fail_fn, expected in (("boom", boom, "TOOL_ERROR"),
+                                             ("bad", bad_json, "TOOL_OUTPUT_NOT_JSON")):
+            for order in ((("ok", {}), (fail_name, {})), ((fail_name, {}), ("ok", {}))):
+                echo = Counting()
+                source = f"result = call_many({list(order)!r})"
+                outcome = cell(source, caps=("tool.ok", "tool." + fail_name),
+                               tools={"ok": echo, fail_name: fail_fn})
+                self.assertEqual(outcome.refused, expected)
+                self.assertEqual(outcome.payload, b"")
+                self.assertEqual(echo.calls, 1)
+                self.assertEqual([c["tool"] for c in outcome.receipt["calls"]], ["ok"])
+                self.assertGreater(outcome.receipt["tool_bytes"], 0)
+
     def test_range_budget_boundary_and_overflow(self):
         budget = CellBudget(max_steps=10)
         for expression in ("range(12)", "range(10000000)", "range(10 ** 100)", "range(24, 0, -2)"):

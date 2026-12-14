@@ -489,8 +489,26 @@ class _Cell:
             return []
         with ThreadPoolExecutor(max_workers=min(len(admitted), self.budget.max_parallel)) as pool:
             futures = [pool.submit(self.invoke, name, encoded) for name, encoded in admitted]
-            outputs = [f.result() for f in futures]
-        return [self.settle(name, encoded, out) for (name, encoded), out in zip(admitted, outputs)]
+            outcomes = []
+            for f in futures:
+                try:
+                    outcomes.append((f.result(), None))
+                except _Refusal as err:
+                    outcomes.append((None, err))
+        results, first_error = [], None
+        for (name, encoded), (out, err) in zip(admitted, outcomes):
+            if err is not None:
+                if first_error is None:
+                    first_error = err
+                continue
+            try:
+                results.append(self.settle(name, encoded, out))
+            except _Refusal as settle_err:
+                if first_error is None:
+                    first_error = settle_err
+        if first_error is not None:
+            raise first_error
+        return results
 
     def emit_widget(self, widget):
         if self.widget is not None:
@@ -583,6 +601,8 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
             receipt["elision_spans"].append(span)
         else:
             payload = raw
+        if clock() - state.start > budget.deadline_s:
+            raise _Refusal("DEADLINE_EXCEEDED")
         widget, refused = state.widget, None
     except _Refusal as refusal:
         payload, widget, refused = b"", None, refusal.code

@@ -233,7 +233,7 @@ def apply(path: str, original: str, replacement: str) -> bytes:
     old = ("\n" + original + "\n").encode("ascii")
     if data.count(old) != 1:
         raise SystemExit("cw21: %s holds %d copies of the mutant line %r, not 1"
-                         % (os.path.relpath(path, ROOT), data.count(old), original))
+                         % (os.path.basename(path), data.count(old), original))
     with open(path, "wb") as handle:
         handle.write(data.replace(old, ("\n" + replacement + "\n").encode("ascii")))
     return data

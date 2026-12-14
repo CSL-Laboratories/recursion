@@ -164,6 +164,14 @@ class DstCampaignTests(unittest.TestCase):
                 check.run_mutant(name, original, replacement, check.MODULE)
         self.assertEqual(len(writes), 1)
         self.assertEqual(check.tree_digest(), before)
+        real_relpath = os.path.relpath
+        def _cross_drive(p, start=os.curdir):
+            if not os.path.abspath(p).startswith(os.path.abspath(start)):
+                raise ValueError("path is on mount C:, start on mount D:")
+            return real_relpath(p, start)
+        with mock.patch.object(os.path, "relpath", side_effect=_cross_drive):
+            with self.assertRaises(SystemExit):
+                check.run_mutant(name, "__missing_mutant_line__", replacement, check.MODULE)
 
     def test_dst_reducer_preserves_cap_liveness(self):
         recipe = Recipe(0, ())

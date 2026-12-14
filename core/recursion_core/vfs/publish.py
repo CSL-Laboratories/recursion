@@ -309,30 +309,71 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
         stage_fd = os.open(stage, dir_flags, dir_fd=root_fd)
         fds.append(stage_fd)
         os.fchmod(stage_fd, STAGE_DIR_MODE)
-        parents = {}
+        root_id = plan.mount.base.identity
+        dir_ids = {"": root_id}
+        held_parents = {}
+        held_order = []
+        max_held_parents = 16
 
-        def parent_of(name: str, create: bool) -> int:
-            parts = names.components(name)[:-1]
-            current = root_fd
-            for depth in range(len(parts)):
-                key = "/".join(parts[:depth + 1])
-                if key in parents:
-                    current = parents[key]
-                    continue
-                part = parts[depth]
+        def cache_parent(parts: tuple, fd: int) -> None:
+            if not parts:
+                return
+            if parts in held_parents:
+                held_order.remove(parts)
+                held_order.append(parts)
+                return
+            while len(held_order) >= max_held_parents:
+                evicted = held_order.pop(0)
+                evicted_fd = held_parents.pop(evicted)
                 try:
-                    child = os.open(part, dir_flags, dir_fd=current)
-                except FileNotFoundError:
-                    if not create:
-                        raise PublishRefused("host_changed", "%s lost its directory" % name) from None
-                    os.mkdir(part, STAGE_DIR_MODE, dir_fd=current)
-                    undo.append(("mkdir", current, part, None))
-                    child = os.open(part, dir_flags, dir_fd=current)
-                    os.fchmod(child, STAGE_DIR_MODE)
-                fds.append(child)
-                parents[key] = child
-                current = child
-            return current
+                    os.fsync(evicted_fd)
+                finally:
+                    os.close(evicted_fd)
+            held_parents[parts] = fd
+            held_order.append(parts)
+
+        def open_parent(parts: tuple, create: bool, label: str) -> tuple:
+            if not parts:
+                return root_fd, root_id
+            if parts in held_parents:
+                held_order.remove(parts)
+                held_order.append(parts)
+                return held_parents[parts], dir_ids["/".join(parts)]
+            current = root_fd
+            cur_id = root_id
+            try:
+                for depth, part in enumerate(parts):
+                    key = "/".join(parts[:depth + 1])
+                    created = False
+                    try:
+                        child = os.open(part, dir_flags, dir_fd=current)
+                    except FileNotFoundError:
+                        if not create:
+                            raise PublishRefused("host_changed", "%s lost its directory" % label) from None
+                        os.mkdir(part, STAGE_DIR_MODE, dir_fd=current)
+                        child = os.open(part, dir_flags, dir_fd=current)
+                        os.fchmod(child, STAGE_DIR_MODE)
+                        created = True
+                    info = os.fstat(child)
+                    child_id = (info.st_dev, info.st_ino)
+                    if created:
+                        dir_ids[key] = child_id
+                        undo.append(("mkdir", parts[:depth], cur_id, part, child_id))
+                    elif key in dir_ids and dir_ids[key] != child_id:
+                        os.close(child)
+                        raise PublishRefused("host_changed", "parent directory moved")
+                    else:
+                        dir_ids[key] = child_id
+                    if current != root_fd:
+                        os.close(current)
+                    current = child
+                    cur_id = child_id
+                cache_parent(parts, current)
+                return current, cur_id
+            except BaseException:
+                if current != root_fd and held_parents.get(parts) != current:
+                    os.close(current)
+                raise
 
         checked_ids = {}
 
@@ -367,33 +408,37 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             finally:
                 os.close(fd)
 
-        def verify_confined() -> None:
+        def verify_confined(keys=None) -> None:
             now_root = os.open(plan.root, dir_flags)
             try:
                 rinfo = os.fstat(now_root)
-                if (rinfo.st_dev, rinfo.st_ino) != plan.mount.base.identity:
+                if (rinfo.st_dev, rinfo.st_ino) != root_id:
                     raise PublishRefused("host_changed", "the root moved during publish")
-                for key, held_fd in parents.items():
+                targets = dir_ids.keys() if keys is None else keys
+                for key in targets:
+                    if not key:
+                        continue
+                    expected_id = dir_ids[key]
                     cur = now_root
-                    opened = []
                     try:
                         for part in key.split("/"):
                             nxt = os.open(part, dir_flags, dir_fd=cur)
-                            opened.append(nxt)
+                            if cur != now_root:
+                                os.close(cur)
                             cur = nxt
                         cur_info = os.fstat(cur)
-                        held_info = os.fstat(held_fd)
-                        if (cur_info.st_dev, cur_info.st_ino) != (held_info.st_dev, held_info.st_ino):
+                        if (cur_info.st_dev, cur_info.st_ino) != expected_id:
                             raise PublishRefused("host_changed", "parent directory moved outside root")
                     except OSError:
                         raise PublishRefused("host_changed", "parent directory moved outside root") from None
                     finally:
-                        for fd in reversed(opened):
-                            os.close(fd)
+                        if cur != now_root:
+                            os.close(cur)
             finally:
                 os.close(now_root)
 
         staged = {}
+        staged_ids = {}
         for index, change in enumerate(plan.changes):
             if change.action == "delete":
                 continue
@@ -406,28 +451,31 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 while view:
                     view = view[os.write(fd, view):]
                 os.fsync(fd)
+                sinfo = os.fstat(fd)
+                staged_ids[change.name] = (sinfo.st_dev, sinfo.st_ino)
             finally:
                 os.close(fd)
             staged[change.name] = entry
         for index, change in enumerate(plan.changes):
-            parent = parent_of(change.name, create=change.action == "add")
+            parts = tuple(names.components(change.name)[:-1])
             leaf = names.components(change.name)[-1]
+            parent, parent_id = open_parent(parts, change.action == "add", change.name)
             mode = check_leaf(parent, leaf, change)
-            verify_confined()
+            verify_confined(("/".join(parts),) if parts else ())
             if change.action == "modify":
                 entry = staged[change.name]
                 os.chmod(entry, mode, dir_fd=stage_fd)
                 if _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_EXCHANGE):
                     used["exchange"] = True
-                    undo.append(("exchanged", parent, leaf, entry))
+                    undo.append(("exchanged", parts, parent_id, leaf, entry))
                     verify_displaced(entry, change)
                 else:
                     backup = "b%d" % index
                     os.rename(leaf, backup, src_dir_fd=parent, dst_dir_fd=stage_fd)
-                    undo.append(("displaced", parent, leaf, (backup, mode)))
+                    undo.append(("displaced", parts, parent_id, leaf, (backup, mode)))
                     verify_displaced(backup, change)
                     os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                    undo.append(("added", parent, leaf, None))
+                    undo.append(("added", parts, parent_id, leaf, staged_ids[change.name]))
                     os.unlink(entry, dir_fd=stage_fd)
                     used["replace"] = True
             elif change.action == "add":
@@ -435,15 +483,15 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 renamed = _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_NOREPLACE)
                 if not renamed:
                     os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                undo.append(("added", parent, leaf, None))
+                undo.append(("added", parts, parent_id, leaf, staged_ids[change.name]))
                 if not renamed:
                     os.unlink(entry, dir_fd=stage_fd)
             else:
                 gone = "d%d" % index
                 os.rename(leaf, gone, src_dir_fd=parent, dst_dir_fd=stage_fd)
-                undo.append(("deleted", parent, leaf, gone))
+                undo.append(("deleted", parts, parent_id, leaf, gone))
                 verify_displaced(gone, change)
-        for fd in fds:
+        for fd in list(held_parents.values()) + fds:
             os.fsync(fd)
         verify_confined()
         try:
@@ -454,7 +502,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             raise PublishRefused("host_changed", "the host tree did not match the approved target")
     except BaseException as exc:
         preserve_stage = True
-        failed = _roll_back(undo, stage_fd, plan, write_flags) if stage_fd is not None else []
+        failed = _roll_back(undo, root_fd, stage_fd, dir_flags, held_parents) if stage_fd is not None else []
         preserve_stage = bool(failed)
         if not isinstance(exc, Exception):
             raise
@@ -472,6 +520,9 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             if stage_made and not preserve_stage:
                 os.rmdir(stage, dir_fd=root_fd)
         finally:
+            for fd in reversed(list(held_parents.values())):
+                os.close(fd)
+            held_parents.clear()
             for fd in reversed(fds):
                 os.close(fd)
     if used["exchange"]:
@@ -479,11 +530,38 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
     return "replace" if used["replace"] else "rename"
 
 
-def _roll_back(undo, stage_fd, plan: PublishPlan, write_flags: int) -> list:
+def _open_undo_parent(root_fd: int, parts: tuple, expected_id: tuple, dir_flags: int) -> int:
+    cur = root_fd
+    try:
+        for part in parts:
+            nxt = os.open(part, dir_flags, dir_fd=cur)
+            if cur != root_fd:
+                os.close(cur)
+            cur = nxt
+        info = os.fstat(cur)
+        if (info.st_dev, info.st_ino) != expected_id:
+            raise OSError(errno.ESTALE, "undo parent changed")
+        return cur
+    except BaseException:
+        if cur != root_fd:
+            os.close(cur)
+        raise
+
+
+def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: dict) -> list:
     exchange = _rename2_fn()
     failed = []
-    for index, (kind, parent, leaf, extra) in enumerate(reversed(undo)):
+    for kind, parts, parent_id, leaf, extra in reversed(undo):
+        parent = None
+        owned = False
         try:
+            if not parts:
+                parent = root_fd
+            elif parts in held_parents:
+                parent = held_parents[parts]
+            else:
+                parent = _open_undo_parent(root_fd, parts, parent_id, dir_flags)
+                owned = True
             if kind == "exchanged":
                 if not _rename2(exchange, stage_fd, extra, parent, leaf, RENAME_EXCHANGE):
                     raise OSError(errno.ENOSYS, "exchange")
@@ -493,14 +571,23 @@ def _roll_back(undo, stage_fd, plan: PublishPlan, write_flags: int) -> list:
                 os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
                 os.unlink(entry, dir_fd=stage_fd)
             elif kind == "added":
+                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != extra:
+                    raise OSError(errno.EEXIST, "concurrent replacement")
                 os.unlink(leaf, dir_fd=parent)
             elif kind == "deleted":
                 os.link(extra, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
                 os.unlink(extra, dir_fd=stage_fd)
             elif kind == "mkdir":
+                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != extra:
+                    raise OSError(errno.EEXIST, "directory replaced")
                 os.rmdir(leaf, dir_fd=parent)
         except OSError:
             failed.append("%s %s" % (kind, leaf))
+        finally:
+            if owned and parent is not None:
+                os.close(parent)
     return failed
 
 

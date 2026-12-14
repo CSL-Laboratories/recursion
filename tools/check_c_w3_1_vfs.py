@@ -145,7 +145,8 @@ _DIFF = re.compile(r"\nFirst differing element [0-9]+:\n[^\n]+\n[^\n]+\n\n"
                    r"(?:[-+] [^\n]*\n(?:\? [ ^+\-]*\n\n)?)+\n*")
 _EXTRA_DIFF = re.compile(r"\nFirst (?:list|tuple) contains [1-9][0-9]* additional elements\.\n"
                          r"First extra element [0-9]+:\n[^\n]+\n\n"
-                         r"Diff is [1-9][0-9]* characters long\. Set self\.maxDiff to None to see it\.\n*")
+                         r"(?:(?:[-+] [^\n]*\n(?:\? [ ^+\-]*\n\n)?)+|"
+                         r"Diff is [1-9][0-9]* characters long\. Set self\.maxDiff to None to see it\.)\n*")
 _CHAINED = ("During handling of the above exception", "The above exception was the direct cause")
 
 
@@ -231,6 +232,14 @@ def _self_check() -> int:
                              "        )\n        ^\n")
     if classify_report("", multiline + summary_fail, 1, [name]) != ("KILLED", 1):
         raise SystemExit("classifier self-check: multiline source frame rejected")
+    extra_expanded = fail.replace(
+        "AssertionError: boom",
+        "AssertionError: Lists differ: ['err'] != []\n\n"
+        "First list contains 1 additional elements.\n"
+        "First extra element 0:\n'err'\n\n- ['err']\n+ []",
+    )
+    if classify_report("", extra_expanded + summary_fail, 1, [name]) != ("KILLED", 1):
+        raise SystemExit("classifier self-check: expanded list-extra diff rejected")
     bad = {
         "invented frame": ("", fail.replace('  File "t.py", line 1, in test_a', "  garbage")
                            + summary_fail, 1),
@@ -260,7 +269,7 @@ def _self_check() -> int:
         except Unclassifiable:
             continue
         raise SystemExit("classifier self-check: the %s report was classified" % label)
-    return len(bad) + 4
+    return len(bad) + 5
 
 
 def tree_digest(path: Path) -> str:

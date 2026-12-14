@@ -175,7 +175,7 @@ class ReviewTests(TreeCase):
         spec = importlib.util.spec_from_file_location("check_vfs", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        self.assertEqual(module._self_check(), 19)
+        self.assertEqual(module._self_check(), 20)
 
     @unittest.skipUnless(guard._win_handle_supported(), "Windows handle tests")
     def test_windows_ancestor_handles_prevent_replacement(self):
@@ -390,3 +390,50 @@ class TransactionTests(TreeCase):
         self.assertEqual(read(self.root, "a"), b"old")
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, "a")).st_mode), 0o755)
+
+    @unittest.skipIf(os.name == "nt", "POSIX rollback and RLIMIT_NOFILE tests")
+    def test_posix_rollback_preserves_replaced_addition_and_bounds_parent_fds(self):
+        import errno
+        import resource
+        plan = self.plan(initial={"keep": b"k"}, changes={"/a": b"added-a", "/z": b"added-z"})
+        real_rename2 = publish._rename2
+        real_link = os.link
+
+        def _replace_a_and_fail():
+            tmp = os.path.join(self.root, ".user-tmp")
+            with open(tmp, "wb") as handle:
+                handle.write(b"concurrent-user")
+            os.replace(tmp, os.path.join(self.root, "a"))
+            raise OSError(errno.EIO, "injected failure on /z")
+
+        def inject_rename2(fn, src_fd, src, dst_fd, dst, flags):
+            if dst == "z":
+                _replace_a_and_fail()
+            return real_rename2(fn, src_fd, src, dst_fd, dst, flags)
+
+        def inject_link(src, dst, **kwargs):
+            if dst == "z":
+                _replace_a_and_fail()
+            return real_link(src, dst, **kwargs)
+
+        with mock.patch.object(publish, "_rename2", side_effect=inject_rename2), \
+                mock.patch.object(os, "link", side_effect=inject_link):
+            with self.assertRaises(publish.PublishRefused) as caught:
+                publish._publish_by_fd(plan, "repl")
+        self.assertEqual(caught.exception.code, "rollback_incomplete")
+        self.assertEqual(read(self.root, "a"), b"concurrent-user")
+
+        many_root = self.sub("many-siblings")
+        for i in range(90):
+            write(many_root, f"d{i:03d}/f.txt", f"old-{i}".encode("ascii"))
+        mount2 = overlay.Mount(capture.capture_tree(many_root))
+        mount2.main.commit({f"/d{i:03d}/f.txt": f"new-{i}".encode("ascii") for i in range(90)}, 0)
+        plan2 = publish.prepare_publish(mount2, mount2.main, many_root)
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        tight = min(soft, 64)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (tight, hard))
+        try:
+            publish.materialize(plan2, publish.issue_approval(plan2, approved=True))
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+        self.assertEqual(read(many_root, "d089/f.txt"), b"new-89")

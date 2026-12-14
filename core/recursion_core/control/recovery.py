@@ -912,6 +912,27 @@ CATALOGUE = {
             "say:Rebuild and re-sign the plugin package.",
         ),
     ),
+    "manifest_credential_refs": (
+        _O,
+        "The plugin manifest's credential references are invalid; the plugin was not loaded.",
+        (
+            "say:Rebuild and re-sign the plugin package.",
+        ),
+    ),
+    "manifest_install_scripts": (
+        _O,
+        "The plugin manifest's install scripts list is invalid; the plugin was not loaded.",
+        (
+            "say:Rebuild and re-sign the plugin package.",
+        ),
+    ),
+    "manifest_network_destinations": (
+        _O,
+        "The plugin manifest's network destinations are invalid; the plugin was not loaded.",
+        (
+            "say:Rebuild and re-sign the plugin package.",
+        ),
+    ),
     "manifest_interface": (
         _O,
         "The plugin manifest's interface is invalid; the plugin was not loaded.",
@@ -2956,6 +2977,9 @@ CATALOGUE = {
 
 # Codes the scan cannot see as a constructor's first argument, and the file that spells each.
 INDIRECT = {
+    "manifest_credential_refs": "plugin_security/manifest.py",
+    "manifest_install_scripts": "plugin_security/manifest.py",
+    "manifest_network_destinations": "plugin_security/manifest.py",
     "config_home_elsewhere": "control/commands/setup.py",
     "state_home_elsewhere": "control/commands/setup.py",
     "breaker_connection_unrepresentable": "daemon/control_adapter.py",

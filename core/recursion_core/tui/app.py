@@ -1545,10 +1545,12 @@ class Loop:
     def __init__(self, app: TuiApp, api, *, sink: Callable[[list[Row]], None] | None = None,
                  tick_s: float = 1 / 60, drain_budget_s: float = 0.008, event_cap: int = 50_000,
                  render: Callable[[], list[Row]] | None = None,
-                 size: Callable[[], tuple[int, int]] | None = None) -> None:
+                 size: Callable[[], tuple[int, int]] | None = None,
+                 pace_slots: bool = False, clock: Callable[[], float] | None = None) -> None:
         self.app, self._api, self._sink, self._size = app, api, sink, size
         self._render = render or app.frame  # inline mode paints from the log and needs no frame
         self.tick_s, self.drain_budget_s, self.event_cap = tick_s, drain_budget_s, event_cap
+        self._pace_slots, self._clock = pace_slots, clock
         self._keys: queue.SimpleQueue = queue.SimpleQueue()
         self._answers: queue.SimpleQueue = queue.SimpleQueue()
         self._events: collections.deque = collections.deque()
@@ -1627,18 +1629,10 @@ class Loop:
                 break
             done(method, params, answer)
 
-    def run(self) -> None:
-        self.app.open()
-        while not self._halt.is_set() and not self.app.closed:
-            wait_s = self.tick_s
-            remaining = self.app.close_wait_remaining()
-            if remaining is not None:
-                wait_s = min(wait_s, remaining)
-            self._wake.wait(wait_s)
-            self._wake.clear()
-            self.tick()
+    def _now(self) -> float:
+        return time.monotonic() if self._clock is None else self._clock()
 
-    def tick(self) -> None:
+    def _drain_inputs(self) -> None:
         app = self.app
         self._drain_answers()  # 1. ready answers first: a same-tick Stop answer lands before quit
         while True:  # 2. keys before output: Stop never waits behind output
@@ -1652,8 +1646,52 @@ class Loop:
                 break
         self._drain_answers()
         app.finish_close_if_due()
-        deadline = time.monotonic() + self.drain_budget_s  # 3. engine output, time-sliced
-        while time.monotonic() < deadline:
+
+    def run(self) -> None:
+        self.app.open()
+        if not self._pace_slots:
+            while not self._halt.is_set() and not self.app.closed:
+                wait_s = self.tick_s
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                self._wake.wait(wait_s)
+                self._wake.clear()
+                self.tick()
+            return
+        slot_s = self.tick_s
+        next_slot = self._now()
+        while not self._halt.is_set() and not self.app.closed:
+            now = self._now()
+            if now < next_slot:
+                wait_s = next_slot - now
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                if wait_s > 0:
+                    self._wake.wait(wait_s)
+                self._wake.clear()
+                if self._halt.is_set() or self.app.closed:
+                    break
+                now = self._now()
+                if now < next_slot:
+                    self._drain_inputs()
+                    continue
+            missed = int((now - next_slot) // slot_s) + 1
+            next_slot += missed * slot_s
+            self.tick(slot_deadline=next_slot)
+
+    def tick(self, *, slot_deadline: float | None = None) -> None:
+        app = self.app
+        self._drain_inputs()
+        now = self._now()
+        if slot_deadline is not None:
+            reserve = min(self.tick_s * 0.25, 0.002)
+            drain_s = min(self.drain_budget_s, max(0.0, slot_deadline - now - reserve))
+            deadline = now + drain_s
+        else:
+            deadline = now + self.drain_budget_s  # 3. engine output, time-sliced
+        while self._now() < deadline:
             with self._events_lock:
                 event = self._events.popleft() if self._events else None
             if event is None:

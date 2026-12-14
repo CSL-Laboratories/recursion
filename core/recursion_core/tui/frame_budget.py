@@ -105,6 +105,7 @@ class FrameScheduler:
         self._patch_pending = False
         self._frame_patch_count = 0  # viewport patches run in the frame under way
         self._last_slot: int | None = None
+        self._slot_spent = 0
         # counters
         self.attempts = 0  # frames run
         self.slots_elapsed = 0
@@ -242,9 +243,11 @@ class FrameScheduler:
         slot = start // self.period_ns
         if self._last_slot is None:
             self.slots_elapsed += 1
+            self._slot_spent = 0
         elif slot > self._last_slot:
             self.slots_elapsed += slot - self._last_slot
             self.skipped += slot - self._last_slot - 1
+            self._slot_spent = 0
         self._last_slot = slot if self._last_slot is None else max(slot, self._last_slot)
         deadline = (slot + 1) * self.period_ns
         spent = 0
@@ -255,7 +258,7 @@ class FrameScheduler:
             if work is None:
                 break
             remaining = work.total - work.offset
-            unspent_ops = self.budget_ops - spent
+            unspent_ops = max(0, self.budget_ops - self._slot_spent - spent)
             if self.cost_ns_per_op:
                 time_left_ops = max(0, (deadline - self._clock()) // self.cost_ns_per_op)
             else:
@@ -285,6 +288,7 @@ class FrameScheduler:
                 with self._lock:
                     if work.epoch not in self._retired:
                         self._lanes[work.lane].appendleft(work)  # continuation: the lane's head, offset kept
+        self._slot_spent += spent
         end = self._clock()
         self.attempts += 1
         if end > deadline:

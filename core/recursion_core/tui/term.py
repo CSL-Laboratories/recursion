@@ -293,8 +293,9 @@ def interactive(api, stdout: TextIO, environ: Mapping[str, str], terminal, *, al
         from recursion_core.tui import damage, frame_budget
 
         sched = frame_budget.FrameScheduler()
-        idle_s = frame_budget.SLOT_NS_120HZ / 4 / 1e9
-        tick = {"tick_s": frame_budget.SLOT_NS_120HZ / 1e9}
+        slot_s = frame_budget.SLOT_NS_120HZ / 1e9
+        idle_s = slot_s / 4
+        tick = {"tick_s": slot_s, "drain_budget_s": slot_s / 2, "pace_slots": True}
     if alt_screen and sched is not None:
         shown: list = [None, None]  # the rows painted last and the size they were painted at
 

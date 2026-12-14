@@ -172,6 +172,21 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual(ran[-2:], [("stops", 0, 2), ("stops", 2, 2)])
         self.assertEqual(s.pending(), 0)
 
+    def test_same_slot_wakeup_retains_op_budget(self) -> None:
+        log: list = []
+        clock = fb.VirtualClock()
+        s = fb.FrameScheduler(clock=clock, quantum=4, budget_ops=6)
+        s.offer("viewport", "A", 10, recorder(log, "A"))
+        self.assertEqual(s.run_frame(), 6)
+        clock.advance(2_000_000)  # early wakeup in the same 8.33 ms slot
+        self.assertEqual(s.run_frame(), 0)
+        clock.advance(3_000_000)  # still the same slot
+        self.assertEqual(s.run_frame(), 0)
+        self.assertEqual(log, [("A", 0, 4), ("A", 4, 2)])
+        clock.advance(fb.SLOT_NS_120HZ - 5_000_000)  # crosses into slot 1
+        self.assertEqual(s.run_frame(), 4)
+        self.assertEqual(log, [("A", 0, 4), ("A", 4, 2), ("A", 6, 4)])
+
 
 class _Stdout(io.StringIO):
     def __init__(self) -> None:
@@ -315,6 +330,67 @@ class FrameHzWiringTests(unittest.TestCase):
         self.assertEqual(sched.patches, 1)
         if forced_off:
             self.assertIs(sys._is_gil_enabled(), False)
+
+    def test_120hz_loop_paces_absolute_slots_and_avoids_double_paint(self) -> None:
+        slot_s = fb.SLOT_NS_120HZ / 1e9
+        now = [0.0]
+        paints: list[float] = []
+        events_handled = 0
+        keys_handled: list[str] = []
+
+        class _ClockApp(TuiApp):
+            def on_event(self, event) -> None:
+                nonlocal events_handled
+                events_handled += 1
+                now[0] += 0.001  # 1 ms event callback under sustained backlog
+                super().on_event(event)
+
+            def press(self, key, *, burst: bool = False) -> None:
+                keys_handled.append(str(key))
+                super().press(key, burst=burst)
+
+        app = _ClockApp(FakeDriver().api, clock=lambda: now[0], width=48, height=14, frame_hz=120)
+        loop = app_module.Loop(app, FakeDriver().api, sink=lambda _f: paints.append(now[0]),
+                               render=lambda: [], tick_s=slot_s, drain_budget_s=slot_s / 2,
+                               pace_slots=True, clock=lambda: now[0])
+        for i in range(80):
+            loop.post_event({"run_id": "r1", "text": f"line {i}\n"})
+
+        waits = [0]
+
+        class _StepWake:
+            def __init__(self) -> None:
+                self._flag = False
+
+            def set(self) -> None:
+                self._flag = True
+
+            def clear(self) -> None:
+                self._flag = False
+
+            def wait(self, timeout: float | None = None) -> bool:
+                waits[0] += 1
+                if len(paints) >= 6:
+                    loop._halt.set()
+                    return True
+                if waits[0] == 2 and timeout and timeout > 0.001:
+                    # Early key wakeup mid-slot: must handle the key without double-painting the slot.
+                    now[0] += 0.001
+                    loop.press("j")
+                    return True
+                if timeout and timeout > 0:
+                    now[0] += timeout
+                return False
+
+        loop._wake = _StepWake()
+        loop.run()
+        self.assertEqual(len(paints), 6)
+        self.assertGreaterEqual(events_handled, 24)
+        self.assertIn("j", keys_handled)
+        intervals = [b - a for a, b in zip(paints, paints[1:])]
+        mean_interval = sum(intervals) / len(intervals)
+        self.assertLessEqual(mean_interval, slot_s * 1.15)
+        self.assertTrue(all(iv >= slot_s * 0.75 for iv in intervals), intervals)
 
 
 if __name__ == "__main__":

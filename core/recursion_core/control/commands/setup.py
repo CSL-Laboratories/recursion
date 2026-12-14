@@ -141,7 +141,8 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
             require_daemon_interpreter(probe(interpreter), interpreter, package)
             step = install if action == "install" else upgrade
             chosen = Roots(home=roots.home, state_home=environ.get("XDG_STATE_HOME") or None)
-            # The key made now is told as soon as it is kept, before a later step can fail: one line, its path only.
+            # A key made now is told once it is kept (the step ended made, or the unit is at its name): one line, its
+            # path only. A failure before that removes the key with the ledger, and nothing is told.
             plan = step(chosen, daemon_exec_args(interpreter), make_anchor=True,
                         on_anchor_made=lambda path: _emit_anchor_made(err, path))
         else:
@@ -164,6 +165,8 @@ def run(action: str, *, out, roots: Roots, interpreter: str, package: str, probe
             answer["state"] = plan.state
             if plan.left:
                 answer["stores_left"] = plan.left
+        if plan.filesystem:
+            answer["filesystem"] = list(plan.filesystem)
     _print(out, answer)
     return EXIT_OK
 
@@ -217,12 +220,14 @@ def _emit_anchor_made(err, path: str) -> None:
 def _filesystem_detail(exc: OSError, roots: Roots) -> str:
     """The error and the path. A call on an open file or folder (``fsync``, ``read``, ``write``) names
     no path, so the unit's folder, where every file these commands write or remove is, is named, under
-    the home resolved as every other message names it."""
+    the home resolved as every other message names it. The sentences the error carries as notes (``add_note``:
+    what a failed step could not remove, a unit kept in place) follow on the same line, so the person reads them."""
 
     detail = f"{type(exc).__name__}: {exc}"
     if exc.filename is None:
         detail += f" (in {os.path.join(os.path.realpath(roots.home), '.config', 'systemd', 'user')})"
-    return detail
+    notes = [" ".join(note.split()) for note in getattr(exc, "__notes__", ()) if isinstance(note, str)]
+    return " ".join([detail] + [note for note in notes if note])
 
 
 def probe_interpreter(interpreter: str) -> dict:
@@ -326,5 +331,7 @@ def provision(out, *, roots: Roots, interpreter: str, package: str, probe=None, 
         "homes": {"root": paths.homes, "created": (not homes_before) and os.path.lexists(paths.homes)},
         "next": [list(command) for command in plan.commands],
     }
+    if plan.filesystem:
+        answer["filesystem"] = list(plan.filesystem)
     _print(out, answer)
     return EXIT_OK

@@ -16,10 +16,13 @@ Security model: no token. Access is the socket owner's user only.
   for the same path refuses (``SocketUnsafe``) instead of probing, unlinking and binding alongside the
   first. ``close()`` removes the lock file. A crashed holder's lock is dropped by the kernel.
 - Socket file: bound under umask ``0o077``, set to ``0600`` and checked before ``listen``.
-- Peer: each connection's uid is read with ``SO_PEERCRED``; another uid is answered ``peer_refused`` with
-  no host profile (``NO_PROFILE``) and closed unread. Refusals (``peer_refused``, ``busy``) are written
-  without blocking the accept thread. Where ``AF_UNIX``, ``SO_PEERCRED``, ``flock`` or ``os.getuid`` is
-  missing (macOS, Windows) the server refuses to serve with ``PlatformNotSupported``.
+- Peer: each connection's uid is read with ``SO_PEERCRED`` (Linux) or ``LOCAL_PEERCRED`` (macOS, a
+  ``struct xucred`` whose ``cr_version`` must be 0); another uid is answered ``peer_refused`` with no host
+  profile (``NO_PROFILE``) and closed unread. Refusals (``peer_refused``, ``busy``) are written without
+  blocking the accept thread. Where ``AF_UNIX``, a peer-uid source, ``flock`` or ``os.getuid`` is missing
+  (Windows) the server refuses to serve with ``PlatformNotSupported``.
+- macOS socket path: ``sun_path`` there is 104 bytes, 103 usable before its NUL. A path of 104 bytes or
+  more is refused (``SocketUnsafe``) before any directory, lock or socket is made.
 
 Framing: one request per connection. The client sends one JSON object line ``{"method": str,
 "params": {}}`` of at most ``MAX_REQUEST_BYTES`` bytes; the server answers one JSON line and closes.
@@ -31,7 +34,7 @@ Default path: ``$XDG_RUNTIME_DIR/recursion/operator-reads.sock``, else
 
 The client's ``call`` never raises. Unreachable answers ``control_api_unavailable`` with ``delivered``
 ``False``; a request that was written but got no complete reply answers ``delivered`` ``"unknown"``.
-The client checks the server's uid with ``SO_PEERCRED`` before it writes; where that is missing it
+The client checks the server's uid with the same peer-uid source before it writes; where there is none it
 connects to nothing and answers ``control_api_unavailable``, ``delivered`` ``False``, detail
 ``platform_unsupported``, as the server refuses to serve there.
 """
@@ -39,6 +42,7 @@ connects to nothing and answers ``control_api_unavailable``, ``delivered`` ``Fal
 from __future__ import annotations
 
 import json
+import math
 import os
 import socket
 import stat
@@ -73,6 +77,19 @@ PLATFORM_UNSUPPORTED = "platform_unsupported"
 
 _AF_UNIX = getattr(socket, "AF_UNIX", None)
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", None)
+# macOS has no SO_PEERCRED. Its peer-uid source is LOCAL_PEERCRED at SOL_LOCAL, answering a struct xucred
+# (u_int cr_version; uid_t cr_uid; short cr_ngroups; gid_t cr_groups[16]): the layout
+# control_transport.peercred reads, kept here so this module imports only what StructureTest allows.
+# On macOS that source stands in _SO_PEERCRED, so the start gate and the client gate read one name.
+_SOL_LOCAL, _LOCAL_PEERCRED = 0, 0x001
+_XUCRED_VERSION = 0
+_XUCRED = struct.Struct("=II")  # cr_version, cr_uid
+_XUCRED_SIZE = 4 + 4 + 2 + 2 + 4 * 16
+_LOCAL = "LOCAL_PEERCRED"  # never an int, so it is never passed as a Linux socket option
+if _SO_PEERCRED is None and hasattr(os, "uname") and os.uname().sysname == "Darwin":
+    _SO_PEERCRED = _LOCAL
+# sizeof(sun_path) on macOS: 103 usable bytes and the trailing NUL.
+_DARWIN_SUN_PATH = 104
 _UMASK_LOCK = threading.Lock()  # the umask is process-wide
 _BACKLOG = 32  # waiting to be accepted, not served: the accept loop answers "busy" over the cap
 _LOCK_SUFFIX = ".lock"
@@ -84,8 +101,36 @@ _REFUSAL_MAX_BYTES = 16384
 _LOCK_ATTEMPTS = 3
 
 
+def _unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate_key")
+        out[key] = value
+    return out
+
+
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("non_finite")
+    return value
+
+
+def _non_finite(name):
+    raise ValueError(f"non_finite: {name}")
+
+
+def _strict_loads(text):
+    """One JSON line, strictly (standard library only, like the rest of this module): a repeated key, a non-finite
+    number and a lone surrogate are refused as not JSON, never repaired into a request or a reply."""
+    value = json.loads(text, object_pairs_hook=_unique, parse_constant=_non_finite, parse_float=_finite)
+    json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError here
+    return value
+
+
 class PlatformNotSupported(RuntimeError):
-    """This platform lacks AF_UNIX, SO_PEERCRED or uids, so the owner-only rule cannot be enforced."""
+    """This platform lacks AF_UNIX, a peer-uid source or uids, so the owner-only rule cannot be enforced."""
 
 
 class SocketUnsafe(RuntimeError):
@@ -131,6 +176,14 @@ def _check_runtime_dir(directory: str, uid: int) -> None:
 
 
 def _peer_uid(conn: socket.socket) -> int:
+    if _SO_PEERCRED == _LOCAL:  # macOS: LOCAL_PEERCRED; a short answer or another cr_version is refused
+        raw = conn.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
+        if len(raw) < _XUCRED_SIZE:
+            raise OSError("xucred is shorter than the LOCAL_PEERCRED layout")
+        version, uid = _XUCRED.unpack_from(raw)
+        if version != _XUCRED_VERSION:
+            raise OSError("xucred cr_version is not XUCRED_VERSION")
+        return uid
     creds = conn.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("iII"))
     return struct.unpack("iII", creds)[1]
 
@@ -263,6 +316,10 @@ class OperatorReadsServer:
             runtime = _runtime_dir()
             _check_runtime_dir(runtime, self._uid)
             path = os.path.join(runtime, SOCKET_DIR, SOCKET_NAME)
+        if _SO_PEERCRED == _LOCAL:
+            size = len(os.fsencode(path))
+            if size >= _DARWIN_SUN_PATH:  # before _secure_dir: nothing is made for a path that cannot bind
+                raise SocketUnsafe(f"the socket path is {size} bytes; a macOS socket address holds 103 usable bytes")
         _secure_dir(os.path.dirname(path), self._uid)
         lock_path = path + _LOCK_SUFFIX
         held = _take_start_lock(lock_path, self._uid)
@@ -378,6 +435,8 @@ class OperatorReadsServer:
             except RuntimeError:
                 with self._lock:
                     self._conns.discard(conn)
+                    # Never started, so never joinable: ``close`` joins every worker left on this list.
+                    self._workers = [w for w in self._workers if w is not worker]
                 self._slots.release()
                 self._reject(conn, BUSY)
 
@@ -410,10 +469,12 @@ class OperatorReadsServer:
         except Exception:  # noqa: BLE001 - a broken connection ends here; the server keeps serving
             pass
         finally:
-            conn.close()
-            with self._lock:
-                self._conns.discard(conn)
-            self._slots.release()
+            try:
+                conn.close()
+            finally:
+                with self._lock:
+                    self._conns.discard(conn)
+                self._slots.release()
 
     def _refuse(self, code: str, detail: str | None = None) -> dict:
         return refusal(code, detail=detail, profile=self._reads.profile)
@@ -443,7 +504,7 @@ class OperatorReadsServer:
         if rest:
             return self._refuse(REQUEST_INVALID, "trailing_data")
         try:
-            request = json.loads(line.decode("utf-8", "strict"))
+            request = _strict_loads(line.decode("utf-8", "strict"))
         except (ValueError, RecursionError):
             return self._refuse(REQUEST_INVALID, "not_json")
         if type(request) is not dict or not {"method"} <= set(request) <= {"method", "params"}:
@@ -513,7 +574,9 @@ class OperatorReadsClient:
             except OSError:
                 pass  # the server may already have answered (busy, peer_refused); read what is there
             buf = bytearray()
-            while b"\n" not in buf:
+            scanned = 0
+            while buf.find(b"\n", scanned) < 0:
+                scanned = len(buf)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return _local(CONTROL_API_UNAVAILABLE, "unknown", "reply_timeout")
@@ -532,7 +595,7 @@ class OperatorReadsClient:
         finally:
             conn.close()
         try:
-            reply = json.loads(bytes(buf).partition(b"\n")[0].decode("utf-8", "strict"))
+            reply = _strict_loads(bytes(buf).partition(b"\n")[0].decode("utf-8", "strict"))
         except (ValueError, RecursionError):
             reply = None
         if type(reply) is not dict or type(reply.get("code")) is not str:

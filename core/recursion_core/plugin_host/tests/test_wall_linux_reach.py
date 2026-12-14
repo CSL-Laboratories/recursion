@@ -569,7 +569,8 @@ def run_reach_child(mode: str, **extra) -> dict:
                          "writes": writes, "removals": REMOVALS}, **extra)
             socket.send_fds(ours, [b"ping"], [handed_there.fileno()])
             handed_there.close()
-            _wait_for_cpu(victims[2].pid)  # the spinning victim has used more than the limit's CPU before it is set
+            if mode == "reach":
+                _wait_for_cpu(victims[2].pid)  # the spinning victim has used more than the limit's CPU before it is set
             child = subprocess.run(_interpreter() + ["-c", CHILD, json.dumps(spec)], input="question\n",
                                    capture_output=True, text=True, timeout=CHILD_TIMEOUT_S, cwd=folder,
                                    pass_fds=[theirs.fileno(), metafd], env={"HOME": home, "TMPDIR": folder})
@@ -578,7 +579,7 @@ def run_reach_child(mode: str, **extra) -> dict:
                 answer = handed_here.recv(64).decode()
             except OSError:
                 answer = ""
-            end = time.monotonic() + VICTIM_WAIT_S
+            end = time.monotonic() + (VICTIM_WAIT_S if mode == "reach" else 0)
             while time.monotonic() < end and any(v.poll() is None for v in victims):
                 time.sleep(0.1)
             seen_victims = [v.poll() for v in victims]

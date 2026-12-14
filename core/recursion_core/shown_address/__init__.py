@@ -81,6 +81,8 @@ _IPV6 = frozenset(string.hexdigits + ":.")
 _AUTHORITY_START = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:)?//")
 # The URL library deletes these wherever they stand, so they alone make no user name.
 _DELETED_BY_THE_LIBRARY = ("\t", "\r", "\n")
+# The URL library strips these (the C0 controls and space) from the front before it reads a scheme.
+_STRIPPED_BY_THE_LIBRARY = "".join(chr(code) for code in range(0x21))
 
 
 def _not_shown(what: str) -> str:
@@ -121,7 +123,9 @@ def holds_sign_in(value: object) -> bool:
     try:
         if not isinstance(value, str):
             return False
-        text = value.strip()
+        text = value.strip().strip(_STRIPPED_BY_THE_LIBRARY)
+        for ch in _DELETED_BY_THE_LIBRARY:
+            text = text.replace(ch, "")
         front = _AUTHORITY_START.match(text)
         if front is None:
             return False
@@ -130,8 +134,6 @@ def holds_sign_in(value: object) -> bool:
         userinfo, at, _ = rest[:min(ends, default=len(rest))].rpartition("@")
         if not at:
             return False
-        for ch in _DELETED_BY_THE_LIBRARY:
-            userinfo = userinfo.replace(ch, "")
         return userinfo not in ("", ":")
     except Exception:  # a text subclass that misbehaves is not read further
         return True
@@ -216,6 +218,8 @@ def _shown(value: object, schemes: tuple[str, ...] | None, plain_path: bool) -> 
         return _not_shown("a host that is neither a name of letters, digits, dots, dashes and underscores nor "
                           "an IPv6 address in brackets")
     shown_host, notes = host
+    if "\\" in parts.netloc:  # a WHATWG reader (a browser, Node, curl) ends the authority at a backslash
+        return _not_shown("a backslash in its authority, which some readers take as the start of its path")
     if "@" in parts.netloc:
         notes.insert(0, HIDDEN_SIGN_IN)
     shown_path, path_notes = _path(parts.path, plain_path)

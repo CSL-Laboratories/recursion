@@ -7,11 +7,11 @@
 // Code points are written as numbers on purpose: no invisible character appears in this file.
 
 const MAX_SEQ = 4096;
-const EXTRA = new Set([0x034f, 0x115f, 0x3164]);
+const EXTRA = new Set([0x034f, 0x115f, 0x1160, 0x3164, 0xffa0]);
 const STRING_INTRO = new Map([["]", "OSC"], ["P", "DCS"], ["X", "SOS"], ["^", "PM"], ["_", "APC"]]);
 const C1_STRING = new Map([[0x9d, "OSC"], [0x90, "DCS"], [0x98, "SOS"], [0x9e, "PM"], [0x9f, "APC"]]);
 const NAMED = new Map([[0x07, "BEL"], [0x08, "BS"], [0x7f, "DEL"], [0x0b, "VT"], [0x0c, "FF"], [0x18, "CAN"], [0x1a, "SUB"]]);
-const INVISIBLE = /^[\p{Cf}\p{Co}\p{Cn}]$/u;
+const INVISIBLE = /^[\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Zl}\p{Zp}]$/u;
 const OPEN = String.fromCodePoint(0x27e6);
 const CLOSE = String.fromCodePoint(0x27e7);
 const ESC = 0x1b;
@@ -57,16 +57,25 @@ export class OutputSanitizer {
     this.buf = [];
     this.len = 0;
     this.cr = false;
+    this.high = "";
   }
 
   feed(text) {
     const out = [];
+    text = this.high + text;
+    const last = text.charCodeAt(text.length - 1);
+    this.high = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : "";
+    if (this.high) text = text.slice(0, -1);
     for (const ch of text) this.step(ch, out);
     return out.join("");
   }
 
   flush() {
     const out = [];
+    if (this.high) {
+      this.step(this.high, out);
+      this.high = "";
+    }
     if (this.cr) {
       out.push(marker("CR"));
       this.cr = false;
@@ -189,14 +198,20 @@ export function pyStr(value) {
   return pyRepr(value);
 }
 
-function pyRepr(value) {
+// Containers below the value's top level that are drawn; a deeper one is drawn as the marker
+// gui/surface.py's _withhold draws (_MAX_DEPTH = 64), so a deep answer is drawn, never a crash.
+const MAX_REPR_DEPTH = 64;
+const NESTED_TOO_DEEPLY = "[withheld: nested too deeply to show]";
+
+function pyRepr(value, depth = 0) {
   if (value === null || value === undefined) return "None";
   if (value === true) return "True";
   if (value === false) return "False";
   if (typeof value === "number") return Number.isInteger(value) ? BigInt(value).toString() : pyFloat(value);
   if (typeof value === "string") return pyText(value);
-  if (Array.isArray(value)) return "[" + value.map(pyRepr).join(", ") + "]";
-  return "{" + Object.entries(value).map(([k, v]) => pyRepr(k) + ": " + pyRepr(v)).join(", ") + "}";
+  if (depth > MAX_REPR_DEPTH) return pyText(NESTED_TOO_DEEPLY);
+  if (Array.isArray(value)) return "[" + value.map((item) => pyRepr(item, depth + 1)).join(", ") + "]";
+  return "{" + Object.entries(value).map(([k, v]) => pyRepr(k, depth + 1) + ": " + pyRepr(v, depth + 1)).join(", ") + "}";
 }
 
 // Python's repr() of a float with a fraction (every whole value is shown as an integer above, so x here is

@@ -18,13 +18,15 @@ Two checks report the event store's ground. ``store.sqlite`` is the SQLite libra
 interpreter loaded (``sqlite3.sqlite_version``): fail on a version with the WAL reset bug, as
 SQLite's own pages name it (3.51.2 and older, except 3.44.6 and later in 3.44 and 3.50.7 and
 later in 3.50, and the withdrawn 3.52.0), ok on every other. ``store.filesystem`` is
-the file-system type of the state folder (after ``XDG_STATE_HOME``, links followed strictly),
-read from ``/proc/self/mountinfo`` as bytes: the line of the kernel mount ID of the nearest
-folder that exists, or, where no mount ID can be had, the longest mount point that holds it.
-Fail on 9p, drvfs, v9fs, overlay, nfs, nfs4, cifs or smb3, or when the folder lies under the
-WSL automount root ``/mnt/``; unknown when the path cannot be resolved, when the type cannot be
-read, or when mountinfo has no line for the mount ID. They run on the live host, and under
-a probe map only when the map names them. They report; nothing is refused because of them.
+the file-system type of the state folder (after ``XDG_STATE_HOME``), read through the
+installer's one reading of the disk, ``daemon_install.install.store_ground``: the folder is
+walked as the kernel resolves it to its nearest folder that is there, and the type is the one
+``recursiond install`` would judge for it, so the row and the install never give two answers
+for one folder. Fail on a kind the installer refuses (``REFUSED_FILESYSTEMS``: 9p, v9fs,
+drvfs, overlay, nfs, nfs4, cifs, smb3), or when the folder lies under the WSL automount root
+``/mnt/``; unknown when the disk cannot be told (the installer's own words name why) or the
+type cannot be read. They run on the live host, and under a probe map only when the map
+names them. They report; nothing is refused because of them.
 
 On the live host only, three more checks run. ``plugin.config`` is the plugin config
 folder. ``plugin.revocation`` is the revocation store (``check_store``, which does not
@@ -41,6 +43,13 @@ directory that cannot be searched, an unexpected error while checking it) is not
 as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
 
+On the live host only, ``adapter.telemetry`` is one row per engine CLI adapter
+(``claude``, ``codex``, ``gemini``, ``opencode``): its local telemetry posture, read by
+``adapter_posture`` from the documented opt-out environment variables and one settings
+file per adapter. No adapter runs, nothing is written and no sign-in path is opened.
+Besides those switches only ``PATH`` (to find the commands) and the home folder are read. Its state is ok (hardened), warn (partial or default_enabled) or
+unknown (not_detected or unparseable), never fail, so it never changes the exit code.
+
 Recursion installs no engine. A missing engine binary is unknown, not ok.
 """
 
@@ -56,6 +65,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 from pathlib import Path
 
 # None: today's account probes. A string: those probes read this directory and
@@ -73,8 +83,9 @@ _IDS = (
     "store.breaker",
     "engine.binary",
 )
-# The event store's ground. Live, and under a probe map only when the map names them, so a
-# map written for ``_IDS`` gives the report it gave before.
+# The event store's ground. Live (first of ``_LIVE_ONLY_IDS``, so a live report keeps them right after
+# ``_IDS``), and under a probe map only when the map names them, so a map written for ``_IDS`` gives the
+# report it gave before and never invents them.
 _GROUND_IDS = ("store.sqlite", "store.filesystem")
 _STATES = ("ok", "warn", "fail", "unknown")
 # The WAL reset bug, as SQLite's own pages describe it: present from 3.7.0 to 3.51.2, repaired
@@ -92,10 +103,8 @@ _SQLITE_WAL_RESET_REPAIRED = {
 # The first SQLite with WAL mode. An older one cannot have the WAL reset bug, and SQLite's pages
 # name none of them unaffected.
 _SQLITE_FIRST_WAL = (3, 7, 0)
-_MOUNTINFO = "/proc/self/mountinfo"
 # The WSL automount root. The base has no WSL probe module to read it from.
 _WSL_AUTOMOUNT = "/mnt/"
-_UNSAFE_FILESYSTEMS = frozenset({"9p", "drvfs", "v9fs", "overlay", "nfs", "nfs4", "cifs", "smb3"})
 _GROUND_STEP = ("set XDG_STATE_HOME to a folder on a local Linux file system such as ext4 and run recursiond "
                 "install (or upgrade)")
 _UNIT_NAME = "recursion-daemon.service"
@@ -114,13 +123,17 @@ _COMMANDS = {
     "opencode": "opencode",
 }
 _ENGINE_NEXT = "install the engine the operator configured; Recursion installs no engine"
-# Live host only. A probe map stands in for ``_IDS`` and does not invent plugin rows.
+# Live host only. A probe map stands in for ``_IDS`` and does not invent plugin or backend rows.
 _PLUGIN_IDS = ("plugin.config", "plugin.revocation", "plugin.installed")
+# Live host only, after the plugin rows. Its rows are never fail.
+_POSTURE_IDS = ("adapter.telemetry",)
+_LIVE_ONLY_IDS = _GROUND_IDS + ("backend.cryptography",) + _PLUGIN_IDS + _POSTURE_IDS
 _TRUST_CODES = frozenset({
     "signature_valid_trusted_key",
     "signature_invalid",
     "signer_not_on_trusted_list",
     "signer_key_revoked",
+    "signer_key_id_collision",
 })
 _FOLDER_STEP = "run `chmod go-w` on the plugin config folder"
 _FILE_STEP = "the plugin file must be this user's regular file and not writable by group or world"
@@ -154,17 +167,68 @@ def run(probes=None, *, root=None) -> dict:
         _ROOT.reset(token)
 
 
+# The live probes that wait on a child process (systemctl, loginctl and each engine's --version). They read
+# nothing another probe writes and import nothing another imports, so they run at once; rows keep _IDS order.
+_AT_ONCE = ("systemd.user_manager", "systemd.linger", "engine.binary")
+
+
 def _collect(probes) -> dict:
+    early = {}
+    if probes is None:  # injected probes run one after another, in _IDS order, as before
+        early = dict(zip(_AT_ONCE, _at_once([lambda check_id=check_id: _invoke(check_id, None)
+                                             for check_id in _AT_ONCE])))
     checks = []
     for check_id in _IDS:
-        checks.extend(_invoke(check_id, probes))
-    for check_id in _GROUND_IDS:
-        if probes is None or check_id in probes:
-            checks.extend(_invoke(check_id, probes))
+        checks.extend(early[check_id] if check_id in early else _invoke(check_id, probes))
     if probes is None:
-        for check_id in _PLUGIN_IDS:
+        for check_id in _LIVE_ONLY_IDS:
             checks.extend(_invoke(check_id, None))
+    else:  # a probe map gets a ground row only when it names it
+        for check_id in _GROUND_IDS:
+            if check_id in probes:
+                checks.extend(_invoke(check_id, probes))
     return {"generated_at": _now(), "checks": checks}
+
+
+def _at_once(calls) -> list:
+    """Each zero-argument call of ``calls`` on its own thread; their results in the order given.
+
+    Every call runs in its own copy of the caller's context, so the doctor root ``run`` set (``_ROOT``) is the
+    root each probe reads. A thread does not carry it by itself: a new thread starts with an empty context on
+    CPython 3.12 and 3.13 and with a copy only where threads inherit it (the free-threaded 3.14 default), so
+    without the copy a confined run would ask this account on one interpreter and not on the other. What a call
+    raises (any exception, an interrupt too) is raised here once the calls before it have finished, the first
+    in the given order, as running them in turn would raise it. The threads are daemon threads, so an interrupt
+    of the caller does not wait out a probe's child timeout. Where no thread can be started, the rest run here.
+    """
+    if len(calls) < 2:
+        return [call() for call in calls]
+    results = [None] * len(calls)
+    raised = [None] * len(calls)
+
+    def run_one(index, context, call):
+        try:
+            results[index] = context.run(call)
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller, in order
+            raised[index] = exc
+
+    threads = []
+    for index, call in enumerate(calls):
+        thread = threading.Thread(target=run_one, args=(index, contextvars.copy_context(), call),
+                                  name=f"recursion-doctor-{index}", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: this call and the rest run here, in turn
+            break
+        threads.append(thread)
+    for index, call in enumerate(calls):
+        if index < len(threads):
+            threads[index].join()
+        else:
+            run_one(index, contextvars.copy_context(), call)
+        if raised[index] is not None:
+            raise raised[index]
+    return results
 
 
 def _injected_home():
@@ -311,6 +375,7 @@ def _probe_user_manager():
             ["systemctl", "--user", "is-system-running"],
             capture_output=True, text=True, timeout=_MANAGER_TIMEOUT_S,
             stdin=subprocess.DEVNULL, check=False,
+            env={**os.environ, "PATH": _absolute_path(os.environ.get("PATH", os.defpath))},
         )
     except FileNotFoundError:
         return _body("fail", "systemctl is not on PATH", "install systemd and start a user manager")
@@ -344,6 +409,8 @@ def _probe_linger():
         except OSError as exc:
             return _body("unknown", f"{type(exc).__name__}: {exc}")
         return _body("unknown", "linger was not asked; the doctor root is set")
+    if not sys.platform.startswith("linux"):
+        return _body("unknown", f"linger is Linux-only (this system is {sys.platform})")
     import getpass
 
     from recursion_core.daemon import check_operator_linger
@@ -365,8 +432,12 @@ def _probe_linger():
 
 
 def _account_home():
-    import pwd
-
+    try:
+        import pwd
+    except ImportError:
+        return None
+    if not hasattr(os, "geteuid"):
+        return None
     try:
         home = pwd.getpwuid(os.geteuid()).pw_dir
     except (KeyError, OSError):
@@ -455,13 +526,27 @@ def _probe_store(filename: str, magic: str):
     if folder is None:
         return _body("unknown", "XDG_STATE_HOME is not an absolute path")
     path = os.path.join(folder, filename)
+    if _denied(folder) or _denied(path) or any(_denied(path + side) for side in ("-wal", "-shm", "-journal")):
+        return _body("unknown", "the store is not read: its path is a sign-in path")
     from recursion_core.plugin_security.errors import Refused
     from recursion_core.plugin_security.stores import check_store
     try:
         check_store(path, magic)
     except Refused as exc:
-        return _body("fail", f"{exc.code}: {exc.detail}",
-                     "the installer creates this store; run `recursiond install`")
+        step = "the installer creates this store; run `recursiond install`"
+        if filename == _LEDGER_FILE and exc.code == "ledger_missing":
+            from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+
+            if not backend_available():
+                other = unavailable_reason()
+                step = (
+                    'install cryptography into the Python that runs recursiond '
+                    '(`python3 -m pip install "cryptography>=50.0.2"`), '
+                    "then run `recursiond install`"
+                    if other is None
+                    else "check crypto.verifier_backend in settings.toml, then run `recursiond install`"
+                )
+        return _body("fail", f"{exc.code}: {exc.detail}", step)
     except Exception as exc:
         return _body("unknown", f"{type(exc).__name__}: {exc}")
     return _body("ok", path)
@@ -523,121 +608,38 @@ def _probe_sqlite():
                  + " or ".join(backports))
 
 
-def _unescape_mount(field: bytes) -> bytes:
-    """A mountinfo field with its octal escapes (``\\040`` for a space) turned back into the bytes they stand for."""
-
-    import re
-
-    return re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match.group(1), 8)]), field)
-
-
-def _mount_id(path: str):
-    """The kernel mount ID of the nearest folder along ``path`` that exists, or None.
-
-    The folder is opened (``O_PATH`` where there is one, so nothing in it is read) and the ID is
-    the ``mnt_id`` the kernel gives in ``/proc/self/fdinfo`` for that descriptor: the mount that is
-    visible there, even when a later mount on a parent hides one on the folder itself. None when
-    the system has no ``O_DIRECTORY`` or no ``/proc/self/fdinfo``, when the folder cannot be opened,
-    or when it is a sign-in path this report must not open (``_denied``): it is never opened.
-    """
-
-    directory = getattr(os, "O_DIRECTORY", None)
-    if directory is None:
-        return None
-    flags = getattr(os, "O_PATH", os.O_RDONLY) | directory | getattr(os, "O_CLOEXEC", 0)
-    probe = path
-    while True:
-        if _denied(probe):
-            return None
-        try:
-            fd = os.open(probe, flags)
-            break
-        except FileNotFoundError:
-            parent = os.path.dirname(probe)
-            if parent == probe:
-                return None
-            probe = parent
-        except OSError:
-            return None
-    try:
-        with open(f"/proc/self/fdinfo/{fd}", "rb") as handle:
-            for line in handle.read().split(b"\n"):
-                if line.startswith(b"mnt_id:"):
-                    return int(line.split(b":", 1)[1].strip())
-    except (OSError, ValueError):
-        return None
-    finally:
-        os.close(fd)
-    return None
-
-
-def _mount_type(path: str, mount_id=None):
-    """The file-system type that ``_MOUNTINFO`` gives for ``path``, or None.
-
-    With a ``mount_id`` (the kernel's, from ``_mount_id``) it is the type of the line with that ID,
-    and None when no line has it: never a parent's type, which is what a hidden mount would show.
-    Without one, the longest mount point holding ``path`` decides; of two mounts on the same point,
-    the later line is the one on top. The file is read as bytes and split only on LF: a mount point
-    may hold any byte but LF (the kernel writes space, tab, LF and backslash as octal escapes), and
-    it is matched against ``os.fsencode(path)``.
-    """
-
-    try:
-        with open(_MOUNTINFO, "rb") as handle:
-            data = handle.read()
-    except OSError:
-        return None
-    target = os.fsencode(path)
-    wanted = None if mount_id is None else str(mount_id).encode("ascii")
-    longest = -1
-    kind = None
-    for line in data.split(b"\n"):
-        fields = line.split(b" ")
-        try:
-            dash = fields.index(b"-", 6)
-            point = _unescape_mount(fields[4])
-            fstype = fields[dash + 1].decode("ascii")
-        except (ValueError, IndexError):   # UnicodeDecodeError is a ValueError
-            continue
-        if not point.startswith(b"/") or not fstype:
-            continue
-        if wanted is not None:
-            if fields[0] == wanted:
-                return fstype
-            continue
-        holds = target == point or target.startswith(point.rstrip(b"/") + b"/")
-        if holds and len(point) >= longest:
-            longest = len(point)
-            kind = fstype
-    return kind
-
-
 def _probe_filesystem():
     store = _state_store_dir()
     if store is None:
         return _body("unknown", "XDG_STATE_HOME is not an absolute path")
-    # Strict resolution: only a missing part of the path is let through (it is judged by the mount
-    # that would hold it); a folder that cannot be searched, a link loop or a file where a folder
-    # should be is unknown, never ok. Without ALLOW_MISSING, missing parts cannot be told apart.
-    allow_missing = getattr(os.path, "ALLOW_MISSING", None)
-    if allow_missing is None:
-        return _body("unknown", "path resolution cannot distinguish missing folders from permission or link errors "
-                                "on this Python build")
+    folder = os.path.dirname(store)
+    if _denied(folder):
+        return _body("unknown", f"{folder} is a sign-in path this report does not open")
+    # The installer's one reading of the disk (store_ground): the folder walked as the kernel resolves it, links
+    # first, to its nearest folder that is there, and the type read for the name the kernel gives that folder.
+    # A ground the installer cannot tell is unknown here, in the installer's own words, and never ok.
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.install import REFUSED_FILESYSTEMS, store_ground
+
     try:
-        folder = os.path.realpath(os.path.dirname(store), strict=allow_missing)
+        ground = store_ground(folder)
+    except InstallRefused as exc:
+        return _body("unknown", _one_line(exc.detail, 2000))
     except OSError as exc:
-        return _body("unknown", f"the state folder path could not be resolved: {type(exc).__name__}")
-    kind = _mount_type(folder, _mount_id(folder))
+        return _body("unknown", f"the disk under {folder} could not be told: {type(exc).__name__}")
+    # The state folder as the walk reached it: the kernel's name of its nearest folder that is there, then the
+    # names below it that are not there yet.
+    reached = os.path.join(ground.where, *ground.below)
+    kind = ground.kind
     shown = kind if kind else "a type that could not be read"
     automount = _WSL_AUTOMOUNT.rstrip("/") + "/"
-    if folder.startswith(automount):
-        return _body("fail", f"{folder} lies under the WSL automount root {automount} ({shown})",
-                     _GROUND_STEP)
+    if reached.startswith(automount):
+        return _body("fail", f"{reached} lies under the WSL automount root {automount} ({shown})", _GROUND_STEP)
     if kind is None:
-        return _body("unknown", f"the file-system type of {folder} could not be read from {_MOUNTINFO}")
-    if kind in _UNSAFE_FILESYSTEMS:
-        return _body("fail", f"{folder} is on {kind}", _GROUND_STEP)
-    return _body("ok", f"{folder} is on {kind}")
+        return _body("unknown", f"the file-system type of {reached} could not be read")
+    if kind in REFUSED_FILESYSTEMS:
+        return _body("fail", f"{reached} is on {kind}", _GROUND_STEP)
+    return _body("ok", f"{reached} is on {kind}")
 
 
 def _denied(path) -> bool:
@@ -648,7 +650,7 @@ def _denied(path) -> bool:
     try:
         home = str(Path.home())
     except (OSError, RuntimeError):
-        return False
+        return True
     from recursion_core.setup.deny import is_denied
 
     return is_denied(path, home)
@@ -980,6 +982,26 @@ def _one_plugin(loader, source, plugins, parse_manifest, refused, key_id, labels
     return _body(state, _one_line(detail, 500), step, plugin_id)
 
 
+def _probe_crypto_backend():
+    from recursion_core.plugin_security.signing import backend_available, unavailable_reason
+
+    if backend_available():
+        return _body("ok", "signature backend available (cryptography)")
+    other = unavailable_reason()
+    if other is None:
+        return _body(
+            "fail",
+            "signature_backend_unavailable: cryptography package is not installed",
+            'install cryptography into the Python that runs recursiond: '
+            '`python3 -m pip install "cryptography>=50.0.2"`',
+        )
+    return _body(
+        "fail",
+        f"signature_backend_unavailable: {other}; see crypto.verifier_backend",
+        "check crypto.verifier_backend in settings.toml",
+    )
+
+
 def _probe_plugin_config():
     kind, _path, detail, step, _names = _folder_status()
     if kind in ("absent", "ok"):
@@ -1015,21 +1037,23 @@ def _probe_plugins():
         return []
     import recursion_core.daemon.plugins as plugins
     from recursion_core.plugin_security import CoreHealth, PluginLoader, Refused, TrustStore, parse_manifest
-    from recursion_core.plugin_security.signing import backend_available, key_id
+    from recursion_core.plugin_security.signing import backend_available, key_id, unavailable_reason
 
     rev_path, rev_kind, rev_detail, rev_step = _revocation()
     if rev_kind == "fail":
         return _refused_rows(names, f"refused: {rev_detail}", rev_step)
     sources = [os.path.join(folder, name) for name in names]
     if not backend_available():
+        other = unavailable_reason()
+        why = plugins.CRYPTOGRAPHY_MISSING if other is None else f"{other}; see crypto.verifier_backend"
         rows = []
         for source in sources:
             plugin_id, version = _peek_plugin(source, plugins, parse_manifest, Refused)
             rows.append(_body(
                 "fail",
                 "refused: plugin_verification_unavailable: "
-                f"{plugins.CRYPTOGRAPHY_MISSING}; version {version}",
-                _VERIFY_STEP,
+                f"{why}; version {version}",
+                _VERIFY_STEP if other is None else "check crypto.verifier_backend in settings.toml",
                 plugin_id,
             ))
         return rows
@@ -1061,6 +1085,50 @@ def _probe_plugins():
         trust.close()
 
 
+def _windows_paths() -> bool:
+    """True when this host reads Windows paths: drives, ``PATHEXT`` and backslash separators.
+
+    ``os.name`` alone is not enough: the simulated-Windows tests set it to ``"nt"`` on a POSIX
+    host, whose paths stay POSIX (``/usr/bin`` has no drive there and is still absolute).
+    """
+    return os.name == "nt" and os.sep == "\\"
+
+
+def _is_trusted_path_entry(entry: str) -> bool:
+    if not entry or "\x00" in entry:
+        return False
+    if _windows_paths():
+        drive, _ = os.path.splitdrive(entry)
+        return bool(drive) and os.path.isabs(entry)
+    return os.path.isabs(entry)
+
+
+def _absolute_path(value: str) -> str:
+    """PATH without empty, relative, or drive-relative entries."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if _is_trusted_path_entry(entry))
+
+
+def _which_no_cwd(command: str, search: str) -> str | None:
+    """Locate ``command`` strictly inside ``search`` without searching the current folder."""
+    if not command or not search or os.path.dirname(command):
+        return None
+    if _windows_paths():
+        exts = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_cmd = command.lower()
+        names = [command] if any(lower_cmd.endswith(ext.lower()) for ext in exts) else [command + ext for ext in exts]
+    else:
+        names = [command]
+    mode = os.F_OK | os.X_OK
+    for folder in search.split(os.pathsep):
+        if not _is_trusted_path_entry(folder):
+            continue
+        for name in names:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, mode):
+                return candidate
+    return None
+
+
 def _probe_engines():
     from recursion_core.routes.contract import ENGINES
 
@@ -1070,12 +1138,15 @@ def _probe_engines():
         if command is None:
             rows.append(_body("unknown", "no command name is known for this engine", None, engine))
             continue
-        found = shutil.which(command)
-        if not found:
+        search = _absolute_path(os.environ.get("PATH", os.defpath))
+        found = _which_no_cwd(command, search) if search else None
+        if not found or not _is_trusted_path_entry(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
-        rows.append(_version(engine, found))
-    return rows
+        rows.append(lambda engine=engine, found=found: _version(engine, found))
+    # Every --version runs at once with the others (one child process each); rows keep ENGINES order.
+    versions = iter(_at_once([row for row in rows if callable(row)]))
+    return [next(versions) if callable(row) else row for row in rows]
 
 
 def _version(engine: str, binary: str):
@@ -1083,16 +1154,21 @@ def _version(engine: str, binary: str):
     try:
         os.chmod(scratch, 0o700)
         env = {
-            "PATH": os.environ.get("PATH", ""),
+            "PATH": _absolute_path(os.environ.get("PATH", "")),
             "HOME": scratch,
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+        if os.name == "nt":
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
+            pathext = os.environ.get("PATHEXT")
+            if pathext:
+                env["PATHEXT"] = pathext
         try:
             done = subprocess.run(
                 [binary, "--version"],
                 capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
-                stdin=subprocess.DEVNULL, env=env, check=False,
+                stdin=subprocess.DEVNULL, cwd=scratch, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
@@ -1107,6 +1183,29 @@ def _version(engine: str, binary: str):
     return _body("ok", shown or "no version text", None, engine)
 
 
+def _probe_adapter_telemetry():
+    """One row per engine CLI adapter: its local telemetry posture. Nothing runs or is written.
+
+    A doctor root is the home read, as for the account probes. ``shutil.which`` looks
+    only at the absolute ``PATH`` entries.
+    """
+
+    import recursion_core.setup.adapter_posture as adapter_posture
+
+    asked, home = _injected_home()
+    if not asked:
+        try:
+            home = str(Path.home())
+        except (OSError, RuntimeError):
+            home = None
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+
+    def which(command):
+        return shutil.which(command, path=search) if search else None
+
+    return adapter_posture.rows(adapter_posture.inspect(home, os.environ, which))
+
+
 _LIVE = {
     "platform.linux": _probe_linux,
     "interpreter.free_threaded": _probe_interpreter,
@@ -1119,7 +1218,9 @@ _LIVE = {
     "engine.binary": _probe_engines,
     "store.sqlite": _probe_sqlite,
     "store.filesystem": _probe_filesystem,
+    "backend.cryptography": _probe_crypto_backend,
     "plugin.config": _probe_plugin_config,
     "plugin.revocation": _probe_revocation,
     "plugin.installed": _probe_plugins,
+    "adapter.telemetry": _probe_adapter_telemetry,
 }

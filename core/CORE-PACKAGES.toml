@@ -286,3 +286,11 @@ decided_out = true
 placed_by = [
   { kind = "decision", ref = "the owner, 2026-11-24" },
 ]
+
+[[package]]
+name = "vfs"
+section = "core"
+what = "Copy-on-write virtual filesystem view, deterministic escalation classifier, and approval-gated write-back."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-13" },
+]

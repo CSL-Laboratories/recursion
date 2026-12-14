@@ -1,0 +1,128 @@
+"""Windows handle confinement. Directory handles deny rename/delete while paths are in use."""
+
+import os
+from contextlib import AbstractContextManager
+
+
+class PathGuard(AbstractContextManager):
+    def __init__(self, root, enabled=True):
+        self.enabled = enabled and os.name == "nt"
+        self.root = root
+        self.handles = {}
+        self.prefix = None
+        self.paths = {}
+
+    def __enter__(self):
+        if self.enabled:
+            try:
+                self.pin(self.root)
+            except BaseException:
+                self.__exit__(None, None, None)
+                raise
+        return self
+
+    def __exit__(self, *args):
+        if self.enabled:
+            api = _api()
+            for handle in reversed(tuple(self.handles.values())):
+                api.CloseHandle(handle)
+            self.handles.clear()
+
+    def pin(self, path):
+        if not self.enabled or path in self.handles:
+            return
+        api = _api()
+        # No FILE_SHARE_DELETE: every ancestor remains in place until this guard closes.
+        handle = api.CreateFileW(path, 0x80000000, 3, None, 3, 0x02200000, None)
+        if handle == _invalid():
+            raise OSError("cannot hold a plain directory")
+        try:
+            _plain_handle(api, handle)
+            final = _final(api, handle)
+            if self.prefix is None:
+                expected = _normalized(os.path.realpath(self.root))
+                if final != expected:
+                    raise OSError("root handle path changed")
+                self.prefix = final
+            elif not final.startswith(self.prefix + "\\"):
+                raise OSError("directory handle escaped root")
+            self.handles[path] = handle
+            self.paths[path] = final
+        except BaseException:
+            api.CloseHandle(handle)
+            raise
+
+    def verify(self):
+        if not self.enabled:
+            return
+        api = _api()
+        for path, handle in self.handles.items():
+            _plain_handle(api, handle)
+            if _final(api, handle) != self.paths[path]:
+                raise OSError("held directory moved")
+
+    def verify_fd(self, fd):
+        if not self.enabled:
+            return
+        self.verify()
+        import msvcrt
+        api = _api()
+        handle = msvcrt.get_osfhandle(fd)
+        _plain_handle(api, handle)
+        if not _final(api, handle).startswith(self.prefix + "\\"):
+            raise OSError("file handle escaped root")
+        # Recheck the held canonical root immediately before the caller uses the file.
+        if _final(api, self.handles[self.root]) != self.prefix:
+            raise OSError("root handle moved")
+
+
+def _normalized(path):
+    if path.startswith("\\\\?\\"):
+        path = path[4:]
+        if path.startswith("UNC\\"):
+            path = "\\\\" + path[4:]
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _invalid():
+    import ctypes
+    return ctypes.c_void_p(-1).value
+
+
+def _api():
+    import ctypes
+    from ctypes import wintypes
+    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    api.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    api.CreateFileW.restype = wintypes.HANDLE
+    api.CloseHandle.argtypes = [wintypes.HANDLE]
+    api.CloseHandle.restype = wintypes.BOOL
+    api.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+    api.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+    api.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    api.GetFileInformationByHandleEx.restype = wintypes.BOOL
+    return api
+
+
+def _plain_handle(api, handle):
+    import ctypes
+    from ctypes import wintypes
+
+    class Attributes(ctypes.Structure):
+        _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+    info = Attributes()
+    if not api.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
+        raise OSError("cannot inspect opened handle")
+    if info.attributes & 0x400 or info.tag:
+        raise OSError("opened handle is a reparse point")
+
+
+def _final(api, handle):
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = api.GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+    if not size or size >= len(buffer):
+        raise OSError("cannot resolve opened handle")
+    return _normalized(buffer.value)

@@ -629,7 +629,10 @@ def search(target, pattern, *, prefix=names.ROOT, ignore_case=False, max_bytes=S
     scanned = 0
     for name, blob in chosen:
         scanned += blob.size
-        for number, line in enumerate(blob.data.split(b"\n"), 1):
+        lines = blob.data.split(b"\n")
+        if blob.data.endswith(b"\n"):
+            lines.pop()
+        for number, line in enumerate(lines, 1):
             if matcher.line_matches(line):
                 shown = line[:SEARCH_LINE_SHOWN].decode("ascii", "backslashreplace")
                 found.append(Match(name, number, shown))

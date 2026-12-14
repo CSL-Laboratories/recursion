@@ -390,4 +390,3 @@ class TransactionTests(TreeCase):
         self.assertEqual(read(self.root, "a"), b"old")
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, "a")).st_mode), 0o755)
-

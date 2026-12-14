@@ -565,6 +565,13 @@ class VerbTests(TreeCase):
                 self.assertEqual(got, expected)
         folded = ops.search(mount.main, "abc", ignore_case=True).matches
         self.assertEqual(sorted(m.name for m in folded), ["/c01", "/c15"])
+        # Terminal newline does not create a synthetic trailing blank line; real blank lines stay intact.
+        nl = mount_of({"/one.txt": b"not empty\n", "/blank.txt": b"\n", "/two.txt": b"a\n\n", "/mid.txt": b"a\n\nb\n"})
+        self.assertEqual(ops.search(nl.main, "^$", prefix="/one.txt").matches, ())
+        self.assertEqual(ops.search(nl.main, "$", prefix="/one.txt").matches, (ops.Match("/one.txt", 1, "not empty"),))
+        self.assertEqual(ops.search(nl.main, "^$", prefix="/blank.txt").matches, (ops.Match("/blank.txt", 1, ""),))
+        self.assertEqual(ops.search(nl.main, "^$", prefix="/two.txt").matches, (ops.Match("/two.txt", 2, ""),))
+        self.assertEqual(ops.search(nl.main, "^$", prefix="/mid.txt").matches, (ops.Match("/mid.txt", 2, ""),))
 
     def test_vfs_fast_path_no_spawn(self):
         self.make({"a.txt": b"one\ntwo\n", "src/b.py": b"print(2)\n"})

@@ -213,6 +213,16 @@ class PublishTests(PublishCase):
         result = publish.materialize(empty, publish.issue_approval(empty, approved=True))
         self.assertEqual((result.written, result.method), ((), "none"))
 
+    def test_publish_refuses_excluded_top_level_paths(self):
+        for bad in ("/.git/new", "/.GIT/HEAD"):
+            with self.subTest(path=bad):
+                branch = self.mount.fork(self.mount.main)
+                branch.commit({bad: b"x\n"}, 0)
+                with self.assertRaises(PublishRefused) as ctx:
+                    publish.prepare_publish(self.mount, branch, self.root)
+                self.assertEqual(ctx.exception.code, "excluded_path")
+                self.assertEqual(self.mount.tokens, {})
+
 
 @unittest.skipIf(os.name == "nt", POSIX_ONLY)
 class PosixPublishTests(PublishCase):
@@ -270,6 +280,54 @@ class PosixPublishTests(PublishCase):
                 self.assertIn(("b.py",), [args[:1] for args in calls])
                 self.assertEqual(tree_bytes(self.root), before)
                 self.assert_no_stage()
+
+    def test_publish_posix_rolls_back_moved_parent_outside_root(self):
+        for stage in ("before_swap", "after_check"):
+            with self.subTest(stage=stage):
+                case_root = self.sub("moved_" + stage)
+                self.make({"dir/a": b"old\n"}, case_root)
+                sibling = os.path.join(os.path.dirname(case_root), "sibling_" + stage)
+                mount = overlay.Mount(capture.capture_tree(case_root))
+                branch = mount.fork(mount.main)
+                branch.commit({"/dir/a": b"new\n"}, 0)
+                plan = publish.prepare_publish(mount, branch, case_root)
+                token = publish.issue_approval(plan, approved=True)
+                moved = []
+                real_open = os.open
+                real_rename = os.rename
+
+                def move_on_open(path, flags, *args, **kwargs):
+                    fd = real_open(path, flags, *args, **kwargs)
+                    if path == "dir" and kwargs.get("dir_fd") is not None and not moved:
+                        moved.append(True)
+                        real_rename(os.path.join(case_root, "dir"), sibling)
+                    return fd
+
+                def move_on_swap(src, dst, *args, **kwargs):
+                    if src == "a" and not moved:
+                        moved.append(True)
+                        real_rename(os.path.join(case_root, "dir"), sibling)
+                    return real_rename(src, dst, *args, **kwargs)
+
+                patches = [mock.patch.object(publish, "_by_fd_supported", return_value=True)]
+                if stage == "before_swap":
+                    patches.append(mock.patch.object(publish.os, "open", move_on_open))
+                else:
+                    patches.append(mock.patch.object(publish, "_rename2_fn", return_value=None))
+                    patches.append(mock.patch.object(publish.os, "rename", move_on_swap))
+                for patch in patches:
+                    patch.start()
+                try:
+                    with self.assertRaises(PublishRefused) as ctx:
+                        publish.materialize(plan, token)
+                finally:
+                    for patch in reversed(patches):
+                        patch.stop()
+                self.assertTrue(moved)
+                self.assertEqual(ctx.exception.code, "rolled_back")
+                self.assertIn("host_changed", ctx.exception.detail)
+                self.assertEqual(read(sibling, "a"), b"old\n")
+                self.assertFalse(any(name.startswith(publish.STAGE_PREFIX) for name in os.listdir(case_root)))
 
 
 class EscalationTests(unittest.TestCase):

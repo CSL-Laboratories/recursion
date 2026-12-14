@@ -127,12 +127,15 @@ def prepare_publish(mount, branch, root) -> PublishPlan:
     target_dirs = {part for name in visible for part in names.ancestors(name)}
     if set(visible) & base_dirs or set(base) & target_dirs:
         raise PublishRefused("directory_transition", "file/directory transitions are not supported")
+    excluded = frozenset(item.lower() for item in mount.base.exclude)
     changes = []
     blobs = {}
     for name in sorted(set(base) | set(visible)):
         old, new = base.get(name), visible.get(name)
         if old is not None and new is not None and old.sha256 == new.sha256:
             continue
+        if names.components(name)[0].lower() in excluded:
+            raise PublishRefused("excluded_path", "%s is beneath an excluded top-level name" % name)
         action = "add" if old is None else ("delete" if new is None else "modify")
         changes.append(Change(name, action, old.sha256 if old else None, new.sha256 if new else None))
         if new is not None:
@@ -364,6 +367,32 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             finally:
                 os.close(fd)
 
+        def verify_confined() -> None:
+            now_root = os.open(plan.root, dir_flags)
+            try:
+                rinfo = os.fstat(now_root)
+                if (rinfo.st_dev, rinfo.st_ino) != plan.mount.base.identity:
+                    raise PublishRefused("host_changed", "the root moved during publish")
+                for key, held_fd in parents.items():
+                    cur = now_root
+                    opened = []
+                    try:
+                        for part in key.split("/"):
+                            nxt = os.open(part, dir_flags, dir_fd=cur)
+                            opened.append(nxt)
+                            cur = nxt
+                        cur_info = os.fstat(cur)
+                        held_info = os.fstat(held_fd)
+                        if (cur_info.st_dev, cur_info.st_ino) != (held_info.st_dev, held_info.st_ino):
+                            raise PublishRefused("host_changed", "parent directory moved outside root")
+                    except OSError:
+                        raise PublishRefused("host_changed", "parent directory moved outside root") from None
+                    finally:
+                        for fd in reversed(opened):
+                            os.close(fd)
+            finally:
+                os.close(now_root)
+
         staged = {}
         for index, change in enumerate(plan.changes):
             if change.action == "delete":
@@ -384,6 +413,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
             parent = parent_of(change.name, create=change.action == "add")
             leaf = names.components(change.name)[-1]
             mode = check_leaf(parent, leaf, change)
+            verify_confined()
             if change.action == "modify":
                 entry = staged[change.name]
                 os.chmod(entry, mode, dir_fd=stage_fd)
@@ -415,6 +445,13 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 verify_displaced(gone, change)
         for fd in fds:
             os.fsync(fd)
+        verify_confined()
+        try:
+            final = capture_tree(plan.root, exclude=tuple(plan.mount.base.exclude) + (stage,))
+        except CaptureRefused as exc:
+            raise PublishRefused("host_changed", "post-publish verification failed: %s" % exc.code) from None
+        if final.identity != plan.mount.base.identity or final.tree_digest != plan.target_digest:
+            raise PublishRefused("host_changed", "the host tree did not match the approved target")
     except BaseException as exc:
         preserve_stage = True
         failed = _roll_back(undo, stage_fd, plan, write_flags) if stage_fd is not None else []

@@ -2974,13 +2974,6 @@ INDIRECT = {
 # Codes an open pull request adds; their rows stand before the code does.
 PENDING = {
     "GIL_REENABLED_FAULT": "W4c-1 daemon/runtime_policy.py",
-    "page_size_unexpected": "#726 events/db.py",
-    "read_in_transaction": "#726 events/db.py",
-    "reader_not_read_only": "#726 events/db.py",
-    "ready_group_failed": "#726 events/db.py",
-    "ready_group_interrupted": "#726 events/db.py",
-    "ready_outcome_unknown": "#726 events/db.py",
-    "recursive_triggers_not_set": "#726 events/db.py",
     "store_sqlite_wal_bug": "#718 events/db.py",
     "generation_exists": "#636 plugin_security/install.py",
     "generation_missing": "#636 plugin_security/install.py",

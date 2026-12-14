@@ -129,7 +129,12 @@ class ConnectionBreaker:
                     self._db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", row)
                 self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                # Only while a transaction is open (a connection that cannot say is rolled back as before).
+                if getattr(self._db, "in_transaction", True):
+                    try:
+                        self._db.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass  # the error that ended the binding is the one raised
                 raise
         if bound is not None and tuple(bound) != row:
             raise Refused("run_connection_mismatch" if bound[1] != row[1] else "run_binding_mismatch")

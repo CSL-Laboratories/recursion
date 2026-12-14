@@ -40,9 +40,9 @@ BUDGET_MS = {"version": 3000, "doctor": 10000, "socket": 30000, "shutdown": 1000
 # Every id a live `recursiond doctor` report carries: setup/doctor.py's _IDS, then its _LIVE_ONLY_IDS (the
 # backend, plugin and posture rows). A test holds this set equal to that module's, so a new row cannot drift out.
 DOCTOR_IDS = frozenset({"platform.linux", "interpreter.free_threaded", "systemd.user_manager", "systemd.linger",
-                        "daemon.unit", "daemon.socket", "store.ledger", "store.breaker", "engine.binary",
-                        "backend.cryptography", "plugin.config", "plugin.revocation", "plugin.installed",
-                        "adapter.telemetry"})
+                        "daemon.unit", "daemon.socket", "store.filesystem", "store.sqlite", "store.ledger",
+                        "store.breaker", "engine.binary", "backend.cryptography", "plugin.config",
+                        "plugin.revocation", "plugin.installed", "adapter.telemetry"})
 MANDATORY_METHODS = frozenset({"run.start", "run.status", "run.list", "run.stop", "route.list", "plugin.list",
                                "methods.list"})
 # Flipped to True only by the PR that lands the pillar (H-3); --gate ga is red while any is False.

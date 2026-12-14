@@ -426,6 +426,30 @@ class ReviewRegressionTests(unittest.TestCase):
             self.assertEqual(expired.refused, "DEADLINE_EXCEEDED")
             self.assertEqual((expired.payload, expired.widget), (b"", None))
 
+    def test_bounded_sum_and_group_by_refuse_aliased_dag_early(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            s_out = cell("row = [0] * 1024\nrows = [row] * 1024\nresult = sum(rows, [])",
+                         budget=CellBudget(max_result_bytes=1024))
+            _, s_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(s_out.refused, "ARITH_LIMIT")
+        self.assertLess(s_peak, 512 * 1024)
+        tracemalloc.start()
+        try:
+            g_out = cell("row = [0] * 1024\nrows = [row] * 1024\nresult = group_by([{'v': rows}], 'v')",
+                         budget=CellBudget(max_result_bytes=1024))
+            _, g_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(g_out.refused, "RESULT_BYTES")
+        self.assertLess(g_peak, 512 * 1024)
+        ok = cell("result = [sum([1, 2, 3]), sum([[1], [2]], []), group_by([{'k': 1}, {'k': 1}], 'k')]")
+        self.assertIsNone(ok.refused)
+        self.assertEqual(json.loads(ok.payload), [6, [1, 2], {"1": [{"k": 1}, {"k": 1}]}])
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

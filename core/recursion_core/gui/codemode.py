@@ -405,12 +405,12 @@ def project_fields(rows, fields):
     return [{f: r[f] for f in fields if f in r} for r in rows if type(r) is dict]
 
 
-def group_by(rows, field):
+def group_by(rows, field, *, _to_str=str):
     """Rows grouped by the text form of ``field``, groups in first-seen order."""
     groups = {}
     for r in rows:
         if type(r) is dict and field in r:
-            groups.setdefault(str(r[field]), []).append(r)
+            groups.setdefault(_to_str(r[field]), []).append(r)
     return groups
 
 
@@ -625,6 +625,55 @@ class _Cell:
             return tp
         return isinstance(obj, unwrap(classinfo))
 
+    def bounded_sum(self, iterable, start=0):
+        limit = self.budget.max_result_bytes
+        ts = type(start)
+        if ts in (str, bytes, bytearray):
+            raise _Refusal("CELL_ERROR")
+        if ts is list or ts is tuple:
+            acc = list(start)
+            if len(acc) > limit:
+                raise _Refusal("ARITH_LIMIT")
+            count = 0
+            for item in iterable:
+                count += 1
+                if (count & 63) == 0:
+                    self._check_deadline()
+                if type(item) is not ts:
+                    raise _Refusal("CELL_ERROR")
+                if len(acc) + len(item) > limit:
+                    raise _Refusal("ARITH_LIMIT")
+                acc.extend(item)
+            return acc if ts is list else tuple(acc)
+        if ts is bool:
+            total = int(start)
+        elif ts in (int, float):
+            total = start
+        else:
+            raise _Refusal("CELL_ERROR")
+        count = 0
+        for item in iterable:
+            count += 1
+            if (count & 63) == 0:
+                self._check_deadline()
+            if type(item) not in (int, float, bool):
+                raise _Refusal("CELL_ERROR")
+            total = total + item
+            if type(total) is int and total.bit_length() > MAX_INT_BITS:
+                raise _Refusal("ARITH_LIMIT")
+        return total
+
+    def bounded_group_by(self, rows, field):
+        groups = {}
+        count = 0
+        for r in rows:
+            count += 1
+            if (count & 63) == 0:
+                self._check_deadline()
+            if type(r) is dict and field in r:
+                groups.setdefault(self.bounded_str(r[field]), []).append(r)
+        return groups
+
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""
         try:
@@ -767,11 +816,11 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
         g.update({
             "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
                              "range": state.bounded_range, "str": state.bounded_str,
-                             "isinstance": state.bounded_isinstance},
+                             "isinstance": state.bounded_isinstance, "sum": state.bounded_sum},
             "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
             "emit_widget": state.emit_widget, "filter_substr": filter_substr,
-            "project_fields": project_fields, "group_by": group_by, "top_k_numeric": top_k_numeric,
+            "project_fields": project_fields, "group_by": state.bounded_group_by, "top_k_numeric": top_k_numeric,
         })
         try:
             exec(code, g)

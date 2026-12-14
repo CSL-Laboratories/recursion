@@ -327,7 +327,7 @@ class _Instrument(ast.NodeTransformer):
         load = ast.Name(node.target.id, ast.Load()) if isinstance(node.target, ast.Name) else None
         if load is None:
             raise _Refusal("LINT_NODE")
-        return ast.Assign([node.target], ast.Call(ast.Name("_arith", ast.Load()),
+        return ast.Assign([node.target], ast.Call(ast.Name("_aug", ast.Load()),
                                                   [ast.Constant(op), load, node.value], []))
 
 
@@ -372,6 +372,24 @@ def _arith_guard(limit):
             raise _Refusal("ARITH_LIMIT")  # printf formatting can widen without bound
         return a % b
     return arith
+
+
+def _aug_guard(limit, arith):
+    def aug(op, a, b):
+        if op == "add" and type(a) is list:
+            if not isinstance(b, (list, tuple, str, bytes, bytearray, dict, set, range)):
+                raise _Refusal("CELL_ERROR")
+            if len(a) + len(b) > limit:
+                raise _Refusal("ARITH_LIMIT")
+            a += b
+            return a
+        if op == "mul" and type(a) is list and type(b) is int:
+            if len(a) * b > limit:
+                raise _Refusal("ARITH_LIMIT")
+            a *= b
+            return a
+        return arith(op, a, b)
+    return aug
 
 
 # ---------------------------------------------------------------------------------------------
@@ -525,6 +543,88 @@ class _Cell:
             raise _Refusal("STEP_LIMIT")
         return r
 
+    def bounded_str(self, obj="", *args):
+        if args:
+            raise _Refusal("CELL_ERROR")
+        limit = self.budget.max_result_bytes
+        t0 = type(obj)
+        if t0 is str:
+            if len(obj) > limit:
+                raise _Refusal("RESULT_BYTES")
+            return obj
+        if t0 is int:
+            if obj.bit_length() > MAX_INT_BITS:
+                raise _Refusal("RESULT_BYTES")
+            try:
+                out = str(obj)
+            except ValueError:
+                raise _Refusal("RESULT_BYTES") from None
+            if len(out) > limit:
+                raise _Refusal("RESULT_BYTES")
+            return out
+        if obj is None or t0 in (bool, float):
+            return str(obj)
+        est = 0
+        nodes = 0
+        stack = [(obj, 0)]
+        while stack:
+            item, depth = stack.pop()
+            if depth > MAX_JSON_DEPTH:
+                raise _Refusal("RESULT_BYTES")
+            nodes += 1
+            if (nodes & 63) == 0:
+                self._check_deadline()
+            t = type(item)
+            if t is list or t is tuple or t is set:
+                n = len(item)
+                est += 2 * n if n else 2
+                if est > limit:
+                    raise _Refusal("RESULT_BYTES")
+                for elem in item:
+                    stack.append((elem, depth + 1))
+            elif t is dict:
+                n = len(item)
+                est += 4 * n if n else 2
+                if est > limit:
+                    raise _Refusal("RESULT_BYTES")
+                for k, v in item.items():
+                    stack.append((k, depth + 1))
+                    stack.append((v, depth + 1))
+            elif t is str:
+                est += len(item) + 2
+                if est > limit:
+                    raise _Refusal("RESULT_BYTES")
+            elif t is int:
+                if item.bit_length() > MAX_INT_BITS:
+                    raise _Refusal("RESULT_BYTES")
+                est += max(1, (item.bit_length() * 3) // 10)
+                if est > limit:
+                    raise _Refusal("RESULT_BYTES")
+            elif item is None or t in (bool, float):
+                est += 1
+                if est > limit:
+                    raise _Refusal("RESULT_BYTES")
+            else:
+                raise _Refusal("RESULT_BYTES")
+        try:
+            out = str(obj)
+        except (ValueError, RecursionError):
+            raise _Refusal("RESULT_BYTES") from None
+        if len(out) > limit:
+            raise _Refusal("RESULT_BYTES")
+        return out
+
+    def bounded_isinstance(self, obj, classinfo):
+        def unwrap(tp):
+            if tp == self.bounded_str:
+                return str
+            if tp == self.bounded_range:
+                return range
+            if type(tp) is tuple:
+                return tuple(unwrap(x) for x in tp)
+            return tp
+        return isinstance(obj, unwrap(classinfo))
+
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""
         try:
@@ -662,11 +762,13 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
         if handlers is None or not all(type(k) is str and callable(v) for k, v in handlers.items()):
             raise _Refusal("BAD_TOOLS")
         state = _Cell(budget, caps, handlers, clock, store)
+        arith = _arith_guard(budget.max_result_bytes)
         g = {}
         g.update({
             "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
-                             "range": state.bounded_range},
-            "_step": state.step, "_arith": _arith_guard(budget.max_result_bytes),
+                             "range": state.bounded_range, "str": state.bounded_str,
+                             "isinstance": state.bounded_isinstance},
+            "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
             "emit_widget": state.emit_widget, "filter_substr": filter_substr,
             "project_fields": project_fields, "group_by": group_by, "top_k_numeric": top_k_numeric,

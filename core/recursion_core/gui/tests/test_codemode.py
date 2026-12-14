@@ -399,6 +399,33 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(arg_out.refused, "ARGS_NOT_JSON")
         self.assertEqual(echo.calls, 0)
 
+    def test_bounded_str_inplace_augassign_and_worker_post_deadline(self):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            str_out = cell("row = [0] * 1024\nrows = [row] * 1024\nresult = str(rows)",
+                           budget=CellBudget(max_result_bytes=1024))
+            _, str_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(str_out.refused, "RESULT_BYTES")
+        self.assertLess(str_peak, 512 * 1024)
+        # isinstance with str/range and in-place list += / *= aliasing semantics remain intact.
+        alias = cell("x = [1]\ny = x\nx += [2]\nx *= 2\n"
+                     "result = [y, isinstance('a', str), isinstance('a', (int, str)), str(42)]")
+        self.assertIsNone(alias.refused)
+        self.assertEqual(json.loads(alias.payload), [[1, 2, 1, 2], True, True, "42"])
+        over_aug = cell("x = [0] * 10\nx += [0] * 10", budget=CellBudget(max_result_bytes=15))
+        self.assertEqual(over_aug.refused, "ARITH_LIMIT")
+        # Worker rechecks parent deadline after validating response and span transfer.
+        from unittest import mock
+        with CodeModeWorker() as worker:
+            ticks = iter([100.0, 100.0, 101.0, 101.0, 101.0])
+            with mock.patch.object(codemode_worker.time, "monotonic", side_effect=lambda: next(ticks, 101.0)):
+                expired = worker.run("result = 'x' * 600", {}, grant=HostGrant(), budget=CellBudget(deadline_s=0.5))
+            self.assertEqual(expired.refused, "DEADLINE_EXCEEDED")
+            self.assertEqual((expired.payload, expired.widget), (b"", None))
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

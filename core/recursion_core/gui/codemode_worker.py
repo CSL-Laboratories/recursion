@@ -296,9 +296,15 @@ class CodeModeWorker:
             except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, _Refusal):
                 self._reap(kill=True)
                 return refused_outcome("WORKER_LOST", day=day)
+            if time.monotonic() - started > budget.deadline_s:
+                return refused_outcome("DEADLINE_EXCEEDED", day=day)
             for digest, raw in held:
+                if time.monotonic() - started > budget.deadline_s:
+                    return refused_outcome("DEADLINE_EXCEEDED", day=day)
                 if not self._spans.put(digest, raw):
                     return refused_outcome("RESULT_BYTES", day=outcome.receipt.get("day", day))
+            if time.monotonic() - started > budget.deadline_s:
+                return refused_outcome("DEADLINE_EXCEEDED", day=day)
             return outcome
 
 

@@ -8,6 +8,7 @@ a thread of the test, and every listing is ended by the test itself, so no run w
 
 from __future__ import annotations
 
+import itertools
 import queue
 import threading
 import time
@@ -36,6 +37,7 @@ from recursion_core.control.mcp.client.tests.support import (
     StubServer,
     make_client,
     open_session,
+    send_all,
 )
 
 MIB = 1024 * 1024
@@ -106,16 +108,16 @@ class UnsentAnswers(unittest.TestCase):
         client, stub = make_client(self, on_record=marker)
         open_session(self, client, stub)
         stub.stall()  # it reads one more line and then never reads again
-        for number in range(50_000):
-            stub.send({"jsonrpc": "2.0", "id": number, "method": "roots/list"})
-        stub.send({"jsonrpc": "2.0", "id": "end-1", "method": "vendor/end-1"})
+        # Sent from a thread held to the hang guard: a client that stopped reading fails here, never hangs.
+        send_all(self, stub, [{"jsonrpc": "2.0", "id": number, "method": "roots/list"} for number in range(50_000)]
+                 + [{"jsonrpc": "2.0", "id": "end-1", "method": "vendor/end-1"}])
         self.assertTrue(marker.wait("vendor/end-1"))
         count, size = _unsent_answers(client)
         self.assertLessEqual(size, MAX_UNSENT_ANSWER_BYTES,
                              f"after 50,000 roots/list: answers the client holds unsent: {count}, {size} bytes")
-        for number in range(60):
-            stub.send({"jsonrpc": "2.0", "id": f"{number:08d}" + "p" * MIB, "method": "ping"})
-        stub.send({"jsonrpc": "2.0", "id": "end-2", "method": "vendor/end-2"})
+        send_all(self, stub, itertools.chain(  # made one at a time: 60 ids of 1 MiB are never held together
+            ({"jsonrpc": "2.0", "id": f"{number:08d}" + "p" * MIB, "method": "ping"} for number in range(60)),
+            [{"jsonrpc": "2.0", "id": "end-2", "method": "vendor/end-2"}]))
         self.assertTrue(marker.wait("vendor/end-2"))
         count, size = _unsent_answers(client)
         self.assertLessEqual(size, MAX_UNSENT_ANSWER_BYTES,

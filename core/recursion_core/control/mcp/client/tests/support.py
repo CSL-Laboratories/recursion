@@ -224,6 +224,28 @@ class Records:
         with self._cond:
             return list(self._records)
 
+
+def send_all(test, stub: StubServer, messages, guard_s: float = HANG_GUARD_S) -> None:
+    """Write ``messages`` to the client from a thread of their own, held to the hang guard.
+
+    A flood sent on the test's own thread blocks in the full pipe when the client has stopped reading, and the
+    hang guard never starts. Here a client that does not take every line within ``guard_s`` fails the test; its
+    end of the pipe is then shut, so the blocked write fails and the sending thread ends (no stream lock is left
+    held for the cleanups)."""
+
+    def send() -> None:
+        for message in messages:
+            stub.send(message)
+
+    sending = InThread(send)
+    if sending.finished(guard_s):
+        sending.get(0)
+        return
+    stub.client_in.close()  # the client stopped reading: the write under way fails and the sender ends
+    sending.finished(guard_s)
+    test.fail(f"the client did not read the messages within the hang guard ({guard_s} s)")
+
+
 def make_client(test, **kwargs: Any) -> tuple[McpClient, StubServer]:
     stub = StubServer()
     client = McpClient(stub.client_in, stub.client_out, **kwargs)

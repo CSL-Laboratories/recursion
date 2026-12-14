@@ -297,7 +297,8 @@ class CodeModeWorker:
                 self._reap(kill=True)
                 return refused_outcome("WORKER_LOST", day=day)
             for digest, raw in held:
-                self._spans.put(digest, raw)
+                if not self._spans.put(digest, raw):
+                    return refused_outcome("RESULT_BYTES", day=outcome.receipt.get("day", day))
             return outcome
 
 

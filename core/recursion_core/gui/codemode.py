@@ -206,7 +206,10 @@ def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESU
         elif t is int:
             if item.bit_length() > MAX_INT_BITS:
                 raise _Refusal(code)
-            emit(str(item).encode("ascii"))
+            try:
+                emit(str(item).encode("ascii"))
+            except ValueError:
+                raise _Refusal(code) from None
         elif t is float:
             if not math.isfinite(item):
                 raise _Refusal(code)
@@ -216,7 +219,7 @@ def _encode_bounded(value, code: str, *, max_bytes: int, limit_code: str = "RESU
 
     try:
         walk(value, 0)
-    except RecursionError:
+    except (RecursionError, ValueError):
         raise _Refusal(code) from None
     return b"".join(chunks)
 

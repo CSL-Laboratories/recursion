@@ -371,6 +371,17 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(timed.refused, "DEADLINE_EXCEEDED")
         self.assertEqual(timed.payload, b"")
 
+    def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
+        big_int = cell("result = 10 ** 5000")
+        self.assertEqual(big_int.refused, "RESULT_NOT_JSON")
+        self.assertEqual((big_int.payload, big_int.widget), (b"", None))
+        with CodeModeWorker(spans=SpanStore(max_entries=4, max_bytes=10)) as worker:
+            denied = worker.run("result = 'x' * 1000", {}, grant=HostGrant())
+            self.assertEqual(denied.refused, "RESULT_BYTES")
+            self.assertEqual((denied.payload, denied.widget, denied.receipt["elision_spans"]), (b"", None, []))
+            self.assertEqual(worker.kills, 0)
+            self.assertEqual(worker.run("result = 7", {}, grant=HostGrant()).payload, b"7")
+
     def test_range_budget_boundary_and_overflow(self):
         budget = CellBudget(max_steps=10)
         for expression in ("range(12)", "range(10000000)", "range(10 ** 100)", "range(24, 0, -2)"):

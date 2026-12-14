@@ -63,6 +63,7 @@ source-exclude = [
     "core/recursion_core/cgroup_leaf/b6_evidence.py",
     "core/recursion_core/routes/engines/fixtures",
     "core/recursion_core/routes/tools",
+    "core/recursion_core/control/mcp/fixtures",
 ]
 wheel-exclude = [
     "**/tests",
@@ -76,4 +77,5 @@ wheel-exclude = [
     "recursion_core/cgroup_leaf/b6_evidence.py",
     "recursion_core/routes/engines/fixtures",
     "recursion_core/routes/tools",
+    "recursion_core/control/mcp/fixtures",
 ]

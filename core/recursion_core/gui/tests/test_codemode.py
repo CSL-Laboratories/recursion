@@ -469,6 +469,20 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertEqual(proj_out.refused, "RESULT_BYTES")
         self.assertLess(peak, 1024 * 1024)
 
+    def test_recursive_container_comparison_bounded(self):
+        t0 = time.monotonic()
+        dag = cell(
+            "a = [0]\nb = [0]\nfor i in range(25):\n    a = [a, a]\n    b = [b, b]\nresult = a == b",
+            budget=CellBudget(max_result_bytes=1024, deadline_s=0.5),
+        )
+        elapsed = time.monotonic() - t0
+        self.assertIn(dag.refused, ("ARITH_LIMIT", "DEADLINE_EXCEEDED"))
+        self.assertLess(elapsed, 0.5)
+        # Chained comparisons preserve exact short-circuit semantics.
+        chained = cell("x = 5\nresult = [0 < x < 10, 10 < x < 20, sorted([3, 1, 2]), min(3, 1), max([2, 9])]")
+        self.assertIsNone(chained.refused)
+        self.assertEqual(json.loads(chained.payload), [True, False, [1, 2, 3], 1, 9])
+
     def test_huge_int_string_limit_refused_and_worker_span_retention_checked(self):
         big_int = cell("result = 10 ** 5000")
         self.assertEqual(big_int.refused, "RESULT_NOT_JSON")

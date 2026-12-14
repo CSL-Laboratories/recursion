@@ -299,6 +299,10 @@ _CHARGED_FIELDS = {
     ast.For: ("body", "orelse"), ast.While: ("body", "orelse"),
 }
 _GUARDED_OPS = {ast.Add: "add", ast.Mult: "mul", ast.Pow: "pow", ast.LShift: "lshift", ast.Mod: "mod"}
+_CMP_OPS = {
+    ast.Eq: "eq", ast.NotEq: "ne", ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge",
+    ast.In: "in", ast.NotIn: "not_in", ast.Is: "is", ast.IsNot: "is_not",
+}
 
 
 def _charge():
@@ -306,6 +310,9 @@ def _charge():
 
 
 class _Instrument(ast.NodeTransformer):
+    def __init__(self):
+        self._tmp = 0
+
     def generic_visit(self, node):
         super().generic_visit(node)
         for field in _CHARGED_FIELDS.get(type(node), ()):
@@ -332,6 +339,26 @@ class _Instrument(ast.NodeTransformer):
             raise _Refusal("LINT_NODE")
         return ast.Assign([node.target], ast.Call(ast.Name("_aug", ast.Load()),
                                                   [ast.Constant(op), load, node.value], []))
+
+    def visit_Compare(self, node):
+        self.generic_visit(node)
+        if len(node.ops) == 1:
+            op = _CMP_OPS[type(node.ops[0])]
+            return ast.Call(ast.Name("_cmp", ast.Load()),
+                            [ast.Constant(op), node.left, node.comparators[0]], [])
+        parts = []
+        left = node.left
+        for idx, (op_node, right) in enumerate(zip(node.ops, node.comparators)):
+            op = _CMP_OPS[type(op_node)]
+            if idx < len(node.ops) - 1:
+                self._tmp += 1
+                tmp_name = "_c%d" % self._tmp
+                bound = ast.NamedExpr(ast.Name(tmp_name, ast.Store()), right)
+                parts.append(ast.Call(ast.Name("_cmp", ast.Load()), [ast.Constant(op), left, bound], []))
+                left = ast.Name(tmp_name, ast.Load())
+            else:
+                parts.append(ast.Call(ast.Name("_cmp", ast.Load()), [ast.Constant(op), left, right], []))
+        return ast.BoolOp(ast.And(), parts)
 
 
 def _compile(source):
@@ -745,6 +772,89 @@ class _Cell:
         scored.sort(key=lambda pair: (-pair[1][field], pair[0]))
         return [r for _, r in scored[:k]]
 
+    def _bound_container(self, obj, limit=None):
+        t0 = type(obj)
+        if obj is None or t0 in (bool, int, float, str):
+            return
+        cap = self.budget.max_result_bytes if limit is None else limit
+        nodes = 0
+        stack = [(obj, 0)]
+        while stack:
+            item, depth = stack.pop()
+            if depth > MAX_JSON_DEPTH:
+                raise _Refusal("ARITH_LIMIT")
+            nodes += 1
+            if nodes > cap:
+                raise _Refusal("ARITH_LIMIT")
+            if (nodes & 63) == 0:
+                self._check_deadline()
+            t = type(item)
+            if t is list or t is tuple or t is set:
+                if nodes + len(item) > cap:
+                    raise _Refusal("ARITH_LIMIT")
+                for elem in item:
+                    stack.append((elem, depth + 1))
+            elif t is dict:
+                if nodes + 2 * len(item) > cap:
+                    raise _Refusal("ARITH_LIMIT")
+                for k, v in item.items():
+                    stack.append((k, depth + 1))
+                    stack.append((v, depth + 1))
+
+    def bounded_compare(self, op, left, right):
+        if op == "is":
+            return left is right
+        if op == "is_not":
+            return left is not right
+        self._bound_container(left)
+        self._bound_container(right)
+        self._check_deadline()
+        if op == "eq":
+            return left == right
+        if op == "ne":
+            return left != right
+        if op == "lt":
+            return left < right
+        if op == "le":
+            return left <= right
+        if op == "gt":
+            return left > right
+        if op == "ge":
+            return left >= right
+        if op == "in":
+            return left in right
+        return left not in right
+
+    def bounded_sorted(self, iterable, *, reverse=False):
+        items = list(iterable)
+        self._bound_container(items)
+        self._check_deadline()
+        return sorted(items, reverse=reverse)
+
+    def bounded_min(self, *args, **kwargs):
+        if kwargs:
+            raise _Refusal("CELL_ERROR")
+        if len(args) == 1:
+            items = list(args[0])
+            self._bound_container(items)
+            self._check_deadline()
+            return min(items)
+        self._bound_container(args)
+        self._check_deadline()
+        return min(*args)
+
+    def bounded_max(self, *args, **kwargs):
+        if kwargs:
+            raise _Refusal("CELL_ERROR")
+        if len(args) == 1:
+            items = list(args[0])
+            self._bound_container(items)
+            self._check_deadline()
+            return max(items)
+        self._bound_container(args)
+        self._check_deadline()
+        return max(*args)
+
     def admit_call(self, name, args):
         """Check one request before any handler runs: known, granted, JSON arguments."""
         try:
@@ -887,8 +997,10 @@ def run_cell(source: str, inputs: dict, *, grant: HostGrant, tools: Mapping[str,
         g.update({
             "__builtins__": {**{name: getattr(builtins, name) for name in BUILTINS},
                              "range": state.bounded_range, "str": state.bounded_str,
-                             "isinstance": state.bounded_isinstance, "sum": state.bounded_sum},
+                             "isinstance": state.bounded_isinstance, "sum": state.bounded_sum,
+                             "sorted": state.bounded_sorted, "min": state.bounded_min, "max": state.bounded_max},
             "_step": state.step, "_arith": arith, "_aug": _aug_guard(budget.max_result_bytes, arith),
+            "_cmp": state.bounded_compare,
             "inputs": json.loads(encoded_inputs), "call": state.call, "call_many": state.call_many,
             "emit_widget": state.emit_widget, "filter_substr": state.bounded_filter_substr,
             "project_fields": state.bounded_project_fields, "group_by": state.bounded_group_by,

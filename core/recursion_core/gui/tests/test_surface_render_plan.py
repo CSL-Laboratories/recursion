@@ -27,7 +27,7 @@ DIGEST = "ab" * 32
 # The frozen S1 tool head this module must leave alone (G4).
 TOOL_HEAD_SHA256 = "e56e002a1ec64139d5e0e7ea21160e06f3771b7eb54d861a5346bf64ec7a24ac"
 # The plan_digest of one fixed compile; the same on Windows, Linux and macOS, 3.12 and 3.14t.
-GOLDEN_PLAN_DIGEST = "935d643829a98eb96a75f86e9593d68c49e58f3c1bd33a1e043f746524f8ed8f"
+GOLDEN_PLAN_DIGEST = "1c8ea94a3614d57966732fe6c35588887bb54e97939b3a6a1f46a5eff63628c3"
 FIVE = ("ComparisonTable", "DataChart", "CitationCard", "MediaPreviewCard", "DiffAndFormCard")
 KINDS = {"fill_rect", "stroke_rect", "text_run", "bar_series", "diff_row"}
 LAYER_Z = {"chrome": 0, "transcript": 1, "pins": 2, "overlays": 3}
@@ -164,6 +164,48 @@ class SurfaceRenderPlanTests(unittest.TestCase):
                     self.assertEqual({c["text"] for c in headings}, expected)
                     self.assertEqual({c["size"] for c in headings}, {14, 16})
                     self.assertEqual({c["color"] for c in runs}, {doc["theme"]["text"]})
+
+    def test_sparkline_baseline_zero_honored(self):
+        def bar_x(values, *, baseline_zero, axis_break=False):
+            doc = sparkline(sample())
+            chart = doc["widgets"][1]
+            chart["baseline_zero"] = baseline_zero
+            chart["axis_break_shown"] = axis_break
+            chart["points"] = [{"label": f"p{i}", "value": v} for i, v in enumerate(values)]
+            doc["widgets"] = [chart]
+            plan = compile_surface_plan(doc, Viewport(640, 800))
+            series = next(c for c in plan.commands if c["kind"] == "bar_series")
+            base = series["rect"][0]
+            span = series["rect"][2] - 4
+            return [b[0] - base for b in series["bars"]], span
+
+        xs_pos, span = bar_x([10, 20], baseline_zero=True)
+        self.assertEqual(xs_pos, [span // 2, span])
+        xs_neg, span = bar_x([-20, -10], baseline_zero=True)
+        self.assertEqual(xs_neg, [0, span // 2])
+        xs_const, span = bar_x([10, 10], baseline_zero=True)
+        self.assertEqual(xs_const, [span, span])
+        xs_zero, _ = bar_x([0, 0], baseline_zero=True)
+        self.assertEqual(xs_zero, [0, 0])
+        xs_break, span = bar_x([10, 20], baseline_zero=False, axis_break=True)
+        self.assertEqual(xs_break, [0, span])
+
+    def test_table_row_provenance_preserved_and_diffed(self):
+        doc_a = sample()
+        doc_b = sample()
+        doc_b["widgets"][0]["rows"][0]["provenance"] = "https://other.example/route-alt"
+        plan_a = compile_surface_plan(doc_a, Viewport(640, 1200))
+        plan_b = compile_surface_plan(doc_b, Viewport(640, 1200))
+        texts_a = [c["text"] for c in plan_a.commands if c["kind"] == "text_run"]
+        texts_b = [c["text"] for c in plan_b.commands if c["kind"] == "text_run"]
+        orig_shown = rp.shown_address(doc_a["widgets"][0]["rows"][0]["provenance"],
+                                      schemes=("https",), plain_path=True)
+        self.assertTrue(any("provenance:" in t and orig_shown in t for t in texts_a))
+        self.assertTrue(any("provenance:" in t and "other.example/route-alt" in t for t in texts_b))
+        self.assertNotEqual(plan_a.plan_digest, plan_b.plan_digest)
+        patch = diff_render_plans(plan_a, plan_b)
+        self.assertNotEqual(patch.reason, "none")
+        self.assertTrue(patch.regions)
 
     def test_compile_all_five_live_archetypes_both_targets(self):
         head, head_sha = ir.FROZEN_TOOL_HEAD, ir.TOOL_HEAD_SHA256

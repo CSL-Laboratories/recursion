@@ -357,6 +357,8 @@ def _layout_table(card, w):
         for j, cell in enumerate(row["cells"]):
             card.run(_reading(cell), x=m.pad + j * col_w, width=max(0, col_w - m.inset))
         card.y += m.line
+        shown = shown_address(row["provenance"], schemes=("https",), plain_path=True)
+        card.line(f"row {row['id']} provenance: {shown}")
 
 
 def _layout_chart(card, w):
@@ -368,6 +370,9 @@ def _layout_chart(card, w):
     values = [p["value"] for p in w["points"] if p["value"] is not None]
     top = max((Fraction(v) for v in values), default=Fraction(0))
     lo = min((Fraction(v) for v in values), default=Fraction(0))
+    if w["baseline_zero"]:
+        top = max(top, Fraction(0))
+        lo = min(lo, Fraction(0))
     first = card.y
     bars = []
     for p in w["points"]:

@@ -232,9 +232,25 @@ class ScheduledRunsScriptTests(unittest.TestCase):
         self.assertEqual(calls, 2)
 
     def test_wait_expires_returns_unavailable(self) -> None:
+        # On the stand-in clock the count is exact: tries at 100 and 101, then the
+        # pause reaches the deadline at 102 and the last answer is returned.
         responses = ['1|{"code": "control_api_unavailable", "delivered": false}']
-        proc, calls, _ = self._run_routine(responses, wait="2", pause="1")
-        self.assertEqual(proc.returncode, 1)
+        proc, calls, _ = self._run_routine(responses, wait="2", pause="1", fake_clock=True)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(calls, 2)
+        self.assertEqual(json.loads(proc.stdout)["code"], "control_api_unavailable")
+        self.assertEqual((self.tmp / "clock").read_text(encoding="utf-8").strip(), "102")
+
+    def test_wait_expires_on_the_real_clock(self) -> None:
+        # The wait is counted in whole seconds of `date +%s`, so the deadline can fall up
+        # to one second sooner than ROUTINE_WAIT after the first try (the doc says so).
+        # With a four second wait and a one second pause a second try begins whenever
+        # the first try and its pause end within three seconds, so a slow, busy runner
+        # still makes two tries; no try begins at or after the deadline, so a pause of
+        # at least one second between tries allows at most four.
+        responses = ['1|{"code": "control_api_unavailable", "delivered": false}']
+        proc, calls, _ = self._run_routine(responses, wait="4", pause="1")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertGreaterEqual(calls, 2)
         self.assertLessEqual(calls, 4)
         self.assertEqual(json.loads(proc.stdout)["code"], "control_api_unavailable")

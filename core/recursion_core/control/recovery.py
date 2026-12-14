@@ -2894,6 +2894,57 @@ CATALOGUE = {
             "say:Report the code and its detail together with the doctor output.",
         ),
     ),
+    "verdict_unknown": (
+        _O,
+        "A clean-room Day-1 check recorded a verdict other than PASS, FAIL, NOT_RUN or NOT_APPLICABLE, so the "
+        "harness recorded it as a FAIL.",
+        (
+            "say:Find the check id in evidence.md in the --out folder, then read the runs before its check line in "
+            "steps.jsonl.",
+            "say:Report the check id and its code with steps.jsonl; this is a bug in the clean-room harness.",
+        ),
+    ),
+    "not_applicable_unlisted": (
+        _O,
+        "A clean-room Day-1 check said NOT_APPLICABLE where PLATFORM_CAPS lists no such code for this platform, so "
+        "it was recorded as a FAIL.",
+        (
+            "say:Find the check id in evidence.md in the --out folder, then read the runs before its check line in "
+            "steps.jsonl.",
+            "say:A check may skip only where PLATFORM_CAPS in daemon/evidence_cleanroom_day1.py lists its id, "
+            "platform and code; report the check id and platform with steps.jsonl.",
+        ),
+    ),
+    "code_not_a_snake_word": (
+        _O,
+        "A clean-room Day-1 check recorded a code that is not lower-case letters, digits and underscores (64 at "
+        "most), so it was recorded as a FAIL.",
+        (
+            "say:Find the check id in evidence.md in the --out folder, then read the runs before its check line in "
+            "steps.jsonl.",
+            "say:Report the check id with steps.jsonl; this is a bug in the clean-room harness.",
+        ),
+    ),
+    "unparsed": (
+        _O,
+        "A clean-room Day-1 socket call printed no JSON object, so the harness had no answer to read; rc is the "
+        "exit status of that call.",
+        (
+            "say:Read the socket call's run in steps.jsonl in the --out folder (its exit and output tail), then "
+            "daemon.log beside it.",
+            "say:Report the method it called and that run with steps.jsonl and daemon.log.",
+        ),
+    ),
+    "receipt_refused": (
+        _O,
+        "The clean-room Day-1 receipt does not fit its schema (day1_cleanroom_receipt.v1), so receipt.json was not "
+        "written and the run is red.",
+        (
+            "say:Read steps.jsonl in the --out folder; it is written before the receipt is checked.",
+            "say:Report the code with steps.jsonl and the commit the harness ran from; the harness and its schema "
+            "disagree, which is a bug.",
+        ),
+    ),
     "code_unknown": (
         _C,
         "explain does not know that code.",
@@ -2952,13 +3003,6 @@ INDIRECT = {
 # Codes an open pull request adds; their rows stand before the code does.
 PENDING = {
     "GIL_REENABLED_FAULT": "W4c-1 daemon/runtime_policy.py",
-    "page_size_unexpected": "#726 events/db.py",
-    "read_in_transaction": "#726 events/db.py",
-    "reader_not_read_only": "#726 events/db.py",
-    "ready_group_failed": "#726 events/db.py",
-    "ready_group_interrupted": "#726 events/db.py",
-    "ready_outcome_unknown": "#726 events/db.py",
-    "recursive_triggers_not_set": "#726 events/db.py",
     "store_sqlite_wal_bug": "#718 events/db.py",
     "generation_exists": "#636 plugin_security/install.py",
     "generation_missing": "#636 plugin_security/install.py",

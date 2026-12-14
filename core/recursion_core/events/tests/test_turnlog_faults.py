@@ -518,6 +518,72 @@ class TurnLogFaultTests(unittest.TestCase):
         self.assertEqual(os.listdir(tmp.name), [])
         self.assertEqual(T.open_handles(), 0)
 
+    def test_commit_and_gc_refuse_when_reader_trips_latch_before_commit(self) -> None:
+        log, _tmp = S.open_log(self, k=4)
+        log.append_turn(S.turn('turn-b1', doc=DOC))
+        S.write_raw(log.path, 'DELETE FROM blobs')
+        entered, release = threading.Event(), threading.Event()
+        real_before = log._before_commit
+
+        def pause_once():
+            entered.set()
+            release.wait(BOUND_S)
+            real_before()
+
+        log._before_commit = pause_once
+        ticket = T.EffectTicket()
+        holder = []
+        worker = threading.Thread(target=lambda: holder.append(
+            S.outcome(lambda: log.append_turn(S.turn('turn-eff', 'effect', op=1), ticket=ticket))))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(BOUND_S))
+            self.assertEqual(S.outcome(log.resume), ('refused', 'tail_blob_missing'))
+            release.set()
+            worker.join(BOUND_S)
+        finally:
+            release.set()
+            worker.join(BOUND_S)
+        self.assertEqual(holder, [('refused', 'fault_latched:reader:tail_blob_missing')])
+        self.assertIsNone(ticket.seq)
+        self.assertEqual(S.count(log.path, 'SELECT count(*) FROM turns'), 1)
+        log.close()
+        # Same race during gc() before COMMIT.
+        log2, _tmp2 = S.open_log(self, k=1)
+        log2.append_turn(S.turn('turn-g1', doc=DOC))
+        log2.append_turn(S.turn('turn-g2', out='small'))
+        entered2, release2 = threading.Event(), threading.Event()
+        real_before2 = log2._before_commit
+
+        def pause_gc():
+            entered2.set()
+            release2.wait(BOUND_S)
+            real_before2()
+
+        log2._before_commit = pause_gc
+        holder2 = []
+        worker2 = threading.Thread(target=lambda: holder2.append(S.outcome(lambda: log2.gc(retain=1))))
+        worker2.start()
+        try:
+            self.assertTrue(entered2.wait(BOUND_S))
+            log2._trip('reader:injected_fault')
+            release2.set()
+            worker2.join(BOUND_S)
+        finally:
+            release2.set()
+            worker2.join(BOUND_S)
+        self.assertEqual(holder2, [('refused', 'fault_latched:reader:injected_fault')])
+        self.assertEqual(S.count(log2.path, 'SELECT count(*) FROM snapshot'), 2)
+
+    def test_malformed_snapshot_refs_json_latches_store(self) -> None:
+        log, _tmp = S.open_log(self, k=1)
+        log.append_turn(S.turn('turn-s1', doc=DOC))
+        S.write_raw(log.path, "UPDATE snapshot SET blob_digests = '[' WHERE seq = 1")
+        self.assertEqual(S.outcome(log.resume), ('refused', 'snapshot_refs_corrupt'))
+        self.assertEqual(log.fault, 'reader:snapshot_refs_corrupt')
+        self.assertEqual(S.outcome(lambda: log.append_turn(S.turn('turn-s2', 'effect', op=1))),
+                         ('refused', 'fault_latched:reader:snapshot_refs_corrupt'))
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':

@@ -686,14 +686,19 @@ class TurnLog:
                 accepted.append(request)
                 tickets.extend((ticket, seq) for ticket, seq in zip(request.tickets, seqs) if ticket is not None)
             self._before_commit()
-            conn.execute('COMMIT')    # the group is durable from here on
+            with self._cond:
+                self._check_latch()
+                conn.execute('COMMIT')    # the group is durable from here on
         except BaseException as exc:
             self._rollback()
             self._trip('commit_failed' if not _fatal(exc) else 'store_fault')
             for request in accepted:
                 request.result = None
-            refusal = TurnLogRefusal('commit_failed')
-            refusal.__cause__ = exc
+            if isinstance(exc, TurnLogRefusal) and exc.reason.startswith('fault_latched:'):
+                refusal = exc
+            else:
+                refusal = TurnLogRefusal('commit_failed')
+                refusal.__cause__ = exc
             for request in group:
                 if request.error is None:
                     request.error = refusal
@@ -839,6 +844,18 @@ class TurnLog:
         _check_state(obj['state'])
         return obj
 
+    @staticmethod
+    def _parse_snapshot_refs(digests_text) -> list:
+        if not isinstance(digests_text, str):
+            raise TurnLogRefusal('snapshot_refs_corrupt')
+        try:
+            digests = json.loads(digests_text)
+        except (ValueError, TypeError):
+            raise TurnLogRefusal('snapshot_refs_corrupt') from None
+        if not isinstance(digests, list) or not all(isinstance(d, str) for d in digests):
+            raise TurnLogRefusal('snapshot_refs_corrupt')
+        return digests
+
     def _load(self, conn, counter: _Counter, *, materialize: bool) -> tuple:
         """(seq, digest, stored state, loaded blobs): the latest snapshot, its blobs (when materializing) and the
         turns after it, every link of that tail checked."""
@@ -851,7 +868,7 @@ class TurnLog:
             head = self._rows(conn, counter, 'SELECT digest FROM turns WHERE seq = ?', (snap_seq,))
             if not head or bytes(head[0][0]).hex() != obj['head']:
                 raise TurnLogRefusal('snapshot_head_mismatch')
-            digests = json.loads(digests_text)
+            digests = self._parse_snapshot_refs(digests_text)
             if digests != _state_refs(obj['state']):
                 raise TurnLogRefusal('snapshot_refs_mismatch')
             if materialize:
@@ -951,10 +968,12 @@ class TurnLog:
                 self._checked(row_seq, turn_id, frame, digest, prev, seq + 1)
                 seq, prev = row_seq, bytes(digest)
                 digests[seq] = prev
-            for snap_seq, raw_state, _refs in conn.execute('SELECT seq, state, blob_digests FROM snapshot'):
+            for snap_seq, raw_state, refs_text in conn.execute('SELECT seq, state, blob_digests FROM snapshot'):
                 obj = self._decode_snapshot(raw_state)
                 if snap_seq not in digests or digests[snap_seq].hex() != obj['head']:
                     raise TurnLogRefusal('snapshot_head_mismatch')
+                if self._parse_snapshot_refs(refs_text) != _state_refs(obj['state']):
+                    raise TurnLogRefusal('snapshot_refs_mismatch')
             return seq
         return self._reading(work)
 
@@ -994,7 +1013,7 @@ class TurnLog:
             horizon = kept[-1][0] if kept else 0
             reachable = set()
             for _seq, digests_text in kept:
-                reachable.update(json.loads(digests_text))
+                reachable.update(self._parse_snapshot_refs(digests_text))
             prev = self._prev_digest(conn, horizon + 1)
             expected = horizon + 1
             for row_seq, turn_id, frame, digest in conn.execute(
@@ -1014,13 +1033,18 @@ class TurnLog:
                          'ON CONFLICT (key) DO UPDATE SET value = excluded.value', (str(horizon),))
             kept_blobs = conn.execute('SELECT count(*) FROM blobs').fetchone()[0]
             self._before_commit()
-            conn.execute('COMMIT')
+            with self._cond:
+                self._check_latch()
+                conn.execute('COMMIT')
         except BaseException as exc:
             self._rollback()
             self._trip('gc_failed' if not _fatal(exc) else 'store_fault')
             self._set_level_quietly(conn, self._default_level)
-            refusal = TurnLogRefusal('gc_failed')
-            refusal.__cause__ = exc
+            if isinstance(exc, TurnLogRefusal) and exc.reason.startswith('fault_latched:'):
+                refusal = exc
+            else:
+                refusal = TurnLogRefusal('gc_failed')
+                refusal.__cause__ = exc
             self._fail_group([request], refusal)
             if not isinstance(exc, Exception):
                 raise

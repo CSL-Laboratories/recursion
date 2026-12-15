@@ -291,13 +291,15 @@ def run_mutant(mutant, workdir: Path, show=False) -> tuple:
     copy = workdir / ident / "vfs"
     shutil.copytree(VFS, copy, ignore=shutil.ignore_patterns("__pycache__"))
     target = copy / rel
-    text = target.read_bytes().decode("ascii")
+    raw_bytes = target.read_bytes()
+    crlf = b"\r\n" in raw_bytes
+    text = raw_bytes.decode("ascii").replace("\r\n", "\n")
     for old, new, count in cuts:
         if text.count(old) != count:
             raise SystemExit("%s: the cut text occurs %d times in %s, not %d (a stale cut)"
                              % (ident, text.count(old), rel, count))
         text = text.replace(old, new)
-    target.write_bytes(text.encode("ascii"))
+    target.write_bytes((text.replace("\n", "\r\n") if crlf else text).encode("ascii"))
     wanted = [TESTS[name] for name in tests]
     flags = ["-B", "-W", "error::ResourceWarning"]
     if sys._xoptions.get("gil") == "0":

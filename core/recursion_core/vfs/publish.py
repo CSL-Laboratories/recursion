@@ -467,7 +467,8 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 os.chmod(entry, mode, dir_fd=stage_fd)
                 if _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_EXCHANGE):
                     used["exchange"] = True
-                    undo.append(("exchanged", parts, parent_id, leaf, entry))
+                    undo.append(("exchanged", parts, parent_id, leaf,
+                                 (entry, staged_ids[change.name], change.new_sha256)))
                     verify_displaced(entry, change)
                 else:
                     backup = "b%d" % index
@@ -475,7 +476,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                     undo.append(("displaced", parts, parent_id, leaf, (backup, mode)))
                     verify_displaced(backup, change)
                     os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                    undo.append(("added", parts, parent_id, leaf, staged_ids[change.name]))
+                    undo.append(("added", parts, parent_id, leaf, (staged_ids[change.name], change.new_sha256)))
                     os.unlink(entry, dir_fd=stage_fd)
                     used["replace"] = True
             elif change.action == "add":
@@ -483,7 +484,7 @@ def _publish_by_fd(plan: PublishPlan, nonce: str) -> str:
                 renamed = _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_NOREPLACE)
                 if not renamed:
                     os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
-                undo.append(("added", parts, parent_id, leaf, staged_ids[change.name]))
+                undo.append(("added", parts, parent_id, leaf, (staged_ids[change.name], change.new_sha256)))
                 if not renamed:
                     os.unlink(entry, dir_fd=stage_fd)
             else:
@@ -548,8 +549,20 @@ def _open_undo_parent(root_fd: int, parts: tuple, expected_id: tuple, dir_flags:
         raise
 
 
+def _matches_landed(dir_fd: int, name: str, landed_id: tuple, expected_sha: str, read_flags: int) -> bool:
+    fd = os.open(name, read_flags, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and (info.st_dev, info.st_ino) == landed_id
+                and _sha_of_fd(fd) == expected_sha)
+    finally:
+        os.close(fd)
+
+
 def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: dict) -> list:
     exchange = _rename2_fn()
+    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     failed = []
     for kind, parts, parent_id, leaf, extra in reversed(undo):
         parent = None
@@ -563,16 +576,21 @@ def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: 
                 parent = _open_undo_parent(root_fd, parts, parent_id, dir_flags)
                 owned = True
             if kind == "exchanged":
-                if not _rename2(exchange, stage_fd, extra, parent, leaf, RENAME_EXCHANGE):
+                entry, landed_id, expected_sha = extra
+                if not _matches_landed(parent, leaf, landed_id, expected_sha, read_flags):
+                    raise OSError(errno.EEXIST, "concurrent replacement")
+                if not _rename2(exchange, stage_fd, entry, parent, leaf, RENAME_EXCHANGE):
                     raise OSError(errno.ENOSYS, "exchange")
+                if not _matches_landed(stage_fd, entry, landed_id, expected_sha, read_flags):
+                    raise OSError(errno.EEXIST, "concurrent replacement")
             elif kind == "displaced":
                 entry, mode = extra
                 os.chmod(entry, mode, dir_fd=stage_fd)
                 os.link(entry, leaf, src_dir_fd=stage_fd, dst_dir_fd=parent, follow_symlinks=False)
                 os.unlink(entry, dir_fd=stage_fd)
             elif kind == "added":
-                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != extra:
+                landed_id, expected_sha = extra
+                if not _matches_landed(parent, leaf, landed_id, expected_sha, read_flags):
                     raise OSError(errno.EEXIST, "concurrent replacement")
                 os.unlink(leaf, dir_fd=parent)
             elif kind == "deleted":

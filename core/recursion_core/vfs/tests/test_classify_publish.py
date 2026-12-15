@@ -30,7 +30,8 @@ class ClassifyTests(unittest.TestCase):
     def test_classify_80_plans(self):
         with open(PLANS, "rb") as handle:
             raw = handle.read()
-        self.assertEqual((raw.count(b"\r"), raw.count(b"\t")), (0, 0))
+        normalized = raw.replace(b"\r\n", b"\n") if os.name == "nt" else raw
+        self.assertEqual((normalized.count(b"\r"), normalized.count(b"\t")), (0, 0))
         self.assertTrue(raw.isascii())
         rows = self.rows()
         self.assertEqual(len(rows), 80)

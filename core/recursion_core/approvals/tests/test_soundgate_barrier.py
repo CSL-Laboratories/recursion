@@ -379,12 +379,15 @@ class ConcurrencyTests(_Base):
         flowing.set()
         stop_returned = threading.Event()
         saw_allow = threading.Event()
-        saw_timeout = threading.Event()
+        sink_stalled = threading.Event()
+        saw_stalled_timeout = threading.Event()
         delivered: list = []
         lock = threading.Lock()
         holder: list = []
 
         def sink(record):
+            if not flowing.is_set():
+                sink_stalled.set()
             flowing.wait(60)
             holder[0].snapshot()
             with lock:
@@ -406,8 +409,8 @@ class ConcurrencyTests(_Base):
                 decision = barrier.evaluate(effects[(index + n) % len(effects)], approved=n % 3 == 0)
                 if decision.verdict is V.ALLOW:
                     saw_allow.set()
-                elif decision.reason is R.AUDIT_TIMEOUT:
-                    saw_timeout.set()
+                elif decision.reason is R.AUDIT_TIMEOUT and sink_stalled.is_set():
+                    saw_stalled_timeout.set()
                 results[index].append((late, decision))
                 after += late
                 n += 1
@@ -416,10 +419,13 @@ class ConcurrencyTests(_Base):
         for thread in threads:
             thread.start()
         start.wait()
-        saw_allow.wait(max(0.0, deadline - time.monotonic()))
-        time.sleep(0.05)
+        self.assertTrue(saw_allow.wait(max(0.0, deadline - time.monotonic())), "no caller allowed before stall")
         flowing.clear()
-        saw_timeout.wait(max(0.0, deadline - time.monotonic()))
+        self.assertTrue(sink_stalled.wait(max(0.0, deadline - time.monotonic())), "sink never entered stalled wait")
+        self.assertTrue(
+            saw_stalled_timeout.wait(max(0.0, deadline - time.monotonic())),
+            "no caller timed out while sink was stalled",
+        )
         began = time.perf_counter()
         stop = barrier.request_emergency_stop()
         took = time.perf_counter() - began

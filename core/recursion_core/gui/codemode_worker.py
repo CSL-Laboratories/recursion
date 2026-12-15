@@ -1,0 +1,340 @@
+"""A supervised warm worker process that runs code-mode cells away from the host.
+
+``CodeModeWorker`` starts one child Python (``-I -B``, so no user site, no environment knobs and no
+bytecode writes) with an environment from ``child_env.build_child_env``: on Windows that keeps
+``SYSTEMROOT``, ``COMSPEC``, ``TEMP`` and ``TMP`` and drops every other parent name; elsewhere it is
+the POSIX allowlist with a private temp root. Parent and child speak length-prefixed JSON frames
+(4-byte big-endian length, then canonical ASCII JSON) over the child's stdin and stdout; every frame
+is bounded on both sides. The child stays warm between cells.
+
+The parent owns the deadline. A cell that has not answered within ``deadline_s`` gets its child
+killed and reaped, the reader thread joined and the pipes closed; the reply is ``DEADLINE_EXCEEDED``
+with no payload, no widget and no partial receipt from the child. The next run starts a new child.
+The child refuses every socket event through an audit hook. Host tool handlers stay in the parent:
+a cell in the worker has no tools.
+
+Standard library only. Use it as a context manager, or call ``close``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from ..child_env import build_child_env
+from ..plugin_host.polyglot_abi import HostGrant
+from .codemode import (SPANS, SCHEMA, RECEIPT_KEYS, PAYLOAD_CAP, MAX_WIDGET_BYTES,
+                       CellBudget, CellOutcome, SpanStore, canonical_json, check_grant,
+                       _Refusal, refused_outcome, run_cell)
+
+__all__ = ["CodeModeWorker", "MAX_REQUEST_BYTES", "MAX_RESPONSE_BYTES"]
+
+_LEN = struct.Struct(">I")
+MAX_REQUEST_BYTES = 16 << 20
+MAX_RESPONSE_BYTES = 64 << 20
+_CHILD_SLACK_S = 1.0
+_START_TIMEOUT_S = 30.0
+# Parent names the child may need; build_child_env applies its own policy on top.
+_WANTED = ("SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "TMPDIR", "WINDIR", "PATHEXT", "LANG", "LC_ALL", "TZ")
+_BOOT = ("import sys; sys.path.insert(0, sys.argv[1]); "
+         "from recursion_core.gui.codemode_worker import _serve; _serve()")
+_CORE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _write(stream, value, limit=MAX_RESPONSE_BYTES) -> None:
+    data = canonical_json(value)
+    if len(data) > limit:
+        raise ValueError("frame over its bound")
+    stream.write(_LEN.pack(len(data)) + data)
+    stream.flush()
+
+
+def _read(stream, limit):
+    head = stream.read(_LEN.size)
+    if len(head) != _LEN.size:
+        return None
+    (size,) = _LEN.unpack(head)
+    if size > limit:
+        raise ValueError("frame over its bound")
+    data = stream.read(size)
+    if len(data) != size:
+        return None
+    return json.loads(data.decode("ascii"))
+
+
+def _outcome_frame(outcome, held):
+    return {"op": "outcome", "payload": outcome.payload.decode("ascii"),
+            "payload_sha256": outcome.payload_sha256, "receipt": outcome.receipt,
+            "widget": outcome.widget, "refused": outcome.refused, "spans": held}
+
+
+def _write_outcome(stream, outcome, held, limit=MAX_RESPONSE_BYTES):
+    # Raw result limits and JSON wire limits differ: escaping can double a span.
+    # Keep the full result budget, but refuse deterministically if its frame cannot fit.
+    frame = _outcome_frame(outcome, held)
+    if len(canonical_json(frame)) > limit:
+        frame = _outcome_frame(refused_outcome("RESPONSE_BYTES"), [])
+    _write(stream, frame, limit)
+
+
+def _validated_outcome(reply):
+    """Validate the whole wire schema before exposing any child data or storing spans."""
+    def require(ok):
+        if not ok:
+            raise ValueError("invalid outcome frame")
+
+    def digest(value):
+        return (type(value) is str and len(value) == 64 and
+                all(c in "0123456789abcdef" for c in value))
+
+    def natural(value):
+        return type(value) is int and value >= 0
+
+    require(type(reply) is dict and set(reply) == {
+        "op", "payload", "payload_sha256", "receipt", "widget", "refused", "spans"})
+    require(reply["op"] == "outcome")
+    require(type(reply["payload"]) is str and reply["payload"].isascii())
+    payload = reply["payload"].encode("ascii")
+    require(len(payload) <= PAYLOAD_CAP and digest(reply["payload_sha256"]))
+    require(hashlib.sha256(payload).hexdigest() == reply["payload_sha256"])
+    refused, widget, receipt = reply["refused"], reply["widget"], reply["receipt"]
+    require(refused is None or (type(refused) is str and bool(refused)))
+    require(widget is None or type(widget) is dict)
+    if widget is not None:
+        require(len(canonical_json(widget)) <= MAX_WIDGET_BYTES)
+    require(type(receipt) is dict and set(receipt) == set(RECEIPT_KEYS))
+    require(receipt["schema"] == SCHEMA and type(receipt["day"]) is str)
+    require(receipt["input_sha256"] is None or digest(receipt["input_sha256"]))
+    for key in ("steps", "tool_bytes", "context_bytes"):
+        require(natural(receipt[key]))
+    require(receipt["context_bytes"] == len(payload))
+    require(receipt["context_sha256"] == reply["payload_sha256"])
+    require(type(receipt["refusal_codes"]) is list and
+            receipt["refusal_codes"] == ([] if refused is None else [refused]))
+    require(refused is None or (payload == b"" and widget is None))
+    require(type(receipt["calls"]) is list)
+    for call in receipt["calls"]:
+        require(type(call) is dict and set(call) == {
+            "tool", "args_sha256", "output_sha256", "output_bytes"})
+        require(type(call["tool"]) is str and digest(call["args_sha256"]) and
+                digest(call["output_sha256"]) and natural(call["output_bytes"]))
+    require(type(receipt["elision_spans"]) is list and len(receipt["elision_spans"]) <= 1)
+    require(type(reply["spans"]) is list and len(reply["spans"]) == len(receipt["elision_spans"]))
+    held = []
+    for span, pair in zip(receipt["elision_spans"], reply["spans"]):
+        require(type(span) is dict and set(span) == {"start", "end", "sha256"})
+        require(natural(span["start"]) and span["start"] == 0 and natural(span["end"]) and
+                digest(span["sha256"]))
+        require(type(pair) is list and len(pair) == 2)
+        require(pair[0] == span["sha256"] and type(pair[1]) is str and pair[1].isascii())
+        raw = pair[1].encode("ascii")
+        require(len(raw) == span["end"] and hashlib.sha256(raw).hexdigest() == pair[0])
+        held.append((pair[0], raw))
+    require(refused is None or not held)
+    return CellOutcome(payload, reply["payload_sha256"], receipt, widget, refused), held
+
+
+class CodeModeWorker:
+    """One warm child at a time; ``run`` is serialized, ``close`` reaps everything it started."""
+
+    def __init__(self, *, python: str | None = None, spans: SpanStore | None = None):
+        self._python = sys.executable if python is None else python
+        self._spans = SPANS if spans is None else spans
+        self._lock = threading.Lock()
+        self._proc = None
+        self._reader = None
+        self._frames = None
+        self._home = None
+        self.kills = 0
+        self.starts = 0
+        self.last_returncode = None
+        self.env_names = ()
+
+    # -- lifecycle --------------------------------------------------------------------------
+
+    def __enter__(self):
+        with self._lock:
+            self._ensure()
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    @property
+    def pid(self):
+        proc = self._proc
+        return None if proc is None else proc.pid
+
+    def _ensure(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            return
+        if self._proc is not None:
+            self._reap(kill=True)
+        self._home = tempfile.mkdtemp(prefix="csl-codemode-")
+        parent = {k: v for k, v in os.environ.items() if k.upper() in _WANTED}
+        env = build_child_env("codex", home=self._home, auth_mode="subscription", parent=parent).to_dict()
+        self.env_names = tuple(sorted(env))
+        argv = [self._python, "-I", "-B"]
+        if getattr(sys.flags, "gil", None) == 0:
+            argv += ["-X", "gil=0"]
+        argv += ["-c", _BOOT, _CORE]
+        self._proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, env=env, cwd=self._home)
+        self.starts += 1
+        self._frames = queue.Queue()
+        self._reader = threading.Thread(target=self._pump, args=(self._proc.stdout, self._frames),
+                                        name="codemode-worker-reader", daemon=True)
+        self._reader.start()
+        hello = self._next(_START_TIMEOUT_S)
+        if type(hello) is not dict or hello.get("op") != "ready":
+            self._reap(kill=True)
+            raise RuntimeError("the code-mode worker did not start")
+
+    @staticmethod
+    def _pump(stream, frames) -> None:
+        try:
+            while True:
+                frame = _read(stream, MAX_RESPONSE_BYTES)
+                frames.put(frame)
+                if frame is None:
+                    return
+        except (OSError, ValueError):
+            frames.put(None)
+
+    def _next(self, timeout):
+        try:
+            return self._frames.get(timeout=max(timeout, 0.0))
+        except queue.Empty:
+            return TimeoutError
+
+    def _reap(self, *, kill: bool) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            if kill and proc.poll() is None:
+                proc.kill()
+                self.kills += 1
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            self.last_returncode = proc.returncode
+        if self._reader is not None:
+            self._reader.join(timeout=10)
+            self._reader = None
+        if proc is not None:
+            proc.stdout.close()
+        self._frames = None
+        if self._home is not None:
+            shutil.rmtree(self._home, ignore_errors=True)
+            self._home = None
+
+    def close(self) -> None:
+        with self._lock:
+            proc = self._proc
+            if proc is not None and proc.poll() is None:
+                try:
+                    _write(proc.stdin, {"op": "exit"})
+                except (OSError, ValueError):
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._reap(kill=True)
+
+    # -- one cell ---------------------------------------------------------------------------
+
+    def run(self, source: str, inputs: dict, *, grant: HostGrant, budget: CellBudget | None = None,
+            day: str | None = None) -> CellOutcome:
+        budget = CellBudget() if budget is None else budget
+        if type(budget) is not CellBudget or type(grant) is not HostGrant:
+            raise TypeError("run takes a CellBudget and a HostGrant")
+        code = check_grant(grant)
+        if code is not None:
+            return refused_outcome(code, day=day)
+        child_budget = {name: getattr(budget, name) for name in CellBudget.__slots__}
+        # The child's own deadline is only a backstop; the parent's clock below decides.
+        child_budget["deadline_s"] = min(budget.deadline_s + _CHILD_SLACK_S, 3600)
+        request = {"op": "run", "source": source, "inputs": inputs, "day": day, "budget": child_budget,
+                   "grant": sorted(grant.capabilities)}
+        try:
+            data = canonical_json(request, "INPUT_INVALID")
+        except Exception:
+            return refused_outcome("INPUT_INVALID", day=day)
+        if len(data) > MAX_REQUEST_BYTES:
+            return refused_outcome("INPUT_INVALID", day=day)
+        with self._lock:
+            self._ensure()
+            started = time.monotonic()
+            try:
+                self._proc.stdin.write(_LEN.pack(len(data)) + data)
+                self._proc.stdin.flush()
+            except OSError:
+                self._reap(kill=True)
+                return refused_outcome("WORKER_LOST", day=day)
+            reply = self._next(budget.deadline_s - (time.monotonic() - started))
+            if reply is TimeoutError:
+                self._reap(kill=True)
+                return refused_outcome("DEADLINE_EXCEEDED", day=day)
+            try:
+                outcome, held = _validated_outcome(reply)
+            except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, _Refusal):
+                self._reap(kill=True)
+                return refused_outcome("WORKER_LOST", day=day)
+            if time.monotonic() - started > budget.deadline_s:
+                return refused_outcome("DEADLINE_EXCEEDED", day=day)
+            for digest, raw in held:
+                if time.monotonic() - started > budget.deadline_s:
+                    return refused_outcome("DEADLINE_EXCEEDED", day=day)
+                if not self._spans.put(digest, raw):
+                    return refused_outcome("RESULT_BYTES", day=outcome.receipt.get("day", day))
+            if time.monotonic() - started > budget.deadline_s:
+                return refused_outcome("DEADLINE_EXCEEDED", day=day)
+            return outcome
+
+
+# ---------------------------------------------------------------------------------------------
+# The child side.
+
+def _deny_network(event, args) -> None:
+    if event.startswith("socket.") or event in ("urllib.Request", "http.client.connect"):
+        raise RuntimeError("the code-mode worker opens no sockets")
+
+
+def _serve() -> None:
+    sys.addaudithook(_deny_network)
+    stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+    _write(stdout, {"op": "ready", "pid": os.getpid()})
+    spans = SpanStore()
+    while True:
+        try:
+            request = _read(stdin, MAX_REQUEST_BYTES)
+        except ValueError:
+            return
+        if type(request) is not dict or request.get("op") != "run":
+            return
+        budget = CellBudget(**request["budget"])
+        grant = HostGrant(capabilities=frozenset(request["grant"]))
+        outcome = run_cell(request["source"], request["inputs"], grant=grant, tools={}, budget=budget,
+                           spans=spans, day=request["day"])
+        held = []
+        for span in outcome.receipt["elision_spans"]:
+            raw = spans.get(span["sha256"])
+            if raw is not None:
+                held.append([span["sha256"], raw.decode("ascii")])
+        _write_outcome(stdout, outcome, held)

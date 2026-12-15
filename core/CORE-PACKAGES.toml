@@ -112,6 +112,14 @@ placed_by = [
 ]
 
 [[package]]
+name = "_native"
+section = "core"
+what = "Optional native accelerator probe with pure-Python fallback and GIL/free-threaded ABI checks."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-13" },
+]
+
+[[package]]
 name = "subscription_routes"
 section = "core"
 what = "The limits on a route that runs on a subscription login, in the loop the core runs itself."
@@ -285,4 +293,12 @@ what = "Session records and session commands, named by the hooks seam."
 decided_out = true
 placed_by = [
   { kind = "decision", ref = "the owner, 2026-11-24" },
+]
+
+[[package]]
+name = "vfs"
+section = "core"
+what = "Copy-on-write virtual filesystem view, deterministic escalation classifier, and approval-gated write-back."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-13" },
 ]

@@ -375,8 +375,8 @@ class ConcurrencyTests(_Base):
     WALL_SECONDS = 30.0   # a bound on the whole run, so a broken latch fails instead of hanging
 
     def test_sixteen_threads_with_a_stalled_sink_and_a_stop(self) -> None:
-        flowing = threading.Event()
-        flowing.set()
+        stalled = False
+        flowing = threading.Condition()
         stop_returned = threading.Event()
         saw_allow = threading.Event()
         sink_stalled = threading.Event()
@@ -385,10 +385,20 @@ class ConcurrencyTests(_Base):
         lock = threading.Lock()
         holder: list = []
 
+        def release_sink() -> None:
+            nonlocal stalled
+            with flowing:
+                stalled = False
+                flowing.notify_all()
+
+        self.addCleanup(release_sink)
+        self.addCleanup(stop_returned.set)
+
         def sink(record):
-            if not flowing.is_set():
-                sink_stalled.set()
-            flowing.wait(60)
+            with flowing:
+                if stalled:
+                    sink_stalled.set()
+                    flowing.wait_for(lambda: not stalled, timeout=60.0)
             holder[0].snapshot()
             with lock:
                 delivered.append(record)
@@ -420,7 +430,8 @@ class ConcurrencyTests(_Base):
             thread.start()
         start.wait()
         self.assertTrue(saw_allow.wait(max(0.0, deadline - time.monotonic())), "no caller allowed before stall")
-        flowing.clear()
+        with flowing:
+            stalled = True
         self.assertTrue(sink_stalled.wait(max(0.0, deadline - time.monotonic())), "sink never entered stalled wait")
         self.assertTrue(
             saw_stalled_timeout.wait(max(0.0, deadline - time.monotonic())),
@@ -433,7 +444,7 @@ class ConcurrencyTests(_Base):
         for thread in threads:
             thread.join(60)
             self.assertFalse(thread.is_alive(), "a thread is stuck")
-        flowing.set()
+        release_sink()
         barrier.retire(timeout=30)
         self.assertFalse(barrier._worker.is_alive())
 

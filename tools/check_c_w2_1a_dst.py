@@ -227,15 +227,18 @@ def run_child(target: str, core: str):
 
 
 def apply(path: str, original: str, replacement: str) -> bytes:
-    """Replace the one whole line ``original``; return the file's original bytes."""
+    """Replace the one whole line ``original`` (LF or CRLF); return the file's original bytes."""
     with open(path, "rb") as handle:
         data = handle.read()
-    old = ("\n" + original + "\n").encode("ascii")
-    if data.count(old) != 1:
+    lines = data.decode("ascii").split("\n")
+    hits = [index for index, line in enumerate(lines) if line.removesuffix("\r") == original]
+    if len(hits) != 1:
         raise SystemExit("cw21: %s holds %d copies of the mutant line %r, not 1"
-                         % (os.path.basename(path), data.count(old), original))
+                         % (os.path.basename(path), len(hits), original))
+    idx = hits[0]
+    lines[idx] = replacement + ("\r" if lines[idx].endswith("\r") else "")
     with open(path, "wb") as handle:
-        handle.write(data.replace(old, ("\n" + replacement + "\n").encode("ascii")))
+        handle.write("\n".join(lines).encode("ascii"))
     return data
 
 

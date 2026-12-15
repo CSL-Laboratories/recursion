@@ -172,6 +172,19 @@ class DstCampaignTests(unittest.TestCase):
         with mock.patch.object(os.path, "relpath", side_effect=_cross_drive):
             with self.assertRaises(SystemExit):
                 check.run_mutant(name, "__missing_mutant_line__", replacement, check.MODULE)
+        with tempfile.TemporaryDirectory(prefix="cw21-eol-") as scratch:
+            for label, eol in (("lf", b"\n"), ("crlf", b"\r\n")):
+                with self.subTest(eol=label):
+                    sample = os.path.join(scratch, f"sample_{label}.py")
+                    raw = eol.join((b"header", original.encode("ascii"), b"footer")) + eol
+                    with open(sample, "wb") as handle:
+                        handle.write(raw)
+                    saved = check.apply(sample, original, replacement)
+                    self.assertEqual(saved, raw)
+                    with open(sample, "rb") as handle:
+                        mutated = handle.read()
+                    expected = eol.join((b"header", replacement.encode("ascii"), b"footer")) + eol
+                    self.assertEqual(mutated, expected)
 
     def test_dst_reducer_preserves_cap_liveness(self):
         recipe = Recipe(0, ())

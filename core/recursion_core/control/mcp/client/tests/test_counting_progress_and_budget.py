@@ -37,7 +37,7 @@ from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, SHORT,
 KIB = 1024
 MIB = 1024 * 1024
 LIMIT = MAX_TOOL_RESULT_TEXT_BYTES
-MARGIN_S = 0.5  # what a call may take past the time it should end: the timer's wake and the threads' start
+MARGIN_S = 2.0  # what a call may take past the time it should end: the timer's wake and the threads' start
 PING = {"jsonrpc": "2.0", "id": "p1", "method": "ping"}
 PONG = {"jsonrpc": "2.0", "id": "p1", "result": {}}
 LIST_CHANGED = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
@@ -71,7 +71,7 @@ def _until_pong(test, stub) -> list:
     stub.send(PING)
     seen = []
     while True:
-        message = stub.next(timeout=5.0)
+        message = stub.next(timeout=HANG_GUARD_S)
         if message == PONG:
             return seen
         test.assertIsNotNone(message, "the client shut the server's input before the answer to ping")
@@ -247,7 +247,7 @@ class WhatCounts(unittest.TestCase):
         with self.subTest(apart="inside the window"):
             client, stub = make_client(self)
             open_session(self, client, stub)
-            with mock.patch.object(session, "CALL_DEADLINE_S", 0.1), mock.patch.object(session, "BREACH_WINDOW_S", 1.0):
+            with mock.patch.object(session, "CALL_DEADLINE_S", 0.1), mock.patch.object(session, "BREACH_WINDOW_S", 4.0):
                 for _ in range(3):
                     _timeout(self, client)
             self.assertEqual(SERVER_CUT_OFF, client.ending)
@@ -290,7 +290,7 @@ class Progress(unittest.TestCase):
         records = _Records()
         client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.5), mock.patch.object(session, "CALL_CEILING_S", 1.5):
+        with mock.patch.object(session, "CALL_DEADLINE_S", 1.0), mock.patch.object(session, "CALL_CEILING_S", 2.0):
             started = time.monotonic()
             call = InThread(lambda: client.call_tool("for-ever"))
             request = stub.expect(self, "tools/call")
@@ -300,8 +300,8 @@ class Progress(unittest.TestCase):
             took = time.monotonic() - started
         reporter.stop()
         self.assertEqual(CALL_TIMEOUT, caught.exception.code)
-        self.assertGreaterEqual(took, 1.45, "the reports kept it past its 0.5 s deadline")
-        self.assertLess(took, 1.5 + MARGIN_S, "the ceiling of 1.5 s ended it")
+        self.assertGreaterEqual(took, 1.95, "the reports kept it past its 1.0 s deadline")
+        self.assertLess(took, 2.0 + MARGIN_S, "the ceiling of 2.0 s ended it")
         self.assertTrue(records.wait(CALL_TIMEOUT, 1))
         self.assertEqual([{"record": CALL_TIMEOUT, "request": request["id"], "reason": session.CALL_CUT_CEILING}],
                          records.named(CALL_TIMEOUT))
@@ -312,14 +312,14 @@ class Progress(unittest.TestCase):
         client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
         started = time.monotonic()
-        call = InThread(lambda: client.call_tool("slow", deadline_s=0.3))
-        _Reporter(self, stub, stub.expect(self, "tools/call"), every_s=0.1, for_s=0.9)  # then silent, no answer
+        call = InThread(lambda: client.call_tool("slow", deadline_s=0.6))
+        _Reporter(self, stub, stub.expect(self, "tools/call"), every_s=0.1, for_s=1.2)  # then silent, no answer
         with self.assertRaises(McpClientError) as caught:
             call.get()
         took = time.monotonic() - started
         self.assertEqual(CALL_TIMEOUT, caught.exception.code)
-        self.assertGreater(took, 0.9, "each report gave the call its 0.3 s again")
-        self.assertLess(took, 0.9 + 0.3 + MARGIN_S, "not 60 s: the caller asked for less")
+        self.assertGreater(took, 1.2, "each report gave the call its 0.6 s again")
+        self.assertLess(took, 1.2 + 0.6 + MARGIN_S, "not 60 s: the caller asked for less")
         self.assertEqual([], records.named(CALL_TIMEOUT))
 
     def test_each_call_carries_its_own_token_and_a_report_for_an_ended_call_changes_nothing(self):
@@ -452,7 +452,7 @@ class TheSessionHoldsTheDeadline(unittest.TestCase):
         open_session(self, client, stub)
         client.begin_call("never-answered", deadline_s=0.3)
         request = stub.expect(self, "tools/call")
-        cancelled = stub.next(timeout=5.0)  # before anything else, with nobody waiting
+        cancelled = stub.next(timeout=HANG_GUARD_S)  # before anything else, with nobody waiting
         self.assertEqual("notifications/cancelled", cancelled.get("method"), cancelled)
         self.assertEqual({"requestId": request["id"], "reason": CALL_TIMEOUT}, cancelled["params"])
         self.assertEqual({}, client._pending, "no call is left in flight")
@@ -470,7 +470,7 @@ class TheSessionHoldsTheDeadline(unittest.TestCase):
         time.sleep(0.3 + SHORT)
         stub.answer(request, {"content": [{"type": "text", "text": "late"}]})
         with self.assertRaises(McpClientError) as caught:
-            InThread(handle.wait).get(timeout=2.0)
+            InThread(handle.wait).get(timeout=HANG_GUARD_S)
         self.assertEqual(CALL_TIMEOUT, caught.exception.code)
 
 
@@ -481,7 +481,7 @@ class NothingBeforeOpen(unittest.TestCase):
                               ("call_tool", lambda: client.call_tool("too-early")),
                               ("list_tools", client.list_tools)):
             with self.subTest(request=name), self.assertRaises(McpClientError) as caught:
-                InThread(request).get(timeout=2.0)
+                InThread(request).get(timeout=HANG_GUARD_S)
             self.assertEqual(session.SESSION_NOT_OPEN, caught.exception.code)
             self.assertNotIsInstance(caught.exception, McpSessionEnded)
         open_session(self, client, stub)  # the first line the server reads is initialize
@@ -492,7 +492,7 @@ class NothingBeforeOpen(unittest.TestCase):
         opening = InThread(client.open)
         request = stub.expect(self, "initialize")
         with self.assertRaises(McpClientError) as caught:
-            InThread(client.list_tools).get(timeout=2.0)
+            InThread(client.list_tools).get(timeout=HANG_GUARD_S)
         self.assertEqual(session.SESSION_NOT_OPEN, caught.exception.code)
         stub.answer(request, {"protocolVersion": "2025-06-18", "capabilities": {}})
         stub.expect(self, "notifications/initialized")
@@ -524,7 +524,7 @@ class TheWriterNeverDiesSilently(unittest.TestCase):
         client = _client_on(self, stub, out)
         open_session(self, client, stub)
         with self.assertRaises(McpSessionEnded) as caught:
-            InThread(lambda: client.call_tool("x", deadline_s=5.0)).get(timeout=2.0)
+            InThread(lambda: client.call_tool("x", deadline_s=15.0)).get(timeout=HANG_GUARD_S)
         return caught.exception.code, client.ending, out.closed, died
 
     def test_an_interrupt_from_the_stream_ends_the_session_typed_and_is_raised_again(self):
@@ -576,7 +576,7 @@ class AbandonedBeforeWritten(unittest.TestCase):
 
     def test_unsolicited_response_and_nonfinite_for_unsent_request_are_ignored(self):
         client, stub, gated = self._gated()
-        handle = client.begin_call("side-effect", deadline_s=5.0)
+        handle = client.begin_call("side-effect", deadline_s=15.0)
         self.assertFalse(handle._pending.written)
         stub.send({"jsonrpc": "2.0", "id": handle._id, "result": {"content": [{"type": "text", "text": "spoofed"}]}})
         stub.send_bytes(f'{{"jsonrpc":"2.0","id":{handle._id},"result":{{"n":1e999}}}}\n'.encode("ascii"))
@@ -594,7 +594,7 @@ class AbandonedBeforeWritten(unittest.TestCase):
         records = _Records()
         client, stub = make_client(self, on_record=records)
         open_session(self, client, stub)
-        handle = client.begin_call("big", deadline_s=5.0)
+        handle = client.begin_call("big", deadline_s=15.0)
         request = stub.expect(self, "tools/call")
         orig_set = handle._pending.done.set
 

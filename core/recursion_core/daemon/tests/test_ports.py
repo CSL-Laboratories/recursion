@@ -772,6 +772,117 @@ class PortsTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(_AUDIT['events'], [])
 
+    def test_fault_wire_validates_inner_max_frame_before_reordering(self):
+        inner = P.LoopbackQueueWirePort(capacity=8, max_frame=10)
+        faulty = P.FaultInjectingWirePort(inner, seed=7, reorder=1.0)
+        nested = P.FaultInjectingWirePort(faulty, seed=9, reorder=1.0)
+        self.assertEqual(inner.max_frame, 10)
+        self.assertEqual(faulty.max_frame, 10)
+        self.assertEqual(nested.max_frame, 10)
+        with self.assertRaises(P.FrameTooLarge):
+            faulty.send(b'x' * 11)
+        with self.assertRaises(P.FrameTooLarge):
+            nested.send(b'x' * 11)
+        self.assertEqual(faulty.counts['reorder'], 0)
+        self.assertEqual(nested.counts['reorder'], 0)
+        self.assertIsNone(faulty.recv())
+        self.assertTrue(faulty.send(b'first'))
+        self.assertTrue(faulty.send(b'second'))
+        self.assertEqual(faulty.recv(), b'second')
+        self.assertEqual(faulty.recv(), b'first')
+        self.assertIsNone(faulty.recv())
+
+        # Controller pump stays healthy after an oversized request is refused on send.
+        small = P.encode_effect_frame('ok1', 0, {'k': 1})
+        bounded_inner = P.LoopbackQueueWirePort(capacity=8, max_frame=len(small))
+        bounded_wire = P.FaultInjectingWirePort(bounded_inner, seed=11, reorder=1.0)
+        durable = P.InMemoryDurablePort()
+        ran = []
+        sink = P.GuardedEffectSinkPort(durable, lambda eid, payload: ran.append(eid) or eid)
+        ctrl = P.DaemonPortController(P.DaemonPorts(P.SimClockPort(), durable, bounded_wire, sink))
+        ctrl.approve('ok1')
+        with self.assertRaises(P.FrameTooLarge):
+            ctrl.request('big1', {'pad': 'z' * 64})
+        self.assertTrue(ctrl.request('ok1', {'k': 1}))
+        outcomes = ctrl.pump()
+        self.assertEqual([o['status'] for o in outcomes], ['executed'])
+        self.assertEqual(ran, ['ok1'])
+
+        # Even if a custom WirePort omits max_frame and raises FrameTooLarge late, _held is cleared.
+        class OpaqueSmallWire:
+            closed = False
+
+            def __init__(self):
+                self._items = []
+
+            def is_stop_frame(self, frame: bytes) -> bool:
+                return False
+
+            def send(self, frame: bytes) -> bool:
+                if len(frame) > 4:
+                    raise P.FrameTooLarge('too big')
+                self._items.append(frame)
+                return True
+
+            def recv(self) -> bytes | None:
+                return self._items.pop(0) if self._items else None
+
+        opaque = P.FaultInjectingWirePort(OpaqueSmallWire(), seed=13, reorder=1.0)
+        self.assertTrue(opaque.send(b'12345'))
+        with self.assertRaises(P.FrameTooLarge):
+            opaque.recv()
+        self.assertTrue(opaque.send(b'ok'))
+        self.assertEqual(opaque.recv(), b'ok')
+        self.assertIsNone(opaque.recv())
+
+    def test_effect_sink_targeted_approval_lookup_avoids_snapshot_state(self):
+        durable = P.InMemoryDurablePort()
+        pad = 'a' * 1024
+        for idx in range(500):
+            durable.append_intent(f'hist-{idx}', 'noop', {'pad': pad})
+        durable.record_approval('hit', 0, True)
+        durable.record_approval('nope', 0, False)
+
+        # Returned approval dict is isolated from internal store state.
+        copy = durable.get_approval('hit')
+        self.assertEqual(copy, {'seq': 501, 'stop_epoch': 0, 'approved': True})
+        copy['approved'] = False
+        self.assertEqual(durable.get_approval('hit')['approved'], True)
+        self.assertIsNone(durable.get_approval('missing'))
+
+        faulty_durable = P.FaultInjectingDurablePort(durable, seed=17, crash=0.0, enospc=0.0)
+        self.assertEqual(faulty_durable.get_approval('hit'), {'seq': 501, 'stop_epoch': 0, 'approved': True})
+
+        with mock.patch.object(durable, 'snapshot_state', side_effect=AssertionError('snapshot_state must not be called')):
+            sink = P.GuardedEffectSinkPort(durable, lambda eid, payload: {'eid': eid})
+            self.assertEqual(sink.dispatch('missing', 0, {})['reason'], 'unapproved')
+            self.assertEqual(sink.dispatch('nope', 0, {})['reason'], 'denied')
+            self.assertEqual(sink.dispatch('hit', 0, {})['status'], 'executed')
+
+            faulty_sink = P.GuardedEffectSinkPort(faulty_durable, lambda eid, payload: {'eid': eid})
+            self.assertEqual(faulty_sink.dispatch('hit', 0, {})['status'], 'executed')
+
+        # Custom DurablePort without get_approval still falls back cleanly to snapshot_state().
+        class MinimalDurable:
+            def append_intent(self, intent_id: str, kind: str, payload: dict) -> int:
+                return 1
+
+            def record_approval(self, effect_id: str, stop_epoch: int, approved: bool) -> int:
+                return 1
+
+            def durable_seq(self) -> int:
+                return 1
+
+            def snapshot_state(self) -> dict:
+                return {'seq': 1, 'head': P.GENESIS, 'intents': {},
+                        'approvals': {'legacy': {'seq': 1, 'stop_epoch': 0, 'approved': True}}}
+
+            def verify_chain(self) -> int:
+                return 1
+
+        legacy_sink = P.GuardedEffectSinkPort(MinimalDurable(), lambda eid, payload: 'ok')
+        self.assertEqual(legacy_sink.dispatch('legacy', 0, {})['status'], 'executed')
+
 
 if __name__ == '__main__':
     unittest.main()

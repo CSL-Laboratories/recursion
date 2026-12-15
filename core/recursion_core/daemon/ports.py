@@ -367,6 +367,16 @@ class InMemoryDurablePort:
         with self._lock:
             return len(self._records)
 
+    def get_approval(self, effect_id: str) -> dict | None:
+        """Targeted O(1) approval lookup for one ``effect_id``; returns a fresh dict or None."""
+        _name(effect_id, 'effect_id')
+        with self._lock:
+            row = self._approvals.get(effect_id)
+            if row is None:
+                return None
+            seq, epoch, approved = row
+            return {'seq': seq, 'stop_epoch': epoch, 'approved': approved}
+
     def snapshot_state(self) -> dict:
         """A copy of what is recorded; changing it changes nothing here."""
         with self._lock:
@@ -468,6 +478,10 @@ class LoopbackQueueWirePort:
         self._closed = False
 
     @property
+    def max_frame(self) -> int:
+        return self._max_frame
+
+    @property
     def closed(self) -> bool:
         with self._lock:
             return self._closed
@@ -543,6 +557,13 @@ class FaultInjectingWirePort:
         self._events.append([kind, _frame_tag(frame)])
 
     @property
+    def max_frame(self) -> int:
+        inner_bound = getattr(self._inner, 'max_frame', None)
+        if isinstance(inner_bound, int) and not isinstance(inner_bound, bool) and 0 < inner_bound <= MAX_PORT_FRAME_BYTES:
+            return inner_bound
+        return MAX_PORT_FRAME_BYTES
+
+    @property
     def closed(self) -> bool:
         return self._inner.closed
 
@@ -552,8 +573,9 @@ class FaultInjectingWirePort:
     def send(self, frame: bytes) -> bool:
         if not isinstance(frame, bytes):
             raise PortError('a frame must be bytes')
-        if len(frame) > MAX_PORT_FRAME_BYTES:
-            raise FrameTooLarge(f'a frame of {len(frame)} bytes is over MAX_PORT_FRAME_BYTES')
+        bound = self.max_frame
+        if len(frame) > bound:
+            raise FrameTooLarge(f'a frame of {len(frame)} bytes is over the bound of {bound}')
         with self._lock:
             if self._inner.closed:
                 self._held = None
@@ -589,8 +611,13 @@ class FaultInjectingWirePort:
         if self._inner.closed:
             self._held = None
         elif not self._partitioned and self._held is not None:
-            if self._inner.send(self._held):
+            held = self._held
+            try:
+                if self._inner.send(held):
+                    self._held = None
+            except FrameTooLarge:
                 self._held = None
+                raise
 
     def recv(self) -> bytes | None:
         with self._lock:
@@ -658,6 +685,13 @@ class FaultInjectingDurablePort:
 
     def durable_seq(self) -> int:
         return self._inner.durable_seq()
+
+    def get_approval(self, effect_id: str) -> dict | None:
+        _name(effect_id, 'effect_id')
+        lookup = getattr(self._inner, 'get_approval', None)
+        if callable(lookup):
+            return lookup(effect_id)
+        return self._inner.snapshot_state()['approvals'].get(effect_id)
 
     def snapshot_state(self) -> dict:
         return self._inner.snapshot_state()
@@ -745,7 +779,8 @@ class GuardedEffectSinkPort:
             if effect_id in self._executed:
                 return {'status': 'deduped', 'effect_id': effect_id, 'stop_epoch': current,
                         'result': _result_copy(self._executed[effect_id]['result'])}
-            approval = self._durable.snapshot_state()['approvals'].get(effect_id) or {}
+            lookup = getattr(self._durable, 'get_approval', None)
+            approval = (lookup(effect_id) if callable(lookup) else self._durable.snapshot_state()['approvals'].get(effect_id)) or {}
             if not approval or approval.get('approved') is not True:
                 return _refused('unapproved' if not approval else 'denied', effect_id, current)
             if approval.get('stop_epoch') != current:

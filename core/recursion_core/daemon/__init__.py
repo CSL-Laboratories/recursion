@@ -22,7 +22,10 @@ import time
 import urllib.parse
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
+
+if TYPE_CHECKING:
+    from .ports import DaemonPorts
 
 log = logging.getLogger(__name__)
 
@@ -810,13 +813,26 @@ class ServiceManager(Protocol):
 class Daemon:
     def __init__(self, registry: Registry, manager: ServiceManager,
                  boot_id: Callable[[], str | None] = read_boot_id,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, *, ports: DaemonPorts | None = None):
         require_posix()
+        if ports is not None:
+            # PR-W2.1b (ports.py): injected ports carry the clock. With no ports nothing here runs.
+            from .ports import PortError, validate_ports
+            validate_ports(ports)
+            if clock is not time.monotonic:
+                raise PortError('pass a clock or ports, not both: the ports carry the clock')
+            clock = ports.clock.monotonic
         self.registry, self.manager, self.boot_id = registry, manager, boot_id
         self.lock = threading.RLock()
         self.closed = False
         self.clock = clock
+        self._ports = ports
         self._stop_resend = {}  # run_id -> (not before, wait) after a stop request that failed
+
+    @property
+    def ports(self):
+        """The injected ``DaemonPorts``, or None when the daemon runs on its own defaults."""
+        return self._ports
 
     def _open(self):
         if self.closed:

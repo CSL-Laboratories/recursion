@@ -60,6 +60,20 @@ OpenCode's TUI is an HTTP client of its own server. It takes an injected `api` w
 
   The toolkit is this package's own small driver. No dependency is added; prompt_toolkit stays the
   candidate and Ratatui the fallback while O7 `cli-implementation-stack` is open.
+- The 120 Hz frame budget (W1.2, candidate, opt-in). `interactive(..., frame_hz=120)` (and `TuiApp`,
+  `term.main`) turn it on; `frame_hz=0`, the default, paints and polls exactly as before. No settings key
+  or flag sets it yet. These modules are imported only when it is on, and the package exports none of them:
+  - `frame_budget.py`: `FrameScheduler`, one 120 Hz slot (`SLOT_NS_120HZ = 8_333_333` ns) of ops shared by
+    five fixed-priority FIFO lanes (`input_echo`, `stop_approve`, `viewport`, `prefetch`, `housekeeping`);
+    unfinished work goes on at its lane's head; `stop()` retires an epoch for good and forces a full repaint;
+    token updates coalesce into one viewport patch per frame; counters for late, skipped and per-frame ops.
+  - `projection.py`: `RowIndex`, a Fenwick tree over each output line's wrapped height. The output pane reads
+    its visible rows from it: a cold jump in O(log N + W), a warm projection in O(W), never the whole log.
+  - `damage.py`: row-level damage plans (at most 8 merged regions, painted chrome, transcript, pins,
+    overlays) and their cursor-addressed paint, which leaves the cells a full repaint would.
+  - `frame_oracle.py`: the gate over a `ui_e2e_receipt.v1` results file and its `hz120.frames.v1` sidecar:
+    p99 ops within budget, at most 1% of frames over it, at most 5% late or skipped slots. Exit 0 pass, 1 fail
+    or invalid, 2 no frame evidence. `tools/check_c_w1_2_120hz.py` kills twelve one-line mutants of it all.
 
 ## Behaviour
 

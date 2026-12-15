@@ -391,9 +391,6 @@ class ConcurrencyTests(_Base):
                 stalled = False
                 flowing.notify_all()
 
-        self.addCleanup(release_sink)
-        self.addCleanup(stop_returned.set)
-
         def sink(record):
             with flowing:
                 if stalled:
@@ -426,25 +423,31 @@ class ConcurrencyTests(_Base):
                 n += 1
 
         threads = [threading.Thread(target=work, args=(i,)) for i in range(self.THREADS)]
-        for thread in threads:
-            thread.start()
-        start.wait()
-        self.assertTrue(saw_allow.wait(max(0.0, deadline - time.monotonic())), "no caller allowed before stall")
-        with flowing:
-            stalled = True
-        self.assertTrue(sink_stalled.wait(max(0.0, deadline - time.monotonic())), "sink never entered stalled wait")
-        self.assertTrue(
-            saw_stalled_timeout.wait(max(0.0, deadline - time.monotonic())),
-            "no caller timed out while sink was stalled",
-        )
-        began = time.perf_counter()
-        stop = barrier.request_emergency_stop()
-        took = time.perf_counter() - began
-        stop_returned.set()
-        for thread in threads:
-            thread.join(60)
-            self.assertFalse(thread.is_alive(), "a thread is stuck")
-        release_sink()
+        try:
+            for thread in threads:
+                thread.start()
+            start.wait()
+            self.assertTrue(saw_allow.wait(max(0.0, deadline - time.monotonic())), "no caller allowed before stall")
+            with flowing:
+                stalled = True
+            self.assertTrue(sink_stalled.wait(max(0.0, deadline - time.monotonic())), "sink never entered stalled wait")
+            self.assertTrue(
+                saw_stalled_timeout.wait(max(0.0, deadline - time.monotonic())),
+                "no caller timed out while sink was stalled",
+            )
+            began = time.perf_counter()
+            stop = barrier.request_emergency_stop()
+            took = time.perf_counter() - began
+            stop_returned.set()
+            for thread in threads:
+                thread.join(60)
+                self.assertFalse(thread.is_alive(), "a thread is stuck")
+        finally:
+            stop_returned.set()
+            release_sink()
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(60)
         barrier.retire(timeout=30)
         self.assertFalse(barrier._worker.is_alive())
 

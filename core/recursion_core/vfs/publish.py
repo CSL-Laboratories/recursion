@@ -562,7 +562,8 @@ def _matches_landed(dir_fd: int, name: str, landed_id: tuple, expected_sha: str,
 
 def _roll_back(undo, root_fd: int, stage_fd: int, dir_flags: int, held_parents: dict) -> list:
     exchange = _rename2_fn()
-    read_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    read_flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                  | getattr(os, "O_NONBLOCK", 0))
     failed = []
     for kind, parts, parent_id, leaf, extra in reversed(undo):
         parent = None

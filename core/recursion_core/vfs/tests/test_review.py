@@ -441,7 +441,7 @@ class TransactionTests(TreeCase):
     @unittest.skipIf(os.name == "nt", "POSIX rollback modification tests")
     def test_posix_rollback_preserves_replaced_and_edited_modification(self):
         import errno
-        for mode in ("replace", "in_place"):
+        for mode in ("replace", "in_place", "fifo"):
             with self.subTest(mode=mode):
                 root = self.sub(f"mod-{mode}")
                 write(root, "a", b"orig-a")
@@ -459,9 +459,12 @@ class TransactionTests(TreeCase):
                         with open(tmp, "wb") as handle:
                             handle.write(b"concurrent-user-mod")
                         os.replace(tmp, target)
-                    else:
+                    elif mode == "in_place":
                         with open(target, "wb") as handle:
                             handle.write(b"in-place-user-mod")
+                    else:
+                        os.unlink(target)
+                        os.mkfifo(target)
                     raise OSError(errno.EIO, "injected failure on /z")
 
                 def inject_rename2(fn, src_fd, src, dst_fd, dst, flags):
@@ -479,8 +482,11 @@ class TransactionTests(TreeCase):
                     with self.assertRaises(publish.PublishRefused) as caught:
                         publish._publish_by_fd(plan, f"m-{mode}")
                 self.assertEqual(caught.exception.code, "rollback_incomplete")
-                expected = b"concurrent-user-mod" if mode == "replace" else b"in-place-user-mod"
-                self.assertEqual(read(root, "a"), expected)
+                if mode == "fifo":
+                    self.assertTrue(stat.S_ISFIFO(os.lstat(os.path.join(root, "a")).st_mode))
+                else:
+                    expected = b"concurrent-user-mod" if mode == "replace" else b"in-place-user-mod"
+                    self.assertEqual(read(root, "a"), expected)
                 self.assertEqual(read(root, "z"), b"orig-z")
                 stage_dir = os.path.join(root, f"{publish.STAGE_PREFIX}m-{mode}")
                 self.assertTrue(os.path.isdir(stage_dir))

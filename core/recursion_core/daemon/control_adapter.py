@@ -79,7 +79,8 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
-from ._frame_scalar import _SURROGATE, _frame_scalar
+from ._frame_scalar import _SURROGATE
+from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
                        private_dir, require_launcher_platform)
@@ -152,6 +153,10 @@ def _wire_size(value):
     """
     return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
         'utf-8', 'surrogatepass'))
+
+
+def _frame_scalar(value):
+    return _frame_scalar_impl(value, surrogate=_SURROGATE)
 
 
 def _fit_chars(short, key, *, force=False):

@@ -8,7 +8,7 @@ import re
 _SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 
-def _frame_scalar(value):
+def _frame_scalar(value, *, surrogate=_SURROGATE):
     """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
 
     A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
@@ -25,7 +25,7 @@ def _frame_scalar(value):
     """
     def frame_text(text):
         if type(text) is str:
-            return _SURROGATE.sub('\ufffd', text)
+            return surrogate.sub('\ufffd', text)
         if any('\ud800' <= char <= '\udfff' for char in text):
             return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
         return text

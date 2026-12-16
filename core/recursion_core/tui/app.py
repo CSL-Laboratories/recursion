@@ -775,10 +775,12 @@ class TuiApp:
                             del self.outputs[old]
                             break
                 out = self.outputs[run_id] = _Output(self._output_lines, run_id)
-                if self.frame_hz:  # the row index is made and changed only here, under the lock
+                if self.frame_hz:  # the row index and SWAR sanitizer are made only here, under the lock
                     from recursion_core.tui.projection import RowIndex
+                    from recursion_core.tui.swar import SwarSanitizer
 
                     out.index = RowIndex(self._pane_width())
+                    out.sanitizer = SwarSanitizer()
             before = out.partial
             chunk, done = out.feed(text)
             if self.scroll and self.pane is None and run_id == self.attached:

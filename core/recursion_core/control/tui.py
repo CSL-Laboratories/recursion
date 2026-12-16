@@ -50,6 +50,35 @@ def _take_resident(argv: list[str]) -> tuple[list[str], bool]:
     return rest, resident
 
 
+class _ResidentTuiAPI:
+    """Two independent resident connections so ``run.stop`` never queues behind an ordinary call,
+    and ``close()`` aborts cleanly without waiting behind a stalled in-flight request."""
+
+    def __init__(self, factory) -> None:
+        self._ordinary = factory()
+        try:
+            self._stop = factory()
+        except BaseException:
+            self._close_one(self._ordinary)
+            raise
+
+    @staticmethod
+    def _close_one(client) -> None:
+        abort = getattr(client, "abort", None)
+        if callable(abort):
+            abort()
+        else:
+            client.close()
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        client = self._stop if method == "run.stop" else self._ordinary
+        return client.call(method, params)
+
+    def close(self) -> None:
+        for client in (self._ordinary, self._stop):
+            self._close_one(client)
+
+
 def main(argv: list[str] | None = None, **streams) -> int:
     """``streams`` are ``tui.term.main``'s own keyword arguments (tests pass stdin and stdout)."""
 
@@ -70,10 +99,10 @@ def main(argv: list[str] | None = None, **streams) -> int:
         return term.main(argv, SocketAPI, **streams)
     from recursion_core.control.resident import ResidentAPI
 
-    opened: list[ResidentAPI] = []
+    opened: list[_ResidentTuiAPI] = []
 
-    def _make_resident() -> ResidentAPI:
-        client = ResidentAPI()
+    def _make_resident() -> _ResidentTuiAPI:
+        client = _ResidentTuiAPI(ResidentAPI)
         opened.append(client)
         return client
 

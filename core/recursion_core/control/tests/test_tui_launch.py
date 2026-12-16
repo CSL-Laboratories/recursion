@@ -69,13 +69,20 @@ class TuiHelpAndVersionTests(unittest.TestCase):
         class _FakeResident:
             def __init__(self):
                 self.closed = False
+                self.calls = []
                 created.append(self)
 
-            def close(self):
+            def call(self, method, params=None):
+                self.calls.append(method)
+                return {"code": "ok"}
+
+            def abort(self):
                 self.closed = True
 
         def fake_term_main(argv, api_factory, **_streams):
-            api_factory()
+            api = api_factory()
+            api.call("run.list", {})
+            api.call("run.stop", {"run_id": "r1"})
             return 0
 
         with mock.patch.object(resident_mod, "ResidentAPI", _FakeResident), \
@@ -83,12 +90,112 @@ class TuiHelpAndVersionTests(unittest.TestCase):
             code = tui_entry.main(["--resident", "--plain"], stdout=io.StringIO(), close_stop_wait_ms=0)
         self.assertEqual(code, 0)
         self.assertEqual(term_main.call_args.args[0], ["--plain"])
-        self.assertEqual(len(created), 1)
-        self.assertTrue(created[0].closed)
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].calls, ["run.list"])
+        self.assertEqual(created[1].calls, ["run.stop"])
+        self.assertTrue(all(client.closed for client in created))
         # --keys value named '--resident' is preserved as the key file path, not stripped as a flag.
         with mock.patch.object(tui_entry.term, "main", return_value=0) as term_main:
             tui_entry.main(["--keys", "--resident", "--plain"], stdout=io.StringIO(), close_stop_wait_ms=0)
         self.assertEqual(term_main.call_args.args[0], ["--keys", "--resident", "--plain"])
+
+    def test_resident_stop_and_quit_do_not_block_behind_stalled_ordinary_request(self):
+        import threading
+        import time
+        from types import SimpleNamespace
+        from recursion_core.control import resident as resident_mod
+        from recursion_core.control_transport.framing import HEADER, encode_frame
+
+        entered_stall = threading.Event()
+        release_stall = threading.Event()
+        shutdown_called = threading.Event()
+        stop_answered = threading.Event()
+
+        class _StallingSock:
+            def __init__(self, stall_ordinary: bool) -> None:
+                self.stall_ordinary = stall_ordinary
+                self._buf = bytearray()
+                self.closed = False
+
+            def settimeout(self, _value) -> None:
+                pass
+
+            def send(self, data) -> int:
+                self._buf.extend(data)
+                return len(data)
+
+            def recv(self, n: int) -> bytes:
+                if self.stall_ordinary:
+                    entered_stall.set()
+                    release_stall.wait(10.0)
+                    raise OSError("aborted")
+                if not hasattr(self, "_out"):
+                    length = HEADER.unpack(bytes(self._buf[:HEADER.size]))[0]
+                    req = __import__("json").loads(bytes(self._buf[HEADER.size:HEADER.size + length]).decode("utf-8"))
+                    self._buf.clear()
+                    self._out = bytearray(encode_frame({"ok": True, "id": req["id"], "result": {"code": "stopped"}}))
+                chunk = bytes(self._out[:n])
+                del self._out[:n]
+                return chunk
+
+            def shutdown(self, _how: int) -> None:
+                shutdown_called.set()
+                release_stall.set()
+
+            def close(self) -> None:
+                self.closed = True
+
+        real_resident = resident_mod.ResidentAPI
+        sockets = []
+        made = [0]
+
+        def make_resident():
+            stall = made[0] == 0
+            made[0] += 1
+
+            def fake_connect(_path, *, timeout_s):
+                sock = _StallingSock(stall)
+                sockets.append(sock)
+                return sock
+
+            return real_resident(
+                "/tmp/fake.sock",
+                timeout_s=60.0,
+                connect=fake_connect,
+                peer_uid_check=lambda _s: SimpleNamespace(uid=1000, pid=1),
+                expected_uid=1000,
+                epoch_of=lambda _p: (1, 1, 1),
+            )
+
+        stalled_thread: list[threading.Thread] = []
+        stop_result: list[dict] = []
+
+        def fake_term_main(_argv, api_factory, **_streams):
+            api = api_factory()
+            t = threading.Thread(target=lambda: api.call("run.status", {"run_id": "r1"}), daemon=True)
+            t.start()
+            stalled_thread.append(t)
+            self.assertTrue(entered_stall.wait(2.0))
+            t0 = time.monotonic()
+            ans = api.call("run.stop", {"run_id": "r1"})
+            self.assertLess(time.monotonic() - t0, 1.0)
+            stop_result.append(ans)
+            stop_answered.set()
+            return 0
+
+        t_quit = time.monotonic()
+        with mock.patch.object(resident_mod, "ResidentAPI", side_effect=make_resident), \
+                mock.patch.object(tui_entry.term, "main", side_effect=fake_term_main):
+            code = tui_entry.main(["--resident", "--plain"], stdout=io.StringIO(), close_stop_wait_ms=0)
+        elapsed = time.monotonic() - t_quit
+        release_stall.set()
+        stalled_thread[0].join(2.0)
+        self.assertEqual(code, 0)
+        self.assertTrue(stop_answered.is_set())
+        self.assertEqual(stop_result, [{"code": "stopped"}])
+        self.assertTrue(shutdown_called.is_set())
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(all(sock.closed for sock in sockets))
 
     @unittest.skipUnless(POSIX, "the daemon-down case needs a runtime folder to look for the socket in")
     def test_a_non_tty_run_still_reads_unavailable(self):  # T-W2-9

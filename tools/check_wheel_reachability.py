@@ -66,10 +66,16 @@ def _expand_from(current_mod: str, is_pkg: bool, level: int, target: str | None)
     return ".".join(pkg_parts[: len(pkg_parts) - (level - 1)] + (target.split(".") if target else []))
 
 
-def _str_seq(node: ast.AST) -> list[str]:
-    if not isinstance(node, (ast.List, ast.Tuple)):
-        return []
-    return [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+def _eval_all(node: ast.AST, current: set[str]) -> set[str] | None:
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return {e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+    if isinstance(node, ast.Name) and node.id == "__all__":
+        return set(current)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _eval_all(node.left, current), _eval_all(node.right, current)
+        if left is not None or right is not None:
+            return (left or set()) | (right or set())
+    return None
 
 
 def _target_names(node: ast.AST) -> list[str]:
@@ -90,19 +96,37 @@ def _inspect_init(tree: ast.Module, pkg_mod: str) -> tuple[tuple[str, ...], froz
                 names = _target_names(tgt)
                 bound.update(names)
                 if "__all__" in names:
-                    exports = set(_str_seq(stmt.value))
+                    vals = _eval_all(stmt.value, exports)
+                    exports = vals if vals is not None else set()
         elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
             bound.add(stmt.target.id)
             if stmt.target.id == "__all__":
-                exports = set(_str_seq(stmt.value))
+                vals = _eval_all(stmt.value, exports)
+                exports = vals if vals is not None else set()
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            bound.add(stmt.target.id)
+            if stmt.target.id == "__all__" and isinstance(stmt.op, ast.Add):
+                vals = _eval_all(stmt.value, exports)
+                if vals:
+                    exports.update(vals)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name):
+                if call.func.value.id == "__all__" and call.args:
+                    if call.func.attr == "extend":
+                        vals = _eval_all(call.args[0], exports)
+                        if vals:
+                            exports.update(vals)
+                    elif call.func.attr == "append" and isinstance(call.args[0], ast.Constant):
+                        if isinstance(call.args[0].value, str):
+                            exports.add(call.args[0].value)
         elif isinstance(stmt, ast.Import):
             for a in stmt.names:
-                if a.asname and a.name == f"{pkg_mod}.{a.asname}":
-                    self_submods.add(a.asname)
-                elif a.asname:
-                    bound.add(a.asname)
-                elif a.name.startswith(pkg_mod + "."):
+                if a.name.startswith(pkg_mod + "."):
                     self_submods.add(a.name[len(pkg_mod) + 1:].split(".")[0])
+                bound_name = a.asname or a.name.split(".")[0]
+                if a.name != f"{pkg_mod}.{bound_name}" and not a.name.startswith(f"{pkg_mod}.{bound_name}."):
+                    bound.add(bound_name)
         elif isinstance(stmt, ast.ImportFrom):
             base = _expand_from(pkg_mod, True, stmt.level, stmt.module)
             for a in () if base is None else stmt.names:

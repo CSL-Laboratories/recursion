@@ -138,6 +138,40 @@ class WheelReachabilityGateTests(unittest.TestCase):
             self.assertFalse(payload["ok"])
             self.assertTrue(payload["missing_entrypoints"])
 
+    def test_unaliased_external_import_shadows_same_named_submodule(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wheel-reach-") as td:
+            _make_synthetic_repo(td, extra_excludes=("demo_pkg/star/shadow.py",))
+            _write(td, "core/demo_pkg/ext/__init__.py", "import os\n")
+            _write(td, "core/demo_pkg/ext/os.py", "DEAD = 1\n")
+            _write(td, "core/demo_pkg/entry.py",
+                   "from demo_pkg.sub import used\nfrom demo_pkg.star import *\nfrom demo_pkg.ext import os\n")
+            report = GATE.scan_repo(td, entrypoints=("demo_pkg.entry",))
+            self.assertFalse(report.ok)
+            self.assertEqual(report.unreachable, ("demo_pkg/ext/os.py",))
+
+    def test_all_augassign_concat_extend_append_and_reset(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wheel-reach-") as td:
+            _make_synthetic_repo(td, extra_excludes=("demo_pkg/star/shadow.py",))
+            _write(
+                td,
+                "core/demo_pkg/star/__init__.py",
+                '__all__ = ["dropped"]\n'
+                '__all__ = []\n'
+                '__all__ = ["exported"]\n'
+                '__all__ += ["aug"]\n'
+                '__all__ = __all__ + ["concat"]\n'
+                '__all__.extend(["ext"])\n'
+                '__all__.append("app")\n'
+                "shadow = 1\n",
+            )
+            for name in ("dropped", "aug", "concat", "ext", "app"):
+                _write(td, f"core/demo_pkg/star/{name}.py", "OK = 1\n")
+            report = GATE.scan_repo(td, entrypoints=("demo_pkg.entry",))
+            self.assertFalse(report.ok)
+            self.assertEqual(report.unreachable, ("demo_pkg/star/dropped.py",))
+            for name in ("exported", "aug", "concat", "ext", "app"):
+                self.assertIn(f"demo_pkg/star/{name}.py", report.reachable)
+
     def test_ci_gate_accounts_for_this_test(self) -> None:
         accounted = CI_GATE.assert_tests_accounted(REPO)
         self.assertIn("tools/test_wheel_reachability.py", accounted)

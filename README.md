@@ -127,13 +127,16 @@ The state folder (`~/.local/state/recursion`, or `$XDG_STATE_HOME/recursion`) an
 
 | Path | What it is |
 |---|---|
-| `core/recursion_core/` | the Python package: daemon, installer, control clients and plugin checks |
-| `pyproject.toml` | the `csl-recursion` distribution and its two commands |
+| `core/` | the `recursion_core` Python package (`core/recursion_core/`), package list (`core/CORE-PACKAGES.toml`), and core contract/DST tests (`core/tests/`) |
+| `desktop/` | desktop UI assets and static/end-to-end contract checks |
+| `eval/` | dev-set, held-out, and competition evaluation runner, arms, and scorecard |
+| `conformance/` | wire-protocol conformance client, rules, and tests |
+| `tools/` | the provider-free CI gate (`tools/ci_gate.py`), Check-C mutation harnesses, and repository checks |
+| `schemas/` | JSON schemas for control, control-plane (`schemas/control-plane/v3/`), plugin, and settings surfaces |
+| `scripts/` | CI workflow helpers (`scripts/ci/`), v3 planning replay (`scripts/v3/`), and M1/release tests (`scripts/tests/`) |
+| `docs/` | operational and user docs, including extended agent governance (`docs/AGENT-GOVERNANCE.md`) |
 | `contract/PRODUCT.pin.json` | pin to the product contract in csl-research (repository, full commit, path, SHA-256); `tools/check_product_pin.py` checks it (CSL-585) |
-| `tools/` | the repository gate (`tools/ci_gate.py`) and its checks |
-| `schemas/control-plane/v3/` | v3 contract schemas (planning, execution, integrity) |
-| `scripts/v3/` | v3 planning replay and validation |
-| `scripts/tests/v3/` | v3 M1 test programs and fixtures |
+| `pyproject.toml` | the `csl-recursion` distribution and its two commands (`recursiond`, `recursion-control`) |
 | `state/` | `INBOX.md` (optional escalation) and `PROPOSALS.md` (protected-change proposals) |
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to contribute. [SECURITY.md](SECURITY.md) is the

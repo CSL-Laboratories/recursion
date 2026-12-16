@@ -312,7 +312,7 @@ class Parser:
 
     # -- one line -----------------------------------------------------------------------------------------
     def _load(self, raw: bytes) -> dict | None:
-        body = raw.strip()
+        body = raw.strip(b" \t\r\n")
         if not body:
             return None
         if _deeper_than(body, MAX_LINE_DEPTH):

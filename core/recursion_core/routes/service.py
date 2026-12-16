@@ -40,7 +40,6 @@ class RouteService:
         res["limit_notice"] = notice
         if limits["on_limit"] != "fallback":
             return res  # ask / wait: shown to the user; nothing else runs
-        trail: list[dict] = []
         for route in limits["fallback"]:  # only the user's own routes, in the user's order
             if self._clock() >= deadline_at:
                 break  # no time left for another attempt; the limit result stands
@@ -52,10 +51,11 @@ class RouteService:
                 "code": other["code"]})
             if other["code"] not in lim.LIMIT_CODES:
                 notice["switched_to"] = lim.describe(route)
+                trail = [e for e in res["events"] if e["kind"] in ("fallback", "usage")]
                 other["events"] = [*trail, event, *other["events"]]
                 other["limit_notice"] = notice
                 return other
-            trail.append(event)
+            res["events"].extend(e for e in other["events"] if e["kind"] == "usage")
             res["events"].append(event)
         return res
 

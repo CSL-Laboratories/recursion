@@ -82,7 +82,7 @@ def notice(result: Mapping, route: Mapping, limits: Mapping) -> dict | None:
         "message": f"{here['connection']} ({here['engine']}, {here['model']}) is at a usage limit",
         "route": here,
         "code": result["code"],
-        "scope": signal.get("scope", _refusal_scope(result)),
+        "scope": signal.get("scope", _refusal_scope(result, here["connection"])),
         "source": signal.get("source", result.get("detail", "")),
         "reset_at": reset_at,
         "on_limit": limits["on_limit"],
@@ -92,8 +92,9 @@ def notice(result: Mapping, route: Mapping, limits: Mapping) -> dict | None:
     }
 
 
-def _refusal_scope(result: Mapping) -> str:
+def _refusal_scope(result: Mapping, connection: str) -> str:
     """A breaker refusal names the key it hit in ``detail``: a model bucket key is model scope."""
 
     detail = result.get("detail")
-    return "model" if isinstance(detail, str) and "#model:" in detail else "connection"
+    bucket = isinstance(detail, str) and detail.startswith(connection + "#model:")
+    return "model" if bucket else "connection"

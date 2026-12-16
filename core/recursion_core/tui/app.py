@@ -19,7 +19,6 @@ Stop never waits behind an output flood or a slow read and never needs an input 
 from __future__ import annotations
 
 import collections
-import json
 import queue
 import threading
 import time
@@ -27,6 +26,7 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.tui import protocol as p
 from recursion_core.tui import sessions as s
+from recursion_core.tui.protocol import call_api
 from recursion_core.tui.events import LOG_CAP, Event, EventLog
 from recursion_core.tui.keymap import BY_ID, PLUGIN_PREFIX, Keymap, Pending, Unbound, show_sequence
 from recursion_core.tui.keys import Key, Paste
@@ -1194,7 +1194,8 @@ class TuiApp:
         return dict(sorted(found.items(), key=lambda kv: p.LABELS.index(kv[0][0])))
 
     def conditions(self) -> list[tuple[str, str]]:
-        return list(self._current().values())
+        with self._lock:
+            return list(self._current().values())
 
     def sync_conditions(self) -> None:
         """Log each condition that appeared, changed or cleared since the last sync; nothing else."""
@@ -1521,19 +1522,6 @@ class TuiApp:
             del self.errors[:gone]
             self._errors_trimmed += gone
         self.last_error = self._emit("error", "recursion", f"error {number}: {line}")
-
-
-def call_api(api, method: str, params: dict) -> dict:
-    """One control API call. A transport failure becomes a typed answer, not a crash."""
-
-    try:
-        # run.list follows next_after to the last page, as the CLI's list does (ADV1-5).
-        answer = p.list_all_runs(api.call, params) if method == "run.list" else api.call(method, dict(params))
-    except Exception as err:  # the API client's own failure is shown as unavailable, never as success
-        return {"code": p.UNAVAILABLE, "detail": type(err).__name__}
-    if not isinstance(answer, dict):
-        return {"code": p.UNAVAILABLE, "detail": "answer_not_object"}
-    return json.loads(json.dumps(answer, default=str))  # a private copy: the view never aliases API state
 
 
 class Loop:

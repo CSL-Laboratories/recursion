@@ -29,7 +29,25 @@ HELP = (term.USAGE + "\n\n"
         "The terminal UI of this user's running daemon. q or Ctrl-C closes it; closing sends nothing and stops no run.\n"
         "When stdin or stdout is not a terminal, or with --plain, it reads one command per line and prints lines.\n"
         "With the daemon down every answer reads UNAVAILABLE (control_api_unavailable); nothing raises.\n"
+        "--resident keeps one authenticated control socket open across calls. --frame-hz 120 opts in to the 120 Hz frame budget.\n"
         "--print-keys prints the default key bindings. --version prints the installed csl-recursion version.")
+
+
+def _take_resident(argv: list[str]) -> tuple[list[str], bool]:
+    """Strip ``--resident`` when passed as an option (never when it is the value after ``--keys`` or ``--frame-hz``)."""
+    rest, resident, i = [], False, 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("--keys", "--frame-hz") and i + 1 < len(argv):
+            rest.extend((arg, argv[i + 1]))
+            i += 2
+        elif arg == "--resident":
+            resident = True
+            i += 1
+        else:
+            rest.append(arg)
+            i += 1
+    return rest, resident
 
 
 def main(argv: list[str] | None = None, **streams) -> int:
@@ -47,7 +65,23 @@ def main(argv: list[str] | None = None, **streams) -> int:
     if "close_stop_wait_ms" not in streams:
         env = os.environ if streams.get("environ") is None else streams["environ"]
         streams["close_stop_wait_ms"] = settings_file.load(env)["tui.close_stop_wait_ms"]
-    return term.main(argv, SocketAPI, **streams)
+    argv, resident = _take_resident(argv)
+    if not resident:
+        return term.main(argv, SocketAPI, **streams)
+    from recursion_core.control.resident import ResidentAPI
+
+    opened: list[ResidentAPI] = []
+
+    def _make_resident() -> ResidentAPI:
+        client = ResidentAPI()
+        opened.append(client)
+        return client
+
+    try:
+        return term.main(argv, _make_resident, **streams)
+    finally:
+        for client in opened:
+            client.close()
 
 
 if __name__ == "__main__":

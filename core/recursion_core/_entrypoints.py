@@ -2,8 +2,10 @@
 
     recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
     recursiond provision                        unit, stores and the route homes' custody root
-    recursiond doctor [--json] [--show-remediation]
+    recursiond doctor [--json] [--show-remediation] [--show-native]
                                                 report this machine; no daemon is required
+    recursiond config-view [--preset personal|power|enterprise] [--operator]
+                                                print the redacted agent or operator flat config view
     recursiond observe [--json]                 local tool setup, owner-only record
     recursiond import --from codex|claude|cursor --dry-run
                                                 print a proposed config and write nothing
@@ -58,6 +60,21 @@ def _configure_doctor(parser) -> None:
     parser.add_argument("--show-remediation", dest="show_remediation", action="store_true",
                         help="also print settings that turn off each adapter's telemetry; "
                              "Recursion writes no adapter config")
+    parser.add_argument("--show-native", dest="show_native", action="store_true",
+                        help="also report optional native accelerator probe status and ABI tag")
+
+
+def _native_status() -> dict:
+    import recursion_core._native as native_probe  # ast.Import: nested ImportFrom set stays unchanged
+
+    loaded = native_probe.probe() is not None
+    return {
+        "build_tag": native_probe.build_tag(),
+        "disabled": os.environ.get(native_probe.SWITCH) == "0",
+        "free_threaded_build": native_probe.free_threaded_build(),
+        "loaded": loaded,
+        "module": native_probe.MODULE,
+    }
 
 
 def _handle_doctor(args) -> int:
@@ -66,19 +83,29 @@ def _handle_doctor(args) -> int:
     report = doctor.run(None)
     # Printed from the report's rows: nothing is read again and no adapter file is written.
     show = getattr(args, "show_remediation", False) is True
+    show_native = getattr(args, "show_native", False) is True
+    native = _native_status() if show_native else None
     if args.json:
+        payload = dict(report)
         if show:
             import recursion_core.setup.adapter_posture as adapter_posture
 
-            print(json.dumps({**report, "remediation": adapter_posture.remediation(report)}, sort_keys=True))
-        else:
-            print(json.dumps(report, sort_keys=True))
+            payload["remediation"] = adapter_posture.remediation(report)
+        if native is not None:
+            payload["native"] = native
+        print(json.dumps(payload, sort_keys=True))
     else:
         sys.stdout.write(doctor.text(report))
         if show:
             import recursion_core.setup.adapter_posture as adapter_posture
 
             sys.stdout.write(adapter_posture.remediation_text(report))
+        if native is not None:
+            state = "ok" if native["loaded"] else "fallback"
+            sys.stdout.write(
+                f"native.accelerator: {state}  module={native['module']} "
+                f"build_tag={native['build_tag']} disabled={str(native['disabled']).lower()}\n"
+            )
     return doctor.exit_code(report)
 
 
@@ -139,6 +166,22 @@ def _handle_explain(args) -> int:
                                     environ=os.environ)
 
 
+def _configure_config_view(parser) -> None:
+    parser.add_argument("--preset", default="personal", choices=("personal", "power", "enterprise"),
+                        help="preset to inspect: personal, power or enterprise")
+    parser.add_argument("--operator", action="store_true",
+                        help="print operator provenance view instead of the redacted agent view")
+
+
+def _handle_config_view(args) -> int:
+    import recursion_core.setup.config_introspect as config_introspect  # ast.Import: keeps ImportFrom set unchanged
+
+    eff = config_introspect.effective_config(args.preset)
+    out = config_introspect.explain_for_operator(eff) if getattr(args, "operator", False) else config_introspect.agent_json(eff)
+    sys.stdout.write(out)
+    return EXIT_OK
+
+
 # Commands that print for a person themselves under --human; every other command's output is held and rendered.
 _SELF_RENDERING = ("explain",)
 
@@ -148,6 +191,8 @@ _SELF_RENDERING = ("explain",)
 SUBCOMMANDS = (
     ("doctor", "report what is ok, warn, fail or unknown on this machine",
      _configure_doctor, _handle_doctor),
+    ("config-view", "print the redacted agent or operator flat configuration view for a preset",
+     _configure_config_view, _handle_config_view),
     ("observe", "report local tool setup into an owner-only record; secret values stay out",
      _configure_observe, _handle_observe),
     ("import", "print a proposed Recursion config and write nothing",

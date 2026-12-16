@@ -61,6 +61,35 @@ class TuiHelpAndVersionTests(unittest.TestCase):
             self.assertEqual(tui_entry.main(["--plain", "--help"], stdout=io.StringIO(), close_stop_wait_ms=0), 2)
         self.assertEqual(term_main.call_args.args[0], ["--plain", "--help"])
 
+    def test_resident_flag_wires_resident_api_and_closes_on_exit(self):
+        from recursion_core.control import resident as resident_mod
+
+        created = []
+
+        class _FakeResident:
+            def __init__(self):
+                self.closed = False
+                created.append(self)
+
+            def close(self):
+                self.closed = True
+
+        def fake_term_main(argv, api_factory, **_streams):
+            api_factory()
+            return 0
+
+        with mock.patch.object(resident_mod, "ResidentAPI", _FakeResident), \
+                mock.patch.object(tui_entry.term, "main", side_effect=fake_term_main) as term_main:
+            code = tui_entry.main(["--resident", "--plain"], stdout=io.StringIO(), close_stop_wait_ms=0)
+        self.assertEqual(code, 0)
+        self.assertEqual(term_main.call_args.args[0], ["--plain"])
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        # --keys value named '--resident' is preserved as the key file path, not stripped as a flag.
+        with mock.patch.object(tui_entry.term, "main", return_value=0) as term_main:
+            tui_entry.main(["--keys", "--resident", "--plain"], stdout=io.StringIO(), close_stop_wait_ms=0)
+        self.assertEqual(term_main.call_args.args[0], ["--keys", "--resident", "--plain"])
+
     @unittest.skipUnless(POSIX, "the daemon-down case needs a runtime folder to look for the socket in")
     def test_a_non_tty_run_still_reads_unavailable(self):  # T-W2-9
         with tempfile.TemporaryDirectory(prefix="rc-tui-launch-") as runtime:

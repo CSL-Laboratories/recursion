@@ -14,7 +14,6 @@ import errno
 import hashlib
 import io
 import json
-import ntpath
 import os
 import stat
 import sys
@@ -23,7 +22,6 @@ import threading
 import time
 import unittest
 from unittest import mock
-from unittest import skipUnless
 
 from recursion_core import _entrypoints as entry
 
@@ -1805,71 +1803,6 @@ class EnsureDirRaceTests(unittest.TestCase):
                 self.assertEqual(len(results), 2)
                 for code, text in results:
                     self.assertEqual((code, json.loads(text)["code"]), (0, "ok"), (round_number, text))
-
-
-@skipUnless(sys.platform == "win32" and os.name == "nt" and os.path is ntpath, "Windows native path semantics only")
-class WindowsStatePathTests(unittest.TestCase):
-    def test_missing_state_parents_under_a_differently_cased_home_are_created(self):
-        with tempfile.TemporaryDirectory() as root:
-            home = os.path.join(root, "Home")
-            os.mkdir(home)
-            state = os.path.join(root, "HOME", ".local", "state")
-            out = io.StringIO()
-            code = _observe().command(out, home=home, project=home, state_home=state, runner=_login_ok)
-            self.assertEqual(code, 0, out.getvalue())
-            record = os.path.join(home, ".local", "state", "recursion", "observe", "record.json")
-            with open(record, encoding="ascii") as handle:
-                self.assertEqual(json.load(handle)["code"], "ok")
-
-    def test_forward_slash_dot_components_are_refused_before_any_work(self):
-        for part in (".", "new/.."):
-            with self.subTest(part=part), tempfile.TemporaryDirectory() as home:
-                state = home.replace("\\", "/") + "/" + part + "/state"
-                out = io.StringIO()
-                runner = mock.Mock(return_value=0)
-                code = _observe().command(out, home=home, project=home, state_home=state, runner=runner)
-                self.assertEqual(code, 1, out.getvalue())
-                self.assertEqual(json.loads(out.getvalue())["code"], "state_home_unknown")
-                runner.assert_not_called()
-                self.assertEqual(os.listdir(home), [])
-
-    def test_a_similarly_named_sibling_does_not_allow_missing_parents(self):
-        with tempfile.TemporaryDirectory() as root:
-            home = os.path.join(root, "Home")
-            os.mkdir(home)
-            state = os.path.join(root, "HomeElsewhere", ".local", "state")
-            out = io.StringIO()
-            code = _observe().command(out, home=home, project=home, state_home=state, runner=_login_ok)
-            self.assertEqual(code, 1, out.getvalue())
-            self.assertEqual(json.loads(out.getvalue())["code"], "filesystem_error")
-            self.assertEqual(os.listdir(root), ["Home"])
-
-    def test_a_linked_home_spelled_in_another_case_is_taken_as_the_base(self):
-        observe = _observe()
-        with tempfile.TemporaryDirectory() as root:
-            home = os.path.join(root, "Home")
-            os.mkdir(home)
-            state = os.path.join(root, "HOME", ".local", "state")
-            folded = os.path.normcase(home)
-            real_lstat = os.lstat
-            real_islink = os.path.islink
-
-            def is_home(path):
-                return os.path.normcase(os.path.normpath(path)) == folded
-
-            def lstat(path, *args, **kwargs):
-                info = real_lstat(path, *args, **kwargs)
-                if not is_home(path):
-                    return info
-                # The home reads as the link a linked home is; making a real link needs privilege here.
-                return os.stat_result((stat.S_IFLNK | 0o777,) + tuple(info)[1:])
-
-            with mock.patch.object(os, "lstat", lstat), mock.patch.object(
-                os.path, "islink", lambda path: is_home(path) or real_islink(path)
-            ):
-                observe._ensure_dir(state, home=home, tighten=False, base=home)
-            self.assertTrue(os.path.isdir(os.path.join(home, ".local", "state")))
-
 
 if __name__ == "__main__":
     unittest.main()

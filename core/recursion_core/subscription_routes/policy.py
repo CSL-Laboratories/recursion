@@ -63,6 +63,8 @@ from __future__ import annotations
 
 import errno
 import os
+
+from ._argv_binding import _MODEL_FLAGS, _argv0_is_pinned, _argv_binds_model
 import secrets
 import stat
 from collections.abc import Callable, Mapping
@@ -679,7 +681,6 @@ def _within(real: str, root: str) -> bool:
     return real == base or real.startswith(base + "/")
 
 
-_MODEL_FLAGS = ("--model", "-m")
 # Hermes reads auth.adopt_external_logins from ~/.hermes/config.yaml and defaults it to true
 # (NousResearch/hermes-agent, auth.adopt_external_logins). The route home is the child HOME.
 _HERMES_ADOPT_YAML = b"auth:\n  adopt_external_logins: false\n"  # 37 bytes
@@ -757,55 +758,6 @@ def _verify_wrapper(engine: str, wrapper: WrapperInstall, checked: _Checked) -> 
                            full_access_acknowledged=checked.full_access)
     except WrapperPinRefused as exc:
         raise SubscriptionRouteRefused(engine, exc.cause, exc.detail) from None
-
-
-def _argv0_is_pinned(argv: list[str], pinned: tuple[str, ...]) -> bool:
-    """``argv[0]`` is an absolute path that resolves to one of the pinned paths.
-
-    A bare name such as ``cursor`` would be looked up on PATH by the launcher, so it is not the
-    pinned file however it resolves here.
-    """
-
-    first = argv[0]
-    if "\x00" in first or not os.path.isabs(first):
-        return False
-    real = os.path.realpath(first)
-    if not any(isinstance(path, str) and os.path.isabs(path) and os.path.realpath(path) == real for path in pinned):
-        return False
-    # The caller may spell a pinned launcher through a different symlink. Its
-    # actual spelling must have the same safe ownership chain as the pin itself.
-    from recursion_core.child_env.policy import _unsafe_file
-    try:
-        return _unsafe_file(first) is None
-    except OSError:
-        return False
-
-
-def _argv_binds_model(argv: list[str], model: str) -> bool:
-    """True when argv before ``--`` binds ``model`` and no model flag before ``--`` names another one."""
-    stop = argv.index("--") if "--" in argv else len(argv)
-    prefix = argv[:stop]
-    bound_by_flag = False
-    index = 0
-    while index < len(prefix):
-        item = prefix[index]
-        if item.startswith("--model="):
-            if item != f"--model={model}":
-                return False
-            bound_by_flag = True
-        elif item in _MODEL_FLAGS:
-            if index + 1 >= len(prefix) or prefix[index + 1] != model:
-                return False
-            bound_by_flag = True
-            index += 1
-        elif item.startswith("-m") and len(item) > 2:
-            if item[2:] != model:
-                return False
-            bound_by_flag = True
-        index += 1
-    if bound_by_flag:
-        return True
-    return model in prefix
 
 
 def _refuse_hermes_config(engine: str, detail: str) -> SubscriptionRouteRefused:

@@ -782,22 +782,30 @@ def _argv0_is_pinned(argv: list[str], pinned: tuple[str, ...]) -> bool:
 
 
 def _argv_binds_model(argv: list[str], model: str) -> bool:
-    """True when argv runs ``model``, and no ``--model`` before ``--`` names another one."""
+    """True when argv before ``--`` binds ``model`` and no model flag before ``--`` names another one."""
     stop = argv.index("--") if "--" in argv else len(argv)
-    for index, item in enumerate(argv[:stop]):
+    prefix = argv[:stop]
+    bound_by_flag = False
+    index = 0
+    while index < len(prefix):
+        item = prefix[index]
         if item.startswith("--model="):
             if item != f"--model={model}":
                 return False
-        elif item in _MODEL_FLAGS and (index + 1 >= stop or argv[index + 1] != model):
-            return False
-    if model in argv:
+            bound_by_flag = True
+        elif item in _MODEL_FLAGS:
+            if index + 1 >= len(prefix) or prefix[index + 1] != model:
+                return False
+            bound_by_flag = True
+            index += 1
+        elif item.startswith("-m") and len(item) > 2:
+            if item[2:] != model:
+                return False
+            bound_by_flag = True
+        index += 1
+    if bound_by_flag:
         return True
-    for index, item in enumerate(argv):
-        if item == f"--model={model}":
-            return True
-        if item in _MODEL_FLAGS and index + 1 < len(argv) and argv[index + 1] == model:
-            return True
-    return False
+    return model in prefix
 
 
 def _refuse_hermes_config(engine: str, detail: str) -> SubscriptionRouteRefused:

@@ -192,6 +192,7 @@ class ApprovalQueue:
         self._store = None
         self._lock = threading.Lock()  # guards the fields below; never held across a store transaction
         self._done: dict = {}          # approval id -> Event set once its request is resolved
+        self._done_waiters: dict[int, int] = {}  # id(Event) -> active wait() registrations
         self._requested: list = []     # subscribers told after a request commits
         self._answered: list = []      # subscribers told after a request is resolved
         self._wake = threading.Event()
@@ -514,28 +515,37 @@ class ApprovalQueue:
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
         with self._lock:
             done = self._done.setdefault(approval_id, threading.Event())
-        with self._store.transaction() as tx:
-            held = rows.load(tx, approval_id)
-        if held is None:
-            with self._lock:
-                if self._done.get(approval_id) is done and not done.is_set():
-                    self._done.pop(approval_id, None)
-            return None
-        if held["state"] != "pending":
-            # Already resolved: this registration will never be resolved again, so it goes now; a waiter
-            # sharing it is woken and reads the same resolved record.
-            with self._lock:
-                if self._done.get(approval_id) is done:
-                    del self._done[approval_id]
-            done.set()
-            return held
-        if not done.wait(timeout):
-            return None
+            token = id(done)
+            self._done_waiters[token] = self._done_waiters.get(token, 0) + 1
         try:
             with self._store.transaction() as tx:
-                return rows.load(tx, approval_id)
-        except ApprovalRefused:
-            return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
+                held = rows.load(tx, approval_id)
+            if held is None:
+                return None
+            if held["state"] != "pending":
+                # Already settled: this registration will never be signaled again, so it goes now; a waiter
+                # sharing it is woken and reads the same settled record.
+                with self._lock:
+                    if self._done.get(approval_id) is done:
+                        del self._done[approval_id]
+                done.set()
+                return held
+            if not done.wait(timeout):
+                return None
+            try:
+                with self._store.transaction() as tx:
+                    return rows.load(tx, approval_id)
+            except ApprovalRefused:
+                return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
+        finally:
+            with self._lock:
+                remaining = self._done_waiters.get(token, 0) - 1
+                if remaining > 0:
+                    self._done_waiters[token] = remaining
+                else:
+                    self._done_waiters.pop(token, None)
+                    if self._done.get(approval_id) is done and not done.is_set():
+                        self._done.pop(approval_id, None)
 
     def _resolved(self, record: dict, binding) -> None:
         """After the commit that resolved a request: wake its waiters (and those another queue on the same store

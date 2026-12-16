@@ -169,9 +169,9 @@ class CodexAdapter(RouteAdapter):
             thread_id = thread_info.get("id") if isinstance(thread_info, dict) else None
             if not isinstance(thread_id, str):
                 raise _Protocol("thread/start returned no thread id")
-            rpc.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": request["prompt"]}]})
+            turn = rpc.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": request["prompt"]}]})
             rpc.turn_started = True
-            return rpc.until_turn_completed(rid)
+            return rpc.until_turn_completed(rid, turn_id=_turn_id(turn))
         except _RpcError as err:
             rpc.end_usage()
             return _classify_error(rid, err.error, rpc.limit, events, model)
@@ -189,6 +189,12 @@ class _RpcError(Exception):
         self.error = error
 
 
+def _turn_id(container: object) -> str | None:
+    turn = container.get("turn") if isinstance(container, dict) else None
+    tid = turn.get("id") if isinstance(turn, dict) else None
+    return tid if isinstance(tid, str) and tid else None
+
+
 class _Rpc:
     def __init__(self, adapter: CodexAdapter, process, deadline_at: float, events: list, model: str,
                  connection_id: str) -> None:
@@ -196,7 +202,7 @@ class _Rpc:
         self.events, self.model, self.connection_id = events, model, connection_id
         self.next_id, self.limit, self.text = 1, None, []
         self.turn_started = self.usage_seen = self.usage_ended = False
-        self._early_completion: dict | None = None
+        self._early_completions: dict[str | None, dict] = {}
 
     def end_usage(self) -> None:
         """Once, after a turn started: a turn that gave no token update leaves its figures ``unknown``."""
@@ -221,18 +227,27 @@ class _Rpc:
                     raise _RpcError(msg["error"])
                 return msg.get("result")
             if method == "turn/start" and msg.get("method") == "turn/completed" and "id" not in msg:
-                if self._early_completion is None:
-                    self._early_completion = msg
+                self._early_completions.setdefault(_turn_id(msg.get("params")), msg)
             else:
                 self._notification(msg)
 
-    def until_turn_completed(self, rid: str) -> dict:
+    def _take_early_completion(self, turn_id: str | None) -> dict | None:
+        early, self._early_completions = self._early_completions, {}
+        if turn_id is not None:
+            return early.get(turn_id)
+        return next(iter(early.values()), None)
+
+    def until_turn_completed(self, rid: str, turn_id: str | None = None) -> dict:
+        pending = self._take_early_completion(turn_id)
         while True:
-            if self._early_completion is not None:
-                msg, self._early_completion = self._early_completion, None
+            if pending is not None:
+                msg, pending = pending, None
             else:
                 msg = self._next()
             if "id" not in msg and msg.get("method") == "turn/completed":
+                msg_turn_id = _turn_id(msg.get("params"))
+                if turn_id is not None and msg_turn_id is not None and msg_turn_id != turn_id:
+                    continue
                 self.end_usage()
                 params = msg.get("params")
                 turn = params.get("turn") if isinstance(params, dict) else None

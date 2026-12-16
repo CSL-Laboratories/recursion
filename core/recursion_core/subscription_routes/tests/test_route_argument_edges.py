@@ -15,6 +15,31 @@ class RouteArguments(unittest.TestCase):
                 argv = ["run", "--model", model, *tail]
                 self.assertFalse(policy._argv_binds_model(argv, model))
 
+    def test_attached_short_model_flag(self):
+        model = "vendor/one"
+        self.assertTrue(policy._argv_binds_model(["run", f"-m{model}"], model))
+        self.assertTrue(policy._argv_binds_model(["run", "--model", model, f"-m{model}"], model))
+        for argv in (
+            ["run", "--model", model, "-mvendor/two"],
+            ["run", "-mvendor/two"],
+            ["run", f"-m{model}", "-mvendor/two"],
+            ["run", f"-m={model}"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(policy._argv_binds_model(argv, model))
+
+    def test_option_terminator_stops_model_binding(self):
+        model = "vendor/one"
+        for argv in (
+            ["run", "--", f"--model={model}"],
+            ["run", "--", "-m", model],
+            ["run", "--", f"-m{model}"],
+            ["run", "--", model],
+        ):
+            with self.subTest(argv=argv):
+                self.assertFalse(policy._argv_binds_model(argv, model))
+        self.assertTrue(policy._argv_binds_model(["run", "--model", model, "--", "--model=vendor/two"], model))
+
     def test_scalar_argv(self):
         route = dict(engine="copilot", auth="subscription", method="copilot_cli_sign_in")
         with patch.object(env, "_private_dir", return_value=True), \

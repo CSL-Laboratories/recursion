@@ -35,6 +35,31 @@ class RouteStreams(unittest.TestCase):
         self.assertEqual((result["code"], result["text"]), (None, "ready"))
         self.assertEqual([e["data"].get("not_read") for e in result["events"]], ["no_report"])
 
+    def test_stale_early_completion_does_not_mask_new_turn_failure(self):
+        result = self.run_stream(
+            {"id": 1, "result": {}}, {"id": 2, "result": {}},
+            {"id": 3, "result": {"thread": {"id": "t"}}},
+            {"method": "turn/completed", "params": {"turn": {"id": "old", "status": "completed"}}},
+            {"id": 4, "result": {"turn": {"id": "new"}}},
+            {"method": "turn/completed", "params": {"turn": {
+                "id": "new", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"},
+            }}})
+        self.assertEqual(result["code"], c.PLAN_LIMIT)
+        self.assertEqual(result["limit"]["scope"], "connection")
+
+    def test_stale_early_completion_keeps_matching_early_turn(self):
+        item = {"type": "agentMessage", "text": "fresh"}
+        result = self.run_stream(
+            {"id": 1, "result": {}}, {"id": 2, "result": {}},
+            {"id": 3, "result": {"thread": {"id": "t"}}},
+            {"method": "turn/completed", "params": {"turn": {
+                "id": "old", "status": "failed", "error": {"codexErrorInfo": "usageLimitExceeded"},
+            }}},
+            {"method": "item/completed", "params": {"item": item}},
+            {"method": "turn/completed", "params": {"turn": {"id": "new", "status": "completed"}}},
+            {"id": 4, "result": {"turn": {"id": "new"}}})
+        self.assertEqual((result["code"], result["text"]), (None, "fresh"))
+
     def test_empty_tag_keeps_nested_limit(self):
         error = {"code": -32000, "codexErrorInfo": "", "data": {"codexErrorInfo": "usageLimitExceeded"}}
         result = self.run_stream({"id": 1, "result": {}}, {"id": 2, "error": error})

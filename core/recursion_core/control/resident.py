@@ -266,11 +266,15 @@ class ResidentAPI:
         except BaseException:
             sock.close()
             raise
+        aborted = False
         with self._state_lock:
             if self._aborted:
-                sock.close()
-                return _unavailable(False, "client_closed")
-            self._sock = sock
+                aborted = True
+            else:
+                self._sock = sock
+        if aborted:
+            sock.close()
+            return _unavailable(False, "client_closed")
         self._epoch = epoch
         self.connections += 1
         return None

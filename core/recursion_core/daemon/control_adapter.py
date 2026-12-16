@@ -230,13 +230,20 @@ def _frame_scalar(value):
                 continue
             out = {}
             kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
+            # Plain string names only grow. Other key types retain the original comparison behavior.
+            suffixes = {} if type(node) is dict and all(type(key) is str for key in node) else None
             for key, item in node.items():
                 new_key = framed[id(key)] if isinstance(key, str) else key
                 if new_key is not key:
-                    base, count = new_key, 1
+                    base = new_key
+                    count = suffixes.get(base, 1) if suffixes is not None else 1
+                    if count > 1:
+                        new_key = f'{base}~{count}'
                     while new_key in out or new_key in kept:
                         count += 1
                         new_key = f'{base}~{count}'
+                    if suffixes is not None:
+                        suffixes[base] = count
                 out[new_key] = framed[id(item)]
             framed[id(node)] = out
         else:

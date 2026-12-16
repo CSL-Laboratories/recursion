@@ -65,6 +65,9 @@ RECV_TIMEOUT_S = 2.0      # one read or write
 HEADER_DEADLINE_S = 5.0   # the request line and every header, from the accept
 BODY_DEADLINE_S = 10.0    # the rest of the request, once the headers are in
 MAX_LIVE_THREADS = 64     # connection threads alive at once, those of connections closed to make room included
+DRAIN_CAP_BYTES = 1 << 20  # unread request bytes read and dropped after the answer, at most
+DRAIN_DEADLINE_S = 1.0     # and for at most this long, from the end of the answer
+MAX_DRAIN_THREADS = 8      # connections drained at once; past this a connection is not drained
 
 
 class _DeadlineReader(io.RawIOBase):
@@ -84,6 +87,50 @@ class _DeadlineReader(io.RawIOBase):
         return self._sock.recv_into(buffer)
 
 
+def _drain_after_answer(sock, deadline, cap=DRAIN_CAP_BYTES):
+    """RFC 9112 section 9.6: end the write side, then read and drop what the client still sends.
+
+    The page answers a POST before it reads the body when it refuses the device, the Origin, the
+    method or the length. Letting go of the socket with those bytes unread aborts it: the host sends
+    a reset, and on Windows the reset also drops the answer the client has not read yet. Bounded by
+    ``cap`` bytes and an absolute ``deadline``, so a client that keeps sending cannot hold the thread.
+    Only this connection's own thread calls it, on its own socket.
+    """
+    try:
+        sock.shutdown(socket.SHUT_WR)
+    except OSError:
+        return  # the client is gone
+    scratch = bytearray(min(65536, cap))
+    while cap > 0:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        try:
+            sock.settimeout(left)
+            got = sock.recv_into(scratch, min(len(scratch), cap))
+        except OSError:
+            return
+        if not got:
+            return
+        cap -= got
+
+
+class _AnswerWriter(io.BufferedIOBase):
+    """The connection's writes, as ``socketserver`` makes them, noting whether any answer byte went out."""
+
+    def __init__(self, sock):
+        self._sock, self.sent = sock, False
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        self._sock.sendall(data)
+        self.sent = True
+        with memoryview(data) as view:
+            return view.nbytes
+
+
 class _Handler(WSGIRequestHandler):
     def setup(self):
         super().setup()
@@ -93,6 +140,7 @@ class _Handler(WSGIRequestHandler):
         self.rfile = io.BufferedReader(self._reader)
 
     def handle(self):
+        self.wfile = self._answer = _AnswerWriter(self.connection)
         try:
             super().handle()
         except OSError:
@@ -116,13 +164,32 @@ class _Handler(WSGIRequestHandler):
             return False
         return parsed
 
+    def finish(self):
+        try:
+            super().finish()
+        finally:
+            # Only an answer that went out is worth reading on for, and never past the request deadline.
+            deadline = min(time.monotonic() + DRAIN_DEADLINE_S, self._reader.deadline)
+            if (self._answer.sent and deadline > time.monotonic()
+                    and self.server.begin_drain(self.connection)):
+                _drain_after_answer(self.connection, deadline)
+
     def log_message(self, *_):
         # Request paths may contain identifiers. Do not log them or device headers.
         pass
 
 
 class _Server(ThreadingMixIn, WSGIServer):
-    """One daemon thread per connection: ``MAX_REQUEST_THREADS``, plus ``STOP_RESERVED_THREADS`` for Stop."""
+    """One daemon thread per connection: ``MAX_REQUEST_THREADS``, plus ``STOP_RESERVED_THREADS`` for Stop.
+
+    Once an answer has gone out, its thread drains the connection (``_drain_after_answer``) outside
+    both of those: it gives up its slot first (``begin_drain``), and at most ``MAX_DRAIN_THREADS``
+    connections drain at once, each for at most ``DRAIN_DEADLINE_S`` and never past its own request
+    deadline. So the threads stay bounded (and still counted toward ``MAX_LIVE_THREADS`` until
+    ``_forget`` runs when the thread ends), and a client that keeps its connection open after the
+    answer holds nothing the page or its Stop needs. A connection that got no answer (a deadline, a
+    client gone) or was evicted to make room is not drained at all.
+    """
     daemon_threads = True
 
     def __init__(self, *args):
@@ -130,6 +197,8 @@ class _Server(ThreadingMixIn, WSGIServer):
         self._live = 0        # connection threads started and not yet ended (MAX_LIVE_THREADS)
         self._reading = {}    # connections still sending headers, oldest first
         self._working = {}    # connections whose request is being answered -> is it a Stop
+        self._draining = set()  # answered connections whose unread request bytes are being dropped
+        self._evicted = set()   # connections shut to make room: never drained
         super().__init__(*args)
 
     def process_request(self, request, client_address):
@@ -145,6 +214,7 @@ class _Server(ThreadingMixIn, WSGIServer):
             if full and spare and self._reading:
                 evicted = next(iter(self._reading))
                 del self._reading[evicted]
+                self._evicted.add(evicted)
                 full = False
             if not full:
                 self._reading[request] = None
@@ -191,11 +261,30 @@ class _Server(ThreadingMixIn, WSGIServer):
             self._working[request] = stop
             return True
 
+    def begin_drain(self, request):
+        """The answer is out: give up the connection's slot. True: its thread may drain it now.
+
+        Its request thread (or its place in Stop's reserve) is free from here on, so a client that
+        keeps its connection open after the answer holds no slot the page or its Stop needs. Its
+        thread still counts toward ``_live`` until ``_forget`` runs when the thread ends. The drain
+        has its own bound: a connection evicted to make room, or one past ``MAX_DRAIN_THREADS``, is
+        let go at once with no drain.
+        """
+        with self._gate:
+            self._reading.pop(request, None)
+            self._working.pop(request, None)
+            if request in self._evicted or len(self._draining) >= MAX_DRAIN_THREADS:
+                return False
+            self._draining.add(request)
+            return True
+
     def _forget(self, request):
         """Once for each connection given a thread: when that thread ends, or when it could not be started."""
         with self._gate:
             self._reading.pop(request, None)
             self._working.pop(request, None)
+            self._draining.discard(request)
+            self._evicted.discard(request)
             self._live -= 1
 
 

@@ -98,7 +98,7 @@ class DarwinHooks:
         try:
             result = call(['launchctl', 'print', service],
                           check=True, text=True, capture_output=True, timeout=15)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
             raise RuntimeError(_LAUNCH_AGENT_REFUSAL) from exc
         stdout = result.stdout if isinstance(getattr(result, 'stdout', ''), str) else ''
         if service not in stdout or 'state = running' not in stdout:

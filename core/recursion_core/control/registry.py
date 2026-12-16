@@ -102,6 +102,7 @@ class OwnerLockTable:
         self._cv = threading.Condition()
         self._owner: dict[str, str] = {}
         self._count: dict[str, int] = {}
+        self._held_by_owner: dict[str, set[str]] | None = {}
 
     def acquire(self, owner: str, keys: list[str]) -> None:
         if not isinstance(owner, str) or not owner:
@@ -110,7 +111,12 @@ class OwnerLockTable:
         if not ordered:
             return
         with self._cv:
-            held = [key for key, who in self._owner.items() if who == owner]
+            # Exact strings have stable equality and hashes. Preserve the original comparison
+            # behavior for subclasses and other key types by falling back to the scan.
+            if type(owner) is not str or any(type(key) is not str for key in ordered):
+                self._held_by_owner = None
+            held = (self._held_by_owner.get(owner, ()) if self._held_by_owner is not None
+                    else [key for key, who in self._owner.items() if who == owner])
             fresh = [key for key in ordered if self._owner.get(key) != owner]
             if held and fresh and min(fresh) < max(held):
                 raise LockOrderError(min(fresh), max(held))
@@ -122,6 +128,11 @@ class OwnerLockTable:
                 else:
                     self._owner[key] = owner
                     self._count[key] = 1
+                    if self._held_by_owner is not None:
+                        held = self._held_by_owner.get(owner)
+                        if held is None:
+                            held = self._held_by_owner[owner] = set()
+                        held.add(key)
 
     def release(self, owner: str, keys: list[str]) -> None:
         with self._cv:
@@ -133,7 +144,13 @@ class OwnerLockTable:
                 self._count[key] -= 1
                 if self._count[key] == 0:
                     del self._count[key]
+                    actual_owner = self._owner[key]
                     del self._owner[key]
+                    if self._held_by_owner is not None:
+                        held = self._held_by_owner[actual_owner]
+                        held.remove(key)
+                        if not held:
+                            del self._held_by_owner[actual_owner]
             self._cv.notify_all()
 
     def held_keys(self) -> list[str]:

@@ -47,6 +47,8 @@ def state_dir(environ):
 def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep_seconds=5):
     """``plugins`` are plain registries an embedding caller already holds (tests); ``plugin_dirs``
     are installed plugin directories, which only the composed daemon loads, through the loader."""
+    from contextlib import ExitStack
+
     require_posix()  # Windows: typed PlatformUnsupported before any lock, state, socket or GUI
     require_free_threaded()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(process)d] %(levelname)s %(name)s: %(message)s')
@@ -55,9 +57,12 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
     runtime = Path(select().runtime_dir())
     state = state_dir(os.environ)
     stopped = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-    signal.signal(signal.SIGINT, lambda *_: stopped.set())
-    with UserLock(runtime):
+    with ExitStack() as stack:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(number, lambda *_: stopped.set())
+            if previous is not None:
+                stack.callback(signal.signal, number, previous)
+        stack.enter_context(UserLock(runtime))
         # Read at daemon start in this build; a later reload may call settings.load again. Nothing at this
         # head uses the values before the lock, so they are read and recorded only by the daemon that holds
         # it: a start refused with AlreadyRunning leaves no record of a file no running daemon holds.

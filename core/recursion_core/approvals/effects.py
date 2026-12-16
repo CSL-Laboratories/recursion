@@ -81,6 +81,17 @@ class EffectRefused(Exception):
 
 # -- reading an engine's call ------------------------------------------------------------------------------
 
+def _strict_integer(token: str):
+    # The JSON scanner supplies only -?(0|[1-9][0-9]*). Bound the conversion before int's
+    # digit limit, keeping even arbitrarily long integers an integer_out_of_range refusal.
+    if len(token) > 17:
+        raise EffectRefused("integer_out_of_range")
+    value = int(token)
+    if not -MAX_INT <= value <= MAX_INT:
+        raise EffectRefused("integer_out_of_range")
+    return value
+
+
 def _strict_number(token: str):
     try:
         exact = decimal.Decimal(token)
@@ -120,7 +131,7 @@ def read_json_strict(text: object):
     if not isinstance(text, str):
         raise EffectRefused("not_json")
     try:
-        value = json.loads(text, object_pairs_hook=_no_duplicates, parse_int=_strict_number,
+        value = json.loads(text, object_pairs_hook=_no_duplicates, parse_int=_strict_integer,
                            parse_float=_strict_number, parse_constant=_not_a_number)
     except EffectRefused:
         raise

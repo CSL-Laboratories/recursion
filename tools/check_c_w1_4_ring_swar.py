@@ -263,12 +263,15 @@ def _self_check() -> None:
 
 def _tree_digest() -> str:
     digest = hashlib.sha256()
+    root_abs = os.path.abspath(ROOT)
+    lead = root_abs.rstrip("/\\") + os.sep
     for top in (PACKAGE, ROOT / "tools"):
-        for path in sorted(top.rglob("*")):
-            if "__pycache__" in path.parts or not path.is_file():
+        for item in sorted(top.rglob("*")):
+            if "__pycache__" in item.parts or not item.is_file():
                 continue
-            digest.update(path.relative_to(ROOT).as_posix().encode("utf-8") + b"\0")
-            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            rel = os.path.abspath(item)[len(lead):].replace(os.sep, "/")
+            digest.update(rel.encode("utf-8") + b"\0")
+            digest.update(hashlib.sha256(item.read_bytes()).digest())
     return digest.hexdigest()
 
 
@@ -282,14 +285,17 @@ def _cut(core: Path, rel: str, line: str, replacement: str) -> bytes:
     """Cut one line of the copy in place and return the file's bytes from before the cut."""
     path = core / rel
     raw = path.read_bytes()
-    rows = raw.decode("ascii").split("\n")
+    parts = raw.decode("ascii").splitlines(keepends=True)
+    endings = ["\r\n" if p.endswith("\r\n") else ("\n" if p.endswith("\n") else "") for p in parts]
+    rows = [p[:-len(e)] if e else p for p, e in zip(parts, endings)]
     hits = [index for index, row in enumerate(rows) if row.strip() == line]
     if len(hits) != 1:
         raise SystemExit(f"check-c: {rel} holds {line!r} {len(hits)} times, not once")
-    row = rows[hits[0]]
+    idx = hits[0]
+    row = rows[idx]
     indent = row[:len(row) - len(row.lstrip(" "))]
-    rows[hits[0]] = indent + replacement
-    cut = "\n".join(rows).encode("ascii")
+    parts[idx] = indent + replacement + endings[idx]
+    cut = "".join(parts).encode("ascii")
     if cut == raw:
         raise SystemExit(f"check-c: the cut of {rel} changes nothing")
     path.write_bytes(cut)

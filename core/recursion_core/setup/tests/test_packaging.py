@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import sysconfig
@@ -55,6 +56,33 @@ def _must_not_ship(name: str) -> bool:
     return ("tests" in parts or "__pycache__" in parts or base.endswith((".md", ".pyc", "_test.py", "_tests.py", ".test.py"))
             or base.startswith("test_") or base.startswith("evidence_") or base in ("b6_evidence.py", "requirements.txt")
             or "fixtures" in parts or name.startswith("recursion_core/routes/tools/"))
+
+
+def _glob_regex(glob: str) -> re.Pattern:
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("/**", i) and i + 3 == len(glob):
+            out.append("(?:/.*)?")
+            i += 3
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif glob[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    return re.compile("".join(out))
+
+
+def _excluded_by(name: str, globs) -> bool:
+    parts = name.split("/")
+    candidates = ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
+    return any(_glob_regex(glob).fullmatch(candidate) for glob in globs for candidate in candidates)
 
 
 class PyprojectTests(unittest.TestCase):
@@ -101,6 +129,24 @@ class PyprojectTests(unittest.TestCase):
         self.assertEqual((backend["module-root"], backend["module-name"]), ("core", "recursion_core"))
         self.assertTrue(os.path.isfile(os.path.join(REPO, backend["module-root"], backend["module-name"], "__init__.py")))
 
+    def test_wheel_exclude_keeps_must_ship_and_drops_test_helpers_and_staged_subsystems(self):
+        backend = _pyproject()["tool"]["uv"]["build-backend"]
+        wheel_exclude = backend["wheel-exclude"]
+        source_exclude = backend["source-exclude"]
+        for path in sorted(MUST_SHIP):
+            with self.subTest(must_ship=path):
+                self.assertFalse(_excluded_by(path, wheel_exclude))
+                self.assertFalse(_excluded_by("core/" + path, source_exclude))
+        for helper in (
+            "recursion_core/computer_site/__init__.py",
+            "recursion_core/routes/prefix_sim.py",
+            "recursion_core/tui/frame_oracle.py",
+            "recursion_core/win32/fake.py",
+            "recursion_core/vfs/ops.py",
+        ):
+            with self.subTest(excluded=helper):
+                self.assertTrue(_excluded_by(helper, wheel_exclude))
+
 
 @unittest.skipUnless(UV and os.path.isfile(UV), "set RECURSION_PACKAGING_UV to a uv binary to build the wheel")
 @unittest.skipUnless(sys.platform.startswith("linux"), "the daemon and its unit are Linux-only")
@@ -129,18 +175,21 @@ class BuiltWheelTests(unittest.TestCase):
             info = next(name for name in names if name.endswith(".dist-info/METADATA"))
             metadata = wheel.read(info).decode()
             entry_points = wheel.read(info.replace("METADATA", "entry_points.txt")).decode()
+        wheel_exclude = _pyproject()["tool"]["uv"]["build-backend"]["wheel-exclude"]
         files = {name for name in names if name.startswith("recursion_core/")}
         self.assertEqual(MUST_SHIP - files, set())
-        self.assertEqual(sorted(name for name in names if _must_not_ship(name)), [])
+        self.assertEqual(sorted(name for name in names if _must_not_ship(name) or _excluded_by(name, wheel_exclude)), [])
         self.assertEqual({name.split("/")[0] for name in names},
                          {"recursion_core", os.path.basename(self.wheel).split("-py3")[0] + ".dist-info"})
-        # Every runtime module of the checkout ships.
+        # Every runtime module not excluded by wheel-exclude ships.
         expected = set()
+        core_lead = os.path.abspath(os.path.dirname(PACKAGE_DIR)).rstrip("/\\") + os.sep
         for dirpath, dirnames, filenames in os.walk(PACKAGE_DIR):
             dirnames[:] = [d for d in dirnames if d not in ("tests", "__pycache__")]
-            for name in filenames:
-                rel = os.path.relpath(os.path.join(dirpath, name), os.path.dirname(PACKAGE_DIR)).replace(os.sep, "/")
-                if not _must_not_ship(rel) and not name.endswith((".pyc", ".sh")):
+            rel_dir = os.path.abspath(dirpath)[len(core_lead):].replace(os.sep, "/")
+            for filename in filenames:
+                rel = f"{rel_dir}/{filename}"
+                if not _must_not_ship(rel) and not _excluded_by(rel, wheel_exclude) and not filename.endswith((".pyc", ".sh")):
                     expected.add(rel)
         self.assertEqual(expected - files, set())
         self.assertIn("recursiond = recursion_core._entrypoints:main", entry_points)

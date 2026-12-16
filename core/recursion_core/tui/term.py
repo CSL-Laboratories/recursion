@@ -57,7 +57,7 @@ READ_BYTES = 4096
 FLAGS = {"--plain": "plain", "--screen-reader": "plain", "--no-alt-screen": "no_alt_screen", "--no-color": "no_color",
          "--print-keys": "print_keys"}
 USAGE = ("usage: recursion-tui [--plain | --screen-reader] [--no-alt-screen] [--no-color] [--keys FILE] "
-         "[--print-keys]")
+         "[--frame-hz 0|120] [--print-keys]")
 KEYS_FILE = ("recursion", "tui-keys.toml")  # under $XDG_CONFIG_HOME, or ~/.config
 
 
@@ -381,6 +381,18 @@ def main(argv: list[str], api_factory: Callable[[], object] | None, *, stdin: Te
         elif arg.startswith("--keys="):
             keys_file = arg[len("--keys="):]
             if not keys_file:
+                unknown.append(arg)
+        elif arg == "--frame-hz" and args:
+            raw_hz = args.pop(0)
+            try:
+                frame_hz = check_frame_hz(int(raw_hz))
+            except ValueError:
+                unknown.append(f"--frame-hz {raw_hz}")
+        elif arg.startswith("--frame-hz="):
+            raw_hz = arg[len("--frame-hz="):]
+            try:
+                frame_hz = check_frame_hz(int(raw_hz))
+            except ValueError:
                 unknown.append(arg)
         elif arg in FLAGS:  # a flag only where a flag stands: a --keys value is a path (review 1 of #404)
             modes.add(FLAGS[arg])

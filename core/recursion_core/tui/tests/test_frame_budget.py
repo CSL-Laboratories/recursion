@@ -392,6 +392,42 @@ class FrameHzWiringTests(unittest.TestCase):
         self.assertLessEqual(mean_interval, slot_s * 1.15)
         self.assertTrue(all(iv >= slot_s * 0.75 for iv in intervals), intervals)
 
+    def test_frame_hz_120_wires_swar_sanitizer_and_cli_flag(self) -> None:
+        from recursion_core.tui import sanitize, swar
+
+        app0 = TuiApp(None, clock=Clock(), frame_hz=0)
+        app120 = TuiApp(None, clock=Clock(), frame_hz=120)
+        payload = b"hello \x1b[31mred\x1b[0m \xc2\x85 end\n"
+        app0.on_event({"run_id": "r1", "text": payload})
+        app120.on_event({"run_id": "r1", "text": payload})
+        self.assertIsInstance(app0.outputs["r1"].sanitizer, sanitize.OutputSanitizer)
+        self.assertIsInstance(app120.outputs["r1"].sanitizer, swar.SwarSanitizer)
+        self.assertEqual(list(app120.outputs["r1"].lines), list(app0.outputs["r1"].lines))
+
+        # CLI flag --frame-hz parses 0 and 120, passing through to interactive, and refuses invalid values.
+        for argv, want in ((["--frame-hz", "120"], 120), (["--frame-hz=120"], 120), (["--frame-hz=0"], 0)):
+            with self.subTest(argv=argv):
+                out, apps = _Stdout(), []
+                terminal = _Terminal(out, 1)
+                fake_tty = io.StringIO("")
+                fake_tty.isatty = lambda: True  # type: ignore[method-assign]
+                out.isatty = lambda: True  # type: ignore[method-assign]
+                code = term.main(argv, lambda: FakeDriver().api, stdin=fake_tty, stdout=out,
+                                 environ={"TERM": "xterm"}, terminal=terminal, stderr=io.StringIO(),
+                                 close_stop_wait_ms=0)
+                self.assertEqual(code, 0)
+                if want == 120:
+                    self.assertIn(fb.SLOT_NS_120HZ / 4 / 1e9, terminal.timeouts)
+                else:
+                    self.assertLessEqual(set(terminal.timeouts), {0.1, 0.01})
+        for bad in (["--frame-hz", "60"], ["--frame-hz=abc"], ["--frame-hz="], ["--frame-hz"]):
+            with self.subTest(bad=bad):
+                err = io.StringIO()
+                code = term.main(bad, lambda: FakeDriver().api, stdin=io.StringIO(""), stdout=io.StringIO(),
+                                 stderr=err, environ={})
+                self.assertEqual(code, 2)
+                self.assertIn("usage error", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

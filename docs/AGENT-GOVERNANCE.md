@@ -287,14 +287,18 @@ the PR author files it titled `Stuck PR threads: recursion#<PR>` with
 ## Review loop
 
 Codex reviews. Claude fixes on a human `@claude` request (`.github/workflows/claude.yml`).
-If a review thread stays stuck -- Claude said it needs a human / could not fix, or the
-thread is still open more than six hours (configurable) after Claude's last reply --
-[`.github/workflows/stuck-thread-watch.yml`](../.github/workflows/stuck-thread-watch.yml)
-posts one `@codex review` comment (via `CODEX_TRIGGER_PAT`; skipped with a notice if that
-secret is missing). A Codex **MEDIATE** verdict updates one Linear Triage roll-up per PR
-titled `Stuck PR threads: recursion#<PR>`, labeled `needs-decision`, with a checklist of
-stuck threads (update that issue; do not file one issue per thread). The watcher skips
-drafts, merged/closed PRs, and PRs approved on the current head with green checks.
+**Scope limitation (CSL-648):** [`.github/workflows/stuck-thread-watch.yml`](../.github/workflows/stuck-thread-watch.yml)
+and `.github/scripts/stuck_thread_watch.py` currently match only threads opened by the
+retired legacy automated reviewer login (retargeting or removal is tracked under `CSL-648`),
+so Codex-authored review threads do not currently trigger automatic mediation or roll-up
+and must be tracked manually when stuck. For eligible legacy threads that stay stuck --
+Claude said it needs a human / could not fix, or the thread is still open more than six
+hours (configurable) after Claude's last reply -- the watcher posts one `@codex review`
+comment (via `CODEX_TRIGGER_PAT`; skipped with a notice if that secret is missing). A
+Codex **MEDIATE** verdict updates one Linear Triage roll-up per PR titled `Stuck PR
+threads: recursion#<PR>`, labeled `needs-decision`, with a checklist of stuck threads
+(update that issue; do not file one issue per thread). The watcher skips drafts,
+merged/closed PRs, and PRs approved on the current head with green checks.
 
 Codex is asked to emit a per-thread `CODEX-THREAD: RESOLVE|DECIDE|MISSING|AMBIGUOUS` block
 plus the inspected `HEAD` SHA. If the ruling is `RESOLVE`, that SHA is the PR's current

@@ -20,7 +20,7 @@ import threading
 
 from recursion_core import settings
 from recursion_core.control import accept_risk
-from . import (Daemon, Registry, SystemdUserManager, UserLock, check_operator_linger,
+from . import (EX_TEMPFAIL, Daemon, Registry, SystemdUserManager, UserLock, check_operator_linger,
                refuse_engine_user, require_free_threaded, require_posix)
 
 from .control_adapter import compose_control
@@ -70,7 +70,12 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
         for line in settings.tier_lines(loaded):  # who may change each row, after every `settings: ` line
             log.info('%s', line)
         injected = client is not None or door is not None
-        daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())
+        registry = Registry(state)
+        failed = []
+        # D45: the registry's FAILED latch ends this daemon with EX_TEMPFAIL (75); systemd's Restart=on-failure starts
+        # it again, and that open is the reload. Outside systemd it is not restarted.
+        registry.on_failed = lambda: (failed.append(EX_TEMPFAIL), stopped.set())
+        daemon = Daemon(registry, SystemdUserManager() if injected else EngineUnitManager())
         gui = composed = None
         try:
             daemon.sweep()
@@ -91,6 +96,10 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
                 if gui is None:
                     gui = _start_gui(client, door, plugins, port, announced=announced)
                     announced = gui is None
+        except Exception:                     # the latch fired: every error after it ends the daemon with 75
+            if not failed:
+                raise
+            log.exception('the registry is FAILED; the daemon ends with EX_TEMPFAIL')
         finally:
             try:
                 if gui is not None:
@@ -101,6 +110,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
                         composed.close()
                 finally:
                     daemon.close()  # Deliberately do not stop independent run services.
+        if failed:
+            raise SystemExit(failed[0])
 
 
 def _start_gui(client, door, plugins, port, *, announced):

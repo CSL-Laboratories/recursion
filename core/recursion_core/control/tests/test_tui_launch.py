@@ -197,6 +197,44 @@ class TuiHelpAndVersionTests(unittest.TestCase):
         self.assertLess(elapsed, 2.0)
         self.assertTrue(all(sock.closed for sock in sockets))
 
+    def test_abort_during_connect_sends_nothing_and_closes_socket(self):
+        import socket
+        import threading
+        from types import SimpleNamespace
+        from recursion_core.control import resident as resident_mod
+
+        client_sock, server_sock = socket.socketpair()
+        self.addCleanup(client_sock.close)
+        self.addCleanup(server_sock.close)
+        connecting = threading.Event()
+        proceed = threading.Event()
+
+        def slow_connect(_path, *, timeout_s):
+            connecting.set()
+            proceed.wait(5.0)
+            return client_sock
+
+        api = resident_mod.ResidentAPI(
+            "/tmp/fake.sock",
+            timeout_s=5.0,
+            connect=slow_connect,
+            peer_uid_check=lambda _s: SimpleNamespace(uid=1, pid=1),
+            expected_uid=1,
+            epoch_of=lambda _p: (1, 1, 1),
+        )
+        out: list[dict] = []
+        worker = threading.Thread(target=lambda: out.append(api.call("run.list", {})))
+        worker.start()
+        self.assertTrue(connecting.wait(2.0))
+        api.abort()
+        proceed.set()
+        worker.join(2.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(client_sock.fileno(), -1)
+        self.assertEqual(out, [{"code": "control_api_unavailable", "delivered": False, "detail": "client_closed"}])
+        server_sock.settimeout(0.5)
+        self.assertEqual(server_sock.recv(64), b"")
+
     @unittest.skipUnless(POSIX, "the daemon-down case needs a runtime folder to look for the socket in")
     def test_a_non_tty_run_still_reads_unavailable(self):  # T-W2-9
         with tempfile.TemporaryDirectory(prefix="rc-tui-launch-") as runtime:

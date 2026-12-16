@@ -70,6 +70,14 @@ class AgentDocsBudgetTests(unittest.TestCase):
             with self.subTest(path=rel):
                 self.assertIn(f"{rel} text eol=lf", lines)
 
+    def test_governance_handbook_is_fixer_protected_and_codeowned(self) -> None:
+        from scripts.ci import claude_fixer_publish as pub
+
+        self.assertTrue(pub.is_protected("docs/AGENT-GOVERNANCE.md"))
+        self.assertTrue(pub.is_protected("DOCS/agent-governance.md"))
+        codeowners = (ROOT / ".github" / "CODEOWNERS").read_text(encoding="utf-8")
+        self.assertIn("docs/AGENT-GOVERNANCE.md ", codeowners)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

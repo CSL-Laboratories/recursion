@@ -108,8 +108,10 @@ class ResidentAPI:
         self._peer_uid_check, self._expected_uid = peer_uid_check, expected_uid
         self._connect, self._epoch_of = connect, epoch_of
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._sock = None
         self._epoch = None
+        self._aborted = False
         self._next_id = 0
         self.connections = 0  # how many connections were made, for the reader of a test or a log
         self.peer_pid = None  # the daemon's pid as the kernel gave it at the last connect, where it gives one
@@ -121,6 +123,9 @@ class ResidentAPI:
         if params is not None and not isinstance(params, Mapping):
             return _unavailable(False, "not_sent:params_not_object")
         with self._lock:
+            if self._is_aborted():
+                self._drop()
+                return _unavailable(False, "client_closed")
             request_id = self._next_id + 1
             message = {"op": "control", "method": method, "params": dict(params or {}), "id": request_id}
             try:
@@ -130,11 +135,22 @@ class ResidentAPI:
             except (TypeError, ValueError):
                 return _unavailable(False, "not_sent:frame_not_json")
             self._next_id = request_id
-            return self._exchange(frame, request_id)
+            try:
+                return self._exchange(frame, request_id)
+            finally:
+                if self._is_aborted():
+                    self._drop()
+
+    def _is_aborted(self) -> bool:
+        with self._state_lock:
+            return self._aborted
 
     def _exchange(self, frame: bytes, request_id: int) -> dict:
         reconnected = False
         while True:
+            if self._is_aborted():
+                self._drop()
+                return _unavailable(False, "client_closed")
             if self._sock is not None and self._is_stale():
                 self._drop()
                 return _unavailable(False, "stale_epoch")
@@ -142,7 +158,14 @@ class ResidentAPI:
                 refused = self._open()
                 if refused is not None:
                     return refused
-            sock = self._sock
+            with self._state_lock:
+                if self._aborted or self._sock is None:
+                    sock = None
+                else:
+                    sock = self._sock
+            if sock is None:
+                self._drop()
+                return _unavailable(False, "client_closed")
             written = 0
             deadline = time.monotonic() + self._timeout_s
             try:
@@ -157,6 +180,9 @@ class ResidentAPI:
                         raise ConnectionError("server closed during write")
                     written += sent
             except OSError as err:
+                if self._is_aborted():
+                    self._drop()
+                    return _unavailable("unknown" if written else False, "client_closed")
                 refusal = self._pending_refusal(sock) if not isinstance(err, TimeoutError) else None
                 if refusal is not None:
                     self._drop()
@@ -214,6 +240,8 @@ class ResidentAPI:
     # -- the connection --------------------------------------------------------------------------
     def _open(self) -> dict | None:
         """Connect and check the peer; None when the connection is ready, else the call's answer."""
+        if self._is_aborted():
+            return _unavailable(False, "client_closed")
         try:
             before = self._epoch_of(self.path)
         except Exception:
@@ -238,7 +266,16 @@ class ResidentAPI:
         except BaseException:
             sock.close()
             raise
-        self._sock, self._epoch = sock, epoch
+        aborted = False
+        with self._state_lock:
+            if self._aborted:
+                aborted = True
+            else:
+                self._sock = sock
+        if aborted:
+            sock.close()
+            return _unavailable(False, "client_closed")
+        self._epoch = epoch
         self.connections += 1
         return None
 
@@ -286,7 +323,9 @@ class ResidentAPI:
         return self._refused(refusal) if refusal is not None else None
 
     def _drop(self) -> None:
-        sock, self._sock, self._epoch = self._sock, None, None
+        with self._state_lock:
+            sock, self._sock = self._sock, None
+        self._epoch = None
         if sock is not None:
             try:
                 sock.close()
@@ -294,6 +333,31 @@ class ResidentAPI:
                 pass
 
     # -- lifetime --------------------------------------------------------------------------------
+    def abort(self) -> None:
+        """Non-blocking close for interactive exit: drops idle socket immediately, or signals an
+        in-flight socket with SHUT_RDWR without blocking behind a stalled request lock."""
+        with self._state_lock:
+            self._aborted = True
+            sock = self._sock
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drop()
+            finally:
+                self._lock.release()
+            return
+        if sock is not None:
+            shutdown = getattr(sock, "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        if self._lock.acquire(blocking=False):
+            try:
+                self._drop()
+            finally:
+                self._lock.release()
+
     def close(self) -> None:
         with self._lock:
             self._drop()

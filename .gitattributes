@@ -15,3 +15,9 @@ tools/check_public_scope.py text eol=lf
 # The UI end-to-end leg's files are pinned ASCII LF by its contract test (and harness_bridge.py serves bytes),
 # so a checkout with core.autocrlf=true writes them as committed.
 desktop/tests/e2e/** text eol=lf
+
+# Agent instruction and governance docs are pinned LF-only ASCII by tools/test_agent_docs_budget.py,
+# so a checkout with core.autocrlf=true writes them as committed.
+AGENTS.md text eol=lf
+CLAUDE.md text eol=lf
+docs/AGENT-GOVERNANCE.md text eol=lf

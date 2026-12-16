@@ -195,6 +195,10 @@ def _turn_id(container: object) -> str | None:
     return tid if isinstance(tid, str) and tid else None
 
 
+def _matches_turn(turn_id: str | None, msg_turn_id: str | None) -> bool:
+    return turn_id is None or msg_turn_id is None or msg_turn_id == turn_id
+
+
 class _Rpc:
     def __init__(self, adapter: CodexAdapter, process, deadline_at: float, events: list, model: str,
                  connection_id: str) -> None:
@@ -233,9 +237,10 @@ class _Rpc:
 
     def _take_early_completion(self, turn_id: str | None) -> dict | None:
         early, self._early_completions = self._early_completions, {}
-        if turn_id is not None:
-            return early.get(turn_id)
-        return next(iter(early.values()), None)
+        for msg_turn_id, msg in early.items():
+            if _matches_turn(turn_id, msg_turn_id):
+                return msg
+        return None
 
     def until_turn_completed(self, rid: str, turn_id: str | None = None) -> dict:
         pending = self._take_early_completion(turn_id)
@@ -245,8 +250,7 @@ class _Rpc:
             else:
                 msg = self._next()
             if "id" not in msg and msg.get("method") == "turn/completed":
-                msg_turn_id = _turn_id(msg.get("params"))
-                if turn_id is not None and msg_turn_id is not None and msg_turn_id != turn_id:
+                if not _matches_turn(turn_id, _turn_id(msg.get("params"))):
                     continue
                 self.end_usage()
                 params = msg.get("params")

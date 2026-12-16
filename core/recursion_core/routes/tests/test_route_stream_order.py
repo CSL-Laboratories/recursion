@@ -60,6 +60,21 @@ class RouteStreams(unittest.TestCase):
             {"id": 4, "result": {"turn": {"id": "new"}}})
         self.assertEqual((result["code"], result["text"]), (None, "fresh"))
 
+    def test_idless_completion_accepted_before_and_after_turn_start(self):
+        item = {"type": "agentMessage", "text": "ok"}
+        completion = {"method": "turn/completed", "params": {"turn": {"status": "completed"}}}
+        start_reply = {"id": 4, "result": {"turn": {"id": "new"}}}
+        for tail in (
+            ({"method": "item/completed", "params": {"item": item}}, completion, start_reply),
+            (start_reply, {"method": "item/completed", "params": {"item": item}}, completion),
+        ):
+            with self.subTest(early=tail[1] is completion):
+                result = self.run_stream(
+                    {"id": 1, "result": {}}, {"id": 2, "result": {}},
+                    {"id": 3, "result": {"thread": {"id": "t"}}},
+                    *tail)
+                self.assertEqual((result["code"], result["text"]), (None, "ok"))
+
     def test_empty_tag_keeps_nested_limit(self):
         error = {"code": -32000, "codexErrorInfo": "", "data": {"codexErrorInfo": "usageLimitExceeded"}}
         result = self.run_stream({"id": 1, "result": {}}, {"id": 2, "error": error})

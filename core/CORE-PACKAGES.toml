@@ -215,7 +215,7 @@ builds_it = [
 [[package]]
 name = "setup"
 section = "for_owner"
-what = "Setup and agent install, named by the hooks seam: today the tests of the recursiond command and its packaging."
+what = "Host setup commands (doctor, up, observe, dry-run import), config introspection, sign-in deny/open guards, adapter posture, and hooks."
 builds_it = [
   { kind = "lane", ref = "D1", contract = "pinned" },
 ]

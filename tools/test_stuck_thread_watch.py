@@ -31,6 +31,7 @@ SCRIPT = ROOT / ".github" / "scripts" / "stuck_thread_watch.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "stuck-thread-watch.yml"
 AGENTS = ROOT / "AGENTS.md"
 CLAUDE = ROOT / "CLAUDE.md"
+GOVERNANCE = ROOT / "docs" / "AGENT-GOVERNANCE.md"
 CONTRIBUTING = ROOT / "CONTRIBUTING.md"
 
 DEVIN = "devin-ai-integration[bot]"
@@ -2793,34 +2794,40 @@ class WorkflowAndDocsTests(unittest.TestCase):
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
         self.agents = AGENTS.read_text(encoding="utf-8")
         self.claude = CLAUDE.read_text(encoding="utf-8")
+        self.governance = GOVERNANCE.read_text(encoding="utf-8")
         self.contributing = CONTRIBUTING.read_text(encoding="utf-8")
 
-    def test_agents_and_claude_are_identical(self) -> None:
-        self.assertEqual(self.agents, self.claude)
+    def test_claude_points_to_agents_and_governance(self) -> None:
+        self.assertIn("AGENTS.md", self.claude)
+        self.assertIn("docs/AGENT-GOVERNANCE.md", self.claude)
+        self.assertIn("docs/AGENT-GOVERNANCE.md", self.agents)
 
     def test_docs_point_at_the_workflow(self) -> None:
-        for text in (self.agents, self.claude):
-            self.assertIn("stuck-thread-watch.yml", text)
-            self.assertIn("Codex reviews", text)
-            self.assertIn("@codex review", text)
-            self.assertIn("needs-decision", text)
-            self.assertIn("Stuck PR threads: recursion#", text)
-            self.assertRegex(text, r"do not\s+file one issue per thread")
-            self.assertIn("one watcher cycle", text)
-            self.assertIn("the PR author files it", text)
-            self.assertIn("<!-- stuck-pr-threads:recursion#<PR> -->", text)
-            self.assertIn("csl-<N>-<slug>", text)
-            self.assertIn("Fixes CSL-N", text)
-            self.assertNotIn("Commit to `loop/work/<task-id>`", text)
-            self.assertNotIn("Branch naming is deferred to", text)
-            self.assertIn("CODEX-THREAD", text)
-            self.assertIn("CODEX_TRIGGER_PAT", text)
-        self.assertIn(".github/workflows/stuck-thread-watch.yml", self.agents)
-        self.assertIn("resolveReviewThread", self.agents)
-        self.assertIn("github-actions[bot]", self.agents)
-        self.assertIn("never resolved unless Codex was explicitly asked", self.agents)
+        self.assertIn("csl-<N>-<slug>", self.agents)
+        self.assertIn("stuck-thread-watch.yml", self.agents)
+        text = self.governance
+        self.assertIn("stuck-thread-watch.yml", text)
+        self.assertIn("Codex reviews", text)
+        self.assertIn("@codex review", text)
+        self.assertIn("needs-decision", text)
+        self.assertIn("Stuck PR threads: recursion#", text)
+        self.assertRegex(text, r"do not\s+file one issue per thread")
+        self.assertIn("one watcher cycle", text)
+        self.assertIn("the PR author files it", text)
+        self.assertIn("<!-- stuck-pr-threads:recursion#<PR> -->", text)
+        self.assertIn("csl-<N>-<slug>", text)
+        self.assertIn("Fixes CSL-N", text)
+        self.assertNotIn("Commit to `loop/work/<task-id>`", text)
+        self.assertNotIn("Branch naming is deferred to", text)
+        self.assertIn("CODEX-THREAD", text)
+        self.assertIn("CODEX_TRIGGER_PAT", text)
+        self.assertIn(".github/workflows/stuck-thread-watch.yml", text)
+        self.assertIn("resolveReviewThread", text)
+        self.assertIn("github-actions[bot]", text)
+        self.assertIn("never resolved unless Codex was explicitly asked", text)
         self.assertIn(
-            "AGENTS.md#when-claude-cant-fix-a-review-thread", self.contributing
+            "docs/AGENT-GOVERNANCE.md#when-claude-cant-fix-a-review-thread",
+            self.contributing,
         )
         self.assertIn("csl-<N>-<slug>", self.contributing)
         self.assertIn("Fixes CSL-N", self.contributing)

@@ -26,7 +26,7 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.tui import protocol as p
 from recursion_core.tui import sessions as s
-from recursion_core.tui._api_call import call_api
+from recursion_core.tui.protocol import call_api
 from recursion_core.tui.events import LOG_CAP, Event, EventLog
 from recursion_core.tui.keymap import BY_ID, PLUGIN_PREFIX, Keymap, Pending, Unbound, show_sequence
 from recursion_core.tui.keys import Key, Paste

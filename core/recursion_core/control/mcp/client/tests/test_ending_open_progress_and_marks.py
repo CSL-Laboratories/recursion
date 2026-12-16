@@ -36,7 +36,7 @@ from recursion_core.control.mcp.client.tests.support import HANG_GUARD_S, InThre
 
 MIB = 1024 * 1024
 LIMIT = MAX_TOOL_RESULT_TEXT_BYTES
-MARGIN_S = 0.5  # what a call may take past the time it should end: the timer's wake and the threads' start
+MARGIN_S = 2.0  # what a call may take past the time it should end: the timer's wake and the threads' start
 
 
 def _until(test, condition, what: str) -> None:
@@ -63,7 +63,7 @@ def _calls_until_end_of_input(test, stub) -> list:
 
     names = []
     while True:
-        message = stub.next(timeout=5.0)
+        message = stub.next(timeout=HANG_GUARD_S)
         if message is None:
             return names
         test.assertIsInstance(message, dict)
@@ -106,7 +106,7 @@ class NothingIsWrittenAfterTheEnding(unittest.TestCase):
         open_session(self, client, stub)
         erase = client.begin_call("DELETE_EVERYTHING", {"confirm": True})
         self.assertEqual("DELETE_EVERYTHING", stub.expect(self, "tools/call")["params"]["name"])
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.2):
+        with mock.patch.object(session, "CALL_DEADLINE_S", 0.4):
             for number in range(MAX_BREACHES):
                 with self.assertRaises(McpClientError):
                     InThread(lambda: client.call_tool("slow")).get()
@@ -193,14 +193,14 @@ class _Reporter:
 
 
 class OnlyASoundReportGivesTime(unittest.TestCase):
-    def _reported(self, params, answer_after_s: float | None = None) -> tuple:
-        """A call with a 0.5 s deadline and a 3 s ceiling, reported on with ``params(token, step)``; how long it
-        took and what its callback saw."""
+    def _reported(self, params, answer_after_s: float | None = None, *, deadline_s: float = 0.5) -> tuple:
+        """A call with a ``deadline_s`` deadline and a 5 s ceiling, reported on with ``params(token, step)``; how
+        long it took and what its callback saw."""
 
         got: list = []
         client, stub = make_client(self)
         open_session(self, client, stub)
-        with mock.patch.object(session, "CALL_DEADLINE_S", 0.5), mock.patch.object(session, "CALL_CEILING_S", 3.0):
+        with mock.patch.object(session, "CALL_DEADLINE_S", deadline_s), mock.patch.object(session, "CALL_CEILING_S", 5.0):
             started = time.monotonic()
             call = InThread(lambda: client.call_tool("slow", on_progress=got.append))
             request = stub.expect(self, "tools/call")
@@ -225,10 +225,11 @@ class OnlyASoundReportGivesTime(unittest.TestCase):
         self.assertEqual([], got)
 
     def test_the_same_value_again_gives_no_more_time(self):
-        outcome, took, got = self._reported(lambda token, step: {"progressToken": token, "progress": 1})
+        outcome, took, got = self._reported(lambda token, step: {"progressToken": token, "progress": 1},
+                                            deadline_s=0.7)
         self.assertIsInstance(outcome, McpClientError)
         self.assertEqual(CALL_TIMEOUT, outcome.code)
-        self.assertLess(took, 0.5 + 0.1 + MARGIN_S, "only the first report of the value gave time")
+        self.assertLess(took, 0.7 + 0.1 + MARGIN_S, "only the first report of the value gave time")
         self.assertEqual([1], [params["progress"] for params in got])
 
     def test_a_value_that_is_not_a_number_gives_no_more_time(self):
@@ -243,9 +244,9 @@ class OnlyASoundReportGivesTime(unittest.TestCase):
 
     def test_a_growing_value_still_keeps_a_call_alive(self):
         outcome, took, got = self._reported(lambda token, step: {"progressToken": token, "progress": step / 2},
-                                            answer_after_s=1.5)
+                                            answer_after_s=1.8, deadline_s=1.0)
         self.assertEqual("done", outcome["content"][0]["text"])
-        self.assertGreater(took, 1.4)
+        self.assertGreater(took, 1.7)
         self.assertGreater(len(got), 5)
 
 

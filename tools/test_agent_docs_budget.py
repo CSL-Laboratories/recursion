@@ -71,7 +71,14 @@ class AgentDocsBudgetTests(unittest.TestCase):
                 self.assertIn(f"{rel} text eol=lf", lines)
 
     def test_governance_handbook_is_fixer_protected_and_codeowned(self) -> None:
-        from scripts.ci import claude_fixer_publish as pub
+        import importlib.util
+
+        pub_path = ROOT / "scripts" / "ci" / "claude_fixer_publish.py"
+        spec = importlib.util.spec_from_file_location("claude_fixer_publish", pub_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        pub = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pub)
 
         self.assertTrue(pub.is_protected("docs/AGENT-GOVERNANCE.md"))
         self.assertTrue(pub.is_protected("DOCS/agent-governance.md"))

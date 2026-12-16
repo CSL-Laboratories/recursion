@@ -743,12 +743,12 @@ def _build_nt_child_env(
         canonical = inherited.get(name.casefold())
         if canonical is not None:
             found[canonical] = value
-    for name, value in (overrides or {}).items():
+    changes = dict(overrides) if overrides is not None else {}
+    for name, value in changes.items():
         if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
             raise EnvRefused(None, "override_malformed")
-    if overrides:
-        _nt_refuse_ambiguous(overrides)
-    for name, value in (overrides or {}).items():
+    _nt_refuse_ambiguous(changes)
+    for name, value in changes.items():
         fold = name.casefold()
         if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
             raise EnvRefused(name, "override_denied")

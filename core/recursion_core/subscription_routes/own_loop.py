@@ -360,7 +360,8 @@ def _spawn_checked(argv: Sequence[str], decision: OwnLoopDecision, home: str, cw
 
     parent = {name: value for name, value in decision.child_env.items() if name != "HOME"}
     validated = build_child_env("codex", home=home, auth_mode="subscription", parent=parent)
-    return spawn(list(argv), validated, cwd=cwd, popen=subprocess.Popen)
+    args = argv if isinstance(argv, (str, bytes)) else list(argv)
+    return spawn(args, validated, cwd=cwd, popen=subprocess.Popen)
 
 
 def spawn_copilot_own_loop(

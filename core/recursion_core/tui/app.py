@@ -1192,7 +1192,8 @@ class TuiApp:
         return dict(sorted(found.items(), key=lambda kv: p.LABELS.index(kv[0][0])))
 
     def conditions(self) -> list[tuple[str, str]]:
-        return list(self._current().values())
+        with self._lock:
+            return list(self._current().values())
 
     def sync_conditions(self) -> None:
         """Log each condition that appeared, changed or cleared since the last sync; nothing else."""
@@ -1531,7 +1532,10 @@ def call_api(api, method: str, params: dict) -> dict:
         return {"code": p.UNAVAILABLE, "detail": type(err).__name__}
     if not isinstance(answer, dict):
         return {"code": p.UNAVAILABLE, "detail": "answer_not_object"}
-    return json.loads(json.dumps(answer, default=str))  # a private copy: the view never aliases API state
+    try:
+        return json.loads(json.dumps(answer, default=str))  # keep the view independent of API state
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return {"code": p.UNAVAILABLE, "detail": "answer_not_serializable"}
 
 
 class Loop:

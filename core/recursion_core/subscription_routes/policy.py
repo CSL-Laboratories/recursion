@@ -788,7 +788,7 @@ def _argv_binds_model(argv: list[str], model: str) -> bool:
         if item.startswith("--model="):
             if item != f"--model={model}":
                 return False
-        elif item == "--model" and index + 1 < stop and argv[index + 1] != model:
+        elif item in _MODEL_FLAGS and (index + 1 >= stop or argv[index + 1] != model):
             return False
     if model in argv:
         return True

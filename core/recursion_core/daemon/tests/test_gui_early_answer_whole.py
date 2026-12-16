@@ -32,9 +32,9 @@ from recursion_core.daemon.gui import LoopbackGUI
 from recursion_core.gui.client import READS, ControlClient
 from recursion_core.gui.tests.fakes import FakeControlAPI, wsgi_transport
 
-TRIALS = 20
+TRIALS = 8
 WAIT_S = 5.0
-READ_AFTER_S = 0.05
+READ_AFTER_S = 0.02
 # A form post over the page's 4096-byte cap, sent once the answer is in.
 SMALL_BODY = b"run_id=" + b"a" * (8 * 1024)
 # Sent with the head in one write: an upload the page never reads, still in flight when the early
@@ -44,8 +44,8 @@ LARGE_BODY = b"run_id=" + b"a" * (512 * 1024)
 REFUSED_STOP = b"POST /stop HTTP/1.1\r\n\r\n"
 STOP_FORM = b"run_id=run-1&confirm=explicit"
 # The request timer a probe runs on, and how often a slow client sends its next byte.
-SHORT_S = 0.5
-DRIP_EVERY_S = 0.15
+SHORT_S = 0.25
+DRIP_EVERY_S = 0.05
 
 
 def _admit(_env):

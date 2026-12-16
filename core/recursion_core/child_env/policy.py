@@ -89,8 +89,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from ._nt_overrides import apply_nt_overrides
-
 __all__ = [
     "BASE_NAMES",
     "ENGINE_PROFILES",
@@ -745,10 +743,19 @@ def _build_nt_child_env(
         canonical = inherited.get(name.casefold())
         if canonical is not None:
             found[canonical] = value
-    apply_nt_overrides(
-        found, overrides, inherited=inherited, denied_folds=denied_folds, home_folds=home_folds,
-        denied_pattern=_DENIED, refuse_ambiguous=_nt_refuse_ambiguous, refused_exc=EnvRefused,
-    )
+    changes = dict(overrides) if overrides is not None else {}
+    for name, value in changes.items():
+        if not isinstance(name, str) or not isinstance(value, str) or not name or "=" in name or "\0" in name + value:
+            raise EnvRefused(None, "override_malformed")
+    _nt_refuse_ambiguous(changes)
+    for name, value in changes.items():
+        fold = name.casefold()
+        if _DENIED.search(name) or fold in denied_folds or fold in ("home", "path") or fold in home_folds:
+            raise EnvRefused(name, "override_denied")
+        canonical = inherited.get(fold)
+        if canonical is None:
+            raise EnvRefused(name, "override_not_allowed")
+        found[canonical] = value
     for name, value in found.items():
         if not isinstance(value, str) or "\0" in value:
             raise EnvRefused(name, "value_malformed")

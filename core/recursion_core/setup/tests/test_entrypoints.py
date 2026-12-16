@@ -440,5 +440,40 @@ class DoctorCommandTests(unittest.TestCase):
         self.assertEqual(done.returncode, 1 if failed else 0)
 
 
+class NativeAndConfigViewTests(unittest.TestCase):
+    def test_doctor_show_native_reports_probe_without_changing_default_doctor(self):
+        report = {"generated_at": "2026-12-15T00:00:00.000Z",
+                  "checks": [{"id": "platform.linux", "subject": None, "state": "ok", "detail": "ok", "fix": None}]}
+        with mock.patch.object(entry, "_linux", return_value=True), \
+                mock.patch("recursion_core.setup.doctor.run", return_value=report):
+            code_plain, out_plain, err_plain = _main(["doctor", "--json"])
+            code_json, out_json, err_json = _main(["doctor", "--json", "--show-native"])
+            code_txt, out_txt, err_txt = _main(["doctor", "--show-native"])
+        self.assertEqual((code_plain, err_plain), (0, ""))
+        self.assertNotIn("native", json.loads(out_plain))
+        self.assertEqual((code_json, err_json), (0, ""))
+        payload = json.loads(out_json)
+        self.assertEqual(payload["native"]["module"], "csl_recursion_native")
+        self.assertIsInstance(payload["native"]["loaded"], bool)
+        self.assertEqual((code_txt, err_txt), (0, ""))
+        self.assertIn("native.accelerator:", out_txt)
+
+    def test_config_view_prints_agent_and_operator_views(self):
+        with mock.patch.object(entry, "_linux", return_value=True):
+            code_a, out_a, err_a = _main(["config-view", "--preset", "enterprise"])
+            code_o, out_o, err_o = _main(["config-view", "--preset", "power", "--operator"])
+        self.assertEqual((code_a, err_a), (0, ""))
+        agent = json.loads(out_a)
+        self.assertEqual(agent["permissions.credential_ref"]["value"], "[REDACTED_SECRET_REF]")
+        self.assertEqual(agent["sandbox.mode"]["value"], "read_only")
+        self.assertEqual((code_o, err_o), (0, ""))
+        op = json.loads(out_o)
+        self.assertEqual(op["preset"], "power")
+        self.assertIn("keys", op)
+        with mock.patch.object(entry, "_linux", return_value=False):
+            code_off, out_off, _ = _main(["config-view"])
+        self.assertEqual((code_off, json.loads(out_off)["code"]), (1, "platform_unsupported"))
+
+
 if __name__ == "__main__":
     unittest.main()

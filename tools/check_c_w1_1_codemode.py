@@ -73,14 +73,17 @@ _BANNED = ("During handling of the above exception", "The above exception was th
 def tree_digest(root: pathlib.Path) -> str:
     """SHA-256 over every file's relative path and bytes, outside .git and bytecode caches."""
     h = hashlib.sha256()
-    for folder, dirs, files in os.walk(root):
+    root_abs = os.path.abspath(root)
+    lead = root_abs.rstrip("/\\") + os.sep
+    for folder, dirs, files in os.walk(root_abs):
         dirs[:] = sorted(d for d in dirs if d not in (".git", "__pycache__"))
+        rel_dir = "" if folder == root_abs else folder[len(lead):].replace(os.sep, "/")
         for name in sorted(files):
             if name.endswith(".pyc"):
                 continue
-            path = pathlib.Path(folder, name)
-            h.update(path.relative_to(root).as_posix().encode("utf-8") + b"\0")
-            h.update(hashlib.sha256(path.read_bytes()).digest())
+            rel = f"{rel_dir}/{name}" if rel_dir else name
+            h.update(rel.encode("utf-8") + b"\0")
+            h.update(hashlib.sha256(pathlib.Path(folder, name).read_bytes()).digest())
     return h.hexdigest()
 
 
@@ -181,12 +184,15 @@ def run_tests(core: pathlib.Path, tests) -> tuple:
 
 def mutate(path: pathlib.Path, old: str, new: str) -> bytes:
     original = path.read_bytes()
-    lines = original.decode("ascii").split("\n")
+    parts = original.decode("ascii").splitlines(keepends=True)
+    endings = ["\r\n" if p.endswith("\r\n") else ("\n" if p.endswith("\n") else "") for p in parts]
+    lines = [p[:-len(e)] if e else p for p, e in zip(parts, endings)]
     at = [i for i, line in enumerate(lines) if line == old]
-    if len(at) != 1 or "\n" in new or new == old:
+    if len(at) != 1 or "\n" in new or "\r" in new or new == old:
         raise SystemExit(f"harness: {path.name}: the line {old!r} occurs {len(at)} times")
-    lines[at[0]] = new
-    path.write_bytes("\n".join(lines).encode("ascii"))
+    idx = at[0]
+    parts[idx] = new + endings[idx]
+    path.write_bytes("".join(parts).encode("ascii"))
     return original
 
 

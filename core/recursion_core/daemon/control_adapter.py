@@ -79,6 +79,7 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
+from ._frame_scalar import _SURROGATE, _frame_scalar
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
                        private_dir, require_launcher_platform)
@@ -139,7 +140,6 @@ RESULT_STATUS_BYTES = MAX_FRAME_BYTES // 4
 _STATUS_RESULT_KEYS = ('contract', 'request_id', 'status', 'code', 'text', 'limit', 'events', 'detail',
                        'retry_at', 'breaker_effect', 'limit_notice')
 _LIST_RESULT_KEYS = ('status', 'code', 'detail')
-_SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 
 def _wire_size(value):
@@ -152,111 +152,6 @@ def _wire_size(value):
     """
     return len(json.dumps(value, separators=(',', ':'), ensure_ascii=False, default=str).encode(
         'utf-8', 'surrogatepass'))
-
-
-def _frame_scalar(value):
-    """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
-
-    A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
-    A list, a tuple or an object is walked. When nothing needs that, ``value`` is returned
-    as it stands, so a clean result stays the same object.
-
-    Two object keys can frame to one text (two keys that differ only in lone surrogates, or
-    a lone surrogate and a key that already holds U+FFFD). Every member stays on the answer: a key
-    that was not rewritten keeps its name, and a rewritten key that meets a name already
-    taken gets a counted mark, ``~2``, then ``~3``, until the name is free.
-
-    The walk is an explicit stack. A call per nesting level raised ``RecursionError``
-    out of ``run.list`` on a result the frame encoder can send.
-    """
-    def frame_text(text):
-        if type(text) is str:
-            return _SURROGATE.sub('\ufffd', text)
-        if any('\ud800' <= char <= '\udfff' for char in text):
-            return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
-        return text
-
-    if isinstance(value, str):
-        return frame_text(value)
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if not isinstance(value, (dict, list, tuple)):
-        return value
-
-    # ``pending`` stops a cyclic object from walking forever. A repeated object is left as it is.
-    framed = {}
-    pending = set()
-    stack = [('visit', value)]
-    while stack:
-        kind, node = stack.pop()
-        if kind == 'visit':
-            if id(node) in framed:
-                continue
-            if isinstance(node, str):
-                framed[id(node)] = frame_text(node)
-            elif isinstance(node, float):
-                framed[id(node)] = node if math.isfinite(node) else None
-            elif isinstance(node, dict):
-                if id(node) in pending:
-                    framed[id(node)] = node
-                    continue
-                pending.add(id(node))
-                stack.append(('dict', node))
-                for key, item in node.items():
-                    stack.append(('visit', item))
-                    if isinstance(key, str):
-                        stack.append(('visit', key))
-            elif isinstance(node, (list, tuple)):
-                if id(node) in pending:
-                    framed[id(node)] = node
-                    continue
-                pending.add(id(node))
-                stack.append(('seq', node))
-                for item in node:
-                    stack.append(('visit', item))
-            else:
-                framed[id(node)] = node
-        elif kind == 'dict':
-            pending.discard(id(node))
-            changed = False
-            for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
-                new_item = framed[id(item)]
-                if new_key is not key or new_item is not item:
-                    changed = True
-                    break
-            if not changed:
-                framed[id(node)] = node
-                continue
-            out = {}
-            kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
-            # Plain string names only grow. Other key types retain the original comparison behavior.
-            suffixes = {} if type(node) is dict and all(type(key) is str for key in node) else None
-            for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
-                if new_key is not key:
-                    base = new_key
-                    count = suffixes.get(base, 1) if suffixes is not None else 1
-                    if count > 1:
-                        new_key = f'{base}~{count}'
-                    while new_key in out or new_key in kept:
-                        count += 1
-                        new_key = f'{base}~{count}'
-                    if suffixes is not None:
-                        suffixes[base] = count
-                out[new_key] = framed[id(item)]
-            framed[id(node)] = out
-        else:
-            pending.discard(id(node))
-            changed = False
-            built = []
-            for item in node:
-                new_item = framed[id(item)]
-                if new_item is not item:
-                    changed = True
-                built.append(new_item)
-            framed[id(node)] = node if not changed else type(node)(built)
-    return framed[id(value)]
 
 
 def _fit_chars(short, key, *, force=False):

@@ -413,7 +413,6 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
     process.send(request["prompt"])
     process.close_stdin()
     seen_valid = False
-    seen_step_finish = False
     while True:
         line = _read_raw_line(process, deadline_at, clock)
         if line is None:
@@ -425,7 +424,6 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
             seen_valid = True
         for draft in drafts:
             if draft["type"] == "usage":
-                seen_step_finish = True
                 events.append(c.event("usage", "opencode.step_finish", {
                     name: dict(draft["payload"][name])
                     for name in ("input_tokens", "output_tokens", "reasoning_tokens",
@@ -433,13 +431,11 @@ def drive_opencode(process, request: dict, deadline_at: float, events: list[dict
                 }))
     if not seen_valid and parser.anomalies:
         raise _Protocol("opencode stdout is not valid JSON events")
-    exit_code: int | None
+    exit_code: int | None = None
     if hasattr(process, "exit_code"):
         probe = getattr(process, "exit_code")
         raw_code = probe() if callable(probe) else probe
         exit_code = raw_code if type(raw_code) is int else None
-    else:
-        exit_code = 0 if seen_step_finish else None
     parser.end(exit_code)
     return parser.route_result(rid)
 

@@ -56,6 +56,13 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
+from ._fleet_launcher import (
+    freeze_cgroup,
+    guarded_environment as _guarded_environment,
+    read_unit_exit_code as _read_unit_exit_code,
+    record_output_limit,
+    validate_guarded_engine as _validate_guarded_engine,
+)
 from .engine_exec import MAX_ENV_BYTES
 
 log = logging.getLogger(__name__)
@@ -556,60 +563,6 @@ def _main_exit(code, status):
     return {'1': status, '2': f'signal {status}', '3': f'signal {status}, core dumped'}.get(code)
 
 
-def freeze_cgroup(cgroup_root, group):
-    """Write 1 to ``group``'s cgroup.freeze (cgroup v2), so every task of the run stops writing at once. False where it
-    cannot be: no root or group, a path that is not a run unit's own, no such file (no cgroup v2), or refused. The fence
-    that follows ends the run either way, only later."""
-    if cgroup_root is None or not isinstance(group, str) or '\x00' in group or not group.startswith('/') \
-            or '..' in Path(group).parts or not UNIT.fullmatch(Path(group).name):
-        return False
-    try:
-        fd = os.open(Path(cgroup_root) / group.lstrip('/') / 'cgroup.freeze', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except (OSError, ValueError):                # ValueError: a path the file system cannot be given (a lone surrogate)
-        return False
-    try:
-        os.write(fd, b'1')
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-
-
-def record_output_limit(run_dir, record):
-    """``run_dir``/output.limit.json, durably and once per run: an O_EXCL temp file, fsync, rename, then the folder's
-    fsync, as the end record is written. A record already there is kept: the first limit of a run is the one recorded.
-    False, and logged, when it could not be written; the fence that follows still records its own Stop intent."""
-    path = Path(run_dir) / OUTPUT_LIMIT_FILE
-    if os.path.lexists(path):
-        return True
-    tmp = Path(run_dir) / f'.{OUTPUT_LIMIT_FILE}.tmp-{os.getpid()}-{threading.get_ident()}'
-    data = json.dumps(record, sort_keys=True).encode('utf-8')
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        folder = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
-        return True
-    except OSError:
-        log.exception('output.limit.json of %s could not be written', run_dir)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
-
-
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
 
@@ -777,6 +730,11 @@ class UnitEngineProcess:
             self._daemon.stop(self.run_id)
         except Exception:  # noqa: BLE001 - the Stop intent is replayed by the sweep when it was recorded
             log.exception('fence (%s) of %s did not finish', reason, self.run_id)
+
+    @property
+    def exit_code(self):
+        """Main process numeric exit status once ended (negative for signal), or None if unknown."""
+        return _read_unit_exit_code(self._daemon, self.run_id, self._run_dir) if self._ended() else None
 
     def close(self):
         self.close_stdin()
@@ -981,69 +939,23 @@ class ProductionLauncher:
             log.exception('cleanup of failed launch %s did not finish', run_id)
 
 
-_GUARDED_ENGINE_NAME = re.compile(r'[a-z][a-z0-9_]*')
-_GUARDED_ROUTE_CREDS = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY')
-
-
 class GuardedProductionLauncher(ProductionLauncher):
-    """Production unit launcher for fleet engines whose child env is validated by subscription_routes or a
-    dedicated fleet policy rather than ``child_env.ENGINE_PROFILES`` / ``ROUTE_PROFILES``."""
+    """Unit launcher for fleet engines whose child env is validated by subscription_routes or fleet policy."""
 
     def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
                  max_output_bytes=MAX_OUTPUT_BYTES):
         require_launcher_platform()
-        if not isinstance(engine, str) or not _GUARDED_ENGINE_NAME.fullmatch(engine):
-            raise ValueError(engine)
-        self.engine, self._daemon, self._manager = engine, daemon, manager
-        self._state = Path(state_dir)
+        self.engine = _validate_guarded_engine(engine)
+        self._daemon, self._manager, self._state = daemon, manager, Path(state_dir)
         self._python = python or sys.executable
-        self._start_timeout_s = start_timeout_s
-        self._max_output_bytes = max_output_bytes
-
-    def _guarded_environment(self, env):
-        parent = {str(k): v for k, v in dict(env).items()}
-        if self.engine == 'devin':
-            devin_key = parent.pop('DEVIN_API_KEY', None)
-            if devin_key is not None and (not isinstance(devin_key, str) or not devin_key or '\0' in devin_key):
-                raise refused('child_env:DEVIN_API_KEY:route_key_malformed')
-            home = private_dir(self._state / 'homes' / self.engine)
-            try:
-                validated = build_child_env('codex', home=str(home), auth_mode='subscription', parent=parent)
-            except EnvRefused as exc:
-                raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-            lost = sorted(name for name in parent
-                          if name not in validated and name != 'HOME' and _env_policy._DENIED.search(name))
-            if lost:
-                raise refused(f'child_env:{lost[0]}:not_carried_by_policy')
-            launched = validated.to_dict()
-            if devin_key is not None:
-                launched['DEVIN_API_KEY'] = devin_key
-            return validated, launched, home
-        from recursion_core.subscription_routes.validated_launch import launch_env
-
-        route_home = parent.get('HOME')
-        if not isinstance(route_home, str) or not route_home or '\0' in route_home:
-            raise refused('child_env:HOME:home_unsafe')
-        opencode_no_update = None
-        if self.engine == 'opencode' and parent.get('OPENCODE_DISABLE_AUTOUPDATE') == '1':
-            opencode_no_update = parent.pop('OPENCODE_DISABLE_AUTOUPDATE')
-        creds = [name for name in _GUARDED_ROUTE_CREDS if name in parent]
-        if len(creds) > 1:
-            raise refused('child_env:route:extra_credential_env')
-        cred_name = creds[0] if creds else ''
-        try:
-            validated, launched = launch_env(parent, route_home=route_home, credential_env=cred_name)
-        except EnvRefused as exc:
-            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-        if opencode_no_update is not None:
-            launched['OPENCODE_DISABLE_AUTOUPDATE'] = opencode_no_update
-        return validated, launched, Path(route_home)
+        self._start_timeout_s, self._max_output_bytes = start_timeout_s, max_output_bytes
 
     def __call__(self, argv, *, env, shell=False, engine_config=(), model='', **options):
         if shell is not False or options:
             raise refused('launch_option_denied')
         ctx = self._prepare_run_context(argv)
-        validated, launched, home = self._guarded_environment(env)
+        validated, launched, home = _guarded_environment(
+            self.engine, self._state, env, private_dir_fn=private_dir, refused_fn=refused)
         try:
             executable = _resolve_executable(argv[0], validated)
         except EnvRefused as exc:

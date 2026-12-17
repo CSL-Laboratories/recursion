@@ -53,7 +53,6 @@ import errno
 import hmac
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -64,7 +63,6 @@ import threading
 import time
 import uuid
 
-from recursion_core.child_env import profile_for as child_env_profile_for
 from recursion_core.control.api import ControlAPI
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.client import socket_directory
@@ -80,6 +78,7 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
+from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
@@ -411,32 +410,7 @@ def load_routes(path, *, wired_engines=None):
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
-    routes = data.get('routes') if isinstance(data, dict) else None
-    if not isinstance(routes, dict):
-        raise RoutesUnreadable('routes file has no "routes" object')
-    allowed = WIRED_ENGINES if wired_engines is None else tuple(wired_engines)
-    out = {}
-    for engine, entry in routes.items():
-        if engine not in allowed or not isinstance(entry, dict):
-            if allowed == WIRED_ENGINES:
-                raise RoutesUnreadable(f'route {engine!r}: only claude_code and codex are wired')
-            raise RoutesUnreadable(f'route {engine!r}: engine is not wired')
-        deadline = entry.get('deadline_s')
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        try:
-            seconds = float(deadline)
-        except OverflowError:
-            raise RoutesUnreadable(f'route {engine}: deadline_s') from None
-        if not math.isfinite(seconds):  # json.loads reads NaN and Infinity; neither is a deadline
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        binary = entry.get('binary')
-        if binary is not None and not (isinstance(binary, str) and os.path.isabs(binary)):
-            raise RoutesUnreadable(f'route {engine}: binary must be an absolute path')
-        route = {k: v for k, v in entry.items() if k not in ('deadline_s', 'binary')}
-        route['engine'] = engine
-        out[engine] = {'route': route, 'deadline_s': seconds, 'binary': binary}
-    return out
+    return parse_routes_data(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES, error_cls=RoutesUnreadable)
 
 
 def route_connection(entry):
@@ -1446,50 +1420,6 @@ class Composition:
                                 item.close()
 
 
-def _entry_option(entry, *keys):
-    if not isinstance(entry, dict):
-        return None
-    for key in keys:
-        if key in entry and entry[key] is not None:
-            return entry[key]
-    route = entry.get('route')
-    if isinstance(route, dict):
-        for key in keys:
-            if key in route and route[key] is not None:
-                return route[key]
-    return None
-
-
-def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, environ):
-    """Build one route adapter per registered factory in ``hooks.engines`` order.
-
-    Seeded adapters keep their exact order when no extra engines are registered; any fleet engine
-    registered via ``routes.driver_hooks`` (or another registrant) is constructed through its factory,
-    forwarding optional ``binary`` and JSON wrapper/Antigravity pin metadata when present.
-    """
-    adapters = {}
-    for engine, factory in hooks.engines.items():
-        entry = routes.get(engine)
-        engine_launcher = launcher_factory(engine)
-        options = {}
-        if isinstance(entry, dict) and entry.get('binary'):
-            options['binary'] = entry['binary']
-        if engine in ('pi', 'hermes'):
-            raw_wrapper = _entry_option(entry, 'wrapper')
-            if raw_wrapper is not None:
-                options['wrapper'] = raw_wrapper
-        elif engine == 'cursor':
-            raw_pin = _entry_option(entry, 'wrapper', 'pin')
-            if raw_pin is not None:
-                options['pin'] = raw_pin
-        elif engine == 'antigravity':
-            raw_pin = _entry_option(entry, 'antigravity_pin', 'pin')
-            if raw_pin is not None:
-                options['pin'] = raw_pin
-        adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
-    return adapters
-
-
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
                     confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None, hooks=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
@@ -1557,13 +1487,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
     plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **(plugin_options or {}))
-
-    def _make_launcher(engine):
-        if child_env_profile_for(engine) is not None:
-            return ProductionLauncher(engine, daemon, manager, state_dir)
-        return GuardedProductionLauncher(engine, daemon, manager, state_dir)
-
-    adapters = build_engine_adapters(hooks, routes, _make_launcher, clock, no_custody, environ)
+    launcher_factory = make_fleet_launcher(daemon, manager, state_dir, ProductionLauncher, GuardedProductionLauncher)
+    adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable)

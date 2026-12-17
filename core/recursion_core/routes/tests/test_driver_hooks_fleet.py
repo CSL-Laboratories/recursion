@@ -215,9 +215,9 @@ class DirectCliFleetE2ETests(unittest.TestCase):
          ("DEVIN_HOME", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")),
     )
 
-    def _service(self, scripts, *, limit_after: OutputLimit | None = None):
+    def _service(self, scripts, *, limit_after: OutputLimit | None = None, exit_code: int | None = 0):
         clock = FakeClock()
-        launcher = _RawLauncher(scripts, clock, limit_after=limit_after)
+        launcher = _RawLauncher(scripts, clock, exit_code=exit_code, limit_after=limit_after)
         adapters = control_adapter.build_engine_adapters(
             control_hooks.compose(), {}, lambda _e: launcher, clock, _creds, PARENT_ENV
         )
@@ -294,9 +294,9 @@ class DirectCliFleetE2ETests(unittest.TestCase):
 class OpenCodeFleetE2ETests(unittest.TestCase):
     """End-to-end OpenCode driver via ``ProfileRouteAdapter`` and ``routes.engines.opencode``."""
 
-    def _service(self, scripts, *, limit_after: OutputLimit | None = None):
+    def _service(self, scripts, *, limit_after: OutputLimit | None = None, exit_code: int | None = 0):
         clock = FakeClock()
-        launcher = _RawLauncher(scripts, clock, limit_after=limit_after)
+        launcher = _RawLauncher(scripts, clock, exit_code=exit_code, limit_after=limit_after)
         adapter = driver_hooks.opencode_factory(
             launcher, clock, _creds, PARENT_ENV, operator_home="/home/operator", wall_clock=clock
         )
@@ -570,7 +570,7 @@ class PosixRealGuardE2ETests(unittest.TestCase):
         clock = FakeClock()
         parent = {"PATH": "/usr/bin:/bin", "HOME": str(self.operator), "CLAUDE_CODE_OAUTH_TOKEN": "parent-oauth"}
 
-        oc_ln = _RawLauncher([_opencode_ok("posix-oc")], clock)
+        oc_ln = _RawLauncher([_opencode_ok("posix-oc")], clock, exit_code=0)
         oc_ad = driver_hooks.opencode_factory(oc_ln, clock, _creds, parent,
                                               operator_home=str(self.operator), wall_clock=clock)
         oc_res = RouteService({"opencode": oc_ad}, ConnectionBreaker(clock), clock).handle(

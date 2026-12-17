@@ -13,7 +13,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.control import hooks as control_hooks
-from recursion_core.daemon import control_adapter, launcher as daemon_launcher
+from recursion_core.daemon import _fleet_launcher, control_adapter, launcher as daemon_launcher
 from recursion_core.daemon.launcher import EngineUnitManager
 from recursion_core.routes import ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
@@ -25,9 +25,11 @@ from recursion_core.routes.tests.test_driver_hooks_fleet import (
     PARENT_ENV,
     _creds,
     _jsonl_ok,
+    _opencode_ok,
     _passthrough_profile_guard,
     _passthrough_wrapper_guard,
     _RawLauncher,
+    _RawProcess,
     _route_req,
 )
 from recursion_core.subscription_routes import (
@@ -484,6 +486,69 @@ class ExtendedProtocolTests(unittest.TestCase):
                              ConnectionBreaker(clock), clock)
         res_d = svc_d.handle(_route_req("devin", "devin-2", conn_id="k-dev", credential_env="DEVIN_API_KEY"))
         self.assertEqual((res_d["status"], res_d["text"]), ("ok", "Devin item reply"))
+
+    def test_opencode_never_fabricates_exit_zero_and_honors_real_exit_status(self) -> None:
+        clock = FakeClock()
+        profile = {"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"}
+        req = _route_req("opencode", "anthropic/claude-sonnet-4", conn_id="k-ant",
+                         credential_env="ANTHROPIC_API_KEY", profile=profile, home="/tmp/oc-exit")
+
+        class _NoneExitProcess(_RawProcess):
+            @property
+            def exit_code(self):
+                return None
+
+        def _run_with(launcher_fn):
+            ad = driver_hooks.opencode_factory(launcher_fn, clock, _creds, PARENT_ENV,
+                                               operator_home="/home/op", wall_clock=clock)
+            svc = RouteService({"opencode": ad}, ConnectionBreaker(clock), clock)
+            with mock.patch.object(profile_route, "guard_then_spawn", side_effect=_passthrough_profile_guard):
+                return svc.handle(req)
+
+        # (1) Process with exit_code=None after step_finish -> ENGINE_EXITED, never ok.
+        res_none = _run_with(lambda _a, **_k: _NoneExitProcess(_opencode_ok("partial"), clock))
+        self.assertEqual((res_none["status"], res_none["code"], res_none["detail"]),
+                         ("error", c.ENGINE_EXITED, "no exit status"))
+
+        # (2) Process lacking exit_code attribute after step_finish -> ENGINE_EXITED, never ok.
+        res_missing = _run_with(_RawLauncher([_opencode_ok("partial")], clock))
+        self.assertEqual((res_missing["status"], res_missing["code"], res_missing["detail"]),
+                         ("error", c.ENGINE_EXITED, "no exit status"))
+
+        # (3) Process reporting non-zero exit_code=1 after step_finish -> ENGINE_EXITED.
+        res_err = _run_with(_RawLauncher([_opencode_ok("partial")], clock, exit_code=1))
+        self.assertEqual((res_err["status"], res_err["code"]), ("error", c.ENGINE_EXITED))
+
+        # (4) Process reporting signal exit_code=-9 after step_finish -> ENGINE_EXITED.
+        res_sig = _run_with(_RawLauncher([_opencode_ok("partial")], clock, exit_code=-9))
+        self.assertEqual((res_sig["status"], res_sig["code"]), ("error", c.ENGINE_EXITED))
+
+        # (5) Process reporting genuine exit_code=0 after step_finish -> ok.
+        res_ok = _run_with(_RawLauncher([_opencode_ok("clean-oc")], clock, exit_code=0))
+        self.assertEqual((res_ok["status"], res_ok["code"], res_ok["text"]), ("ok", None, "clean-oc"))
+
+    def test_unit_exit_code_parsing_and_end_record_lookup(self) -> None:
+        parse = _fleet_launcher.exit_code_from_end_record
+        self.assertEqual(parse({"exit": "0", "unit_result": "success", "memory_kills": 0}), 0)
+        self.assertEqual(parse({"exit": "1", "unit_result": "exit-code", "memory_kills": 0}), 1)
+        self.assertEqual(parse({"exit": "signal 9", "unit_result": "signal"}), -9)
+        self.assertEqual(parse({"exit": "signal 11, core dumped", "unit_result": "core-dump"}), -11)
+        self.assertIsNone(parse({"exit": None, "unit_result": "success"}))
+        self.assertIsNone(parse({"exit": "0", "unit_result": "oom-kill", "memory_kills": 1}))
+        self.assertIsNone(parse({"exit": "0", "unit_result": "success", "memory_kills": 2}))
+
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="gv1-exit-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "end.json").write_text(json.dumps({"exit": "0", "unit_result": "success"}), encoding="utf-8")
+        self.assertEqual(_fleet_launcher.read_unit_exit_code(mock.Mock(), "run-1", tmp), 0)
+
+        empty_dir = tmp / "no-end"
+        empty_dir.mkdir()
+        daemon_with_mgr = mock.Mock()
+        daemon_with_mgr.manager.read_end.return_value = {"exit": "2", "unit_result": "exit-code"}
+        self.assertEqual(_fleet_launcher.read_unit_exit_code(daemon_with_mgr, "run-2", empty_dir), 2)
+        daemon_no_mgr = mock.Mock(manager=object())
+        self.assertIsNone(_fleet_launcher.read_unit_exit_code(daemon_no_mgr, "run-3", empty_dir))
 
 
 if __name__ == "__main__":

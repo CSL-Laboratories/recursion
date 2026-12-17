@@ -13,7 +13,7 @@ from typing import NamedTuple
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
-from recursion_core.vfs.overlay import Head, Mount, VfsError, View
+from recursion_core.vfs.overlay import Head, Mount, VfsError, View, WHITEOUT, avl_items
 
 __all__ = [
     "AmbientBoundary",
@@ -430,10 +430,54 @@ def _patch_candidate_paths(patch_text: str) -> list[str]:
     return paths
 
 
-def failed_vfs_prerequisite_paths(t0_view: View, tool: str, path: str | None, args: dict) -> tuple[str, ...]:
-    """Collect t0 prerequisite paths (targets, blocking file ancestors, dir witnesses) for failed VFS steps."""
+def _witness_for_path(t0_view: View, live_view: View, target: str) -> str | None:
+    if t0_view.lookup(target) is not None:
+        return target
+    for name, _ in live_view.iter_files(target):
+        if t0_view.lookup(name) is not None:
+            return name
+    first = next(t0_view.iter_files(target), None)
+    return first[0] if first is not None else None
+
+
+def _case_conflict_peers(t0_view: View, live_view: View, cand: str) -> list[str]:
+    parts = cand.lstrip("/").split("/")
+    probes = ["/" + "/".join(parts[:depth]) for depth in range(1, len(parts) + 1)]
+    probe_lower = {p.lower(): p for p in probes}
+    peers: list[str] = []
+    for p in probes:
+        folded = t0_view.base.case_index.get(p.lower())
+        if folded is not None and folded != p:
+            w = _witness_for_path(t0_view, live_view, folded)
+            if w is not None:
+                peers.append(w)
+    if t0_view.head.root is not None:
+        for name, val in avl_items(t0_view.head.root):
+            if val is WHITEOUT:
+                continue
+            n_parts = name.lstrip("/").split("/")
+            for depth in range(1, len(n_parts) + 1):
+                seg = "/" + "/".join(n_parts[:depth])
+                orig = probe_lower.get(seg.lower())
+                if orig is not None and seg != orig:
+                    peers.append(name)
+                    break
+    return peers
+
+
+def failed_vfs_prerequisite_paths(
+    t0_view: View,
+    tool: str,
+    path: str | None,
+    args: dict,
+    *,
+    cur_view: View | None = None,
+    output: str = "",
+) -> tuple[str, ...]:
+    """Collect t0 prerequisite paths (targets, blocking ancestors, surviving dir witnesses, case peers, search budget)."""
     if tool not in _VFS_PREREQ_TOOLS:
         return ()
+    live_view = cur_view if cur_view is not None else t0_view
     candidates: list[str] = []
     if tool == "vfs.apply_patch":
         patch_text = args.get("patch") if isinstance(args, dict) else None
@@ -450,21 +494,30 @@ def failed_vfs_prerequisite_paths(t0_view: View, tool: str, path: str | None, ar
                 candidates.append(pfx)
     reqs: set[str] = set()
     for cand in candidates:
+        if tool == "vfs.search" and "byte_budget" in output:
+            acc = 0
+            for name, blob in live_view.iter_files(cand):
+                t0_blob = t0_view.lookup(name)
+                if t0_blob is not None:
+                    reqs.add(name)
+                    acc += blob.size
+                    if acc > vfs_ops.SEARCH_MAX_BYTES:
+                        break
+            if cand == vfs_names.ROOT:
+                continue
         if cand == vfs_names.ROOT:
             continue
         reqs.add(cand)
         if t0_view.lookup(cand) is None:
-            first_child = next(t0_view.iter_files(cand), None)
-            if first_child is not None:
-                reqs.add(first_child[0])
+            witness = _witness_for_path(t0_view, live_view, cand)
+            if witness is not None:
+                reqs.add(witness)
         parts = cand.lstrip("/").split("/")
         for depth in range(1, len(parts)):
             anc = "/" + "/".join(parts[:depth])
             if t0_view.lookup(anc) is not None:
                 reqs.add(anc)
-        folded = t0_view.base.case_index.get(cand.lower())
-        if folded is not None and folded != cand and t0_view.lookup(folded) is not None:
-            reqs.add(folded)
+        reqs.update(_case_conflict_peers(t0_view, live_view, cand))
     return tuple(sorted(reqs))
 
 

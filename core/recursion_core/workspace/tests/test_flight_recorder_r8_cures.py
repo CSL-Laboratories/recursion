@@ -11,6 +11,7 @@ import struct
 import tempfile
 import tracemalloc
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from recursion_core.events import hooks as events_hooks
@@ -426,6 +427,57 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             )
             self.assertEqual(rep_exec.steps[0].output, prose_err)
             self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r12_surviving_dir_witness_case_peers_search_budget_and_single_head_read(self) -> None:
+        # 1. Surviving directory witness after deleting /d/a + base ancestor case-conflict /Dir/a vs /dir/new.
+        m1 = Mount(snapshot_from_files({"/d/a": b"a\n", "/d/b": b"b\n", "/Dir/a": b"dir\n"}))
+        rub1 = SplitRubric((RubricCheck("tools_ok", "all_tool_exits_ok"),))
+        with CausalFlightRecorder() as rec:
+            sess = rec.start_session("r12-dir-case", m1, m1.fork(m1.main))
+            sess.delete_file("/d/a")
+            sess.record_tool_output("vfs.write", "error:is_a_directory:/d", path="/d",
+                                    args={"path": "/d", "content_utf8": "x"}, exit_code=1)
+            sess.record_tool_output("vfs.write", "error:case_conflict:/dir/new", path="/dir/new",
+                                    args={"path": "/dir/new", "content_utf8": "x"}, exit_code=1)
+            b1, _ = sess.finish(failed=True, hard_task=True)
+        self.assertIn("/d/b", b1.boundary.read_pre_values)
+        self.assertIn("/Dir/a", b1.boundary.read_pre_values)
+        detached_b1 = replace(b1, t0_mount=None, t0_head=None)
+        rep1 = replay_and_grade(detached_b1, rub1)
+        self.assertEqual(rep1.replay_drift, 0.0)
+        self.assertTrue(rep1.step_output_digests_matched)
+
+        # 2. Overlay case-conflict /Name vs /name.
+        m2 = Mount(snapshot_from_files({"/seed.txt": b"seed\n"}))
+        br2 = m2.fork(m2.main)
+        br2.commit({"/Name": b"overlay\n"}, expected_generation=0)
+        with CausalFlightRecorder() as rec:
+            sess = rec.start_session("r12-overlay-case", m2, br2)
+            sess.record_tool_output("vfs.write", "error:case_conflict:/name", path="/name",
+                                    args={"path": "/name", "content_utf8": "x"}, exit_code=1)
+            b2, _ = sess.finish(failed=True, hard_task=True)
+        self.assertIn("/Name", b2.boundary.read_pre_values)
+        rep2 = replay_and_grade(replace(b2, t0_mount=None, t0_head=None), rub1)
+        self.assertEqual(rep2.replay_drift, 0.0)
+
+        # 3. Root vfs.search byte_budget failure (> 1 MiB) reproduces cleanly on detached replay.
+        m3 = Mount(snapshot_from_files({"/big.bin": b"x" * (1024 * 1024 + 1)}))
+        with CausalFlightRecorder(max_ram_bytes=8 * 1024 * 1024) as rec:
+            sess = rec.start_session("r12-search-budget", m3, m3.fork(m3.main))
+            sess.record_tool_output("vfs.search", "error:byte_budget:/", path="/",
+                                    args={"pattern": "abc", "prefix": "/"}, exit_code=1)
+            b3, _ = sess.finish(failed=True, hard_task=True)
+        self.assertIn("/big.bin", b3.boundary.read_pre_values)
+        rep3 = replay_and_grade(replace(b3, t0_mount=None, t0_head=None), rub1)
+        self.assertEqual(rep3.replay_drift, 0.0)
+
+        # 4. Single branch.head snapshot read on RecordedSession.__init__.
+        m4 = Mount(snapshot_from_files({"/a.txt": b"a\n"}))
+        br4 = m4.fork(m4.main)
+        with CausalFlightRecorder() as rec:
+            sess = rec.start_session("r12-single-head", m4, br4)
+            self.assertIs(sess.t0_head, sess._t0_view.head)
+            sess.abort()
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

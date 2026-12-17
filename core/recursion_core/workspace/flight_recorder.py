@@ -67,7 +67,8 @@ class RecordedSession:
             dict(partial_dir_listings) if partial_dir_listings is not None
             else (dict(evidence_provenance.known_dirs) if self._partial_workspace and evidence_provenance is not None else None)
         )
-        self.t0_head, self._t0_view = branch.head, View(mount.base, branch.head)
+        head = branch.head
+        self.t0_head, self._t0_view = head, View(mount.base, head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
         self._total_workspace_files = (len(self._t0_view.base.names) if self._t0_view.head.root is None
                                        else sum(1 for _ in self._t0_view.items()))
@@ -315,7 +316,8 @@ class RecordedSession:
             canon = vfs_names.canonical(path) if path is not None else None
             step = self._build_step(tool=str(tool), path=canon, args=dict(args or {}), output=str(output),
                                     exit_code=int(exit_code), span_id=str(span_id), parent_span_id=parent_span_id)
-            reqs = (_failed_vfs_prereqs(self._t0_view, step.tool, canon, step.args)
+            reqs = (_failed_vfs_prereqs(self._t0_view, step.tool, canon, step.args,
+                                        cur_view=self.branch.view(), output=step.output)
                     if step.exit_code != 0 and not self._partial_workspace else ())
             req_blobs = [(p, self._t0_view.lookup(p)) for p in reqs if p not in self._read_pre]
             add_r = {p: (b.sha256 if b is not None else None) for p, b in req_blobs}

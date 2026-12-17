@@ -14,9 +14,11 @@ Covers:
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -24,8 +26,10 @@ import unittest
 from recursion_core.hostos.computer_use import (
     ALLOWED_KEYS,
     ALLOWED_MODIFIERS,
+    MAX_SCREENSHOT_BYTES,
     XDOTOOL_KEYSYMS,
     ComputerUseError,
+    HeadlessDesktopBackend,
     HostDesktopBackend,
     normalize_action_arguments,
     redact_accessibility_tree,
@@ -343,6 +347,23 @@ class ComputerUseHardeningTests(unittest.TestCase):
             "/usr/bin/xdotool", "key_press", {"key": "enter", "modifiers": ["cmd", "shift"]},
         )
         self.assertEqual(["/usr/bin/xdotool", "key", "--clearmodifiers", "--", "Super_L+shift+Return"], argv)
+
+    def test_headless_screenshot_preserves_4k_dimensions_and_high_cursor_coords(self) -> None:
+        backend = HeadlessDesktopBackend(width=4096, height=2160)
+        self.assertEqual((4096, 2160), backend.screen_bounds())
+        backend.execute("move", {"x": 3500, "y": 1800})
+        res1 = backend.observe("screenshot", {"format": "png"})
+        png1 = base64.b64decode(res1["data_base64"].encode("ascii"), validate=True)
+        self.assertTrue(png1.startswith(b"\x89PNG\r\n\x1a\n"))
+        ihdr_w, ihdr_h = struct.unpack(">II", png1[16:24])
+        self.assertEqual((4096, 2160), (ihdr_w, ihdr_h))
+        self.assertEqual((4096, 2160), (res1["width"], res1["height"]))
+        self.assertLessEqual(len(png1), MAX_SCREENSHOT_BYTES)
+
+        # Moving cursor beyond 2048 updates rendered pixels without silent clamping.
+        backend.execute("move", {"x": 3600, "y": 1850})
+        res2 = backend.observe("screenshot", {"format": "png"})
+        self.assertNotEqual(res1["sha256"], res2["sha256"])
 
 
 if __name__ == "__main__":

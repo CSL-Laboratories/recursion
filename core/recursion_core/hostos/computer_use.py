@@ -161,22 +161,32 @@ def _png_chunk(tag: bytes, data: bytes) -> bytes:
 
 
 def _encode_grayscale_png(width: int, height: int, cursor_x: int, cursor_y: int) -> bytes:
-    """Render a minimal deterministic valid 8-bit grayscale PNG showing a cursor crosshair."""
+    """Stream-render a valid 8-bit grayscale PNG at exact ``(width, height)`` with cursor crosshair."""
+    if not (1 <= width <= MAX_SCREEN_DIM and 1 <= height <= MAX_SCREEN_DIM):
+        raise ValueError(f"PNG dimensions must be within [1, {MAX_SCREEN_DIM}]")
+    cx, cy = max(0, min(cursor_x, width - 1)), max(0, min(cursor_y, height - 1))
+    bg_row = b"\x00" + (b"\x24" * width)
+    comp = zlib.compressobj(level=1)
+    idat_parts: list[bytes] = []
 
-    w, h = max(1, min(width, 2048)), max(1, min(height, 2048))
-    cx, cy = max(0, min(cursor_x, w - 1)), max(0, min(cursor_y, h - 1))
-    bg_row = b"\x00" + (b"\x24" * w)
-    rows: list[bytes] = []
-    for y in range(h):
-        if abs(y - cy) <= 2:
-            buf = bytearray(bg_row)
-            for x in range(max(0, cx - 2), min(w - 1, cx + 2) + 1):
-                buf[1 + x] = 0xF0 if (x == cx or y == cy) else 0x80
-            rows.append(bytes(buf))
-        else:
-            rows.append(bg_row)
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0)
-    return _PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(b"".join(rows), level=1)) + _png_chunk(b"IEND", b"")
+    def _feed_bg(rows: int) -> None:
+        rem = rows
+        while rem > 0:
+            batch = min(rem, 64)
+            idat_parts.append(comp.compress(bg_row * batch))
+            rem -= batch
+
+    y_lo, y_hi = max(0, cy - 2), min(height - 1, cy + 2)
+    _feed_bg(y_lo)
+    for y in range(y_lo, y_hi + 1):
+        buf = bytearray(bg_row)
+        for x in range(max(0, cx - 2), min(width - 1, cx + 2) + 1):
+            buf[1 + x] = 0xF0 if (x == cx or y == cy) else 0x80
+        idat_parts.append(comp.compress(bytes(buf)))
+    _feed_bg(height - 1 - y_hi)
+    idat_parts.append(comp.flush())
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    return _PNG_SIG + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", b"".join(idat_parts)) + _png_chunk(b"IEND", b"")
 
 
 def _check_int(value: Any, name: str, lo: int, hi: int) -> int:

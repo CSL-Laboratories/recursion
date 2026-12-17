@@ -396,20 +396,30 @@ class FleetJsonRoutesAndInventoryTests(unittest.TestCase):
 class ExtendedProtocolTests(unittest.TestCase):
     """Multi-turn Pi, Gemini complete/error/limit, and ``item.completed`` JSONL protocol coverage."""
 
-    def test_pi_turn_end_multi_turn_and_error_stop_reason(self) -> None:
+    def test_pi_turn_end_multi_turn_truncated_eof_and_error_stop_reason(self) -> None:
         clock = FakeClock()
         multi_turn = [
             {"type": "message_start", "message": {"role": "assistant", "content": []}},
             {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Step 1. "}},
             {"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": "Step 1. "}],
-                "usage": {"input": 10, "output": 4}, "stopReason": "toolUse",
+                "usage": {"input": 10, "output": 4}, "stopReason": "stop",
             }},
-            {"type": "turn_end", "message": {"role": "assistant"}, "toolResults": [{"id": "t1"}]},
+            # Empty toolResults turn_end is non-terminal: Pi may run a follow-up turn before agent_end.
+            {"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []},
             {"type": "message_start", "message": {"role": "assistant", "content": []}},
             {"type": "message_end", "message": {
                 "role": "assistant", "content": [{"type": "text", "text": "Step 2."}],
                 "usage": {"input": 20, "output": 6}, "stopReason": "stop",
+            }},
+            {"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []},
+            {"type": "agent_end", "messages": []},
+        ]
+        truncated_after_turn_end = [
+            {"type": "message_start", "message": {"role": "assistant", "content": []}},
+            {"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "Partial"}],
+                "usage": {"input": 8, "output": 2}, "stopReason": "stop",
             }},
             {"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []},
         ]
@@ -420,7 +430,7 @@ class ExtendedProtocolTests(unittest.TestCase):
             }},
             {"type": "agent_end", "messages": []},
         ]
-        ln = _RawLauncher([multi_turn, pi_err], clock)
+        ln = _RawLauncher([multi_turn, truncated_after_turn_end, pi_err], clock)
         ad = driver_hooks.pi_factory(ln, clock, _creds, PARENT_ENV, operator_home="/home/op", wall_clock=clock)
         svc = RouteService({"pi": ad}, ConnectionBreaker(clock), clock)
         req = _route_req("pi", "anthropic/m", conn_id="k-ant", credential_env="ANTHROPIC_API_KEY",
@@ -428,8 +438,10 @@ class ExtendedProtocolTests(unittest.TestCase):
                          profile={"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"})
         with mock.patch.object(profile_route, "guard_then_spawn", side_effect=_passthrough_profile_guard):
             r1 = svc.handle(req)
+            r_trunc = svc.handle({**req, "request_id": "r-trunc"})
             r2 = svc.handle({**req, "request_id": "r2"})
         self.assertEqual((r1["status"], r1["text"]), ("ok", "Step 1. Step 2."))
+        self.assertEqual((r_trunc["status"], r_trunc["code"]), ("error", c.ENGINE_EXITED))
         self.assertEqual((r2["code"], r2["breaker_effect"], r2["limit"]["reset_at"]),
                          (c.PLAN_LIMIT, "opened", clock() + 45.0))
 

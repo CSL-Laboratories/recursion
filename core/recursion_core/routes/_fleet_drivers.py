@@ -266,7 +266,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     process.send(json.dumps(envelope))
     usage_seen = False
     msg_delta_seen = False
-    turn_completed = False
+    turn_msg_seen = False
     text_parts: list[str] = []
     limit: dict | None = None
     last_error: dict | None = None
@@ -275,9 +275,6 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
         while True:
             msg = _read_json_object(process, deadline_at, clock)
             if msg is None:
-                if turn_completed and limit is None and last_error is None:
-                    return _finish_turn(engine, rid, conn_id, model, text_parts, events,
-                                        usage_seen, limit, last_error, clock, wall_clock)
                 if not usage_seen:
                     events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
                 if limit is not None:
@@ -323,25 +320,24 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                     collect_text=not msg_delta_seen, record_usage=True,
                 )
                 msg_delta_seen = False
+                turn_msg_seen = True
                 usage_seen = usage_seen or got_u
                 if err_f is not None:
                     last_error = err_f
                     limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
             elif kind == "turn_end":
-                got_u, err_f = _consume_pi_message(
-                    engine, msg.get("message"), conn_id, model, text_parts, events,
-                    collect_text=not text_parts, record_usage=not usage_seen,
-                )
-                usage_seen = usage_seen or got_u
-                if err_f is not None:
-                    last_error = err_f
-                    limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
-                tool_results = msg.get("toolResults")
-                if isinstance(tool_results, list) and tool_results:
-                    turn_completed = True
-                    continue
-                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
-                                    usage_seen, limit, last_error, clock, wall_clock)
+                if not turn_msg_seen:
+                    got_u, err_f = _consume_pi_message(
+                        engine, msg.get("message"), conn_id, model, text_parts, events,
+                        collect_text=not msg_delta_seen, record_usage=True,
+                    )
+                    usage_seen = usage_seen or got_u
+                    if err_f is not None:
+                        last_error = err_f
+                        limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
+                msg_delta_seen = False
+                turn_msg_seen = False
+                continue
             elif kind == "agent_end":
                 messages = msg.get("messages")
                 if isinstance(messages, list):

@@ -44,6 +44,7 @@ SERIAL_TESTS: frozenset[str] = frozenset(
         "core/recursion_core/control/mcp/client/tests/test_590c7_flood_guard_and_late_progress.py",
         "core/recursion_core/control/mcp/client/tests/test_answer_and_listing_bounds.py",
         "core/recursion_core/control/mcp/client/tests/test_text_outbox_and_numbers.py",
+        "core/recursion_core/plugin_host/tests/test_wall_linux_proof.py",
     }
 )
 

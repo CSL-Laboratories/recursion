@@ -469,16 +469,29 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         try:
             ans = orch.session_turn({"session_id": root_id, "prompt": "conflict", "expected_revision": base_rev})
         finally:
-            bridge._call_run_stop = orig_stop
             orch.store.record_turn = orig_record
 
         self.assertEqual((ans["code"], ans["detail"]), ("conflict", "stale_revision"))
         self.assertEqual(len(stopped_rids), 1)
+        aborted_rid = stopped_rids[0]
         after = control.call("session.status", {"session_id": root_id})
         self.assertEqual(after["session"]["status"], "active")
         # Subsequent session.list must NOT promote the aborted turn run into a standalone root session.
         listed = control.call("session.list", {})
         self.assertEqual([s["session_id"] for s in listed["sessions"]], [root_id])
+
+        # Session stop MUST still re-attempt stopping the unconfirmed aborted turn run and stay pending!
+        try:
+            stop1 = orch.session_stop({"session_id": root_id})
+            self.assertEqual(stop1["code"], "pending", stop1)
+            self.assertGreaterEqual(stopped_rids.count(aborted_rid), 2)
+        finally:
+            bridge._call_run_stop = orig_stop
+
+        # Once real stop succeeds, session_stop confirms 'stopped' and drains pending aborted runs.
+        stop2 = orch.session_stop({"session_id": root_id})
+        self.assertEqual(stop2["code"], "stopped", stop2)
+        self.assertEqual(bridge._pending_aborted_runs.get(root_id), None)
 
     def test_start_unconfirmed_subagent_retains_ownership_and_stops_on_cascade(self) -> None:
         tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()

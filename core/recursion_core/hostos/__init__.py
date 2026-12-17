@@ -207,19 +207,23 @@ def _ensure_private_runtime(path):
     return path
 
 
-from .persistence import (  # noqa: E402 - wired after start-path hooks, keeping lazy subprocess invariant
-    DarwinPersistence,
-    HostPersistence,
-    InstanceLock,
-    LinuxPersistence,
-    PersistenceRefused,
-    ServicePlan,
-    StateRootCheck,
-    Win32Persistence,
-    describe_host,
-    normalize_platform,
-    persistence_for,
-)
+try:
+    from recursion_core.hostos.persistence import (  # noqa: E402 - wired after start-path hooks, keeping lazy subprocess invariant
+        DarwinPersistence,
+        HostPersistence,
+        InstanceLock,
+        LinuxPersistence,
+        PersistenceRefused,
+        ServicePlan,
+        StateRootCheck,
+        Win32Persistence,
+        describe_host,
+        normalize_platform,
+        persistence_for,
+    )
+except ModuleNotFoundError:
+    if __name__ == "recursion_core.hostos":
+        raise
 
 __all__ = [
     "DarwinHooks",

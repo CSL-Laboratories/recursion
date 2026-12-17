@@ -80,10 +80,13 @@ _SECRET_ROLES = frozenset({
 })
 _SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
 _SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
+_SECRET_STATE_WORDS = _SECRET_WORDS | frozenset({"sensitive", "protected"})
+_CHILD_CONTAINER_KEYS = frozenset({"children", "childnodes", "axchildren", "subnodes", "nodes", "elements", "items"})
 _SAFE_STRUCTURAL_KEYS = frozenset({
-    "id", "role", "subrole", "kind", "type", "bounds", "secure", "sensitive",
-    "ispassword", "protected", "issecure", "axsecure", "redacted", "truncated",
-    "focused", "enabled", "visible", "axrole", "axsubrole", "ariarole",
+    "id", "role", "subrole", "kind", "type", "bounds", "x", "y", "width", "height",
+    "secure", "sensitive", "ispassword", "protected", "issecure", "axsecure",
+    "redacted", "truncated", "focused", "enabled", "visible", "count",
+    "axrole", "axsubrole", "ariarole",
 })
 _REDACTED = "[REDACTED]"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -315,6 +318,35 @@ def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
     return True
 
 
+def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
+    low = val.strip().lower()
+    compact = re.sub(r"[^a-z0-9]+", "", low)
+    if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
+        return True
+    words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
+    return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
+
+
+def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
+    if depth > 2:
+        return False
+    for key, val in meta.items():
+        if type(key) is not str:
+            continue
+        norm_k = _norm_key(key)
+        if norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val):
+            return True
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val, include_states=True):
+            return True
+        if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
+            if _meta_mapping_is_secret(val, depth + 1):
+                return True
+        elif isinstance(val, (list, tuple)) and norm_k not in _CHILD_CONTAINER_KEYS:
+            if any(type(item) is str and _str_is_secret_marker(item, include_states=True) for item in val[:64]):
+                return True
+    return False
+
+
 def _is_secret_node(node: Mapping[str, Any]) -> bool:
     for key, val in node.items():
         if type(key) is not str:
@@ -322,13 +354,13 @@ def _is_secret_node(node: Mapping[str, Any]) -> bool:
         norm_k = _norm_key(key)
         if norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val):
             return True
-        if norm_k in _SECRET_ID_KEYS and type(val) is str:
-            low = val.strip().lower()
-            compact = re.sub(r"[^a-z0-9]+", "", low)
-            if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
+        if norm_k in _SECRET_ID_KEYS and type(val) is str and _str_is_secret_marker(val):
+            return True
+        if isinstance(val, Mapping) and norm_k not in _CHILD_CONTAINER_KEYS:
+            if _meta_mapping_is_secret(val, 1):
                 return True
-            words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
-            if words & _SECRET_WORDS:
+        elif isinstance(val, (list, tuple)) and norm_k not in _CHILD_CONTAINER_KEYS:
+            if any(type(item) is str and _str_is_secret_marker(item, include_states=True) for item in val[:64]):
                 return True
     return False
 
@@ -360,17 +392,17 @@ def redact_accessibility_tree(
                         trunc[0] = any_trunc[0] = True
                         break
                     items.append(_walk_val(item, depth + 1, secret, sens_key, trunc))
-                elif type(item) is str:
+                elif type(item) in (str, int, float, bool):
                     items.append(_REDACTED if (secret and sens_key) else item)
-                elif type(item) in (int, float, bool) or item is None:
-                    items.append(item)
+                elif item is None:
+                    items.append(None)
                 else:
                     items.append(_REDACTED if secret else str(item)[:64])
             return items
-        if type(val) is str:
+        if type(val) in (str, int, float, bool):
             return _REDACTED if (secret and sens_key) else val
-        if type(val) in (int, float, bool) or val is None:
-            return val
+        if val is None:
+            return None
         return _REDACTED if secret else str(val)[:64]
 
     def _walk_map(node: Mapping[str, Any], depth: int, parent_secret: bool) -> dict[str, Any]:
@@ -544,13 +576,17 @@ class ComputerUseDriver:
     def consume_budget(self) -> dict[str, int]:
         return self._budget.consume()
 
-    def observe(self, action: str, normalized_args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+    def reserve_observe_budget(self, action: str) -> dict[str, int]:
         if action not in OBSERVE_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not an observe action")
         if not self._allow_observe:
             raise ComputerUseError("scope_refused", "observe_disabled", "desktop observation requires explicit allow_observe=True")
         self.preflight(action)
-        budget_state = self._budget.consume()
+        return self._budget.consume()
+
+    def run_observe_unlocked(self, action: str, normalized_args: dict[str, Any]) -> dict[str, Any]:
+        if action not in OBSERVE_ACTIONS:
+            raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not an observe action")
         raw = self._backend.observe(action, copy.deepcopy(normalized_args))
         if action == "screenshot":
             b64, bytes_len = raw.get("data_base64"), raw.get("bytes_len")
@@ -559,8 +595,12 @@ class ComputerUseDriver:
             decoded_len = len(base64.b64decode(b64.encode("ascii"), validate=True))
             if decoded_len > MAX_SCREENSHOT_BYTES or (type(bytes_len) is int and bytes_len > MAX_SCREENSHOT_BYTES):
                 raise ComputerUseError("scope_refused", "screenshot_too_large", f"screenshot exceeds {MAX_SCREENSHOT_BYTES} bytes")
-            return dict(raw), budget_state
-        return redact_accessibility_tree(raw, max_depth=normalized_args["max_depth"], max_nodes=normalized_args["max_nodes"]), budget_state
+            return dict(raw)
+        return redact_accessibility_tree(raw, max_depth=normalized_args["max_depth"], max_nodes=normalized_args["max_nodes"])
+
+    def observe(self, action: str, normalized_args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
+        budget_state = self.reserve_observe_budget(action)
+        return self.run_observe_unlocked(action, normalized_args), budget_state
 
     def run_mutating_unlocked(self, action: str, normalized_args: dict[str, Any]) -> dict[str, Any]:
         if action not in MUTATING_ACTIONS:

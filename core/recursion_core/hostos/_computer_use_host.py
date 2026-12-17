@@ -182,7 +182,8 @@ class HostDesktopBackend:
         timer.start()
         buf = bytearray()
         try:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop stdout pipe unavailable")
             while True:
                 if timed_out.is_set() or time.monotonic() >= deadline:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "host desktop tool timed out")
@@ -253,11 +254,12 @@ class HostDesktopBackend:
         raise ComputerUseError("request_invalid", "unknown_action", action)
 
     def observe(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES
+        from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES, ComputerUseError
 
         self.check_available(action)
         grim = self._resolve_binary("grim")
-        assert grim is not None
+        if grim is None:
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {sys.platform}")
         raw = self._run_pinned([grim, "-t", "png", "-"], max_bytes=MAX_SCREENSHOT_BYTES)
         return {
             "mime_type": "image/png",
@@ -269,8 +271,11 @@ class HostDesktopBackend:
         }
 
     def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        from recursion_core.hostos.computer_use import ComputerUseError
+
         self.check_available(action)
         xdotool = self._resolve_binary("xdotool")
-        assert xdotool is not None
+        if xdotool is None:
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
         self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
         return {"executed": True, "action": action}

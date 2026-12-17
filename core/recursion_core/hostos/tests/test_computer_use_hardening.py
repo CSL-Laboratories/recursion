@@ -166,6 +166,63 @@ class ComputerUseHardeningTests(unittest.TestCase):
         real_nested = [v for v in bounded["attributes"].values() if isinstance(v, dict) and "nested" in v]
         self.assertLessEqual(len(real_nested), 4)
 
+    def test_secret_node_redacts_numeric_scalars_and_detects_nested_attributes_and_states(self) -> None:
+        # P2-B: numeric / bool scalar values on secret nodes are redacted while structural geometry stays intact.
+        pin_node = {
+            "id": "pin_entry", "role": "pin", "value": 1234, "AXValue": 987654,
+            "score": 3.14, "flag": True, "digits": [1, 2, 3, 4],
+            "bounds": [10, 20, 110, 50], "x": 10, "y": 20, "width": 100, "height": 30,
+            "enabled": True, "visible": True, "count": 4,
+        }
+        r_pin = redact_accessibility_tree(pin_node)
+        self.assertTrue(r_pin["redacted"])
+        self.assertEqual("[REDACTED]", r_pin["value"])
+        self.assertEqual("[REDACTED]", r_pin["AXValue"])
+        self.assertEqual("[REDACTED]", r_pin["score"])
+        self.assertEqual("[REDACTED]", r_pin["flag"])
+        self.assertEqual(["[REDACTED]"] * 4, r_pin["digits"])
+        self.assertEqual([10, 20, 110, 50], r_pin["bounds"])
+        self.assertEqual((10, 20, 100, 30, True, True, 4),
+                         (r_pin["x"], r_pin["y"], r_pin["width"], r_pin["height"], r_pin["enabled"], r_pin["visible"], r_pin["count"]))
+
+        # P2-C: secret flags inside direct attributes dict or states list protect the parent node.
+        attr_node = {"role": "text", "attributes": {"secure": "true"}, "value": "hunter2"}
+        r_attr = redact_accessibility_tree(attr_node)
+        self.assertTrue(r_attr["redacted"])
+        self.assertEqual("[REDACTED]", r_attr["value"])
+        self.assertNotIn("hunter2", json.dumps(r_attr))
+
+        state_node = {"role": "text", "states": ["focused", "sensitive"], "value": "s3cr3t"}
+        r_state = redact_accessibility_tree(state_node)
+        self.assertTrue(r_state["redacted"])
+        self.assertEqual("[REDACTED]", r_state["value"])
+        self.assertNotIn("s3cr3t", json.dumps(r_state))
+
+        # Non-secret parent window with a secret child must NOT redact a normal sibling.
+        win = {
+            "id": "root", "role": "window",
+            "children": [
+                {"id": "plain", "role": "text", "value": "keep-me"},
+                {"id": "nested_secret", "role": "text", "attributes": {"secure": "true"}, "value": "hide-me"},
+            ],
+        }
+        r_win = redact_accessibility_tree(win)
+        by_id = {c["id"]: c for c in r_win["children"]}
+        self.assertEqual("keep-me", by_id["plain"]["value"])
+        self.assertEqual("[REDACTED]", by_id["nested_secret"]["value"])
+
+    def test_host_desktop_missing_binary_raises_explicit_error_without_assert(self) -> None:
+        from unittest import mock
+
+        backend = HostDesktopBackend(trusted_bin_dirs=())
+        with mock.patch.object(backend, "check_available", return_value=None):
+            with self.assertRaises(ComputerUseError) as obs_err:
+                backend.observe("screenshot", {"format": "png"})
+            self.assertEqual(("unavailable", "host_desktop_unavailable"), (obs_err.exception.code, obs_err.exception.reason))
+            with self.assertRaises(ComputerUseError) as exec_err:
+                backend.execute("move", {"x": 1, "y": 2})
+            self.assertEqual(("unavailable", "host_desktop_unavailable"), (exec_err.exception.code, exec_err.exception.reason))
+
     def test_trusted_bin_dirs_ignore_path_and_bounded_stdout_streaming_reaps_child(self) -> None:
         tmp = tempfile.mkdtemp(prefix="cu-bin-")
         self.addCleanup(shutil.rmtree, tmp, True)

@@ -377,6 +377,44 @@ class ComputerUseSecurityAndValidationTest(unittest.TestCase):
             if saved_wl is not None:
                 os.environ["WAYLAND_DISPLAY"] = saved_wl
 
+    def test_concurrent_observe_and_mutating_at_one_remaining_slot_never_burns_approval(self) -> None:
+        # Stress 20 races between observe and approved mutating call with exactly 1 slot left:
+        # either mutating wins and runs, or observe wins and mutating's one-shot approval remains unburned!
+        for idx in range(20):
+            desktop = HeadlessDesktopBackend(width=1280, height=720, secret_value=_SECRET)
+            self.bridge = ComputerUseBridge(
+                backend=desktop, allow_observe=True, health=self.health,
+                gate=self.gate, max_steps=1, max_actions_per_minute=1, clock=lambda: self.mono_s[0],
+            )
+            aid, eff = self._approve("click", {"x": 150, "y": 180}, note=f"race-{idx}")
+            barrier = threading.Barrier(2)
+
+            def _do_observe() -> dict:
+                barrier.wait(timeout=5.0)
+                return self.bridge.call({"action": "accessibility_tree"})
+
+            def _do_mutate() -> dict:
+                barrier.wait(timeout=5.0)
+                return self.bridge.call({"action": "click", "arguments": {"x": 150, "y": 180}, "approval_id": aid, "effect": eff})
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_obs = pool.submit(_do_observe)
+                f_mut = pool.submit(_do_mutate)
+                obs_ans, mut_ans = f_obs.result(timeout=5.0), f_mut.result(timeout=5.0)
+
+            codes = sorted((obs_ans["code"], mut_ans["code"]))
+            self.assertEqual(["ok", "scope_refused"], codes, (obs_ans, mut_ans))
+            if mut_ans["code"] == "ok":
+                self.assertEqual(1, desktop.state_snapshot()["submit_clicks"])
+            else:
+                self.assertIn(mut_ans["reason"], ("step_budget_exceeded", "rate_budget_exceeded"))
+                self.assertEqual(0, desktop.state_snapshot()["submit_clicks"])
+                # Prove the one-shot approval was NOT burned: re-running with a fresh step cap succeeds!
+                self.bridge.configure(max_steps=5, max_actions_per_minute=5)
+                retry = self.bridge.call({"action": "click", "arguments": {"x": 150, "y": 180}, "approval_id": aid, "effect": eff})
+                self.assertEqual("ok", retry["code"], retry)
+                self.assertEqual(1, desktop.state_snapshot()["submit_clicks"])
+
 
 class StdioMcpComputerUseLiveTest(unittest.TestCase):
     def test_stdio_mcp_advertises_and_dispatches_computer_use_and_host_persistence(self) -> None:

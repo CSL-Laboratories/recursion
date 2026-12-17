@@ -289,8 +289,13 @@ class ComputerUseBridge:
             return breaker_denied
 
         if action in OBSERVE_ACTIONS:
+            with self._budget_gate_lock:
+                try:
+                    budget_state = driver.reserve_observe_budget(action)
+                except ComputerUseError as exc:
+                    return _map_driver_error(exc)
             try:
-                result, budget_state = driver.observe(action, normalized)
+                result = driver.run_observe_unlocked(action, normalized)
             except ComputerUseError as exc:
                 return _map_driver_error(exc)
             return self._check_json_size({
@@ -298,7 +303,8 @@ class ComputerUseBridge:
                 "budget": budget_state, "result": result,
             })
 
-        assert action in MUTATING_ACTIONS
+        if action not in MUTATING_ACTIONS:
+            return _invalid_answer("unknown_action", f"unsupported computer-use action {action!r}")
         gate, approval_id, envelope_denied = self._validate_approval_envelope(action, normalized, params, effect)
         if envelope_denied is not None or gate is None or approval_id is None or effect is None:
             return envelope_denied if envelope_denied is not None else _scope_deny("approval_required", "approval required")

@@ -405,6 +405,78 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         after = control.call("session.status", {"session_id": root_id})
         self.assertEqual(after["session"]["status"], "active")
 
+    def test_post_record_pre_commit_refresh_does_not_regress_ended_or_bump_rev(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="terminated", detail="exit 0")
+        ended = control.call("session.status", {"session_id": root_id})
+        ended_rev = ended["session"]["revision"]
+
+        # Interleave session.status AFTER store.record_turn succeeds and BEFORE commit_fn runs!
+        orig_record = orch.store.record_turn
+        seen_post_record = []
+
+        def record_then_refresh(*args, **kwargs):
+            rec, turn = orig_record(*args, **kwargs)
+            st = control.call("session.status", {"session_id": root_id})
+            seen_post_record.append((st["session"]["status"], st["session"]["revision"]))
+            return rec, turn
+
+        orch.store.record_turn = record_then_refresh
+        try:
+            ans = orch.session_turn({
+                "session_id": root_id,
+                "prompt": "turn-after-ended",
+                "expected_revision": ended_rev,
+            })
+        finally:
+            orch.store.record_turn = orig_record
+
+        self.assertEqual(ans["code"], "ok", ans)
+        self.assertEqual(seen_post_record, [("active", ended_rev + 1)])
+        self.assertEqual(ans["session"]["revision"], ended_rev + 1)
+        # Returned revision must remain fresh for the caller's very next turn!
+        st_after = control.call("session.status", {"session_id": root_id})
+        self.assertEqual((st_after["session"]["status"], st_after["session"]["revision"]), ("active", ended_rev + 1))
+
+    def test_aborted_turn_with_pending_stop_does_not_flip_session_to_stopping(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+        bridge = orch._turn_starter.__self__
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="running")
+        base_rev = control.call("session.status", {"session_id": root_id})["session"]["revision"]
+
+        orig_stop = bridge._call_run_stop
+        orig_record = orch.store.record_turn
+        stopped_rids: list[str] = []
+
+        def pending_stop(rid):
+            stopped_rids.append(rid)
+            return {"code": "pending"}
+
+        def bump_then_record(sid, prompt, **kwargs):
+            orch.store.mark_session_status(sid, "active")
+            return orig_record(sid, prompt, **kwargs)
+
+        bridge._call_run_stop = pending_stop
+        orch.store.record_turn = bump_then_record
+        try:
+            ans = orch.session_turn({"session_id": root_id, "prompt": "conflict", "expected_revision": base_rev})
+        finally:
+            bridge._call_run_stop = orig_stop
+            orch.store.record_turn = orig_record
+
+        self.assertEqual((ans["code"], ans["detail"]), ("conflict", "stale_revision"))
+        self.assertEqual(len(stopped_rids), 1)
+        after = control.call("session.status", {"session_id": root_id})
+        self.assertEqual(after["session"]["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

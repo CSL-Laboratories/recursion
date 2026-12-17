@@ -126,7 +126,6 @@ class DaemonSessionsBridge:
         self._issued_keys: dict[str, tuple[str, str, str]] = {}
         self._session_runs: dict[str, list[str]] = {}
         self._run_states: dict[str, str] = {}
-        self._pending_turn_runs: set[str] = set()
         self._pending_turn_sessions: dict[str, int] = {}
         self._attached = False
 
@@ -197,7 +196,6 @@ class DaemonSessionsBridge:
                 self._managed_runs[run_id] = owner
                 self._run_states[run_id] = _raw_run_state(run)
                 if owner[0] == "session_turn":
-                    self._pending_turn_runs.add(run_id)
                     runs = self._session_runs.setdefault(owner[1], [])
                     if run_id not in runs:
                         runs.append(run_id)
@@ -238,10 +236,8 @@ class DaemonSessionsBridge:
             return {"run_id": child_run_id, "status": terminal, "result": result, "error": error}
         return {"run_id": child_run_id, "status": "running"}
 
-    def _release_pending_turn(self, session_id: str, run_id: str | None = None) -> None:
+    def _release_pending_turn(self, session_id: str) -> None:
         with self._lock:
-            if run_id is not None:
-                self._pending_turn_runs.discard(run_id)
             rem = self._pending_turn_sessions.get(session_id, 0) - 1
             if rem > 0:
                 self._pending_turn_sessions[session_id] = rem
@@ -253,18 +249,16 @@ class DaemonSessionsBridge:
             ans = self._call_run_stop(run_id)
             code = ans.get("code") if isinstance(ans, Mapping) else None
             with self._lock:
-                if code == "stopped":
-                    self._run_states[run_id] = "stopped"
-                elif code in ("ended", "run_unknown"):
-                    self._run_states[run_id] = "ended"
-                else:
-                    self._run_states[run_id] = "stop_pending"
-                if code in ("stopped", "ended", "run_unknown"):
-                    runs = self._session_runs.get(session_id)
-                    if runs is not None and run_id in runs:
-                        runs.remove(run_id)
+                self._run_states[run_id] = (
+                    "stopped" if code == "stopped" else ("ended" if code in ("ended", "run_unknown") else "stop_pending")
+                )
         finally:
-            self._release_pending_turn(session_id, run_id)
+            with self._lock:
+                runs = self._session_runs.get(session_id)
+                if runs is not None and run_id in runs:
+                    runs.remove(run_id)
+                self._managed_runs.pop(run_id, None)
+            self._release_pending_turn(session_id)
             self._recompute_session_status(session_id)
 
     def start_turn_run(self, turn_payload: dict[str, Any]) -> dict[str, Any]:
@@ -293,8 +287,6 @@ class DaemonSessionsBridge:
             detail = code if type(code) is str and code else "unknown"
             return {"code": "start_failed", "detail": f"daemon_start:{detail}"}
         run_id = run["run_id"]
-        with self._lock:
-            self._pending_turn_runs.add(run_id)
         done_flag = False
 
         def commit() -> None:
@@ -302,7 +294,7 @@ class DaemonSessionsBridge:
             if done_flag:
                 return
             done_flag = True
-            self._release_pending_turn(session_id, run_id)
+            self._release_pending_turn(session_id)
             self._recompute_session_status(session_id)
 
         def abort() -> None:
@@ -515,8 +507,6 @@ class DaemonSessionsBridge:
                     entry = issued
                     self._managed_runs[run_id] = entry
                     if entry[0] == "session_turn":
-                        if self._pending_turn_sessions.get(entry[1], 0) > 0:
-                            self._pending_turn_runs.add(run_id)
                         runs = self._session_runs.setdefault(entry[1], [])
                         if run_id not in runs:
                             runs.append(run_id)
@@ -552,18 +542,16 @@ class DaemonSessionsBridge:
         self._recompute_session_status(run_id)
 
     def _recompute_session_status(self, session_id: str) -> None:
+        with self._lock:
+            if self._pending_turn_sessions.get(session_id, 0) > 0:
+                return
+            run_ids = list(self._session_runs.get(session_id, ()))
+            cached = dict(self._run_states)
         ses = self.orchestrator.store.get_session(session_id)
         if ses is None:
             return
-        with self._lock:
-            run_ids = list(self._session_runs.get(session_id, ()))
-            cached = dict(self._run_states)
-            pending_runs = set(self._pending_turn_runs)
-            has_pending_turn = self._pending_turn_sessions.get(session_id, 0) > 0
         states: list[str] = []
         for rid in run_ids:
-            if rid in pending_runs:
-                continue
             st: str | None = cached.get(rid)
             if self._registry is not None:
                 try:
@@ -594,8 +582,6 @@ class DaemonSessionsBridge:
             desired = "stopped"
         else:
             desired = "ended"
-        if has_pending_turn and ses.status == "ended" and desired == "active":
-            return
         if ses.status != desired and not (ses.status == "stopped" and desired == "active"):
             self.orchestrator.store.mark_session_status(session_id, desired)
 

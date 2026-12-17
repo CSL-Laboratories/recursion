@@ -191,6 +191,8 @@ class CrossFamilyOrchestrator:
             if type(session_id) is not str or not session_id:
                 rec, turn = self.store.record_turn(session_id, prompt, expected_revision=expected_revision, metadata=meta or None)
                 return {"code": "ok", "session": rec.to_dict(), "turn": turn}
+            if self.store.get_session(session_id) is None:
+                return {"code": "session_unknown", "detail": session_id}
             with self._turn_lock(session_id):
                 run_id: str | None = None
                 ses_preview: SessionRecord | None = None
@@ -220,7 +222,7 @@ class CrossFamilyOrchestrator:
                     rec, turn = self.store.record_turn(
                         session_id, prompt, expected_revision=expected_revision, metadata=meta or None, run_id=run_id,
                     )
-                except SessionError:
+                except BaseException:
                     self._cleanup_rejected_turn(abort_fn, run_id, ses_preview)
                     raise
                 if commit_fn is not None:

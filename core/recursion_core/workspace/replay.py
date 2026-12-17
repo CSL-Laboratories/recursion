@@ -431,7 +431,7 @@ def compile_counterfactual_rl_fixture(
                 flipped_checks.append(RubricCheck(f"flag_{flag_name}", "feature_flag_equals",
                                                   key_path=flag_name, expected=bool(flag_val), weight=1.0))
     flipped_rubric = SplitRubric(tuple(flipped_checks), rubric_id=f"{rubric.rubric_id}.counterfactual")
-    fixture_id = "rlf-" + hashlib.sha256(f"{bundle.run_id}:{t0_hash}:{flipped_ambient.digest()}".encode("ascii")).hexdigest()[:16]
+    fixture_id = "rlf-" + hashlib.sha256(f"{bundle.run_id}:{t0_hash}:{flipped_ambient.digest()}".encode("utf-8")).hexdigest()[:16]
     return CounterfactualRLFixture(
         schema=RL_FIXTURE_SCHEMA, fixture_id=fixture_id, source_run_id=bundle.run_id, pre_state_hash=t0_hash,
         original_ambient=bundle.ambient_boundary, flipped_ambient=flipped_ambient,

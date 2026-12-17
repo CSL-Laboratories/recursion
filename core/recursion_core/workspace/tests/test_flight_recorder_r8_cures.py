@@ -590,6 +590,38 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
                 sp.abort()
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
+    def test_r15_deleted_listed_file_raises_not_found_and_non_ascii_run_id_fixture(self) -> None:
+        mount = Mount(snapshot_from_files({"/a": b"hello\n"}))
+        rubric_del = SplitRubric((RubricCheck("gone", "file_absent", path="/a"),))
+        with tempfile.TemporaryDirectory(prefix="r15-del-cat-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("r15-del-cat", mount, mount.fork(mount.main))
+                s.list_dir("/")
+                s.delete_file("/a")
+                s.record_tool_output("vfs.cat", "error:not_found:/a", path="/a", args={"path": "/a"}, exit_code=1)
+                _b, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+            cold = load_bundle_from_turnlog(db_path, "r15-del-cat")
+            rep = replay_and_grade(cold, rubric_del)
+            self.assertTrue(rep.detached_replay)
+            self.assertTrue(rep.step_output_digests_matched)
+            self.assertEqual(rep.replay_drift, 0.0)
+            self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
+
+        # Non-ASCII run_id compiles CounterfactualRLFixture cleanly via UTF-8 hashing.
+        with CausalFlightRecorder() as rec_u:
+            su = rec_u.start_session("run-\u00e9", mount, mount.fork(mount.main))
+            su.read_file("/a")
+            bu, _ = su.finish(failed=True, hard_task=True)
+        rubric_u = SplitRubric((RubricCheck("a_ok", "file_contains", path="/a", expected="hello"),))
+        fixture = compile_counterfactual_rl_fixture(bu, rubric_u, flip_feature_flags={"utf8_ok": True})
+        self.assertTrue(fixture.fixture_id.startswith("rlf-"))
+        _fb, fv = fixture.evaluate((TrajectoryAction(tool="vfs.cat", path="/a"),), use_flipped=True)
+        self.assertEqual(fv.verdict, "PASS")
+        self.assertEqual(turnlog.open_handles(), 0)
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

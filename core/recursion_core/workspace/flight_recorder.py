@@ -141,7 +141,7 @@ class RecordedSession:
         with self._lock:
             canon = vfs_names.canonical(path)
             if (self._partial_dir_listings is not None and self.branch.view().lookup(canon) is None
-                    and _wt.is_dir_listed_file(canon, self._partial_dir_listings)):
+                    and self._write_post.get(canon, "UNTOUCHED") is not None and _wt.is_dir_listed_file(canon, self._partial_dir_listings)):
                 raise VfsError("uncaptured_content", f"{canon} content was not captured in partial boundary")
             data = vfs_ops.cat(self.branch, canon)
             is_bin, encoded = _encode_file_payload(data)

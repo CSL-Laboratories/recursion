@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 import struct
 import tempfile
 import tracemalloc
@@ -25,12 +27,17 @@ from recursion_core.workspace.flight_recorder import (
 )
 from recursion_core.workspace.replay import (
     TrajectoryAction,
+    compile_counterfactual_rl_fixture,
     execute_trajectory,
     provenance_from_bundle,
     replay_and_grade,
     reset_to_t0,
 )
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
+
+_NEED_LOCK = unittest.skipIf(
+    turnlog.fcntl is None and turnlog.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking",
+)
 
 
 def _build_wal_bytes(
@@ -155,6 +162,7 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             self.assertEqual(dwpd.newly_backfilled_page_bytes(rec_wal_b, rec_wal_b._replace(backfilled_frames=2)), pgsz)
             self.assertEqual(dwpd.newly_backfilled_page_bytes(rec_wal_b, dwpd.WalState()), pgsz)
 
+    @_NEED_LOCK
     def test_r8_3_uncaptured_sibling_survives_and_emptied_ancestors_captured_for_delete_and_patch(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r8-sibling-") as tmp:
             # (a) /d/f + /d/g: ls("/") -> delete /d/f -> ls("/") MUST keep "d" without capturing /d.
@@ -219,6 +227,7 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             s_deep.abort()
             self.assertEqual(rec_tight.stats().ram_bytes_used, 0)
 
+    @_NEED_LOCK
     def test_r8_5_legacy_v1_provenance_boundary_hash_backward_compatible_and_tamper_rejected(self) -> None:
         secret = b"legacy-v1-secret\n"
         rubric = SplitRubric((RubricCheck("body", "file_contains", path="/target", expected="legacy-v1-secret"),))
@@ -297,6 +306,78 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
                 self.assertEqual(sess._total_workspace_files, 10_000)
                 sess.abort()
             self.assertEqual(rec.stats().ram_bytes_used, 0)
+
+    @_NEED_LOCK
+    def test_r10_1_side_blob_run_id_ref_cold_load_and_replay(self) -> None:
+        long_id = "run-12345678901234567890"
+        other_long_id = "other-99999999999999999999"
+        mount = Mount(snapshot_from_files({"/app/cfg.txt": b"before\n"}))
+        rubric = SplitRubric((RubricCheck("cfg", "file_contains", path="/app/cfg.txt", expected="after"),))
+        with tempfile.TemporaryDirectory(prefix="r10-runid-ref-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp, inline_threshold=16) as rec:
+                s_other = rec.start_session(other_long_id, mount, mount.fork(mount.main))
+                s_other.write_file("/app/cfg.txt", b"unrelated\n")
+                self.assertTrue(s_other.finish(failed=True, hard_task=True)[1].promoted)
+
+                s_target = rec.start_session(long_id, mount, mount.fork(mount.main))
+                s_target.read_file("/app/cfg.txt")
+                s_target.write_file("/app/cfg.txt", b"after\n")
+                orig_bundle, rc = s_target.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+            self.assertEqual(turnlog.open_handles(), 0)
+            # Remove unrelated run_id blob row to verify target cold-load never hydrates unrelated run_id refs.
+            other_digest = hashlib.sha256(other_long_id.encode("utf-8")).digest()
+            with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                conn.execute("DELETE FROM blobs WHERE digest = ?", (other_digest,))
+                conn.commit()
+            loaded = load_bundle_from_turnlog(db_path, long_id, inline_threshold=16)
+            self.assertEqual(loaded.run_id, long_id)
+            self.assertEqual(len(loaded.steps), len(orig_bundle.steps))
+            self.assertEqual(loaded.boundary.content_blobs, orig_bundle.boundary.content_blobs)
+            rep = replay_and_grade(loaded, rubric)
+            self.assertEqual(rep.replay_drift, 0.0)
+            self.assertTrue(rep.step_output_digests_matched)
+            self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r10_2_live_and_detached_replay_preserve_failed_vfs_steps(self) -> None:
+        mount = Mount(snapshot_from_files({"/app.txt": b"ok\n"}))
+        bad_patch = "--- a/app.txt\n+++ b/app.txt\n@@ -1,1 +1,1 @@\n-WRONG\n+NEW\n"
+        rubric = SplitRubric((
+            RubricCheck("app_ok", "file_contains", path="/app.txt", expected="ok"),
+            RubricCheck("tools_ok", "all_tool_exits_ok"),
+        ))
+        with CausalFlightRecorder() as rec:
+            sess = rec.start_session("live-failed-vfs", mount, mount.fork(mount.main))
+            sess.record_tool_output("vfs.cat", "error:not_found:/missing", path="/missing",
+                                    args={"path": "/missing"}, exit_code=1)
+            sess.record_tool_output("vfs.cat", "missing file /missing", path="/missing",
+                                    args={"path": "/missing"}, exit_code=1)
+            sess.record_tool_output("vfs.ls", "error:not_found:/no_such_dir", path="/no_such_dir",
+                                    args={"path": "/no_such_dir"}, exit_code=1)
+            sess.record_tool_output("vfs.apply_patch", "error:context_mismatch:None", path=None,
+                                    args={"patch": bad_patch}, exit_code=1)
+            live_bundle, _rc = sess.finish(failed=True, hard_task=True)
+        rep = replay_and_grade(live_bundle, rubric)
+        self.assertTrue(rep.t0_reset_before_original_verified)
+        self.assertTrue(rep.step_output_digests_matched)
+        self.assertEqual(rep.replay_drift, 0.0)
+        self.assertEqual(rep.replayed_original_verdict.verdict, "FAIL")
+        fixture = compile_counterfactual_rl_fixture(live_bundle, rubric)
+        _fb, f_verdict = fixture.evaluate((TrajectoryAction(tool="vfs.cat", path="/app.txt"),), use_flipped=True)
+        self.assertEqual(f_verdict.verdict, "PASS")
+
+        # If /missing unexpectedly EXISTS on replay when recorded step had exit_code=1, drift MUST be > 0.0.
+        m_present = Mount(snapshot_from_files({"/app.txt": b"ok\n", "/missing": b"exists-now\n"}))
+        rep_drift = execute_trajectory(
+            m_present, m_present.fork(m_present.main),
+            (TrajectoryAction(tool="vfs.cat", path="/missing", args={"path": "/missing"},
+                              output="error:not_found:/missing", exit_code=1),),
+            run_id="unexpected-ok", ambient_boundary=live_bundle.ambient_boundary,
+        )
+        self.assertEqual(rep_drift.steps[0].exit_code, 0)
+        self.assertEqual(rep_drift.steps[0].output, "exists-now\n")
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

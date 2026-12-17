@@ -28,6 +28,11 @@ from recursion_core.workspace.replay import replay_and_grade
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
 
 
+_NEED_LOCK = unittest.skipIf(
+    turnlog.fcntl is None and turnlog.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking",
+)
+
+
 def _node_doc(name: str, drain: bool) -> str:
     return json.dumps({"node": name, "drain_mode": drain}, sort_keys=True, indent=2) + "\n"
 
@@ -95,6 +100,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             sess_t.abort()
             self.assertEqual(rec_tight.stats().ram_bytes_used, 0)
 
+    @_NEED_LOCK
     def test_r2_3_constructor_validation_crash_atomic_dwpd_and_shutdown_checkpoint(self) -> None:
         # Strict constructor enforcement: 0 < max_dwpd < 0.01 ALWAYS checked; no 1024-byte floor bypass.
         with self.assertRaises(ValueError):
@@ -182,6 +188,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             self.assertEqual(doc_after["last_observed_physical_bytes"], db_after)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r2_4_detached_vfs_ls_replay_and_step_output_digest_drift_detection(self) -> None:
         files = {
             "/configs/node-prod.json": _node_doc("node-prod", False).encode("ascii"),
@@ -231,6 +238,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             self.assertFalse(rep_tampered.step_output_digests_matched)
             self.assertGreater(rep_tampered.replay_drift, 0.0)
 
+    @_NEED_LOCK
     def test_r2_5_bounded_turnlog_scan_ignores_unrelated_missing_or_corrupt_blobs(self) -> None:
         mount = Mount(snapshot_from_files({
             "/configs/node-prod.json": _node_doc("node-prod", False).encode("ascii"),
@@ -286,6 +294,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                 load_bundle_from_turnlog(db_path, "unrelated-run-001", inline_threshold=4096)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r3_1_shutdown_checkpoint_crash_recovers_db_growth_via_per_file_and_pending(self) -> None:
         now = [1_760_000_000.0]
         mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
@@ -339,6 +348,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             per_file_recovered = persist.load_dwpd_ledger(db_path, day_ord)
             self.assertEqual(per_file_recovered, spent_before + db_growth)
 
+    @_NEED_LOCK
     def test_r3_2_shutdown_checkpoint_never_exceeds_max_ssd_bytes_per_day(self) -> None:
         now = [1_760_000_000.0]
         mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
@@ -374,6 +384,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                 self.assertLessEqual(rec2.stats().ssd_bytes_written_today, daily_cap)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r4_1_cold_grading_rejects_uncaptured_file_absent_and_passes_captured_absence(self) -> None:
         # Exact P1 repro: workspace has /target and /other; session only writes /other.
         rubric_absent = SplitRubric((RubricCheck("gone", "file_absent", path="/target"),), rubric_id="absent.v1")
@@ -445,6 +456,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             self.assertEqual(rubric_contains.grade(cold_ls_pres).checks[0].detail, "uncaptured_evidence")
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r4_2_inplace_wal_checkpoint_charges_rewritten_pages_and_enforces_cap(self) -> None:
         # Exact P2 repro: reopen existing DB, append small run, shutdown checkpoints WAL in-place (db_after == db_before).
         now = [1_760_000_000.0]

@@ -263,16 +263,23 @@ def _ro_sqlite_uri(path: str) -> str:
     return "file://" + quoted + "?mode=ro"
 
 
-def _hydrate_target_payload(conn: sqlite3.Connection, record: dict) -> dict:
+def _read_blob_text(conn: sqlite3.Connection, ref: dict) -> str:
+    rows = conn.execute("SELECT bytes FROM blobs WHERE digest = ?", (bytes.fromhex(ref["sha256"]),)).fetchall()
+    if not rows:
+        raise TurnLogRefusal("blob_missing")
+    raw = bytes(rows[0][0])
+    if hashlib.sha256(raw).hexdigest() != ref["sha256"] or len(raw) != int(ref["size"]):
+        raise TurnLogRefusal("blob_digest_mismatch")
+    return raw.decode("utf-8")
+
+
+def _hydrate_target_payload(conn: sqlite3.Connection, record: dict, run_id_cache: dict[str, str] | None = None) -> dict:
     payload = dict(record["payload"])
     for field_name, ref in record["refs"].items():
-        rows = conn.execute("SELECT bytes FROM blobs WHERE digest = ?", (bytes.fromhex(ref["sha256"]),)).fetchall()
-        if not rows:
-            raise TurnLogRefusal("blob_missing")
-        raw = bytes(rows[0][0])
-        if hashlib.sha256(raw).hexdigest() != ref["sha256"] or len(raw) != int(ref["size"]):
-            raise TurnLogRefusal("blob_digest_mismatch")
-        payload[field_name] = raw.decode("utf-8")
+        if field_name == "run_id" and run_id_cache is not None and ref["sha256"] in run_id_cache:
+            payload[field_name] = run_id_cache[ref["sha256"]]
+        else:
+            payload[field_name] = _read_blob_text(conn, ref)
     return payload
 
 
@@ -292,6 +299,10 @@ def reconstruct_bundle_from_turns(
     raw_steps: list[tuple[str, dict]] = []
     blobs: dict[str, bytes] = {}
     boundary_payload: dict | None = None
+    run_id_bytes = run_id.encode("utf-8")
+    target_run_id_sha = hashlib.sha256(run_id_bytes).hexdigest()
+    target_run_id_size = len(run_id_bytes)
+    run_id_cache: dict[str, str] = {}
     try:
         conn_ctx = contextlib.closing(sqlite3.connect(_ro_sqlite_uri(db_path), uri=True, isolation_level=None))
     except sqlite3.Error as exc:
@@ -322,9 +333,19 @@ def reconstruct_bundle_from_turns(
                     raise TurnLogRefusal("frame_row_mismatch")
                 prev = digest_bytes
                 expected_seq += 1
-                if record["payload"].get("run_id") != run_id:
+                rec_run_id = record["payload"].get("run_id")
+                if rec_run_id is None:
+                    rid_ref = record.get("refs", {}).get("run_id")
+                    if (rid_ref is None or rid_ref.get("sha256") != target_run_id_sha
+                            or int(rid_ref.get("size", -1)) != target_run_id_size):
+                        continue
+                    rec_run_id = run_id_cache.get(target_run_id_sha)
+                    if rec_run_id is None:
+                        rec_run_id = _read_blob_text(conn, rid_ref)
+                        run_id_cache[target_run_id_sha] = rec_run_id
+                if rec_run_id != run_id:
                     continue
-                payload = _hydrate_target_payload(conn, record)
+                payload = _hydrate_target_payload(conn, record, run_id_cache)
                 matched_seqs.append(row_seq)
                 rkind = payload.get("record_kind")
                 if rkind == "causal_blob":

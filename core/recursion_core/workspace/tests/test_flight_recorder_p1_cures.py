@@ -32,6 +32,11 @@ from recursion_core.workspace.replay import (
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
 
 
+_NEED_LOCK = unittest.skipIf(
+    turnlog.fcntl is None and turnlog.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking",
+)
+
+
 def _node_doc(name: str, drain: bool, replicas: int = 2) -> str:
     return json.dumps({"node": name, "drain_mode": drain, "replica_count": replicas}, sort_keys=True, indent=2) + "\n"
 
@@ -80,6 +85,7 @@ class FlightRecorderP1CureTests(unittest.TestCase):
             self.assertEqual(rec.stats().ram_entries, 1)
             self.assertGreaterEqual(rec.stats().ram_evicted_count, 2)
 
+    @_NEED_LOCK
     def test_p1_2_hard_dwpd_cap_physical_ssd_delta_and_restart_persistence(self) -> None:
         # Hard < 0.01 DWPD validation at construction.
         with self.assertRaises(ValueError):
@@ -154,6 +160,7 @@ class FlightRecorderP1CureTests(unittest.TestCase):
                 self.assertGreater(r_d2.ssd_bytes_written, 0)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_p1_3_cold_start_disk_reconstruction_and_wrong_node_replay(self) -> None:
         files = {f"/untouched/file_{i:03d}.txt": f"untouched-{i}\n".encode("ascii") for i in range(50)}
         files["/configs/node-prod.json"] = _node_doc("node-prod", False, 3).encode("ascii")
@@ -258,6 +265,7 @@ class FlightRecorderP1CureTests(unittest.TestCase):
             self.assertEqual(v_ok.verdict, "PASS")
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_p1_4_lossless_binary_capture_persistence_and_replay(self) -> None:
         init_bin = b"\x00\x01\x02\xfe\xffinit"
         target_bin = b"\x00\xff\xfe\x80\x81binary"
@@ -302,6 +310,7 @@ class FlightRecorderP1CureTests(unittest.TestCase):
             self.assertEqual(replayed.boundary.write_post_values["/data/payload.bin"], target_sha)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_p1_5_concurrent_bind_replace_unbind_turnlog_zero_leaks(self) -> None:
         with tempfile.TemporaryDirectory(prefix="p1-bind-") as tmp:
             # Non-weakrefable hooks raises TypeError before opening any TurnLog handle.

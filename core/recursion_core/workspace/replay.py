@@ -177,6 +177,44 @@ def actions_from_bundle(bundle: FlightBundle) -> tuple[TrajectoryAction, ...]:
     )
 
 
+_VFS_TOOLS = frozenset({"vfs.cat", "vfs.ls", "vfs.search", "vfs.write", "vfs.delete", "vfs.apply_patch"})
+
+
+def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_workspace: bool) -> None:
+    target_path = act.path or args.get("path")
+    try:
+        if act.tool == "vfs.cat":
+            session.read_file(target_path, span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif act.tool == "vfs.ls":
+            session.list_dir(target_path or "/", span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif act.tool == "vfs.search":
+            session.search_files(args["pattern"], prefix=args.get("prefix", target_path or "/"),
+                                 span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif act.tool == "vfs.write":
+            if args.get("is_binary") or "content_b64" in args:
+                content: bytes | str = base64.b64decode(str(args["content_b64"]).encode("ascii"))
+            else:
+                content = args["content_utf8"] if "content_utf8" in args else args.get("content", "")
+            session.write_file(target_path, content, span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif act.tool == "vfs.delete":
+            session.delete_file(target_path, span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif act.tool == "vfs.apply_patch":
+            session.apply_patch(args["patch"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+    except (VfsError, ValueError, KeyError) as exc:
+        if act.exit_code != 0:
+            code = getattr(exc, "code", type(exc).__name__)
+            err_out = f"error:{code}:{target_path}" if (not act.output or act.output.startswith("error:")) else act.output
+            session.record_tool_output(act.tool, err_out, path=act.path, args=args, exit_code=act.exit_code,
+                                       span_id=act.span_id, parent_span_id=act.parent_span_id)
+        elif (partial_workspace and act.tool == "vfs.cat" and isinstance(exc, VfsError)
+              and exc.code in ("uncaptured_content", "not_found")):
+            session.record_tool_output("vfs.cat", f"error:{exc.code}:{target_path}", path=target_path,
+                                       args={"path": target_path}, exit_code=1,
+                                       span_id=act.span_id, parent_span_id=act.parent_span_id)
+        else:
+            raise
+
+
 def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, ambient_boundary: AmbientBoundary,
                        recorder: CausalFlightRecorder | None = None, failed: bool = False, hard_task: bool = False,
                        assistant_claim: str = "", cot_trace: str = "",
@@ -195,34 +233,8 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
         )
         for act in actions:
             args = dict(act.args or {})
-            if act.tool == "vfs.cat":
-                target_path = act.path or args["path"]
-                try:
-                    session.read_file(target_path, span_id=act.span_id, parent_span_id=act.parent_span_id)
-                except VfsError as exc:
-                    if partial_workspace and exc.code in ("uncaptured_content", "not_found"):
-                        session.record_tool_output("vfs.cat", f"error:{exc.code}:{target_path}",
-                                                   path=target_path, args={"path": target_path}, exit_code=1,
-                                                   span_id=act.span_id, parent_span_id=act.parent_span_id)
-                    else:
-                        raise
-            elif act.tool == "vfs.ls":
-                session.list_dir(act.path or args.get("path", "/"), span_id=act.span_id, parent_span_id=act.parent_span_id)
-            elif act.tool == "vfs.search":
-                session.search_files(args["pattern"], prefix=args.get("prefix", act.path or "/"),
-                                     span_id=act.span_id, parent_span_id=act.parent_span_id)
-            elif act.tool == "vfs.write":
-                if args.get("is_binary") or "content_b64" in args:
-                    content: bytes | str = base64.b64decode(str(args["content_b64"]).encode("ascii"))
-                elif "content_utf8" in args:
-                    content = args["content_utf8"]
-                else:
-                    content = args.get("content", "")
-                session.write_file(act.path or args["path"], content, span_id=act.span_id, parent_span_id=act.parent_span_id)
-            elif act.tool == "vfs.delete":
-                session.delete_file(act.path or args["path"], span_id=act.span_id, parent_span_id=act.parent_span_id)
-            elif act.tool == "vfs.apply_patch":
-                session.apply_patch(args["patch"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+            if act.tool in _VFS_TOOLS:
+                _dispatch_vfs_action(session, act, args, partial_workspace=partial_workspace)
             else:
                 session.record_tool_output(act.tool, act.output, path=act.path, args=args, exit_code=act.exit_code,
                                            span_id=act.span_id, parent_span_id=act.parent_span_id)

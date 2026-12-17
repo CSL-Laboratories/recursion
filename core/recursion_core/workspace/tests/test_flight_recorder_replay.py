@@ -65,6 +65,11 @@ def _wrong_node_rubric() -> SplitRubric:
     ), rubric_id="test_wrong_node.v1")
 
 
+_NEED_LOCK = unittest.skipIf(
+    turnlog.fcntl is None and turnlog.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking",
+)
+
+
 class CompositionAndHooksTests(unittest.TestCase):
     def test_compose_loads_workspace_and_events_hooks_cleanly(self) -> None:
         composed = control_hooks.compose()
@@ -114,6 +119,7 @@ class CompositionAndHooksTests(unittest.TestCase):
             self.assertFalse(service.ready)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_events_hooks_turnlog_and_codec_bindings(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ev-tbw1-") as tmp:
             hooks = control_hooks.Hooks()
@@ -168,6 +174,7 @@ class LazyBoundaryAndRecorderTests(unittest.TestCase):
         self.assertEqual(zdr["ambient_boundary"]["env_boundary"]["API_SECRET_TOKEN"], "<redacted>")
         self.assertEqual(zdr["ambient_boundary"]["env_boundary"]["REGION"], "us-east")
 
+    @_NEED_LOCK
     def test_ram_ring_ssd_budget_and_stratified_promotion(self) -> None:
         now = [1_760_000_000.0]
         mount = _wrong_node_mount()
@@ -252,6 +259,7 @@ class LazyBoundaryAndRecorderTests(unittest.TestCase):
             rate = len(picked_1) / 400.0
             self.assertTrue(0.05 <= rate <= 0.11, f"unexpected hard-pass sample rate {rate}")
 
+    @_NEED_LOCK
     def test_zero_truncation_tbw1_blob_deduplication(self) -> None:
         mount = _wrong_node_mount()
         payload_16k = ("LARGE_TOOL_OUTPUT_SEGMENT_0123456789abcdef\n" * 380)  # > 16 KB
@@ -375,6 +383,7 @@ class SplitRubricAndReplayTests(unittest.TestCase):
         _b_new, verdict_new_on_flip = fixture.evaluate(flipped_actions, run_id="flip-new", use_flipped=True)
         self.assertEqual(verdict_new_on_flip.verdict, "PASS")
 
+    @_NEED_LOCK
     def test_cli_demo_wrong_node_exits_zero_with_valid_json(self) -> None:
         core_dir = str(Path(__file__).resolve().parents[3])
         env = dict(os.environ)
@@ -398,6 +407,7 @@ class SplitRubricAndReplayTests(unittest.TestCase):
         self.assertEqual(receipt["capture"]["tbw1_dedup_blob_rows"], 1)
         self.assertTrue(receipt["capture"]["tbw1_zero_truncation_verified"])
 
+    @_NEED_LOCK
     def test_parallel_free_threaded_flight_recorder_sessions(self) -> None:
         mount = _wrong_node_mount()
         rubric = _wrong_node_rubric()
@@ -452,6 +462,7 @@ class SplitRubricAndReplayTests(unittest.TestCase):
                 self.assertEqual(conn.execute("SELECT count(*) FROM blobs").fetchone()[0], 1)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_patch_search_list_drain_and_cold_boundary_replay(self) -> None:
         mount = Mount(snapshot_from_files({
             "/app/cfg.txt": b"alpha\nbeta\ngamma\n",

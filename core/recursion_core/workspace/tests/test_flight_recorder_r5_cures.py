@@ -56,7 +56,11 @@ def _build_wal_bytes(
     return out
 
 
+_NEED_LOCK = unittest.skipIf(turnlog.fcntl is None and turnlog.msvcrt is None, "needs POSIX fcntl or Windows msvcrt file locking")
+
+
 class FlightRecorderRound5CureTests(unittest.TestCase):
+    @_NEED_LOCK
     def test_r5_1_partial_replay_provenance_ls_cat_and_empty_trajectory(self) -> None:
         secret = b"real-target-content\n"
         secret_sha = hashlib.sha256(secret).hexdigest()
@@ -173,6 +177,7 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
                 wal_path.write_bytes(corrupt_f2)
                 self.assertEqual(dwpd.wal_committed_page_bytes(db_path), 512)
 
+    @_NEED_LOCK
     def test_r5_3_partial_checkpoint_retained_wal_advances_backfilled_frames(self) -> None:
         now = [1_760_000_000.0]
         mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
@@ -206,6 +211,7 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
             self.assertEqual(rec.stats().ssd_bytes_written_today, spent_after_partial)
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r5_4_crash_before_checkpoint_clears_reservation_without_double_charging(self) -> None:
         now = [1_760_000_000.0]
         day_ord = int(now[0] // 86400)
@@ -247,6 +253,7 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
             self.assertEqual(ok_rec.stats().max_ssd_bytes_per_day, 99_999)
             self.assertLess(ok_rec.stats().dwpd_ceiling, 0.01)
 
+    @_NEED_LOCK
     def test_r6_1_provenance_attached_before_submit_and_persisted_across_cold_reload(self) -> None:
         secret = b"real-secret-payload\n"
         secret_sha = hashlib.sha256(secret).hexdigest()
@@ -444,6 +451,7 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
                 charge_done = dwpd.newly_backfilled_page_bytes(st_pinned, st_done)
                 self.assertEqual(charge_pinned + charge_done, st_before.unique_committed_bytes)
 
+    @_NEED_LOCK
     def test_r6_6_deleting_last_child_prunes_empty_virtual_dir_on_cold_replay(self) -> None:
         cases = (
             ("prune-single", {"/d/f": b"hello\n"}, ("/", "/d"), "/d/f", ()),
@@ -472,6 +480,7 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
                 self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
     def test_r7_1_provenance_only_contents_restored_in_second_detached_replay(self) -> None:
         secret = b"provenance-secret-bytes\n"
         rubric = SplitRubric((RubricCheck("body", "file_contains", path="/target", expected="provenance-secret"),))
@@ -607,35 +616,29 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
                 st_after = dwpd.read_wal_state(db_path)
                 self.assertEqual(dwpd.newly_backfilled_page_bytes(st_before, st_after), expected_live)
 
+    @_NEED_LOCK
     def test_r7_5_prune_empty_virtual_dir_without_intermediate_ls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r7-prune-nols-") as tmp:
-            # Capture ONLY ls("/"), delete /d/f (without ls("/d")), then ls("/") -> [] with replay_drift == 0.0.
             m_empty = Mount(snapshot_from_files({"/d/f": b"hello\n"}))
             with CausalFlightRecorder(turnlog_dir=tmp) as rec:
                 s1 = rec.start_session("prune-no-ls", m_empty, m_empty.fork(m_empty.main))
                 self.assertEqual(s1.list_dir("/"), (("d", "dir"),))
                 s1.delete_file("/d/f")
                 self.assertEqual(s1.list_dir("/"), ())
-                _b1, rc1 = s1.finish(failed=True, hard_task=True)
-                self.assertTrue(rc1.promoted)
-                # Untouched uncaptured dir /d stays visible when only /other is modified.
+                self.assertTrue(s1.finish(failed=True, hard_task=True)[1].promoted)
                 m_keep = Mount(snapshot_from_files({"/d/f": b"keep\n", "/other": b"v1\n"}))
                 s2 = rec.start_session("keep-untouched-dir", m_keep, m_keep.fork(m_keep.main))
                 self.assertEqual(s2.list_dir("/"), (("d", "dir"), ("other", "file")))
                 s2.write_file("/other", b"v2\n")
                 self.assertEqual(s2.list_dir("/"), (("d", "dir"), ("other", "file")))
-                _b2, rc2 = s2.finish(failed=True, hard_task=True)
-                self.assertTrue(rc2.promoted)
+                self.assertTrue(s2.finish(failed=True, hard_task=True)[1].promoted)
                 db_path = Path(rec.turnlog.path)
-            cold_1 = load_bundle_from_turnlog(db_path, "prune-no-ls")
-            rep_1 = replay_and_grade(cold_1, SplitRubric((RubricCheck("gone", "file_absent", path="/d/f"),)))
-            self.assertTrue(rep_1.step_output_digests_matched)
-            self.assertEqual(rep_1.replay_drift, 0.0)
-            self.assertEqual(rep_1.replayed_original_verdict.verdict, "PASS")
-            cold_2 = load_bundle_from_turnlog(db_path, "keep-untouched-dir")
-            rep_2 = replay_and_grade(cold_2, SplitRubric((RubricCheck("ok", "file_contains", path="/other", expected="v2"),)))
-            self.assertTrue(rep_2.step_output_digests_matched)
-            self.assertEqual(rep_2.replay_drift, 0.0)
+            rep_1 = replay_and_grade(load_bundle_from_turnlog(db_path, "prune-no-ls"),
+                                     SplitRubric((RubricCheck("gone", "file_absent", path="/d/f"),)))
+            self.assertEqual((rep_1.step_output_digests_matched, rep_1.replay_drift, rep_1.replayed_original_verdict.verdict), (True, 0.0, "PASS"))
+            rep_2 = replay_and_grade(load_bundle_from_turnlog(db_path, "keep-untouched-dir"),
+                                     SplitRubric((RubricCheck("ok", "file_contains", path="/other", expected="v2"),)))
+            self.assertEqual((rep_2.step_output_digests_matched, rep_2.replay_drift), (True, 0.0))
             self.assertEqual(turnlog.open_handles(), 0)
 
 

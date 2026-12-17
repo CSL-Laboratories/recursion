@@ -12,10 +12,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
 from dataclasses import dataclass, field, replace
+import errno
 import ipaddress
 import os
 from pathlib import Path
 import re
+import select
 import socket
 import ssl
 import stat
@@ -63,15 +65,17 @@ _CRED_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-
 _SUBSCRIPTION_MARKS = ("sk-ant-oat",)
 _SHOWN_SCHEMES = ("http", "https", "unix")
 _MAX_TARGET_LEN = 2048
+_CONNECT_IN_PROGRESS = frozenset({
+    errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN,
+    getattr(errno, "WSAEWOULDBLOCK", 10035), getattr(errno, "WSAEINPROGRESS", 10036),
+})
 
 
 def _safe_label(raw: object) -> str:
     """Format an error target safely via ``shown_address`` without exposing sign-in or path."""
     if not isinstance(raw, str) or not raw:
         return ""
-    if _SAFE_TAG_RE.fullmatch(raw):
-        return raw
-    return shown_address(raw, schemes=_SHOWN_SCHEMES)
+    return raw if _SAFE_TAG_RE.fullmatch(raw) else shown_address(raw, schemes=_SHOWN_SCHEMES)
 
 
 class EgressRefused(ValueError):
@@ -82,8 +86,7 @@ class EgressRefused(ValueError):
     def __init__(self, cause: str, detail: str = "", *, _pre_shown: bool = False) -> None:
         safe_detail = detail if _pre_shown else _safe_label(detail)
         super().__init__(f"{cause}: {safe_detail}" if safe_detail else cause)
-        self.cause = cause
-        self.target = safe_detail
+        self.cause, self.target = cause, safe_detail
 
     def __repr__(self) -> str:
         return f"EgressRefused(cause={self.cause!r}, target={self.target!r})"
@@ -141,12 +144,8 @@ AuthProvider = Callable[[EgressTarget], tuple[str, str] | None]
 Resolver = Callable[[str, int], Sequence[str]]
 
 
-def bearer_auth_provider(
-    secret_fn: Callable[[], str | None],
-    *,
-    header_name: str = "authorization",
-    scheme: str = "Bearer",
-) -> AuthProvider:
+def bearer_auth_provider(secret_fn: Callable[[], str | None], *,
+                         header_name: str = "authorization", scheme: str = "Bearer") -> AuthProvider:
     """Build a zero-custody auth provider fetching an ephemeral secret per request."""
     if not callable(secret_fn):
         raise TypeError("secret_fn must be callable")
@@ -242,9 +241,7 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
         if var_key not in env:
             continue
         val = env[var_key]
-        if not isinstance(val, str):
-            raise EgressRefused("no_proxy_unparseable", "no_proxy")
-        if any("\0" in entry for entry in _policy._no_proxy_entries(val)):
+        if not isinstance(val, str) or any("\0" in entry for entry in _policy._no_proxy_entries(val)):
             raise EgressRefused("no_proxy_unparseable", "no_proxy")
         no_proxy_lists.append((var_key, val))
     if active_vars and no_proxy_lists:
@@ -257,10 +254,7 @@ def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, scheme: st
                 found = _policy._no_proxy_route_bypass(val, target_host)
                 if found is not None:
                     raise EgressRefused(found[1], "no_proxy")
-    if scheme == "unix" or not active_vars:
-        return False
-    applies = ("all_proxy" in active_vars) or (f"{scheme}_proxy" in active_vars)
-    if not applies:
+    if scheme == "unix" or not active_vars or not (("all_proxy" in active_vars) or (f"{scheme}_proxy" in active_vars)):
         return False
     if is_loopback and target_host:
         for _var_key, val in no_proxy_lists:
@@ -275,9 +269,7 @@ def _validate_uds(target: str, policy: EgressPolicy) -> EgressTarget:
     if not policy.allow_uds:
         raise _egress_err("uds_disabled", shown)
     raw_path = target[7:] if target.startswith("unix://") else target[5:] if target.startswith("unix:") else ""
-    if not raw_path or any(ch in raw_path for ch in ("?", "#", "@", "\0")):
-        raise _egress_err("uds_path_malformed", shown)
-    if _CONTROL_RE.search(raw_path) or _SURROGATE_RE.search(raw_path):
+    if not raw_path or any(ch in raw_path for ch in ("?", "#", "@", "\0")) or _CONTROL_RE.search(raw_path) or _SURROGATE_RE.search(raw_path):
         raise _egress_err("uds_path_malformed", shown)
     if not raw_path.startswith("/") or ".." in Path(raw_path).parts:
         raise _egress_err("uds_path_unsafe", shown)
@@ -476,11 +468,9 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
     return name, raw_value
 
 
-def _format_http_request(
-    target: EgressTarget, method: str, path: str,
-    headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
-    auth_provider: AuthProvider | None = None,
-) -> bytes:
+def _format_http_request(target: EgressTarget, method: str, path: str,
+                         headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
+                         auth_provider: AuthProvider | None = None) -> bytes:
     shown = shown_address(target.origin, schemes=_SHOWN_SCHEMES)
     if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
         raise _egress_err("http_method_invalid", shown)
@@ -530,31 +520,101 @@ def _safe_shut(sock: socket.socket | None) -> None:
 
 def _default_ssl_context() -> ssl.SSLContext:
     ctx = ssl.create_default_context()
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname, ctx.verify_mode, ctx.minimum_version = True, ssl.CERT_REQUIRED, ssl.TLSVersion.TLSv1_2
     return ctx
 
 
-def _dial_pinned_ips(
-    pinned_ips: tuple[str, ...], port: int, timeout_s: float, *,
-    cancel_event: Any = None, clock: Callable[[], float] = time.monotonic,
-) -> socket.socket:
-    """Connect strictly to validated pinned IP literals, enforcing timeout before every connect."""
+def _has_selectable_fd(sock: socket.socket) -> bool:
+    fileno = getattr(sock, "fileno", None)
+    if not callable(fileno):
+        return False
+    try:
+        fd = fileno()
+    except (OSError, TypeError, ValueError):
+        return False
+    return type(fd) is int and fd >= 0
+
+
+def _need_rem(cancel_event: Any, deadline: float, clock: Callable[[], float], stage: str) -> float:
+    rem = _check_egress_control(cancel_event, deadline, clock, stage)
+    assert rem is not None
+    return rem
+
+
+def _connect_socket(sock: socket.socket, addr: Any, deadline: float, *,
+                    cancel_event: Any, clock: Callable[[], float]) -> None:
+    rem = _need_rem(cancel_event, deadline, clock, "connect")
+    if cancel_event is None or not callable(getattr(sock, "connect_ex", None)) or not _has_selectable_fd(sock):
+        sock.settimeout(rem)
+        try:
+            sock.connect(addr)
+        except (TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                raise EgressCancelled("egress connect cancelled") from None
+            raise EgressTimeout("egress connect timeout") from None
+        return
+    sock.setblocking(False)
+    err = sock.connect_ex(addr)
+    if err in _CONNECT_IN_PROGRESS:
+        while True:
+            rem = _need_rem(cancel_event, deadline, clock, "connect")
+            _r, wlist, xlist = select.select([], [sock], [sock], min(0.02, rem))
+            if wlist or xlist:
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                break
+    if err != 0:
+        raise OSError(err, os.strerror(err))
+    sock.settimeout(max(0.001, _need_rem(cancel_event, deadline, clock, "connect")))
+
+
+def _wrap_tls(ctx: ssl.SSLContext, raw_sock: socket.socket, server_hostname: str,
+              deadline: float, *, cancel_event: Any, clock: Callable[[], float]) -> socket.socket:
+    rem_tls = _need_rem(cancel_event, deadline, clock, "tls")
+    if cancel_event is None:
+        raw_sock.settimeout(rem_tls)
+        try:
+            return ctx.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except (TimeoutError, socket.timeout):
+            raise EgressTimeout("egress tls timeout") from None
+    tls_sock = ctx.wrap_socket(raw_sock, server_hostname=server_hostname, do_handshake_on_connect=False)
+    try:
+        if not callable(getattr(tls_sock, "do_handshake", None)) or not _has_selectable_fd(tls_sock):
+            return tls_sock
+        tls_sock.setblocking(False)
+        while True:
+            rem = _need_rem(cancel_event, deadline, clock, "tls")
+            try:
+                tls_sock.do_handshake()
+                break
+            except ssl.SSLWantReadError:
+                select.select([tls_sock], [], [], min(0.02, rem))
+            except ssl.SSLWantWriteError:
+                select.select([], [tls_sock], [], min(0.02, rem))
+        tls_sock.settimeout(max(0.001, _need_rem(cancel_event, deadline, clock, "tls")))
+        return tls_sock
+    except BaseException:
+        _safe_shut(tls_sock)
+        raise
+
+
+def _dial_pinned_ips(pinned_ips: tuple[str, ...], port: int, timeout_s: float, *,
+                     cancel_event: Any = None, clock: Callable[[], float] = time.monotonic) -> socket.socket:
+    """Connect strictly to validated pinned IP literals, enforcing timeout and cancellation."""
     if not pinned_ips:
         raise EgressRefused("dns_pin_required")
     deadline = clock() + max(0.001, float(timeout_s))
     last_err: OSError | None = None
     for dial_ip in pinned_ips:
-        remaining = _check_egress_control(cancel_event, deadline, clock, "connect")
-        assert remaining is not None
+        _check_egress_control(cancel_event, deadline, clock, "connect")
         raw_sock = socket.socket(socket.AF_INET6 if ":" in dial_ip else socket.AF_INET, socket.SOCK_STREAM)
         try:
-            raw_sock.settimeout(remaining)
-            raw_sock.connect((dial_ip, port))
+            _connect_socket(raw_sock, (dial_ip, port), deadline, cancel_event=cancel_event, clock=clock)
             with contextlib.suppress(OSError):
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             return raw_sock
+        except (EgressCancelled, EgressTimeout):
+            _safe_shut(raw_sock)
+            raise
         except OSError as exc:
             _safe_shut(raw_sock)
             last_err = exc
@@ -588,12 +648,10 @@ class EgressBroker:
         return validate_egress(target, policy=self._policy, env=env, resolver=resolver,
                                cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
 
-    def open_socket(
-        self, target: object, *, timeout_s: float = 10.0,
-        env: Mapping[str, str] | None = None, resolver: Resolver | None = None,
-        ssl_context: ssl.SSLContext | None = None, cancel_event: Any = None,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> tuple[socket.socket, EgressTarget]:
+    def open_socket(self, target: object, *, timeout_s: float = 10.0,
+                    env: Mapping[str, str] | None = None, resolver: Resolver | None = None,
+                    ssl_context: ssl.SSLContext | None = None, cancel_event: Any = None,
+                    clock: Callable[[], float] = time.monotonic) -> tuple[socket.socket, EgressTarget]:
         """Validate ``target`` with mandatory IP pinning and proxy enforcement, then connect."""
         if not (timeout_s > 0):
             raise EgressTimeout("egress connect timeout")
@@ -605,16 +663,14 @@ class EgressBroker:
         shown = shown_address(validated.origin, schemes=_SHOWN_SCHEMES)
         if validated.proxy_required:
             raise _egress_err("proxy_not_supported", shown)
-        rem_s = _check_egress_control(cancel_event, deadline_at, clock, "connect")
-        assert rem_s is not None
+        rem_s = _need_rem(cancel_event, deadline_at, clock, "connect")
         if validated.transport == "uds":
             af_unix = getattr(socket, "AF_UNIX", None)
             if af_unix is None or validated.uds_path is None:
                 raise _egress_err("uds_unsupported", shown)
             sock = socket.socket(af_unix, socket.SOCK_STREAM)
             try:
-                sock.settimeout(rem_s)
-                sock.connect(validated.uds_path)
+                _connect_socket(sock, validated.uds_path, deadline_at, cancel_event=cancel_event, clock=clock)
                 if self._policy.require_same_uid_uds:
                     verify_uds_peer(sock)
                 return sock, validated
@@ -627,10 +683,8 @@ class EgressBroker:
             return raw_sock, validated
         ctx = ssl_context or _default_ssl_context()
         try:
-            rem_tls = _check_egress_control(cancel_event, deadline_at, clock, "connect")
-            assert rem_tls is not None
-            raw_sock.settimeout(rem_tls)
-            return ctx.wrap_socket(raw_sock, server_hostname=validated.host), validated
+            return _wrap_tls(ctx, raw_sock, validated.host, deadline_at,
+                             cancel_event=cancel_event, clock=clock), validated
         except BaseException:
             _safe_shut(raw_sock)
             raise

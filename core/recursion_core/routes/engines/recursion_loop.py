@@ -376,6 +376,9 @@ class DirectLoopSession:
                     return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
                                     events=events, detail="cancelled")
                 except StreamTimeout:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
+                                        events=events, detail="cancelled")
                     return c.result(request_id, c.DEADLINE_EXCEEDED, text="".join(text_parts),
                                     events=events, detail="recursion deadline")
                 except StreamLimitExceeded:
@@ -387,6 +390,9 @@ class DirectLoopSession:
                 except StreamHttpError as exc:
                     return self._http_error_result(request_id, exc, text_parts, events)
                 except OSError as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
+                                        events=events, detail="cancelled")
                     return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
                                     events=events, detail=f"engine io: {type(exc).__name__}")
                 if cancel_event is not None and cancel_event.is_set():

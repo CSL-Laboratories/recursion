@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import stat
 import sys
 import tempfile
@@ -469,6 +470,93 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         self.assertEqual((r2["status"], r2["code"], r2["text"]), ("ok", None, "tool-done"))
         self.assertEqual(executed, [("echo", {"v": 7})])
         self.assertGreaterEqual(len(session.history), 7)
+
+    def test_stalled_tls_handshake_observes_cancel_and_timeout_without_socket_leaks(self) -> None:
+        release_peer = threading.Event()
+        accepted_conns: list[socket.socket] = []
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(8)
+        srv.settimeout(0.05)
+
+        def accept_and_stall() -> None:
+            while not release_peer.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                accepted_conns.append(conn)
+            for conn in accepted_conns:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        peer_thread = threading.Thread(target=accept_and_stall, daemon=True)
+        peer_thread.start()
+
+        def cleanup_peer() -> None:
+            release_peer.set()
+            peer_thread.join(2.0)
+            srv.close()
+
+        self.addCleanup(cleanup_peer)
+        endpoint = f"https://api.openai.com:{port}/v1/chat/completions"
+        broker = eb.EgressBroker()
+        pin_loopback = lambda *_a, **_kw: ("127.0.0.1",)
+
+        with mock.patch.object(eb, "_lookup_and_pin_ips", side_effect=pin_loopback):
+            # (a) EgressBroker.open_socket aborts stalled TLS handshake on cancel in < 0.5s (not 5s).
+            cancel_a = threading.Event()
+            t_a = threading.Timer(0.05, cancel_a.set)
+            t_a.start()
+            self.addCleanup(t_a.cancel)
+            t0 = time.monotonic()
+            with self.assertRaises(eb.EgressCancelled):
+                broker.open_socket(endpoint, timeout_s=5.0, cancel_event=cancel_a)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+            # (b) LocalUdsClient maps stalled TLS cancel to StreamCancelled in < 0.5s.
+            cancel_b = threading.Event()
+            t_b = threading.Timer(0.05, cancel_b.set)
+            t_b.start()
+            self.addCleanup(t_b.cancel)
+            client = local_uds.LocalUdsClient(broker=broker)
+            t1 = time.monotonic()
+            with self.assertRaises(local_uds.StreamCancelled):
+                list(client.stream_chat_completion(
+                    endpoint, {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+                    cancel_event=cancel_b, deadline_at=time.monotonic() + 5.0,
+                ))
+            self.assertLess(time.monotonic() - t1, 0.5)
+
+            # (c) DirectLoopSession.run_turn reports cancellation (not deadline_exceeded) in < 0.5s.
+            cancel_c = threading.Event()
+            t_c = threading.Timer(0.05, cancel_c.set)
+            t_c.start()
+            self.addCleanup(t_c.cancel)
+            session = rl.DirectLoopSession(endpoint=endpoint, model="gpt-4.1")
+            t2 = time.monotonic()
+            res = session.run_turn("hi", deadline_at=time.monotonic() + 5.0, cancel_event=cancel_c)
+            self.assertLess(time.monotonic() - t2, 0.5)
+            self.assertEqual((res["status"], res["code"], res["detail"]), ("error", c.ENGINE_EXITED, "cancelled"))
+            self.assertNotEqual(res["code"], c.DEADLINE_EXCEEDED)
+
+            # (d) Without cancellation, short timeout_s=0.15 raises EgressTimeout / StreamTimeout cleanly.
+            t3 = time.monotonic()
+            with self.assertRaises(eb.EgressTimeout):
+                broker.open_socket(endpoint, timeout_s=0.15)
+            self.assertLess(time.monotonic() - t3, 0.5)
+
+            t4 = time.monotonic()
+            with self.assertRaises(local_uds.StreamTimeout):
+                list(client.stream_chat_completion(
+                    endpoint, {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+                    deadline_at=time.monotonic() + 0.15,
+                ))
+            self.assertLess(time.monotonic() - t4, 0.5)
 
 
 if __name__ == "__main__":

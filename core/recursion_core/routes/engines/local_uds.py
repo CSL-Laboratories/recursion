@@ -518,16 +518,23 @@ class LocalUdsClient:
         except EgressCancelled:
             raise StreamCancelled("stream cancelled during connect") from None
         except (EgressTimeout, TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("stream cancelled during connect") from None
             raise StreamTimeout("stream deadline exceeded during connect") from None
         try:
             rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
             sock.settimeout(self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post))
             req_headers = dict(headers) if isinstance(headers, Mapping) else dict(headers)
             req_headers.setdefault("content-type", "application/json")
-            self._broker.write_http_request(
-                sock, target, "POST", _request_path(target, local_profile),
-                req_headers, body_bytes, auth_provider=auth_provider,
-            )
+            try:
+                self._broker.write_http_request(
+                    sock, target, "POST", _request_path(target, local_profile),
+                    req_headers, body_bytes, auth_provider=auth_provider,
+                )
+            except (TimeoutError, socket.timeout):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelled("stream cancelled during write") from None
+                raise StreamTimeout("stream deadline exceeded during write") from None
             reader = _BoundedSocketReader(sock, self._limits, self._clock, cancel_event, deadline_at)
             status_code, resp_headers = reader.read_headers()
             if status_code < 200 or status_code >= 300:

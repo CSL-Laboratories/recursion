@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import json
 
-__all__ = ["MAX_TEXT", "MAX_TOOLS", "read_stream", "usage_of"]
+__all__ = ["MAX_TEXT", "MAX_TOOLS", "StreamAccumulator", "read_stream", "usage_of"]
 
 MAX_TEXT = 65536
 MAX_TOOLS = 64
 MAX_TOOL_TEXT = 4096
+MAX_TAIL_WINDOW = 256
 _COUNT_MAX = 2 ** 53 - 1
 
 
@@ -45,7 +46,22 @@ def _count(value):
 class _Reader:
     def __init__(self):
         self.text, self.tools, self.by_id, self.usage, self.lines = [], [], {}, {}, 0
-        self.deltas, self.delta_order = {}, []
+        self.deltas, self.delta_order, self._text_chars = {}, [], 0
+
+    def _append_text(self, chunk: str) -> None:
+        if not chunk or self._text_chars > MAX_TEXT + 4096:
+            return
+        self.text.append(chunk)
+        self._text_chars += len(chunk)
+
+    def _append_delta(self, key: str, chunk: str) -> None:
+        if not chunk or self._text_chars > MAX_TEXT + 4096:
+            return
+        if key not in self.deltas:
+            self.deltas[key] = []
+            self.delta_order.append(key)
+        self.deltas[key].append(chunk)
+        self._text_chars += len(chunk)
 
     def tool(self, ident, name, given):
         if len(self.tools) >= MAX_TOOLS:
@@ -66,7 +82,7 @@ class _Reader:
                 if type(block) is not dict:
                     continue
                 if block.get("type") == "text" and type(block.get("text")) is str:
-                    self.text.append(block["text"])
+                    self._append_text(block["text"])
                 elif block.get("type") == "tool_use":
                     self.tool(block.get("id"), block.get("name"), block.get("input"))
         elif kind == "user":
@@ -87,7 +103,7 @@ class _Reader:
                 "duration_ms": _count(line.get("duration_ms")),
             })
             if not self.text and type(line.get("result")) is str:
-                self.text.append(line["result"])
+                self._append_text(line["result"])
 
     def _codex_item(self, completed: bool, item):
         if type(item) is not dict:
@@ -97,8 +113,9 @@ class _Reader:
         if sort in ("agent_message", "agentMessage"):
             if completed and type(item.get("text")) is str:
                 if ident in self.deltas:
-                    self.deltas.pop(ident, None)
-                self.text.append(item["text"])
+                    removed = self.deltas.pop(ident, ())
+                    self._text_chars = max(0, self._text_chars - sum(len(s) for s in removed))
+                self._append_text(item["text"])
         elif sort in ("command_execution", "commandExecution", "mcp_tool_call", "mcpToolCall",
                       "file_change", "fileChange", "web_search", "webSearch"):
             entry = self.by_id.get(ident) if ident else None
@@ -134,10 +151,7 @@ class _Reader:
             self._codex_item(method == "item/completed", params.get("item"))
         elif method == "item/agentMessage/delta" and type(params.get("delta")) is str:
             key = params.get("itemId") if type(params.get("itemId")) is str else ""
-            if key not in self.deltas:
-                self.deltas[key] = []
-                self.delta_order.append(key)
-            self.deltas[key].append(params["delta"])
+            self._append_delta(key, params["delta"])
         elif method == "thread/tokenUsage/updated":
             token_usage = params.get("tokenUsage") if type(params.get("tokenUsage")) is dict else {}
             span = token_usage.get("last") if type(token_usage.get("last")) is dict else token_usage.get("total")
@@ -167,7 +181,7 @@ class _Reader:
                                       or method == "thread/tokenUsage/updated"):
             self.codex_rpc(method, line.get("params"))
         elif kind == "text" and type(line.get("text")) is str:
-            self.text.append(line["text"])
+            self._append_text(line["text"])
 
     def full_text(self) -> str:
         parts = [t for t in self.text if t]
@@ -180,19 +194,49 @@ class _Reader:
         return "\n\n".join(parts)
 
 
+    def snapshot(self, complete: bool) -> dict:
+        text = self.full_text()
+        if len(text) > MAX_TEXT:
+            text = text[:MAX_TEXT] + "\n[... answer shortened by the workspace]"
+        return {
+            "text": text,
+            "tools": [dict(t) for t in self.tools],
+            "lines": self.lines,
+            "complete": complete,
+            "usage": {k: v for k, v in self.usage.items() if v is not None},
+        }
+
+
+class StreamAccumulator:
+    """Bounded per-run stream state that deduplicates overlapping 50-line output tails across polls."""
+
+    def __init__(self) -> None:
+        self._reader = _Reader()
+        self._prev_lines: list[str] = []
+        self._complete = False
+
+    def ingest(self, output) -> dict:
+        raw_lines = output.get("lines") if type(output) is dict else None
+        lines = [raw for raw in raw_lines if type(raw) is str] if type(raw_lines) is list else []
+        overlap = 0
+        if self._prev_lines and lines:
+            max_k = min(len(self._prev_lines), len(lines))
+            for k in range(max_k, 0, -1):
+                if self._prev_lines[-k:] == lines[:k]:
+                    overlap = k
+                    break
+        for raw in lines[overlap:]:
+            self._reader.feed(raw)
+        if lines:
+            self._prev_lines = lines[-MAX_TAIL_WINDOW:]
+        if type(output) is dict and output.get("complete") is True:
+            self._complete = True
+        return self._reader.snapshot(self._complete)
+
+
 def read_stream(output) -> dict:
     """``run.output`` -> ``{"text", "tools", "lines", "complete", "usage"}`` (bounded, JSON only)."""
-    reader = _Reader()
-    lines = output.get("lines") if type(output) is dict else None
-    for raw in lines if type(lines) is list else ():
-        if type(raw) is str:
-            reader.feed(raw)
-    text = reader.full_text()
-    if len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT] + "\n[... answer shortened by the workspace]"
-    complete = type(output) is dict and output.get("complete") is True
-    return {"text": text, "tools": reader.tools, "lines": reader.lines, "complete": complete,
-            "usage": {k: v for k, v in reader.usage.items() if v is not None}}
+    return StreamAccumulator().ingest(output)
 
 
 def usage_of(result, streamed=None) -> dict:

@@ -36,7 +36,7 @@ from collections import OrderedDict
 
 from ..routes.engines import MATURITY, ROUTED
 from .client import ControlError
-from .workspace_stream import read_stream, usage_of
+from .workspace_stream import StreamAccumulator, usage_of
 from .workspace_widgets import compile_widgets, widgets_for
 
 __all__ = ["ENGINE_META", "SCHEMA", "BadInput", "WorkspaceBridge"]
@@ -137,6 +137,7 @@ class WorkspaceBridge:
         self._lock = threading.Lock()
         self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
         self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
+        self._streams: OrderedDict = OrderedDict()    # run_id -> bounded StreamAccumulator
 
     # -- the control API ---------------------------------------------------------------------
     def _control(self, method, params) -> dict:
@@ -342,6 +343,18 @@ class WorkspaceBridge:
             raise BadInput("parent_run_id")
         return self.run_start(params)
 
+    def _ingest_stream(self, run_id: str, output) -> dict:
+        with self._lock:
+            acc = self._streams.get(run_id)
+            if acc is None:
+                acc = StreamAccumulator()
+                self._streams[run_id] = acc
+                while len(self._streams) > MAX_RUNS:
+                    self._streams.popitem(last=False)
+            else:
+                self._streams.move_to_end(run_id)
+            return acc.ingest(output)
+
     # -- reads -------------------------------------------------------------------------------
     def run_status(self, params) -> dict:
         run_id = _ident(params, "run_id", _RUN)
@@ -349,7 +362,7 @@ class WorkspaceBridge:
         run = answer.get("run") if type(answer.get("run")) is dict else None
         if answer.get("code") != "ok" or run is None:
             return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
-        streamed = read_stream(run.get("output"))
+        streamed = self._ingest_stream(run_id, run.get("output"))
         result = run.get("result") if type(run.get("result")) is dict else None
         text, widgets = widgets_for(result, params.get("viewport")) if result else ("", [])
         if not text:

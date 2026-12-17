@@ -516,6 +516,31 @@ class Dispatch(Live):
         self.assertEqual(got["usage"], {"input_tokens": 400, "output_tokens": 55,
                                         "cache_read_tokens": 300, "cache_write_tokens": 20})
 
+    def test_overlapping_50_line_output_tails_preserve_earlier_text_and_tools(self):
+        _, started = self.dispatch("run.start", {"engine": "codex", "prompt": "long stream"})
+        run_id = started["run_id"]
+        all_lines = [
+            json.dumps({"method": "item/started", "params": {
+                "item": {"id": "cmd-early", "type": "commandExecution", "command": "git status"}}}),
+            json.dumps({"method": "item/completed", "params": {
+                "item": {"id": "cmd-early", "type": "commandExecution", "aggregatedOutput": "clean", "exitCode": 0}}}),
+        ]
+        for i in range(65):
+            all_lines.append(json.dumps({"method": "item/agentMessage/delta",
+                                         "params": {"itemId": "m-long", "delta": "w%02d " % i}}))
+        # First poll returns lines [0:50]; second poll returns sliding tail [17:67] overlapping 33 lines
+        self.daemon.runs[run_id]["output"] = {"lines": all_lines[:50], "complete": False}
+        _, first = self.dispatch("run.status", {"run_id": run_id})
+        self.assertEqual(len(first["tools"]), 1)
+        self.assertTrue(first["text"].startswith("w00 w01 "))
+        self.daemon.runs[run_id]["output"] = {"lines": all_lines[17:67], "complete": True}
+        _, second = self.dispatch("run.status", {"run_id": run_id})
+        self.assertEqual(len(second["tools"]), 1)
+        self.assertEqual(second["tools"][0]["id"], "cmd-early")
+        expected = "".join("w%02d " % i for i in range(65))
+        self.assertEqual(second["text"], expected)
+        self.assertEqual(second["stream_lines"], 67)
+
 
 class LiveSessions(Live):
     sessions = True

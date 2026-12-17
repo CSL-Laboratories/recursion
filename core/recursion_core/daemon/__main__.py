@@ -27,6 +27,7 @@ from .control_adapter import compose_control
 from .gui import LoopbackGUI
 from .launcher import EngineUnitManager
 from recursion_core.hostos import select
+from recursion_core.gui.hooks import bind_page
 
 log = logging.getLogger('recursion_core.daemon')
 
@@ -83,6 +84,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
                 # After the startup sweep: recovered runs are re-observed before any surface can ask.
                 composed = compose_control(daemon, state, plugin_dirs=tuple(plugin_dirs))
                 client, door = composed.client, composed.door
+                # The workspace's page methods (seam S11, gui.hooks): attached once, before the page is served.
+                bind_page(client, composed.control, composed.hooks)
                 plugins = (*plugins, *composed.plugins.registries)
                 composed.control.reconcile()
                 log.info('control API on %s', composed.server.path)

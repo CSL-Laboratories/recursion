@@ -16,7 +16,7 @@ from unittest import mock
 from recursion_core.events import turnlog
 from recursion_core.events.turnlog import TurnLogRefusal
 from recursion_core.vfs.capture import snapshot_from_files
-from recursion_core.vfs.overlay import Mount
+from recursion_core.vfs.overlay import Mount, VfsError
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace.flight_recorder import (
     AmbientBoundary,
@@ -24,7 +24,13 @@ from recursion_core.workspace.flight_recorder import (
     RamBudgetExceeded,
     load_bundle_from_turnlog,
 )
-from recursion_core.workspace.replay import replay_and_grade
+from recursion_core.workspace.replay import (
+    TrajectoryAction,
+    compile_counterfactual_rl_fixture,
+    provenance_from_bundle,
+    replay_and_grade,
+    reset_to_t0,
+)
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
 
 
@@ -514,6 +520,80 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                     self.assertGreater(after_cycle, prev_spent)
                 prev_spent = after_cycle
             self.assertTrue(saw_exhausted)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    @_NEED_LOCK
+    def test_r21_detached_list_dir_rejects_uncaptured_dirs_and_allows_proven_new_dirs(self) -> None:
+        mount = Mount(snapshot_from_files({
+            "/dir/hidden": b"h\n",
+            "/dir/sub/deep": b"d\n",
+            "/other_dir/existing": b"e\n",
+        }))
+        rubric_ok = SplitRubric((RubricCheck("tools_ok", "all_tool_exits_ok"),))
+        with tempfile.TemporaryDirectory(prefix="r21-ls-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("r21-ls-only-dir", mount, mount.fork(mount.main))
+                self.assertEqual(s.list_dir("/dir"), (("hidden", "file"), ("sub", "dir")))
+                live_b, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+            cold_b = load_bundle_from_turnlog(db_path, "r21-ls-only-dir")
+
+            # Replaying captured vfs.ls("/dir") still succeeds with 0.0 drift.
+            rep_orig = replay_and_grade(cold_b, rubric_ok)
+            self.assertTrue(rep_orig.detached_replay)
+            self.assertTrue(rep_orig.step_output_digests_matched)
+            self.assertEqual(rep_orig.replay_drift, 0.0)
+            self.assertEqual(rep_orig.replayed_original_verdict.verdict, "PASS")
+
+            # Live fixture listing "/" returns dir + other_dir; detached fixture MUST refuse (NOT [] / PASS).
+            live_rlf = compile_counterfactual_rl_fixture(live_b, rubric_ok)
+            cold_rlf = compile_counterfactual_rl_fixture(cold_b, rubric_ok)
+            lb, lv = live_rlf.evaluate((TrajectoryAction("vfs.ls", "/"),), use_flipped=False)
+            self.assertEqual(lv.verdict, "PASS")
+            self.assertEqual(json.loads(lb.steps[0].output), [["dir", "dir"], ["other_dir", "dir"]])
+            cb, cv = cold_rlf.evaluate((TrajectoryAction("vfs.ls", "/"),), use_flipped=False)
+            self.assertEqual(cv.verdict, "FAIL")
+            self.assertEqual(cb.steps[0].exit_code, 1)
+            self.assertEqual(cb.steps[0].output, "error:uncaptured_listing:/")
+
+            # Writing under an uncaptured dir (/other_dir) and listing it MUST also refuse.
+            cb_other, cv_other = cold_rlf.evaluate((
+                TrajectoryAction("vfs.write", "/other_dir/new.txt", {"content_utf8": "n\n"}),
+                TrajectoryAction("vfs.ls", "/other_dir"),
+            ), use_flipped=False)
+            self.assertEqual(cv_other.verdict, "FAIL")
+            self.assertEqual(cb_other.steps[1].exit_code, 1)
+            self.assertEqual(cb_other.steps[1].output, "error:uncaptured_listing:/other_dir")
+
+            # Uncaptured subdirectory (/dir/sub) listed as dir in /dir refuses when listed directly.
+            cb_sub, cv_sub = cold_rlf.evaluate((TrajectoryAction("vfs.ls", "/dir/sub"),), use_flipped=False)
+            self.assertEqual(cv_sub.verdict, "FAIL")
+            self.assertEqual(cb_sub.steps[0].exit_code, 1)
+            self.assertEqual(cb_sub.steps[0].output, "error:uncaptured_listing:/dir/sub")
+
+            # Creating + listing a brand-new dir proven absent at t0 under captured /dir succeeds cleanly.
+            cb_new, cv_new = cold_rlf.evaluate((
+                TrajectoryAction("vfs.write", "/dir/newsub/a.txt", {"content_utf8": "hello\n"}),
+                TrajectoryAction("vfs.ls", "/dir/newsub"),
+                TrajectoryAction("vfs.ls", "/dir"),
+            ), use_flipped=False)
+            self.assertEqual(cv_new.verdict, "PASS")
+            self.assertEqual(json.loads(cb_new.steps[1].output), [["a.txt", "file"]])
+            self.assertEqual(json.loads(cb_new.steps[2].output), [["hidden", "file"], ["newsub", "dir"], ["sub", "dir"]])
+
+            # Direct session calls: uncaptured "/" raises uncaptured_listing; dir-listed file raises not_a_directory.
+            m_d, br_d, _ = reset_to_t0(cold_b)
+            with CausalFlightRecorder() as rec_d:
+                sd = rec_d.start_session("r21-direct", m_d, br_d, partial_workspace=True,
+                                         evidence_provenance=provenance_from_bundle(cold_b))
+                with self.assertRaises(VfsError) as cm_root:
+                    sd.list_dir("/")
+                self.assertEqual(cm_root.exception.code, "uncaptured_listing")
+                with self.assertRaises(VfsError) as cm_file:
+                    sd.list_dir("/dir/hidden")
+                self.assertEqual(cm_file.exception.code, "not_a_directory")
+                sd.abort()
             self.assertEqual(turnlog.open_handles(), 0)
 
 

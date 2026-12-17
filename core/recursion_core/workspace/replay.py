@@ -205,10 +205,12 @@ def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_
             err_out = f"error:{code}:{target_path}" if is_canon else act.output
             session.record_tool_output(act.tool, err_out, path=act.path, args=args, exit_code=act.exit_code,
                                        span_id=act.span_id, parent_span_id=act.parent_span_id)
-        elif (partial_workspace and act.tool == "vfs.cat" and isinstance(exc, VfsError)
-              and exc.code in ("uncaptured_content", "not_found")):
-            session.record_tool_output("vfs.cat", f"error:{exc.code}:{target_path}", path=target_path,
-                                       args={"path": target_path}, exit_code=1,
+        elif (partial_workspace and isinstance(exc, VfsError)
+              and ((act.tool == "vfs.cat" and exc.code in ("uncaptured_content", "not_found"))
+                   or (act.tool == "vfs.ls" and exc.code == "uncaptured_listing"))):
+            err_target = (target_path or "/") if act.tool == "vfs.ls" else target_path
+            session.record_tool_output(act.tool, f"error:{exc.code}:{err_target}", path=err_target,
+                                       args={"path": err_target}, exit_code=1,
                                        span_id=act.span_id, parent_span_id=act.parent_span_id)
         else:
             raise

@@ -75,6 +75,7 @@ class RecordedSession:
         self._steps, self._assistant_claims, self._cot_chunks = [], [], []
         self._had_error = self._finished = False
         self._prov_blob_shas = frozenset(sha for sha, _ in evidence_provenance.known_blobs) if evidence_provenance else frozenset()
+        self._prov_known_absent = frozenset(evidence_provenance.known_absent) if evidence_provenance else frozenset()
         self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8")) + (evidence_provenance.approx_bytes() if evidence_provenance is not None else 0)
         self._steps_ram = self._blobs_ram = self._prose_ram = self._live_ram = 0
         self._lock = threading.RLock()
@@ -163,15 +164,23 @@ class RecordedSession:
     def list_dir(self, path: str = "/", *, span_id: str = "span-root", parent_span_id: str | None = None) -> tuple:
         with self._lock:
             canon = vfs_names.canonical(path)
+            if self._partial_workspace and canon != vfs_names.ROOT and (
+                self.branch.view().lookup(canon) is not None
+                or (self._partial_dir_listings is not None and self._write_post.get(canon, "UNTOUCHED") is not None
+                    and _wt.is_dir_listed_file(canon, self._partial_dir_listings))
+            ):
+                raise VfsError("not_a_directory", f"{canon} is a file")
             if self._partial_dir_listings is not None and canon in self._partial_dir_listings:
-                if canon != vfs_names.ROOT and self.branch.view().lookup(canon) is not None:
-                    raise VfsError("not_a_directory", f"{canon} is a file")
                 t0_base = self._partial_dir_listings[canon]
                 entries = _wt.overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
                 if not entries and canon != vfs_names.ROOT:
                     raise VfsError("not_found", f"{canon} is not in this view")
                 add_dl = None if canon in self._dir_listings else {canon: t0_base}
             else:
+                if self._partial_workspace and not _wt.partial_dir_absent_at_t0(
+                    canon, self._partial_dir_listings, self._t0_view, self._prov_known_absent,
+                ):
+                    raise VfsError("uncaptured_listing", f"{canon} listing was not captured in partial boundary")
                 entries = vfs_ops.ls(self.branch, canon)
                 if canon not in self._dir_listings:
                     try:

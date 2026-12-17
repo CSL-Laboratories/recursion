@@ -23,7 +23,7 @@ __all__ = [
     "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
     "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
     "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
-    "preview_patch_files", "scanned_search_paths",
+    "partial_dir_absent_at_t0", "preview_patch_files", "scanned_search_paths",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -620,6 +620,28 @@ def check_partial_write_conflicts(
             other = case_map.get(spelled.lower())
             if other is not None and other != spelled:
                 raise vfs_names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
+
+
+def partial_dir_absent_at_t0(
+    canon: str,
+    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
+    t0_view: View,
+    known_absent: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if ``canon`` (non-root) is proven to have had no directory entries at t0."""
+    if canon == vfs_names.ROOT:
+        return False
+    pdirs = partial_dir_listings or {}
+    for prefix in vfs_names.ancestors(canon) + (canon,):
+        parent = vfs_names.parent_of(prefix)
+        leaf = prefix.rsplit("/", 1)[-1]
+        parent_entries = pdirs.get(parent)
+        listed_dir = parent_entries is not None and any(n == leaf and k == "dir" for n, k in parent_entries)
+        if parent_entries is not None and not listed_dir:
+            return True
+        if prefix in known_absent and not listed_dir and prefix not in pdirs and not t0_view.has_files_under(prefix):
+            return True
+    return False
 
 
 def overlay_partial_dir_listing(

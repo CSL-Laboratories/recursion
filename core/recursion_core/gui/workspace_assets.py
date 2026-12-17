@@ -415,10 +415,8 @@ async function send(ev) {
       const prevWait = thread.queue || Promise.resolve(thread.id);
       myDone = new Promise((res) => { releaseQueue = res; });
       thread.queue = myDone;
-      if (thread.pending) {
-        localTurn = { localId: "q-" + (++S.pendingSeq), turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 };
-        thread.turns.push(localTurn); renderRail();
-      }
+      localTurn = { localId: "q-" + (++S.pendingSeq), turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 };
+      thread.turns.push(localTurn); renderRail();
       const resolvedId = await prevWait;
       if (!resolvedId) {
         finishQueue(null);
@@ -443,11 +441,12 @@ async function send(ev) {
       finishQueue(queuedResolvedId);
       if (stillViewing) { view.content.replaceChildren(); note(view.content, msg, "err"); }
       else if (wasOnPending) showStartErr(msg);
-      else if (thread && S.current === thread.id && kept) openThread(thread.id);
+      else if (thread && S.current === thread.id && kept) { status(""); openThread(thread.id); }
       renderRail(); syncComposer(); return;
     }
     session = d.session || (d.answer && d.answer.session);
     runId = d.run_id || null;
+    turnId = (d.turn && d.turn.turn_id) || null;
     t = thread;
     if (session && session.session_id) {
       if (pending) S.threads.delete(pending.id);
@@ -462,7 +461,10 @@ async function send(ev) {
         prevRealQ = t.queue && t.queue !== pq ? t.queue : null;
         t.queue = prevRealQ ? Promise.all([prevRealQ, pq]).then(() => t.id) : pq;
       }
-      if (localTurn && (runId || d.code === "ok")) t.turns = t.turns.filter((x) => x.localId !== localTurn.localId);
+      const serverHasTurn = !!(turnId && fresh.turns.some((x) => x.turn_id === turnId));
+      if (localTurn && (runId || d.code === "ok" || serverHasTurn)) {
+        t.turns = t.turns.filter((x) => x.localId !== localTurn.localId);
+      }
       const baseTurns = pending ? [...t.turns, ...pending.turns.filter((x) => x.localId)] : t.turns;
       if (d.mode === "bridged" || fresh.turns.length || pending) t.turns = mergeTurns(baseTurns, fresh.turns);
       if (stillViewing || wasOnPending) S.current = t.id;
@@ -478,17 +480,16 @@ async function send(ev) {
   } finally {
     finishQueue(queuedResolvedId);
   }
-  turnId = (d.turn && d.turn.turn_id) || null;
   turn = t ? findTurn(t.turns, turnId, runId) : null;
   reopened = !stillViewing && !!t && S.current === t.id;
   if (!runId) {
     const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
     const msg = d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused");
-    const kept = localTurn && t && t.turns.find((x) => x.localId === localTurn.localId);
+    const kept = (localTurn && t && t.turns.find((x) => x.localId === localTurn.localId)) || turn;
     if (kept && d.code !== "ok") kept.error = msg;
     if (stillViewing) { view.content.replaceChildren(); note(view.content, msg, d.code === "ok" ? "" : "err"); }
     else if (wasOnPending && (!session || !session.session_id)) showStartErr(msg);
-    else if (reopened) openThread(t.id);
+    else if (reopened) { status(""); openThread(t.id); }
     renderRail(); syncComposer(); return;
   }
   S.lineage.set(runId, { run_id: runId, engine, role: "turn", state: d.code, parent_run_id: null, session_id: t ? t.id : null });

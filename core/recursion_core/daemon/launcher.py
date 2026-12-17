@@ -48,7 +48,7 @@ except ImportError:  # Windows, as above
 import threading
 import time
 
-from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env
+from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env, profile_for
 from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
 from recursion_core.control.registry import EMPTY, POPULATED, REMOVED, TIMEOUT, UNKNOWN
@@ -56,6 +56,13 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
+from ._fleet_launcher import (
+    freeze_cgroup,
+    guarded_environment as _guarded_environment,
+    read_unit_exit_code as _read_unit_exit_code,
+    record_output_limit,
+    validate_guarded_engine as _validate_guarded_engine,
+)
 from .engine_exec import MAX_ENV_BYTES
 
 log = logging.getLogger(__name__)
@@ -556,60 +563,6 @@ def _main_exit(code, status):
     return {'1': status, '2': f'signal {status}', '3': f'signal {status}, core dumped'}.get(code)
 
 
-def freeze_cgroup(cgroup_root, group):
-    """Write 1 to ``group``'s cgroup.freeze (cgroup v2), so every task of the run stops writing at once. False where it
-    cannot be: no root or group, a path that is not a run unit's own, no such file (no cgroup v2), or refused. The fence
-    that follows ends the run either way, only later."""
-    if cgroup_root is None or not isinstance(group, str) or '\x00' in group or not group.startswith('/') \
-            or '..' in Path(group).parts or not UNIT.fullmatch(Path(group).name):
-        return False
-    try:
-        fd = os.open(Path(cgroup_root) / group.lstrip('/') / 'cgroup.freeze', os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-    except (OSError, ValueError):                # ValueError: a path the file system cannot be given (a lone surrogate)
-        return False
-    try:
-        os.write(fd, b'1')
-        return True
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-
-
-def record_output_limit(run_dir, record):
-    """``run_dir``/output.limit.json, durably and once per run: an O_EXCL temp file, fsync, rename, then the folder's
-    fsync, as the end record is written. A record already there is kept: the first limit of a run is the one recorded.
-    False, and logged, when it could not be written; the fence that follows still records its own Stop intent."""
-    path = Path(run_dir) / OUTPUT_LIMIT_FILE
-    if os.path.lexists(path):
-        return True
-    tmp = Path(run_dir) / f'.{OUTPUT_LIMIT_FILE}.tmp-{os.getpid()}-{threading.get_ident()}'
-    data = json.dumps(record, sort_keys=True).encode('utf-8')
-    try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            view = memoryview(data)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
-        folder = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
-        return True
-    except OSError:
-        log.exception('output.limit.json of %s could not be written', run_dir)
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        return False
-
-
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
 
@@ -778,6 +731,11 @@ class UnitEngineProcess:
         except Exception:  # noqa: BLE001 - the Stop intent is replayed by the sweep when it was recorded
             log.exception('fence (%s) of %s did not finish', reason, self.run_id)
 
+    @property
+    def exit_code(self):
+        """Main process numeric exit status once ended (negative for signal), or None if unknown."""
+        return _read_unit_exit_code(self._daemon, self.run_id, self._run_dir) if self._ended() else None
+
     def close(self):
         self.close_stdin()
         for name in ('_out', '_pidfd', '_err'):
@@ -796,7 +754,7 @@ class ProductionLauncher:
     def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
                  max_output_bytes=MAX_OUTPUT_BYTES):
         require_launcher_platform()
-        if engine not in ENGINE_PROFILES:
+        if profile_for(engine) is None:
             raise ValueError(engine)
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir)
@@ -814,7 +772,9 @@ class ProductionLauncher:
         A credential-like name the adapter selected and the policy would drop refuses the launch:
         the child would otherwise run on a different sign-in than the route names.
         """
-        profile = ENGINE_PROFILES[self.engine]
+        profile = profile_for(self.engine)
+        if profile is None:
+            raise ValueError(self.engine)
         parent = {str(k): v for k, v in dict(env).items()}
         key = parent.pop(profile.key_name, None) if profile.key_name else None
         switches = tuple(name for name in profile.provider_switches if name in parent)
@@ -845,9 +805,7 @@ class ProductionLauncher:
                 'StandardError=append:%s' % (run_dir / 'stderr.log'))
 
     # -- launch --------------------------------------------------------------------------------
-    def __call__(self, argv, *, env, shell=False, **options):
-        if shell is not False or options:
-            raise refused('launch_option_denied')
+    def _prepare_run_context(self, argv):
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and '\0' not in a for a in argv):
             raise refused('argv_malformed')
         ctx = getattr(_current, 'ctx', None)
@@ -873,16 +831,25 @@ class ProductionLauncher:
                 # The bind can wait on the store for longer than the start waits. The start has then
                 # given up and been answered: launch nothing for it.
                 raise refused('start_abandoned')
+        return ctx
+
+    def __call__(self, argv, *, env, shell=False, **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
         validated = self.child_environment(env)
         try:
             executable = _resolve_executable(argv[0], validated)
         except EnvRefused as exc:
             raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-        payload = json.dumps(validated.to_dict()).encode('utf-8')
+        home = self._state / 'homes' / self.engine
+        return self._spawn_unit(ctx, executable, argv, validated.to_dict(), home)
+
+    def _spawn_unit(self, ctx, executable, argv, env_dict, home):
+        payload = json.dumps(env_dict).encode('utf-8')
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
         run_dir = private_dir(self._state / 'runs' / ctx.run_id)
-        home = self._state / 'homes' / self.engine
         if not _unit_path_ok(run_dir) or not _unit_path_ok(home):
             raise refused('state_path_not_unit_safe')
         unit = f'recursion-run-{ctx.run_id}.service'
@@ -970,6 +937,30 @@ class ProductionLauncher:
             self._daemon.stop(run_id)
         except Exception:  # noqa: BLE001
             log.exception('cleanup of failed launch %s did not finish', run_id)
+
+
+class GuardedProductionLauncher(ProductionLauncher):
+    """Unit launcher for fleet engines whose child env is validated by subscription_routes or fleet policy."""
+
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
+        require_launcher_platform()
+        self.engine = _validate_guarded_engine(engine)
+        self._daemon, self._manager, self._state = daemon, manager, Path(state_dir)
+        self._python = python or sys.executable
+        self._start_timeout_s, self._max_output_bytes = start_timeout_s, max_output_bytes
+
+    def __call__(self, argv, *, env, shell=False, engine_config=(), model='', **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
+        validated, launched, home = _guarded_environment(
+            self.engine, self._state, env, private_dir_fn=private_dir, refused_fn=refused)
+        try:
+            executable = _resolve_executable(argv[0], validated)
+        except EnvRefused as exc:
+            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+        return self._spawn_unit(ctx, executable, argv, launched, home)
 
 
 class UnitKillTree:

@@ -40,6 +40,7 @@ from types import MappingProxyType
 
 CATALOGUE = ('claude_code', 'codex', 'opencode', 'grok', 'antigravity', 'cursor', 'gemini_cli', 'pi', 'hermes',
              'recursion_loop')
+FLEET_EXTENSIONS = ('devin',)
 SEEDED = ('claude_code', 'codex')   # the engines a daemon builds an adapter for today, in today's order
 # R7 (decisions 2026-12-09): 1.0 routes every engine above except recursion_loop, each with a capability
 # maturity tag. 'supported': the six conformance + live-run routes; 'beta': the three conformance routes. This is
@@ -82,7 +83,7 @@ class EngineTable:
         """Add the factory of an engine, or replace a seeded one on purpose (``replace=True``, once)."""
         if self._frozen:
             raise EngineTableError(f'engine {name!r}: the table is closed; register at composition')
-        if name not in CATALOGUE:
+        if name not in CATALOGUE and name not in FLEET_EXTENSIONS:
             raise EngineTableError(f'engine {name!r} is not in the catalogue')
         if not callable(factory):
             raise EngineTableError(f'engine {name!r}: the factory is not callable')

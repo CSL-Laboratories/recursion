@@ -1,0 +1,491 @@
+"""Cross-family subagent and live session orchestrator.
+
+Coordinates live sessions, native cross-family subagent launches across engines
+(Claude Code, Codex, OpenCode, Grok, Antigravity, Gemini CLI, Cursor, Pi,
+Hermes), bounded cross-thread messaging, and truthful cascading Stop.
+"""
+
+from __future__ import annotations
+
+import copy
+import time
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from recursion_core.sessions.store import (
+    MAX_THREAD_INBOX,
+    SESSION_STATUSES,
+    TERMINAL_SESSION_STATUSES,
+    TERMINAL_SUBAGENT_STATUSES,
+    SessionError,
+    SessionStore,
+    SubagentRecord,
+    family_for_engine,
+    strict_text,
+)
+
+DEFAULT_AWAIT_TIMEOUT_MS = 30_000
+MAX_TIMEOUT_MS = 300_000
+
+Starter = Callable[[dict[str, Any]], Any]
+Stopper = Callable[[SubagentRecord], Mapping[str, Any] | None]
+RoutePolicy = Callable[[dict[str, Any]], str | tuple[str, str] | None]
+
+
+def _mapping(params: object) -> dict[str, Any]:
+    if params is None:
+        return {}
+    if not isinstance(params, Mapping) or any(type(key) is not str for key in params):
+        raise SessionError("request_invalid", "params")
+    return dict(params)
+
+
+def _timeout_ms(value: object, default: int) -> int:
+    if value is None:
+        return default
+    if type(value) is not int or not 0 <= value <= MAX_TIMEOUT_MS:
+        raise SessionError("request_invalid", "timeout_ms")
+    return value
+
+
+class CrossFamilyOrchestrator:
+    """Live session lifecycle, cross-family subagent spawning, and cross-thread messaging."""
+
+    def __init__(
+        self,
+        store: SessionStore | None = None,
+        *,
+        starter: Starter | None = None,
+        stopper: Stopper | None = None,
+        route_policy: RoutePolicy | None = None,
+        clock: Callable[[], float] = time.time,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.store = store if store is not None else SessionStore(clock=clock, monotonic=monotonic)
+        self._starter = starter
+        self._stopper = stopper
+        self._route_policy = route_policy
+        self._clock = clock
+        self._monotonic = monotonic
+
+    def set_starter(self, starter: Starter | None) -> None:
+        self._starter = starter
+
+    def set_stopper(self, stopper: Stopper | None) -> None:
+        self._stopper = stopper
+
+    def set_route_policy(self, route_policy: RoutePolicy | None) -> None:
+        self._route_policy = route_policy
+
+    def _check_route_policy(self, descriptor: dict[str, Any]) -> None:
+        policy = self._route_policy
+        if policy is None:
+            return
+        try:
+            verdict = policy(copy.deepcopy(descriptor))
+        except Exception:  # noqa: BLE001 - refuse-by-default on policy failure
+            raise SessionError("launch_refused", "route_policy_failed") from None
+        if verdict is None:
+            return
+        if type(verdict) is str and verdict:
+            raise SessionError("launch_refused", verdict)
+        if (
+            isinstance(verdict, tuple)
+            and len(verdict) == 2
+            and type(verdict[0]) is str
+            and verdict[0]
+            and type(verdict[1]) is str
+        ):
+            raise SessionError(verdict[0], verdict[1])
+        raise SessionError("launch_refused", "route_policy_invalid")
+
+    # -- live session methods ---------------------------------------------------------------------
+    def session_start(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            engine = data.get("engine")
+            family = family_for_engine(engine, data.get("family"))
+            tenant = data.get("tenant", "default")
+            initial_prompt = data.get("prompt")
+            self._check_route_policy(
+                {
+                    "kind": "session.start",
+                    "engine": engine,
+                    "family": family,
+                    "tenant": tenant,
+                }
+            )
+            rec = self.store.create_session(
+                engine=engine,
+                family=family,
+                tenant=tenant,
+                session_id=data.get("session_id"),
+                thread_id=data.get("thread_id"),
+                initial_prompt=initial_prompt,
+                parent_session_id=data.get("parent_session_id"),
+            )
+            return {"code": "ok", "session": rec.to_dict()}
+        except SessionError as err:
+            return err.answer()
+
+    def session_turn(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            session_id = data.get("session_id")
+            prompt = data.get("prompt")
+            expected_revision = data.get("expected_revision")
+            metadata = data.get("metadata")
+            if metadata is not None and not isinstance(metadata, Mapping):
+                raise SessionError("request_invalid", "metadata")
+            rec, turn = self.store.record_turn(
+                session_id,
+                prompt,
+                expected_revision=expected_revision,
+                metadata=dict(metadata) if metadata is not None else None,
+            )
+            return {"code": "ok", "session": rec.to_dict(), "turn": turn}
+        except SessionError as err:
+            return err.answer()
+
+    def session_status(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            sid = strict_text(data.get("session_id"), field="session_id")
+            rec = self.store.get_session(sid)
+            if rec is None:
+                return {"code": "session_unknown", "session_id": sid}
+            subs = [sub.to_dict() for sub in self.store.descendant_subagents(rec.thread_id)]
+            return {"code": "ok", "session": rec.to_dict(), "subagents": subs}
+        except SessionError as err:
+            return err.answer()
+
+    def session_list(self, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            status = data.get("status")
+            if status is not None and (type(status) is not str or status not in SESSION_STATUSES):
+                raise SessionError("request_invalid", "status")
+            records, next_after = self.store.list_sessions(
+                limit=data.get("limit"),
+                after=data.get("after"),
+                status=status,
+            )
+            answer: dict[str, Any] = {"code": "ok", "sessions": [rec.to_dict() for rec in records]}
+            if next_after is not None:
+                answer["next_after"] = next_after
+            return answer
+        except SessionError as err:
+            return err.answer()
+
+    def _stop_descendants(self, thread_id: str) -> tuple[list[str], list[str]]:
+        """Stop every active descendant subagent in thread_id truthfully."""
+
+        active = self.store.descendant_subagents(thread_id, active_only=True)
+        # Stop deepest leaves first so child trees wind down cleanly.
+        active.sort(key=lambda sub: (-sub.depth, sub.created_at, sub.subagent_id))
+        stopped_ids: list[str] = []
+        pending_ids: list[str] = []
+        for sub in active:
+            confirmed = True
+            if self._stopper is not None:
+                try:
+                    verdict = self._stopper(sub)
+                except Exception:  # noqa: BLE001 - unconfirmed stop is pending, never stopped
+                    confirmed = False
+                else:
+                    if isinstance(verdict, Mapping):
+                        code = verdict.get("code")
+                        if code not in ("stopped", "ended", None):
+                            confirmed = False
+            if confirmed:
+                self.store.complete_subagent(sub.subagent_id, status="stopped", error=None)
+                stopped_ids.append(sub.subagent_id)
+            else:
+                pending_ids.append(sub.subagent_id)
+        return stopped_ids, pending_ids
+
+    def stop_thread(self, thread_id: str) -> dict[str, Any]:
+        """Propagate a truthful cascading Stop to thread_id and all active descendants."""
+
+        try:
+            root_tid = self.store.mark_thread_stopping(thread_id)
+            ses = self.store.get_session_by_thread(root_tid)
+            is_root = thread_id == root_tid
+            already_ended = False
+            if is_root and ses is not None:
+                if ses.status in TERMINAL_SESSION_STATUSES:
+                    already_ended = True
+                else:
+                    self.store.mark_session_status(ses.session_id, "stopping")
+            stopped_ids, pending_ids = self._stop_descendants(thread_id)
+            if is_root and ses is not None and not already_ended:
+                if not pending_ids:
+                    self.store.mark_session_status(ses.session_id, "stopped")
+            if pending_ids:
+                return {
+                    "code": "pending",
+                    "thread_id": thread_id,
+                    "root_thread_id": root_tid,
+                    "session_id": ses.session_id if ses is not None else None,
+                    "stopped_subagents": stopped_ids,
+                    "pending_subagents": pending_ids,
+                }
+            if already_ended and not stopped_ids:
+                return {
+                    "code": "ended",
+                    "thread_id": thread_id,
+                    "root_thread_id": root_tid,
+                    "session_id": ses.session_id if ses is not None else None,
+                    "stopped_subagents": [],
+                    "pending_subagents": [],
+                }
+            return {
+                "code": "stopped",
+                "thread_id": thread_id,
+                "root_thread_id": root_tid,
+                "session_id": ses.session_id if ses is not None else None,
+                "stopped_subagents": stopped_ids,
+                "pending_subagents": [],
+            }
+        except SessionError as err:
+            return err.answer()
+
+    def session_stop(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            if "session_id" in data and data["session_id"] is not None:
+                sid = strict_text(data["session_id"], field="session_id")
+                rec = self.store.get_session(sid)
+                if rec is None:
+                    return {"code": "session_unknown", "session_id": sid}
+                return self.stop_thread(rec.thread_id)
+            if "thread_id" in data and data["thread_id"] is not None:
+                tid = strict_text(data["thread_id"], field="thread_id")
+                return self.stop_thread(tid)
+            raise SessionError("request_invalid", "session_id")
+        except SessionError as err:
+            return err.answer()
+
+    # -- cross-family subagents -------------------------------------------------------------------
+    def spawn_subagent(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        t0 = self._monotonic()
+        try:
+            data = _mapping(params)
+            parent_run_id = data.get("parent_run_id")
+            thread_id = data.get("thread_id", data.get("parent_thread_id"))
+            target_engine = data.get("target_engine", data.get("engine"))
+            target_family = data.get("target_family")
+            role = data.get("role")
+            prompt = data.get("prompt")
+            depth = data.get("depth")
+            parent_engine = data.get("parent_engine")
+            parent_family = data.get("parent_family")
+
+            # Pre-validate target engine/family and policy before registering.
+            validated_family = family_for_engine(target_engine, target_family)
+            self._check_route_policy(
+                {
+                    "kind": "subagent.spawn",
+                    "parent_run_id": parent_run_id,
+                    "thread_id": thread_id,
+                    "target_engine": target_engine,
+                    "target_family": validated_family,
+                    "role": role,
+                    "depth": depth,
+                }
+            )
+            rec = self.store.register_subagent(
+                parent_run_id=parent_run_id,
+                parent_thread_id=thread_id,
+                target_engine=target_engine,
+                role=role,
+                prompt=prompt,
+                target_family=validated_family,
+                depth=depth,
+                parent_engine=parent_engine,
+                parent_family=parent_family,
+            )
+            launch_payload = {
+                "subagent_id": rec.subagent_id,
+                "parent_run_id": rec.parent_run_id,
+                "parent_thread_id": rec.parent_thread_id,
+                "child_thread_id": rec.child_thread_id,
+                "root_thread_id": rec.root_thread_id,
+                "parent_engine": rec.parent_engine,
+                "parent_family": rec.parent_family,
+                "engine": rec.target_engine,
+                "target_engine": rec.target_engine,
+                "family": rec.target_family,
+                "target_family": rec.target_family,
+                "role": rec.role,
+                "prompt": rec.prompt,
+                "depth": rec.depth,
+            }
+            if self._starter is not None:
+                try:
+                    launched = self._starter(launch_payload)
+                except Exception as exc:  # noqa: BLE001 - report typed start_failed
+                    self.store.complete_subagent(
+                        rec.subagent_id,
+                        status="failed",
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    return {
+                        "code": "start_failed",
+                        "subagent_id": rec.subagent_id,
+                        "detail": type(exc).__name__,
+                    }
+                if isinstance(launched, Mapping):
+                    child_run_id = launched.get("run_id") or launched.get("child_run_id")
+                    if type(child_run_id) is str and child_run_id:
+                        rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
+                    status = launched.get("status")
+                    if status in TERMINAL_SUBAGENT_STATUSES:
+                        rec = self.store.complete_subagent(
+                            rec.subagent_id,
+                            status=status,
+                            result=launched.get("result"),
+                            error=launched.get("error"),
+                        )
+                    elif status is None and "result" in launched and not launched.get("async"):
+                        rec = self.store.complete_subagent(
+                            rec.subagent_id,
+                            status="completed",
+                            result=launched.get("result"),
+                        )
+            handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
+            rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)
+            return {
+                "code": "ok",
+                "subagent_id": rec.subagent_id,
+                "parent_run_id": rec.parent_run_id,
+                "parent_thread_id": rec.parent_thread_id,
+                "child_thread_id": rec.child_thread_id,
+                "root_thread_id": rec.root_thread_id,
+                "parent_engine": rec.parent_engine,
+                "parent_family": rec.parent_family,
+                "target_engine": rec.target_engine,
+                "target_family": rec.target_family,
+                "role": rec.role,
+                "depth": rec.depth,
+                "status": rec.status,
+                "child_run_id": rec.child_run_id,
+                "handoff_ms": handoff_ms,
+            }
+        except SessionError as err:
+            return err.answer()
+
+    def complete_subagent(
+        self,
+        subagent_id: str,
+        *,
+        status: str = "completed",
+        result: Any = None,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            rec = self.store.complete_subagent(subagent_id, status=status, result=result, error=error)
+            return {"code": "ok", "subagent": rec.to_dict()}
+        except SessionError as err:
+            return err.answer()
+
+    def await_subagent(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            sub_id = strict_text(data.get("subagent_id"), field="subagent_id")
+            timeout_ms = _timeout_ms(data.get("timeout_ms"), DEFAULT_AWAIT_TIMEOUT_MS)
+            rec, timed_out = self.store.await_subagent(sub_id, timeout_ms / 1000.0)
+            if rec is None:
+                return {"code": "subagent_unknown", "subagent_id": sub_id}
+            if timed_out:
+                return {
+                    "code": "timeout",
+                    "subagent_id": rec.subagent_id,
+                    "status": rec.status,
+                    "target_engine": rec.target_engine,
+                    "target_family": rec.target_family,
+                }
+            return {
+                "code": "ok",
+                "subagent_id": rec.subagent_id,
+                "parent_run_id": rec.parent_run_id,
+                "parent_thread_id": rec.parent_thread_id,
+                "child_thread_id": rec.child_thread_id,
+                "root_thread_id": rec.root_thread_id,
+                "parent_engine": rec.parent_engine,
+                "parent_family": rec.parent_family,
+                "target_engine": rec.target_engine,
+                "target_family": rec.target_family,
+                "role": rec.role,
+                "depth": rec.depth,
+                "status": rec.status,
+                "result": copy.deepcopy(rec.result),
+                "error": rec.error,
+                "completed_at": rec.completed_at,
+            }
+        except SessionError as err:
+            return err.answer()
+
+    # -- cross-thread directory & messaging -------------------------------------------------------
+    def list_thread_agents(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            root_tid, agents = self.store.list_thread_agents(data.get("thread_id"))
+            return {"code": "ok", "thread_id": root_tid, "agents": agents}
+        except SessionError as err:
+            return err.answer()
+
+    def send_thread_message(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            msg = self.store.send_message(
+                thread_id=data.get("thread_id"),
+                from_agent_id=data.get("from_agent_id"),
+                to_agent_id=data.get("to_agent_id"),
+                body=data.get("body"),
+            )
+            return {"code": "ok", "message": msg.to_dict()}
+        except SessionError as err:
+            return err.answer()
+
+    def recv_thread_messages(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
+        try:
+            data = _mapping(params)
+            timeout_ms = _timeout_ms(data.get("timeout_ms"), 0)
+            limit = data.get("limit", 64)
+            if type(limit) is not int or not 1 <= limit <= MAX_THREAD_INBOX:
+                raise SessionError("request_invalid", "limit")
+            root_tid, agent_id, messages = self.store.recv_messages(
+                thread_id=data.get("thread_id"),
+                agent_id=data.get("agent_id"),
+                timeout_s=timeout_ms / 1000.0,
+                limit=limit,
+            )
+            return {
+                "code": "ok",
+                "thread_id": root_tid,
+                "agent_id": agent_id,
+                "messages": [msg.to_dict() for msg in messages],
+            }
+        except SessionError as err:
+            return err.answer()
+
+    def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Uniform control-style dispatch across session, subagent, and thread verbs."""
+
+        table = {
+            "session.start": self.session_start,
+            "session.turn": self.session_turn,
+            "session.status": self.session_status,
+            "session.list": self.session_list,
+            "session.stop": self.session_stop,
+            "subagent.spawn": self.spawn_subagent,
+            "subagent.await": self.await_subagent,
+            "thread.agents.list": self.list_thread_agents,
+            "thread.message.send": self.send_thread_message,
+            "thread.message.recv": self.recv_thread_messages,
+        }
+        handler = table.get(method) if type(method) is str else None
+        if handler is None:
+            return {"code": "method_unknown", "detail": str(method)}
+        return handler(params)

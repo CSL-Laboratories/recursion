@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import os
 import stat
+import struct
 import sys
 import threading
 import time
@@ -28,6 +29,16 @@ __all__ = [
 TRUSTED_POSIX_BIN_DIRS: tuple[str, ...] = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _STREAM_CHUNK_BYTES = 16384
 _MAX_INPUT_OUTPUT_BYTES = 65536
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+
+
+def _parse_png_dimensions(data: bytes, *, max_dim: int) -> tuple[int, int] | None:
+    if len(data) < 24 or data[:8] != _PNG_SIG or data[12:16] != b"IHDR":
+        return None
+    if struct.unpack(">I", data[8:12])[0] < 13:
+        return None
+    w, h = struct.unpack(">II", data[16:24])
+    return (w, h) if (1 <= w <= max_dim and 1 <= h <= max_dim) else None
 
 _XDOTOOL_KEYSYMS: dict[str, str] = {
     **{chr(c): chr(c) for c in range(ord("a"), ord("z") + 1)},
@@ -81,10 +92,12 @@ class HostDesktopBackend:
         self._height = min(max(1, int(height)), MAX_SCREEN_DIM)
         self._timeout_s = max(0.2, min(float(timeout_s), 30.0))
         self._trusted_bin_dirs = TRUSTED_POSIX_BIN_DIRS if trusted_bin_dirs is None else tuple(trusted_bin_dirs)
+        self._bounds_lock = threading.Lock()
         self._exec_lock = threading.Lock()
 
     def screen_bounds(self) -> tuple[int, int]:
-        return self._width, self._height
+        with self._bounds_lock:
+            return self._width, self._height
 
     def _resolve_binary(self, binary: str) -> str | None:
         if type(binary) is not str or not binary or any(ch in binary for ch in "/\\\x00") or binary in (".", ".."):
@@ -124,12 +137,13 @@ class HostDesktopBackend:
 
     def capabilities(self) -> dict[str, Any]:
         tools = {name: bool(self._resolve_binary(name)) for name in ("xdotool", "scrot", "grim", "screencapture")}
+        width, height = self.screen_bounds()
         return {
             "backend": self.backend_name,
             "platform": sys.platform,
             "display_available": self._display_available(),
-            "width": self._width,
-            "height": self._height,
+            "width": width,
+            "height": height,
             "tools_detected": tools,
         }
 
@@ -255,17 +269,23 @@ class HostDesktopBackend:
         raise ComputerUseError("request_invalid", "unknown_action", action)
 
     def observe(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES, ComputerUseError
+        from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, MAX_SCREENSHOT_BYTES, ComputerUseError
 
         self.check_available(action)
         grim = self._resolve_binary("grim")
         if grim is None:
             raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {sys.platform}")
         raw = self._run_pinned([grim, "-t", "png", "-"], max_bytes=MAX_SCREENSHOT_BYTES)
+        dims = _parse_png_dimensions(raw, max_dim=MAX_SCREEN_DIM)
+        if dims is None:
+            raise ComputerUseError("engine_error", "invalid_screenshot_png", "captured screenshot is not a valid bounded PNG")
+        width, height = dims
+        with self._bounds_lock:
+            self._width, self._height = width, height
         return {
             "mime_type": "image/png",
-            "width": self._width,
-            "height": self._height,
+            "width": width,
+            "height": height,
             "bytes_len": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
             "data_base64": base64.b64encode(raw).decode("ascii"),

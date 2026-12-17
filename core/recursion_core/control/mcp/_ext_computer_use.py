@@ -255,15 +255,21 @@ class ComputerUseBridge:
                 return None, None, _map_driver_error(exc)
             return digest, budget_state, None
 
-    def _call_inner(self, params: Mapping[str, Any]) -> dict[str, Any]:
-        if not isinstance(params, Mapping):
-            return _invalid_answer("invalid_argument", "params must be an object")
+    def _check_health(self) -> dict[str, Any] | None:
         try:
             with self._lock:
                 health = self._health
             health.require_healthy()
         except SecurityRefused as exc:
             return _scope_deny(exc.code, exc.detail)
+        return None
+
+    def _call_inner(self, params: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(params, Mapping):
+            return _invalid_answer("invalid_argument", "params must be an object")
+        health_denied = self._check_health()
+        if health_denied is not None:
+            return health_denied
 
         action = params.get("action")
         if type(action) is not str or not action:
@@ -317,6 +323,12 @@ class ComputerUseBridge:
             return preflight_denied
         try:
             with self._action_lock:
+                health_denied = self._check_health()
+                if health_denied is not None:
+                    return health_denied
+                breaker_denied = self._check_breaker(params, effect)
+                if breaker_denied is not None:
+                    return breaker_denied
                 result = driver.run_mutating_unlocked(action, normalized)
         except ComputerUseError as exc:
             return _map_driver_error(exc)

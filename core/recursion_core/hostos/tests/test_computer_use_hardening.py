@@ -365,17 +365,27 @@ class ComputerUseHardeningTests(unittest.TestCase):
         res2 = backend.observe("screenshot", {"format": "png"})
         self.assertNotEqual(res1["sha256"], res2["sha256"])
 
+    @staticmethod
+    def _approve_req(bridge, gate, action: str, raw: dict, run_id: str, note: str = "") -> dict:
+        from recursion_core.control.mcp._ext_computer_use import build_computer_use_effect
+
+        eff = build_computer_use_effect(
+            action=action, arguments=bridge._driver.normalize(action, raw),
+            run_id=run_id, extra_payload=({"n": note} if note else None),
+        )
+        aid, dig = gate.request(eff)
+        gate.decide(aid, dig, "ok", True)
+        return {"action": action, "arguments": raw, "approval_id": aid, "effect": eff}
+
     def test_concurrent_native_desktop_actions_serialize_through_completion(self) -> None:
         import threading, time
         from concurrent.futures import ThreadPoolExecutor
         from unittest import mock
-        from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge, build_computer_use_effect
+        from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge
         from recursion_core.plugin_security import ApprovalGate
 
         backend = HostDesktopBackend(width=1280, height=720)
-        gate = ApprovalGate(
-            draw=lambda *_: None, authenticate=lambda cred: "operator_ui" if cred == "ok" else None, clock=lambda: 1000,
-        )
+        gate = ApprovalGate(draw=lambda *_: None, authenticate=lambda c: "operator_ui" if c == "ok" else None, clock=lambda: 1000)
         bridge = ComputerUseBridge(backend=backend, gate=gate)
         state, ctr_lock, barrier = {"active": 0, "max_active": 0, "runs": 0}, threading.Lock(), threading.Barrier(2)
 
@@ -391,15 +401,8 @@ class ComputerUseHardeningTests(unittest.TestCase):
                 with ctr_lock:
                     state["active"] -= 1
 
-        def _make_req(action: str, raw: dict, note: str) -> dict:
-            eff = build_computer_use_effect(
-                action=action, arguments=bridge._driver.normalize(action, raw), run_id="run-ser", extra_payload={"n": note},
-            )
-            aid, dig = gate.request(eff)
-            gate.decide(aid, dig, "ok", True)
-            return {"action": action, "arguments": raw, "approval_id": aid, "effect": eff}
-
-        req1, req2 = _make_req("click", {"x": 50, "y": 60}, "c1"), _make_req("drag", {"x": 10, "y": 20, "to_x": 300, "to_y": 400}, "d2")
+        req1 = self._approve_req(bridge, gate, "click", {"x": 50, "y": 60}, "run-ser", "c1")
+        req2 = self._approve_req(bridge, gate, "drag", {"x": 10, "y": 20, "to_x": 300, "to_y": 400}, "run-ser", "d2")
         with (
             mock.patch.object(backend, "check_available", return_value=None),
             mock.patch.object(backend, "_resolve_binary", return_value="/usr/bin/xdotool"),
@@ -411,6 +414,76 @@ class ComputerUseHardeningTests(unittest.TestCase):
             self.assertEqual(("ok", "ok"), (f1.result(timeout=5.0)["code"], f2.result(timeout=5.0)["code"]))
         self.assertEqual((2, 1), (state["runs"], state["max_active"]))
 
+    def test_queued_action_rechecks_health_and_breaker_inside_action_lock(self) -> None:
+        import threading, time
+        from concurrent.futures import ThreadPoolExecutor
+        from recursion_core.control.mcp._ext_computer_use import (
+            COMPUTER_USE_CONNECTION, COMPUTER_USE_PLUGIN_ID, ComputerUseBridge,
+        )
+        from recursion_core.plugin_security import ApprovalGate, ConnectionBreaker, CoreHealth, create_breaker_store
+
+        for mode in ("poison", "breaker"):
+            with self.subTest(mode=mode):
+                tmp = tempfile.mkdtemp(prefix="cu-qcheck-")
+                self.addCleanup(shutil.rmtree, tmp, True)
+                bpath = os.path.join(tmp, "breaker.sqlite3")
+                create_breaker_store(bpath)
+                breaker = ConnectionBreaker(bpath)
+                self.addCleanup(breaker.close)
+                breaker.bind_run("run-q", COMPUTER_USE_CONNECTION, COMPUTER_USE_PLUGIN_ID, "host", "d1")
+                health = CoreHealth()
+                gate = ApprovalGate(draw=lambda *_: None, authenticate=lambda c: "operator_ui" if c == "ok" else None, clock=lambda: 1000)
+                entered, release, calls = threading.Event(), threading.Event(), []
+
+                class _PauseDesktop(HeadlessDesktopBackend):
+                    def execute(self, action: str, arguments: dict) -> dict:
+                        calls.append(action); entered.set(); release.wait(timeout=5.0)
+                        return super().execute(action, arguments)
+
+                bridge = ComputerUseBridge(backend=_PauseDesktop(), health=health, gate=gate, breaker=breaker)
+                r1, r2 = self._approve_req(bridge, gate, "move", {"x": 10, "y": 20}, "run-q", "a1"), self._approve_req(bridge, gate, "move", {"x": 10, "y": 20}, "run-q", "a2")
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(bridge.call, r1)
+                    self.assertTrue(entered.wait(timeout=5.0))
+                    f2 = pool.submit(bridge.call, r2)
+                    deadline = time.monotonic() + 3.0
+                    while bridge._driver.budget.snapshot()["steps_used"] < 2 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(2, bridge._driver.budget.snapshot()["steps_used"])
+                    health.poison("mid_flight_abort") if mode == "poison" else breaker.report(COMPUTER_USE_CONNECTION, "rate_limit")
+                    release.set()
+                    ans1, ans2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+                self.assertEqual("ok", ans1["code"])
+                want_reason = "core_poisoned_restart_required" if mode == "poison" else "connection_tripped"
+                self.assertEqual(("scope_refused", want_reason), (ans2["code"], ans2["reason"]))
+                self.assertEqual(["move"], calls)
+
+    def test_native_screenshot_updates_bounds_from_png_ihdr_and_rejects_bad_png(self) -> None:
+        from unittest import mock
+        from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge
+        from recursion_core.hostos.computer_use import _encode_grayscale_png
+        from recursion_core.plugin_security import ApprovalGate
+
+        backend = HostDesktopBackend(width=1920, height=1080)
+        gate = ApprovalGate(draw=lambda *_: None, authenticate=lambda c: "operator_ui" if c == "ok" else None, clock=lambda: 1000)
+        bridge = ComputerUseBridge(backend=backend, allow_observe=True, gate=gate)
+        png_1440p = _encode_grayscale_png(2560, 1440, 100, 100)
+        with (
+            mock.patch.object(backend, "check_available", return_value=None),
+            mock.patch.object(backend, "_resolve_binary", side_effect=lambda name: f"/usr/bin/{name}"),
+            mock.patch.object(backend, "_run_pinned", side_effect=[png_1440p, b"", b"not-a-png"]),
+        ):
+            shot = bridge.call({"action": "screenshot"})
+            self.assertEqual("ok", shot["code"], shot)
+            self.assertEqual((2560, 1440), (shot["result"]["width"], shot["result"]["height"]))
+            self.assertEqual((2560, 1440), backend.screen_bounds())
+            clicked = bridge.call(self._approve_req(bridge, gate, "click", {"x": 2400, "y": 1300}, "run-1440p"))
+            self.assertEqual("ok", clicked["code"], clicked)
+            bad = bridge.call({"action": "screenshot"})
+            self.assertEqual(("engine_error", "invalid_screenshot_png"), (bad["code"], bad["reason"]))
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401, E402
 
 if __name__ == "__main__":
     unittest.main()

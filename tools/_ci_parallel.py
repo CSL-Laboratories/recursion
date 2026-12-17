@@ -225,6 +225,9 @@ class _TrackedProc:
         self.proc = proc
         self.lock = threading.Lock()
         self.reaped = proc.returncode is not None
+        self.abort_in_progress = False
+        self.abort_done_event = threading.Event()
+        self.abort_done_event.set()
         self.reaped_event = threading.Event()
         if self.reaped:
             self.reaped_event.set()
@@ -234,11 +237,13 @@ class _TrackedProc:
             return self.reaped
 
     def signal_term_locked(self) -> bool:
-        """Signal tree under self.lock if unreaped; returns True if POSIX grace is needed."""
+        """Signal tree under self.lock if unreaped; returns True if POSIX SIGKILL escalation owns abort."""
         with self.lock:
             if self.reaped or self.proc.returncode is not None:
                 self.reaped = True
                 self.reaped_event.set()
+                return False
+            if self.abort_in_progress:
                 return False
             if os.name == "nt":
                 if self.proc.poll() is not None:
@@ -251,42 +256,55 @@ class _TrackedProc:
                     except OSError:
                         pass
                 return False
+            self.abort_in_progress = True
+            self.abort_done_event.clear()
             _signal_posix_group(self.proc, signal.SIGTERM)
             return True
 
-    def signal_kill_locked(self) -> None:
-        """Send POSIX SIGKILL to the process group under self.lock if still unreaped."""
+    def finish_posix_abort_locked(self) -> None:
+        """Send POSIX SIGKILL under self.lock while PGID stays pinned, then release reap barrier."""
         with self.lock:
-            if self.reaped or self.proc.returncode is not None:
-                self.reaped = True
-                self.reaped_event.set()
-                return
-            _signal_posix_group(self.proc, signal.SIGKILL)
+            try:
+                if not self.reaped and self.proc.returncode is None:
+                    _signal_posix_group(self.proc, signal.SIGKILL)
+            finally:
+                self.abort_in_progress = False
+                self.abort_done_event.set()
 
     def kill_tree(self, *, grace: float = TERM_GRACE_SECONDS) -> None:
         if self.signal_term_locked():
-            if grace > 0:
-                self.reaped_event.wait(timeout=grace)
-            self.signal_kill_locked()
+            try:
+                if grace > 0:
+                    time.sleep(grace)
+            finally:
+                self.finish_posix_abort_locked()
+        else:
+            self.abort_done_event.wait(timeout=TERM_GRACE_SECONDS + 1.0)
 
     def wait_and_reap(self, deadline: float) -> bool:
-        """Poll and reap proc strictly under self.lock so signaling never races PID reuse."""
+        """Poll and reap proc strictly under self.lock; defers reaping while POSIX abort escalates."""
         interval = 0.005
         while True:
+            wait_abort = False
             with self.lock:
                 if self.reaped or self.proc.returncode is not None:
                     self.reaped = True
                     self.reaped_event.set()
                     return True
-                if self.proc.poll() is not None:
+                if self.abort_in_progress:
+                    wait_abort = True
+                elif self.proc.poll() is not None:
                     self.reaped = True
                     self.reaped_event.set()
                     return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            time.sleep(min(interval, remaining))
-            interval = min(interval * 1.5, 0.05)
+            if wait_abort:
+                self.abort_done_event.wait(timeout=min(0.05, remaining))
+            else:
+                time.sleep(min(interval, remaining))
+                interval = min(interval * 1.5, 0.05)
 
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
@@ -328,14 +346,12 @@ class ProcTracker:
         pending = [tracked for tracked in victims if tracked.signal_term_locked()]
         if not pending:
             return
-        deadline = time.monotonic() + TERM_GRACE_SECONDS
-        while time.monotonic() < deadline:
-            pending = [tracked for tracked in pending if not tracked.is_reaped()]
-            if not pending:
-                return
-            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-        for tracked in pending:
-            tracked.signal_kill_locked()
+        try:
+            if TERM_GRACE_SECONDS > 0:
+                time.sleep(TERM_GRACE_SECONDS)
+        finally:
+            for tracked in pending:
+                tracked.finish_posix_abort_locked()
 
 
 def execute_test_subprocess(

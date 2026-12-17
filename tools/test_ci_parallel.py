@@ -67,42 +67,31 @@ class JobResolutionTests(unittest.TestCase):
     def test_cli_help_and_main_jobs_plumbing(self) -> None:
         done = subprocess.run(
             [sys.executable, "-X", "utf8", "-B", str(HERE / "ci_gate.py"), "--help"],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+            cwd=ROOT, capture_output=True, text=True, timeout=30, check=False,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("--jobs", done.stdout)
         self.assertIn(ci_parallel.JOBS_ENV, done.stdout)
-
         with mock.patch.object(ci_gate, "decide_run_full", return_value=True), mock.patch.object(
             ci_gate, "emit_output"
         ), mock.patch.object(ci_gate, "run_suite") as suite:
             with mock.patch.object(sys, "argv", ["ci_gate.py", "--jobs", "3"]):
                 self.assertEqual(ci_gate.main(), 0)
             suite.assert_called_once_with(jobs=3)
-
             suite.reset_mock()
             with mock.patch.object(sys, "argv", ["ci_gate.py"]):
                 self.assertEqual(ci_gate.main(), 0)
             suite.assert_called_once_with()
-
             suite.reset_mock()
-            with mock.patch.object(sys, "argv", ["ci_gate.py", "--jobs", "0"]):
-                with self.assertRaises(SystemExit) as raised:
-                    ci_gate.main()
+            with mock.patch.object(sys, "argv", ["ci_gate.py", "--jobs", "0"]), self.assertRaises(SystemExit) as raised:
+                ci_gate.main()
             self.assertIn("--jobs", str(raised.exception))
             suite.assert_not_called()
 
 
 class DeterministicParallelEngineTests(unittest.TestCase):
     def _steps(self, *specs: tuple[str, bool]) -> list[ci_parallel.StepSpec]:
-        return [
-            ci_parallel.StepSpec(key=name, kind="test", target=name, count=False, serial=serial)
-            for name, serial in specs
-        ]
+        return [ci_parallel.StepSpec(key=n, kind="test", target=n, count=False, serial=s) for n, s in specs]
 
     def test_parallel_batch_runs_steps_concurrently(self) -> None:
         steps = self._steps(("t0", False), ("t1", False), ("t2", False), ("t3", False))
@@ -116,12 +105,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
 
         with contextlib.redirect_stdout(out):
             ci_parallel.run_steps(
-                steps,
-                jobs=4,
-                gate=gate,
-                counts_out={},
-                run_serial=lambda _s: self.fail("unexpected serial call"),
-                run_parallel=worker,
+                steps, jobs=4, gate=gate, counts_out={},
+                run_serial=lambda _s: self.fail("unexpected serial call"), run_parallel=worker,
             )
         self.assertEqual(gate.red, [])
         self.assertEqual(
@@ -148,12 +133,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
 
         with contextlib.redirect_stdout(out):
             ci_parallel.run_steps(
-                steps,
-                jobs=4,
-                gate=gate,
-                counts_out={},
-                run_serial=lambda _s: self.fail("unexpected serial call"),
-                run_parallel=worker,
+                steps, jobs=4, gate=gate, counts_out={},
+                run_serial=lambda _s: self.fail("unexpected serial call"), run_parallel=worker,
             )
         self.assertEqual(finished_order, [3, 2, 1, 0])
         self.assertEqual(
@@ -332,6 +313,20 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         self.repo = Path(tempfile.mkdtemp(prefix="ci-par-"))
         self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
 
+    def _exec_step(
+        self,
+        step: ci_parallel.StepSpec,
+        *,
+        timeout: int = 30,
+        tracker: ci_parallel.ProcTracker | None = None,
+        step_index: int = 0,
+    ) -> ci_parallel.StepOutcome:
+        return ci_parallel.execute_test_subprocess(
+            step, root=self.repo, timeout=timeout, has_script_entry=ci_gate.has_script_entry,
+            unittest_runner=ci_gate.UNITTEST_FILE_RUNNER, counted_module_name=ci_gate.counted_module_name,
+            read_counts=ci_gate.read_counts, core_root=ci_gate.CORE_ROOT, tracker=tracker, step_index=step_index,
+        )
+
     def test_parallel_subprocesses_get_distinct_clean_tempdirs(self) -> None:
         template = (
             "import os, tempfile, time, unittest\n"
@@ -362,18 +357,7 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
 
         def run_parallel(step: ci_parallel.StepSpec, tracker: ci_parallel.ProcTracker, idx: int):
-            return ci_parallel.execute_test_subprocess(
-                step,
-                root=self.repo,
-                timeout=30,
-                has_script_entry=ci_gate.has_script_entry,
-                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
-                counted_module_name=ci_gate.counted_module_name,
-                read_counts=ci_gate.read_counts,
-                core_root=ci_gate.CORE_ROOT,
-                tracker=tracker,
-                step_index=idx,
-            )
+            return self._exec_step(step, timeout=30, tracker=tracker, step_index=idx)
 
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             ci_parallel.run_steps(
@@ -395,62 +379,33 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
     def test_parallel_and_sequential_run_suite_parity(self) -> None:
         _write(self.repo / "core" / "sample_pkg" / "__init__.py", "VAL = 42\n")
         _write(self.repo / "core" / "sample_pkg" / "tests" / "__init__.py", "")
-        _write(
-            self.repo / "tools" / "test_ci_gate.py",
-            "import unittest\nclass G(unittest.TestCase):\n    def test_ok(self): pass\n",
-        )
-        _write(
-            self.repo / "core" / "sample_pkg" / "tests" / "test_strict.py",
-            "import unittest, sample_pkg\nclass S(unittest.TestCase):\n"
-            "    def test_val(self): self.assertEqual(sample_pkg.VAL, 42)\n",
-        )
-        _write(
-            self.repo / "tools" / "test_plain_a.py",
-            "import unittest\nclass A(unittest.TestCase):\n    def test_ok(self): pass\n",
-        )
-        _write(
-            self.repo / "tools" / "test_plain_b.py",
-            'if __name__ == "__main__":\n    raise SystemExit(0)\n',
-        )
-        tests = [
-            "core/sample_pkg/tests/test_strict.py",
-            "tools/test_ci_gate.py",
-            "tools/test_plain_a.py",
-            "tools/test_plain_b.py",
-        ]
+        _write(self.repo / "tools" / "test_ci_gate.py", "import unittest\nclass G(unittest.TestCase):\n    def test_ok(self): pass\n")
+        _write(self.repo / "core" / "sample_pkg" / "tests" / "test_strict.py",
+               "import unittest, sample_pkg\nclass S(unittest.TestCase):\n    def test_val(self): self.assertEqual(sample_pkg.VAL, 42)\n")
+        _write(self.repo / "tools" / "test_plain_a.py", "import unittest\nclass A(unittest.TestCase):\n    def test_ok(self): pass\n")
+        _write(self.repo / "tools" / "test_plain_b.py", 'if __name__ == "__main__":\n    raise SystemExit(0)\n')
+        tests = ["core/sample_pkg/tests/test_strict.py", "tools/test_ci_gate.py", "tools/test_plain_a.py", "tools/test_plain_b.py"]
         areas = (ci_gate.StrictArea("sample strict", ("core/sample_pkg/tests/",)),)
 
         def invoke(jobs: int) -> list[str]:
             out = io.StringIO()
             environ = {k: v for k, v in os.environ.items() if not k.startswith("CI_GATE_")}
-            with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(
-                ci_gate, "ROOT", self.repo
-            ), mock.patch.object(ci_gate, "STRICT_AREAS", areas), mock.patch.object(
-                ci_gate, "run_lightweight"
-            ), mock.patch.object(ci_gate, "byte_compile"), mock.patch.object(
-                ci_gate, "suite_test_files", return_value=tests
-            ), mock.patch.object(
-                ci_gate, "contract_programs", return_value=[]
-            ), contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.dict(os.environ, environ, clear=True), mock.patch.object(ci_gate, "ROOT", self.repo), \
+                    mock.patch.object(ci_gate, "STRICT_AREAS", areas), mock.patch.object(ci_gate, "run_lightweight"), \
+                    mock.patch.object(ci_gate, "byte_compile"), mock.patch.object(ci_gate, "suite_test_files", return_value=tests), \
+                    mock.patch.object(ci_gate, "contract_programs", return_value=[]), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 ci_gate.run_suite(jobs=jobs)
-            return [
-                line
-                for line in out.getvalue().splitlines()
-                if line.startswith(("RUN ", "STRICT area ", "CI_GATE_PASS"))
-            ]
+            return [line for line in out.getvalue().splitlines() if line.startswith(("RUN ", "STRICT area ", "CI_GATE_PASS"))]
 
-        seq_lines = invoke(1)
-        par_lines = invoke(4)
+        seq_lines, par_lines = invoke(1), invoke(4)
         self.assertEqual(par_lines, seq_lines)
-        self.assertEqual(
-            par_lines[:4],
-            [
-                "RUN unittest tools/test_ci_gate.py",
-                "RUN unittest core/sample_pkg/tests/test_strict.py (counted: STRICT area)",
-                "RUN unittest tools/test_plain_a.py",
-                "RUN tools/test_plain_b.py",
-            ],
-        )
+        self.assertEqual(par_lines[:4], [
+            "RUN unittest tools/test_ci_gate.py",
+            "RUN unittest core/sample_pkg/tests/test_strict.py (counted: STRICT area)",
+            "RUN unittest tools/test_plain_a.py",
+            "RUN tools/test_plain_b.py",
+        ])
         self.assertTrue(par_lines[-1].startswith("CI_GATE_PASS"))
 
     def test_execute_test_subprocess_enforces_timeout(self) -> None:
@@ -461,16 +416,7 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
             "    def test_hang(self):\n        time.sleep(30)\n",
         )
         step = ci_parallel.StepSpec(rel, "test", rel, count=False, serial=False)
-        outcome = ci_parallel.execute_test_subprocess(
-            step,
-            root=self.repo,
-            timeout=1,
-            has_script_entry=ci_gate.has_script_entry,
-            unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
-            counted_module_name=ci_gate.counted_module_name,
-            read_counts=ci_gate.read_counts,
-            core_root=ci_gate.CORE_ROOT,
-        )
+        outcome = self._exec_step(step, timeout=1)
         self.assertIsInstance(outcome.error, SystemExit)
         self.assertIn("did not end within 1 seconds", str(outcome.error))
         self.assertIn("RUN_TIMEOUT", str(outcome.error))
@@ -493,11 +439,18 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
                 kernel32.CloseHandle(handle)
         try:
             os.kill(pid, 0)
-            return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
+        try:
+            status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return True
+        for line in status.splitlines():
+            if line.startswith("State:"):
+                return line.split(":", 1)[1].strip()[:1] not in ("Z", "X")
+        return True
 
     def _assert_pids_dead(self, pids: list[int], timeout: float = 3.0) -> None:
         deadline = time.monotonic() + timeout
@@ -531,16 +484,7 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             started = time.monotonic()
-            outcome = ci_parallel.execute_test_subprocess(
-                step,
-                root=self.repo,
-                timeout=2,
-                has_script_entry=ci_gate.has_script_entry,
-                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
-                counted_module_name=ci_gate.counted_module_name,
-                read_counts=ci_gate.read_counts,
-                core_root=ci_gate.CORE_ROOT,
-            )
+            outcome = self._exec_step(step, timeout=2)
             elapsed = time.monotonic() - started
             gc.collect()
         self.assertLess(elapsed, 12.0, "timeout stalled waiting on grandchild open pipes")
@@ -578,18 +522,7 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         gate = ci_gate.GateRun(keep_going=False, max_red=20)
 
         def run_parallel(step: ci_parallel.StepSpec, tracker: ci_parallel.ProcTracker, idx: int):
-            return ci_parallel.execute_test_subprocess(
-                step,
-                root=self.repo,
-                timeout=30,
-                has_script_entry=ci_gate.has_script_entry,
-                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
-                counted_module_name=ci_gate.counted_module_name,
-                read_counts=ci_gate.read_counts,
-                core_root=ci_gate.CORE_ROOT,
-                tracker=tracker,
-                step_index=idx,
-            )
+            return self._exec_step(step, timeout=30, tracker=tracker, step_index=idx)
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
@@ -686,16 +619,7 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", ResourceWarning)
             started = time.monotonic()
-            outcome = ci_parallel.execute_test_subprocess(
-                step,
-                root=self.repo,
-                timeout=10,
-                has_script_entry=ci_gate.has_script_entry,
-                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
-                counted_module_name=ci_gate.counted_module_name,
-                read_counts=ci_gate.read_counts,
-                core_root=ci_gate.CORE_ROOT,
-            )
+            outcome = self._exec_step(step, timeout=10)
             elapsed = time.monotonic() - started
             gc.collect()
         self.assertIsNone(outcome.error)
@@ -769,6 +693,86 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
                         th2.join(timeout=5.0)
                     self.assertTrue(tr.is_reaped())
                 self.assertEqual(violations, [])
+
+    def test_posix_abort_defers_reap_until_sigkill_completes(self) -> None:
+        events: list[str] = []
+        term_sent = threading.Event()
+        sigterm = getattr(ci_parallel.signal, "SIGTERM", 15)
+        sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
+
+        class FastExitLeader:
+            pid = 7777
+            returncode: int | None = None
+
+            def poll(self) -> int | None:
+                events.append("reap")
+                self.returncode = -15
+                return -15
+
+        def fake_killpg(pid: int, sig: int) -> None:
+            events.append(f"killpg:{pid}:{sig}")
+            if sig == sigterm:
+                term_sent.set()
+
+        tracker = ci_parallel.ProcTracker()
+        tracked = ci_parallel._TrackedProc(FastExitLeader())
+        tracker.register(1, tracked)
+        with mock.patch.object(ci_parallel.os, "name", "posix"), \
+                mock.patch.object(ci_parallel, "TERM_GRACE_SECONDS", 0.08), \
+                mock.patch.object(ci_parallel.os, "killpg", side_effect=fake_killpg, create=True), \
+                mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
+            reaper = threading.Thread(target=lambda: (term_sent.wait(5.0), tracked.wait_and_reap(time.monotonic() + 2.0)))
+            reaper.start()
+            tracker.abort_after(-1)
+            reaper.join(timeout=5.0)
+        self.assertEqual(events, [f"killpg:7777:{sigterm}", f"killpg:7777:{sigkill}", "reap"])
+        self.assertFalse(tracked.abort_in_progress)
+        self.assertTrue(tracked.is_reaped())
+
+    @unittest.skipIf(os.name == "nt", "POSIX SIGTERM/SIGKILL process-group semantics")
+    def test_posix_abort_kills_sigterm_ignoring_grandchild_after_leader_exits(self) -> None:
+        pid_file = self.repo / "sigign_pids.txt"
+        script = (
+            "import os, signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "gc = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+            f"tmp = Path({str(pid_file)!r} + '.tmp')\n"
+            f"tmp.write_text(f'{{os.getpid()}},{{gc.pid}}\\n', encoding='utf-8')\n"
+            f"tmp.replace(Path({str(pid_file)!r}))\n"
+            "time.sleep(60)\n"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-B", "-c", script],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **ci_parallel._spawn_kwargs(),
+        )
+        tracked = ci_parallel._TrackedProc(proc)
+        tracker = ci_parallel.ProcTracker()
+        tracker.register(1, tracked)
+        reaper = threading.Thread(target=tracked.wait_and_reap, args=(time.monotonic() + 10.0,))
+        reaper.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(pid_file.is_file(), "leader never wrote pid file")
+            pids = [int(x) for x in pid_file.read_text(encoding="utf-8").strip().split(",")]
+            tracker.abort_after(-1)
+            reaper.join(timeout=5.0)
+            self.assertTrue(tracked.is_reaped())
+            self._assert_pids_dead(pids)
+        finally:
+            if not tracked.is_reaped():
+                tracked.kill_tree(grace=0.05)
+                tracked.wait_and_reap(time.monotonic() + 2.0)
+
+    def test_pid_alive_treats_linux_zombie_proc_status_as_dead(self) -> None:
+        with mock.patch.object(os, "name", "posix"), mock.patch.object(os, "kill", return_value=None):
+            with mock.patch.object(Path, "read_text", return_value="Name:\tpython\nState:\tZ (zombie)\nPid:\t55\n"):
+                self.assertFalse(self._pid_alive(55))
+            with mock.patch.object(Path, "read_text", return_value="Name:\tpython\nState:\tS (sleeping)\nPid:\t55\n"):
+                self.assertTrue(self._pid_alive(55))
 
 
 if __name__ == "__main__":

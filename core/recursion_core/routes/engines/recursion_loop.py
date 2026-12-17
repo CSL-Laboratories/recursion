@@ -256,6 +256,7 @@ class DirectLoopSession:
         events: list[dict],
         *,
         on_worker: Callable[[threading.Thread], None] | None = None,
+        on_worker_done: Callable[[threading.Thread], None] | None = None,
     ) -> list[dict[str, Any]]:
         raw_results: list[tuple[int, dict[str, Any]]] = []
         pending_events: list[dict] = []
@@ -280,7 +281,7 @@ class DirectLoopSession:
                 output = run_tool_cancellable(
                     self._tool_executor, name, parsed,
                     cancel_event=cancel_event, deadline_at=deadline_at,
-                    clock=self._clock, on_worker=on_worker,
+                    clock=self._clock, on_worker=on_worker, on_worker_done=on_worker_done,
                 )
             if cancel_event is not None and cancel_event.is_set():
                 raise StreamCancelled("cancelled after tool call")
@@ -304,6 +305,7 @@ class DirectLoopSession:
         on_delta: Callable[[str], None] | None = None,
         inter_turn_gap_s: int | None = None,
         on_worker: Callable[[threading.Thread], None] | None = None,
+        on_worker_done: Callable[[threading.Thread], None] | None = None,
     ) -> dict:
         """Execute one direct streaming turn (including bounded multi-turn tool calls)."""
         with self._lock:
@@ -395,7 +397,8 @@ class DirectLoopSession:
                     ]
                     try:
                         tool_msgs = self._run_tools(
-                            calls, cancel_event, eff_deadline, events, on_worker=on_worker,
+                            calls, cancel_event, eff_deadline, events,
+                            on_worker=on_worker, on_worker_done=on_worker_done,
                         )
                     except StreamCancelled:
                         return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
@@ -563,6 +566,7 @@ class RecursionLoopAdapter(RouteAdapter):
             headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
             on_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
             on_worker = getattr(handle, "track_worker", None) if handle is not None else None
+            on_worker_done = getattr(handle, "worker_done", None) if handle is not None else None
             enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
             if callable(enter_loop):
                 enter_loop()
@@ -570,7 +574,8 @@ class RecursionLoopAdapter(RouteAdapter):
             res = session.run_turn(
                 request["prompt"], request_id=rid, connection_id=c.connection_key(route),
                 deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
-                headers=headers, proxy_env=self._parent_env, on_delta=on_delta, on_worker=on_worker,
+                headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
+                on_worker=on_worker, on_worker_done=on_worker_done,
             )
             if handle is not None:
                 mark_done = getattr(handle, "mark_completed", None)
@@ -594,10 +599,11 @@ class RecursionLoopAdapter(RouteAdapter):
                     exit_loop = getattr(handle, "exit_loop", None)
                     if callable(exit_loop):
                         exit_loop()
-                handle.close()
                 release = getattr(self._launcher, "release", None)
                 if callable(release):
                     release(getattr(handle, "run_id", rid))
+                else:
+                    handle.close()
 
 
 def recursion_loop_factory(launcher, clock: Callable[[], float], credentials: Credentials,

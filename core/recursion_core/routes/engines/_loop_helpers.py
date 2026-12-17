@@ -68,12 +68,12 @@ class CombinedCancel:
             if self.is_set():
                 return True
             if deadline is None:
-                step = 0.01
+                step = 0.005
             else:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return self.is_set()
-                step = min(0.01, rem)
+                step = min(0.005, rem)
             if self._events and self._events[0].wait(step):
                 return True
 
@@ -164,6 +164,7 @@ def run_tool_cancellable(
     deadline_at: float,
     clock: Callable[[], float],
     on_worker: Callable[[threading.Thread], None] | None = None,
+    on_worker_done: Callable[[threading.Thread], None] | None = None,
 ) -> Any:
     """Run one tool invocation with cancellation-aware waiting and deadline enforcement."""
     if cancel_event is not None and cancel_event.is_set():
@@ -171,13 +172,15 @@ def run_tool_cancellable(
     if clock() >= deadline_at:
         raise StreamTimeout("deadline exceeded before tool call")
     pass_cancel = accepts_cancel_event(executor)
+    tool_cancel = threading.Event()
+    effective_cancel = combine_cancel(cancel_event, tool_cancel)
     done = threading.Event()
     box: dict[str, Any] = {}
 
     def _worker() -> None:
         try:
             if pass_cancel:
-                box["output"] = executor(name, args, cancel_event=cancel_event)
+                box["output"] = executor(name, args, cancel_event=effective_cancel)
             else:
                 box["output"] = executor(name, args)
         except StreamCancelled:
@@ -186,6 +189,8 @@ def run_tool_cancellable(
             box["error"] = type(exc).__name__
         finally:
             done.set()
+            if on_worker_done is not None:
+                on_worker_done(threading.current_thread())
 
     worker = threading.Thread(target=_worker, name=f"recursion-tool-{name[:24]}", daemon=True)
     if on_worker is not None:
@@ -194,19 +199,24 @@ def run_tool_cancellable(
 
     while True:
         if cancel_event is not None and cancel_event.is_set():
+            tool_cancel.set()
             done.wait(_CANCEL_GRACE_S)
             raise StreamCancelled("cancelled during tool call")
         rem = deadline_at - clock()
         if rem <= 0:
+            tool_cancel.set()
+            done.wait(_CANCEL_GRACE_S)
             raise StreamTimeout("deadline exceeded during tool call")
         if done.wait(min(_TOOL_POLL_S, rem)):
             break
 
     if cancel_event is not None and cancel_event.is_set():
+        tool_cancel.set()
         raise StreamCancelled("cancelled after tool call")
     if box.get("cancelled"):
         raise StreamCancelled("tool signalled cancellation")
     if clock() >= deadline_at:
+        tool_cancel.set()
         raise StreamTimeout("deadline exceeded after tool call")
     if "error" in box:
         return {"error": box["error"]}

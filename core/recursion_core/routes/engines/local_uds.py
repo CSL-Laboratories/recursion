@@ -513,7 +513,11 @@ class LocalUdsClient:
             is_sse, is_ndjson = "text/event-stream" in ctype, ("ndjson" in ctype or "jsonl" in ctype)
             if not is_sse and not is_ndjson and "application/json" in ctype:
                 raw_json = b"".join(reader.iter_body_chunks(resp_headers))
-                chunks, finish, _done = _parse_json_frame(raw_json.decode("utf-8"))
+                try:
+                    json_text = raw_json.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise StreamProtocolError("invalid_utf8_json") from exc
+                chunks, finish, _done = _parse_json_frame(json_text)
                 yield from chunks
                 yield StreamChunk("done", finish_reason=finish or "stop")
                 return

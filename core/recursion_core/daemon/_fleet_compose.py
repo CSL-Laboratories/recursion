@@ -56,6 +56,15 @@ def parse_routes_data(data, *, wired_engines, default_wired, error_cls):
     return out
 
 
+def wired_engines_for(wired_engines, routes, *, default_wired):
+    """Include configured in-process engines for composed daemons without altering bare defaults."""
+    names = default_wired if wired_engines is None else tuple(wired_engines)
+    if wired_engines is not None and names != tuple(default_wired) and isinstance(routes, dict):
+        extras = tuple(eng for eng in sorted(IN_PROCESS_ENGINES) if eng in routes and eng not in names)
+        return names + extras
+    return names
+
+
 def make_fleet_launcher(daemon, manager, state_dir, production_cls, guarded_cls):
     """Return an engine -> launcher factory for production, guarded, or in-process engines."""
     def factory(engine):

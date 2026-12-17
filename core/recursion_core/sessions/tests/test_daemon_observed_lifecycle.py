@@ -265,6 +265,57 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         self.assertEqual(status["code"], "ok")
         self.assertEqual(status["session"]["status"], "ended")
 
+    def test_refresh_and_await_avoid_full_output_reads_until_terminal(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="running")
+        child = orch.spawn_subagent(
+            {
+                "parent_run_id": root_id,
+                "thread_id": root_id,
+                "target_engine": "codex",
+                "role": "hot-path-check",
+                "prompt": "stay light while running",
+            }
+        )
+        child_rid = child["child_run_id"]
+        daemon_reg.set_row(child_rid, state="running")
+
+        orig_observe = control.observe_run
+        full_calls: list[str] = []
+
+        def spy_observe(record, *, full=True):
+            if full:
+                full_calls.append(str(record.get("run_id")))
+            return orig_observe(record, full=full)
+
+        control.observe_run = spy_observe
+        try:
+            # Repeated session.list and an active 80 ms await must perform ZERO full stdout/result reads.
+            for _ in range(3):
+                listed = control.call("session.list", {})
+                self.assertEqual(listed["code"], "ok")
+            timed = orch.await_subagent({"subagent_id": child["subagent_id"], "timeout_ms": 80})
+            self.assertEqual((timed["code"], timed["status"]), ("timeout", "running"))
+            self.assertEqual(full_calls, [])
+
+            # Upon natural terminal transition, full enrichment runs exactly once for the child.
+            starter.results[child_rid] = {"status": "ok", "code": "completed", "detail": "done-once"}
+            daemon_reg.set_row(child_rid, state="terminated", detail="exit 0")
+            done = orch.await_subagent({"subagent_id": child["subagent_id"], "timeout_ms": 500})
+            self.assertEqual((done["code"], done["status"]), ("ok", "completed"))
+            self.assertEqual(done["result"]["detail"], "done-once")
+            self.assertEqual(full_calls, [child_rid])
+
+            # Subsequent session.list never repeats full reads for the already-completed child.
+            control.call("session.list", {})
+            self.assertEqual(full_calls, [child_rid])
+        finally:
+            control.observe_run = orig_observe
+
 
 if __name__ == "__main__":
     unittest.main()

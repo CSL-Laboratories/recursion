@@ -48,7 +48,7 @@ def _raw_run_state(run: Mapping[str, Any]) -> str:
 
 
 def _merge_run_state(prev: str | None, candidate: str) -> str:
-    if prev in _TERMINAL_DAEMON_STATES and candidate in _ACTIVE_DAEMON_STATES:
+    if prev in _TERMINAL_DAEMON_STATES and candidate not in _TERMINAL_DAEMON_STATES:
         return prev
     return candidate
 
@@ -350,7 +350,7 @@ class DaemonSessionsBridge:
         if self._registry is None:
             return
         try:
-            records = self._list_observed_runs(full=True)
+            records = self._list_observed_runs(full=False)
         except Exception:  # noqa: BLE001 - unreadable registry never blocks startup
             log.debug("sessions bridge could not read initial control registry", exc_info=True)
             return
@@ -362,7 +362,7 @@ class DaemonSessionsBridge:
             return
         try:
             if type(hint) is str and hint:
-                rec = self._read_observed_run(hint, full=True)
+                rec = self._read_observed_run(hint, full=False)
                 if isinstance(rec, Mapping):
                     self.sync_run_record(rec)
                 with self._lock:
@@ -384,11 +384,11 @@ class DaemonSessionsBridge:
                 for rid in extra_ids:
                     if rid not in seen:
                         seen.add(rid)
-                        found = self._read_observed_run(rid, full=True)
+                        found = self._read_observed_run(rid, full=False)
                         if isinstance(found, Mapping):
                             self.sync_run_record(found)
                 return
-            records = self._list_observed_runs(full=True)
+            records = self._list_observed_runs(full=False)
         except Exception:  # noqa: BLE001 - read-only refresh stays non-throwing
             return
         for rec in records:

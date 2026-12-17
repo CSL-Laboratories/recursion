@@ -29,7 +29,7 @@ import sys
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from . import server, socket_check
+from . import extension_tools, server, socket_check
 from .stdio import FdReader, FdWriter
 from recursion_core.control.mcp.std_fds import occupy_standard_fds
 
@@ -99,6 +99,11 @@ def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line
     outstream = FdWriter(1) if stdout is None else stdout
     line({"event": "serving", "protocol": server.LEGACY_PROTOCOL})
     try:
+        if extension_tools.extensions_enabled(api, environ):
+            is_socket = isinstance(api, socket_check.CheckedSocketAPI)
+            tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket)
+            call_tool = extension_tools.make_dispatcher(api, tools=tools, forward_to_api=True)
+            return server.serve(api, instream, outstream, tools=tools, call_tool=call_tool, log=line)
         return server.serve(api, instream, outstream, log=line)
     except Exception as exc:  # noqa: BLE001 - one diagnostic line, an exit status of its own
         line({"code": "internal_error", "detail": f"{type(exc).__name__}: {exc}"})

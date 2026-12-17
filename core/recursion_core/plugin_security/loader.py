@@ -426,6 +426,11 @@ class PluginLoader:
         plugin = self._active.get(plugin_id)
         return () if plugin is None or self._health.poisoned else plugin.permissions
 
+    def active_plugins(self) -> tuple[LoadedPlugin, ...]:
+        """Snapshot of currently active loaded plugins (empty when core is poisoned)."""
+        with self._lock:
+            return () if self._health.poisoned else tuple(self._active.values())
+
     def revoke_key(self, kid: str) -> list[str]:
         """Revoke a developer key now (PRODUCT.md 4.4) and return the plugin ids it turned off.
 

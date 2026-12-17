@@ -1,4 +1,4 @@
-"""Control MCP cross-family orchestration registrant (recursion_core.control.mcp.hooks).
+"""Control MCP cross-family orchestration and harness extension registrant.
 
 Exposes the four additive cross-family orchestration MCP tools:
   * spawn_subagent      -> subagent.spawn
@@ -6,34 +6,50 @@ Exposes the four additive cross-family orchestration MCP tools:
   * list_thread_agents  -> thread.agents.list
   * send_thread_message -> thread.message.send
 
-Code-Over-Doc Precedence: control/mcp_tools.py TOOLS and control/mcp/tools.py
-tool_table() stay strictly at the four legacy run tools so every legacy MCP
-fixture and unit test remains intact. This registrant composes an additive
-eight-tool provider (four legacy run tools plus four cross-family orchestration
-tools) and wires JSON-RPC dispatch into LegacySession / server.serve via the
-opt-in tools= and call_tool= parameters.
+And wires the live daemon control socket methods for cross-family orchestration and harness
+extensions (``subagent.spawn``, ``subagent.await``, ``thread.agents.list``,
+``thread.message.send``, ``ext.codemode.run``, ``ext.plugin.call``, ``ext.mcp.call``,
+``ext.tools.list``) plus the table method ``plugin.call``.
+
+Code-Over-Doc Precedence: ``control/mcp_tools.py`` ``TOOLS`` and ``control/mcp/tools.py``
+``tool_table()`` stay strictly at the four legacy run tools, and ``composed_tool_table()`` /
+``MCPOrchestrationService.tools()`` stay at eight tools (four legacy + four cross-family) so
+every legacy and GV-2 contract test remains intact. The full live extension tool surface
+(legacy + cross-family + Code-Mode + plugin tools + external MCP bridge) lives in
+``control/mcp/extension_tools.py`` and is served by ``control/mcp/__main__.py``.
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import logging
+import os
 import threading
 import weakref
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, BinaryIO
 
+from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
+from recursion_core.control.client import socket_path
 from recursion_core.control.mcp import server, tools as mcp_table
+from recursion_core.control.mcp._ext_dispatch import MCP_EXTENSIONS_FILE, ExtensionRuntime
 from recursion_core.control.mcp.tools import Tool, check_arguments, tool_table
+from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
+from recursion_core.control_transport import PlatformNotSupported
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
 from recursion_core.sessions.subagents import MAX_TIMEOUT_MS, CrossFamilyOrchestrator
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CROSS_FAMILY_TOOLS",
     "MCPOrchestrationService",
     "SERVICE_NAME",
+    "SOCKET_METHODS",
     "composed_tool_table",
     "cross_family_descriptors",
     "cross_family_tool_table",
@@ -43,6 +59,26 @@ __all__ = [
 ]
 
 SERVICE_NAME = "mcp.cross_family"
+
+_ORCHESTRATION_METHODS = frozenset({
+    "subagent.spawn",
+    "subagent.await",
+    "thread.agents.list",
+    "thread.message.send",
+})
+_EXTENSION_METHODS = frozenset({
+    "ext.codemode.run",
+    "ext.plugin.call",
+    "ext.mcp.call",
+    "ext.tools.list",
+})
+SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
+
+_PLUGIN_TRANSIENT_REFUSALS = frozenset({
+    "request_invalid",
+    "scope_refused",
+    "unavailable",
+})
 
 _SPAWN_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -190,27 +226,150 @@ def _format_tool_outcome(method: str, result: dict[str, Any]) -> dict[str, Any]:
 
 
 class MCPOrchestrationService:
-    """S13 composition service providing additive cross-family MCP tools and dispatch."""
+    """S13 composition service wiring cross-family orchestration and harness extensions."""
 
-    def __init__(self, orchestrator: CrossFamilyOrchestrator | None = None) -> None:
+    def __init__(
+        self,
+        orchestrator: CrossFamilyOrchestrator | None = None,
+        *,
+        runtime: ExtensionRuntime | None = None,
+        hooks: Any = None,
+        extensions_config: str | os.PathLike[str] | None = None,
+    ) -> None:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
+        self.runtime = ExtensionRuntime() if runtime is None else runtime
+        self._hooks = hooks
+        self._extensions_config = None if extensions_config is None else os.fspath(extensions_config)
         self._lock = threading.RLock()
         self._ready = False
         self._cross_tools = {tool.name: tool for tool in cross_family_tool_table()}
+        self._attached_control: Any = None
+        self._orig_answer: Callable[..., Any] | None = None
+        self._wrapped_answer: Callable[..., Any] | None = None
 
     @property
     def ready(self) -> bool:
         with self._lock:
             return self._ready
 
+    def _detach_control(self) -> None:
+        with self._lock:
+            control = self._attached_control
+            orig = self._orig_answer
+            wrapped = self._wrapped_answer
+            self._attached_control = None
+            self._orig_answer = None
+            self._wrapped_answer = None
+        if control is not None:
+            if orig is not None and getattr(control, "_answer", None) is wrapped:
+                control._answer = orig
+            if getattr(control, "_mcp_provider", None) is self:
+                try:
+                    delattr(control, "_mcp_provider")
+                except AttributeError:
+                    pass
+
+    def _attach_control(self, control: Any) -> None:
+        orig_answer = getattr(control, "_answer", None)
+        if not callable(orig_answer):
+            return
+        plugin_host = getattr(control, "plugins", None)
+        if plugin_host is not None:
+            self.runtime.plugins.bind_plugin_host(plugin_host)
+
+        def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
+            if type(method) is not str or method not in SOCKET_METHODS:
+                return orig_answer(method, params, reserved_bytes, principal)
+            if principal is not None and not isinstance(principal, control_hooks.Principal):
+                return {"code": "scope_refused", "detail": "relayed"}
+            active_hooks = getattr(control, "_hooks", None) or self._hooks
+            if active_hooks is not None:
+                if not active_hooks.gate.enter():
+                    return {"code": "unavailable", "detail": "daemon_closing"}
+                try:
+                    eff = control_hooks.OWNER if principal is None else principal
+                    refusal = active_hooks.authorize(eff, method, params)
+                    if refusal is not None:
+                        return dict(refusal)
+                    return self.dispatch_socket_method(method, params)
+                finally:
+                    active_hooks.gate.leave()
+            return self.dispatch_socket_method(method, params)
+
+        with self._lock:
+            self._attached_control = control
+            self._orig_answer = orig_answer
+            self._wrapped_answer = _wrapped_answer
+            control._answer = _wrapped_answer
+            control._mcp_provider = self
+
+    def _load_extensions_configs(self, context: Any) -> None:
+        candidates: list[str] = []
+        if self._extensions_config:
+            candidates.append(self._extensions_config)
+        env_cfg = os.environ.get("RECURSION_MCP_EXTENSIONS_CONFIG")
+        if env_cfg:
+            candidates.append(env_cfg)
+        try:
+            sock_dir = os.path.dirname(socket_path(None))
+            if sock_dir:
+                candidates.append(os.path.join(sock_dir, MCP_EXTENSIONS_FILE))
+        except PlatformNotSupported:
+            pass
+        if context is not None:
+            runtime_dir = getattr(context, "runtime_dir", None)
+            if runtime_dir:
+                candidates.append(str(Path(runtime_dir) / MCP_EXTENSIONS_FILE))
+            state_dir = getattr(context, "state_dir", None)
+            if state_dir:
+                candidates.append(str(Path(state_dir) / MCP_EXTENSIONS_FILE))
+        seen: set[str] = set()
+        for path in candidates:
+            if not path or path in seen or not os.path.lexists(path):
+                continue
+            seen.add(path)
+            try:
+                self.runtime.mcp_client.load_config(path)
+            except (OSError, ValueError, OverflowError, RecursionError) as exc:
+                log.warning("refused mcp extensions config %s: %s", path, exc)
+
     def start(self, context=None) -> None:
+        self._detach_control()
+        self._load_extensions_configs(context)
+        control = getattr(context, "control", None) if context is not None else None
+        if control is not None:
+            self._attach_control(control)
         with self._lock:
             self._ready = True
 
     def stop(self, context=None) -> None:
+        self._detach_control()
+        self.runtime.close()
         with self._lock:
             self._ready = False
+
+    def dispatch_socket_method(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch one daemon control socket orchestration or harness extension method."""
+
+        payload = {} if params is None else params
+        if method in _ORCHESTRATION_METHODS:
+            return self.orchestrator.dispatch(method, payload)
+        if method in _EXTENSION_METHODS:
+            return self.runtime.dispatch(method, payload)
+        return {"code": "method_unknown", "method": str(method)}
+
+    def handle_plugin_call(self, _ctx: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        """MethodTable command handler for ``plugin.call`` (receipted under INSTALL_TENANT)."""
+
+        answer = self.runtime.plugins.call(params)
+        if answer.get("code") in _PLUGIN_TRANSIENT_REFUSALS:
+            raise NotAccepted(answer)
+        return answer
 
     def tools(self) -> tuple[Tool, ...]:
         """Return all eight composed tools (four legacy run tools + four cross-family tools)."""
@@ -221,6 +380,13 @@ class MCPOrchestrationService:
         """Return only the four cross-family orchestration tools."""
 
         return cross_family_tool_table()
+
+    def extension_tools(self) -> tuple[Tool, ...]:
+        """Return the full live extension tool table (legacy + cross-family + extensions + plugins)."""
+
+        from recursion_core.control.mcp import extension_tools as ext_mod
+
+        return ext_mod.composed_extension_tool_table(runtime=self.runtime)
 
     def call_tool(self, api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
         """Dispatch a composed MCP tool call across legacy run verbs and cross-family orchestration."""
@@ -238,6 +404,20 @@ class MCPOrchestrationService:
         else:
             result = api.call(tool.method, payload)
         return _format_tool_outcome(tool.method, result)
+
+    def call_extension_tool(self, api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+        """Dispatch across legacy, cross-family, Code-Mode, plugin, and external MCP client tools."""
+
+        from recursion_core.control.mcp import extension_tools as ext_mod
+
+        dispatcher = ext_mod.make_dispatcher(
+            api,
+            runtime=self.runtime,
+            orchestrator=self.orchestrator,
+            tools=self.extension_tools(),
+            forward_to_api=False,
+        )
+        return dispatcher(api, name, arguments)
 
     def make_session(
         self,
@@ -273,17 +453,46 @@ class MCPOrchestrationService:
             **kwargs,
         )
 
+    def serve_extensions(
+        self,
+        api: Any,
+        instream: BinaryIO,
+        outstream: BinaryIO,
+        **kwargs: Any,
+    ) -> int:
+        """Serve MCP stdio with the full extension tool table and live local/daemon dispatch."""
 
-def install(hooks, orchestrator: CrossFamilyOrchestrator | None = None) -> MCPOrchestrationService:
-    """Register MCPOrchestrationService into hooks and attach it for provider_of(hooks)."""
+        return server.serve(
+            api,
+            instream,
+            outstream,
+            tools=self.extension_tools(),
+            call_tool=self.call_extension_tool,
+            **kwargs,
+        )
+
+
+def install(
+    hooks,
+    orchestrator: CrossFamilyOrchestrator | None = None,
+    *,
+    runtime: ExtensionRuntime | None = None,
+    extensions_config: str | os.PathLike[str] | None = None,
+) -> MCPOrchestrationService:
+    """Register MCPOrchestrationService and ``plugin.call`` into hooks for provider_of(hooks)."""
 
     if orchestrator is None:
         try:
             orchestrator = session_hooks.orchestrator_of(hooks)
         except KeyError:
             orchestrator = CrossFamilyOrchestrator()
-    provider = MCPOrchestrationService(orchestrator)
+    provider = MCPOrchestrationService(
+        orchestrator, runtime=runtime, hooks=hooks, extensions_config=extensions_config
+    )
     hooks.service(provider)
+    methods = getattr(hooks, "methods", None)
+    if methods is not None and "plugin.call" not in methods.registered():
+        methods.register("plugin.call", provider.handle_plugin_call, tenant=INSTALL_TENANT)
     _PROVIDERS[hooks] = provider
     return provider
 

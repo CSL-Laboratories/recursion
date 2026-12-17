@@ -316,6 +316,95 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         finally:
             control.observe_run = orig_observe
 
+    def test_merge_run_state_terminal_never_reverts_to_unknown(self) -> None:
+        from recursion_core.sessions._daemon_bridge import _merge_run_state
+        self.assertEqual(_merge_run_state("ended", "unknown"), "ended")
+        self.assertEqual(_merge_run_state("stopped", "unknown"), "stopped")
+        self.assertEqual(_merge_run_state("ended", "running"), "ended")
+        self.assertEqual(_merge_run_state("ended", "stopped"), "stopped")
+
+    def test_session_turn_on_ended_session_with_concurrent_status_preserves_revision(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "initial"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="terminated", detail="exit 0")
+        ended = control.call("session.status", {"session_id": root_id})
+        self.assertEqual(ended["session"]["status"], "ended")
+        ended_rev = ended["session"]["revision"]
+
+        # Intercept record_turn so concurrent session.status & session.list run right after
+        # start_turn_run launches the new daemon run and BEFORE store.record_turn commits it.
+        orig_record = orch.store.record_turn
+        interleaved_checked = []
+
+        def interleaved_record(*args, **kwargs):
+            st = control.call("session.status", {"session_id": root_id})
+            lst = control.call("session.list", {})
+            interleaved_checked.append((st["session"]["status"], st["session"]["revision"], lst["code"]))
+            return orig_record(*args, **kwargs)
+
+        orch.store.record_turn = interleaved_record
+        try:
+            ans = orch.session_turn({
+                "session_id": root_id,
+                "prompt": "follow-up on ended session",
+                "expected_revision": ended_rev,
+            })
+        finally:
+            orch.store.record_turn = orig_record
+
+        self.assertEqual(len(interleaved_checked), 1)
+        self.assertEqual(interleaved_checked[0], ("ended", ended_rev, "ok"))
+        self.assertEqual(ans["code"], "ok", ans)
+        self.assertEqual(ans["session"]["status"], "active")
+        self.assertEqual(ans["session"]["revision"], ended_rev + 1)
+        self.assertTrue(ans["run_id"])
+
+    def test_session_turn_aborts_specific_launched_run_on_stale_revision_conflict(self) -> None:
+        tmpdir, _state_dir, hooks, control, registry, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="running")
+        base = control.call("session.status", {"session_id": root_id})
+        base_rev = base["session"]["revision"]
+
+        # Simulate a concurrent revision bump between preview_turn and record_turn while session stays active.
+        orig_record = orch.store.record_turn
+        bumped = False
+        launched_rids: list[str] = []
+
+        def bump_then_record(sid, prompt, **kwargs):
+            nonlocal bumped
+            if not bumped:
+                bumped = True
+                if kwargs.get("run_id"):
+                    launched_rids.append(kwargs["run_id"])
+                orch.store.mark_session_status(sid, "active")
+            return orig_record(sid, prompt, **kwargs)
+
+        orch.store.record_turn = bump_then_record
+        try:
+            ans = orch.session_turn({
+                "session_id": root_id,
+                "prompt": "conflicting turn",
+                "expected_revision": base_rev,
+            })
+        finally:
+            orch.store.record_turn = orig_record
+
+        self.assertEqual((ans["code"], ans["detail"]), ("conflict", "stale_revision"))
+        self.assertEqual(len(launched_rids), 1)
+        aborted_rid = launched_rids[0]
+        # The launched daemon run must be stopped, while the active root run and session stay active.
+        self.assertEqual(registry.get(aborted_rid)["state"], "stopped")
+        self.assertEqual(registry.get(root_id)["state"], "running")
+        after = control.call("session.status", {"session_id": root_id})
+        self.assertEqual(after["session"]["status"], "active")
+
 
 if __name__ == "__main__":
     unittest.main()

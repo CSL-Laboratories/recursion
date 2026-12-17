@@ -8,6 +8,7 @@ Hermes), bounded cross-thread messaging, and truthful cascading Stop.
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
@@ -76,8 +77,13 @@ class CrossFamilyOrchestrator:
         self._session_stopper = session_stopper
         self._refresh_hook = refresh_hook
         self._route_policy = route_policy
-        self._clock = clock
-        self._monotonic = monotonic
+        self._clock, self._monotonic = clock, monotonic
+        self._turn_locks_guard = threading.Lock()
+        self._turn_locks: dict[str, threading.Lock] = {}
+
+    def _turn_lock(self, sid: str) -> threading.Lock:
+        with self._turn_locks_guard:
+            return self._turn_locks.setdefault(sid, threading.Lock())
 
     def set_starter(self, starter: Starter | None) -> None:
         self._starter = starter
@@ -182,54 +188,64 @@ class CrossFamilyOrchestrator:
                 raise SessionError("request_invalid", "metadata")
             self.refresh(session_id if type(session_id) is str else None)
             meta = dict(metadata) if metadata is not None else {}
-            run_id: str | None = None
-            ses_preview: SessionRecord | None = None
-            if self._turn_starter is not None:
-                ses_preview = self.store.preview_turn(session_id, prompt, expected_revision=expected_revision)
-                client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
+            if type(session_id) is not str or not session_id:
+                rec, turn = self.store.record_turn(session_id, prompt, expected_revision=expected_revision, metadata=meta or None)
+                return {"code": "ok", "session": rec.to_dict(), "turn": turn}
+            with self._turn_lock(session_id):
+                run_id: str | None = None
+                ses_preview: SessionRecord | None = None
+                commit_fn: Callable[[], None] | None = None
+                abort_fn: Callable[[], None] | None = None
+                if self._turn_starter is not None:
+                    ses_preview = self.store.preview_turn(session_id, prompt, expected_revision=expected_revision)
+                    client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
+                    try:
+                        launched = self._turn_starter({
+                            "session_id": ses_preview.session_id, "thread_id": ses_preview.thread_id,
+                            "tenant": ses_preview.tenant, "engine": ses_preview.engine, "family": ses_preview.family,
+                            "prompt": prompt, "client_key": client_key if type(client_key) is str and client_key else None,
+                        })
+                    except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
+                        return {"code": "start_failed", "detail": type(exc).__name__}
+                    if not isinstance(launched, Mapping) or launched.get("code") != "ok":
+                        d = launched.get("detail") if isinstance(launched, Mapping) else None
+                        return {"code": "start_failed", "detail": d if type(d) is str and d else "turn_start_failed"}
+                    rid = launched.get("run_id")
+                    if type(rid) is str and rid:
+                        run_id = rid
+                        meta["run_id"] = rid
+                    commit_fn = launched.get("commit") if callable(launched.get("commit")) else None
+                    abort_fn = launched.get("abort") if callable(launched.get("abort")) else None
                 try:
-                    launched = self._turn_starter(
-                        {
-                            "session_id": ses_preview.session_id,
-                            "thread_id": ses_preview.thread_id,
-                            "tenant": ses_preview.tenant,
-                            "engine": ses_preview.engine,
-                            "family": ses_preview.family,
-                            "prompt": prompt,
-                            "client_key": client_key if type(client_key) is str and client_key else None,
-                        }
+                    rec, turn = self.store.record_turn(
+                        session_id, prompt, expected_revision=expected_revision, metadata=meta or None, run_id=run_id,
                     )
-                except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
-                    return {"code": "start_failed", "detail": type(exc).__name__}
-                if not isinstance(launched, Mapping) or launched.get("code") != "ok":
-                    detail = (
-                        launched.get("detail")
-                        if isinstance(launched, Mapping) and type(launched.get("detail")) is str and launched.get("detail")
-                        else "turn_start_failed"
-                    )
-                    return {"code": "start_failed", "detail": detail}
-                rid = launched.get("run_id")
-                if type(rid) is str and rid:
-                    run_id = rid
-                    meta["run_id"] = rid
-            try:
-                rec, turn = self.store.record_turn(
-                    session_id, prompt, expected_revision=expected_revision, metadata=meta or None, run_id=run_id,
-                )
-            except SessionError:
-                if run_id is not None and ses_preview is not None and self._session_stopper is not None:
-                    if self.store.is_thread_stopped(ses_preview.thread_id):
-                        try:
-                            self._session_stopper(ses_preview)
-                        except Exception:  # noqa: BLE001 - best-effort cleanup of late turn run
-                            pass
-                raise
+                except SessionError:
+                    self._cleanup_rejected_turn(abort_fn, run_id, ses_preview)
+                    raise
+                if commit_fn is not None:
+                    try:
+                        commit_fn()
+                    except Exception:  # noqa: BLE001 - post-commit hook stays non-throwing
+                        pass
             answer: dict[str, Any] = {"code": "ok", "session": rec.to_dict(), "turn": turn}
             if run_id is not None:
                 answer["run_id"] = run_id
             return answer
         except SessionError as err:
             return err.answer()
+
+    def _cleanup_rejected_turn(
+        self, abort_fn: Callable[[], None] | None, run_id: str | None, ses_preview: SessionRecord | None,
+    ) -> None:
+        try:
+            if abort_fn is not None:
+                abort_fn()
+            elif run_id is not None and ses_preview is not None and self._session_stopper is not None:
+                if self.store.is_thread_stopped(ses_preview.thread_id):
+                    self._session_stopper(ses_preview)
+        except Exception:  # noqa: BLE001 - best-effort cleanup of rejected turn run
+            pass
 
     def session_status(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
         try:

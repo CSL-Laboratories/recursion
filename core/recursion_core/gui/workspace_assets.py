@@ -136,26 +136,31 @@ function mergeSubagents(existing, fromLineage) {
   }
   return out;
 }
-function turnKey(x) {
-  return x && x.turn_id ? "t:" + x.turn_id : (x && x.run_id ? "r:" + x.run_id : null);
-}
 function mergeTurns(prevTurns, nextTurns) {
-  const byKey = new Map();
+  const byId = new Map(), byRun = new Map(), used = new Set();
   for (const p of prevTurns || []) {
-    const k = turnKey(p);
-    if (k) byKey.set(k, p.subagents || []);
+    if (p.turn_id) byId.set(p.turn_id, p);
+    if (p.run_id) byRun.set(p.run_id, p);
   }
-  return (nextTurns || []).map((x, i) => {
-    const k = turnKey(x);
-    const prevSubs = (k && byKey.get(k)) || (!k && ((prevTurns || [])[i] || {}).subagents) || [];
-    return { ...x, subagents: mergeSubagents(prevSubs, x.subagents) };
+  const out = (nextTurns || []).map((x, i) => {
+    const prev = (x.turn_id && byId.get(x.turn_id)) || (x.run_id && byRun.get(x.run_id)) ||
+      (!x.turn_id && !x.run_id ? (prevTurns || [])[i] : null);
+    if (prev) used.add(prev);
+    if (!prev) return { ...x, subagents: mergeSubagents([], x.subagents) };
+    return { ...prev, ...x, turn_id: x.turn_id || prev.turn_id || null, run_id: x.run_id || prev.run_id || null,
+      prompt: x.prompt || prev.prompt || "", engine: x.engine || prev.engine || "",
+      context: Math.max(x.context || 0, prev.context || 0), subagents: mergeSubagents(prev.subagents, x.subagents) };
   });
+  for (const p of prevTurns || []) if (!used.has(p) && (p.turn_id || p.run_id)) out.push({ ...p, subagents: mergeSubagents(p.subagents, lineageChildren(p.run_id)) });
+  return out;
 }
 function findTurn(turns, turnId, runId) {
   if (!turns || !turns.length) return null;
-  return (turnId && turns.find((x) => x.turn_id === turnId)) ||
-         (runId && turns.find((x) => x.run_id === runId)) ||
-         turns[turns.length - 1];
+  const byId = turnId && turns.find((x) => x.turn_id === turnId);
+  if (byId) return byId;
+  const byRun = runId && turns.find((x) => x.run_id === runId);
+  if (byRun) return byRun;
+  return (turnId || runId) ? null : turns[turns.length - 1];
 }
 function threadFromSession(s) {
   const turns = (s.turns || []).map((t) => ({ turn_id: t.turn_id || null, prompt: t.prompt || t.text || "", run_id: t.run_id || null,
@@ -375,6 +380,11 @@ async function send(ev) {
   let thread = S.current ? S.threads.get(S.current) : null;
   let startThreadId = thread ? thread.id : null;
   let pending = null;
+  let releaseQueue = null;
+  let queuedResolvedId = null;
+  const finishQueue = (id) => {
+    if (releaseQueue) { const fn = releaseQueue; releaseQueue = null; fn(id); }
+  };
   const wantSub = $("subagent-toggle").checked;
   const subEngine = $("subagent-picker").value;
   const t0 = performance.now();
@@ -385,80 +395,99 @@ async function send(ev) {
   scrollDown();
   status("Sending");
   const params = { prompt, engine, client_key: key() };
-  let r;
-  if (!thread) {
-    const pid = "pending-" + (++S.pendingSeq);
-    let finishStart;
-    const starting = new Promise((res) => { finishStart = res; });
-    pending = { id: pid, title: prompt.slice(0, 80), engine, mode: S.mode || "bridged", revision: null,
-                state: "live", turns: [{ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 }],
-                pending: true, starting, finishStart };
-    S.threads.set(pid, pending);
-    S.current = pid;
-    startThreadId = pid;
-    renderRail();
-    r = await dispatch("session.start", params);
-  } else if (thread.pending) {
-    thread.turns.push({ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 });
-    renderRail();
-    const resolvedId = await thread.starting;
-    if (!resolvedId) {
-      if (view.content.isConnected) {
-        status("");
+  let r, d, stillViewing, session, runId, t, turnId, turn, reopened;
+  try {
+    if (!thread) {
+      const pid = "pending-" + (++S.pendingSeq);
+      let finishStart;
+      const starting = new Promise((res) => { finishStart = res; });
+      pending = { id: pid, title: prompt.slice(0, 80), engine, mode: S.mode || "bridged", revision: null,
+                  state: "live", turns: [{ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 }],
+                  pending: true, starting, queue: starting, finishStart };
+      S.threads.set(pid, pending);
+      S.current = pid;
+      startThreadId = pid;
+      renderRail();
+      r = await dispatch("session.start", params);
+    } else if (thread.pending || thread.mode === "live") {
+      const prevWait = thread.queue || Promise.resolve(thread.id);
+      const myDone = new Promise((res) => { releaseQueue = res; });
+      thread.queue = myDone;
+      if (thread.pending) {
+        thread.turns.push({ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 });
+        renderRail();
+      }
+      const resolvedId = await prevWait;
+      if (!resolvedId) {
+        finishQueue(null);
+        if (view.content.isConnected) {
+          status("");
+          view.content.replaceChildren();
+          note(view.content, "Not sent: the initial message did not start a session.", "err");
+        }
+        renderRail();
+        syncComposer();
+        return;
+      }
+      queuedResolvedId = resolvedId;
+      thread = S.threads.get(resolvedId) || thread;
+      startThreadId = resolvedId;
+      r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
+    } else {
+      r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
+    }
+    d = r.data || {};
+    stillViewing = S.current === startThreadId && view.content.isConnected;
+    if (stillViewing) status("");
+    if (!r.ok) {
+      if (pending) {
+        S.threads.delete(pending.id);
+        if (S.current === pending.id) S.current = null;
+        pending.finishStart(null);
+      }
+      finishQueue(queuedResolvedId);
+      if (stillViewing) {
         view.content.replaceChildren();
-        note(view.content, "Not sent: the initial message did not start a session.", "err");
+        note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
       }
       renderRail();
       syncComposer();
       return;
     }
-    thread = S.threads.get(resolvedId) || thread;
-    startThreadId = resolvedId;
-    r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
-  } else {
-    r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
-  }
-  const d = r.data || {};
-  const stillViewing = S.current === startThreadId && view.content.isConnected;
-  if (stillViewing) status("");
-  if (!r.ok) {
-    if (pending) {
+    session = d.session || (d.answer && d.answer.session);
+    runId = d.run_id || null;
+    t = thread;
+    if (session && session.session_id) {
+      const wasOnPending = !!(pending && S.current === pending.id);
+      if (pending) S.threads.delete(pending.id);
+      const fresh = threadFromSession({ ...session, mode: d.mode || session.mode });
+      t = S.threads.get(fresh.id) || fresh;
+      if (fresh.revision && (!t.revision || fresh.revision > t.revision)) t.revision = fresh.revision;
+      t.mode = fresh.mode || t.mode;
+      if (!S.threads.has(t.id)) S.threads.set(t.id, t);
+      if (pending && pending.queue) t.queue = pending.queue;
+      if (d.mode === "bridged" || fresh.turns.length) t.turns = mergeTurns(t.turns, fresh.turns);
+      if (stillViewing || wasOnPending) S.current = t.id;
+      if (pending) pending.finishStart(t.id);
+    } else if (pending) {
       S.threads.delete(pending.id);
       if (S.current === pending.id) S.current = null;
       pending.finishStart(null);
     }
-    if (stillViewing) {
-      view.content.replaceChildren();
-      note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
-    }
-    renderRail();
-    syncComposer();
-    return;
+    finishQueue(t ? t.id : queuedResolvedId);
+  } finally {
+    finishQueue(queuedResolvedId);
   }
-  const session = d.session || (d.answer && d.answer.session);
-  const runId = d.run_id || null;
-  let t = thread;
-  if (session && session.session_id) {
-    if (pending) S.threads.delete(pending.id);
-    const fresh = threadFromSession({ ...session, mode: d.mode || session.mode });
-    t = S.threads.get(fresh.id) || fresh;
-    t.revision = fresh.revision || t.revision;
-    if (!S.threads.has(t.id)) S.threads.set(t.id, t);
-    if (d.mode === "bridged") t.turns = mergeTurns(t.turns, fresh.turns);
-    if (stillViewing || (pending && S.current === pending.id)) S.current = t.id;
-    if (pending) pending.finishStart(t.id);
-  } else if (pending) {
-    S.threads.delete(pending.id);
-    if (S.current === pending.id) S.current = null;
-    pending.finishStart(null);
-  }
-  const turnId = (d.turn && d.turn.turn_id) || null;
-  const turn = t ? findTurn(t.turns, turnId, runId) : null;
+  turnId = (d.turn && d.turn.turn_id) || null;
+  turn = t ? findTurn(t.turns, turnId, runId) : null;
+  reopened = !stillViewing && !!t && S.current === t.id;
   if (!runId) {
     if (stillViewing) {
       view.content.replaceChildren();
       const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
       note(view.content, d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused"), d.code === "ok" ? "" : "err");
+    } else if (reopened) {
+      openThread(t.id);
     }
     renderRail();
     syncComposer();
@@ -471,16 +500,19 @@ async function send(ev) {
     track(runId, view, t0, true);
   } else {
     track(runId, null, t0, false);
+    if (reopened) openThread(t.id);
   }
   if (wantSub) {
     const s = await dispatch("subagent.spawn", { prompt, engine: subEngine, parent_run_id: runId,
       session_id: t ? t.id : null, client_key: key() });
     const sd = s.data || {};
     const sub = { run_id: sd.run_id || null, engine: subEngine, code: sd.code, detail: sd.detail || (sd.answer && sd.answer.detail) };
-    const targetTurn = (t && findTurn(t.turns, turnId, runId)) || turn;
+    const cur = (t && S.threads.get(t.id)) || t;
+    const targetTurn = cur ? findTurn(cur.turns, turnId, runId) : null;
     if (targetTurn) targetTurn.subagents = mergeSubagents(targetTurn.subagents, [sub]);
-    if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId, session_id: t ? t.id : null });
-    if (view.content.isConnected && S.current === (t ? t.id : startThreadId)) spawnView(view, sub, t0);
+    if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId, session_id: cur ? cur.id : null });
+    if (view.content.isConnected && S.current === (cur ? cur.id : startThreadId)) spawnView(view, sub, t0);
+    else if (cur && S.current === cur.id) { if (sub.run_id) track(sub.run_id, null, t0, false); openThread(cur.id); }
     else if (sub.run_id) track(sub.run_id, null, t0, false);
   }
   renderRail();
@@ -542,10 +574,14 @@ async function bootstrap(first) {
     const t = threadFromSession(s);
     const had = S.threads.get(t.id);
     if (had) {
-      t.turns = mergeTurns(had.turns, t.turns);
+      had.turns = mergeTurns(had.turns, t.turns);
       had.turns.forEach((x) => { x.subagents = mergeSubagents(x.subagents, lineageChildren(x.run_id)); });
+      if (t.revision && (!had.revision || t.revision > had.revision)) had.revision = t.revision;
+      had.state = t.state || had.state;
+      had.mode = t.mode || had.mode;
+    } else {
+      S.threads.set(t.id, t);
     }
-    S.threads.set(t.id, had && had.turns.length > t.turns.length ? had : t);
   }
   renderRail();
 }

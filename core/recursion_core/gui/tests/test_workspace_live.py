@@ -489,17 +489,18 @@ class Dispatch(Live):
         # Verify Stop confirmation binds threadId + runs and send() preserves navigation if user switches threads
         self.assertIn("function sameArmed(ids)", APP_JS)
         self.assertIn("S.stopArmed = { timer, threadId, runs };", APP_JS)
-        self.assertIn("const stillViewing = S.current === startThreadId && view.content.isConnected;", APP_JS)
+        self.assertIn("stillViewing = S.current === startThreadId && view.content.isConnected;", APP_JS)
         self.assertIn("if (slot.view && slot.view.content.isConnected)", APP_JS)
         self.assertIn('querySelectorAll("details.tool[open]")', APP_JS)
         self.assertIn('"data-tool-key"', APP_JS)
-        self.assertIn("if (stillViewing || (pending && S.current === pending.id)) S.current = t.id;", APP_JS)
-        # Verify pending new-thread reservation and exact turn_id/run_id lookup for overlapping sends
+        self.assertIn("if (stillViewing || wasOnPending) S.current = t.id;", APP_JS)
+        # Verify pending new-thread queue, reopened view reconciliation, and key-preserving turn merges
         self.assertIn("pendingSeq: 0", APP_JS)
-        self.assertIn("await thread.starting", APP_JS)
+        self.assertIn("const prevWait = thread.queue || Promise.resolve(thread.id);", APP_JS)
         self.assertIn("function findTurn(turns, turnId, runId)", APP_JS)
         self.assertIn("function mergeTurns(prevTurns, nextTurns)", APP_JS)
-        self.assertIn("findTurn(t.turns, turnId, runId)", APP_JS)
+        self.assertIn("if (reopened) openThread(t.id);", APP_JS)
+        self.assertIn("const cur = (t && S.threads.get(t.id)) || t;", APP_JS)
 
     def test_codex_app_server_notifications_stream_text_tools_and_usage(self):
         from recursion_core.gui.workspace_stream import read_stream

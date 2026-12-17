@@ -580,6 +580,45 @@ class FlightRecorderP1CureTests(unittest.TestCase):
                 self.assertEqual(rep_cold.replayed_original_verdict.verdict, "FAIL")
             self.assertEqual(turnlog.open_handles(), 0)
 
+    def test_r20_iterator_and_generator_actions_preserved_across_replay_and_fixture(self) -> None:
+        mount = Mount(snapshot_from_files({"/a": b"old\n"}))
+        ambient = AmbientBoundary.create(permissions=("vfs.read", "vfs.write"))
+        rubric = SplitRubric((
+            RubricCheck("a_new", "file_contains", path="/a", expected="new"),
+            RubricCheck("ok", "all_tool_exits_ok"),
+        ))
+        with CausalFlightRecorder() as rec:
+            s = rec.start_session("r20-iter", mount, mount.fork(mount.main), ambient_boundary=ambient)
+            s.read_file("/a")
+            bundle, _rc = s.finish(failed=True, hard_task=True)
+        write_actions = [TrajectoryAction("vfs.write", "/a", {"content_utf8": "new\n"})]
+
+        # 1) execute_trajectory: list vs single-use iterator yield identical PASS and post_state_hash.
+        b_list = execute_trajectory(mount, mount.fork(mount.main), write_actions, run_id="r20-l", ambient_boundary=ambient)
+        b_iter = execute_trajectory(mount, mount.fork(mount.main), iter(write_actions), run_id="r20-i", ambient_boundary=ambient)
+        self.assertEqual(rubric.grade(b_list).verdict, "PASS")
+        self.assertEqual(rubric.grade(b_iter).verdict, "PASS")
+        self.assertEqual(b_iter.boundary.post_state_hash, b_list.boundary.post_state_hash)
+        self.assertEqual(len(b_iter.steps), 1)
+
+        # 2) replay_and_grade(corrected_actions=...): list vs iterator/generator yield identical PASS and 0.0 drift.
+        rep_list = replay_and_grade(bundle, rubric, corrected_actions=write_actions)
+        rep_iter = replay_and_grade(bundle, rubric, corrected_actions=iter(write_actions))
+        rep_gen = replay_and_grade(bundle, rubric, corrected_actions=(a for a in write_actions))
+        for rep in (rep_list, rep_iter, rep_gen):
+            self.assertEqual(rep.replay_drift, 0.0)
+            self.assertEqual(rep.corrected_verdict.verdict, "PASS")
+            self.assertEqual(rep.corrected_post_state_hash, rep_list.corrected_post_state_hash)
+
+        # 3) CounterfactualRLFixture.evaluate: list vs iterator produce identical PASS and post hash.
+        rlf = compile_counterfactual_rl_fixture(bundle, rubric)
+        fb_list, fv_list = rlf.evaluate(write_actions, run_id="r20-fl", use_flipped=False)
+        fb_iter, fv_iter = rlf.evaluate(iter(write_actions), run_id="r20-fi", use_flipped=False)
+        self.assertEqual(fv_list.verdict, "PASS")
+        self.assertEqual(fv_iter.verdict, "PASS")
+        self.assertEqual(fb_iter.boundary.post_state_hash, fb_list.boundary.post_state_hash)
+        self.assertEqual(turnlog.open_handles(), 0)
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

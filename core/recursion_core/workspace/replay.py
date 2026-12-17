@@ -220,20 +220,24 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
                        partial_workspace: bool = False,
                        source_provenance: EvidenceProvenance | None = None) -> FlightBundle:
     """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
+    action_seq = tuple(actions)
     owns_recorder = recorder is None
-    prov_b = source_provenance.approx_bytes() if source_provenance is not None else 0
-    replay_ram = max(DEFAULT_MAX_RAM_BYTES, prov_b * 2 + sum(len(a.output.encode("utf-8")) for a in actions) * 2 + DEFAULT_MAX_RAM_BYTES)
-    active_recorder = recorder if recorder is not None else CausalFlightRecorder(
-        max_ram_bytes=replay_ram,
-        policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0),
-    )
+    if owns_recorder:
+        prov_b = source_provenance.approx_bytes() if source_provenance is not None else 0
+        act_b = sum(len(a.output.encode("utf-8")) + sum(len(v) for v in (a.args or {}).values() if isinstance(v, str)) for a in action_seq)
+        active_recorder = CausalFlightRecorder(
+            max_ram_bytes=max(DEFAULT_MAX_RAM_BYTES, prov_b * 2 + act_b * 2 + DEFAULT_MAX_RAM_BYTES),
+            policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0),
+        )
+    else:
+        active_recorder = recorder
     partial_dirs = dict(source_provenance.known_dirs) if (partial_workspace and source_provenance is not None) else None
     try:
         session = active_recorder.start_session(
             run_id, mount, branch, ambient_boundary=ambient_boundary, partial_dir_listings=partial_dirs,
             partial_workspace=partial_workspace, evidence_provenance=(source_provenance if partial_workspace else None),
         )
-        for act in actions:
+        for act in action_seq:
             args = dict(act.args or {})
             if act.tool in _VFS_TOOLS:
                 _dispatch_vfs_action(session, act, args, partial_workspace=partial_workspace)

@@ -8,6 +8,7 @@ cascading Stops back through DaemonControl's real run.start and run.stop paths.
 
 from __future__ import annotations
 
+import copy
 import logging
 import secrets
 import threading
@@ -46,6 +47,12 @@ def _raw_run_state(run: Mapping[str, Any]) -> str:
     return "running"
 
 
+def _merge_run_state(prev: str | None, candidate: str) -> str:
+    if prev in _TERMINAL_DAEMON_STATES and candidate in _ACTIVE_DAEMON_STATES:
+        return prev
+    return candidate
+
+
 def _subagent_outcome_for_run(run: Mapping[str, Any]) -> tuple[str | None, Any, str | None]:
     state = run.get("state")
     if state == "stopped":
@@ -56,10 +63,18 @@ def _subagent_outcome_for_run(run: Mapping[str, Any]) -> tuple[str | None, Any, 
     obs_state = observed.get("state") if isinstance(observed, Mapping) else None
     if state == "ended" or obs_state == "terminated":
         result = run.get("result")
-        if isinstance(result, Mapping) and result.get("status") == "error":
-            code = result.get("code")
-            detail = code if type(code) is str and code else "error"
-            return "failed", dict(result), f"engine_error:{detail}"
+        output = run.get("output")
+        if isinstance(result, Mapping):
+            payload = dict(result)
+            if output is not None and "output" not in payload:
+                payload["output"] = copy.deepcopy(output)
+            if result.get("status") == "error":
+                code = result.get("code")
+                detail = code if type(code) is str and code else "error"
+                return "failed", payload, f"engine_error:{detail}"
+            return "completed", payload, None
+        if output is not None:
+            return "completed", {"output": copy.deepcopy(output)}, None
         return "completed", result, None
     if obs_state == "lost_reboot":
         return "failed", run.get("result"), "daemon_state:lost_reboot"
@@ -245,15 +260,52 @@ class DaemonSessionsBridge:
             return {"code": "stopped"}
         return self._call_run_stop(sub.child_run_id)
 
+    def _observe_record(self, record: Mapping[str, Any], *, full: bool = True) -> dict[str, Any]:
+        if self._control is not None:
+            observer = getattr(self._control, "observe_run", None)
+            if callable(observer):
+                try:
+                    enriched = observer(record, full=full)
+                except Exception:  # noqa: BLE001 - observation errors never break reads
+                    enriched = None
+                if isinstance(enriched, Mapping):
+                    return dict(enriched)
+            internal = getattr(self._control, "_observe", None)
+            if callable(internal):
+                copy_rec = dict(record)
+                try:
+                    internal(copy_rec, full=full)
+                except Exception:  # noqa: BLE001 - observation errors never break reads
+                    pass
+                return copy_rec
+        return dict(record)
+
+    def _read_observed_run(self, run_id: str, *, full: bool = True) -> dict[str, Any] | None:
+        if self._registry is None:
+            return None
+        rec = self._registry.get(run_id)
+        if not isinstance(rec, Mapping):
+            return None
+        return self._observe_record(rec, full=full)
+
+    def _list_observed_runs(self, *, full: bool = True) -> list[dict[str, Any]]:
+        if self._registry is None:
+            return []
+        records = self._registry.list()
+        if not isinstance(records, list):
+            return []
+        return [self._observe_record(rec, full=full) for rec in records if isinstance(rec, Mapping)]
+
     def _run_is_terminal(self, run_id: str) -> bool:
         if self._registry is not None:
             try:
-                rec = self._registry.get(run_id)
+                rec = self._read_observed_run(run_id, full=False)
             except Exception:  # noqa: BLE001 - fall back to cached state
                 rec = None
             if isinstance(rec, Mapping):
-                st = _raw_run_state(rec)
+                observed_state = _raw_run_state(rec)
                 with self._lock:
+                    st = _merge_run_state(self._run_states.get(run_id), observed_state)
                     self._run_states[run_id] = st
                 return st in _TERMINAL_DAEMON_STATES
         with self._lock:
@@ -298,22 +350,19 @@ class DaemonSessionsBridge:
         if self._registry is None:
             return
         try:
-            records = self._registry.list()
+            records = self._list_observed_runs(full=True)
         except Exception:  # noqa: BLE001 - unreadable registry never blocks startup
             log.debug("sessions bridge could not read initial control registry", exc_info=True)
             return
-        if not isinstance(records, list):
-            return
         for rec in records:
-            if isinstance(rec, Mapping):
-                self.sync_run_record(rec)
+            self.sync_run_record(rec)
 
     def refresh_from_registry(self, hint: str | None = None) -> None:
         if self._registry is None:
             return
         try:
             if type(hint) is str and hint:
-                rec = self._registry.get(hint)
+                rec = self._read_observed_run(hint, full=True)
                 if isinstance(rec, Mapping):
                     self.sync_run_record(rec)
                 with self._lock:
@@ -335,17 +384,15 @@ class DaemonSessionsBridge:
                 for rid in extra_ids:
                     if rid not in seen:
                         seen.add(rid)
-                        found = self._registry.get(rid)
+                        found = self._read_observed_run(rid, full=True)
                         if isinstance(found, Mapping):
                             self.sync_run_record(found)
                 return
-            records = self._registry.list()
+            records = self._list_observed_runs(full=True)
         except Exception:  # noqa: BLE001 - read-only refresh stays non-throwing
             return
-        if isinstance(records, list):
-            for rec in records:
-                if isinstance(rec, Mapping):
-                    self.sync_run_record(rec)
+        for rec in records:
+            self.sync_run_record(rec)
 
     def on_run_event(self, method: str, params: Any, answer: Any) -> None:
         if not isinstance(answer, Mapping):
@@ -355,9 +402,10 @@ class DaemonSessionsBridge:
         if method == "run.stop" and self._is_internal_stop():
             return
         prompt = _bounded_prompt(params.get("prompt")) if method == "run.start" and isinstance(params, Mapping) else None
+        allow_reset = method == "run.start" and answer.get("code") == "started"
         run = answer.get("run")
         if isinstance(run, Mapping):
-            self.sync_run_record(run, initial_prompt=prompt)
+            self.sync_run_record(run, initial_prompt=prompt, allow_reset=allow_reset)
         runs = answer.get("runs")
         if isinstance(runs, list):
             for item in runs:
@@ -389,7 +437,9 @@ class DaemonSessionsBridge:
         if kind in ("session", "session_turn"):
             self._recompute_session_status(target_id)
 
-    def sync_run_record(self, run: Mapping[str, Any], *, initial_prompt: str | None = None) -> None:
+    def sync_run_record(
+        self, run: Mapping[str, Any], *, initial_prompt: str | None = None, allow_reset: bool = False,
+    ) -> None:
         run_id = run.get("run_id")
         if type(run_id) is not str or not run_id:
             return
@@ -397,7 +447,7 @@ class DaemonSessionsBridge:
         ckey = _run_client_key(run)
         raw_state = _raw_run_state(run)
         with self._lock:
-            self._run_states[run_id] = raw_state
+            self._run_states[run_id] = raw_state if allow_reset else _merge_run_state(self._run_states.get(run_id), raw_state)
             entry = self._managed_runs.get(run_id)
             if entry is None and ckey is not None:
                 issued = self._issued_keys.get(ckey)
@@ -449,18 +499,18 @@ class DaemonSessionsBridge:
             cached = dict(self._run_states)
         states: list[str] = []
         for rid in run_ids:
-            st: str | None = None
+            st: str | None = cached.get(rid)
             if self._registry is not None:
                 try:
-                    found = self._registry.get(rid)
+                    found = self._read_observed_run(rid, full=False)
                 except Exception:  # noqa: BLE001 - fall back to cached state
                     found = None
                 if isinstance(found, Mapping):
-                    st = _raw_run_state(found)
+                    merged = _merge_run_state(st, _raw_run_state(found))
                     with self._lock:
-                        self._run_states[rid] = st
-            if st is None:
-                st = cached.get(rid)
+                        merged = _merge_run_state(self._run_states.get(rid), merged)
+                        self._run_states[rid] = merged
+                    st = merged
             if st is not None:
                 states.append(st)
         if not states:
@@ -487,5 +537,17 @@ class DaemonSessionsBridge:
         if sub is None or sub.status in TERMINAL_SUBAGENT_STATUSES:
             return
         terminal, result, error = _subagent_outcome_for_run(run)
-        if terminal is not None:
-            self.orchestrator.store.complete_subagent(subagent_id, status=terminal, result=result, error=error)
+        if terminal is None:
+            return
+        # If this run came from a non-full view (e.g. run.list), enrich with full observed result/output once.
+        rid = run.get("run_id")
+        if run.get("output") is None and type(rid) is str and self._registry is not None:
+            try:
+                full_run = self._read_observed_run(rid, full=True)
+            except Exception:  # noqa: BLE001 - best-effort enrichment
+                full_run = None
+            if isinstance(full_run, Mapping):
+                full_term, full_res, full_err = _subagent_outcome_for_run(full_run)
+                if full_term is not None:
+                    terminal, result, error = full_term, full_res, full_err
+        self.orchestrator.store.complete_subagent(subagent_id, status=terminal, result=result, error=error)

@@ -81,7 +81,8 @@ from . import RUN_ID, TERMINAL
 from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
-from ._run_observers import RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes, _unit_bytes
+from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
+                             _unit_bytes, observe_run_record)
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
                        bound_run, private_dir, require_launcher_platform)
@@ -767,11 +768,9 @@ class DaemonControl:
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
         self._wired_engines = WIRED_ENGINES if wired_engines is None else tuple(wired_engines)
 
-    def add_run_observer(self, observer):
-        self._run_observers.add(observer)
-
-    def remove_run_observer(self, observer):
-        self._run_observers.remove(observer)
+    def add_run_observer(self, observer): self._run_observers.add(observer)
+    def remove_run_observer(self, observer): self._run_observers.remove(observer)
+    def observe_run(self, record, *, full=True): return observe_run_record(self, record, full=full)
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):

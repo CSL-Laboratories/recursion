@@ -6,6 +6,7 @@ import logging
 import os
 import stat
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -42,6 +43,21 @@ class RunObserverRegistry:
                 observer(method, params, answer)
             except Exception:  # noqa: BLE001 - an observer failure never breaks control replies
                 log.exception('run observer failed on %s', method)
+
+
+def observe_run_record(control, record, *, full: bool = True) -> dict | None:
+    """Return a copy of a control run record enriched with DaemonControl's live observation."""
+
+    if not isinstance(record, Mapping):
+        return None
+    copy_rec = dict(record)
+    observe = getattr(control, '_observe', None) if control is not None else None
+    if callable(observe):
+        try:
+            observe(copy_rec, full=full)
+        except Exception:  # noqa: BLE001 - observation errors never break reads
+            log.debug('daemon run observation failed', exc_info=True)
+    return copy_rec
 
 
 def _candidate_homes(environ):

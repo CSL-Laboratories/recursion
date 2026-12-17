@@ -27,6 +27,7 @@ from recursion_core.sessions.store import (
 
 DEFAULT_AWAIT_TIMEOUT_MS = 30_000
 MAX_TIMEOUT_MS = 300_000
+AWAIT_REFRESH_INTERVAL_S = 0.025
 
 Starter = Callable[[dict[str, Any]], Any]
 TurnStarter = Callable[[dict[str, Any]], Mapping[str, Any] | None]
@@ -512,7 +513,24 @@ class CrossFamilyOrchestrator:
             sub_id = strict_text(data.get("subagent_id"), field="subagent_id")
             timeout_ms = _timeout_ms(data.get("timeout_ms"), DEFAULT_AWAIT_TIMEOUT_MS)
             self.refresh(sub_id)
-            rec, timed_out = self.store.await_subagent(sub_id, timeout_ms / 1000.0)
+            timeout_s = timeout_ms / 1000.0
+            if self._refresh_hook is None:
+                rec, timed_out = self.store.await_subagent(sub_id, timeout_s)
+            else:
+                deadline = self._monotonic() + timeout_s
+                timed_out = False
+                while True:
+                    rec = self.store.get_subagent(sub_id)
+                    if rec is None or rec.status in TERMINAL_SUBAGENT_STATUSES:
+                        break
+                    remaining = deadline - self._monotonic()
+                    if remaining <= 0.0:
+                        timed_out = True
+                        break
+                    rec, slice_timed_out = self.store.await_subagent(sub_id, min(remaining, AWAIT_REFRESH_INTERVAL_S))
+                    if rec is None or not slice_timed_out:
+                        break
+                    self.refresh(sub_id)
             if rec is None:
                 return {"code": "subagent_unknown", "subagent_id": sub_id}
             if timed_out:

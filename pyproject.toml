@@ -95,8 +95,6 @@ wheel-exclude = [
     "recursion_core/gui/codemode.py",
     "recursion_core/gui/codemode_bridge.py",
     "recursion_core/gui/codemode_worker.py",
-    "recursion_core/gui/surface_ir.py",
-    "recursion_core/gui/surface_render_plan.py",
     "recursion_core/plugin_host/polyglot_abi.py",
     "recursion_core/plugin_host/ring_lease.py",
     "recursion_core/plugin_security/capability_diff.py",

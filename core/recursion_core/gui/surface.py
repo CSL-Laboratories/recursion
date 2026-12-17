@@ -25,6 +25,11 @@ browser operator (csl512 gap6 record). That plugin's operator screens are plugin
 not part of this module. Binding and remote pairing are the composition root's; nothing
 here opens a socket. Accessibility: landmarks, labels, a skip link, visible
 focus, text status, 24 px minimum targets. No WCAG conformance is claimed.
+
+The Classic-Chatbot workspace (``gui.workspace``: ``/workspace``, its two assets and
+``/api/workspace/*``) is answered by its own sub-application, and only after this same door has
+admitted the request. Its page has a CSP of its own (same-origin script only); every route above
+keeps the policy below.
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from urllib.parse import parse_qs, quote
 from .client import ACTIONS, READS, ControlClient, ControlError
 from .inventory import BARS, SIGN_IN_REJECTED, assess, coverage_gaps, project
 from .panels import PAPER_BOOK, filter_venue_rows, panel_registry
+from .workspace import PATHS as WORKSPACE_PATHS
+from .workspace import Workspace
 
 __all__ = ["Application", "withhold_venue_data"]
 
@@ -177,8 +184,9 @@ def _withheld_note(venue: str) -> str:
 
 class Application:
     def __init__(self, client: ControlClient, door: Callable[[dict], bool], hosts: frozenset,
-                 origins: frozenset, required: dict | None = None, panels=()) -> None:
+                 origins: frozenset, required: dict | None = None, panels=(), workspace=None) -> None:
         self._client = client
+        self._workspace = workspace if workspace is not None else Workspace(client)
         self._required = required
         self._panels = panel_registry(panels)
         self._door = door
@@ -223,6 +231,8 @@ class Application:
         if refusal is not None:
             status = "401 Unauthorized" if refusal == "device_not_authenticated" else "403 Forbidden"
             return self._send(start_response, status, self._page("Refused", "<p>Refused: %s</p>" % escape(refusal)))
+        if path in WORKSPACE_PATHS:
+            return self._workspace.serve(env, method, path, start_response)
         routes = {("GET", "/"): self._home, ("GET", "/read"): self._read, ("GET", "/panel"): self._panel,
                   ("POST", "/action"): self._action, ("POST", "/stop"): self._stop}
         handler = routes.get((method, path))

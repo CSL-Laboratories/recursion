@@ -291,11 +291,11 @@ placed_by = [
 
 [[package]]
 name = "sessions"
-section = "expected"
-what = "Session records and session commands, named by the hooks seam."
-decided_out = true
+section = "core"
+what = "Live sessions, native cross-family subagents, and cross-thread messaging, named by the hooks seam."
 placed_by = [
   { kind = "decision", ref = "the owner, 2026-11-24" },
+  { kind = "decision", ref = "the owner, 2026-12-17" },
 ]
 
 [[package]]

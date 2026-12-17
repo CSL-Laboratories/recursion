@@ -190,6 +190,7 @@ class LegacySession:
 
     def __init__(self, api: Any, write: Callable[[dict], Any], *, reply: Callable[[dict], bool] | None = None,
                  tools: Iterable[Tool] | None = None,
+                 call_tool: Callable[[Any, str, dict | None], dict] | None = None,
                  max_in_flight: int = MAX_IN_FLIGHT, reserved_stop: int = RESERVED_STOP,
                  max_waiting: int = MAX_WAITING, max_waiting_stops: int = MAX_WAITING_STOPS,
                  log: Log | None = None, output_open: Callable[[], bool] = _always_open) -> None:
@@ -200,6 +201,7 @@ class LegacySession:
         self._reply = reply if reply is not None else self._write_now
         self._log = log or _quiet
         self._output_open = output_open
+        self._call_tool = call_tool
         self._tools = {t.name: t for t in (tool_table() if tools is None else tools)}
         self._descriptors = [t.descriptor for t in self._tools.values()]
         self._max_in_flight, self._reserved_stop = max_in_flight, reserved_stop
@@ -435,7 +437,8 @@ class LegacySession:
                     call.state = SENT
             if send:
                 try:
-                    outcome = mcp_tools.call_tool(self._api, call.tool.name, call.arguments)
+                    caller = mcp_tools.call_tool if self._call_tool is None else self._call_tool
+                    outcome = caller(self._api, call.tool.name, call.arguments)
                 except BaseException as exc:  # noqa: BLE001 - an answer is owed; the call's effect is unknown
                     outcome = _unknown_outcome(exc)
                 with self._cond:
@@ -511,6 +514,8 @@ class LegacySession:
 
 
 def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None = None,
+          tools: Iterable[Tool] | None = None,
+          call_tool: Callable[[Any, str, dict | None], dict] | None = None,
           max_in_flight: int = MAX_IN_FLIGHT, reserved_stop: int = RESERVED_STOP,
           max_waiting: int = MAX_WAITING, max_waiting_stops: int = MAX_WAITING_STOPS,
           max_pending_reply_bytes: int = MAX_PENDING_REPLY_BYTES,
@@ -535,7 +540,8 @@ def serve(api: Any, instream: BinaryIO, outstream: BinaryIO, *, log: Log | None 
     failure: list[BaseException] = []
     writer = FrameWriter(outstream)
     replies = ReplyQueue(writer, max_bytes=max_pending_reply_bytes, log=log)
-    session = LegacySession(api, writer.write, reply=replies.offer, log=log, max_in_flight=max_in_flight,
+    session = LegacySession(api, writer.write, reply=replies.offer, tools=tools, call_tool=call_tool,
+                            log=log, max_in_flight=max_in_flight,
                             reserved_stop=reserved_stop, max_waiting=max_waiting,
                             max_waiting_stops=max_waiting_stops, output_open=lambda: not writer.broken)
 

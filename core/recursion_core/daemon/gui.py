@@ -14,7 +14,8 @@ its Stop.
 
 Stop has capacity of its own (ADV2-3): when every request thread is busy answering (a slow
 operator plugin, say), up to ``STOP_RESERVED_THREADS`` more connections are still read, and
-only ``POST /stop`` is answered on them; any other request there gets 503. So busy read
+only a Stop (``POST /stop``, or the workspace's ``POST /api/workspace/stop``) is answered on
+them; any other request there gets 503. So busy read
 threads never refuse a Stop (PRODUCT.md d84cdd26, 3.4 S6: Stop on every surface).
 
 A Stop that had already arrived when its connection was closed to make room is carried out
@@ -33,6 +34,7 @@ from urllib.parse import unquote
 
 from recursion_core.gui import compose
 from recursion_core.gui.client import ControlClient, ControlError
+from recursion_core.gui.workspace import STOP_PATH as WORKSPACE_STOP_PATH
 
 
 def _unavailable(*_):
@@ -60,7 +62,9 @@ def _snapshot(plugin):
 
 
 MAX_REQUEST_THREADS = 16
-STOP_RESERVED_THREADS = 2  # beyond MAX_REQUEST_THREADS, for POST /stop only
+STOP_RESERVED_THREADS = 2  # beyond MAX_REQUEST_THREADS, for a POST to one of STOP_PATHS only
+# The operator page's Stop and the workspace's Stop (gui.workspace): both go to the control API's run Stop.
+STOP_PATHS = frozenset({"/stop", WORKSPACE_STOP_PATH})
 RECV_TIMEOUT_S = 2.0      # one read or write
 HEADER_DEADLINE_S = 5.0   # the request line and every header, from the accept
 BODY_DEADLINE_S = 10.0    # the rest of the request, once the headers are in
@@ -250,7 +254,7 @@ class _Server(ThreadingMixIn, WSGIServer):
         """
         # Match wsgiref's PATH_INFO decoding before deciding whether Stop owns a slot.
         path_info = unquote(path.split("?", 1)[0], encoding="iso-8859-1")
-        stop = (method, path_info) == ("POST", "/stop")
+        stop = method == "POST" and path_info in STOP_PATHS
         with self._gate:
             if request not in self._reading and not stop:
                 return False  # evicted: never dispatch a buffered GET/POST past the thread cap

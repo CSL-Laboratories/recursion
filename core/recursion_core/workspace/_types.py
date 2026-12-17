@@ -35,9 +35,11 @@ __all__ = [
     "canonical_json",
     "emptied_ancestor_dir_listings",
     "failed_vfs_prerequisite_paths",
+    "has_uncaptured_search_scope",
     "is_dir_listed_file",
     "overlay_partial_dir_listing",
     "preview_patch_files",
+    "scanned_search_paths",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -519,6 +521,39 @@ def failed_vfs_prerequisite_paths(
                 reqs.add(anc)
         reqs.update(_case_conflict_peers(t0_view, live_view, cand))
     return tuple(sorted(reqs))
+
+
+def scanned_search_paths(cur_view: View, canon_prefix: str) -> tuple[str, ...]:
+    """Return every path scanned by ``vfs_ops.search(cur_view, ..., prefix=canon_prefix)``."""
+    if canon_prefix != vfs_names.ROOT and cur_view.lookup(canon_prefix) is not None:
+        return (canon_prefix,)
+    return tuple(name for name, _ in cur_view.iter_files(canon_prefix))
+
+
+def has_uncaptured_search_scope(
+    canon_prefix: str,
+    cur_view: View,
+    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
+    write_post: dict[str, str | None],
+) -> bool:
+    """Return True if ``partial_dir_listings`` proves uncaptured entries exist under ``canon_prefix``."""
+    if partial_dir_listings is None:
+        return False
+    if (canon_prefix != vfs_names.ROOT and cur_view.lookup(canon_prefix) is None
+            and write_post.get(canon_prefix, "UNTOUCHED") is not None
+            and is_dir_listed_file(canon_prefix, partial_dir_listings)):
+        return True
+    pfx = "/" if canon_prefix == "/" else f"{canon_prefix}/"
+    for dir_path, entries in partial_dir_listings.items():
+        if dir_path != canon_prefix and not dir_path.startswith(pfx):
+            continue
+        for name, kind in entries:
+            child = f"/{name}" if dir_path == "/" else f"{dir_path}/{name}"
+            if kind == "file" and cur_view.lookup(child) is None and write_post.get(child, "UNTOUCHED") is not None:
+                return True
+            if kind == "dir" and child not in partial_dir_listings and next(cur_view.iter_files(child), None) is None:
+                return True
+    return False
 
 
 def emptied_ancestor_dir_listings(

@@ -28,15 +28,12 @@ from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
 from recursion_core.vfs.overlay import Branch, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace import _types as _wt
 from recursion_core.workspace._persistence import encode_file_payload as _encode_file_payload, export_zdr_bundle, sanitize_turn_id
 from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD,
     AmbientBoundary, BoundarySnapshot, EvidenceProvenance, FlightBundle, PromotionPolicy, PromotionReceipt,
     RamBudgetExceeded, RecorderStats, ToolStep, boundary_maps_ram_bytes, canonical_json as _canonical_json,
-    emptied_ancestor_dir_listings as _emptied_ancestor_dir_listings,
-    failed_vfs_prerequisite_paths as _failed_vfs_prereqs,
-    is_dir_listed_file as _is_dir_listed_file, overlay_partial_dir_listing as _overlay_partial_dir_listing,
-    preview_patch_files as _preview_patch_files,
 )
 
 __all__ = [
@@ -144,7 +141,7 @@ class RecordedSession:
         with self._lock:
             canon = vfs_names.canonical(path)
             if (self._partial_dir_listings is not None and self.branch.view().lookup(canon) is None
-                    and _is_dir_listed_file(canon, self._partial_dir_listings)):
+                    and _wt.is_dir_listed_file(canon, self._partial_dir_listings)):
                 raise VfsError("uncaptured_content", f"{canon} content was not captured in partial boundary")
             data = vfs_ops.cat(self.branch, canon)
             is_bin, encoded = _encode_file_payload(data)
@@ -170,7 +167,7 @@ class RecordedSession:
                 if canon != vfs_names.ROOT and self.branch.view().lookup(canon) is not None:
                     raise VfsError("not_a_directory", f"{canon} is a file")
                 t0_base = self._partial_dir_listings[canon]
-                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
+                entries = _wt.overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
                 if not entries and canon != vfs_names.ROOT:
                     raise VfsError("not_found", f"{canon} is not in this view")
                 add_dl = None if canon in self._dir_listings else {canon: t0_base}
@@ -197,8 +194,13 @@ class RecordedSession:
                      parent_span_id: str | None = None) -> vfs_ops.SearchResult:
         with self._lock:
             canon_prefix = vfs_names.canonical(prefix)
-            result = vfs_ops.search(self.branch, pattern, prefix=canon_prefix)
-            t0_blobs = [(name, self._t0_view.lookup(name)) for name in sorted({m.name for m in result.matches})]
+            cur_view = self.branch.view()
+            if self._partial_workspace and _wt.has_uncaptured_search_scope(canon_prefix, cur_view, self._partial_dir_listings, self._write_post):
+                raise VfsError("uncaptured_search_scope", f"{canon_prefix} contains uncaptured entries")
+            result = vfs_ops.search(cur_view, pattern, prefix=canon_prefix)
+            paths = (_wt.scanned_search_paths(cur_view, canon_prefix) if not self._partial_workspace
+                     else sorted({m.name for m in result.matches}))
+            t0_blobs = [(name, self._t0_view.lookup(name)) for name in paths]
             add_r = {n: (b.sha256 if b is not None else None) for n, b in t0_blobs if n not in self._read_pre}
             out = _canonical_json([{"name": m.name, "line": m.line, "text": m.text} for m in result.matches])
             step = self._build_step(tool="vfs.search", path=canon_prefix, args={"pattern": pattern, "prefix": canon_prefix},
@@ -235,7 +237,7 @@ class RecordedSession:
             probe = self._build_step(tool=step_tool, path=canon, args=step_args, output=probe_out,
                                      span_id=span_id, parent_span_id=parent_span_id, pre_sha=pre_sha, post_sha=post_sha)
             add_wp = None if canon in self._write_pre else {canon: pre_sha}
-            emptied_dirs = (_emptied_ancestor_dir_listings(self._t0_view, self.branch.view(), (canon,), self._dir_listings)
+            emptied_dirs = (_wt.emptied_ancestor_dir_listings(self._t0_view, self.branch.view(), (canon,), self._dir_listings)
                             if raw is None and not self._partial_workspace else None)
             self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=(t0_blob, post_blob),
                                            add_write_pre=add_wp, add_write_post={canon: post_sha},
@@ -267,7 +269,7 @@ class RecordedSession:
                     parent_span_id: str | None = None) -> vfs_ops.PatchResult:
         with self._lock:
             cur_view = self.branch.view()
-            touched, post_preview = _preview_patch_files(cur_view, patch_text)
+            touched, post_preview = _wt.preview_patch_files(cur_view, patch_text)
             t0_blobs = [(t, self._t0_view.lookup(t)) for t in touched]
             primary = touched[0] if len(touched) == 1 else None
             rel_gen = (self.branch.generation + 1) - self.pre_generation
@@ -283,7 +285,7 @@ class RecordedSession:
             all_blobs = tuple(b for _, b in t0_blobs) + tuple(b for _, b in post_preview)
             del_paths = [t for t, b in post_preview if b is None]
             live_paths = [t for t, b in post_preview if b is not None]
-            emptied_dirs = (_emptied_ancestor_dir_listings(self._t0_view, cur_view, del_paths, self._dir_listings, live_paths=live_paths)
+            emptied_dirs = (_wt.emptied_ancestor_dir_listings(self._t0_view, cur_view, del_paths, self._dir_listings, live_paths=live_paths)
                             if del_paths and not self._partial_workspace else None)
             self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,
                                            add_read_pre=add_r or None, add_write_pre=add_wp or None,
@@ -316,8 +318,8 @@ class RecordedSession:
             canon = vfs_names.canonical(path) if path is not None else None
             step = self._build_step(tool=str(tool), path=canon, args=dict(args or {}), output=str(output),
                                     exit_code=int(exit_code), span_id=str(span_id), parent_span_id=parent_span_id)
-            reqs = (_failed_vfs_prereqs(self._t0_view, step.tool, canon, step.args,
-                                        cur_view=self.branch.view(), output=step.output)
+            reqs = (_wt.failed_vfs_prerequisite_paths(self._t0_view, step.tool, canon, step.args,
+                                                      cur_view=self.branch.view(), output=step.output)
                     if step.exit_code != 0 and not self._partial_workspace else ())
             req_blobs = [(p, self._t0_view.lookup(p)) for p in reqs if p not in self._read_pre]
             add_r = {p: (b.sha256 if b is not None else None) for p, b in req_blobs}
@@ -588,12 +590,10 @@ class CausalFlightRecorder:
             return evicted, freed
 
     def recent_bundles(self) -> tuple[FlightBundle, ...]:
-        with self._lock:
-            return tuple(slot.bundle for slot in self._ring)
+        with self._lock: return tuple(slot.bundle for slot in self._ring)
 
     def promoted_receipt(self, run_id: str) -> PromotionReceipt | None:
-        with self._lock:
-            return self._promoted_receipts.get(run_id)
+        with self._lock: return self._promoted_receipts.get(run_id)
 
     def stats(self) -> RecorderStats:
         with self._lock:
@@ -638,11 +638,8 @@ class CausalFlightRecorder:
 
 
 def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> list[dict]:
-    """Read back promoted TBW1 turn records with side-blobs restored verbatim."""
     return [log_handle.read_turn(seq) for seq in turn_seqs]
 
 
-def load_bundle_from_turnlog(source: str | Path | TurnLog, run_id: str,
-                             *, inline_threshold: int = 4096, k: int = 9) -> FlightBundle:
-    """Bounded cold-start load of a verified ``FlightBundle`` strictly from TBW1 on disk."""
+def load_bundle_from_turnlog(source: str | Path | TurnLog, run_id: str, *, inline_threshold: int = 4096, k: int = 9) -> FlightBundle:
     return persist.reconstruct_bundle_from_turns(source, run_id, inline_threshold=inline_threshold, k=k)

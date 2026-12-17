@@ -18,7 +18,7 @@ from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
 from recursion_core.vfs import capture as vfs_capture
 from recursion_core.vfs.capture import snapshot_from_files
-from recursion_core.vfs.overlay import Mount
+from recursion_core.vfs.overlay import Mount, VfsError
 from recursion_core.workspace import _dwpd as dwpd
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace.flight_recorder import (
@@ -478,6 +478,84 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             sess = rec.start_session("r12-single-head", m4, br4)
             self.assertIs(sess.t0_head, sess._t0_view.head)
             sess.abort()
+
+    @_NEED_LOCK
+    def test_r13_1_lossy_run_id_sanitization_avoids_turn_id_collisions(self) -> None:
+        self.assertNotEqual(persist.sanitize_turn_id("batch/a", "s1"), persist.sanitize_turn_id("batch:a", "s1"))
+        self.assertNotEqual(persist.sanitize_turn_id("a//b", "s1"), persist.sanitize_turn_id("a/b", "s1"))
+        self.assertNotEqual(persist.sanitize_turn_id("-a", "s1"), persist.sanitize_turn_id("a", "s1"))
+        mount = Mount(snapshot_from_files({"/app/val.txt": b"init\n"}))
+        with tempfile.TemporaryDirectory(prefix="r13-turnid-uniq-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s1 = rec.start_session("batch/a", mount, mount.fork(mount.main))
+                s1.write_file("/app/val.txt", b"slash\n")
+                b1, rc1 = s1.finish(failed=True, hard_task=True)
+                self.assertTrue(rc1.promoted)
+
+                s2 = rec.start_session("batch:a", mount, mount.fork(mount.main))
+                s2.write_file("/app/val.txt", b"colon\n")
+                b2, rc2 = s2.finish(failed=True, hard_task=True)
+                self.assertTrue(rc2.promoted)
+                self.assertNotEqual(b1.steps[0].turn_id, b2.steps[0].turn_id)
+                db_path = Path(rec.turnlog.path)
+
+            for rid, expected in (("batch/a", "slash"), ("batch:a", "colon")):
+                loaded = load_bundle_from_turnlog(db_path, rid)
+                self.assertEqual(loaded.run_id, rid)
+                rep = replay_and_grade(loaded, SplitRubric((RubricCheck("v", "file_contains", path="/app/val.txt", expected=expected),)))
+                self.assertEqual(rep.replay_drift, 0.0)
+                self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    @_NEED_LOCK
+    def test_r13_2_search_captures_full_scanned_scope_for_counterfactual_replay(self) -> None:
+        mount = Mount(snapshot_from_files({"/a": b"hidden\n", "/b": b"needle\n"}))
+        rubric = SplitRubric((RubricCheck("b_ok", "file_contains", path="/b", expected="needle"),))
+        cf_action = (TrajectoryAction(tool="vfs.search", path="/", args={"pattern": "hidden", "prefix": "/"}),)
+        with tempfile.TemporaryDirectory(prefix="r13-search-scope-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("r13-search", mount, mount.fork(mount.main))
+                res = s.search_files("needle", prefix="/")
+                self.assertEqual([m.name for m in res.matches], ["/b"])
+                live_b, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+
+                # Separate session that only lists "/" without searching or reading /a.
+                s_un = rec.start_session("r13-uncap-search", mount, mount.fork(mount.main))
+                s_un.list_dir("/")
+                s_un.write_file("/b", b"v2\n")
+                self.assertTrue(s_un.finish(failed=True, hard_task=True)[1].promoted)
+                db_path = Path(rec.turnlog.path)
+
+            self.assertIn("/a", live_b.boundary.read_pre_values)
+            self.assertIn("/b", live_b.boundary.read_pre_values)
+            cold_b = load_bundle_from_turnlog(db_path, "r13-search")
+            self.assertEqual(replay_and_grade(cold_b, rubric).replay_drift, 0.0)
+
+            # Counterfactual search for "hidden" returns /a identically on BOTH live and detached bundles.
+            live_m, live_br, _ = reset_to_t0(live_b)
+            live_cf = execute_trajectory(live_m, live_br, cf_action, run_id="cf-live", ambient_boundary=live_b.ambient_boundary)
+            cold_m, cold_br, _ = reset_to_t0(cold_b)
+            cold_cf = execute_trajectory(
+                cold_m, cold_br, cf_action, run_id="cf-cold", ambient_boundary=cold_b.ambient_boundary,
+                partial_workspace=True, source_provenance=provenance_from_bundle(cold_b),
+            )
+            self.assertEqual(json.loads(live_cf.steps[0].output), [{"line": 1, "name": "/a", "text": "hidden"}])
+            self.assertEqual(cold_cf.steps[0].output, live_cf.steps[0].output)
+
+            # Detached search over a prefix with uncaptured files fails with uncaptured_search_scope (never silent []).
+            cold_un = load_bundle_from_turnlog(db_path, "r13-uncap-search")
+            un_m, un_br, _ = reset_to_t0(cold_un)
+            with CausalFlightRecorder() as rec_chk:
+                s_chk = rec_chk.start_session(
+                    "chk-uncap", un_m, un_br, partial_workspace=True,
+                    evidence_provenance=provenance_from_bundle(cold_un),
+                )
+                with self.assertRaises(VfsError) as ctx:
+                    s_chk.search_files("hidden", prefix="/")
+                self.assertEqual(ctx.exception.code, "uncaptured_search_scope")
+                s_chk.abort()
+            self.assertEqual(turnlog.open_handles(), 0)
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

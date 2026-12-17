@@ -94,12 +94,13 @@ _URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234
 
 
 def sanitize_turn_id(run_id: str, suffix: str) -> str:
-    """Build a valid TBW1 turn_id matching ``turn-[A-Za-z0-9_-]{1,59}``."""
-    raw = _SAFE_TURN_CHAR.sub("-", f"{run_id}-{suffix}").strip("-") or "step"
-    if len(raw) > 59:
-        digest = hashlib.sha256(f"{run_id}:{suffix}".encode("utf-8")).hexdigest()[:12]
-        raw = f"{raw[:46]}-{digest}"
-    return f"turn-{raw}"
+    """Build a valid TBW1 turn_id matching ``turn-[A-Za-z0-9_-]{1,59}`` without lossy collisions."""
+    combined = f"{run_id}-{suffix}"
+    cleaned = _SAFE_TURN_CHAR.sub("-", combined).strip("-") or "step"
+    if cleaned != combined or len(cleaned) > 59:
+        digest = hashlib.sha256(f"{len(run_id)}:{run_id}:{suffix}".encode("utf-8")).hexdigest()[:12]
+        cleaned = f"{cleaned[:46].rstrip('-') or 'step'}-{digest}"
+    return f"turn-{cleaned}"
 
 
 def encode_file_payload(raw: bytes) -> tuple[bool, str]:

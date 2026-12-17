@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -659,7 +660,12 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         port = self._start_stalled_peer()
         endpoint = f"https://api.openai.com:{port}/v1/chat/completions"
         broker = eb.EgressBroker()
-        with mock.patch.object(eb, "_lookup_and_pin_ips", side_effect=lambda *_a, **_kw: ("127.0.0.1",)):
+        tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls_ctx.check_hostname, tls_ctx.verify_mode = True, ssl.CERT_REQUIRED
+        with (
+            mock.patch.object(eb, "_lookup_and_pin_ips", side_effect=lambda *_a, **_kw: ("127.0.0.1",)),
+            mock.patch.object(eb.ssl, "create_default_context", return_value=tls_ctx),
+        ):
             t0 = time.monotonic()
             with self.assertRaises(eb.EgressCancelled):
                 broker.open_socket(endpoint, timeout_s=5.0, cancel_event=self._timed_cancel())

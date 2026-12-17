@@ -592,40 +592,87 @@ class R3FinalCureTests(unittest.TestCase):
         handle.exit_loop()
         ln.release("run-r5-inproc")
 
-    def test_r5_cure02_keyboard_interrupt_after_thread_spawn_preserves_live_worker_until_exit(self) -> None:
+    def test_r5_cure02_start_interrupt_pre_and_post_entry_windows(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="gv5-r5-ki-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         daemon = _make_daemon(tmp)
         if hasattr(daemon.registry, "close"):
             self.addCleanup(daemon.registry.close)
         ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", daemon=daemon, state_dir=tmp)
+        real_start = threading.Thread.start
+
+        # (a) Pre-entry spawn-interrupt window: Thread.start raises KeyboardInterrupt before _worker
+        #     acquires state_lock; a subsequently running native thread exits without invoking executor
+        #     and on_worker_done runs exactly once.
+        h_pre = ln(["recursion_loop"], env={}, shell=False, run_id="run-r5-pre")
+        h_pre.enter_loop()
+        executed_pre = 0
+        done_pre = 0
+        delayed: list[threading.Thread] = []
+
+        def pre_done(w: threading.Thread) -> None:
+            nonlocal done_pre
+            done_pre += 1
+            h_pre.worker_done(w)
+
+        def pre_tool(_n: str, _a: dict) -> dict:
+            nonlocal executed_pre
+            executed_pre += 1
+            return {"never": True}
+
+        def interrupt_before_entry(thread_self: threading.Thread) -> None:
+            delayed.append(thread_self)
+            raise KeyboardInterrupt("interrupted in pre-entry window")
+
+        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=interrupt_before_entry):
+            with self.assertRaises(KeyboardInterrupt):
+                _loop_helpers.run_tool_cancellable(
+                    pre_tool, "hold", {}, cancel_event=h_pre.cancel_event, deadline_at=time.monotonic() + 5.0,
+                    clock=time.monotonic, on_worker=h_pre.track_worker, on_worker_done=pre_done,
+                )
+        h_pre.exit_loop()
+        ln.release("run-r5-pre")
+        self.assertEqual((done_pre, h_pre.has_live_workers, h_pre.closed, ln.active_run_ids()), (1, False, True, ()))
+        # Now let the already-spawned OS thread enter _worker: it must abort without running executor.
+        self.assertEqual(len(delayed), 1)
+        real_start(delayed[0])
+        delayed[0].join(2.0)
+        self.assertFalse(delayed[0].is_alive())
+        self.assertEqual((executed_pre, done_pre), (0, 1))
+
+        # (b) Post-entry spawn-interrupt window: _worker has entered and started executor before
+        #     KeyboardInterrupt unwinds from start(); worker stays registered and POPULATED until exit,
+        #     and on_worker_done runs exactly once on completion.
         handle = ln(["recursion_loop"], env={}, shell=False, run_id="run-r5-ki")
         handle.enter_loop()
         worker_entered, release_worker = threading.Event(), threading.Event()
         self.addCleanup(release_worker.set)
+        done_post = 0
+
+        def post_done(w: threading.Thread) -> None:
+            nonlocal done_post
+            done_post += 1
+            handle.worker_done(w)
 
         def slow_tool(_n: str, _a: dict) -> dict:
             worker_entered.set()
             release_worker.wait(5.0)
             return {"done": True}
 
-        real_start = threading.Thread.start
-
-        def interrupt_after_spawn(thread_self) -> None:
+        def interrupt_after_entry(thread_self: threading.Thread) -> None:
             real_start(thread_self)
-            raise KeyboardInterrupt("interrupted during start wait")
+            assert worker_entered.wait(2.0)
+            raise KeyboardInterrupt("interrupted after worker entry")
 
-        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=interrupt_after_spawn):
+        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=interrupt_after_entry):
             with self.assertRaises(KeyboardInterrupt):
                 _loop_helpers.run_tool_cancellable(
                     slow_tool, "hold", {}, cancel_event=handle.cancel_event, deadline_at=time.monotonic() + 5.0,
-                    clock=time.monotonic, on_worker=handle.track_worker, on_worker_done=handle.worker_done,
+                    clock=time.monotonic, on_worker=handle.track_worker, on_worker_done=post_done,
                 )
-        self.assertTrue(worker_entered.wait(2.0))
         handle.exit_loop()
         ln.release("run-r5-ki")
-        # Worker is genuinely alive: keep registered, open, and POPULATED until exit.
-        self.assertEqual((handle.has_live_workers, handle.closed), (True, False))
+        self.assertEqual((done_post, handle.has_live_workers, handle.closed), (0, True, False))
         self.assertIn("run-r5-ki", ln.active_run_ids())
         with mock.patch.object(daemon_launcher, "require_launcher_platform", lambda: None):
             kt = daemon_launcher.UnitKillTree(daemon)
@@ -635,7 +682,7 @@ class R3FinalCureTests(unittest.TestCase):
         end_by = time.monotonic() + 2.0
         while "run-r5-ki" in ln.active_run_ids() and time.monotonic() < end_by:
             time.sleep(0.01)
-        self.assertEqual((ln.active_run_ids(), handle.has_live_workers, handle.closed), ((), False, True))
+        self.assertEqual((done_post, ln.active_run_ids(), handle.has_live_workers, handle.closed), (1, (), False, True))
         self.assertEqual((daemon.registry.get("run-r5-ki").state, kt.confirm(cgroup, 0.1)), ("terminated", EMPTY))
 
 

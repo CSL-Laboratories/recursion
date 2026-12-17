@@ -174,12 +174,19 @@ def run_tool_cancellable(
     pass_cancel = accepts_cancel_event(executor)
     tool_cancel = threading.Event()
     effective_cancel = combine_cancel(cancel_event, tool_cancel)
-    started = threading.Event()
     done = threading.Event()
     box: dict[str, Any] = {}
+    state_lock = threading.Lock()
+    worker_entered = False
+    aborted = False
 
     def _worker() -> None:
-        started.set()
+        nonlocal worker_entered
+        with state_lock:
+            if aborted:
+                done.set()
+                return
+            worker_entered = True
         try:
             if pass_cancel:
                 box["output"] = executor(name, args, cancel_event=effective_cancel)
@@ -200,7 +207,12 @@ def run_tool_cancellable(
     try:
         worker.start()
     except BaseException:
-        if on_worker_done is not None and not started.is_set() and not worker.is_alive() and worker.ident is None:
+        should_rollback = False
+        with state_lock:
+            if not worker_entered:
+                aborted = True
+                should_rollback = True
+        if should_rollback and on_worker_done is not None:
             on_worker_done(worker)
         raise
 

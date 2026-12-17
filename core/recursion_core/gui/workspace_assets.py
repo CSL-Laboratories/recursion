@@ -106,9 +106,39 @@ function fillPickers() {
 }
 
 // -- rail --------------------------------------------------------------------------------------
+function lineageChildren(parentRunId) {
+  if (!parentRunId) return [];
+  const out = [];
+  const seen = new Set();
+  const queue = [parentRunId];
+  while (queue.length) {
+    const pid = queue.shift();
+    for (const row of S.lineage.values()) {
+      if (row.parent_run_id === pid && row.run_id && !seen.has(row.run_id)) {
+        seen.add(row.run_id);
+        out.push({ run_id: row.run_id, engine: row.engine || "", state: row.state || "" });
+        queue.push(row.run_id);
+      }
+    }
+  }
+  return out;
+}
+function mergeSubagents(existing, fromLineage) {
+  const out = [];
+  const seen = new Set();
+  for (const s of [...(existing || []), ...(fromLineage || [])]) {
+    if (!s) continue;
+    if (s.run_id) {
+      if (seen.has(s.run_id)) continue;
+      seen.add(s.run_id);
+    }
+    out.push(s);
+  }
+  return out;
+}
 function threadFromSession(s) {
   const turns = (s.turns || []).map((t) => ({ prompt: t.prompt || t.text || "", run_id: t.run_id || null,
-    engine: t.engine || s.engine, subagents: [], context: t.context_turns || 0 }));
+    engine: t.engine || s.engine, subagents: lineageChildren(t.run_id), context: t.context_turns || 0 }));
   const eng = s.engine || (s.route && s.route.engine) || (turns[0] && turns[0].engine) || "";
   return { id: s.session_id, title: s.title || (turns[0] && turns[0].prompt) || s.session_id, engine: eng,
            mode: s.mode || "live", revision: s.revision || null, state: s.state || "", turns };
@@ -253,8 +283,25 @@ function openThread(id) {
 function liveRuns() {
   const t = S.current ? S.threads.get(S.current) : null;
   if (!t) return [];
-  const ids = t.turns.flatMap((x) => [x.run_id, ...(x.subagents || []).map((s) => s.run_id)]).filter(Boolean);
-  return ids.filter((id) => { const st = S.views.get(id); return st ? st.live : S.polls.has(id); });
+  const ids = new Set();
+  for (const x of t.turns) {
+    if (x.run_id) {
+      ids.add(x.run_id);
+      for (const sub of lineageChildren(x.run_id)) if (sub.run_id) ids.add(sub.run_id);
+    }
+    for (const s of x.subagents || []) if (s && s.run_id) ids.add(s.run_id);
+  }
+  for (const row of S.lineage.values()) {
+    if (row.session_id === t.id && row.run_id) ids.add(row.run_id);
+  }
+  const liveStates = new Set(["queued", "starting", "running", "admitted", "stopping", "stop_pending", "pending", "accepted"]);
+  return [...ids].filter((id) => {
+    const st = S.views.get(id);
+    if (st) return !!st.live;
+    if (S.polls.has(id)) return true;
+    const row = S.lineage.get(id);
+    return !!(row && liveStates.has(row.state));
+  });
 }
 function syncComposer() {
   const text = $("composer-input").value.trim();
@@ -383,13 +430,16 @@ async function bootstrap(first) {
   S.mode = (d.sessions && d.sessions.mode) || "";
   $("session-mode").textContent = S.mode === "live" ? "live sessions" : S.mode === "bridged" ? "bridged over runs" : "";
   $("session-mode").title = (d.sessions && d.sessions.detail) || "";
+  for (const row of d.lineage || []) S.lineage.set(row.run_id, { ...(S.lineage.get(row.run_id) || {}), ...row });
   for (const s of sessions) {
     const t = threadFromSession(s);
     const had = S.threads.get(t.id);
-    if (had) { t.turns.forEach((x, i) => { x.subagents = (had.turns[i] || {}).subagents || []; }); }
+    if (had) {
+      t.turns.forEach((x, i) => { x.subagents = mergeSubagents((had.turns[i] || {}).subagents, x.subagents); });
+      had.turns.forEach((x) => { x.subagents = mergeSubagents(x.subagents, lineageChildren(x.run_id)); });
+    }
     S.threads.set(t.id, had && had.turns.length > t.turns.length ? had : t);
   }
-  for (const row of d.lineage || []) S.lineage.set(row.run_id, { ...(S.lineage.get(row.run_id) || {}), ...row });
   renderRail();
 }
 

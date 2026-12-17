@@ -196,7 +196,7 @@ class WorkspaceBridge:
                 seen = self._runs.get(turn.get("run_id") or "")
                 turn["state"] = seen.get("state") if seen else turn.get("state")
         live = any(t.get("state") in LIVE_STATES for t in turns)
-        return {**{k: v for k, v in session.items() if k != "turns"}, "turns": turns,
+        return {**{k: v for k, v in session.items() if k not in ("turns", "_inflight", "_turn_seq")}, "turns": turns,
                 "state": "live" if live else "idle"}
 
     def _bridged(self, session_id):
@@ -270,6 +270,7 @@ class WorkspaceBridge:
         label, family, _ = ENGINE_META[engine]
         session = {"session_id": "ses-ws" + secrets.token_hex(8), "mode": "bridged", "engine": engine,
                    "family": family, "title": _first_line(prompt), "created_at": self._clock(), "turns": [],
+                   "_inflight": 0, "_turn_seq": 0,
                    "bridged_because": "%s: %s" % (answer.get("code"), answer.get("detail"))}
         with self._lock:
             self._sessions[session["session_id"]] = session
@@ -278,21 +279,32 @@ class WorkspaceBridge:
         return self._bridged_turn(session["session_id"], engine, prompt, key)
 
     def _bridged_turn(self, session_id, engine, prompt, key) -> dict:
-        session = self._bridged(session_id)
-        if session is None:
-            raise BadInput("session_id")
-        if len(session["turns"]) >= MAX_TURNS:
-            return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
-        full, context = self._context_prompt(session, prompt)
-        started = self._start_run(engine, full, key, title=prompt, session_id=session_id, role="turn")
-        turn = {"turn_id": "turn-ws%d" % (len(session["turns"]) + 1), "run_id": started["run_id"],
-                "engine": engine, "prompt": prompt, "context_turns": context, "answer": None,
-                "started_at": self._clock(), "state": started["code"]}
         with self._lock:
             kept = self._sessions.get(session_id)
-            if kept is not None:
-                kept["turns"].append(turn)
-                self._sessions.move_to_end(session_id)
+            if kept is None:
+                raise BadInput("session_id")
+            if len(kept["turns"]) + kept.get("_inflight", 0) >= MAX_TURNS:
+                return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
+            kept["_inflight"] = kept.get("_inflight", 0) + 1
+            kept["_turn_seq"] = kept.get("_turn_seq", len(kept["turns"])) + 1
+            turn_seq = kept["_turn_seq"]
+            snapshot = {**kept, "turns": [dict(t) for t in kept["turns"]]}
+        try:
+            full, context = self._context_prompt(snapshot, prompt)
+            started = self._start_run(engine, full, key, title=prompt, session_id=session_id, role="turn")
+            turn = {"turn_id": "turn-ws%d" % turn_seq, "run_id": started["run_id"],
+                    "engine": engine, "prompt": prompt, "context_turns": context, "answer": None,
+                    "started_at": self._clock(), "state": started["code"]}
+            with self._lock:
+                kept = self._sessions.get(session_id)
+                if kept is not None:
+                    kept["turns"].append(turn)
+                    self._sessions.move_to_end(session_id)
+        finally:
+            with self._lock:
+                kept = self._sessions.get(session_id)
+                if kept is not None and kept.get("_inflight", 0) > 0:
+                    kept["_inflight"] -= 1
         view = self._bridged(session_id)
         return {"code": started["code"], "detail": started["detail"], "mode": "bridged",
                 "run_id": started["run_id"], "turn": turn, "answer": started["answer"],

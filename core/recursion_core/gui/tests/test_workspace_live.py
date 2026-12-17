@@ -423,6 +423,66 @@ class Dispatch(Live):
         self.assertEqual(len({a["session"]["session_id"] for a in out}), 8)
         self.assertEqual(len({a["run_id"] for a in out}), 8)
 
+    def test_concurrent_bridged_turns_cap_max_turns_and_keep_unique_ids(self):
+        _, started = self.dispatch("session.start", {"engine": "claude_code", "prompt": "seed"})
+        session_id = started["session"]["session_id"]
+        bridge = self.gui.server.get_app()._workspace.bridge
+        with bridge._lock:
+            kept = bridge._sessions[session_id]
+            while len(kept["turns"]) < 124:
+                n = len(kept["turns"]) + 1
+                kept["turns"].append({
+                    "turn_id": "turn-ws%d" % n, "run_id": "run-seed-%d" % n, "engine": "claude_code",
+                    "prompt": "p%d" % n, "context_turns": 0, "answer": "a", "started_at": 1.0, "state": "ended",
+                })
+            kept["_turn_seq"] = len(kept["turns"])
+        barrier = threading.Barrier(10)
+        out, errors = [], []
+
+        def turn(i):
+            try:
+                barrier.wait(timeout=10)
+                out.append(self.dispatch("session.turn", {"session_id": session_id, "engine": "codex",
+                                                          "prompt": "race %d" % i})[1])
+            except Exception as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+        threads = [threading.Thread(target=turn, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        started_replies = [a for a in out if a.get("code") == "started"]
+        limited_replies = [a for a in out if a.get("detail") == "turn_limit"]
+        self.assertEqual(len(started_replies), 4)
+        self.assertEqual(len(limited_replies), 6)
+        _, listed = self.dispatch("session.list")
+        session = next(s for s in listed["sessions"] if s["session_id"] == session_id)
+        self.assertEqual(len(session["turns"]), 128)
+        self.assertEqual(len({t["turn_id"] for t in session["turns"]}), 128)
+        self.assertNotIn("_inflight", session)
+        self.assertNotIn("_turn_seq", session)
+
+    def test_reloaded_lineage_subagents_remain_visible_for_stop_targeting(self):
+        _, started = self.dispatch("session.start", {"engine": "claude_code", "prompt": "Build module"})
+        parent_id, session_id = started["run_id"], started["session"]["session_id"]
+        _, child = self.dispatch("subagent.spawn", {"engine": "gemini_cli", "prompt": "Audit module",
+                                                    "parent_run_id": parent_id, "session_id": session_id})
+        status, _, raw = self.request("GET", "/api/workspace/bootstrap")
+        self.assertEqual(status, 200)
+        boot = json.loads(raw)
+        lineage = {row["run_id"]: row for row in boot["lineage"]}
+        self.assertIn(child["run_id"], lineage)
+        self.assertEqual(lineage[child["run_id"]]["parent_run_id"], parent_id)
+        self.assertEqual(lineage[child["run_id"]]["session_id"], session_id)
+        self.assertIn(lineage[child["run_id"]]["state"], ("starting", "running", "pending", "stop_pending"))
+        # Verify bootstrap hydrates S.lineage before threadFromSession and liveRuns traverses lineage children
+        self.assertLess(APP_JS.index("for (const row of d.lineage || [])"),
+                        APP_JS.index("const t = threadFromSession(s);"))
+        self.assertIn("lineageChildren(x.run_id)", APP_JS)
+        self.assertIn("row.session_id === t.id", APP_JS)
+        self.assertIn("stop_pending", APP_JS)
+
 
 class LiveSessions(Live):
     sessions = True

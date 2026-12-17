@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -43,10 +44,24 @@ __all__ = [
     "CodeModeExecutor",
     "ExtensionRuntime",
     "ExternalMcpBridge",
+    "MAX_CONFIG_BYTES",
+    "MCP_EXTENSIONS_FILE",
+    "MCP_EXTENSIONS_SCHEMA",
     "PluginToolRegistry",
     "RegisteredPluginTool",
     "validate_server_target",
 ]
+
+MAX_CONFIG_BYTES = 64 * 1024
+MCP_EXTENSIONS_FILE = "mcp-extensions.json"
+MCP_EXTENSIONS_SCHEMA = "csl-mcp-extensions/1"
+_MAX_CONFIG_SERVERS = 64
+_CONFIG_TOP_KEYS = frozenset({"schema", "servers"})
+_CONFIG_SERVER_KEYS = frozenset({"server_id", "transport", "command", "allowed_tools", "max_deadline_s", "env"})
+_DANGEROUS_ENV_KEYS = frozenset({
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+    "PYTHONSTARTUP", "PYTHONINSPECT",
+})
 
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", re.ASCII)
 _SHELL_BINARIES = frozenset({
@@ -312,6 +327,114 @@ class ExternalMcpBridge:
             }
             for item in items
         ]
+
+    @staticmethod
+    def _read_trusted_config_bytes(path: str) -> bytes:
+        if not os.path.isabs(path):
+            raise ValueError("mcp_config_untrusted: config path must be absolute")
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
+        if hasattr(os, "geteuid"):
+            uid = os.geteuid()
+            if info.st_uid != uid or (info.st_mode & 0o077) != 0:
+                raise ValueError("mcp_config_untrusted: config must be owner-only mode 0600")
+            pinfo = os.lstat(os.path.dirname(path))
+            if stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode):
+                raise ValueError("mcp_config_untrusted: config parent must be a real directory")
+            if pinfo.st_uid not in (uid, 0) or (pinfo.st_mode & 0o022) != 0:
+                raise ValueError("mcp_config_untrusted: config parent directory is group/other writable")
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            fd = os.open(path, flags)
+            try:
+                finfo = os.fstat(fd)
+                if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
+                    raise ValueError("mcp_config_untrusted: config file changed during open")
+                if finfo.st_size > MAX_CONFIG_BYTES:
+                    raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    raw = handle.read(MAX_CONFIG_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        else:
+            if info.st_size > MAX_CONFIG_BYTES:
+                raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
+            with open(path, "rb") as handle:
+                raw = handle.read(MAX_CONFIG_BYTES + 1)
+        if len(raw) > MAX_CONFIG_BYTES:
+            raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
+        return raw
+
+    def load_config(self, path: str | os.PathLike[str]) -> int:
+        """Load and validate allowlisted stdio MCP servers from an owner-only JSON config file."""
+
+        raw = self._read_trusted_config_bytes(os.fspath(path))
+        def _reject_const(token: str) -> Any:
+            raise ValueError(f"mcp_config_invalid: non-JSON constant {token}")
+        try:
+            doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"mcp_config_invalid: {exc}") from None
+        if type(doc) is not dict or set(doc) - _CONFIG_TOP_KEYS:
+            raise ValueError("mcp_config_invalid: root must be an object with schema/servers")
+        schema = doc.get("schema")
+        if schema is not None and schema != MCP_EXTENSIONS_SCHEMA:
+            raise ValueError(f"mcp_config_invalid: unsupported schema {schema!r}")
+        entries = doc.get("servers")
+        if type(entries) is not list or len(entries) > _MAX_CONFIG_SERVERS:
+            raise ValueError(f"mcp_config_invalid: servers must be a list of at most {_MAX_CONFIG_SERVERS} entries")
+        staged: list[AllowlistedMcpServer] = []
+        seen_ids: set[str] = set()
+        for item in entries:
+            if type(item) is not dict or set(item) - _CONFIG_SERVER_KEYS:
+                raise ValueError("mcp_config_invalid: invalid server entry fields")
+            transport = item.get("transport", "stdio")
+            if transport != "stdio":
+                raise ValueError("unsafe_transport: config files allow only stdio transport")
+            cmd = item.get("command")
+            if type(cmd) is not list or not cmd or any(type(p) is not str for p in cmd):
+                raise ValueError("mcp_config_invalid: command must be a non-empty list of strings")
+            allowed_raw = item.get("allowed_tools")
+            if allowed_raw is None:
+                allowed_tools = None
+            elif type(allowed_raw) is list and all(type(t) is str and t for t in allowed_raw):
+                allowed_tools = frozenset(allowed_raw)
+            else:
+                raise ValueError("mcp_config_invalid: allowed_tools must be a list of non-empty strings")
+            deadline = item.get("max_deadline_s", 15.0)
+            if isinstance(deadline, bool) or not isinstance(deadline, (int, float)):
+                raise ValueError("mcp_config_invalid: max_deadline_s must be a number")
+            env_raw = item.get("env")
+            env_overrides: dict[str, str] | None = None
+            if env_raw is not None:
+                if type(env_raw) is not dict:
+                    raise ValueError("mcp_config_invalid: env must be an object of strings")
+                env_overrides = {}
+                for ek, ev in env_raw.items():
+                    if type(ek) is not str or type(ev) is not str or not ek or "\x00" in ek or "\x00" in ev:
+                        raise ValueError("mcp_config_invalid: env entries must be NUL-free strings")
+                    if ek.upper() in _DANGEROUS_ENV_KEYS:
+                        raise ValueError(f"unsafe_transport: env key {ek!r} is refused")
+                    env_overrides[ek] = ev
+            target = AllowlistedMcpServer(
+                server_id=item.get("server_id", ""),
+                transport="stdio",
+                command=tuple(cmd),
+                allowed_tools=allowed_tools,
+                max_deadline_s=float(deadline),
+                env_overrides=env_overrides,
+            )
+            validate_server_target(target)
+            if target.server_id in seen_ids:
+                raise ValueError(f"mcp_config_invalid: duplicate server_id {target.server_id!r}")
+            seen_ids.add(target.server_id)
+            staged.append(target)
+        with self._lock:
+            for target in staged:
+                self._servers[target.server_id] = target
+        return len(staged)
 
     def _open_streams(
         self,

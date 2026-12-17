@@ -3002,6 +3002,127 @@ CATALOGUE = {
             "say:Report the code and its detail together with the doctor output.",
         ),
     ),
+    # Control MCP harness extensions: Code-Mode, plugin MCP tools, and external MCP client bridge.
+    "codemode_refused": (
+        _C,
+        "The Code-Mode cell was refused by the lint, capability grant, step, payload, or deadline guard; nothing ran "
+        "past the boundary.",
+        (
+            "say:Check the refused code in the answer and keep the cell within the allowed Python subset, explicit "
+            "non-S0 grants, and step/deadline bounds.",
+        ),
+    ),
+    "reserved_capability": (
+        _O,
+        "A host tool or plugin declared or requested a tier-S0 host-only capability name; it was refused.",
+        (
+            "say:Drop host-reserved capability names from the declaration or grant and try again.",
+        ),
+    ),
+    "plugin_refused": (
+        _C,
+        "The plugin tool call was refused by capability admission, live permission, breaker, health, or approval "
+        "checks; nothing ran.",
+        (
+            "say:Read reason in the answer to see which security gate refused the call, then satisfy that gate.",
+            "K1",
+        ),
+    ),
+    "plugin_error": (
+        _O,
+        "The plugin tool handler raised an error or returned non-JSON output.",
+        (
+            "K6",
+            "say:Inspect the plugin error detail and verify the plugin returns plain JSON values.",
+        ),
+    ),
+    "plugin_fatal_exit": (
+        _O,
+        "A plugin tool raised a process-exit or interrupt signal inside the daemon; the call was contained without "
+        "stopping the daemon.",
+        (
+            "K6",
+            "K28",
+            "say:Inspect or remove the misbehaving plugin before restarting the daemon.",
+        ),
+    ),
+    "plugin_permission_revoked": (
+        _C,
+        "The plugin is no longer active or no longer holds the live permission required for this tool; nothing ran.",
+        (
+            "K1",
+            "say:Check the plugin's current status and grants before calling its tools again.",
+        ),
+    ),
+    "tool_not_granted": (
+        _C,
+        "That plugin tool is not admitted on this daemon, so it was refused by default.",
+        (
+            "K1",
+            "say:Verify the plugin is loaded with the required grant and that the tool name matches tools/list.",
+        ),
+    ),
+    "approval_gate_unconfigured": (
+        _O,
+        "This plugin tool requires an operator approval gate, and none is configured on this runtime; nothing ran.",
+        (
+            "K1",
+            "say:Run the tool on a daemon composition with an active ApprovalGate before retrying.",
+        ),
+    ),
+    "effect_plugin_mismatch": (
+        _O,
+        "The approval effect names a different plugin than the tool being called; nothing ran.",
+        (
+            "say:Request a fresh approval whose effect names the exact plugin that owns the tool.",
+        ),
+    ),
+    "effect_kind_mismatch": (
+        _O,
+        "The approval effect kind does not match the effect kind required by this tool; nothing ran.",
+        (
+            "say:Request a fresh approval with the tool's declared effect kind.",
+        ),
+    ),
+    "effect_arguments_mismatch": (
+        _O,
+        "The approval effect payload does not cryptographically match the tool name and canonical arguments presented; "
+        "nothing ran.",
+        (
+            "say:Request a fresh approval bound to the exact tool name and canonical arguments_sha256.",
+        ),
+    ),
+    "result_too_large": (
+        _C,
+        "The plugin tool's JSON result exceeded the response size bound and was refused.",
+        (
+            "say:Narrow the tool arguments or filter the output inside the plugin so the result fits the limit.",
+        ),
+    ),
+    "mcp_client_refused": (
+        _C,
+        "The external MCP server call was refused by the server allowlist, tool allowlist, or safe-transport policy; "
+        "nothing was sent.",
+        (
+            "say:Add the server via an owner-only mcp-extensions.json entry using an absolute non-shell stdio "
+            "command, and call only allowlisted tools.",
+        ),
+    ),
+    "mcp_client_error": (
+        _O,
+        "The external MCP client session failed to connect, negotiate, or answer within its deadline.",
+        (
+            "K6",
+            "say:Check that the allowlisted external MCP server binary starts cleanly and speaks MCP over stdio.",
+        ),
+    ),
+    "mcp_server_error": (
+        _C,
+        "The allowlisted external MCP server returned a JSON-RPC error for the requested tool call.",
+        (
+            "say:Read error and detail in the answer and check the external MCP server's tool arguments.",
+        ),
+    ),
 }
 
 # Codes the scan cannot see as a constructor's first argument, and the file that spells each.

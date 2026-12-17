@@ -23,20 +23,27 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
+import os
 import threading
 import weakref
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any, BinaryIO
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control import mcp_tools
+from recursion_core.control.client import socket_path
 from recursion_core.control.mcp import server, tools as mcp_table
-from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime
+from recursion_core.control.mcp._ext_dispatch import MCP_EXTENSIONS_FILE, ExtensionRuntime
 from recursion_core.control.mcp.tools import Tool, check_arguments, tool_table
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
+from recursion_core.control_transport import PlatformNotSupported
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
 from recursion_core.sessions.subagents import MAX_TIMEOUT_MS, CrossFamilyOrchestrator
+
+log = logging.getLogger(__name__)
 
 __all__ = [
     "CROSS_FAMILY_TOOLS",
@@ -228,11 +235,13 @@ class MCPOrchestrationService:
         *,
         runtime: ExtensionRuntime | None = None,
         hooks: Any = None,
+        extensions_config: str | os.PathLike[str] | None = None,
     ) -> None:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
         self.runtime = ExtensionRuntime() if runtime is None else runtime
         self._hooks = hooks
+        self._extensions_config = None if extensions_config is None else os.fspath(extensions_config)
         self._lock = threading.RLock()
         self._ready = False
         self._cross_tools = {tool.name: tool for tool in cross_family_tool_table()}
@@ -296,8 +305,39 @@ class MCPOrchestrationService:
             control._answer = _wrapped_answer
             control._mcp_provider = self
 
+    def _load_extensions_configs(self, context: Any) -> None:
+        candidates: list[str] = []
+        if self._extensions_config:
+            candidates.append(self._extensions_config)
+        env_cfg = os.environ.get("RECURSION_MCP_EXTENSIONS_CONFIG")
+        if env_cfg:
+            candidates.append(env_cfg)
+        try:
+            sock_dir = os.path.dirname(socket_path(None))
+            if sock_dir:
+                candidates.append(os.path.join(sock_dir, MCP_EXTENSIONS_FILE))
+        except PlatformNotSupported:
+            pass
+        if context is not None:
+            runtime_dir = getattr(context, "runtime_dir", None)
+            if runtime_dir:
+                candidates.append(str(Path(runtime_dir) / MCP_EXTENSIONS_FILE))
+            state_dir = getattr(context, "state_dir", None)
+            if state_dir:
+                candidates.append(str(Path(state_dir) / MCP_EXTENSIONS_FILE))
+        seen: set[str] = set()
+        for path in candidates:
+            if not path or path in seen or not os.path.lexists(path):
+                continue
+            seen.add(path)
+            try:
+                self.runtime.mcp_client.load_config(path)
+            except (OSError, ValueError) as exc:
+                log.warning("refused mcp extensions config %s: %s", path, exc)
+
     def start(self, context=None) -> None:
         self._detach_control()
+        self._load_extensions_configs(context)
         control = getattr(context, "control", None) if context is not None else None
         if control is not None:
             self._attach_control(control)
@@ -438,6 +478,7 @@ def install(
     orchestrator: CrossFamilyOrchestrator | None = None,
     *,
     runtime: ExtensionRuntime | None = None,
+    extensions_config: str | os.PathLike[str] | None = None,
 ) -> MCPOrchestrationService:
     """Register MCPOrchestrationService and ``plugin.call`` into hooks for provider_of(hooks)."""
 
@@ -446,7 +487,9 @@ def install(
             orchestrator = session_hooks.orchestrator_of(hooks)
         except KeyError:
             orchestrator = CrossFamilyOrchestrator()
-    provider = MCPOrchestrationService(orchestrator, runtime=runtime, hooks=hooks)
+    provider = MCPOrchestrationService(
+        orchestrator, runtime=runtime, hooks=hooks, extensions_config=extensions_config
+    )
     hooks.service(provider)
     methods = getattr(hooks, "methods", None)
     if methods is not None and "plugin.call" not in methods.registered():

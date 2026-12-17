@@ -21,6 +21,7 @@ from pathlib import Path
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.mcp import extension_tools, hooks as mcp_hooks
 from recursion_core.control.mcp._ext_dispatch import ExtensionRuntime, PluginToolRegistry
+from recursion_core.control.mcp._ext_plugins import build_plugin_effect
 from recursion_core.control.tests.test_seams import FakeStore
 from recursion_core.plugin_host import polyglot_abi
 from recursion_core.plugin_security import (
@@ -35,29 +36,32 @@ from recursion_core.plugin_security import (
 def _sample_effect(
     *,
     plugin_id: str = "demo",
+    tool_name: str = "submit_order",
     run_id: str = "run-1",
     connection: str = "conn-1",
     kind: str = "order.submit",
     amount_minor: int = 100,
+    arguments: dict | None = None,
     note: str = "unit",
 ) -> dict:
-    return {
-        "schema": EFFECT_SCHEMA,
-        "kind": kind,
-        "plugin_id": plugin_id,
-        "run_id": run_id,
-        "connection": connection,
-        "scope": {
+    return build_plugin_effect(
+        plugin_id=plugin_id,
+        tool_name=tool_name,
+        kind=kind,
+        run_id=run_id,
+        connection=connection,
+        scope={
             "account": "acct-1",
             "venue": "sim",
             "contract_family": "spot",
             "adapter": "paper",
             "environment": "paper",
         },
-        "currency": "USD",
-        "amount_minor": amount_minor,
-        "payload": {"note": note},
-    }
+        currency="USD",
+        amount_minor=amount_minor,
+        arguments={"qty": 2} if arguments is None else arguments,
+        extra_payload={"note": note},
+    )
 
 
 class CodeModeExtensionLiveTest(unittest.TestCase):
@@ -391,7 +395,13 @@ class PluginToolSecurityLiveTest(unittest.TestCase):
         self.assertTrue(replay["isError"])
         self.assertEqual("approval_replayed", replay["structuredContent"]["reason"])
 
-        veto_effect = _sample_effect(plugin_id="trade", run_id="run-1", connection="conn-1", note="veto")
+        veto_effect = _sample_effect(
+            plugin_id="trade",
+            run_id="run-1",
+            connection="conn-1",
+            arguments={"qty": 1},
+            note="veto",
+        )
         veto_id, veto_digest = self.gate.request(veto_effect)
         self.gate.decide(veto_id, veto_digest, "op-secret", False)
         vetoed = dispatcher(
@@ -450,6 +460,9 @@ class PluginToolSecurityLiveTest(unittest.TestCase):
             def permissions(self, pid: str):
                 return ("read",) if pid == "host_mod" else ()
 
+            def active_plugins(self):
+                return (types.SimpleNamespace(plugin_id="host_mod", module=mod),)
+
         mod = types.SimpleNamespace(
             mcp_tools=lambda: [
                 {
@@ -505,6 +518,8 @@ class PluginToolSecurityLiveTest(unittest.TestCase):
         self.assertEqual("plugin_refused", denied["code"])
         self.assertEqual("tool_not_granted", denied["reason"])
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 
 if __name__ == "__main__":
     unittest.main()

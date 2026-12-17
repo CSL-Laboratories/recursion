@@ -29,13 +29,18 @@ from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp import socket_check
 from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp._ext_plugins import (
+    CONTROL_ENVELOPE_KEYS,
+    PluginToolRegistry,
+    RegisteredPluginTool,
+    build_plugin_effect,
+    plugin_arguments_digest,
+)
 from recursion_core.control.mcp._ext_dispatch import (
     AllowlistedMcpServer,
     CodeModeExecutor,
     ExtensionRuntime,
     ExternalMcpBridge,
-    PluginToolRegistry,
-    RegisteredPluginTool,
 )
 from recursion_core.control.mcp.tools import Tool, check_arguments
 from recursion_core.gui import codemode
@@ -333,8 +338,13 @@ def make_dispatcher(
                 result = active_api.call(tool.method, payload)
             return _format_outcome(tool.method, result)
 
-        # Dynamic granted-plugin tool descriptor.
-        wrapped = {"mcp_name": name, "arguments": payload}
+        # Dynamic granted-plugin tool descriptor: extract optional control envelope fields.
+        tool_args = dict(payload) if isinstance(payload, Mapping) else {}
+        wrapped: dict[str, Any] = {"mcp_name": name}
+        for key in CONTROL_ENVELOPE_KEYS:
+            if key in tool_args:
+                wrapped[key] = tool_args.pop(key)
+        wrapped["arguments"] = tool_args
         if not use_api_only and runtime is not None:
             result = runtime.dispatch("ext.plugin.call", wrapped)
         else:

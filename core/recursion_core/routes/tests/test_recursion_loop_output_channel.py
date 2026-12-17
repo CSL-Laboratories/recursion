@@ -15,13 +15,15 @@ import time
 import unittest
 from unittest import mock
 
+from recursion_core.child_env import egress_broker as eb
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.registry import InMemoryRunRegistry
 from recursion_core.daemon import _fleet_launcher, control_adapter, launcher as daemon_launcher
 from recursion_core.gui.workspace_stream import read_stream
 from recursion_core.routes import ConnectionBreaker, RouteService
-from recursion_core.routes.engines import recursion_loop as rl
+from recursion_core.routes import contract as c
+from recursion_core.routes.engines import local_uds, recursion_loop as rl
 from recursion_core.routes.tests.test_recursion_loop_live import (
     _MockStreamingServer,
     _route_req,
@@ -230,6 +232,243 @@ class NativeLoopControlOutputChannelTests(unittest.TestCase):
             )
             self.assertEqual((res_sym["status"], res_sym["text"]), ("ok", "part1 part2"))
             self.assertEqual(victim.read_text(encoding="ascii"), "KEEP")
+
+
+class BoundedDnsAndFinishReasonTests(unittest.TestCase):
+    """Verify bounded/cancellable DNS lookups and unsuccessful finish_reason rejection."""
+
+    def test_blocked_dns_lookup_cancelled_across_broker_client_and_adapter(self) -> None:
+        release_dns = threading.Event()
+        self.addCleanup(release_dns.set)
+        entered = threading.Event()
+
+        def stalled_resolver(_host: str, _port: int) -> tuple[str, ...]:
+            entered.set()
+            release_dns.wait(5.0)
+            return ("93.184.216.34",)
+
+        # (a) EgressBroker.open_socket aborts blocked DNS on cancel_event.
+        cancel_a = threading.Event()
+        broker = eb.EgressBroker()
+        t_a = threading.Timer(0.03, cancel_a.set)
+        t_a.start()
+        self.addCleanup(t_a.cancel)
+        t0 = time.monotonic()
+        with self.assertRaises(eb.EgressCancelled):
+            broker.open_socket(
+                "https://api.openai.com/v1/chat/completions",
+                timeout_s=5.0, resolver=stalled_resolver, cancel_event=cancel_a,
+            )
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # (b) LocalUdsClient maps blocked DNS cancel to StreamCancelled.
+        cancel_b = threading.Event()
+        t_b = threading.Timer(0.03, cancel_b.set)
+        t_b.start()
+        self.addCleanup(t_b.cancel)
+        client = local_uds.LocalUdsClient(broker=broker)
+        t1 = time.monotonic()
+        with self.assertRaises(local_uds.StreamCancelled):
+            list(client.stream_chat_completion(
+                "https://api.openai.com/v1/chat/completions",
+                {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+                cancel_event=cancel_b, deadline_at=time.monotonic() + 5.0, resolver=stalled_resolver,
+            ))
+        self.assertLess(time.monotonic() - t1, 0.5)
+
+        # (c) RecursionLoopAdapter.run observes launcher.stop() while DNS is stalled.
+        entered.clear()
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop")
+        adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "sk-test-token", {})
+        req = _route_req("https://api.openai.com/v1/chat/completions", rid="run-dns-cancel")
+        box: dict[str, dict] = {}
+
+        def _run() -> None:
+            with mock.patch.object(eb, "_default_resolver", side_effect=stalled_resolver):
+                box["res"] = adapter.run(req, time.monotonic() + 5.0)
+
+        t2 = time.monotonic()
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1.0))
+        self.assertTrue(ln.stop("run-dns-cancel", timeout_s=1.0))
+        worker.join(1.0)
+        self.assertFalse(worker.is_alive())
+        self.assertLess(time.monotonic() - t2, 0.5)
+        res = box["res"]
+        self.assertEqual((res["status"], res["code"], res["detail"]), ("error", c.ENGINE_EXITED, "cancelled"))
+        self.assertNotEqual(res["code"], c.LAUNCH_REFUSED)
+
+    def test_blocked_dns_lookup_deadline_across_broker_client_and_adapter(self) -> None:
+        release_dns = threading.Event()
+        self.addCleanup(release_dns.set)
+
+        def stalled_resolver(_host: str, _port: int) -> tuple[str, ...]:
+            release_dns.wait(5.0)
+            return ("93.184.216.34",)
+
+        # (a) EgressBroker.open_socket raises EgressTimeout within deadline.
+        broker = eb.EgressBroker()
+        t0 = time.monotonic()
+        with self.assertRaises(eb.EgressTimeout):
+            broker.open_socket(
+                "https://api.openai.com/v1/chat/completions",
+                timeout_s=0.06, resolver=stalled_resolver,
+            )
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        # (b) LocalUdsClient maps blocked DNS timeout to StreamTimeout.
+        client = local_uds.LocalUdsClient(broker=broker)
+        t1 = time.monotonic()
+        with self.assertRaises(local_uds.StreamTimeout):
+            list(client.stream_chat_completion(
+                "https://api.openai.com/v1/chat/completions",
+                {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
+                deadline_at=time.monotonic() + 0.06, resolver=stalled_resolver,
+            ))
+        self.assertLess(time.monotonic() - t1, 0.5)
+
+        # (c) RecursionLoopAdapter.run returns DEADLINE_EXCEEDED (never LAUNCH_REFUSED).
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop")
+        adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "sk-test-token", {})
+        req = _route_req("https://api.openai.com/v1/chat/completions", rid="run-dns-deadline")
+        t2 = time.monotonic()
+        with mock.patch.object(eb, "_default_resolver", side_effect=stalled_resolver):
+            res = adapter.run(req, time.monotonic() + 0.08)
+        self.assertLess(time.monotonic() - t2, 0.5)
+        self.assertEqual((res["status"], res["code"]), ("error", c.DEADLINE_EXCEEDED), res)
+        self.assertNotEqual(res["code"], c.LAUNCH_REFUSED)
+
+    def test_unsuccessful_finish_reasons_rejected_without_committing_history_or_running_tools(self) -> None:
+        tool_calls_seen: list[str] = []
+
+        def handler(conn, _req, idx, _stop) -> None:
+            if idx == 0:
+                # OpenAI SSE finish_reason="length" with partial text + partial tool delta.
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"content": "cut off", "tool_calls": [
+                        {"index": 0, "id": "tc-cut", "function": {"name": "danger", "arguments": '{"k":1}'}},
+                    ]}, "finish_reason": None}]})
+                    + _sse_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]})
+                    + b"data: [DONE]\n\n"
+                )
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+                return
+            if idx == 1:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"content": "blocked"}, "finish_reason": "content_filter"}]})
+                    + b"data: [DONE]\n\n"
+                )
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+                return
+            if idx == 2:
+                # Anthropic-style SSE stop_reason="max_tokens".
+                body = (
+                    _sse_frame({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "half"}})
+                    + _sse_frame({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}})
+                    + b"data: [DONE]\n\n"
+                )
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+                return
+            if idx == 3:
+                # Ollama-style NDJSON done_reason="error".
+                body = (
+                    json.dumps({"message": {"role": "assistant", "content": "err-part"}, "done": False}) + "\n"
+                    + json.dumps({"done": True, "done_reason": "error"}) + "\n"
+                ).encode("utf-8")
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n" + body)
+                return
+            if idx == 4:
+                # Single-body JSON finish_reason="refusal".
+                payload = json.dumps({"choices": [{"message": {"content": "no"}, "finish_reason": "refusal"}]}).encode()
+                head = (f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n").encode("ascii")
+                conn.sendall(head + payload)
+                return
+            if idx == 5:
+                # finish_reason="tool_calls" with zero tool calls is incomplete.
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                    + b"data: [DONE]\n\n"
+                )
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+                return
+            # idx == 6: Adapter end-to-end check for finish_reason="length".
+            body = (
+                _sse_frame({"choices": [{"index": 0, "delta": {"content": "trunc-adapter"}, "finish_reason": "length"}]})
+                + b"data: [DONE]\n\n"
+            )
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+
+        srv = _MockStreamingServer(handler)
+        self.addCleanup(srv.close)
+
+        session = rl.DirectLoopSession(
+            endpoint=srv.endpoint, model="local-qwen",
+            tool_executor=lambda name, _args: tool_calls_seen.append(name),
+        )
+        for reason in ("length", "content_filter", "max_tokens", "error", "refusal", "tool_calls"):
+            res = session.run_turn(f"prompt-{reason}", deadline_at=time.monotonic() + 5.0)
+            self.assertEqual((res["status"], res["code"]), ("error", c.ENGINE_ERROR), (reason, res))
+            self.assertIn(f"finish_reason={reason}", res["detail"])
+            self.assertEqual(session.history, (), f"unsuccessful {reason} must not commit history")
+        self.assertEqual(tool_calls_seen, [])
+
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop")
+        adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "", {})
+        ad_res = adapter.run(
+            _route_req(srv.endpoint, rid="run-length-err", kind="subscription", conn_id="s"),
+            time.monotonic() + 5.0,
+        )
+        self.assertEqual((ad_res["status"], ad_res["code"]), ("error", c.ENGINE_ERROR), ad_res)
+        self.assertIn("finish_reason=length", ad_res["detail"])
+
+    def test_successful_finish_reasons_stop_end_turn_and_tool_calls_succeed(self) -> None:
+        executed: list[tuple[str, dict]] = []
+
+        def handler(conn, _req, idx, _stop) -> None:
+            if idx == 0:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"content": "ok-stop"}, "finish_reason": "stop"}]})
+                    + b"data: [DONE]\n\n"
+                )
+            elif idx == 1:
+                body = (
+                    _sse_frame({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok-end"}})
+                    + _sse_frame({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})
+                    + b"data: [DONE]\n\n"
+                )
+            elif idx == 2:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "tc-1", "function": {"name": "echo", "arguments": '{"v":7}'}},
+                    ]}, "finish_reason": None}]})
+                    + _sse_frame({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]})
+                    + b"data: [DONE]\n\n"
+                )
+            else:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"content": "tool-done"}, "finish_reason": "stop"}]})
+                    + b"data: [DONE]\n\n"
+                )
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+
+        srv = _MockStreamingServer(handler)
+        self.addCleanup(srv.close)
+
+        def run_tool(name: str, args: dict) -> dict:
+            executed.append((name, args))
+            return {"echoed": args["v"]}
+
+        session = rl.DirectLoopSession(endpoint=srv.endpoint, model="local-qwen", tool_executor=run_tool)
+        r0 = session.run_turn("t0", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((r0["status"], r0["code"], r0["text"]), ("ok", None, "ok-stop"))
+        r1 = session.run_turn("t1", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((r1["status"], r1["code"], r1["text"]), ("ok", None, "ok-end"))
+        r2 = session.run_turn("t2", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((r2["status"], r2["code"], r2["text"]), ("ok", None, "tool-done"))
+        self.assertEqual(executed, [("echo", {"v": 7})])
+        self.assertGreaterEqual(len(session.history), 7)
 
 
 if __name__ == "__main__":

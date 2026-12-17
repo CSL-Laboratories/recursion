@@ -63,6 +63,8 @@ _MAX_TURNS_CEILING = 32
 _ALLOWED_API_KEY_ENVS = (
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "RECURSION_LOOP_API_KEY",
 )
+_SUCCESS_FINISH_REASONS = frozenset({"", "stop", "end_turn", "tool_calls", "tool_use", "function_call"})
+_TOOL_FINISH_REASONS = frozenset({"tool_calls", "tool_use", "function_call"})
 ToolExecutor = Callable[..., Any]
 
 
@@ -344,6 +346,7 @@ class DirectLoopSession:
                     payload["tools"] = openai_tools(self._config.tools)
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
+                round_finish_reason: str | None = None
                 try:
                     stream = self._client.stream_chat_completion(
                         self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
@@ -365,6 +368,8 @@ class DirectLoopSession:
                                     ev["data"]["billed_reuse"] = reuse
                                 events.append(ev)
                                 usage_seen = True
+                            elif chunk.kind == "done":
+                                round_finish_reason = chunk.finish_reason
                 except EgressRefused as exc:
                     return c.result(request_id, c.LAUNCH_REFUSED, events=events, detail=exc.cause)
                 except StreamCancelled:
@@ -388,6 +393,15 @@ class DirectLoopSession:
                     return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
                                     events=events, detail="cancelled")
                 calls = accumulate_tool_deltas(tool_deltas)
+                norm_reason = (round_finish_reason or "").strip().lower()
+                if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
+                    safe_reason = "".join(
+                        ch for ch in (round_finish_reason or "").strip() if 32 < ord(ch) < 127
+                    )[:64] or "missing_tool_calls"
+                    return c.result(
+                        request_id, c.ENGINE_ERROR, text="".join(text_parts),
+                        events=events, detail=f"incomplete stream: finish_reason={safe_reason}",
+                    )
                 assistant_text = "".join(round_text)
                 if calls:
                     wire_calls = [

@@ -1,24 +1,16 @@
 """Single zero-custody egress chokepoint for outbound direct-loop connections.
 
 Every outbound connection from ``recursion_loop`` and ``local_uds`` passes through
-``validate_egress`` before a socket is opened:
-  * Same-UID user-owned ``AF_UNIX`` sockets (``unix:///abs/path``), refusing leaf
-    symlinks, untrusted parent chains, group/world-writable or wrong-UID sockets,
-    and verifying peer UID via ``peercred.get_peer_cred`` on POSIX.
-  * Loopback HTTP (``127.0.0.1``, ``[::1]``, ``localhost``) for local inference
-    servers (``llama-server``, ``vLLM``, ``SGLang``).
-  * Explicitly allowlisted HTTPS provider endpoints with DNS lookup and IP pinning
-    enabled by default, refusing plaintext ``http://`` to non-loopback hosts,
-    cloud metadata, RFC1918, link-local, CGNAT, NAT64, reserved/obfuscated IPs,
-    unsafe proxy / ``NO_PROXY`` settings, and direct bypass around applicable proxies.
-  * Zero credential custody: ephemeral ``Authorization`` headers are fetched via
-    caller-supplied callables strictly at socket write time and never stored.
-  * All shown destination labels pass through ``recursion_core.shown_address``.
+``validate_egress`` before opening a socket: same-UID ``AF_UNIX`` sockets with
+POSIX ``peercred`` checks, loopback HTTP for local servers, and allowlisted HTTPS
+with bounded/cancellable DNS IP pinning, SSRF/proxy refusal, zero-custody auth
+injection at socket write time, and ``shown_address`` redaction on all errors.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import contextlib
 from dataclasses import dataclass, field, replace
 import ipaddress
 import os
@@ -27,7 +19,9 @@ import re
 import socket
 import ssl
 import stat
+import threading
 import time
+from typing import Any
 
 from recursion_core.child_env import policy as _policy
 from recursion_core.control_transport.peercred import PeerCred, get_peer_cred
@@ -35,8 +29,8 @@ from recursion_core.shown_address import shown_address
 
 __all__ = [
     "AuthProvider", "DEFAULT_ALLOWED_HTTPS_HOSTS", "DEFAULT_POLICY", "EgressBroker",
-    "EgressPolicy", "EgressRefused", "EgressTarget", "bearer_auth_provider",
-    "validate_egress", "validate_ip_address", "verify_uds_peer",
+    "EgressCancelled", "EgressPolicy", "EgressRefused", "EgressTarget", "EgressTimeout",
+    "bearer_auth_provider", "validate_egress", "validate_ip_address", "verify_uds_peer",
 ]
 
 DEFAULT_ALLOWED_HTTPS_HOSTS: frozenset[str] = frozenset({
@@ -93,6 +87,14 @@ class EgressRefused(ValueError):
 
     def __repr__(self) -> str:
         return f"EgressRefused(cause={self.cause!r}, target={self.target!r})"
+
+
+class EgressCancelled(RuntimeError):
+    """Outbound egress check or DNS lookup aborted because cancellation was requested."""
+
+
+class EgressTimeout(TimeoutError):
+    """Outbound egress check or DNS lookup exceeded its deadline."""
 
 
 def _egress_err(cause: str, shown: str = "") -> EgressRefused:
@@ -184,9 +186,7 @@ def validate_ip_address(raw_ip: str) -> str | None:
             return "ssrf_link_local_refused"
         if addr in _ULA_NET or addr.is_private:
             return "ssrf_private_ip_refused"
-        if addr.is_unspecified or addr.is_multicast or addr.is_reserved or not addr.is_global:
-            return "ssrf_reserved_ip_refused"
-        return None
+        return "ssrf_reserved_ip_refused" if (addr.is_unspecified or addr.is_multicast or addr.is_reserved or not addr.is_global) else None
     if any(addr in net for net in _METADATA_V4):
         return "ssrf_metadata_refused"
     if addr in _LINK_LOCAL_V4 or addr.is_link_local:
@@ -199,9 +199,7 @@ def validate_ip_address(raw_ip: str) -> str | None:
         return "ssrf_reserved_ip_refused"
     if any(addr in net for net in _RFC1918_NETS) or addr.is_private:
         return "ssrf_private_ip_refused"
-    if addr.is_multicast or addr.is_reserved or not addr.is_global:
-        return "ssrf_reserved_ip_refused"
-    return None
+    return "ssrf_reserved_ip_refused" if (addr.is_multicast or addr.is_reserved or not addr.is_global) else None
 
 
 def _parse_ip(bare_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -324,8 +322,56 @@ def _default_resolver(host: str, port: int) -> tuple[str, ...]:
     return tuple(seen)
 
 
-def _lookup_and_pin_ips(bare_host: str, port: int, resolver: Resolver | None, shown: str) -> tuple[str, ...]:
-    raw_ips = tuple((resolver or _default_resolver)(bare_host, port))
+def _check_egress_control(
+    cancel_event: Any, deadline_at: float | None, clock: Callable[[], float], stage: str,
+) -> float | None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise EgressCancelled(f"egress {stage} cancelled")
+    if deadline_at is None:
+        return None
+    rem = deadline_at - clock()
+    if rem <= 0:
+        raise EgressTimeout(f"egress {stage} timeout")
+    return rem
+
+
+def _run_resolver_bounded(
+    fn: Resolver, bare_host: str, port: int, *,
+    cancel_event: Any = None, timeout_s: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[str, ...]:
+    if timeout_s is not None and not (timeout_s > 0):
+        raise EgressTimeout("egress dns timeout")
+    deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+    _check_egress_control(cancel_event, deadline_at, clock, "dns")
+    if cancel_event is None and deadline_at is None:
+        return tuple(fn(bare_host, port))
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _lookup() -> None:
+        try:
+            box["ips"] = tuple(fn(bare_host, port))
+        except BaseException as exc:  # noqa: BLE001 - re-raised to caller
+            box["err"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=_lookup, name="recursion-dns-lookup", daemon=True).start()
+    while not done.is_set():
+        rem = _check_egress_control(cancel_event, deadline_at, clock, "dns")
+        done.wait(0.02 if rem is None else min(0.02, rem))
+    _check_egress_control(cancel_event, deadline_at, clock, "dns")
+    if "err" in box:
+        raise box["err"]
+    return box["ips"]
+
+
+def _lookup_and_pin_ips(bare_host: str, port: int, resolver: Resolver | None, shown: str, *,
+                        cancel_event: Any = None, timeout_s: float | None = None,
+                        clock: Callable[[], float] = time.monotonic) -> tuple[str, ...]:
+    raw_ips = _run_resolver_bounded(resolver or _default_resolver, bare_host, port,
+                                    cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
     if not raw_ips:
         raise _egress_err("dns_lookup_empty", shown)
     validated: list[str] = []
@@ -339,13 +385,10 @@ def _lookup_and_pin_ips(bare_host: str, port: int, resolver: Resolver | None, sh
     return tuple(validated)
 
 
-def validate_egress(
-    target: object,
-    *,
-    policy: EgressPolicy = DEFAULT_POLICY,
-    env: Mapping[str, str] | None = None,
-    resolver: Resolver | None = None,
-) -> EgressTarget:
+def validate_egress(target: object, *, policy: EgressPolicy = DEFAULT_POLICY,
+                    env: Mapping[str, str] | None = None, resolver: Resolver | None = None,
+                    cancel_event: Any = None, timeout_s: float | None = None,
+                    clock: Callable[[], float] = time.monotonic) -> EgressTarget:
     """Validate an outbound URL or ``unix://`` UDS target before any socket is created."""
     if type(policy) is not EgressPolicy:
         raise TypeError("policy must be an EgressPolicy")
@@ -397,7 +440,8 @@ def validate_egress(
     proxy_req = _check_proxy_env(effective_env, bare_host, "https", is_loopback=False)
     pinned_ips: tuple[str, ...] = (str(canonical_ip),) if canonical_ip is not None else ()
     if not pinned_ips and (resolver is not None or policy.resolve_dns):
-        pinned_ips = _lookup_and_pin_ips(bare_host, port, resolver, shown)
+        pinned_ips = _lookup_and_pin_ips(bare_host, port, resolver, shown,
+                                         cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
     label = f"[{bare_host}]" if ":" in bare_host else bare_host
     port_part = "" if port == 443 else f":{port}"
     return EgressTarget("https", "https", bare_host, port, path, f"https://{label}{port_part}",
@@ -433,12 +477,8 @@ def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credenti
 
 
 def _format_http_request(
-    target: EgressTarget,
-    method: str,
-    path: str,
-    headers: Mapping[str, str] | Sequence[tuple[str, str]],
-    body: bytes,
-    *,
+    target: EgressTarget, method: str, path: str,
+    headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
     auth_provider: AuthProvider | None = None,
 ) -> bytes:
     shown = shown_address(target.origin, schemes=_SHOWN_SCHEMES)
@@ -484,31 +524,36 @@ def _format_http_request(
 
 def _safe_shut(sock: socket.socket | None) -> None:
     if sock is not None:
-        try:
+        with contextlib.suppress(OSError):
             sock.close()
-        except OSError:
-            pass
 
 
-def _dial_pinned_ips(pinned_ips: tuple[str, ...], port: int, timeout_s: float) -> socket.socket:
+def _default_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _dial_pinned_ips(
+    pinned_ips: tuple[str, ...], port: int, timeout_s: float, *,
+    cancel_event: Any = None, clock: Callable[[], float] = time.monotonic,
+) -> socket.socket:
     """Connect strictly to validated pinned IP literals, enforcing timeout before every connect."""
     if not pinned_ips:
         raise EgressRefused("dns_pin_required")
-    deadline = time.monotonic() + max(0.001, float(timeout_s))
+    deadline = clock() + max(0.001, float(timeout_s))
     last_err: OSError | None = None
     for dial_ip in pinned_ips:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("connect deadline exceeded")
-        family = socket.AF_INET6 if ":" in dial_ip else socket.AF_INET
-        raw_sock = socket.socket(family, socket.SOCK_STREAM)
+        remaining = _check_egress_control(cancel_event, deadline, clock, "connect")
+        assert remaining is not None
+        raw_sock = socket.socket(socket.AF_INET6 if ":" in dial_ip else socket.AF_INET, socket.SOCK_STREAM)
         try:
             raw_sock.settimeout(remaining)
             raw_sock.connect((dial_ip, port))
-            try:
+            with contextlib.suppress(OSError):
                 raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
             return raw_sock
         except OSError as exc:
             _safe_shut(raw_sock)
@@ -538,31 +583,37 @@ class EgressBroker:
                 f"allow_https={p.allow_https!r}, https_hosts={len(p.allowed_https_hosts)})")
 
     def validate(self, target: object, *, env: Mapping[str, str] | None = None,
-                 resolver: Resolver | None = None) -> EgressTarget:
-        return validate_egress(target, policy=self._policy, env=env, resolver=resolver)
+                 resolver: Resolver | None = None, cancel_event: Any = None,
+                 timeout_s: float | None = None, clock: Callable[[], float] = time.monotonic) -> EgressTarget:
+        return validate_egress(target, policy=self._policy, env=env, resolver=resolver,
+                               cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
 
     def open_socket(
-        self,
-        target: object,
-        *,
-        timeout_s: float = 10.0,
-        env: Mapping[str, str] | None = None,
-        resolver: Resolver | None = None,
-        ssl_context: ssl.SSLContext | None = None,
+        self, target: object, *, timeout_s: float = 10.0,
+        env: Mapping[str, str] | None = None, resolver: Resolver | None = None,
+        ssl_context: ssl.SSLContext | None = None, cancel_event: Any = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> tuple[socket.socket, EgressTarget]:
         """Validate ``target`` with mandatory IP pinning and proxy enforcement, then connect."""
+        if not (timeout_s > 0):
+            raise EgressTimeout("egress connect timeout")
+        deadline_at = clock() + float(timeout_s)
+        _check_egress_control(cancel_event, deadline_at, clock, "connect")
         strict_policy = self._policy if self._policy.resolve_dns else replace(self._policy, resolve_dns=True)
-        validated = validate_egress(target, policy=strict_policy, env=env, resolver=resolver)
+        validated = validate_egress(target, policy=strict_policy, env=env, resolver=resolver,
+                                    cancel_event=cancel_event, timeout_s=timeout_s, clock=clock)
         shown = shown_address(validated.origin, schemes=_SHOWN_SCHEMES)
         if validated.proxy_required:
             raise _egress_err("proxy_not_supported", shown)
+        rem_s = _check_egress_control(cancel_event, deadline_at, clock, "connect")
+        assert rem_s is not None
         if validated.transport == "uds":
             af_unix = getattr(socket, "AF_UNIX", None)
             if af_unix is None or validated.uds_path is None:
                 raise _egress_err("uds_unsupported", shown)
             sock = socket.socket(af_unix, socket.SOCK_STREAM)
             try:
-                sock.settimeout(timeout_s)
+                sock.settimeout(rem_s)
                 sock.connect(validated.uds_path)
                 if self._policy.require_same_uid_uds:
                     verify_uds_peer(sock)
@@ -570,32 +621,22 @@ class EgressBroker:
             except BaseException:
                 _safe_shut(sock)
                 raise
-        raw_sock = _dial_pinned_ips(validated.resolved_ips, validated.port, timeout_s)
+        raw_sock = _dial_pinned_ips(validated.resolved_ips, validated.port, rem_s,
+                                    cancel_event=cancel_event, clock=clock)
         if validated.transport == "loopback_http":
             return raw_sock, validated
-        ctx = ssl_context
-        if ctx is None:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = True
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx = ssl_context or _default_ssl_context()
         try:
-            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=validated.host)
+            rem_tls = _check_egress_control(cancel_event, deadline_at, clock, "connect")
+            assert rem_tls is not None
+            raw_sock.settimeout(rem_tls)
+            return ctx.wrap_socket(raw_sock, server_hostname=validated.host), validated
         except BaseException:
             _safe_shut(raw_sock)
             raise
-        return tls_sock, validated
 
-    def write_http_request(
-        self,
-        sock: socket.socket,
-        target: EgressTarget,
-        method: str,
-        path: str,
-        headers: Mapping[str, str] | Sequence[tuple[str, str]],
-        body: bytes,
-        *,
-        auth_provider: AuthProvider | None = None,
-    ) -> None:
+    def write_http_request(self, sock: socket.socket, target: EgressTarget, method: str, path: str,
+                           headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
+                           auth_provider: AuthProvider | None = None) -> None:
         """Write an HTTP/1.1 request to ``sock`` with zero-custody auth injection."""
         sock.sendall(_format_http_request(target, method, path, headers, body, auth_provider=auth_provider))

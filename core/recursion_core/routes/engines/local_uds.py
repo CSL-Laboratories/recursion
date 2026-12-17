@@ -20,7 +20,9 @@ import threading
 import time
 from typing import NamedTuple
 
-from recursion_core.child_env.egress_broker import AuthProvider, EgressBroker, EgressTarget, Resolver
+from recursion_core.child_env.egress_broker import (
+    AuthProvider, EgressBroker, EgressCancelled, EgressTarget, EgressTimeout, Resolver,
+)
 from recursion_core.routes import serving_profile as sp
 
 __all__ = [
@@ -377,6 +379,21 @@ def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChu
         fr = first.get("finish_reason")
         if isinstance(fr, str) and fr:
             finish_reason = fr
+    elif isinstance(obj.get("message"), Mapping):
+        _collect_block_chunks(obj["message"], chunks)
+    elif isinstance(obj.get("delta"), Mapping):
+        delta_text = obj["delta"].get("text")
+        if isinstance(delta_text, str) and delta_text:
+            chunks.append(StreamChunk("text_delta", text=delta_text))
+    if finish_reason is None:
+        for cand in (
+            obj.get("finish_reason"), obj.get("stop_reason"), obj.get("done_reason"),
+            obj["delta"].get("stop_reason") if isinstance(obj.get("delta"), Mapping) else None,
+            obj["message"].get("stop_reason") if isinstance(obj.get("message"), Mapping) else None,
+        ):
+            if isinstance(cand, str) and cand:
+                finish_reason = cand
+                break
     usage = _extract_usage(obj.get("usage"))
     if usage is not None:
         chunks.append(StreamChunk("usage", usage=usage))
@@ -493,9 +510,15 @@ class LocalUdsClient:
                 body_dict.setdefault("stream_options", {"include_usage": True})
         body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         connect_timeout = self._limits.connect_timeout_s if rem_pre is None else min(self._limits.connect_timeout_s, rem_pre)
-        sock, target = self._broker.open_socket(
-            endpoint, timeout_s=connect_timeout, env=proxy_env, resolver=resolver, ssl_context=self._ssl_context,
-        )
+        try:
+            sock, target = self._broker.open_socket(
+                endpoint, timeout_s=connect_timeout, env=proxy_env, resolver=resolver,
+                ssl_context=self._ssl_context, cancel_event=cancel_event, clock=self._clock,
+            )
+        except EgressCancelled:
+            raise StreamCancelled("stream cancelled during connect") from None
+        except (EgressTimeout, TimeoutError, socket.timeout):
+            raise StreamTimeout("stream deadline exceeded during connect") from None
         try:
             rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
             sock.settimeout(self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post))

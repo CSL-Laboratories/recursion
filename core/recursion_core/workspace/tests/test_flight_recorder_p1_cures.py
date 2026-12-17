@@ -13,7 +13,8 @@ from recursion_core.control import hooks as control_hooks
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
 from recursion_core.vfs.capture import snapshot_from_files
-from recursion_core.vfs.overlay import Mount
+from recursion_core.vfs.names import NameRefused
+from recursion_core.vfs.overlay import Mount, VfsError
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace.flight_recorder import (
     AmbientBoundary,
@@ -375,6 +376,107 @@ class FlightRecorderP1CureTests(unittest.TestCase):
             events_hooks.unbind_turnlog(hooks_churn)
             self.assertEqual(errors, [])
             self.assertIsNone(events_hooks.turnlog_of(hooks_churn))
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    @_NEED_LOCK
+    def test_r16_detached_case_conflict_enforcement_and_post_delete_allow(self) -> None:
+        rubric_a = SplitRubric((
+            RubricCheck("a_val", "file_contains", path="/a", expected="replacement"),
+            RubricCheck("ok", "all_tool_exits_ok"),
+        ))
+        patch_create_a = "--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+replacement\n"
+        patch_create_upper_a = "--- /dev/null\n+++ b/A\n@@ -0,0 +1 @@\n+dup\n"
+        patch_rename_a = (
+            "--- a/A\n+++ /dev/null\n@@ -1 +0,0 @@\n-alpha\n"
+            "--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+replacement\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="r16-case-") as tmp:
+            # 1) Exact repro: /A + /seen, capture list_dir("/") + read_file("/seen") only.
+            mount1 = Mount(snapshot_from_files({"/A": b"alpha\n", "/seen": b"s\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s1 = rec.start_session("r16-exact", mount1, mount1.fork(mount1.main))
+                s1.list_dir("/")
+                s1.read_file("/seen")
+                live1, rc1 = s1.finish(failed=True, hard_task=True)
+                self.assertTrue(rc1.promoted)
+                db_path = Path(rec.turnlog.path)
+            cold1 = load_bundle_from_turnlog(db_path, "r16-exact")
+            for rlf in (compile_counterfactual_rl_fixture(live1, rubric_a),
+                        compile_counterfactual_rl_fixture(cold1, rubric_a)):
+                with self.assertRaises(NameRefused) as cm_w:
+                    rlf.evaluate((TrajectoryAction("vfs.write", "/a", {"content_utf8": "replacement"}),), use_flipped=False)
+                self.assertEqual(cm_w.exception.code, "case_conflict")
+                with self.assertRaises(NameRefused) as cm_p:
+                    rlf.evaluate((TrajectoryAction("vfs.apply_patch", None, {"patch": patch_create_a}),), use_flipped=False)
+                self.assertEqual(cm_p.exception.code, "case_conflict")
+                with self.assertRaises(VfsError) as cm_e:
+                    rlf.evaluate((TrajectoryAction("vfs.apply_patch", None, {"patch": patch_create_upper_a}),), use_flipped=False)
+                self.assertEqual(cm_e.exception.code, "exists")
+
+            # 2) Ancestor case conflicts: shallow list_dir("/") on /Dir/x and /FileAnc, plus deep list_dir("/Dir/Sub").
+            mount2 = Mount(snapshot_from_files({"/Dir/Sub/x": b"x\n", "/FileAnc": b"f\n", "/seen": b"s\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s2 = rec.start_session("r16-anc", mount2, mount2.fork(mount2.main))
+                s2.list_dir("/")
+                s2.read_file("/seen")
+                live2, _ = s2.finish(failed=True, hard_task=True)
+                s2d = rec.start_session("r16-deep", mount2, mount2.fork(mount2.main))
+                s2d.list_dir("/Dir/Sub")
+                s2d.read_file("/seen")
+                s2d.finish(failed=True, hard_task=True)
+            cold2 = load_bundle_from_turnlog(db_path, "r16-anc")
+            for rlf in (compile_counterfactual_rl_fixture(live2, rubric_a),
+                        compile_counterfactual_rl_fixture(cold2, rubric_a)):
+                for bad_path in ("/dir/y", "/dir", "/fileanc/child"):
+                    with self.assertRaises(NameRefused) as cm_anc:
+                        rlf.evaluate((TrajectoryAction("vfs.write", bad_path, {"content_utf8": "v"}),), use_flipped=False)
+                    self.assertEqual(cm_anc.exception.code, "case_conflict")
+            cold2d = load_bundle_from_turnlog(db_path, "r16-deep")
+            rlf2d = compile_counterfactual_rl_fixture(cold2d, rubric_a)
+            for bad_path in ("/dir/y", "/Dir/sub/y", "/Dir/Sub/X"):
+                with self.assertRaises(NameRefused) as cm_d:
+                    rlf2d.evaluate((TrajectoryAction("vfs.write", bad_path, {"content_utf8": "v"}),), use_flipped=False)
+                self.assertEqual(cm_d.exception.code, "case_conflict")
+            with self.assertRaises(VfsError) as cm_dir:
+                rlf2d.evaluate((TrajectoryAction("vfs.write", "/Dir", {"content_utf8": "v"}),), use_flipped=False)
+            self.assertEqual(cm_dir.exception.code, "is_a_directory")
+
+            # 3) Deleting /A first (or same-patch rename) and emptying /Dir allow writing /a and /dir/y.
+            mount3 = Mount(snapshot_from_files({"/A": b"alpha\n", "/Dir/x": b"x\n", "/seen": b"s\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s3 = rec.start_session("r16-del", mount3, mount3.fork(mount3.main))
+                s3.list_dir("/")
+                s3.list_dir("/Dir")
+                s3.read_file("/A")
+                s3.read_file("/Dir/x")
+                live3, _ = s3.finish(failed=True, hard_task=True)
+            cold3 = load_bundle_from_turnlog(db_path, "r16-del")
+            rubric_del = SplitRubric((
+                RubricCheck("a_new", "file_contains", path="/a", expected="replacement"),
+                RubricCheck("A_gone", "file_absent", path="/A"),
+                RubricCheck("ok", "all_tool_exits_ok"),
+            ))
+            rubric_dir = SplitRubric((
+                RubricCheck("y_ok", "file_contains", path="/dir/y", expected="ok"),
+                RubricCheck("ok", "all_tool_exits_ok"),
+            ))
+            for src in (live3, cold3):
+                rlf_del = compile_counterfactual_rl_fixture(src, rubric_del)
+                _b1, v1 = rlf_del.evaluate((
+                    TrajectoryAction("vfs.delete", "/A"),
+                    TrajectoryAction("vfs.write", "/a", {"content_utf8": "replacement"}),
+                ), use_flipped=False)
+                self.assertEqual(v1.verdict, "PASS")
+                _b2, v2 = rlf_del.evaluate((
+                    TrajectoryAction("vfs.apply_patch", None, {"patch": patch_rename_a}),
+                ), use_flipped=False)
+                self.assertEqual(v2.verdict, "PASS")
+                rlf_dir = compile_counterfactual_rl_fixture(src, rubric_dir)
+                _b3, v3 = rlf_dir.evaluate((
+                    TrajectoryAction("vfs.delete", "/Dir/x"),
+                    TrajectoryAction("vfs.write", "/dir/y", {"content_utf8": "ok"}),
+                ), use_flipped=False)
+                self.assertEqual(v3.verdict, "PASS")
             self.assertEqual(turnlog.open_handles(), 0)
 
 

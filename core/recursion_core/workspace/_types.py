@@ -58,14 +58,7 @@ class AmbientBoundary:
     target_constraints: tuple[tuple[str, str], ...] = ()
 
     @classmethod
-    def create(
-        cls,
-        *,
-        permissions=(),
-        feature_flags=None,
-        env_boundary=None,
-        target_constraints=None,
-    ) -> "AmbientBoundary":
+    def create(cls, *, permissions=(), feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
         return cls(
             permissions=tuple(sorted({str(p) for p in permissions})),
             feature_flags=tuple(sorted((str(k), bool(v)) for k, v in (feature_flags or {}).items())),
@@ -82,14 +75,7 @@ class AmbientBoundary:
     def constraints_dict(self) -> dict[str, str]:
         return dict(self.target_constraints)
 
-    def with_updates(
-        self,
-        *,
-        permissions=None,
-        feature_flags=None,
-        env_boundary=None,
-        target_constraints=None,
-    ) -> "AmbientBoundary":
+    def with_updates(self, *, permissions=None, feature_flags=None, env_boundary=None, target_constraints=None) -> "AmbientBoundary":
         new_flags = {**self.flags_dict(), **{str(k): bool(v) for k, v in (feature_flags or {}).items()}}
         new_env = {**self.env_dict(), **{str(k): str(v) for k, v in (env_boundary or {}).items()}}
         new_cons = {**self.constraints_dict(), **{str(k): str(v) for k, v in (target_constraints or {}).items()}}
@@ -199,14 +185,8 @@ class BoundarySnapshot(NamedTuple):
         return tuple(sorted(p for p in self.write_set if self.write_pre_values.get(p) != self.write_post_values.get(p)))
 
 
-def boundary_maps_ram_bytes(
-    read_set,
-    write_set,
-    read_pre_values: dict,
-    write_pre_values: dict,
-    write_post_values: dict,
-    dir_listings,
-) -> int:
+def boundary_maps_ram_bytes(read_set, write_set, read_pre_values: dict, write_pre_values: dict,
+                            write_post_values: dict, dir_listings) -> int:
     """Canonical RAM byte accounting for all touched-set and directory-listing boundary maps."""
     dl_obj = ({d: [[n, k] for n, k in ents] for d, ents in sorted(dir_listings.items())}
               if isinstance(dir_listings, dict)
@@ -599,21 +579,43 @@ def check_partial_write_conflicts(
     partial_dir_listings: dict[str, tuple[tuple[str, str], ...]],
     write_post: dict[str, str | None],
     deleted_paths=(),
+    patch_text: str | None = None,
 ) -> None:
-    """Reject writes onto captured non-empty dirs or beneath captured live files in partial replay."""
+    """Reject writes onto captured dirs, beneath live files, existing patch creates, or case conflicts."""
     proj_wp = {**write_post, **{p: None for p in deleted_paths}} if deleted_paths else write_post
-    targets = (paths,) if isinstance(paths, str) else paths
-    for canon in targets:
-        parts = canon.lstrip("/").split("/")
-        parent = "/" if len(parts) <= 1 else "/" + "/".join(parts[:-1])
-        parent_entries = partial_dir_listings.get(parent)
-        is_listed_dir = parent_entries is not None and any(n == parts[-1] and k == "dir" for n, k in parent_entries)
-        if (is_listed_dir or canon in partial_dir_listings) and _dir_is_nonempty(canon, partial_dir_listings, proj_wp):
-            raise VfsError("is_a_directory", f"{canon} is a directory")
-        for depth in range(1, len(parts)):
-            anc = "/" + "/".join(parts[:depth])
-            if is_dir_listed_file(anc, partial_dir_listings) and proj_wp.get(anc, "UNTOUCHED") is not None:
+    live_files: set[str] = set()
+    live_dirs: set[str] = set()
+    case_map: dict[str, str] = {}
+    for dir_path, entries in partial_dir_listings.items():
+        for name, kind in entries:
+            child = f"/{name}" if dir_path == "/" else f"{dir_path}/{name}"
+            if kind == "file" and proj_wp.get(child, "UNTOUCHED") is not None:
+                live_files.add(child)
+            elif kind == "dir" and _dir_is_nonempty(child, partial_dir_listings, proj_wp):
+                live_dirs.add(child)
+            else:
+                continue
+            ancs = vfs_names.ancestors(child)
+            live_dirs.update(ancs)
+            for spelled in ancs + (child,):
+                case_map.setdefault(spelled.lower(), spelled)
+    create_set = (
+        {new for old, new, _ in vfs_ops.parse_patch(patch_text) if old is None and new is not None}
+        if patch_text is not None else ()
+    )
+    for canon in ((paths,) if isinstance(paths, str) else paths):
+        if canon in create_set and canon in live_files:
+            raise VfsError("exists", f"{canon} is created by the patch but exists")
+        ancs = vfs_names.ancestors(canon)
+        for anc in ancs:
+            if anc in live_files:
                 raise VfsError("not_a_directory", f"{anc} is a file")
+        if canon in live_dirs:
+            raise VfsError("is_a_directory", f"{canon} is a directory")
+        for spelled in ancs + (canon,):
+            other = case_map.get(spelled.lower())
+            if other is not None and other != spelled:
+                raise vfs_names.NameRefused("case_conflict", "%r and %r differ only in case" % (other, spelled))
 
 
 def overlay_partial_dir_listing(

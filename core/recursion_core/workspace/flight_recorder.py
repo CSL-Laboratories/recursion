@@ -288,7 +288,7 @@ class RecordedSession:
             del_paths = [t for t, b in post_preview if b is None]
             live_paths = [t for t, b in post_preview if b is not None]
             if live_paths and self._partial_workspace and self._partial_dir_listings is not None:
-                _wt.check_partial_write_conflicts(live_paths, self._partial_dir_listings, self._write_post, del_paths)
+                _wt.check_partial_write_conflicts(live_paths, self._partial_dir_listings, self._write_post, del_paths, patch_text)
             emptied_dirs = (_wt.emptied_ancestor_dir_listings(self._t0_view, cur_view, del_paths, self._dir_listings, live_paths=live_paths)
                             if del_paths and not self._partial_workspace else None)
             self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,

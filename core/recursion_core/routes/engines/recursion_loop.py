@@ -38,8 +38,8 @@ from recursion_core.routes import serving_profile as sp
 from recursion_core.routes import usage as u
 from recursion_core.routes.base import Credentials, RouteAdapter
 from recursion_core.routes.engines._loop_helpers import (
-    CombinedCancel, accumulate_tool_deltas, combine_cancel, compact_history_records,
-    openai_messages, openai_tools, run_tool_cancellable, usage_event,
+    CombinedCancel, TurnUsageAccumulator, accumulate_tool_deltas, combine_cancel,
+    compact_history_records, openai_messages, openai_tools, run_tool_cancellable,
 )
 from recursion_core.routes.engines.local_uds import (
     DEFAULT_LIMITS, LocalUdsClient, StreamCancelled, StreamHttpError,
@@ -314,8 +314,15 @@ class DirectLoopSession:
             eff_deadline = deadline_at if deadline_at is not None else self._clock() + 60.0
             events: list[dict] = []
             text_parts: list[str] = []
-            usage_seen = False
+            usage_acc = TurnUsageAccumulator(ENGINE, connection_id, self._model, self._profile)
             turn_input = prompt
+
+            def _finish(code: str | None, *, detail: str = "", include_text: bool = True,
+                        unread_if_empty: bool = False) -> dict:
+                usage_acc.emit_turn(events, unread_if_empty=unread_if_empty)
+                return c.result(request_id, code, text="".join(text_parts) if include_text else "",
+                                events=events, detail=detail)
+
             outbound_headers = {
                 "accept": "text/event-stream", "content-type": "application/json",
                 "user-agent": f"{self._plan_settings.client_name}/1.0",
@@ -324,21 +331,19 @@ class DirectLoopSession:
                 outbound_headers[k] = v
             for round_idx in range(self._config.max_turns):
                 if cancel_event is not None and cancel_event.is_set():
-                    return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                    events=events, detail="cancelled")
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
                 if self._clock() >= eff_deadline:
-                    return c.result(request_id, c.DEADLINE_EXCEEDED, text="".join(text_parts),
-                                    events=events, detail="recursion deadline")
+                    return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
                 try:
                     plan, snap_hist = self._plan_and_guard(
                         turn_input, outbound_headers, events,
                         inter_turn_gap_s=inter_turn_gap_s if round_idx == 0 else 0,
                     )
                 except (pcp.HeaderRefused, pcp.HeadJitter, sp.PrefixJitter) as exc:
-                    return c.result(request_id, c.LAUNCH_REFUSED, events=events, detail=str(exc))
+                    return _finish(c.LAUNCH_REFUSED, include_text=False, detail=str(exc))
                 except cg.CompactionRefused as exc:
                     detail = "context_full" if "context full" in str(exc) else "compaction_refused"
-                    return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts), events=events, detail=detail)
+                    return _finish(c.ENGINE_ERROR, detail=detail)
                 messages = openai_messages(self._config.system_prompt, self._pinned_rules(),
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
@@ -347,69 +352,64 @@ class DirectLoopSession:
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
                 round_finish_reason: str | None = None
+                round_usage: dict[str, int] = {}
                 try:
                     stream = self._client.stream_chat_completion(
                         self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
                         cancel_event=cancel_event, deadline_at=eff_deadline, proxy_env=proxy_env,
                         local_engine=self._config.local_engine,
                     )
-                    with contextlib.closing(stream):
-                        for chunk in stream:
-                            if chunk.kind == "text_delta" and chunk.text:
-                                round_text.append(chunk.text)
-                                text_parts.append(chunk.text)
-                                if on_delta is not None:
-                                    on_delta(chunk.text)
-                            elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
-                                tool_deltas.append(chunk.tool_call)
-                            elif chunk.kind == "usage" and chunk.usage is not None:
-                                ev, reuse = usage_event(ENGINE, chunk.usage, connection_id, self._model, self._profile)
-                                if reuse is not None:
-                                    ev["data"]["billed_reuse"] = reuse
-                                events.append(ev)
-                                usage_seen = True
-                            elif chunk.kind == "done":
-                                round_finish_reason = chunk.finish_reason
+                    try:
+                        with contextlib.closing(stream):
+                            for chunk in stream:
+                                if chunk.kind == "text_delta" and chunk.text:
+                                    round_text.append(chunk.text)
+                                    text_parts.append(chunk.text)
+                                    if on_delta is not None:
+                                        on_delta(chunk.text)
+                                elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
+                                    tool_deltas.append(chunk.tool_call)
+                                elif chunk.kind == "usage" and chunk.usage is not None:
+                                    for key in u.COUNTS:
+                                        val = u.whole(chunk.usage.get(key))
+                                        if val is not None:
+                                            round_usage[key] = val
+                                elif chunk.kind == "done":
+                                    round_finish_reason = chunk.finish_reason
+                    finally:
+                        if round_usage:
+                            usage_acc.record_round(round_usage)
                 except EgressRefused as exc:
-                    return c.result(request_id, c.LAUNCH_REFUSED, events=events, detail=exc.cause)
+                    return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
                 except StreamCancelled:
-                    return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                    events=events, detail="cancelled")
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
                 except StreamTimeout:
                     if cancel_event is not None and cancel_event.is_set():
-                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                        events=events, detail="cancelled")
-                    return c.result(request_id, c.DEADLINE_EXCEEDED, text="".join(text_parts),
-                                    events=events, detail="recursion deadline")
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
                 except StreamLimitExceeded:
-                    return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
-                                    events=events, detail="output_limit")
+                    return _finish(c.ENGINE_ERROR, detail="output_limit")
                 except StreamProtocolError as exc:
-                    return c.result(request_id, c.PROTOCOL_ERROR, text="".join(text_parts),
-                                    events=events, detail=str(exc))
+                    return _finish(c.PROTOCOL_ERROR, detail=str(exc))
                 except StreamHttpError as exc:
+                    usage_acc.emit_turn(events)
                     return self._http_error_result(request_id, exc, text_parts, events)
                 except OSError as exc:
                     if cancel_event is not None and cancel_event.is_set():
-                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                        events=events, detail="cancelled")
-                    return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
-                                    events=events, detail=f"engine io: {type(exc).__name__}")
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    return _finish(c.ENGINE_ERROR, detail=f"engine io: {type(exc).__name__}")
                 if cancel_event is not None and cancel_event.is_set():
-                    return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                    events=events, detail="cancelled")
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
                 calls = accumulate_tool_deltas(tool_deltas)
                 norm_reason = (round_finish_reason or "").strip().lower()
                 if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
                     safe_reason = "".join(
                         ch for ch in (round_finish_reason or "").strip() if 32 < ord(ch) < 127
                     )[:64] or "missing_tool_calls"
-                    return c.result(
-                        request_id, c.ENGINE_ERROR, text="".join(text_parts),
-                        events=events, detail=f"incomplete stream: finish_reason={safe_reason}",
-                    )
+                    return _finish(c.ENGINE_ERROR, detail=f"incomplete stream: finish_reason={safe_reason}")
                 assistant_text = "".join(round_text)
                 if calls:
+                    usage_acc.emit_call(events)
                     wire_calls = [
                         {"id": item["id"], "type": "function",
                          "function": {"name": item["name"], "arguments": item["arguments"]}}
@@ -421,14 +421,11 @@ class DirectLoopSession:
                             on_worker=on_worker, on_worker_done=on_worker_done,
                         )
                     except StreamCancelled:
-                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                        events=events, detail="cancelled")
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
                     except StreamTimeout:
-                        return c.result(request_id, c.DEADLINE_EXCEEDED, text="".join(text_parts),
-                                        events=events, detail="recursion deadline")
+                        return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
                     if cancel_event is not None and cancel_event.is_set():
-                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
-                                        events=events, detail="cancelled")
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
                     if turn_input:
                         self._history.append({"role": "user", "content": turn_input})
                     self._history.append({"role": "assistant", "content": assistant_text, "tool_calls": wire_calls})
@@ -438,11 +435,8 @@ class DirectLoopSession:
                 if turn_input:
                     self._history.append({"role": "user", "content": turn_input})
                 self._history.append({"role": "assistant", "content": assistant_text})
-                if not usage_seen:
-                    events.append(u.unread(f"{ENGINE}.usage", connection_id, self._model, "turn", "no_report"))
-                return c.result(request_id, None, text="".join(text_parts), events=events)
-            return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
-                            events=events, detail="max_turns_exceeded")
+                return _finish(None, unread_if_empty=True)
+            return _finish(c.ENGINE_ERROR, detail="max_turns_exceeded")
 
     def _http_error_result(self, request_id: str, exc: StreamHttpError,
                            text_parts: list[str], events: list[dict]) -> dict:

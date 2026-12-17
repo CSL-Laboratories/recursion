@@ -15,6 +15,7 @@ from recursion_core.routes.engines.local_uds import StreamCancelled, StreamTimeo
 
 __all__ = [
     "CombinedCancel",
+    "TurnUsageAccumulator",
     "accepts_cancel_event",
     "accumulate_tool_deltas",
     "combine_cancel",
@@ -242,15 +243,85 @@ def run_tool_cancellable(
     return box.get("output")
 
 
-def usage_event(engine: str, raw_usage: Mapping[str, int], connection_id: str, model: str,
-                profile: sp.Profile, *, span: str = "turn") -> tuple[dict, float | None]:
+def _usage_payload(connection_id: str, model: str, span: str, raw_usage: Mapping[str, int], *,
+                   partial_keys: frozenset[str] = frozenset()) -> dict:
     counts: dict[str, dict] = {}
     for key in u.COUNTS:
         val = u.whole(raw_usage.get(key))
         if val is not None:
-            counts[key] = u.measure(val, "known" if val > 0 else "lower_bound", "observed")
-    payload = u.payload(connection_id, model, span, counts)
-    return u.event(f"{engine}.usage", {span: payload}), sp.billed_reuse(profile, payload)
+            qual = "known" if (val > 0 and key not in partial_keys) else "lower_bound"
+            counts[key] = u.measure(val, qual, "observed")
+    return u.payload(connection_id, model, span, counts)
+
+
+def usage_event(engine: str, raw_usage: Mapping[str, int], connection_id: str, model: str,
+                profile: sp.Profile, *, span: str = "turn",
+                call_usage: Mapping[str, int] | None = None,
+                partial_keys: frozenset[str] = frozenset()) -> tuple[dict, float | None]:
+    primary = _usage_payload(connection_id, model, span, raw_usage, partial_keys=partial_keys)
+    spans: dict[str, dict] = {}
+    if call_usage is not None and span != "call":
+        spans["call"] = _usage_payload(connection_id, model, "call", call_usage)
+    spans[span] = primary
+    return u.event(f"{engine}.usage", spans), sp.billed_reuse(profile, primary)
+
+
+class TurnUsageAccumulator:
+    """Aggregate per-call usage across tool rounds and publish one cumulative ``turn`` total."""
+
+    __slots__ = ("_engine", "_conn", "_model", "_profile", "_totals",
+                 "_key_rounds", "_rounds", "_pending_call", "_emitted")
+
+    def __init__(self, engine: str, connection_id: str, model: str, profile: sp.Profile) -> None:
+        self._engine, self._conn, self._model, self._profile = engine, connection_id, model, profile
+        self._totals: dict[str, int] = {}
+        self._key_rounds: dict[str, int] = {}
+        self._rounds = 0
+        self._pending_call: dict[str, int] | None = None
+        self._emitted = False
+
+    def record_round(self, raw_usage: Mapping[str, int]) -> None:
+        clean: dict[str, int] = {}
+        for key in u.COUNTS:
+            val = u.whole(raw_usage.get(key))
+            if val is not None:
+                clean[key] = val
+        if not clean:
+            return
+        self._rounds += 1
+        for key, val in clean.items():
+            self._totals[key] = min(u.MAX_EXACT, self._totals.get(key, 0) + val)
+            self._key_rounds[key] = self._key_rounds.get(key, 0) + 1
+        self._pending_call = clean
+
+    def emit_call(self, events: list[dict]) -> None:
+        if self._pending_call is None:
+            return
+        ev, reuse = usage_event(
+            self._engine, self._pending_call, self._conn, self._model, self._profile, span="call",
+        )
+        if reuse is not None:
+            ev["data"]["billed_reuse"] = reuse
+        events.append(ev)
+        self._pending_call = None
+
+    def emit_turn(self, events: list[dict], *, unread_if_empty: bool = False) -> None:
+        if self._emitted:
+            return
+        if self._totals:
+            partial = frozenset(k for k, cnt in self._key_rounds.items() if cnt < self._rounds)
+            ev, reuse = usage_event(
+                self._engine, self._totals, self._conn, self._model, self._profile,
+                span="turn", call_usage=self._pending_call, partial_keys=partial,
+            )
+            if reuse is not None:
+                ev["data"]["billed_reuse"] = reuse
+            events.append(ev)
+            self._pending_call = None
+            self._emitted = True
+        elif unread_if_empty:
+            events.append(u.unread(f"{self._engine}.usage", self._conn, self._model, "turn", "no_report"))
+            self._emitted = True
 
 
 def accumulate_tool_deltas(deltas: Sequence[ToolCallDelta]) -> list[dict[str, Any]]:

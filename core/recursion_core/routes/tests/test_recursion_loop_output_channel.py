@@ -21,7 +21,7 @@ from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.registry import InMemoryRunRegistry
 from recursion_core.daemon import _fleet_launcher, _in_process_launcher, control_adapter, launcher as daemon_launcher
-from recursion_core.gui.workspace_stream import read_stream
+from recursion_core.gui.workspace_stream import read_stream, usage_of
 from recursion_core.routes import ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
 from recursion_core.routes.engines import local_uds, recursion_loop as rl
@@ -539,6 +539,64 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         self.assertEqual((r2["status"], r2["code"], r2["text"]), ("ok", None, "tool-done"))
         self.assertEqual(executed, [("echo", {"v": 7})])
         self.assertGreaterEqual(len(session.history), 7)
+
+    def test_multi_round_tool_loop_aggregates_turn_usage_for_events_and_gui_usage_of(self) -> None:
+        def handler(conn, _req, idx, _stop) -> None:
+            if idx == 0:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "tc-u1", "function": {"name": "calc", "arguments": '{"n":3}'}},
+                    ]}, "finish_reason": "tool_calls"}],
+                                "usage": {"prompt_tokens": 60, "completion_tokens": 18,
+                                          "prompt_tokens_details": {"cached_tokens": 20}}})
+                    + b"data: [DONE]\n\n"
+                )
+            elif idx == 1:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"content": "answer=6"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 90, "completion_tokens": 9,
+                                          "prompt_tokens_details": {"cached_tokens": 50}}})
+                    + b"data: [DONE]\n\n"
+                )
+            elif idx == 2:
+                body = (
+                    _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "tc-u2", "function": {"name": "calc", "arguments": '{"n":4}'}},
+                    ]}, "finish_reason": "tool_calls"}],
+                                "usage": {"prompt_tokens": 60, "completion_tokens": 18}})
+                    + b"data: [DONE]\n\n"
+                )
+            else:
+                conn.sendall(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                return
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+
+        srv = _MockStreamingServer(handler)
+        self.addCleanup(srv.close)
+        session = rl.DirectLoopSession(
+            endpoint=srv.endpoint, model="local-qwen",
+            tool_executor=lambda _name, args: {"doubled": args["n"] * 2},
+        )
+        res = session.run_turn("double 3", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((res["status"], res["text"]), ("ok", "answer=6"))
+
+        usage_events = [ev for ev in res["events"] if ev["kind"] == "usage" and "spans" in ev["data"]]
+        turn_spans = [ev["data"]["spans"]["turn"] for ev in usage_events if "turn" in ev["data"]["spans"]]
+        call_spans = [ev["data"]["spans"]["call"] for ev in usage_events if "call" in ev["data"]["spans"]]
+        self.assertEqual(len(turn_spans), 1, usage_events)
+        self.assertEqual([(s["input_tokens"]["value"], s["output_tokens"]["value"]) for s in call_spans],
+                         [(60, 18), (90, 9)])
+        t0 = turn_spans[0]
+        self.assertEqual((t0["input_tokens"]["value"], t0["output_tokens"]["value"],
+                          t0["cache_read_tokens"]["value"]), (150, 27, 70))
+        gui_usage = usage_of(res)
+        self.assertEqual((gui_usage["input_tokens"], gui_usage["output_tokens"],
+                          gui_usage["cache_read_tokens"], gui_usage["source"]),
+                         (150, 27, 70, "route usage event"))
+        res_err = session.run_turn("double 4", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((res_err["status"], res_err["code"]), ("error", c.ENGINE_ERROR))
+        err_gui = usage_of(res_err)
+        self.assertEqual((err_gui["input_tokens"], err_gui["output_tokens"]), (60, 18))
 
     def test_stalled_tls_handshake_observes_cancel_and_timeout_without_socket_leaks(self) -> None:
         release_peer = threading.Event()

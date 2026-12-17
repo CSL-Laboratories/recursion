@@ -482,6 +482,10 @@ class Dispatch(Live):
         self.assertIn("lineageChildren(x.run_id)", APP_JS)
         self.assertIn("row.session_id === t.id", APP_JS)
         self.assertIn("stop_pending", APP_JS)
+        # Verify active pollers rebind to recreated thread views and paint cached state immediately
+        self.assertIn("polls: new Map()", APP_JS)
+        self.assertIn("existing.view = view;", APP_JS)
+        self.assertIn("paint(slot.view, st);", APP_JS)
 
 
 class LiveSessions(Live):

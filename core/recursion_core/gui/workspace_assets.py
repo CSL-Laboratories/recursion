@@ -25,7 +25,7 @@ __all__ = ["APP_JS"]
 _APP = r"""
 // -- application -----------------------------------------------------------------------------
 const S = { engines: [], byName: new Map(), live: false, mode: "", threads: new Map(), current: null,
-            lineage: new Map(), views: new Map(), polls: new Set(), stopArmed: null, focusRun: null };
+            lineage: new Map(), views: new Map(), polls: new Map(), stopArmed: null, focusRun: null };
 const SUGGESTIONS = [
   ["Review my last diff", "Find bugs and risky changes before I merge."],
   ["Explain this repository", "Map the main modules and how they connect."],
@@ -213,16 +213,25 @@ function paint(view, st) {
 }
 
 function track(runId, view, t0, isMain) {
-  if (!runId || S.polls.has(runId)) return;
-  S.polls.add(runId);
+  if (!runId) return;
+  const cached = S.views.get(runId);
+  if (cached) paint(view, cached);
+  const existing = S.polls.get(runId);
+  if (existing) {
+    existing.view = view;
+    existing.isMain = isMain;
+    return;
+  }
+  const slot = { view, isMain };
+  S.polls.set(runId, slot);
   const metrics = { t0, ttft: null, done: null };
   let n = 0;
   const tick = async () => {
     const width = Math.max(320, Math.min(1600, Math.round($("stream").clientWidth - 120)));
     const r = await dispatch("run.status", { run_id: runId, viewport: { width, height: 1400, dpr_milli: Math.round((window.devicePixelRatio || 1) * 1000) } });
     if (!r.ok || !r.data || r.data.code !== "ok") {
-      view.content.replaceChildren();
-      note(view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
+      slot.view.content.replaceChildren();
+      note(slot.view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
       S.polls.delete(runId);
       return;
     }
@@ -233,8 +242,8 @@ function track(runId, view, t0, isMain) {
     S.views.set(runId, st);
     const row = S.lineage.get(runId);
     if (row) row.state = st.state;
-    paint(view, st);
-    if (isMain && S.focusRun === runId) scrollDown();
+    paint(slot.view, st);
+    if (slot.isMain && S.focusRun === runId) scrollDown();
     updateMetrics();
     renderLineage();
     syncComposer();

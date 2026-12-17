@@ -543,6 +543,57 @@ class Dispatch(Live):
         self.assertEqual(second["text"], expected)
         self.assertEqual(second["stream_lines"], 67)
 
+    def test_overlapping_bridged_turns_preserve_admission_order(self):
+        _, started = self.dispatch("session.start", {"engine": "claude_code", "prompt": "turn one"})
+        session_id = started["session"]["session_id"]
+        bridge = self.gui.server.get_app()._workspace.bridge
+        orig_start = bridge._start_run
+        turn2_entered = threading.Event()
+        release_turn2 = threading.Event()
+
+        def gated_start(engine, prompt, key, **kw):
+            if kw.get("title") == "turn two":
+                turn2_entered.set()
+                self.assertTrue(release_turn2.wait(timeout=10))
+            return orig_start(engine, prompt, key, **kw)
+
+        bridge._start_run = gated_start
+        t2_out, t2_err = [], []
+
+        def run_t2():
+            try:
+                t2_out.append(self.dispatch("session.turn", {"session_id": session_id, "engine": "codex",
+                                                             "prompt": "turn two"})[1])
+            except Exception as exc:  # noqa: BLE001 - asserted below
+                t2_err.append(exc)
+
+        worker = threading.Thread(target=run_t2)
+        worker.start()
+        try:
+            self.assertTrue(turn2_entered.wait(timeout=10))
+            _, t3 = self.dispatch("session.turn", {"session_id": session_id, "engine": "codex",
+                                                   "prompt": "turn three"})
+            self.assertEqual(t3["turn"]["turn_id"], "turn-ws3")
+            # Turn 3 finishes before Turn 2 even completes startup, yet Turn 2 holds index 1.
+            self.assertEqual([t["turn_id"] for t in t3["session"]["turns"]],
+                             ["turn-ws1", "turn-ws2", "turn-ws3"])
+        finally:
+            release_turn2.set()
+            worker.join(timeout=10)
+            bridge._start_run = orig_start
+
+        self.assertEqual(t2_err, [])
+        self.assertEqual(len(t2_out), 1)
+        self.assertEqual(t2_out[0]["turn"]["turn_id"], "turn-ws2")
+        _, status = self.dispatch("session.status", {"session_id": session_id})
+        self.assertEqual([(t["turn_id"], t["prompt"]) for t in status["session"]["turns"]],
+                         [("turn-ws1", "turn one"), ("turn-ws2", "turn two"), ("turn-ws3", "turn three")])
+        # Turn 4's bridged context prompt must present turns 1, 2, 3 in submission order.
+        full, count = bridge._context_prompt(bridge._bridged(session_id), "turn four")
+        self.assertEqual(count, 3)
+        self.assertLess(full.index("User: turn one"), full.index("User: turn two"))
+        self.assertLess(full.index("User: turn two"), full.index("User: turn three"))
+
 
 class LiveSessions(Live):
     sessions = True

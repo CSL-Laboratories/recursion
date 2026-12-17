@@ -29,6 +29,11 @@ from recursion_core.control import mcp_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp import socket_check
 from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp._ext_computer_use import (
+    ComputerUseBridge,
+    build_computer_use_effect,
+    computer_use_arguments_digest,
+)
 from recursion_core.control.mcp._ext_plugins import (
     CONTROL_ENVELOPE_KEYS,
     PluginToolRegistry,
@@ -48,21 +53,29 @@ from recursion_core.gui import codemode
 __all__ = [
     "AllowlistedMcpServer",
     "CodeModeExecutor",
+    "ComputerUseBridge",
     "EXTENSIONS_ENV",
     "EXTENSION_TOOLS",
     "ExtensionRuntime",
     "ExternalMcpBridge",
+    "HOST_EXTENSION_TOOLS",
+    "HOST_TOOLS_ENV",
     "PluginToolRegistry",
     "RegisteredPluginTool",
+    "build_computer_use_effect",
     "composed_extension_tool_table",
+    "computer_use_arguments_digest",
     "dispatch",
     "extension_descriptors",
     "extension_tool_table",
     "extensions_enabled",
+    "host_extension_descriptors",
+    "host_extension_tool_table",
     "make_dispatcher",
 ]
 
 EXTENSIONS_ENV = "RECURSION_MCP_EXTENSIONS"
+HOST_TOOLS_ENV = "RECURSION_MCP_HOST_TOOLS"
 _TRUSTED_MARKERS = ("gui-device-token", "mcp-extensions.json")
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -162,7 +175,70 @@ EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_COMPUTER_USE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "minLength": 1, "maxLength": 32},
+        "arguments": {"type": "object"},
+        "approval_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "effect": {"type": "object"},
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "connection": {"type": "string", "minLength": 1, "maxLength": 128},
+    },
+    "required": ["action"],
+    "additionalProperties": False,
+}
+
+_HOST_PERSISTENCE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "action": {"type": "string", "minLength": 1, "maxLength": 32},
+        "platform": {"type": "string", "minLength": 1, "maxLength": 32},
+        "service_action": {"type": "string", "minLength": 1, "maxLength": 16},
+        "state_home": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "log_dir": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "local_appdata": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "user_sid": {"type": "string", "minLength": 1, "maxLength": 128},
+        "label": {"type": "string", "minLength": 1, "maxLength": 128},
+        "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    },
+    "additionalProperties": False,
+}
+
+_COMPUTER_USE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
+HOST_EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "recursion_ext_computer_use",
+        "method": "ext.computer_use",
+        "title": "Run an approval-gated computer-use action",
+        "description": (
+            "Observe or interact with a desktop backend under strict validation, redaction, "
+            "step/rate budgets, and cryptographically bound operator ApprovalGate enforcement."
+        ),
+        "inputSchema": _COMPUTER_USE_SCHEMA,
+        "annotations": _COMPUTER_USE_ANNOTATIONS,
+    },
+    {
+        "name": "recursion_ext_host_persistence",
+        "method": "ext.host.persistence",
+        "title": "Describe or plan cross-OS host persistence",
+        "description": (
+            "Read-only host persistence capability descriptor ('describe') and pure in-memory "
+            "non-executing systemd/launchd/win32 service plan renderer ('plan_service')."
+        ),
+        "inputSchema": _HOST_PERSISTENCE_SCHEMA,
+        "annotations": mcp_tools.READ,
+    },
+)
+
 _CORE_EXTENSION_NAMES = frozenset(entry["name"] for entry in EXTENSION_TOOLS)
+_HOST_EXTENSION_NAMES = frozenset(entry["name"] for entry in HOST_EXTENSION_TOOLS)
 _LEGACY_NAMES = frozenset(entry["name"] for entry in mcp_tools.TOOLS)
 _CROSS_NAMES = frozenset(entry["name"] for entry in mcp_hooks.CROSS_FAMILY_TOOLS)
 
@@ -199,6 +275,50 @@ def extension_tool_table() -> tuple[Tool, ...]:
     return tuple(built)
 
 
+def host_extension_descriptors() -> list[dict[str, Any]]:
+    """Return tools/list descriptors for the host persistence and computer-use tools."""
+
+    out: list[dict[str, Any]] = []
+    for entry in HOST_EXTENSION_TOOLS:
+        annotations = {"title": entry["title"], **entry["annotations"]}
+        out.append(
+            {
+                "name": entry["name"],
+                "title": entry["title"],
+                "description": entry["description"],
+                "inputSchema": copy.deepcopy(entry["inputSchema"]),
+                "annotations": annotations,
+            }
+        )
+    return out
+
+
+def host_extension_tool_table() -> tuple[Tool, ...]:
+    """Build and schema-validate Tool entries for host persistence and computer-use tools."""
+
+    descriptors = {item["name"]: item for item in host_extension_descriptors()}
+    built: list[Tool] = []
+    for entry in HOST_EXTENSION_TOOLS:
+        descriptor = copy.deepcopy(descriptors[entry["name"]])
+        mcp_table._require_supported(descriptor["inputSchema"], entry["name"])
+        if descriptor["inputSchema"].get("type") != "object":
+            raise mcp_table.SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
+        built.append(Tool(entry["name"], entry["method"], descriptor))
+    return tuple(built)
+
+
+def _host_tools_env_flag(environ: Mapping[str, str] | None) -> bool | None:
+    env = os.environ if environ is None else environ
+    raw = env.get(HOST_TOOLS_ENV)
+    if type(raw) is str and raw.strip():
+        low = raw.strip().lower()
+        if low in _TRUTHY:
+            return True
+        if low in _FALSY:
+            return False
+    return None
+
+
 def _provider_for_api(api: Any) -> Any:
     if api is None:
         return None
@@ -229,7 +349,7 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
         schema = desc.get("inputSchema") if isinstance(desc, Mapping) else None
         if type(name) is not str or not name or not isinstance(schema, Mapping):
             continue
-        if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES:
+        if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
             continue
         try:
             cloned = copy.deepcopy(dict(desc))
@@ -248,21 +368,29 @@ def composed_extension_tool_table(
     runtime: ExtensionRuntime | None = None,
     plugin_tools: Sequence[Tool | Mapping[str, Any]] | None = None,
     query_api: bool = False,
+    include_host_tools: bool | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[Tool, ...]:
-    """Return the full live tool table: legacy + cross-family + extensions + granted plugin tools."""
+    """Return the full live tool table: legacy + cross-family + extensions + host/plugin tools."""
 
     base = list(mcp_hooks.composed_tool_table()) + list(extension_tool_table())
     seen = {tool.name for tool in base}
     dynamic: list[Tool] = []
+    want_host = include_host_tools if include_host_tools is not None else _host_tools_env_flag(environ)
+    socket_host_names: set[str] | None = None
 
     if plugin_tools is not None:
         dynamic.extend(_tools_from_exported_dicts(plugin_tools))
     elif runtime is not None:
         dynamic.extend(runtime.plugins.tool_descriptors())
+        if want_host is None and runtime.host_tools_enabled:
+            want_host = True
     else:
         provider = _provider_for_api(api)
         if provider is not None and getattr(provider, "runtime", None) is not None:
             dynamic.extend(provider.runtime.plugins.tool_descriptors())
+            if want_host is None and provider.runtime.host_tools_enabled:
+                want_host = True
         elif query_api and api is not None and callable(getattr(api, "call", None)):
             try:
                 answer = api.call("ext.tools.list", {})
@@ -270,6 +398,14 @@ def composed_extension_tool_table(
                 answer = None
             if isinstance(answer, Mapping) and answer.get("code") == "ok":
                 dynamic.extend(_tools_from_exported_dicts(answer.get("plugin_tools")))
+                raw_host = answer.get("host_tools")
+                if want_host is None and isinstance(raw_host, Sequence) and not isinstance(raw_host, (str, bytes)):
+                    socket_host_names = {item for item in raw_host if type(item) is str}
+
+    if want_host is True:
+        dynamic = list(host_extension_tool_table()) + dynamic
+    elif want_host is None and socket_host_names:
+        dynamic = [tool for tool in host_extension_tool_table() if tool.name in socket_host_names] + dynamic
 
     for tool in dynamic:
         if tool.name not in seen:
@@ -331,7 +467,7 @@ def make_dispatcher(
                 result = active_api.call(tool.method, payload)
             return _format_outcome(tool.method, result)
 
-        if name in _CORE_EXTENSION_NAMES:
+        if name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
             if not use_api_only and runtime is not None:
                 result = runtime.dispatch(tool.method, payload)
             else:

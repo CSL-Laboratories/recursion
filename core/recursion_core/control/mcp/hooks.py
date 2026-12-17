@@ -71,6 +71,8 @@ _EXTENSION_METHODS = frozenset({
     "ext.plugin.call",
     "ext.mcp.call",
     "ext.tools.list",
+    "ext.computer_use",
+    "ext.host.persistence",
 })
 SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
 
@@ -277,6 +279,7 @@ class MCPOrchestrationService:
         plugin_host = getattr(control, "plugins", None)
         if plugin_host is not None:
             self.runtime.plugins.bind_plugin_host(plugin_host)
+            self.runtime.computer_use.bind_plugin_host(plugin_host)
 
         def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
             if type(method) is not str or method not in SOCKET_METHODS:

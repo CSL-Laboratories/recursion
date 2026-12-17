@@ -563,7 +563,8 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
                     _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
                         {"index": 0, "id": "tc-u2", "function": {"name": "calc", "arguments": '{"n":4}'}},
                     ]}, "finish_reason": "tool_calls"}],
-                                "usage": {"prompt_tokens": 60, "completion_tokens": 18}})
+                                "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+                                          "prompt_tokens_details": {"cached_tokens": 50}}})
                     + b"data: [DONE]\n\n"
                 )
             else:
@@ -589,6 +590,8 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         t0 = turn_spans[0]
         self.assertEqual((t0["input_tokens"]["value"], t0["output_tokens"]["value"],
                           t0["cache_read_tokens"]["value"]), (150, 27, 70))
+        self.assertEqual((t0["input_tokens"]["quality"], t0["output_tokens"]["quality"],
+                          t0["cache_read_tokens"]["quality"]), ("known", "known", "known"))
         gui_usage = usage_of(res)
         self.assertEqual((gui_usage["input_tokens"], gui_usage["output_tokens"],
                           gui_usage["cache_read_tokens"], gui_usage["source"]),
@@ -596,7 +599,15 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         res_err = session.run_turn("double 4", deadline_at=time.monotonic() + 5.0)
         self.assertEqual((res_err["status"], res_err["code"]), ("error", c.ENGINE_ERROR))
         err_gui = usage_of(res_err)
-        self.assertEqual((err_gui["input_tokens"], err_gui["output_tokens"]), (60, 18))
+        self.assertEqual((err_gui["input_tokens"], err_gui["output_tokens"], err_gui["cache_read_tokens"]),
+                         (100, 10, 50))
+        err_turn_ev = next(ev for ev in res_err["events"]
+                           if ev["kind"] == "usage" and "turn" in ev["data"].get("spans", {}))
+        err_turn = err_turn_ev["data"]["spans"]["turn"]
+        self.assertEqual((err_turn["input_tokens"]["quality"], err_turn["output_tokens"]["quality"],
+                          err_turn["cache_read_tokens"]["quality"]),
+                         ("lower_bound", "lower_bound", "lower_bound"))
+        self.assertNotIn("billed_reuse", err_turn_ev["data"])
 
     def _start_stalled_peer(self, *, rcvbuf: int | None = None) -> int:
         release_peer = threading.Event()

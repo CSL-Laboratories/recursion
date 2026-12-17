@@ -354,12 +354,12 @@ class DirectLoopSession:
                 round_finish_reason: str | None = None
                 round_usage: dict[str, int] = {}
                 try:
-                    stream = self._client.stream_chat_completion(
-                        self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
-                        cancel_event=cancel_event, deadline_at=eff_deadline, proxy_env=proxy_env,
-                        local_engine=self._config.local_engine,
-                    )
                     try:
+                        stream = self._client.stream_chat_completion(
+                            self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
+                            cancel_event=cancel_event, deadline_at=eff_deadline, proxy_env=proxy_env,
+                            local_engine=self._config.local_engine,
+                        )
                         with contextlib.closing(stream):
                             for chunk in stream:
                                 if chunk.kind == "text_delta" and chunk.text:
@@ -377,8 +377,7 @@ class DirectLoopSession:
                                 elif chunk.kind == "done":
                                     round_finish_reason = chunk.finish_reason
                     finally:
-                        if round_usage:
-                            usage_acc.record_round(round_usage)
+                        usage_acc.record_round(round_usage)
                 except EgressRefused as exc:
                     return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
                 except StreamCancelled:

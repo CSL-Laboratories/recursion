@@ -280,15 +280,17 @@ class TurnUsageAccumulator:
         self._pending_call: dict[str, int] | None = None
         self._emitted = False
 
-    def record_round(self, raw_usage: Mapping[str, int]) -> None:
-        clean: dict[str, int] = {}
-        for key in u.COUNTS:
-            val = u.whole(raw_usage.get(key))
-            if val is not None:
-                clean[key] = val
-        if not clean:
-            return
+    def record_round(self, raw_usage: Mapping[str, int] | None = None) -> None:
         self._rounds += 1
+        clean: dict[str, int] = {}
+        if raw_usage:
+            for key in u.COUNTS:
+                val = u.whole(raw_usage.get(key))
+                if val is not None:
+                    clean[key] = val
+        if not clean:
+            self._pending_call = None
+            return
         for key, val in clean.items():
             self._totals[key] = min(u.MAX_EXACT, self._totals.get(key, 0) + val)
             self._key_rounds[key] = self._key_rounds.get(key, 0) + 1
@@ -314,7 +316,7 @@ class TurnUsageAccumulator:
                 self._engine, self._totals, self._conn, self._model, self._profile,
                 span="turn", call_usage=self._pending_call, partial_keys=partial,
             )
-            if reuse is not None:
+            if not partial and reuse is not None:
                 ev["data"]["billed_reuse"] = reuse
             events.append(ev)
             self._pending_call = None

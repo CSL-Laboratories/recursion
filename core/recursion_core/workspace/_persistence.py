@@ -1,13 +1,13 @@
-"""TBW1 lossless causal-bundle persistence, bounded cold-start loading, and crash-atomic DWPD ledger.
+"""TBW1 lossless causal-bundle persistence and bounded cold-start loading.
 
-Handles:
-* Physical on-disk byte accounting across SQLite DB, ``-wal``, and ``-shm`` files;
-* Crash-atomic UTC-day SSD spend ledger (``<turnlog_path>.dwpd.json``) with write-ahead
-  ``pending_bytes`` and ``last_observed_physical_bytes`` recovery across restarts;
-* Complete lossless serialization of ``ReadSet``/``WriteSet`` blobs (base64 binary-safe),
-  directory-listing boundaries, pre/post touched maps, ambient constraints, and step turns;
-* Bounded cold-start reconstruction (``reconstruct_bundle_from_turns``) that filters by
-  ``run_id`` before hydrating any blob so unrelated missing/GC'd blobs never affect target loads.
+Delegates SQLite WAL/SHM physical-page inspection and crash-safe DWPD ledger
+persistence to ``workspace._dwpd`` (re-exported here for callers), and handles:
+* Lossless serialization of ``ReadSet``/``WriteSet`` blobs (base64 binary-safe),
+  directory-listing boundaries, pre/post touched maps, ambient constraints, and steps;
+* Boundary materialization containing ONLY paths with real captured content bytes
+  (never fabricating empty ``b""`` placeholders for uncaptured directory entries);
+* Bounded cold-start reconstruction (``reconstruct_bundle_from_turns``) filtering by
+  inline ``run_id`` before hydrating any target-run blob.
 
 Python standard library only; pure 7-bit ASCII, zero external network calls.
 """
@@ -20,15 +20,28 @@ import hashlib
 import json
 import os
 import re
-import secrets
 import sqlite3
-import struct
-import time
 from pathlib import Path
 
 from recursion_core.events import turn_codec
 from recursion_core.events.turnlog import TurnLog, TurnLogRefusal
 from recursion_core.vfs.capture import make_blob, tree_digest
+from recursion_core.workspace._dwpd import (
+    DWPD_LEDGER_SCHEMA,
+    DWPD_SIDECAR_SUFFIX,
+    WalState,
+    dwpd_sidecar_path,
+    load_dwpd_ledger,
+    newly_backfilled_page_bytes,
+    physical_turnlog_bytes,
+    physical_turnlog_sizes,
+    physical_write_delta,
+    read_wal_state,
+    save_dwpd_ledger,
+    utc_date_for_day,
+    wal_checksum,
+    wal_committed_page_bytes,
+)
 from recursion_core.workspace._types import (
     AmbientBoundary,
     BoundarySnapshot,
@@ -40,6 +53,7 @@ from recursion_core.workspace._types import (
 __all__ = [
     "DWPD_LEDGER_SCHEMA",
     "DWPD_SIDECAR_SUFFIX",
+    "WalState",
     "build_tbw1_turns",
     "canonical_json",
     "compute_touched_tree_digest",
@@ -49,18 +63,19 @@ __all__ = [
     "export_zdr_bundle",
     "load_dwpd_ledger",
     "materialize_boundary_files",
+    "newly_backfilled_page_bytes",
     "physical_turnlog_bytes",
     "physical_turnlog_sizes",
     "physical_write_delta",
+    "read_wal_state",
     "reconstruct_bundle_from_turns",
     "sanitize_turn_id",
     "save_dwpd_ledger",
     "utc_date_for_day",
+    "wal_checksum",
     "wal_committed_page_bytes",
 ]
 
-DWPD_LEDGER_SCHEMA = "dwpd_ledger.v1"
-DWPD_SIDECAR_SUFFIX = ".dwpd.json"
 _SAFE_TURN_CHAR = re.compile(r"[^A-Za-z0-9_-]+")
 _URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
 
@@ -84,174 +99,13 @@ def encode_file_payload(raw: bytes) -> tuple[bool, str]:
     return True, base64.b64encode(raw).decode("ascii")
 
 
-def utc_date_for_day(day_ordinal: int) -> str:
-    return time.strftime("%Y-%m-%d", time.gmtime(int(day_ordinal) * 86400))
-
-
-def dwpd_sidecar_path(turnlog_path: str | Path) -> Path:
-    return Path(f"{os.path.abspath(os.fspath(turnlog_path))}{DWPD_SIDECAR_SUFFIX}")
-
-
-def physical_turnlog_sizes(turnlog_path: str | Path) -> dict[str, int]:
-    """Return on-disk sizes for a TurnLog SQLite DB plus its ``-wal`` and ``-shm`` files."""
-    base = os.path.abspath(os.fspath(turnlog_path))
-    out: dict[str, int] = {}
-    for label, candidate in (("db", base), ("wal", f"{base}-wal"), ("shm", f"{base}-shm")):
-        try:
-            out[label] = os.path.getsize(candidate)
-        except OSError:
-            out[label] = 0
-    return out
-
-
-def physical_turnlog_bytes(turnlog_path: str | Path) -> int:
-    """Total physical on-disk bytes across SQLite DB, ``-wal``, and ``-shm``."""
-    return sum(physical_turnlog_sizes(turnlog_path).values())
-
-
-def physical_write_delta(before: dict[str, int], after: dict[str, int]) -> int:
-    """Sum positive per-file growth across ``db``, ``-wal``, and ``-shm`` (survives WAL checkpoints)."""
-    return sum(max(0, after.get(key, 0) - before.get(key, 0)) for key in ("db", "wal", "shm"))
-
-
-def wal_committed_page_bytes(turnlog_path: str | Path) -> int:
-    """Exact committed WAL frame page bytes (``checkpointed_frames * page_size``) pending in ``-wal``."""
-    wal_path = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
-    try:
-        raw = Path(wal_path).read_bytes()
-    except OSError:
-        return 0
-    if len(raw) < 32:
-        return 0
-    magic, _fmt, page_size, _ckpt, salt1, salt2, _c1, _c2 = struct.unpack_from(">8I", raw, 0)
-    if magic not in (0x377F0682, 0x377F0683) or not (512 <= page_size <= 65536) or (page_size & (page_size - 1)):
-        return len(raw)
-    stride = 24 + page_size
-    offset = 32
-    committed_frames = 0
-    pending_frames = 0
-    while offset + stride <= len(raw):
-        _pgno, db_size, f_salt1, f_salt2, _fc1, _fc2 = struct.unpack_from(">6I", raw, offset)
-        if f_salt1 != salt1 or f_salt2 != salt2:
-            break
-        pending_frames += 1
-        if db_size > 0:
-            committed_frames += pending_frames
-            pending_frames = 0
-        offset += stride
-    return committed_frames * page_size
-
-
-def save_dwpd_ledger(
-    turnlog_path: str | Path,
-    day_ordinal: int,
-    bytes_written: int,
-    *,
-    pending_bytes: int = 0,
-    last_observed_physical_bytes: int | None = None,
-    last_observed_files: dict[str, int] | None = None,
-    last_observed_wal_bytes: int | None = None,
-) -> int:
-    """Atomically persist daily SSD spend, write-ahead reserve, and per-file sizes to ``<turnlog_path>.dwpd.json``."""
-    sidecar = dwpd_sidecar_path(turnlog_path)
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
-    doc: dict = {
-        "schema": DWPD_LEDGER_SCHEMA,
-        "date_utc": utc_date_for_day(day_ordinal),
-        "day_ordinal": int(day_ordinal),
-        "bytes_written": max(0, int(bytes_written)),
-        "pending_bytes": max(0, int(pending_bytes)),
-    }
-    if last_observed_files is not None:
-        files_map = {k: max(0, int(last_observed_files.get(k, 0))) for k in ("db", "wal", "shm")}
-        doc["last_observed_files"] = files_map
-        obs_total = sum(files_map.values()) if last_observed_physical_bytes is None else max(0, int(last_observed_physical_bytes))
-    else:
-        obs_total = max(0, int(last_observed_physical_bytes or 0))
-    doc["last_observed_physical_bytes"] = obs_total
-    if last_observed_wal_bytes is not None:
-        doc["last_observed_wal_bytes"] = max(0, int(last_observed_wal_bytes))
-    payload = canonical_json(doc).encode("ascii") + b"\n"
-    tmp_name = sidecar.parent / f".{sidecar.name}.{secrets.token_hex(6)}.tmp"
-    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
-             | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0))
-    fd = os.open(str(tmp_name), flags, 0o600)
-    try:
-        view = memoryview(payload)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    os.close(fd)
-    os.replace(str(tmp_name), str(sidecar))
-    return len(payload)
-
-
-def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes for ``day_ordinal``, folding crash-left ``pending_bytes`` or per-file/WAL-checkpoint writes."""
-    sidecar = dwpd_sidecar_path(turnlog_path)
-    if not sidecar.is_file():
-        return 0
-    try:
-        data = json.loads(sidecar.read_bytes().decode("ascii"))
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise ValueError(f"dwpd ledger unreadable: {type(exc).__name__}") from exc
-    if (not isinstance(data, dict) or data.get("schema") != DWPD_LEDGER_SCHEMA
-            or type(data.get("day_ordinal")) is not int
-            or type(data.get("bytes_written")) is not int or data["bytes_written"] < 0):
-        raise ValueError("dwpd ledger schema invalid")
-    pending = data.get("pending_bytes", 0)
-    last_phys = data.get("last_observed_physical_bytes", 0)
-    last_files = data.get("last_observed_files")
-    last_wal_bytes = data.get("last_observed_wal_bytes", 0)
-    if (type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0
-            or type(last_wal_bytes) is not int or last_wal_bytes < 0):
-        raise ValueError("dwpd ledger recovery fields invalid")
-    if last_files is not None:
-        if (not isinstance(last_files, dict)
-                or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))):
-            raise ValueError("dwpd ledger file map invalid")
-    if data["day_ordinal"] != int(day_ordinal):
-        return 0
-    cur_files = physical_turnlog_sizes(turnlog_path)
-    cur_phys = sum(cur_files.values())
-    cur_wal_bytes = wal_committed_page_bytes(turnlog_path)
-    if last_files is not None:
-        file_excess = physical_write_delta(last_files, cur_files)
-    else:
-        file_excess = max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0
-    wal_drained = max(0, last_wal_bytes - cur_wal_bytes)
-    phys_excess = max(file_excess, wal_drained)
-    unrecorded = max(pending, phys_excess)
-    total = int(data["bytes_written"]) + unrecorded
-    if unrecorded > 0:
-        save_dwpd_ledger(
-            turnlog_path, day_ordinal, total,
-            pending_bytes=0, last_observed_physical_bytes=cur_phys,
-            last_observed_files=cur_files, last_observed_wal_bytes=cur_wal_bytes,
-        )
-    return total
-
-
-def _normalize_dir_listings(dir_listings) -> list[tuple[str, tuple[tuple[str, str], ...]]]:
-    if not dir_listings:
-        return []
-    items = list(dir_listings.items()) if isinstance(dir_listings, dict) else list(dir_listings)
-    return sorted(items, key=lambda pair: (-pair[0].count("/"), -len(pair[0]), pair[0]))
-
-
 def materialize_boundary_files(
     path_sha_map: dict[str, str | None],
     content_blobs: dict[str, bytes],
     dir_listings=(),
 ) -> dict[str, bytes]:
-    """Build exact deterministic VFS file map for captured ReadSet/WriteSet plus observed ``vfs.ls`` entries."""
+    """Build VFS file map strictly for paths with real captured content bytes (zero fake placeholders)."""
+    del dir_listings
     files: dict[str, bytes] = {}
     for name in sorted(path_sha_map):
         sha = path_sha_map[name]
@@ -261,18 +115,6 @@ def materialize_boundary_files(
         if data is None:
             raise ValueError(f"missing content blob for {name}: {sha}")
         files[name] = data
-    for dir_path, entries in _normalize_dir_listings(dir_listings):
-        prefix = "" if dir_path == "/" else dir_path
-        for entry_name, kind in entries:
-            child = f"{prefix}/{entry_name}"
-            if kind == "file":
-                if child not in files and child not in path_sha_map:
-                    files[child] = b""
-            elif kind == "dir":
-                child_prefix = f"{child}/"
-                if (not any(existing.startswith(child_prefix) for existing in files)
-                        and not any(k.startswith(child_prefix) for k in path_sha_map)):
-                    files[f"{child}/.dir_entry"] = b""
     return files
 
 
@@ -281,7 +123,7 @@ def compute_touched_tree_digest(
     content_blobs: dict[str, bytes],
     dir_listings=(),
 ) -> str:
-    """Canonical ``vfs.capture.tree_digest`` over captured ReadSet/WriteSet and directory-listing boundary."""
+    """Canonical ``vfs.capture.tree_digest`` over captured ReadSet/WriteSet real content files."""
     files = materialize_boundary_files(path_sha_map, content_blobs, dir_listings)
     return tree_digest([(name, make_blob(data)) for name, data in sorted(files.items())])
 
@@ -328,7 +170,7 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
             },
         })
     b = bundle.boundary
-    dl_obj = {d: [[n, k] for n, k in ents] for d, ents in b.dir_listings}
+    dl_json = canonical_json({d: [[n, k] for n, k in ents] for d, ents in b.dir_listings})
     turns.append({
         "turn_id": sanitize_turn_id(bundle.run_id, "boundary"),
         "kind": "effect",
@@ -350,7 +192,8 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
             "read_pre_json": canonical_json(b.read_pre_values),
             "write_pre_json": canonical_json(b.write_pre_values),
             "write_post_json": canonical_json(b.write_post_values),
-            "dir_listings_json": canonical_json(dl_obj),
+            "dir_listings_json": dl_json,
+            "dir_listings_digest": hashlib.sha256(dl_json.encode("ascii")).hexdigest(),
             "ambient_json": canonical_json(bundle.ambient_boundary.to_dict(redact_env_secrets=False)),
             "ambient_digest": bundle.ambient_boundary.digest(),
             "assistant_claim": bundle.assistant_claim,
@@ -418,8 +261,7 @@ def reconstruct_bundle_from_turns(
             ):
                 if row_seq != expected_seq:
                     raise TurnLogRefusal("chain_gap")
-                frame_bytes = bytes(frame)
-                digest_bytes = bytes(digest)
+                frame_bytes, digest_bytes = bytes(frame), bytes(digest)
                 try:
                     record = turn_codec.decode_frame(frame_bytes, prev)
                 except turn_codec.TurnFrameError as exc:
@@ -430,7 +272,6 @@ def reconstruct_bundle_from_turns(
                     raise TurnLogRefusal("frame_row_mismatch")
                 prev = digest_bytes
                 expected_seq += 1
-                # Filter strictly by inline run_id BEFORE hydrating any blob row.
                 if record["payload"].get("run_id") != run_id:
                     continue
                 payload = _hydrate_target_payload(conn, record)
@@ -469,14 +310,18 @@ def reconstruct_bundle_from_turns(
     read_pre = json.loads(boundary_payload["read_pre_json"])
     write_pre = json.loads(boundary_payload["write_pre_json"])
     write_post = json.loads(boundary_payload["write_post_json"])
-    raw_dl = json.loads(boundary_payload.get("dir_listings_json", "{}"))
+    dl_json_raw = boundary_payload.get("dir_listings_json", "{}")
+    if boundary_payload.get("dir_listings_digest"):
+        if hashlib.sha256(dl_json_raw.encode("ascii")).hexdigest() != boundary_payload["dir_listings_digest"]:
+            raise ValueError("dir_listings_digest_mismatch")
+    raw_dl = json.loads(dl_json_raw)
     dir_listings = tuple(
         (str(d), tuple((str(n), str(k)) for n, k in ents))
         for d, ents in sorted(raw_dl.items())
     )
-    if compute_touched_tree_digest({**read_pre, **write_pre}, blobs, dir_listings) != boundary_payload["boundary_pre_hash"]:
+    if compute_touched_tree_digest({**read_pre, **write_pre}, blobs) != boundary_payload["boundary_pre_hash"]:
         raise ValueError("boundary_pre_hash_mismatch")
-    if compute_touched_tree_digest({**read_pre, **write_post}, blobs, dir_listings) != boundary_payload["boundary_post_hash"]:
+    if compute_touched_tree_digest({**read_pre, **write_post}, blobs) != boundary_payload["boundary_post_hash"]:
         raise ValueError("boundary_post_hash_mismatch")
     steps: list[ToolStep] = []
     for turn_id, p in sorted(raw_steps, key=lambda pair: int(pair[1]["step_index"])):

@@ -142,12 +142,13 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                     rec_crash.turnlog.close()
             self.assertEqual(turnlog.open_handles(), 0)
 
-            # Restart on same UTC day: load_dwpd_ledger MUST fold max(pending_bytes, phys_excess) into bytes_written.
+            # Restart on same UTC day: load_dwpd_ledger reconciles actual physical writes without double-counting.
             with CausalFlightRecorder(
                 turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
             ) as rec_recovered:
                 recovered_spent = rec_recovered.stats().ssd_bytes_written_today
-                self.assertGreaterEqual(recovered_spent, reserved_on_disk)
+                self.assertGreaterEqual(recovered_spent, os.path.getsize(rec_crash.turnlog_path))
+                self.assertGreater(reserved_on_disk, 0)
                 reconciled_doc = json.loads(sidecar.read_text(encoding="ascii"))
                 self.assertEqual(reconciled_doc["pending_bytes"], 0)
                 self.assertEqual(reconciled_doc["bytes_written"], recovered_spent)
@@ -297,8 +298,10 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                 self.assertTrue(rc.promoted)
             db_path = Path(rec.turnlog.path)
             before_sizes = persist.physical_turnlog_sizes(db_path)
+            before_wal = persist.read_wal_state(db_path)
             spent_before = rec.stats().ssd_bytes_written_today
             self.assertGreater(before_sizes["wal"], 0)
+            self.assertGreater(before_wal.unbackfilled_unique_bytes, 0)
 
             real_save = persist.save_dwpd_ledger
 
@@ -318,11 +321,11 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             self.assertLess(sum(after_sizes.values()), sum(before_sizes.values()))
             self.assertEqual(turnlog.open_handles(), 0)
 
-            # Part A: Restart recovers full spend via write-ahead pending_bytes + per-file tracking.
+            # Part A: Restart recovers exact reconciled checkpoint spend via per-file + WAL tracking.
             with CausalFlightRecorder(turnlog_dir=tmp, clock=lambda: now[0]) as rec_restarted:
                 recovered = rec_restarted.stats().ssd_bytes_written_today
-                self.assertGreaterEqual(recovered, spent_before + before_sizes["wal"])
-                self.assertGreaterEqual(recovered, spent_before + db_growth)
+                expected_reconciled = max(db_growth, before_wal.unbackfilled_unique_bytes)
+                self.assertEqual(recovered, spent_before + expected_reconciled)
                 doc = json.loads(persist.dwpd_sidecar_path(db_path).read_text(encoding="ascii"))
                 self.assertEqual(doc["pending_bytes"], 0)
                 self.assertEqual(doc["last_observed_files"], after_sizes)
@@ -476,7 +479,7 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             doc = json.loads(persist.dwpd_sidecar_path(db_path).read_text(encoding="ascii"))
             self.assertEqual(doc["bytes_written"], spent_after_ckpt)
             self.assertEqual(doc["pending_bytes"], 0)
-            self.assertEqual(doc["last_observed_wal_bytes"], 0)
+            self.assertEqual(doc["last_observed_wal"]["unbackfilled_unique_bytes"], 0)
 
             # Repeated reopen + append + shutdown cycles accumulate checkpoint writes and respect the hard daily cap.
             cap = spent_after_ckpt + 96 * 1024

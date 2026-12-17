@@ -206,6 +206,18 @@ def strip_cot_and_prose(
             post_digests[name] = blob.sha256
             content_captured.add(name)
     else:
+        prov = bundle.evidence_provenance
+        if prov is not None:
+            prov_blobs = dict(prov.known_blobs)
+            for name, sha in prov.known_contents:
+                if sha in prov_blobs:
+                    post_files[name] = prov_blobs[sha]
+                    post_digests[name] = sha
+                    pre_digests.setdefault(name, sha)
+                    content_captured.add(name)
+            for name in prov.known_absent:
+                captured_absent.add(name)
+                pre_digests.setdefault(name, None)
         blobs = bundle.boundary.content_blobs
         for name, sha in bundle.boundary.read_pre_values.items():
             if sha is None:
@@ -249,6 +261,10 @@ def strip_cot_and_prose(
         }
         for step in bundle.steps
     )
+    if bundle.evidence_provenance is not None and not full_workspace:
+        captured_dirs = bundle.evidence_provenance.known_dirs
+    else:
+        captured_dirs = bundle.boundary.dir_listings
     evidence = StateOnlyEvidence(
         pre_state_hash=bundle.boundary.pre_state_hash,
         post_state_hash=active_post.tree_digest() if (full_workspace and active_post is not None) else bundle.boundary.post_state_hash,
@@ -262,7 +278,7 @@ def strip_cot_and_prose(
         full_workspace=full_workspace,
         content_captured_paths=frozenset(content_captured),
         captured_absent_paths=frozenset(captured_absent),
-        captured_dir_listings=bundle.boundary.dir_listings,
+        captured_dir_listings=captured_dirs,
     )
     return evidence, stats
 

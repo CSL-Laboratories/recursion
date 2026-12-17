@@ -22,6 +22,7 @@ __all__ = [
     "DEFAULT_MAX_RAM_BYTES",
     "DEFAULT_MAX_SSD_BYTES_PER_DAY",
     "DEFAULT_SSD_CAPACITY_BYTES",
+    "EvidenceProvenance",
     "FlightBundle",
     "MAX_ALLOWED_DWPD",
     "PromotionPolicy",
@@ -31,6 +32,8 @@ __all__ = [
     "ToolStep",
     "boundary_maps_ram_bytes",
     "canonical_json",
+    "is_dir_listed_file",
+    "overlay_partial_dir_listing",
     "preview_patch_files",
 ]
 
@@ -230,6 +233,16 @@ def boundary_maps_ram_bytes(
 
 
 @dataclass(frozen=True)
+class EvidenceProvenance:
+    """Captured evidence provenance carried from a partial source bundle across detached replay."""
+
+    known_contents: tuple[tuple[str, str], ...] = ()
+    known_absent: tuple[str, ...] = ()
+    known_dirs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
+    known_blobs: tuple[tuple[str, bytes], ...] = ()
+
+
+@dataclass(frozen=True)
 class FlightBundle:
     """Complete causal flight-recorder bundle for one run."""
 
@@ -247,6 +260,7 @@ class FlightBundle:
     post_head: Head | None = field(default=None, repr=False, compare=False)
     persisted_turn_seqs: tuple[int, ...] = ()
     partial_workspace: bool = False
+    evidence_provenance: EvidenceProvenance | None = field(default=None, repr=False, compare=False)
 
     def approx_ram_bytes(self) -> int:
         b = self.boundary
@@ -358,3 +372,37 @@ def preview_patch_files(view: View, patch_text: str) -> tuple[list[str], list[tu
             out.extend(lines[upto:])
             post_items.append((name, make_blob(b"".join(out))))
     return touched, post_items
+
+
+def is_dir_listed_file(canon: str, partial_dir_listings: dict[str, tuple[tuple[str, str], ...]]) -> bool:
+    """Return True if ``canon`` appears as a ``'file'`` in its parent's captured ``dir_listings``."""
+    parts = canon.lstrip("/").split("/")
+    parent = "/" if len(parts) <= 1 else "/" + "/".join(parts[:-1])
+    leaf = parts[-1]
+    entries = partial_dir_listings.get(parent)
+    return entries is not None and any(n == leaf and k == "file" for n, k in entries)
+
+
+def overlay_partial_dir_listing(
+    canon: str,
+    base_entries: tuple[tuple[str, str], ...],
+    write_post: dict[str, str | None],
+) -> tuple[tuple[str, str], ...]:
+    """Overlay live session writes/deletes onto a captured partial t0 directory listing."""
+    merged = dict(base_entries)
+    prefix = "/" if canon == "/" else f"{canon}/"
+    for path, post_sha in write_post.items():
+        if not path.startswith(prefix):
+            continue
+        rest = path[len(prefix):]
+        head, sep, _ = rest.partition("/")
+        if not head:
+            continue
+        if sep:
+            if post_sha is not None:
+                merged[head] = "dir"
+        elif post_sha is None:
+            merged.pop(head, None)
+        else:
+            merged[head] = "file"
+    return tuple(sorted(merged.items()))

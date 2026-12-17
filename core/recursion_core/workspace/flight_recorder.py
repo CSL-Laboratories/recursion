@@ -38,7 +38,10 @@ from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY,
     DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD, AmbientBoundary, BoundarySnapshot,
     FlightBundle, PromotionPolicy, PromotionReceipt, RamBudgetExceeded, RecorderStats, ToolStep,
-    boundary_maps_ram_bytes, canonical_json as _canonical_json, preview_patch_files as _preview_patch_files,
+    boundary_maps_ram_bytes, canonical_json as _canonical_json,
+    is_dir_listed_file as _is_dir_listed_file,
+    overlay_partial_dir_listing as _overlay_partial_dir_listing,
+    preview_patch_files as _preview_patch_files,
 )
 
 __all__ = [
@@ -56,30 +59,25 @@ class RecordedSession:
     """Tracing proxy over ``vfs.overlay.Branch`` with atomic live RAM checks and lossless binary capture."""
 
     def __init__(self, recorder: "CausalFlightRecorder", run_id: str, mount: Mount, branch: Branch,
-                 *, ambient_boundary: AmbientBoundary | None = None) -> None:
+                 *, ambient_boundary: AmbientBoundary | None = None,
+                 partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None) -> None:
         if type(mount) is not Mount or type(branch) is not Branch or branch.mount is not mount:
             raise TypeError("RecordedSession requires a vfs Mount and one of its Branches")
         self._recorder, self.run_id, self.mount, self.branch = recorder, str(run_id), mount, branch
         self._session_key = recorder._next_session_key()
         self.ambient_boundary = ambient_boundary or AmbientBoundary.create()
+        self._partial_dir_listings = dict(partial_dir_listings) if partial_dir_listings is not None else None
         self.t0_head = branch.head
         self._t0_view = View(mount.base, self.t0_head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
         self._total_workspace_files = sum(1 for _ in self._t0_view.items())
-        self._read_set: set[str] = set()
-        self._write_set: set[str] = set()
-        self._read_pre: dict[str, str | None] = {}
-        self._write_pre: dict[str, str | None] = {}
-        self._write_post: dict[str, str | None] = {}
-        self._dir_listings: dict[str, tuple[tuple[str, str], ...]] = {}
-        self._content_blobs: dict[str, bytes] = {}
-        self._steps: list[ToolStep] = []
-        self._assistant_claims: list[str] = []
-        self._cot_chunks: list[str] = []
+        self._read_set, self._write_set = set(), set()
+        self._read_pre, self._write_pre, self._write_post = {}, {}, {}
+        self._dir_listings, self._content_blobs = {}, {}
+        self._steps, self._assistant_claims, self._cot_chunks = [], [], []
         self._had_error = self._finished = False
         self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
-        self._steps_ram = self._blobs_ram = self._prose_ram = 0
-        self._live_ram = 0
+        self._steps_ram = self._blobs_ram = self._prose_ram = self._live_ram = 0
         self._lock = threading.RLock()
         self._reserve_projected_locked()
 
@@ -100,29 +98,19 @@ class RecordedSession:
         return extra
 
     def _reserve_projected_locked(
-        self,
-        *,
-        extra_step_bytes: int = 0,
-        extra_blobs: tuple[BlobRef | None, ...] = (),
-        extra_prose_bytes: int = 0,
-        add_read_pre: dict[str, str | None] | None = None,
-        add_write_pre: dict[str, str | None] | None = None,
-        add_write_post: dict[str, str | None] | None = None,
-        add_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None,
+        self, *, extra_step_bytes: int = 0, extra_blobs: tuple[BlobRef | None, ...] = (), extra_prose_bytes: int = 0,
+        add_read_pre: dict[str, str | None] | None = None, add_write_pre: dict[str, str | None] | None = None,
+        add_write_post: dict[str, str | None] | None = None, add_dir_listings: dict | None = None,
     ) -> int:
-        proj_read_pre = {**self._read_pre, **(add_read_pre or {})} if add_read_pre else self._read_pre
-        proj_write_pre = {**self._write_pre, **(add_write_pre or {})} if add_write_pre else self._write_pre
-        proj_write_post = {**self._write_post, **(add_write_post or {})} if add_write_post else self._write_post
-        proj_read_set = (self._read_set | set(add_read_pre)) if add_read_pre else self._read_set
-        proj_write_set = (self._write_set | set(add_write_pre or ()) | set(add_write_post or ())) if (
-            add_write_pre or add_write_post) else self._write_set
-        proj_dl = {**self._dir_listings, **(add_dir_listings or {})} if add_dir_listings else self._dir_listings
-        maps_bytes = boundary_maps_ram_bytes(
-            proj_read_set, proj_write_set, proj_read_pre, proj_write_pre, proj_write_post, proj_dl,
-        )
-        blob_delta = self._new_blobs_bytes_locked(extra_blobs)
-        projected = (self._ambient_ram + self._steps_ram + extra_step_bytes
-                     + self._blobs_ram + blob_delta + self._prose_ram + extra_prose_bytes + maps_bytes)
+        p_rp = {**self._read_pre, **add_read_pre} if add_read_pre else self._read_pre
+        p_wp = {**self._write_pre, **add_write_pre} if add_write_pre else self._write_pre
+        p_wpo = {**self._write_post, **add_write_post} if add_write_post else self._write_post
+        p_rs = (self._read_set | set(add_read_pre)) if add_read_pre else self._read_set
+        p_ws = (self._write_set | set(add_write_pre or ()) | set(add_write_post or ())) if (add_write_pre or add_write_post) else self._write_set
+        p_dl = {**self._dir_listings, **add_dir_listings} if add_dir_listings else self._dir_listings
+        maps_bytes = boundary_maps_ram_bytes(p_rs, p_ws, p_rp, p_wp, p_wpo, p_dl)
+        projected = (self._ambient_ram + self._steps_ram + extra_step_bytes + self._blobs_ram
+                     + self._new_blobs_bytes_locked(extra_blobs) + self._prose_ram + extra_prose_bytes + maps_bytes)
         self._recorder._reserve_active_ram(self._session_key, self.run_id, projected)
         self._live_ram = projected
         return projected
@@ -154,6 +142,9 @@ class RecordedSession:
     def read_file(self, path: str, *, span_id: str = "span-root", parent_span_id: str | None = None) -> bytes:
         with self._lock:
             canon = vfs_names.canonical(path)
+            if (self._partial_dir_listings is not None and self.branch.view().lookup(canon) is None
+                    and _is_dir_listed_file(canon, self._partial_dir_listings)):
+                raise VfsError("uncaptured_content", f"{canon} content was not captured in partial boundary")
             data = vfs_ops.cat(self.branch, canon)
             is_bin, encoded = _encode_file_payload(data)
             t0_blob, cur_blob = self._t0_view.lookup(canon), make_blob(data)
@@ -174,15 +165,20 @@ class RecordedSession:
     def list_dir(self, path: str = "/", *, span_id: str = "span-root", parent_span_id: str | None = None) -> tuple:
         with self._lock:
             canon = vfs_names.canonical(path)
-            entries = vfs_ops.ls(self.branch, canon)
-            if canon not in self._dir_listings:
-                try:
-                    t0_entries = tuple((str(n), str(k)) for n, k in vfs_ops.ls(self._t0_view, canon))
-                except VfsError:
-                    t0_entries = ()
-                add_dl = {canon: t0_entries}
+            if self._partial_dir_listings is not None and canon in self._partial_dir_listings:
+                t0_base = self._partial_dir_listings[canon]
+                entries = _overlay_partial_dir_listing(canon, t0_base, self._write_post)
+                add_dl = None if canon in self._dir_listings else {canon: t0_base}
             else:
-                add_dl = None
+                entries = vfs_ops.ls(self.branch, canon)
+                if canon not in self._dir_listings:
+                    try:
+                        t0_entries = tuple((str(n), str(k)) for n, k in vfs_ops.ls(self._t0_view, canon))
+                    except VfsError:
+                        t0_entries = ()
+                    add_dl = {canon: t0_entries}
+                else:
+                    add_dl = None
             step = self._build_step(tool="vfs.ls", path=canon, args={"path": canon},
                                     output=_canonical_json([[n, k] for n, k in entries]),
                                     span_id=span_id, parent_span_id=parent_span_id)
@@ -388,15 +384,15 @@ class CausalFlightRecorder:
         if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
                 or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
             raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
-        hard_dwpd_bytes = int(ssd_capacity_bytes * MAX_ALLOWED_DWPD)
         if max_ssd_bytes_per_day is None:
             derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
-            if derived <= 0 or derived > hard_dwpd_bytes:
-                raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates 0.01 DWPD cap ({hard_dwpd_bytes})")
+            if derived <= 0 or derived * 100 >= ssd_capacity_bytes:
+                raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates < 0.01 DWPD cap")
             max_ssd_bytes_per_day = derived
         else:
-            if type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0 or max_ssd_bytes_per_day > hard_dwpd_bytes:
-                raise ValueError(f"max_ssd_bytes_per_day ({max_ssd_bytes_per_day}) exceeds 0.01 DWPD cap ({hard_dwpd_bytes})")
+            if (type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0
+                    or max_ssd_bytes_per_day * 100 >= ssd_capacity_bytes):
+                raise ValueError(f"max_ssd_bytes_per_day ({max_ssd_bytes_per_day}) violates < 0.01 DWPD cap")
         self._lock = threading.RLock()
         self._clock = clock if clock is not None else time.time
         self._policy = policy or PromotionPolicy()
@@ -406,16 +402,15 @@ class CausalFlightRecorder:
         self._turnlog_target_path = (Path(os.path.abspath(os.fspath(turnlog_dir))) / turnlog_filename
                                      if turnlog_dir is not None else None)
         self._turnlog: TurnLog | None = None
-        self._ring: collections.deque[_RamSlot] = collections.deque()
-        self._active_ram_bytes: dict[int, int] = {}
+        self._ring, self._active_ram_bytes = collections.deque(), {}
         self._session_counter = self._ram_bytes_used = self._ram_evicted_count = 0
         self._trivial_dropped_count = self._promoted_count = self._ssd_budget_deferred_count = 0
         self._ssd_day_ordinal = self._current_day()
         self._ssd_bytes_written_today = (persist.load_dwpd_ledger(self._turnlog_target_path, self._ssd_day_ordinal)
                                          if self._turnlog_target_path is not None else 0)
-        self._persisted_blobs: set[str] = set()
-        self._promoted_receipts: dict[str, PromotionReceipt] = {}
-        self._stopped = False
+        self._last_wal_state = (persist.read_wal_state(self._turnlog_target_path)
+                                if self._turnlog_target_path is not None else persist.WalState())
+        self._persisted_blobs, self._promoted_receipts, self._stopped = set(), {}, False
 
     def __enter__(self) -> "CausalFlightRecorder":
         return self
@@ -468,8 +463,10 @@ class CausalFlightRecorder:
         return self._turnlog_target_path
 
     def start_session(self, run_id: str, mount: Mount, branch: Branch,
-                      *, ambient_boundary: AmbientBoundary | None = None) -> RecordedSession:
-        return RecordedSession(self, run_id, mount, branch, ambient_boundary=ambient_boundary)
+                      *, ambient_boundary: AmbientBoundary | None = None,
+                      partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None) -> RecordedSession:
+        return RecordedSession(self, run_id, mount, branch, ambient_boundary=ambient_boundary,
+                               partial_dir_listings=partial_dir_listings)
 
     def _evict_ram_for_locked(self, incoming_bytes: int) -> int:
         evicted = 0
@@ -481,11 +478,28 @@ class CausalFlightRecorder:
             self._trivial_dropped_count += int(not oldest.promoted)
         return evicted
 
+    def _sync_wal_backfill_locked(self) -> int:
+        if self._turnlog_target_path is None:
+            return 0
+        cur_wal = persist.read_wal_state(self._turnlog_target_path)
+        backfilled = persist.newly_backfilled_page_bytes(self._last_wal_state, cur_wal)
+        if backfilled > 0:
+            self._roll_day_locked()
+            self._ssd_bytes_written_today += backfilled
+            self._last_wal_state = cur_wal
+            persist.save_dwpd_ledger(self._turnlog_target_path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                     pending_bytes=0, last_observed_files=persist.physical_turnlog_sizes(self._turnlog_target_path),
+                                     last_observed_wal=cur_wal)
+        elif cur_wal.page_size > 0 and self._last_wal_state.page_size == 0:
+            self._last_wal_state = cur_wal
+        return backfilled
+
     def _preflight_ssd_bytes_locked(self, logical_est: int, turn_count: int = 0) -> tuple[int, int]:
         if self._turnlog_target_path is None:
             return logical_est, 0
-        cur_wal = max(persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"],
-                      persist.wal_committed_page_bytes(self._turnlog_target_path))
+        self._sync_wal_backfill_locked()
+        cur_wal_state = persist.read_wal_state(self._turnlog_target_path)
+        cur_wal = max(persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"], cur_wal_state.unbackfilled_unique_bytes)
         wal_write = logical_est + (logical_est // 8) + max(16384, 2048 * turn_count)
         open_overhead = 0 if self._turnlog is not None else (32768 if self._turnlog_target_path.exists() else 65536)
         return wal_write + open_overhead, cur_wal + wal_write
@@ -495,32 +509,27 @@ class CausalFlightRecorder:
         if target is None:
             self._ssd_bytes_written_today += logical_est
             return (), logical_est
-        before_sizes = persist.physical_turnlog_sizes(target)
-        before_wal_bytes = persist.wal_committed_page_bytes(target)
-        # Write-ahead atomic reservation BEFORE SQLite commit so a mid-commit crash never leaks allowance.
-        persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                 pending_bytes=reserved, last_observed_files=before_sizes,
-                                 last_observed_wal_bytes=before_wal_bytes)
+        before_sizes, before_wal = persist.physical_turnlog_sizes(target), persist.read_wal_state(target)
+        persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=reserved,
+                                 pending_kind="append", last_observed_files=before_sizes, last_observed_wal=before_wal)
         try:
             log_handle = self._ensure_turnlog_locked()
             turn_seqs = tuple(log_handle.append_turns(turns))
         except BaseException:
-            after_err = persist.physical_turnlog_sizes(target)
-            after_err_wal = persist.wal_committed_page_bytes(target)
+            after_err, after_err_wal = persist.physical_turnlog_sizes(target), persist.read_wal_state(target)
             self._ssd_bytes_written_today += (persist.physical_write_delta(before_sizes, after_err)
-                                              + max(0, before_wal_bytes - after_err_wal))
-            persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                     pending_bytes=0, last_observed_files=after_err,
-                                     last_observed_wal_bytes=after_err_wal)
+                                              + persist.newly_backfilled_page_bytes(before_wal, after_err_wal))
+            self._last_wal_state = after_err_wal
+            persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=0,
+                                     last_observed_files=after_err, last_observed_wal=after_err_wal)
             raise
-        after_sizes = persist.physical_turnlog_sizes(log_handle.path)
-        after_wal_bytes = persist.wal_committed_page_bytes(log_handle.path)
+        after_sizes, after_wal = persist.physical_turnlog_sizes(log_handle.path), persist.read_wal_state(log_handle.path)
         charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes)
-                      + max(0, before_wal_bytes - after_wal_bytes))
+                      + persist.newly_backfilled_page_bytes(before_wal, after_wal))
         self._ssd_bytes_written_today += charged
-        persist.save_dwpd_ledger(log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                 pending_bytes=0, last_observed_files=after_sizes,
-                                 last_observed_wal_bytes=after_wal_bytes)
+        self._last_wal_state = after_wal
+        persist.save_dwpd_ledger(log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=0,
+                                 last_observed_files=after_sizes, last_observed_wal=after_wal)
         return turn_seqs, charged
 
     def submit(self, bundle: FlightBundle, *, _session_key: int | None = None) -> tuple[FlightBundle, PromotionReceipt]:
@@ -586,6 +595,8 @@ class CausalFlightRecorder:
     def stats(self) -> RecorderStats:
         with self._lock:
             self._roll_day_locked()
+            if not self._stopped:
+                self._sync_wal_backfill_locked()
             cap = float(self._ssd_capacity_bytes)
             ram_total = self._ram_bytes_used + sum(self._active_ram_bytes.values())
             return RecorderStats(
@@ -601,27 +612,26 @@ class CausalFlightRecorder:
             self._stopped = True
             self._active_ram_bytes.clear()
             self._roll_day_locked()
+            self._sync_wal_backfill_locked()
             handle, self._turnlog = self._turnlog, None
-            day_ord = self._ssd_day_ordinal
-            spent_now = self._ssd_bytes_written_today
+            day_ord, spent_now = self._ssd_day_ordinal, self._ssd_bytes_written_today
         if handle is not None:
-            before_sizes = persist.physical_turnlog_sizes(handle.path)
-            before_wal_bytes = persist.wal_committed_page_bytes(handle.path)
-            wal_reserve = max(before_sizes["wal"], before_wal_bytes)
+            before_sizes, before_wal = persist.physical_turnlog_sizes(handle.path), persist.read_wal_state(handle.path)
+            wal_reserve = max(before_sizes["wal"], before_wal.unbackfilled_unique_bytes)
             if wal_reserve > 0:
                 persist.save_dwpd_ledger(handle.path, day_ord, spent_now, pending_bytes=wal_reserve,
-                                         last_observed_files=before_sizes, last_observed_wal_bytes=before_wal_bytes)
+                                         pending_kind="checkpoint", last_observed_files=before_sizes,
+                                         last_observed_wal=before_wal)
             handle.close()
-            after_sizes = persist.physical_turnlog_sizes(handle.path)
-            after_wal_bytes = persist.wal_committed_page_bytes(handle.path)
+            after_sizes, after_wal = persist.physical_turnlog_sizes(handle.path), persist.read_wal_state(handle.path)
             checkpoint_delta = max(persist.physical_write_delta(before_sizes, after_sizes),
-                                   max(0, before_wal_bytes - after_wal_bytes))
+                                   persist.newly_backfilled_page_bytes(before_wal, after_wal))
             with self._lock:
                 self._roll_day_locked()
                 self._ssd_bytes_written_today += checkpoint_delta
+                self._last_wal_state = after_wal
                 persist.save_dwpd_ledger(handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                         pending_bytes=0, last_observed_files=after_sizes,
-                                         last_observed_wal_bytes=after_wal_bytes)
+                                         pending_bytes=0, last_observed_files=after_sizes, last_observed_wal=after_wal)
 
 
 def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> list[dict]:

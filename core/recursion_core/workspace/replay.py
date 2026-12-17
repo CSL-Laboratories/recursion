@@ -30,8 +30,9 @@ from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turn_codec
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs.capture import snapshot_from_files
-from recursion_core.vfs.overlay import Branch, Head, Mount, View
+from recursion_core.vfs.overlay import Branch, Head, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace._types import EvidenceProvenance
 from recursion_core.workspace.flight_recorder import (
     AmbientBoundary,
     CausalFlightRecorder,
@@ -106,13 +107,27 @@ class ReplayReport:
         }
 
 
+def provenance_from_bundle(bundle: FlightBundle) -> EvidenceProvenance:
+    """Extract t0 captured-evidence provenance from ``bundle`` for partial detached replay."""
+    if bundle.evidence_provenance is not None:
+        return bundle.evidence_provenance
+    b = bundle.boundary
+    t0_map = {**b.read_pre_values, **b.write_pre_values}
+    known_contents = tuple((p, sha) for p, sha in sorted(t0_map.items()) if sha is not None and sha in b.content_blobs)
+    known_absent = tuple(p for p, sha in sorted(t0_map.items()) if sha is None)
+    needed_shas = sorted({sha for _, sha in known_contents})
+    known_blobs = tuple((sha, b.content_blobs[sha]) for sha in needed_shas)
+    return EvidenceProvenance(
+        known_contents=known_contents,
+        known_absent=known_absent,
+        known_dirs=b.dir_listings,
+        known_blobs=known_blobs,
+    )
+
+
 def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
     b = bundle.boundary
-    files = persist.materialize_boundary_files(
-        {**b.read_pre_values, **b.write_pre_values},
-        b.content_blobs,
-        b.dir_listings,
-    )
+    files = persist.materialize_boundary_files({**b.read_pre_values, **b.write_pre_values}, b.content_blobs)
     return Mount(snapshot_from_files(files))
 
 
@@ -145,18 +160,31 @@ def actions_from_bundle(bundle: FlightBundle) -> tuple[TrajectoryAction, ...]:
 def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, ambient_boundary: AmbientBoundary,
                        recorder: CausalFlightRecorder | None = None, failed: bool = False, hard_task: bool = False,
                        assistant_claim: str = "", cot_trace: str = "",
-                       partial_workspace: bool = False) -> FlightBundle:
+                       partial_workspace: bool = False,
+                       source_provenance: EvidenceProvenance | None = None) -> FlightBundle:
     """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
     owns_recorder = recorder is None
     active_recorder = recorder if recorder is not None else CausalFlightRecorder(
         policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0)
     )
+    partial_dirs = dict(source_provenance.known_dirs) if (partial_workspace and source_provenance is not None) else None
     try:
-        session = active_recorder.start_session(run_id, mount, branch, ambient_boundary=ambient_boundary)
+        session = active_recorder.start_session(
+            run_id, mount, branch, ambient_boundary=ambient_boundary, partial_dir_listings=partial_dirs,
+        )
         for act in actions:
             args = dict(act.args or {})
             if act.tool == "vfs.cat":
-                session.read_file(act.path or args["path"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+                target_path = act.path or args["path"]
+                try:
+                    session.read_file(target_path, span_id=act.span_id, parent_span_id=act.parent_span_id)
+                except VfsError as exc:
+                    if partial_workspace and exc.code in ("uncaptured_content", "not_found"):
+                        session.record_tool_output("vfs.cat", f"error:{exc.code}:{target_path}",
+                                                   path=target_path, args={"path": target_path}, exit_code=1,
+                                                   span_id=act.span_id, parent_span_id=act.parent_span_id)
+                    else:
+                        raise
             elif act.tool == "vfs.ls":
                 session.list_dir(act.path or args.get("path", "/"), span_id=act.span_id, parent_span_id=act.parent_span_id)
             elif act.tool == "vfs.search":
@@ -180,7 +208,9 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
         replayed_bundle, _receipt = session.finish(
             failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
         )
-        return replace(replayed_bundle, partial_workspace=True) if partial_workspace else replayed_bundle
+        if partial_workspace:
+            return replace(replayed_bundle, partial_workspace=True, evidence_provenance=source_provenance)
+        return replayed_bundle
     finally:
         if owns_recorder:
             active_recorder.shutdown()
@@ -228,6 +258,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
     """Reset to t0, replay failing trajectory (verify FAIL & drift 0.0), reset again, replay corrected."""
     detached = mount is None and (bundle.t0_mount is None or bundle.t0_head is None)
     is_partial = detached or bundle.partial_workspace
+    source_prov = provenance_from_bundle(bundle) if is_partial else None
     expected_t0 = bundle.boundary.boundary_pre_hash if detached else bundle.boundary.pre_state_hash
     original_verdict = rubric.grade(bundle)
     active_mount, branch_orig, hash_orig = reset_to_t0(bundle, mount=mount)
@@ -236,7 +267,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         active_mount, branch_orig, actions_from_bundle(bundle), run_id=f"{bundle.run_id}-replay-orig",
         ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=(bundle.outcome == "fail"),
         hard_task=bundle.hard_task, assistant_claim=bundle.assistant_claim, cot_trace=bundle.cot_trace,
-        partial_workspace=is_partial,
+        partial_workspace=is_partial, source_provenance=source_prov,
     )
     replayed_orig_verdict = rubric.grade(replayed_orig)
     drift, step_digests_ok = _compute_replay_drift(
@@ -252,7 +283,8 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         replayed_corr = execute_trajectory(
             active_mount_2, branch_corr, corrected_actions, run_id=f"{bundle.run_id}-replay-corr",
             ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=False, hard_task=bundle.hard_task,
-            assistant_claim=corrected_claim, cot_trace=corrected_cot, partial_workspace=is_partial,
+            assistant_claim=corrected_claim, cot_trace=corrected_cot,
+            partial_workspace=is_partial, source_provenance=source_prov,
         )
         corrected_verdict = rubric.grade(replayed_corr)
         corrected_post_hash = (replayed_corr.boundary.boundary_post_hash if detached
@@ -288,6 +320,7 @@ class CounterfactualRLFixture:
     t0_head: Head
     flip_summary: dict
     partial_workspace: bool = False
+    source_provenance: EvidenceProvenance | None = None
 
     def evaluate(self, actions, *, run_id: str = "rl-eval", use_flipped: bool = True,
                  assistant_claim: str = "", cot_trace: str = "") -> tuple[FlightBundle, GradeVerdict]:
@@ -300,7 +333,7 @@ class CounterfactualRLFixture:
         bundle = execute_trajectory(
             self.t0_mount, forked, actions, run_id=run_id, ambient_boundary=ambient,
             hard_task=True, assistant_claim=assistant_claim, cot_trace=cot_trace,
-            partial_workspace=self.partial_workspace,
+            partial_workspace=self.partial_workspace, source_provenance=self.source_provenance,
         )
         return bundle, rubric.grade(bundle)
 
@@ -373,6 +406,7 @@ def compile_counterfactual_rl_fixture(
                       "flipped_constraints": dict(flip_constraints or {}),
                       "flipped_feature_flags": dict(flip_feature_flags or {})},
         partial_workspace=(detached or bundle.partial_workspace),
+        source_provenance=(provenance_from_bundle(bundle) if (detached or bundle.partial_workspace) else None),
     )
 
 

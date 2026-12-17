@@ -83,6 +83,8 @@ class FlightRecorderP1CureTests(unittest.TestCase):
     def test_p1_2_hard_dwpd_cap_physical_ssd_delta_and_restart_persistence(self) -> None:
         # Hard < 0.01 DWPD validation at construction.
         with self.assertRaises(ValueError):
+            CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=100_000)
+        with self.assertRaises(ValueError):
             CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=100_001)
         with self.assertRaises(ValueError):
             CausalFlightRecorder(max_dwpd=0.01)
@@ -90,8 +92,8 @@ class FlightRecorderP1CureTests(unittest.TestCase):
             CausalFlightRecorder(max_dwpd=0.05)
         with self.assertRaises(ValueError):
             CausalFlightRecorder(max_dwpd=float("nan"))
-        with CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=100_000) as exact_cap:
-            self.assertEqual(exact_cap.stats().max_ssd_bytes_per_day, 100_000)
+        with CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=99_999) as exact_cap:
+            self.assertEqual(exact_cap.stats().max_ssd_bytes_per_day, 99_999)
 
         now = [1_760_000_000.0]
         mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))

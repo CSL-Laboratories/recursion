@@ -78,7 +78,7 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
-from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data
+from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
@@ -766,7 +766,7 @@ class DaemonControl:
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
         self._run_observers = RunObserverRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
-        self._wired_engines = WIRED_ENGINES if wired_engines is None else tuple(wired_engines)
+        self._wired_engines = wired_engines_for(wired_engines, self._routes, default_wired=WIRED_ENGINES)
 
     def add_run_observer(self, observer): self._run_observers.add(observer)
     def remove_run_observer(self, observer): self._run_observers.remove(observer)

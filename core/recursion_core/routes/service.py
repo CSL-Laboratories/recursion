@@ -19,15 +19,23 @@ class RouteService:
     def __init__(self, adapters: Mapping[str, RouteAdapter], breaker: ConnectionBreaker,
                  clock: Callable[[], float], *, limits: Mapping | None = None) -> None:
         self._adapters, self._breaker, self._clock = dict(adapters), breaker, clock
+        self._allowed_engines = frozenset(c.ENGINES) | frozenset(self._adapters)
         # The user's default limit behaviour; a request's own route.limits overrides it. Default: ask.
-        self._limits = lim.validate_limits(limits if limits is not None else lim.DEFAULT_LIMITS)
+        self._limits = lim.validate_limits(
+            limits if limits is not None else lim.DEFAULT_LIMITS,
+            allowed_engines=self._allowed_engines,
+        )
 
     def handle(self, request: object) -> dict:
         rid = request.get("request_id") if isinstance(request, Mapping) else None
         rid = rid if isinstance(rid, str) else ""
         try:
-            req = c.validate_request(request)
-            limits = lim.validate_limits(req["route"]["limits"]) if "limits" in req["route"] else self._limits
+            req = c.validate_request(request, allowed_engines=self._allowed_engines)
+            limits = (
+                lim.validate_limits(req["route"]["limits"], allowed_engines=self._allowed_engines)
+                if "limits" in req["route"]
+                else self._limits
+            )
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail)
         # One absolute deadline for the request, shared by every fallback. A later attempt does not

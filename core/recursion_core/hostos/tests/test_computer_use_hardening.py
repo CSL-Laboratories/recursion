@@ -414,15 +414,31 @@ class ComputerUseHardeningTests(unittest.TestCase):
             self.assertEqual(("ok", "ok"), (f1.result(timeout=5.0)["code"], f2.result(timeout=5.0)["code"]))
         self.assertEqual((2, 1), (state["runs"], state["max_active"]))
 
-    def test_queued_action_rechecks_health_and_breaker_inside_action_lock(self) -> None:
-        import threading, time
+    def test_queued_action_rechecks_health_breaker_and_veto_inside_action_lock(self) -> None:
+        import threading
         from concurrent.futures import ThreadPoolExecutor
         from recursion_core.control.mcp._ext_computer_use import (
-            COMPUTER_USE_CONNECTION, COMPUTER_USE_PLUGIN_ID, ComputerUseBridge,
+            COMPUTER_USE_CONNECTION, COMPUTER_USE_PLUGIN_ID, ComputerUseBridge, build_computer_use_effect,
         )
         from recursion_core.plugin_security import ApprovalGate, ConnectionBreaker, CoreHealth, create_breaker_store
 
-        for mode in ("poison", "breaker"):
+        class _ObservedLock:
+            def __init__(self, inner: threading.Lock, waiting: threading.Event) -> None:
+                self._inner, self._waiting = inner, waiting
+
+            def __enter__(self) -> None:
+                if self._inner.locked():
+                    self._waiting.set()
+                self._inner.acquire()
+
+            def __exit__(self, *_: object) -> None:
+                self._inner.release()
+
+        for mode, want_reason in (
+            ("poison", "core_poisoned_restart_required"),
+            ("breaker", "connection_tripped"),
+            ("veto", "approval_vetoed"),
+        ):
             with self.subTest(mode=mode):
                 tmp = tempfile.mkdtemp(prefix="cu-qcheck-")
                 self.addCleanup(shutil.rmtree, tmp, True)
@@ -433,7 +449,7 @@ class ComputerUseHardeningTests(unittest.TestCase):
                 breaker.bind_run("run-q", COMPUTER_USE_CONNECTION, COMPUTER_USE_PLUGIN_ID, "host", "d1")
                 health = CoreHealth()
                 gate = ApprovalGate(draw=lambda *_: None, authenticate=lambda c: "operator_ui" if c == "ok" else None, clock=lambda: 1000)
-                entered, release, calls = threading.Event(), threading.Event(), []
+                entered, waiting, release, calls = threading.Event(), threading.Event(), threading.Event(), []
 
                 class _PauseDesktop(HeadlessDesktopBackend):
                     def execute(self, action: str, arguments: dict) -> dict:
@@ -441,22 +457,33 @@ class ComputerUseHardeningTests(unittest.TestCase):
                         return super().execute(action, arguments)
 
                 bridge = ComputerUseBridge(backend=_PauseDesktop(), health=health, gate=gate, breaker=breaker)
-                r1, r2 = self._approve_req(bridge, gate, "move", {"x": 10, "y": 20}, "run-q", "a1"), self._approve_req(bridge, gate, "move", {"x": 10, "y": 20}, "run-q", "a2")
+                bridge._action_lock = _ObservedLock(bridge._action_lock, waiting)
+                r1 = self._approve_req(bridge, gate, "move", {"x": 10, "y": 20}, "run-q", "a1")
+                eff2 = build_computer_use_effect(
+                    action="click", arguments=bridge._driver.normalize("click", {"x": 50, "y": 50}),
+                    run_id="run-q", extra_payload={"n": "a2"},
+                )
+                aid2, dig2 = gate.request(eff2)
+                gate.decide(aid2, dig2, "ok", True)
+                aid2_veto, _ = gate.request(eff2)
+                r2 = {"action": "click", "arguments": {"x": 50, "y": 50}, "approval_id": aid2, "effect": eff2}
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     f1 = pool.submit(bridge.call, r1)
                     self.assertTrue(entered.wait(timeout=5.0))
                     f2 = pool.submit(bridge.call, r2)
-                    deadline = time.monotonic() + 3.0
-                    while bridge._driver.budget.snapshot()["steps_used"] < 2 and time.monotonic() < deadline:
-                        time.sleep(0.01)
-                    self.assertEqual(2, bridge._driver.budget.snapshot()["steps_used"])
-                    health.poison("mid_flight_abort") if mode == "poison" else breaker.report(COMPUTER_USE_CONNECTION, "rate_limit")
+                    self.assertTrue(waiting.wait(timeout=5.0))
+                    if mode == "poison":
+                        health.poison("mid_flight_abort")
+                    elif mode == "breaker":
+                        breaker.report(COMPUTER_USE_CONNECTION, "rate_limit")
+                    else:
+                        gate.decide(aid2_veto, dig2, "ok", False)
                     release.set()
                     ans1, ans2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
                 self.assertEqual("ok", ans1["code"])
-                want_reason = "core_poisoned_restart_required" if mode == "poison" else "connection_tripped"
                 self.assertEqual(("scope_refused", want_reason), (ans2["code"], ans2["reason"]))
                 self.assertEqual(["move"], calls)
+                self.assertEqual(1, bridge._driver.budget.snapshot()["steps_used"])
 
     def test_native_screenshot_updates_bounds_from_png_ihdr_and_rejects_bad_png(self) -> None:
         from unittest import mock

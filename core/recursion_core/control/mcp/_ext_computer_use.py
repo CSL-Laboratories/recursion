@@ -316,11 +316,6 @@ class ComputerUseBridge:
         gate, approval_id, envelope_denied = self._validate_approval_envelope(action, normalized, params, effect)
         if envelope_denied is not None or gate is None or approval_id is None or effect is None:
             return envelope_denied if envelope_denied is not None else _scope_deny("approval_required", "approval required")
-        approval_digest, budget_state, preflight_denied = self._take_approval_and_budget(
-            driver, gate, action, approval_id, effect,
-        )
-        if preflight_denied is not None:
-            return preflight_denied
         try:
             with self._action_lock:
                 health_denied = self._check_health()
@@ -329,6 +324,13 @@ class ComputerUseBridge:
                 breaker_denied = self._check_breaker(params, effect)
                 if breaker_denied is not None:
                     return breaker_denied
+                approval_digest, budget_state, preflight_denied = self._take_approval_and_budget(
+                    driver, gate, action, approval_id, effect,
+                )
+                if preflight_denied is not None or approval_digest is None or budget_state is None:
+                    return preflight_denied if preflight_denied is not None else _scope_deny("approval_required", "approval required")
+                if gate.is_vetoed(approval_digest):
+                    return _scope_deny("approval_vetoed", "approval digest was vetoed")
                 result = driver.run_mutating_unlocked(action, normalized)
         except ComputerUseError as exc:
             return _map_driver_error(exc)

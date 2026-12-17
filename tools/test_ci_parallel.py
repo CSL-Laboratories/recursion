@@ -609,30 +609,10 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
         self.assertEqual(res_warnings, [], [str(w.message) for w in res_warnings])
 
-    def test_posix_group_kill_and_escaping_pipe_drain_close_handles(self) -> None:
-        class BlockingPipe:
-            def __init__(self, first: bytes) -> None:
-                self._first = first
-                self._unblock = threading.Event()
-                self.closed = False
-
-            def read(self, _size: int = -1) -> bytes:
-                if self._first:
-                    data, self._first = self._first, b""
-                    return data
-                self._unblock.wait(timeout=5.0)
-                return b""
-
-            def close(self) -> None:
-                self.closed = True
-                self._unblock.set()
-
+    def test_posix_group_kill_and_fallback_under_tracked_proc(self) -> None:
         class FakeProc:
             def __init__(self, pid: int) -> None:
                 self.pid = pid
-                self.stdin = BlockingPipe(b"")
-                self.stdout = BlockingPipe(b"partial-out")
-                self.stderr = BlockingPipe(b"partial-err")
                 self.returncode: int | None = None
                 self.terminated = 0
                 self.killed = 0
@@ -655,14 +635,12 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
             proc = FakeProc(4321)
             sigterm = getattr(ci_parallel.signal, "SIGTERM", 15)
             sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
-            with mock.patch.object(ci_parallel, "DRAIN_TIMEOUT_SECONDS", 0.05), \
-                    mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda p, s: signals.append((p, s)), create=True), \
-                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
-                    mock.patch.object(ci_parallel.time, "sleep"):
-                out_b, err_b = ci_parallel._kill_and_reap(proc)
+            with mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda p, s: signals.append((p, s)), create=True), \
+                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
+                tracked = ci_parallel._TrackedProc(proc)
+                tracked.kill_tree(grace=0.0)
+                self.assertTrue(tracked.wait_and_reap(time.monotonic() + 1.0))
             self.assertEqual(signals, [(4321, sigterm), (4321, sigkill)])
-            self.assertEqual((out_b, err_b), (b"partial-out", b"partial-err"))
-            self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
             self.assertGreaterEqual(proc.polled, 1)
 
             # PermissionError on killpg falls back to direct proc.terminate / proc.kill.
@@ -671,6 +649,60 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
                     mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
                 ci_parallel._terminate_process_tree(proc2, grace=0.0)
             self.assertEqual((proc2.terminated, proc2.killed), (1, 1))
+
+    def test_escaped_grandchild_holding_stdout_never_blocks_return(self) -> None:
+        pid_file = self.repo / "escaped_gc.pid"
+        rel = "tools/test_escaped_grandchild.py"
+        _write(
+            self.repo / rel,
+            "import os, subprocess, sys, unittest\n"
+            "from pathlib import Path\n"
+            "class Escaped(unittest.TestCase):\n"
+            "    def test_leaves_escaped_grandchild_holding_stdout(self):\n"
+            "        kw = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' "
+            "else {'start_new_session': True}\n"
+            "        gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'], **kw)\n"
+            f"        Path({str(pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+            "        print('BEFORE_EXIT_MARKER', flush=True)\n",
+        )
+
+        def _cleanup_gc() -> None:
+            if not pid_file.is_file():
+                return
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+            except ValueError:
+                return
+            if os.name == "nt":
+                ci_parallel._taskkill_tree(pid)
+            else:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+
+        self.addCleanup(_cleanup_gc)
+        step = ci_parallel.StepSpec(rel, "test", rel, count=False, serial=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            started = time.monotonic()
+            outcome = ci_parallel.execute_test_subprocess(
+                step,
+                root=self.repo,
+                timeout=10,
+                has_script_entry=ci_gate.has_script_entry,
+                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
+                counted_module_name=ci_gate.counted_module_name,
+                read_counts=ci_gate.read_counts,
+                core_root=ci_gate.CORE_ROOT,
+            )
+            elapsed = time.monotonic() - started
+            gc.collect()
+        self.assertIsNone(outcome.error)
+        self.assertIn("BEFORE_EXIT_MARKER", outcome.stdout)
+        self.assertLess(elapsed, 2.5, "parent blocked waiting on escaped grandchild stdout handle")
+        res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warnings, [], [str(w.message) for w in res_warnings])
 
     def test_abort_after_never_signals_reaped_process_or_races_reap(self) -> None:
         class RaceProc:
@@ -691,7 +723,6 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
         for platform_name in ("posix", "nt"):
             with self.subTest(platform=platform_name), mock.patch.object(ci_parallel.os, "name", platform_name):
-                # 1) Already reaped (via wait_and_reap or reaped=True): abort_after must never signal.
                 tracker = ci_parallel.ProcTracker()
                 p_done = RaceProc(9001)
                 tracked = ci_parallel._TrackedProc(p_done)
@@ -705,7 +736,6 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
                     tracker.abort_after(-1)
                 self.assertEqual(calls, [])
 
-                # 2) Concurrent reap vs abort_after: every signal must observe unreaped state under lock.
                 violations: list[str] = []
                 for idx in range(30):
                     t_race = ci_parallel.ProcTracker()

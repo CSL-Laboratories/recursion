@@ -12,6 +12,7 @@ from pathlib import Path
 from recursion_core.control import hooks as control_hooks
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
+from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import snapshot_from_files
 from recursion_core.vfs.names import NameRefused
 from recursion_core.vfs.overlay import Mount, VfsError
@@ -477,6 +478,106 @@ class FlightRecorderP1CureTests(unittest.TestCase):
                     TrajectoryAction("vfs.write", "/dir/y", {"content_utf8": "ok"}),
                 ), use_flipped=False)
                 self.assertEqual(v3.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    @_NEED_LOCK
+    def test_r19_1_chunked_13mib_ascii_and_binary_blobs_persist_and_replay(self) -> None:
+        size_13m = 13 * 1024 * 1024
+        big_ascii = b"0123456789abcdef" * (size_13m // 16)
+        ascii_sha = hashlib.sha256(big_ascii).hexdigest()
+        big_bin = b"\x00\xff\xfe\x80\x81\x01\x02\x7f" * (size_13m // 8)
+        bin_sha = hashlib.sha256(big_bin).hexdigest()
+        rubric_a = SplitRubric((RubricCheck("sha_a", "file_digest_equals", path="/big.txt", expected=ascii_sha),))
+        rubric_b = SplitRubric((RubricCheck("sha_b", "file_digest_equals", path="/big.bin", expected=bin_sha),))
+        with tempfile.TemporaryDirectory(prefix="r19-chunk-") as tmp:
+            # 1) 13 MiB ASCII file under DEFAULT 32 MiB RAM budget and DEFAULT DWPD budget.
+            mount_a = Mount(snapshot_from_files({"/big.txt": big_ascii}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                sa = rec.start_session("r19-13m-ascii", mount_a, mount_a.fork(mount_a.main))
+                self.assertEqual(len(sa.read_file("/big.txt")), size_13m)
+                _ba, rca = sa.finish(failed=True, hard_task=True)
+                self.assertTrue(rca.promoted)
+                db_path = Path(rec.turnlog.path)
+            cold_a = load_bundle_from_turnlog(db_path, "r19-13m-ascii")
+            self.assertEqual(cold_a.boundary.content_blobs[ascii_sha], big_ascii)
+            rep_a = replay_and_grade(cold_a, rubric_a)
+            self.assertTrue(rep_a.detached_replay)
+            self.assertTrue(rep_a.t0_reset_before_original_verified)
+            self.assertTrue(rep_a.step_output_digests_matched)
+            self.assertEqual(rep_a.replay_drift, 0.0)
+            self.assertEqual(rep_a.replayed_original_verdict.verdict, "PASS")
+
+            # 2) 13 MiB binary file also chunks >15 MiB base64 step.output via causal_field_chunk.
+            mount_b = Mount(snapshot_from_files({"/big.bin": big_bin}))
+            with CausalFlightRecorder(turnlog_dir=tmp, max_ram_bytes=64 * 1024 * 1024) as rec_b:
+                sb = rec_b.start_session("r19-13m-bin", mount_b, mount_b.fork(mount_b.main))
+                self.assertEqual(sb.read_file("/big.bin"), big_bin)
+                _bb, rcb = sb.finish(failed=True, hard_task=True)
+                self.assertTrue(rcb.promoted)
+            cold_b = load_bundle_from_turnlog(db_path, "r19-13m-bin")
+            self.assertEqual(cold_b.boundary.content_blobs[bin_sha], big_bin)
+            rep_b = replay_and_grade(cold_b, rubric_b)
+            self.assertEqual(rep_b.replay_drift, 0.0)
+            self.assertTrue(rep_b.step_output_digests_matched)
+            self.assertEqual(rep_b.replayed_original_verdict.verdict, "PASS")
+            # Chunk reassembly refuses tampered chunk digests and missing chunk indices.
+            bad_store: dict = {}
+            with self.assertRaises(ValueError):
+                persist._record_chunk(bad_store, "k", 0, 2, 4, "a" * 64, b"ab", "0" * 64, "causal_blob")
+            persist._record_chunk(bad_store, "k", 0, 2, 4, hashlib.sha256(b"abcd").hexdigest(),
+                                  b"ab", hashlib.sha256(b"ab").hexdigest(), "causal_blob")
+            with self.assertRaises(ValueError):
+                persist._reassemble_chunks(bad_store, "causal_blob")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    @_NEED_LOCK
+    def test_r19_2_search_file_budget_32769_files_prereqs_and_zero_drift_replay(self) -> None:
+        files = {f"/sub/f{i:05d}": b"" for i in range(vfs_ops.SEARCH_MAX_FILES + 1)}
+        files["/outside.txt"] = b"keep\n"
+        mount = Mount(snapshot_from_files(files))
+        with self.assertRaises(VfsError) as cm_live:
+            vfs_ops.search(mount.main, "needle", prefix="/")
+        self.assertEqual(cm_live.exception.code, "file_budget")
+        rubric = SplitRubric((RubricCheck("tools_ok", "all_tool_exits_ok"),))
+        with tempfile.TemporaryDirectory(prefix="r19-fbudget-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                # Root search with canonical error:file_budget:/ captures exactly SEARCH_MAX_FILES + 1 files.
+                s_root = rec.start_session("r19-fbudget-root", mount, mount.fork(mount.main))
+                s_root.record_tool_output(
+                    "vfs.search", "error:file_budget:/", path="/",
+                    args={"pattern": "needle", "prefix": "/"}, exit_code=1,
+                )
+                live_root, rc_root = s_root.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_root.promoted)
+                self.assertEqual(len(live_root.boundary.read_set), vfs_ops.SEARCH_MAX_FILES + 1)
+
+                # Nested subtree search with custom prose error captures only /sub/* and excludes /outside.txt.
+                s_sub = rec.start_session("r19-fbudget-sub", mount, mount.fork(mount.main))
+                s_sub.record_tool_output(
+                    "vfs.search", "search refused: file count limit hit", path="/sub",
+                    args={"pattern": "needle", "prefix": "/sub"}, exit_code=1,
+                )
+                live_sub, rc_sub = s_sub.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_sub.promoted)
+                self.assertNotIn("/outside.txt", live_sub.boundary.read_set)
+                self.assertGreaterEqual(len(live_sub.boundary.read_set), vfs_ops.SEARCH_MAX_FILES + 1)
+                db_path = Path(rec.turnlog.path)
+
+            for run_id, live_b in (("r19-fbudget-root", live_root), ("r19-fbudget-sub", live_sub)):
+                rep_live = replay_and_grade(live_b, rubric)
+                self.assertEqual(rep_live.replay_drift, 0.0)
+                self.assertEqual(rep_live.original_verdict.verdict, "FAIL")
+                self.assertEqual(rep_live.replayed_original_verdict.verdict, "FAIL")
+                self.assertTrue(rep_live.step_output_digests_matched)
+
+                cold_b = load_bundle_from_turnlog(db_path, run_id)
+                rep_cold = replay_and_grade(cold_b, rubric)
+                self.assertTrue(rep_cold.detached_replay)
+                self.assertTrue(rep_cold.t0_reset_before_original_verified)
+                self.assertTrue(rep_cold.step_output_digests_matched)
+                self.assertEqual(rep_cold.replay_drift, 0.0)
+                self.assertEqual(rep_cold.original_verdict.verdict, "FAIL")
+                self.assertEqual(rep_cold.replayed_original_verdict.verdict, "FAIL")
             self.assertEqual(turnlog.open_handles(), 0)
 
 

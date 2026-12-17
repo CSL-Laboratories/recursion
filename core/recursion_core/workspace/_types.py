@@ -210,13 +210,13 @@ class EvidenceProvenance:
     known_dirs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     known_blobs: tuple[tuple[str, bytes], ...] = ()
 
-    def approx_bytes(self) -> int:
+    def approx_bytes(self, exclude_shas=()) -> int:
         meta = canonical_json({
             "known_contents": [[p, s] for p, s in self.known_contents],
             "known_absent": list(self.known_absent),
             "known_dirs": {d: [[n, k] for n, k in ents] for d, ents in self.known_dirs},
         })
-        return len(meta) + sum(len(raw) for _, raw in self.known_blobs)
+        return len(meta) + sum(len(raw) for sha, raw in self.known_blobs if sha not in exclude_shas)
 
 
 @dataclass(frozen=True)
@@ -247,7 +247,8 @@ class FlightBundle:
         maps_bytes = boundary_maps_ram_bytes(
             b.read_set, b.write_set, b.read_pre_values, b.write_pre_values, b.write_post_values, b.dir_listings,
         )
-        prov_bytes = self.evidence_provenance.approx_bytes() if self.evidence_provenance is not None else 0
+        prov_bytes = (self.evidence_provenance.approx_bytes(exclude_shas=b.content_blobs)
+                      if self.evidence_provenance is not None else 0)
         return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes + prov_bytes, 256)
 
     def t0_view(self) -> View | None:
@@ -431,16 +432,35 @@ def _case_conflict_peers(t0_view: View, live_view: View, cand: str) -> list[str]
     return peers
 
 
-def failed_vfs_prerequisite_paths(
-    t0_view: View,
-    tool: str,
-    path: str | None,
-    args: dict,
-    *,
-    cur_view: View | None = None,
-    output: str = "",
-) -> tuple[str, ...]:
-    """Collect t0 prerequisite paths (targets, blocking ancestors, surviving dir witnesses, case peers, search budget)."""
+def _search_budget_prereqs(t0_view: View, live_view: View, cand: str, args: dict, output: str) -> list[str]:
+    want_b, want_f = ("byte_budget" in output), ("file_budget" in output)
+    probe = not want_b and not want_f
+    if probe:
+        if any(code in output for code in ("bad_pattern", "pattern_too_complex", "bad_bound")):
+            return []
+        pat = args.get("pattern") if isinstance(args, dict) else None
+        if isinstance(pat, str):
+            try:
+                vfs_ops.compile_pattern(pat)
+            except VfsError:
+                return []
+    out: list[str] = []
+    acc = count = 0
+    for name, blob in live_view.iter_files(cand):
+        count += 1
+        acc += blob.size
+        if t0_view.lookup(name) is not None:
+            out.append(name)
+        if (want_f or probe) and count > vfs_ops.SEARCH_MAX_FILES:
+            return out
+        if (want_b or probe) and acc > vfs_ops.SEARCH_MAX_BYTES:
+            return out
+    return []
+
+
+def failed_vfs_prerequisite_paths(t0_view: View, tool: str, path: str | None, args: dict, *,
+                                  cur_view: View | None = None, output: str = "") -> tuple[str, ...]:
+    """Collect t0 prerequisite paths (targets, blocking ancestors, surviving dir witnesses, case peers, search budgets)."""
     if tool not in _VFS_PREREQ_TOOLS:
         return ()
     live_view = cur_view if cur_view is not None else t0_view
@@ -458,17 +478,12 @@ def failed_vfs_prerequisite_paths(
             pfx = _safe_canon(args.get("prefix"))
             if pfx is not None:
                 candidates.append(pfx)
+        if tool == "vfs.search" and not candidates:
+            candidates.append(vfs_names.ROOT)
     reqs: set[str] = set()
-    for cand in candidates:
-        if tool == "vfs.search" and "byte_budget" in output:
-            acc = 0
-            for name, blob in live_view.iter_files(cand):
-                t0_blob = t0_view.lookup(name)
-                if t0_blob is not None:
-                    reqs.add(name)
-                    acc += blob.size
-                    if acc > vfs_ops.SEARCH_MAX_BYTES:
-                        break
+    for cand in dict.fromkeys(candidates):
+        if tool == "vfs.search":
+            reqs.update(_search_budget_prereqs(t0_view, live_view, cand, args, output))
             if cand == vfs_names.ROOT:
                 continue
         if cand == vfs_names.ROOT:
@@ -494,12 +509,9 @@ def scanned_search_paths(cur_view: View, canon_prefix: str) -> tuple[str, ...]:
     return tuple(name for name, _ in cur_view.iter_files(canon_prefix))
 
 
-def has_uncaptured_search_scope(
-    canon_prefix: str,
-    cur_view: View,
-    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
-    write_post: dict[str, str | None],
-) -> bool:
+def has_uncaptured_search_scope(canon_prefix: str, cur_view: View,
+                                partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None,
+                                write_post: dict[str, str | None]) -> bool:
     """Return True if ``partial_dir_listings`` proves uncaptured entries exist under ``canon_prefix``."""
     if partial_dir_listings is None:
         return False
@@ -520,14 +532,9 @@ def has_uncaptured_search_scope(
     return False
 
 
-def emptied_ancestor_dir_listings(
-    t0_view: View,
-    cur_view: View,
-    deleted_paths,
-    existing_dirs: dict[str, tuple[tuple[str, str], ...]],
-    *,
-    live_paths=(),
-) -> dict[str, tuple[tuple[str, str], ...]]:
+def emptied_ancestor_dir_listings(t0_view: View, cur_view: View, deleted_paths,
+                                  existing_dirs: dict[str, tuple[tuple[str, str], ...]], *,
+                                  live_paths=()) -> dict[str, tuple[tuple[str, str], ...]]:
     """Capture t0 listings ONLY for non-root ancestors of ``deleted_paths`` that become empty post-commit."""
     deleted_set = set(deleted_paths)
     live_set = set(live_paths)
@@ -554,11 +561,8 @@ def emptied_ancestor_dir_listings(
     return out
 
 
-def _dir_is_nonempty(
-    dir_path: str,
-    all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
-    write_post: dict[str, str | None],
-) -> bool:
+def _dir_is_nonempty(dir_path: str, all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
+                     write_post: dict[str, str | None]) -> bool:
     prefix = "/" if dir_path == "/" else f"{dir_path}/"
     if any(p.startswith(prefix) and sha is not None for p, sha in write_post.items()):
         return True

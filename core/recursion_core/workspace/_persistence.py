@@ -91,6 +91,8 @@ __all__ = [
 
 _SAFE_TURN_CHAR = re.compile(r"[^A-Za-z0-9_-]+")
 _URI_SAFE = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~/")
+_RAW_BLOB_CHUNK_BYTES = 8 * 1024 * 1024
+_MAX_STR_FIELD_BYTES = 15 * 1024 * 1024
 
 
 def sanitize_turn_id(run_id: str, suffix: str) -> str:
@@ -186,27 +188,124 @@ def estimate_tbw1_bytes(
     return total, new_blobs
 
 
+def _append_chunked_turn(turns: list[dict], run_id: str, turn_id: str, kind: str, payload: dict) -> None:
+    """Append ``payload`` as one TBW1 turn, splitting any >15 MiB string field into 8 MiB chunk turns."""
+    oversized = []
+    for k, v in payload.items():
+        if isinstance(v, str) and k not in ("record_kind", "run_id") and len(v) * 4 > _MAX_STR_FIELD_BYTES:
+            enc = v.encode("utf-8")
+            if len(enc) > _MAX_STR_FIELD_BYTES:
+                oversized.append((k, enc))
+    if not oversized:
+        turns.append({"turn_id": turn_id, "kind": kind, "payload": payload})
+        return
+    out = dict(payload)
+    chunked_keys: list[str] = []
+    for key, raw_utf8 in sorted(oversized):
+        full_sha = hashlib.sha256(raw_utf8).hexdigest()
+        total_chunks = (len(raw_utf8) + _RAW_BLOB_CHUNK_BYTES - 1) // _RAW_BLOB_CHUNK_BYTES
+        for idx in range(total_chunks):
+            piece = raw_utf8[idx * _RAW_BLOB_CHUNK_BYTES : (idx + 1) * _RAW_BLOB_CHUNK_BYTES]
+            turns.append({
+                "turn_id": sanitize_turn_id(run_id, f"fld-{turn_id}-{key}-c{idx}"),
+                "kind": "turn",
+                "payload": {
+                    "record_kind": "causal_field_chunk", "run_id": run_id,
+                    "parent_turn_id": turn_id, "field_name": key,
+                    "byte_size": len(raw_utf8), "full_sha256": full_sha,
+                    "chunk_index": idx, "chunk_count": total_chunks,
+                    "chunk_sha256": hashlib.sha256(piece).hexdigest(),
+                    "data_b64": base64.b64encode(piece).decode("ascii"),
+                },
+            })
+        out[key] = ""
+        chunked_keys.append(key)
+    out["chunked_fields"] = chunked_keys
+    turns.append({"turn_id": turn_id, "kind": kind, "payload": out})
+
+
+def _record_chunk(store: dict, key, idx: int, count: int, byte_size: int, full_sha: str,
+                  piece: bytes, chunk_sha: str, label: str) -> None:
+    if count < 1 or idx < 0 or idx >= count:
+        raise ValueError(f"{label}_chunk_index_invalid:{key}")
+    if hashlib.sha256(piece).hexdigest() != chunk_sha:
+        raise ValueError(f"{label}_chunk_digest_mismatch:{key}:{idx}")
+    entry = store.get(key)
+    if entry is None:
+        store[key] = (byte_size, count, full_sha, {idx: piece})
+        return
+    exp_size, exp_count, exp_sha, parts = entry
+    if exp_size != byte_size or exp_count != count or exp_sha != full_sha or idx in parts:
+        raise ValueError(f"{label}_chunk_conflict:{key}:{idx}")
+    parts[idx] = piece
+
+
+def _reassemble_chunks(store: dict, label: str) -> dict:
+    assembled: dict = {}
+    for key, (exp_size, exp_count, exp_sha, parts) in store.items():
+        if len(parts) != exp_count:
+            raise ValueError(f"{label}_incomplete:{key}")
+        raw = b"".join(parts[i] for i in range(exp_count))
+        if len(raw) != exp_size or hashlib.sha256(raw).hexdigest() != exp_sha:
+            raise ValueError(f"{label}_digest_mismatch:{key}")
+        assembled[key] = raw
+    return assembled
+
+
+def _restore_chunked_fields(turn_id: str, payload: dict, assembled_fields: dict) -> dict:
+    chunked = payload.get("chunked_fields")
+    if not chunked:
+        return payload
+    out = dict(payload)
+    for field_name in chunked:
+        raw = assembled_fields.get((turn_id, str(field_name)))
+        if raw is None:
+            raise ValueError(f"causal_field_incomplete:{turn_id}:{field_name}")
+        out[str(field_name)] = raw.decode("utf-8")
+    return out
+
+
 def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
     """Serialize steps, ReadSet/WriteSet + provenance blobs, dir listings, and boundary metadata into TBW1."""
-    turns = [{"turn_id": step.turn_id, "kind": "turn", "payload": step.to_turn_payload(bundle.run_id)}
-             for step in bundle.steps]
+    turns: list[dict] = []
+    for step in bundle.steps:
+        _append_chunked_turn(turns, bundle.run_id, step.turn_id, "turn", step.to_turn_payload(bundle.run_id))
     all_blobs = dict(bundle.boundary.content_blobs)
     prov = bundle.evidence_provenance
     if prov is not None:
         for sha, raw in prov.known_blobs:
             all_blobs.setdefault(sha, raw)
     for sha, raw in sorted(all_blobs.items()):
-        turns.append({
-            "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha[:16]}"),
-            "kind": "turn",
-            "payload": {
-                "record_kind": "causal_blob",
-                "run_id": bundle.run_id,
-                "blob_sha256": sha,
-                "byte_size": len(raw),
-                "data_b64": base64.b64encode(raw).decode("ascii"),
-            },
-        })
+        if len(raw) <= _RAW_BLOB_CHUNK_BYTES:
+            turns.append({
+                "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha[:16]}"),
+                "kind": "turn",
+                "payload": {
+                    "record_kind": "causal_blob",
+                    "run_id": bundle.run_id,
+                    "blob_sha256": sha,
+                    "byte_size": len(raw),
+                    "data_b64": base64.b64encode(raw).decode("ascii"),
+                },
+            })
+        else:
+            total_chunks = (len(raw) + _RAW_BLOB_CHUNK_BYTES - 1) // _RAW_BLOB_CHUNK_BYTES
+            for idx in range(total_chunks):
+                piece = raw[idx * _RAW_BLOB_CHUNK_BYTES : (idx + 1) * _RAW_BLOB_CHUNK_BYTES]
+                turns.append({
+                    "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha}-c{idx}"),
+                    "kind": "turn",
+                    "payload": {
+                        "record_kind": "causal_blob_chunk",
+                        "run_id": bundle.run_id,
+                        "blob_sha256": sha,
+                        "byte_size": len(raw),
+                        "chunk_index": idx,
+                        "chunk_count": total_chunks,
+                        "chunk_sha256": hashlib.sha256(piece).hexdigest(),
+                        "data_b64": base64.b64encode(piece).decode("ascii"),
+                    },
+                })
     b = bundle.boundary
     dl_json = canonical_json({d: [[n, k] for n, k in ents] for d, ents in b.dir_listings})
     prov_json = ""
@@ -248,11 +347,7 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
         boundary_record["partial_workspace"] = bool(bundle.partial_workspace)
         boundary_record["provenance_json"] = prov_json
         boundary_record["all_blob_shas"] = sorted(all_blobs)
-    turns.append({
-        "turn_id": sanitize_turn_id(bundle.run_id, "boundary"),
-        "kind": "effect",
-        "payload": boundary_record,
-    })
+    _append_chunked_turn(turns, bundle.run_id, sanitize_turn_id(bundle.run_id, "boundary"), "effect", boundary_record)
     return turns
 
 
@@ -299,6 +394,9 @@ def reconstruct_bundle_from_turns(
     matched_seqs: list[int] = []
     raw_steps: list[tuple[str, dict]] = []
     blobs: dict[str, bytes] = {}
+    blob_chunks: dict = {}
+    field_chunks: dict = {}
+    boundary_turn_id: str | None = None
     boundary_payload: dict | None = None
     run_id_bytes = run_id.encode("utf-8")
     target_run_id_sha = hashlib.sha256(run_id_bytes).hexdigest()
@@ -355,7 +453,23 @@ def reconstruct_bundle_from_turns(
                     if hashlib.sha256(raw).hexdigest() != sha or len(raw) != int(payload["byte_size"]):
                         raise ValueError(f"causal_blob_digest_mismatch:{sha}")
                     blobs[sha] = raw
+                elif rkind == "causal_blob_chunk":
+                    piece = base64.b64decode(payload["data_b64"].encode("ascii"))
+                    _record_chunk(
+                        blob_chunks, str(payload["blob_sha256"]), int(payload["chunk_index"]),
+                        int(payload["chunk_count"]), int(payload["byte_size"]), str(payload["blob_sha256"]),
+                        piece, str(payload["chunk_sha256"]), "causal_blob",
+                    )
+                elif rkind == "causal_field_chunk":
+                    piece = base64.b64decode(payload["data_b64"].encode("ascii"))
+                    _record_chunk(
+                        field_chunks, (str(payload["parent_turn_id"]), str(payload["field_name"])),
+                        int(payload["chunk_index"]), int(payload["chunk_count"]),
+                        int(payload["byte_size"]), str(payload["full_sha256"]),
+                        piece, str(payload["chunk_sha256"]), "causal_field",
+                    )
                 elif rkind == "causal_boundary":
+                    boundary_turn_id = turn_id
                     boundary_payload = payload
                 elif "step_index" in payload and "tool" in payload:
                     raw_steps.append((turn_id, payload))
@@ -367,6 +481,13 @@ def reconstruct_bundle_from_turns(
 
     if boundary_payload is None:
         raise KeyError(f"no promoted causal boundary found in turnlog for run_id={run_id!r}")
+    for sha, raw in _reassemble_chunks(blob_chunks, "causal_blob").items():
+        if sha in blobs:
+            raise ValueError(f"causal_blob_conflict:{sha}")
+        blobs[sha] = raw
+    assembled_fields = _reassemble_chunks(field_chunks, "causal_field")
+    boundary_payload = _restore_chunked_fields(boundary_turn_id or "", boundary_payload, assembled_fields)
+    raw_steps = [(tid, _restore_chunked_fields(tid, p, assembled_fields)) for tid, p in raw_steps]
     required_blob_shas = boundary_payload.get("all_blob_shas", boundary_payload["blob_shas"])
     for required_sha in required_blob_shas:
         if required_sha not in blobs:
@@ -411,10 +532,12 @@ def reconstruct_bundle_from_turns(
         for d, ents in sorted(raw_dl.items())
     )
     pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
-    if compute_touched_tree_digest(pre_map, blobs, provenance=prov_obj) != boundary_payload["boundary_pre_hash"]:
+    pre_calc = compute_touched_tree_digest(pre_map, blobs, provenance=prov_obj)
+    if pre_calc != boundary_payload["boundary_pre_hash"]:
         if prov_obj is None or compute_touched_tree_digest(pre_map, blobs) != boundary_payload["boundary_pre_hash"]:
             raise ValueError("boundary_pre_hash_mismatch")
-    if compute_touched_tree_digest(post_map, blobs, provenance=prov_obj) != boundary_payload["boundary_post_hash"]:
+    post_calc = pre_calc if post_map == pre_map else compute_touched_tree_digest(post_map, blobs, provenance=prov_obj)
+    if post_calc != boundary_payload["boundary_post_hash"]:
         if prov_obj is None or compute_touched_tree_digest(post_map, blobs) != boundary_payload["boundary_post_hash"]:
             raise ValueError("boundary_post_hash_mismatch")
     steps: list[ToolStep] = []

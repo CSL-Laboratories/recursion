@@ -74,8 +74,8 @@ class RecordedSession:
         self._dir_listings, self._content_blobs = {}, {}
         self._steps, self._assistant_claims, self._cot_chunks = [], [], []
         self._had_error = self._finished = False
-        prov_ram = evidence_provenance.approx_bytes() if evidence_provenance is not None else 0
-        self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8")) + prov_ram
+        self._prov_blob_shas = frozenset(sha for sha, _ in evidence_provenance.known_blobs) if evidence_provenance else frozenset()
+        self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8")) + (evidence_provenance.approx_bytes() if evidence_provenance is not None else 0)
         self._steps_ram = self._blobs_ram = self._prose_ram = self._live_ram = 0
         self._lock = threading.RLock()
         self._reserve_projected_locked()
@@ -91,7 +91,7 @@ class RecordedSession:
         seen: set[str] = set()
         extra = 0
         for blob in blobs:
-            if blob is not None and blob.sha256 not in self._content_blobs and blob.sha256 not in seen:
+            if blob is not None and blob.sha256 not in self._content_blobs and blob.sha256 not in self._prov_blob_shas and blob.sha256 not in seen:
                 seen.add(blob.sha256)
                 extra += len(blob.data)
         return extra
@@ -119,7 +119,7 @@ class RecordedSession:
             return None
         if blob.sha256 not in self._content_blobs:
             self._content_blobs[blob.sha256] = blob.data
-            self._blobs_ram += len(blob.data)
+            self._blobs_ram += 0 if blob.sha256 in self._prov_blob_shas else len(blob.data)
         return blob.sha256
 
     def _commit_step_locked(self, step: ToolStep) -> ToolStep:
@@ -364,10 +364,10 @@ class RecordedSession:
             post_view = View(self.mount.base, post_head)
             write_post = {p: self._store_blob_locked(post_view.lookup(p)) for p in sorted(self._write_set)}
             dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
-            b_pre = persist.compute_touched_tree_digest({**self._read_pre, **self._write_pre}, self._content_blobs,
-                                                        dl_tuple, provenance=self._evidence_provenance)
-            b_post = persist.compute_touched_tree_digest({**self._read_pre, **write_post}, self._content_blobs,
-                                                         dl_tuple, provenance=self._evidence_provenance)
+            pre_map, post_map = {**self._read_pre, **self._write_pre}, {**self._read_pre, **write_post}
+            b_pre = persist.compute_touched_tree_digest(pre_map, self._content_blobs, dl_tuple, provenance=self._evidence_provenance)
+            b_post = (b_pre if post_map == pre_map else
+                      persist.compute_touched_tree_digest(post_map, self._content_blobs, dl_tuple, provenance=self._evidence_provenance))
             boundary = BoundarySnapshot(
                 self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
                 self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),

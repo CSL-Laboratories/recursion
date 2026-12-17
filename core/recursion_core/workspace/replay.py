@@ -35,12 +35,8 @@ from recursion_core.vfs.overlay import Branch, Head, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace._types import EvidenceProvenance
 from recursion_core.workspace.flight_recorder import (
-    AmbientBoundary,
-    CausalFlightRecorder,
-    FlightBundle,
-    PromotionPolicy,
-    load_bundle_from_turnlog,
-    load_persisted_steps,
+    AmbientBoundary, CausalFlightRecorder, DEFAULT_MAX_RAM_BYTES, FlightBundle,
+    PromotionPolicy, load_bundle_from_turnlog, load_persisted_steps,
 )
 from recursion_core.workspace.split_rubric import GradeVerdict, RubricCheck, SplitRubric
 
@@ -225,8 +221,11 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
                        source_provenance: EvidenceProvenance | None = None) -> FlightBundle:
     """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
     owns_recorder = recorder is None
+    prov_b = source_provenance.approx_bytes() if source_provenance is not None else 0
+    replay_ram = max(DEFAULT_MAX_RAM_BYTES, prov_b * 2 + sum(len(a.output.encode("utf-8")) for a in actions) * 2 + DEFAULT_MAX_RAM_BYTES)
     active_recorder = recorder if recorder is not None else CausalFlightRecorder(
-        policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0)
+        max_ram_bytes=replay_ram,
+        policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0),
     )
     partial_dirs = dict(source_provenance.known_dirs) if (partial_workspace and source_provenance is not None) else None
     try:

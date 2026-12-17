@@ -332,7 +332,7 @@ class MCPOrchestrationService:
             seen.add(path)
             try:
                 self.runtime.mcp_client.load_config(path)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, OverflowError, RecursionError) as exc:
                 log.warning("refused mcp extensions config %s: %s", path, exc)
 
     def start(self, context=None) -> None:

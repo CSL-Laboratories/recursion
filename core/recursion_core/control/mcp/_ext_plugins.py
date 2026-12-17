@@ -166,7 +166,14 @@ def _active_modules_from_host(plugin_host: Any) -> list[tuple[str, Any]]:
     if loader is not None:
         snapshot = getattr(loader, "active_plugins", None)
         if callable(snapshot):
-            return [(item.plugin_id, item.module) for item in snapshot() if item.module is not None]
+            items = snapshot()
+            if isinstance(items, (tuple, list)):
+                return [
+                    (item.plugin_id, item.module)
+                    for item in items
+                    if isinstance(getattr(item, "plugin_id", None), str) and getattr(item, "module", None) is not None
+                ]
+            return []
         active_map = getattr(loader, "_active", None)
         if isinstance(active_map, Mapping):
             return [

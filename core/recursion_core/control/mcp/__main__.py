@@ -101,7 +101,7 @@ def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line
     try:
         if extension_tools.extensions_enabled(api, environ):
             is_socket = isinstance(api, socket_check.CheckedSocketAPI)
-            tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket)
+            tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket, environ=environ)
             call_tool = extension_tools.make_dispatcher(api, tools=tools, forward_to_api=True)
             return server.serve(api, instream, outstream, tools=tools, call_tool=call_tool, log=line)
         return server.serve(api, instream, outstream, log=line)

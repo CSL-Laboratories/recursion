@@ -81,6 +81,102 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "The allowlisted external MCP server returned a JSON-RPC error for the tool call.",
         "Read error and detail in the answer and verify the external MCP tool arguments.",
     ),
+    "computer_use_refused": (
+        "The computer-use action was refused by observation policy, budget, health, breaker, or approval checks.",
+        "Read reason in the answer to see which computer-use guard refused the action, then satisfy that guard.",
+    ),
+    "computer_use_invalid": (
+        "The computer-use request arguments failed strict validation and no desktop action ran.",
+        "Verify the action name, bounded integer coordinates, allowlisted buttons/keys, and UTF-8 text limits.",
+    ),
+    "observe_disabled": (
+        "Desktop observation (screenshot or accessibility tree) is disabled by default on this bridge.",
+        "Enable allow_observe explicitly on the ComputerUseBridge policy before requesting observation.",
+    ),
+    "approval_required": (
+        "This mutating action requires an operator approval_id and bound effect, and none was supplied.",
+        "Request operator approval for the exact canonical effect and pass approval_id and effect together.",
+    ),
+    "approval_not_granted": (
+        "The supplied approval is still pending or was denied, so no mutating action ran.",
+        "Wait for an operator approval decision on the drawn effect before retrying.",
+    ),
+    "approval_replayed": (
+        "The supplied approval was already consumed once and cannot be reused.",
+        "Request a fresh operator approval for any new mutating action.",
+    ),
+    "approval_expired": (
+        "The supplied approval passed its deadline before use, so no action ran.",
+        "Request a fresh operator approval and submit the action before it expires.",
+    ),
+    "approval_vetoed": (
+        "The operator vetoed this effect digest, so the action is permanently blocked.",
+        "Do not retry a vetoed intent; create a distinct new action only if the operator asks.",
+    ),
+    "approval_digest_mismatch": (
+        "The supplied approval covers a different effect than the one presented.",
+        "Pass the exact canonical effect object that was drawn for that approval_id.",
+    ),
+    "step_budget_exceeded": (
+        "The computer-use session reached its configured maximum step budget.",
+        "Start a new session or raise the configured step cap only under operator supervision.",
+    ),
+    "rate_budget_exceeded": (
+        "The computer-use session reached its per-minute action rate cap.",
+        "Pause briefly until the rolling one-minute window clears before retrying.",
+    ),
+    "screenshot_too_large": (
+        "The captured screenshot exceeded the 2 MiB payload limit and was refused.",
+        "Reduce capture dimensions or capture format size so the screenshot fits under 2 MiB.",
+    ),
+    "host_desktop_unavailable": (
+        "No live local desktop display or native host input backend is available on this host.",
+        "Run on a host with an active local display session or configure a headless desktop backend.",
+    ),
+    "computer_use_fatal_exit": (
+        "A computer-use backend raised a process-exit or interrupt signal and was contained.",
+        "Inspect daemon logs and restart the daemon after checking the desktop backend.",
+    ),
+    "computer_use_error": (
+        "The computer-use backend raised an unexpected error while executing the request.",
+        "Inspect the detail field and check the desktop backend status with action='status'.",
+    ),
+    "host_persistence_refused": (
+        "The cross-OS host persistence request was refused by platform, path, lock, or ACL checks.",
+        "Inspect reason and detail in the answer and ensure the state directory is owner-only.",
+    ),
+    "already_running": (
+        "Another daemon instance already holds the single-instance persistence lock.",
+        "Stop the existing daemon instance cleanly before starting another one for this state root.",
+    ),
+    "state_dir_mode": (
+        "The state directory permissions are open beyond owner-only mode 0700.",
+        "Restrict the state directory to owner-only permissions (chmod 700 THE_PATH) and retry.",
+    ),
+    "owner_mismatch": (
+        "The state directory or lock file is owned by a different user account.",
+        "Choose a state directory owned by the current operator account and retry.",
+    ),
+    "reparse_point": (
+        "A symbolic link, junction, or reparse point was found on the state directory path.",
+        "Point the state directory at a direct real folder with no links or junctions on the path.",
+    ),
+    "symlink_refused": (
+        "A symbolic link was found where a real owner-only state directory or lock file is required.",
+        "Replace the link with a real owner-only directory or choose a clean state path.",
+    ),
+    "dacl_refused": (
+        "The Windows state directory DACL is not a protected current-user-only ACL.",
+        "Use a fresh local state directory under LOCALAPPDATA with owner-only DACL permissions.",
+    ),
+    "localappdata_missing": (
+        "The Windows local application data path is missing or absent on disk.",
+        "Provide an existing absolute local directory path on a local disk and retry.",
+    ),
+    "unknown_action": (
+        "The requested extension action name is not recognized.",
+        "Check the tool schema and supply one of the documented action names.",
+    ),
 }
 
 

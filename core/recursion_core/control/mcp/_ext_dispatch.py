@@ -25,10 +25,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
+from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge, dispatch_host_persistence
 from recursion_core.control.mcp._ext_plugins import (
     PluginToolRegistry, RegisteredPluginTool, parse_capabilities,
 )
 from recursion_core.control.mcp._ext_recovery import ext_errors
+from recursion_core.hostos.persistence import describe_host
 from recursion_core.control.mcp.client import (
     CALL_DEADLINE_S, McpClient, McpClientError, McpServerError, McpSessionEnded,
 )
@@ -633,15 +635,20 @@ class ExtensionRuntime:
     """Composes Code-Mode, plugin MCP tools, and external MCP client bridge for live dispatch."""
 
     def __init__(
-        self,
-        *,
-        codemode_executor: CodeModeExecutor | None = None,
-        plugin_registry: PluginToolRegistry | None = None,
-        mcp_bridge: ExternalMcpBridge | None = None,
+        self, *, codemode_executor: CodeModeExecutor | None = None,
+        plugin_registry: PluginToolRegistry | None = None, mcp_bridge: ExternalMcpBridge | None = None,
+        computer_use: ComputerUseBridge | None = None, advertise_host_tools: bool | None = None,
     ) -> None:
         self.codemode = CodeModeExecutor() if codemode_executor is None else codemode_executor
         self.plugins = PluginToolRegistry() if plugin_registry is None else plugin_registry
         self.mcp_client = ExternalMcpBridge() if mcp_bridge is None else mcp_bridge
+        self.computer_use = ComputerUseBridge() if computer_use is None else computer_use
+        self._advertise_host_tools = (computer_use is not None) if advertise_host_tools is None else bool(advertise_host_tools)
+
+    @property
+    def host_tools_enabled(self) -> bool: return self._advertise_host_tools or self.computer_use.is_configured
+
+    def enable_host_tools(self, enabled: bool = True) -> None: self._advertise_host_tools = bool(enabled)
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload: Mapping[str, Any] = {} if params is None else params
@@ -651,11 +658,16 @@ class ExtensionRuntime:
             return self.plugins.call(payload)
         if method == "ext.mcp.call":
             return self.mcp_client.call(payload)
+        if method == "ext.computer_use":
+            return self.computer_use.call(payload)
+        if method == "ext.host.persistence":
+            return dispatch_host_persistence(payload)
         if method == "ext.tools.list":
             return {
-                "code": "ok",
-                "plugin_tools": self.plugins.export_descriptor_dicts(),
-                "external_servers": self.mcp_client.list_servers(),
+                "code": "ok", "plugin_tools": self.plugins.export_descriptor_dicts(),
+                "external_servers": self.mcp_client.list_servers(), "host_persistence": describe_host(),
+                "computer_use": self.computer_use.status(),
+                "host_tools": ["recursion_ext_computer_use", "recursion_ext_host_persistence"],
             }
         return {"code": "method_unknown", "method": str(method)}
 

@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import recursion_core
+from recursion_core.control import recovery
 from recursion_core.control.mcp import extension_tools, server
 from recursion_core.control.mcp._ext_dispatch import (
     AllowlistedMcpServer,
@@ -322,6 +323,160 @@ class ExtensionPerformanceAndConcurrencyTest(unittest.TestCase):
         self.assertEqual("protocol_error", res["code"])
         self.assertTrue(res["errors"][0]["recovery"])
         self.assertLess(elapsed, 6.0)
+
+    def test_progress_flood_cannot_extend_absolute_deadline(self) -> None:
+        progress_script = (
+            "import json, sys, time\n"
+            "for raw in sys.stdin:\n"
+            "    msg = json.loads(raw)\n"
+            "    method = msg.get('method')\n"
+            "    if method == 'initialize':\n"
+            "        out = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {"
+            "'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, "
+            "'serverInfo': {'name': 'flood', 'version': '1'}}}\n"
+            "        sys.stdout.write(json.dumps(out) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif method == 'tools/call':\n"
+            "        tok = msg.get('params', {}).get('_meta', {}).get('progressToken')\n"
+            "        t_end = time.monotonic() + 1.5\n"
+            "        step = 0\n"
+            "        while time.monotonic() < t_end:\n"
+            "            step += 1\n"
+            "            note = {'jsonrpc': '2.0', 'method': 'notifications/progress', "
+            "'params': {'progressToken': tok, 'progress': step}}\n"
+            "            sys.stdout.write(json.dumps(note) + '\\n')\n"
+            "            sys.stdout.flush()\n"
+            "            time.sleep(0.04)\n"
+            "        done = {'jsonrpc': '2.0', 'id': msg['id'], 'result': {"
+            "'content': [{'type': 'text', 'text': 'late'}], 'isError': False}}\n"
+            "        sys.stdout.write(json.dumps(done) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "        break\n"
+        )
+        runtime = ExtensionRuntime()
+        self.addCleanup(runtime.close)
+        runtime.mcp_client.register_server(
+            AllowlistedMcpServer(
+                server_id="flood-peer",
+                transport="stdio",
+                command=(os.path.abspath(sys.executable), "-u", "-c", progress_script),
+                allowed_tools=frozenset({"slow_progress"}),
+                max_deadline_s=0.2,
+            )
+        )
+        import subprocess as _subprocess
+        from unittest import mock as _mock
+
+        spawned: list[_subprocess.Popen[bytes]] = []
+        real_popen = _subprocess.Popen
+
+        def _tracking_popen(*args, **kwargs):
+            proc = real_popen(*args, **kwargs)
+            spawned.append(proc)
+            return proc
+
+        t0 = time.monotonic()
+        with _mock.patch("recursion_core.control.mcp._ext_dispatch.subprocess.Popen", side_effect=_tracking_popen):
+            res = runtime.mcp_client.call(
+                {
+                    "server_id": "flood-peer",
+                    "action": "call_tool",
+                    "tool_name": "slow_progress",
+                    "arguments": {},
+                    "deadline_ms": 200,
+                }
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.7)
+        self.assertEqual(1, len(spawned))
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertEqual("protocol_error", res["code"])
+        self.assertEqual("call_timeout", res["reason"])
+        self.assertTrue(res["errors"][0]["recovery"])
+        rendered = recovery.render_answer(res)
+        self.assertIn(res["errors"][0]["message"], rendered)
+        self.assertIn(res["errors"][0]["recovery"], rendered)
+
+        # Also verify pipe transport where >= 2 increasing progress frames arrive before cutoff.
+        progress_sent: list[int] = []
+
+        def _pipe_flood_factory():
+            import json as _json
+
+            c2s_r, c2s_w = os.pipe()
+            s2c_r, s2c_w = os.pipe()
+            s_in, s_out = os.fdopen(c2s_r, "rb"), os.fdopen(s2c_w, "wb")
+            c_in, c_out = os.fdopen(s2c_r, "rb"), os.fdopen(c2s_w, "wb")
+            done_evt = threading.Event()
+            stop_evt = threading.Event()
+
+            def _serve() -> None:
+                try:
+                    for raw in s_in:
+                        msg = _json.loads(raw.decode("utf-8"))
+                        method = msg.get("method")
+                        if method == "initialize":
+                            ans = {"jsonrpc": "2.0", "id": msg["id"], "result": {
+                                "protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                                "serverInfo": {"name": "pipe-flood", "version": "1"}}}
+                            s_out.write((_json.dumps(ans) + "\n").encode("utf-8"))
+                            s_out.flush()
+                        elif method == "tools/call":
+                            tok = msg.get("params", {}).get("_meta", {}).get("progressToken")
+                            for step in range(1, 40):
+                                if stop_evt.is_set():
+                                    break
+                                note = {"jsonrpc": "2.0", "method": "notifications/progress",
+                                        "params": {"progressToken": tok, "progress": step}}
+                                s_out.write((_json.dumps(note) + "\n").encode("utf-8"))
+                                s_out.flush()
+                                progress_sent.append(step)
+                                stop_evt.wait(0.025)
+                            break
+                except OSError:
+                    pass
+                finally:
+                    for st in (s_out, s_in):
+                        try:
+                            st.close()
+                        except OSError:
+                            pass
+                    done_evt.set()
+
+            srv_thread = threading.Thread(target=_serve, name="pipe-flood-peer", daemon=True)
+            srv_thread.start()
+
+            def _tear_down() -> None:
+                stop_evt.set()
+                done_evt.wait(HANG_GUARD_S)
+                srv_thread.join(timeout=HANG_GUARD_S)
+
+            return c_in, c_out, _tear_down
+
+        runtime.mcp_client.register_server(
+            AllowlistedMcpServer(
+                server_id="pipe-flood",
+                transport="pipe",
+                stream_factory=_pipe_flood_factory,
+                allowed_tools=frozenset({"slow_progress"}),
+                max_deadline_s=0.18,
+            )
+        )
+        t1 = time.monotonic()
+        pipe_res = runtime.mcp_client.call(
+            {
+                "server_id": "pipe-flood",
+                "action": "call_tool",
+                "tool_name": "slow_progress",
+                "arguments": {},
+                "deadline_ms": 180,
+            }
+        )
+        pipe_elapsed = time.monotonic() - t1
+        self.assertLess(pipe_elapsed, 0.7)
+        self.assertGreaterEqual(len(progress_sent), 2)
+        self.assertEqual("protocol_error", pipe_res["code"])
+        self.assertEqual("call_timeout", pipe_res["reason"])
 
 
 if __name__ == "__main__":

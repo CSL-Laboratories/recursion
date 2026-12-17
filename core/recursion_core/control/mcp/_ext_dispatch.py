@@ -20,37 +20,25 @@ import re
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
 from recursion_core.control.mcp._ext_plugins import (
-    PluginToolRegistry,
-    RegisteredPluginTool,
-    parse_capabilities,
+    PluginToolRegistry, RegisteredPluginTool, parse_capabilities,
 )
 from recursion_core.control.mcp._ext_recovery import ext_errors
 from recursion_core.control.mcp.client import (
-    CALL_DEADLINE_S,
-    McpClient,
-    McpClientError,
-    McpServerError,
-    McpSessionEnded,
+    CALL_DEADLINE_S, McpClient, McpClientError, McpServerError, McpSessionEnded,
 )
 from recursion_core.gui import codemode, codemode_bridge, codemode_worker, surface_ir
 from recursion_core.plugin_host import polyglot_abi
 
 __all__ = [
-    "AllowlistedMcpServer",
-    "CodeModeExecutor",
-    "ExtensionRuntime",
-    "ExternalMcpBridge",
-    "MAX_CONFIG_BYTES",
-    "MCP_EXTENSIONS_FILE",
-    "MCP_EXTENSIONS_SCHEMA",
-    "PluginToolRegistry",
-    "RegisteredPluginTool",
-    "validate_server_target",
+    "AllowlistedMcpServer", "CodeModeExecutor", "ExtensionRuntime", "ExternalMcpBridge",
+    "MAX_CONFIG_BYTES", "MCP_EXTENSIONS_FILE", "MCP_EXTENSIONS_SCHEMA",
+    "PluginToolRegistry", "RegisteredPluginTool", "validate_server_target",
 ]
 
 MAX_CONFIG_BYTES = 64 * 1024
@@ -244,13 +232,9 @@ class CodeModeExecutor:
                 expected_reuse=expected_reuse,
             )
         return {
-            "code": "ok",
-            "mode": mode,
-            "result": parsed_result,
-            "payload_sha256": outcome.payload_sha256,
-            "receipt": outcome.receipt,
-            "widget": outcome.widget,
-            "widget_bridge": bridge_reply,
+            "code": "ok", "mode": mode, "result": parsed_result,
+            "payload_sha256": outcome.payload_sha256, "receipt": outcome.receipt,
+            "widget": outcome.widget, "widget_bridge": bridge_reply,
         }
 
 
@@ -445,25 +429,24 @@ class ExternalMcpBridge:
                 if type(key) is str and type(value) is str and "\x00" not in key and "\x00" not in value:
                     env[key] = value
         proc = subprocess.Popen(
-            list(target.command),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            shell=False,
+            list(target.command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=env, shell=False,
         )
         assert proc.stdin is not None and proc.stdout is not None
 
+        proc_lock = threading.Lock()
+
         def terminate_before_close() -> None:
-            if proc.poll() is None:
+            with proc_lock:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
                 try:
-                    proc.kill()
-                except OSError:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
                     pass
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                pass
 
         def tear_down() -> None:
             terminate_before_close()
@@ -516,69 +499,127 @@ class ExternalMcpBridge:
         if type(deadline_ms) is not int or not 50 <= deadline_ms <= 60_000:
             return {"code": "request_invalid", "detail": "deadline_ms must be an int in [50, 60000]"}
         deadline_s = min(deadline_ms / 1000.0, target.max_deadline_s)
+        hard_deadline = time.monotonic() + deadline_s
 
         records: list[dict[str, Any]] = []
         instream = outstream = None
         terminate_before_close: Callable[[], None] | None = None
         tear_down: Callable[[], None] = lambda: None
         client: McpClient | None = None
+        deadline_lock = threading.Lock()
+        finished = False
+        hard_timed_out = threading.Event()
+        active_call: list[Any] = []
+        timer: threading.Timer | None = None
+
+        def _timeout_reply() -> dict[str, Any]:
+            return {
+                "code": "protocol_error", "server_id": server_id, "reason": "call_timeout",
+                "detail": f"external MCP call exceeded absolute deadline ({deadline_s:.3f}s)",
+                "records": list(records), "errors": ext_errors("mcp_client_error"),
+            }
+
+        def _deadline_reached(exc_code: str = "") -> bool:
+            if hard_timed_out.is_set():
+                return True
+            now = time.monotonic()
+            if now >= hard_deadline:
+                return True
+            return exc_code in ("mcp_call_timeout", "mcp_server_start_timeout") and (hard_deadline - now) <= 0.05
+
+        def _on_hard_deadline() -> None:
+            with deadline_lock:
+                if finished:
+                    return
+                hard_timed_out.set()
+                in_flight = active_call[0] if active_call else None
+                cur_client, stopper = client, terminate_before_close
+            for fn in (stopper, getattr(in_flight, "abandon", None), getattr(cur_client, "close", None)):
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:  # noqa: BLE001 - watchdog stays non-throwing
+                        pass
+
+        def _commit_ok(reply: dict[str, Any]) -> dict[str, Any]:
+            nonlocal finished
+            with deadline_lock:
+                if hard_timed_out.is_set() or time.monotonic() >= hard_deadline:
+                    hard_timed_out.set()
+                    return _timeout_reply()
+                finished = True
+            return reply
+
         try:
             instream, outstream, terminate_before_close, tear_down = self._open_streams(target)
             client = McpClient(instream, outstream, on_record=records.append)
-            client.open(deadline_s=deadline_s)
+            rem = hard_deadline - time.monotonic()
+            if rem <= 0:
+                hard_timed_out.set()
+                return _timeout_reply()
+            timer = threading.Timer(rem, _on_hard_deadline)
+            timer.daemon = True
+            timer.start()
+            client.open(deadline_s=rem)
+            rem = hard_deadline - time.monotonic()
+            if rem <= 0 or hard_timed_out.is_set():
+                hard_timed_out.set()
+                return _timeout_reply()
             if action == "list_tools":
-                listed = client.list_tools(deadline_s=deadline_s)
-                return {
-                    "code": "ok",
-                    "server_id": server_id,
-                    "action": "list_tools",
-                    "protocol_version": client.protocol_version,
-                    "server_info": client.server_info,
-                    "tools": list(listed),
-                    "cut": listed.cut,
-                    "reason": listed.reason,
-                    "records": records,
-                }
+                listed = client.list_tools(deadline_s=rem)
+                return _commit_ok({
+                    "code": "ok", "server_id": server_id, "action": "list_tools",
+                    "protocol_version": client.protocol_version, "server_info": client.server_info,
+                    "tools": list(listed), "cut": listed.cut, "reason": listed.reason, "records": records,
+                })
             assert type(tool_name) is str
-            result = client.call_tool(tool_name, arguments, deadline_s=deadline_s)
-            return {
-                "code": "ok",
-                "server_id": server_id,
-                "action": "call_tool",
-                "tool_name": tool_name,
-                "protocol_version": client.protocol_version,
-                "result": result,
-                "records": records,
-            }
+            in_flight = client.begin_call(tool_name, arguments, deadline_s=rem)
+            with deadline_lock:
+                active_call.append(in_flight)
+                already_due = hard_timed_out.is_set()
+            if already_due:
+                in_flight.abandon()
+                return _timeout_reply()
+            result = in_flight.wait()
+            return _commit_ok({
+                "code": "ok", "server_id": server_id, "action": "call_tool", "tool_name": tool_name,
+                "protocol_version": client.protocol_version, "result": result, "records": records,
+            })
         except McpServerError as exc:
+            if _deadline_reached():
+                return _timeout_reply()
             return {
                 "code": "engine_error", "reason": "mcp_server_error", "server_id": server_id,
-                "error": exc.error, "detail": exc.detail, "records": records,
+                "error": exc.error, "detail": exc.detail, "records": list(records),
                 "errors": ext_errors("mcp_server_error"),
             }
         except (McpClientError, McpSessionEnded) as exc:
+            if _deadline_reached(exc.code):
+                return _timeout_reply()
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": exc.code,
-                "detail": exc.detail or str(exc), "records": records,
+                "detail": exc.detail or str(exc), "records": list(records),
                 "errors": ext_errors("mcp_client_error"),
             }
         except OSError as exc:
+            if _deadline_reached():
+                return _timeout_reply()
             return {
                 "code": "protocol_error", "server_id": server_id, "reason": "transport_failed",
-                "detail": f"{type(exc).__name__}: {exc}", "records": records,
+                "detail": f"{type(exc).__name__}: {exc}", "records": list(records),
                 "errors": ext_errors("mcp_client_error"),
             }
         finally:
-            if terminate_before_close is not None:
-                try:
-                    terminate_before_close()
-                except Exception:  # noqa: BLE001 - teardown stays non-throwing
-                    pass
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:  # noqa: BLE001 - teardown stays non-throwing
-                    pass
+            with deadline_lock:
+                finished = True
+            if timer is not None:
+                timer.cancel()
+            for fn in (terminate_before_close, getattr(client, "close", None)):
+                if callable(fn):
+                    try:
+                        fn()
+                    except Exception:  # noqa: BLE001 - teardown stays non-throwing
+                        pass
             _clean_stream(outstream)
             try:
                 tear_down()

@@ -99,6 +99,20 @@ class CrossFamilyOrchestrator:
             raise SessionError(verdict[0], verdict[1])
         raise SessionError("launch_refused", "route_policy_invalid")
 
+    def register_root_thread(
+        self, *, root_run_id: str, engine: str = "claude_code", family: str | None = None,
+        thread_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly register a top-level daemon run root thread."""
+
+        try:
+            entry = self.store.register_root_thread(
+                root_run_id=root_run_id, engine=engine, family=family, thread_id=thread_id,
+            )
+            return {"code": "ok", "agent": entry, "thread_id": entry["thread_id"]}
+        except SessionError as err:
+            return err.answer()
+
     # -- live session methods ---------------------------------------------------------------------
     def session_start(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
         try:
@@ -198,8 +212,9 @@ class CrossFamilyOrchestrator:
                         if code not in ("stopped", "ended", None):
                             confirmed = False
             if confirmed:
-                self.store.complete_subagent(sub.subagent_id, status="stopped", error=None)
-                stopped_ids.append(sub.subagent_id)
+                final = self.store.complete_subagent(sub.subagent_id, status="stopped", error=None)
+                if final.status == "stopped":
+                    stopped_ids.append(sub.subagent_id)
             else:
                 pending_ids.append(sub.subagent_id)
         return stopped_ids, pending_ids
@@ -278,22 +293,19 @@ class CrossFamilyOrchestrator:
             role = data.get("role")
             prompt = data.get("prompt")
             depth = data.get("depth")
-            parent_engine = data.get("parent_engine")
-            parent_family = data.get("parent_family")
 
-            # Pre-validate target engine/family and policy before registering.
+            # Derive store-verified lineage, parent engine/family, and effective depth before policy check.
             validated_family = family_for_engine(target_engine, target_family)
-            self._check_route_policy(
-                {
-                    "kind": "subagent.spawn",
-                    "parent_run_id": parent_run_id,
-                    "thread_id": thread_id,
-                    "target_engine": target_engine,
-                    "target_family": validated_family,
-                    "role": role,
-                    "depth": depth,
-                }
+            policy_descriptor = self.store.preview_subagent_spawn(
+                parent_run_id=parent_run_id,
+                parent_thread_id=thread_id,
+                target_engine=target_engine,
+                role=role,
+                prompt=prompt,
+                target_family=validated_family,
+                depth=depth,
             )
+            self._check_route_policy(policy_descriptor)
             rec = self.store.register_subagent(
                 parent_run_id=parent_run_id,
                 parent_thread_id=thread_id,
@@ -302,8 +314,6 @@ class CrossFamilyOrchestrator:
                 prompt=prompt,
                 target_family=validated_family,
                 depth=depth,
-                parent_engine=parent_engine,
-                parent_family=parent_family,
             )
             launch_payload = {
                 "subagent_id": rec.subagent_id,
@@ -324,11 +334,11 @@ class CrossFamilyOrchestrator:
             if self._starter is not None:
                 try:
                     launched = self._starter(launch_payload)
-                except Exception as exc:  # noqa: BLE001 - report typed start_failed
+                except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
                     self.store.complete_subagent(
                         rec.subagent_id,
                         status="failed",
-                        error=f"{type(exc).__name__}: {exc}",
+                        error=f"starter_error:{type(exc).__name__}",
                     )
                     return {
                         "code": "start_failed",

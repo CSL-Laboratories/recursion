@@ -19,7 +19,7 @@ from recursion_core.control.mcp.framing import Frame, encode
 from recursion_core.control.tests.test_seams import FakeStore
 from recursion_core.sessions import (
     ENGINE_FAMILIES, MAX_MESSAGE_BYTES, MAX_SUBAGENT_DEPTH, MAX_THREAD_INBOX,
-    MAX_THREAD_SUBAGENTS, CrossFamilyOrchestrator,
+    MAX_THREAD_SUBAGENTS, CrossFamilyOrchestrator, SessionStore,
 )
 from recursion_core.sessions import hooks as session_hooks
 
@@ -355,6 +355,137 @@ class CrossFamilyOrchestrationTest(unittest.TestCase):
         })
         p_stop = pending_orch.session_stop({"session_id": p_sid})
         self.assertEqual((p_stop["code"], p_stop["pending_subagents"]), ("pending", [p_child["subagent_id"]]))
+
+    def test_p1_depth_reset_and_alias_overwrite_refused(self) -> None:
+        counter = [0]
+
+        def launch(req: dict[str, Any]) -> dict[str, Any]:
+            counter[0] += 1
+            return {"run_id": f"run-d{req['depth']}-{counter[0]}", "status": "running"}
+
+        orch = CrossFamilyOrchestrator(starter=launch)
+        ses = orch.session_start({"engine": "claude_code"})
+        sid, root_tid = ses["session"]["session_id"], ses["session"]["thread_id"]
+        cur_parent, cur_thread, leaf = sid, root_tid, None
+        for d in range(1, MAX_SUBAGENT_DEPTH + 1):
+            leaf = orch.spawn_subagent({
+                "parent_run_id": cur_parent, "thread_id": cur_thread,
+                "target_engine": "codex" if d % 2 else "opencode", "role": f"hop-{d}", "prompt": "go",
+            })
+            self.assertEqual((leaf["code"], leaf["depth"]), ("ok", d), leaf)
+            cur_parent, cur_thread = leaf["child_run_id"], leaf["child_thread_id"]
+        assert leaf is not None
+        leaf_run_id, leaf_sub_id = leaf["child_run_id"], leaf["subagent_id"]
+
+        for bad_parent in (leaf_run_id, leaf_sub_id):
+            self.assertEqual(
+                orch.spawn_subagent({"parent_run_id": bad_parent, "thread_id": root_tid,
+                                     "target_engine": "grok", "role": "bypass", "prompt": "escape"}),
+                {"code": "delegation_limit", "detail": "max_depth_exceeded"},
+            )
+        self.assertEqual(
+            orch.spawn_subagent({"parent_run_id": "impostor-run", "thread_id": root_tid,
+                                 "target_engine": "codex", "role": "r", "prompt": "p"}),
+            {"code": "unknown_parent", "detail": "impostor-run"},
+        )
+        sent = orch.send_thread_message({
+            "thread_id": root_tid, "from_agent_id": sid, "to_agent_id": leaf_run_id, "body": "for-leaf",
+        })
+        self.assertEqual((sent["code"], sent["message"]["to_agent_id"]), ("ok", leaf_sub_id))
+        self.assertEqual([m["body"] for m in orch.recv_thread_messages({"thread_id": root_tid, "agent_id": leaf_sub_id})["messages"]], ["for-leaf"])
+        self.assertEqual(orch.recv_thread_messages({"thread_id": root_tid, "agent_id": sid})["messages"], [])
+
+    def test_p1_invented_thread_refused_and_explicit_root_works(self) -> None:
+        started_calls: list[dict[str, Any]] = []
+        orch = CrossFamilyOrchestrator(starter=lambda req: started_calls.append(req) or {"status": "running"})
+        self.assertEqual(
+            orch.spawn_subagent({"parent_run_id": "fake-run", "thread_id": "fake-root-999",
+                                 "target_engine": "codex", "role": "rogue", "prompt": "bypass"}),
+            {"code": "thread_not_found", "detail": "fake-root-999"},
+        )
+        self.assertEqual(started_calls, [])
+        self.assertNotIn("fake-root-999", orch.store._thread_root)
+        self.assertEqual(orch.register_root_thread(root_run_id="run-top-1", thread_id="thr-top-1", engine="codex")["code"], "ok")
+        child = orch.spawn_subagent({"parent_run_id": "run-top-1", "thread_id": "thr-top-1",
+                                     "target_engine": "claude_code", "role": "helper", "prompt": "assist"})
+        self.assertEqual((child["code"], child["depth"], child["parent_family"]), ("ok", 1, "openai"))
+
+    def test_p1_concurrent_subtree_stop_blocks_grandchild_spawn(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def blocking_stopper(_sub):
+            entered.set()
+            release.wait(timeout=5.0)
+            return {"code": "stopped"}
+
+        orch = CrossFamilyOrchestrator(stopper=blocking_stopper)
+        ses = orch.session_start({"engine": "claude_code"})
+        sid, root_tid = ses["session"]["session_id"], ses["session"]["thread_id"]
+        child_a = orch.spawn_subagent({"parent_run_id": sid, "thread_id": root_tid,
+                                       "target_engine": "codex", "role": "a", "prompt": "run"})
+        self.assertEqual(child_a["code"], "ok")
+        stop_box: dict[str, Any] = {}
+        stop_thread = threading.Thread(
+            target=lambda: stop_box.setdefault("ans", orch.stop_thread(child_a["child_thread_id"])), daemon=True,
+        )
+        stop_thread.start()
+        self.assertTrue(entered.wait(timeout=5.0))
+        for tid_arg in (root_tid, child_a["child_thread_id"]):
+            self.assertEqual(
+                orch.spawn_subagent({"parent_run_id": child_a["subagent_id"], "thread_id": tid_arg,
+                                     "target_engine": "gemini_cli", "role": "grandchild", "prompt": "sneak"}),
+                {"code": "conflict", "detail": "thread_stopped"},
+            )
+        release.set()
+        stop_thread.join(timeout=5.0)
+        self.assertEqual((stop_thread.is_alive(), stop_box["ans"]["code"]), (False, "stopped"))
+        self.assertEqual(stop_box["ans"]["stopped_subagents"], [child_a["subagent_id"]])
+        self.assertEqual(orch.store.descendant_subagents(child_a["child_thread_id"], active_only=True), [])
+
+    def test_p2_stop_truthfulness_policy_metadata_sanitized_error_and_turn_bounds(self) -> None:
+        orch_ref: list[CrossFamilyOrchestrator] = []
+
+        def racing_stopper(sub):
+            orch_ref[0].complete_subagent(sub.subagent_id, status="completed", result={"done": True})
+            return {"code": "stopped"}
+
+        stop_orch = CrossFamilyOrchestrator(stopper=racing_stopper)
+        orch_ref.append(stop_orch)
+        s0 = stop_orch.session_start({"engine": "claude_code"})["session"]
+        c0 = stop_orch.spawn_subagent({"parent_run_id": s0["session_id"], "thread_id": s0["thread_id"],
+                                       "target_engine": "codex", "role": "racer", "prompt": "p"})
+        st = stop_orch.session_stop({"session_id": s0["session_id"]})
+        self.assertEqual((st["code"], st["stopped_subagents"], stop_orch.store.get_subagent(c0["subagent_id"]).status),
+                         ("stopped", [], "completed"))
+
+        seen: list[dict[str, Any]] = []
+        pol_orch = CrossFamilyOrchestrator(route_policy=lambda desc: (seen.append(desc) and None))
+        s1 = pol_orch.session_start({"engine": "claude_code"})["session"]
+        c1 = pol_orch.spawn_subagent({"parent_run_id": s1["session_id"], "thread_id": s1["thread_id"],
+                                      "target_engine": "codex", "role": "lvl1", "prompt": "p"})
+        c2 = pol_orch.spawn_subagent({"parent_run_id": c1["subagent_id"], "thread_id": c1["child_thread_id"],
+                                      "target_engine": "opencode", "role": "lvl2", "prompt": "p", "depth": 0})
+        self.assertEqual((c2["code"], c2["depth"]), ("ok", 2))
+        self.assertEqual((seen[-1]["depth"], seen[-1]["parent_engine"], seen[-1]["parent_family"], seen[-1]["target_engine"]),
+                         (2, "codex", "openai", "opencode"))
+
+        err_orch = CrossFamilyOrchestrator(starter=lambda _r: (_ for _ in ()).throw(RuntimeError("sk-secret-value")))
+        s2 = err_orch.session_start({"engine": "claude_code"})["session"]
+        failed = err_orch.spawn_subagent({"parent_run_id": s2["session_id"], "thread_id": s2["thread_id"],
+                                          "target_engine": "codex", "role": "boom", "prompt": "p"})
+        aw = err_orch.await_subagent({"subagent_id": failed["subagent_id"], "timeout_ms": 1000})
+        self.assertEqual((failed["code"], aw["status"], aw["error"]), ("start_failed", "failed", "starter_error:RuntimeError"))
+        self.assertNotIn("sk-secret", str(aw))
+
+        bound_orch = CrossFamilyOrchestrator(store=SessionStore(max_session_turns=2))
+        s3 = bound_orch.session_start({"engine": "claude_code"})["session"]
+        self.assertEqual(bound_orch.session_turn({"session_id": s3["session_id"], "prompt": "a" * (MAX_MESSAGE_BYTES + 1)}),
+                         {"code": "request_invalid", "detail": "prompt_too_large"})
+        self.assertEqual(bound_orch.session_turn({"session_id": s3["session_id"], "prompt": "t1"})["code"], "ok")
+        self.assertEqual(bound_orch.session_turn({"session_id": s3["session_id"], "prompt": "t2"})["code"], "ok")
+        self.assertEqual(bound_orch.session_turn({"session_id": s3["session_id"], "prompt": "t3"}),
+                         {"code": "conflict", "detail": "max_turns_exceeded"})
 
 
 class MCPJsonRpcDispatchTest(unittest.TestCase):

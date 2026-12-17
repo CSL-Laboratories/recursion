@@ -81,6 +81,7 @@ from recursion_core.settings import owner_only_file
 from . import RUN_ID, TERMINAL
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
+from ._run_observers import RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes, _unit_bytes
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
                        private_dir, require_launcher_platform)
@@ -783,27 +784,14 @@ class DaemonControl:
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
-        self._observers_lock = threading.Lock()
-        self._run_observers = []
+        self._run_observers = RunObserverRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
 
     def add_run_observer(self, observer):
-        with self._observers_lock:
-            if observer not in self._run_observers:
-                self._run_observers.append(observer)
+        self._run_observers.add(observer)
 
     def remove_run_observer(self, observer):
-        with self._observers_lock:
-            self._run_observers = [item for item in self._run_observers if item != observer]
-
-    def _notify_run_observers(self, method, params, answer):
-        with self._observers_lock:
-            observers = tuple(self._run_observers)
-        for observer in observers:
-            try:
-                observer(method, params, answer)
-            except Exception:  # noqa: BLE001 - an observer failure never breaks control replies
-                log.exception('run observer failed on %s', method)
+        self._run_observers.remove(observer)
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
@@ -850,7 +838,7 @@ class DaemonControl:
                 if isinstance(run, dict):
                     self._observe(run, full=False)
         if method in ('run.start', 'run.status', 'run.stop'):
-            self._notify_run_observers(method, params, answer)
+            self._run_observers.notify(method, params, answer)
         return answer
 
     def _list(self, params, reserved_bytes):
@@ -876,9 +864,9 @@ class DaemonControl:
             if used > budget and i:
                 kept = runs[:i]
                 paged = {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
-                self._notify_run_observers('run.list', params, paged)
+                self._run_observers.notify('run.list', params, paged)
                 return paged
-        self._notify_run_observers('run.list', params, answer)
+        self._run_observers.notify('run.list', params, answer)
         return answer
 
     def _is_table_method(self, method):
@@ -1321,42 +1309,6 @@ class DeviceDoor:
             pass
 
 
-# The installer's unit is a short regular file. A larger file at that name is not treated as one.
-_UNIT_MARKER_MAX = 16384
-
-
-def _candidate_homes(environ):
-    """Deduplicated absolute home paths: the password-database account home (systemd %h) and HOME."""
-
-    env = os.environ if environ is None else environ
-    raw = []
-    if hasattr(os, 'geteuid'):
-        try:
-            import pwd
-            pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
-            if pw_dir:
-                raw.append(pw_dir)
-        except (ImportError, KeyError, OSError):
-            pass
-    env_home = env.get('HOME')
-    if env_home:
-        raw.append(env_home)
-    elif not raw:
-        raw.append(str(Path.home()))
-    candidates = []
-    seen = set()
-    for entry in raw:
-        path = Path(entry)
-        if not path.is_absolute():
-            continue
-        real = os.path.realpath(str(path))
-        if real in seen:
-            continue
-        seen.add(real)
-        candidates.append(path)
-    return candidates
-
-
 def _installed_profile_store_refusal(state_dir, environ=None):
     """One line when an installed profile is missing the breaker store, the revocation store or the authority ledger.
 
@@ -1407,28 +1359,6 @@ def _installed_profile_store_refusal(state_dir, environ=None):
         return None
     return (f"recursion daemon refused to start: {' and '.join(missing)}. "
             f"An installed profile does not create them. {' and '.join(tails)}.")
-
-
-def _unit_bytes(path):
-    """The bytes of a regular file of at most ``_UNIT_MARKER_MAX`` bytes, opened with ``O_NOFOLLOW``; None
-    for anything else (a symlink, a larger file, an error)."""
-    nofollow = getattr(os, 'O_NOFOLLOW', None)
-    if nofollow is None:
-        return None
-    try:
-        fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _UNIT_MARKER_MAX or info.st_size < 0:
-            return None
-        data = os.read(fd, _UNIT_MARKER_MAX + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    return data if len(data) <= _UNIT_MARKER_MAX else None
 
 
 class Composition:

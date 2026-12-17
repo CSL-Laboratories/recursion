@@ -378,6 +378,35 @@ class DaemonLifecycleWiringTests(unittest.TestCase):
         self.assertEqual(stopped_run_ids, ["run-late-child"])
         self.assertEqual(holder["spawn"]["status"], "stopped")
 
+        # Late stop-during-launch returning pending must keep subagent truthfully "stopping".
+        p_orch = CrossFamilyOrchestrator()
+        p_entered, p_release = threading.Event(), threading.Event()
+        p_orch.set_starter(lambda _p: (p_entered.set(), p_release.wait(timeout=5.0), {"run_id": "run-late-pend"})[2])
+        p_orch.set_stopper(lambda sub: {"code": "pending"} if sub.child_run_id else {"code": "stopped"})
+        p_ses = p_orch.session_start({"engine": "claude_code", "prompt": "p-root"})["session"]
+        p_box: dict[str, dict] = {}
+        pt = threading.Thread(
+            target=lambda: p_box.setdefault(
+                "spawn",
+                p_orch.spawn_subagent(
+                    {
+                        "parent_run_id": p_ses["session_id"],
+                        "thread_id": p_ses["thread_id"],
+                        "target_engine": "codex",
+                        "role": "late-pend",
+                        "prompt": "slow",
+                    }
+                ),
+            )
+        )
+        pt.start()
+        self.assertTrue(p_entered.wait(timeout=5.0))
+        p_orch.stop_thread(p_ses["thread_id"])
+        p_release.set()
+        pt.join(timeout=5.0)
+        self.assertEqual(p_box["spawn"]["status"], "stopping")
+        self.assertEqual(p_orch.store.get_subagent(p_box["spawn"]["subagent_id"]).status, "stopping")
+
         # Alias / subagent_id collision guard in update_subagent_launch.
         orch2 = CrossFamilyOrchestrator()
         s2 = orch2.session_start({"engine": "claude_code", "prompt": "root2"})["session"]
@@ -411,7 +440,7 @@ class DaemonLifecycleWiringTests(unittest.TestCase):
             self.assertEqual(len(control._run_observers), 1)
 
             hooks.stop_services(context)
-            self.assertEqual(control._run_observers, [])
+            self.assertEqual(len(control._run_observers), 0)
             self.assertEqual(kill.requests, [])
             self.assertEqual(registry.get(root_id)["state"], "running")
 
@@ -471,6 +500,147 @@ class DaemonLifecycleWiringTests(unittest.TestCase):
         self.assertEqual([s["session_id"] for s in listed["sessions"]], [root_id])
         self.assertEqual(len(listed["sessions"][0]["turns"]), 4)
         self.assertEqual(len(orch.store.descendant_subagents(root_id)), 3)
+
+    def test_session_stop_stops_live_turn_run_after_root_run_ended(self) -> None:
+        # Ordering A: root run ends -> session.turn launches live turn -> session.stop stops turn run.
+        tmpdir, hooks, control, registry, kill, _starter, context, store = _make_composed_daemon()
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "t1"})["run"]["run_id"]
+        rec = dict(registry.get(root_id))
+        rec["state"] = "ended"
+        registry.put(rec)
+        control.call("run.status", {"run_id": root_id})
+        self.assertEqual(control.call("session.status", {"session_id": root_id})["session"]["status"], "ended")
+
+        turn = control.call("session.turn", {"command_id": "cmd-after-end1", "session_id": root_id, "prompt": "t2"})
+        self.assertEqual(turn["code"], "ok", turn)
+        turn_id = turn["run_id"]
+        self.assertEqual(control.call("session.status", {"session_id": root_id})["session"]["status"], "active")
+
+        stopped = orch.session_stop({"session_id": root_id})
+        self.assertEqual(stopped["code"], "stopped", stopped)
+        self.assertIn(f"/sys/fs/cgroup/fake/{turn_id}", kill.requests)
+        self.assertEqual(registry.get(turn_id)["state"], "stopped")
+        self.assertEqual(control.call("session.status", {"session_id": root_id})["session"]["status"], "stopped")
+
+        # Ordering B: turn launched -> root run ends while turn still live -> session stays active, stop honors pending.
+        p_tmp, p_hooks, p_ctrl, p_reg, p_kill, _p_st, p_ctx, p_store = _make_composed_daemon(
+            kill=FakeKillTree(answers=(POPULATED,))
+        )
+        self.addCleanup(_shutdown_harness, p_tmp, p_hooks, p_ctx, p_store)
+        p_orch = session_hooks.orchestrator_of(p_hooks)
+
+        p_root = p_ctrl.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "r1"})["run"]["run_id"]
+        p_turn = p_ctrl.call("session.turn", {"command_id": "cmd-live-pend1", "session_id": p_root, "prompt": "r2"})["run_id"]
+        p_rec = dict(p_reg.get(p_root))
+        p_rec["state"] = "ended"
+        p_reg.put(p_rec)
+        p_ctrl.call("run.status", {"run_id": p_root})
+        self.assertEqual(p_ctrl.call("session.status", {"session_id": p_root})["session"]["status"], "active")
+
+        pending = p_orch.session_stop({"session_id": p_root})
+        self.assertEqual(pending["code"], "pending", pending)
+        self.assertIn(f"/sys/fs/cgroup/fake/{p_turn}", p_kill.requests)
+        self.assertEqual(p_ctrl.call("session.status", {"session_id": p_root})["session"]["status"], "stopping")
+
+    def test_turn_run_can_serve_as_cross_family_subagent_parent(self) -> None:
+        tmpdir, hooks, control, _reg, _kill, starter, context, store = _make_composed_daemon()
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        turn = control.call("session.turn", {"command_id": "cmd-parent-trn1", "session_id": root_id, "prompt": "turn 2"})
+        self.assertEqual(turn["code"], "ok", turn)
+        turn_id = turn["run_id"]
+
+        sub = orch.spawn_subagent(
+            {
+                "parent_run_id": turn_id,
+                "thread_id": root_id,
+                "target_engine": "codex",
+                "role": "turn-child",
+                "prompt": "inspect turn",
+            }
+        )
+        self.assertEqual(sub["code"], "ok", sub)
+        self.assertEqual((sub["depth"], sub["parent_family"], sub["target_family"]), (1, "anthropic", "openai"))
+        self.assertTrue(sub["child_run_id"].startswith("run-"))
+        self.assertEqual(starter.calls[-1]["engine"], "codex")
+
+        msg = orch.send_thread_message(
+            {"thread_id": root_id, "from_agent_id": turn_id, "to_agent_id": sub["subagent_id"], "body": "from turn"}
+        )
+        self.assertEqual(msg["code"], "ok", msg)
+        self.assertEqual((msg["message"]["from_family"], msg["message"]["to_family"]), ("anthropic", "openai"))
+
+    def test_forged_tagged_client_key_cannot_hijack_other_tenant_session_or_subagent(self) -> None:
+        tmpdir, hooks, control, registry, _kill, _starter, context, store = _make_composed_daemon()
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        victim_root = control.call("run.start", {"tenant": "victim", "engine": "claude_code", "prompt": "v"})["run"]["run_id"]
+        victim_sub = orch.spawn_subagent(
+            {
+                "parent_run_id": victim_root,
+                "thread_id": victim_root,
+                "target_engine": "codex",
+                "role": "v-worker",
+                "prompt": "work",
+            }
+        )
+        self.assertEqual(victim_sub["code"], "ok")
+        sub_id = victim_sub["subagent_id"]
+
+        # Attacker in another tenant sends forged tagged client_keys.
+        forged_turn = control.call(
+            "run.start",
+            {
+                "tenant": "attacker",
+                "engine": "codex",
+                "prompt": "spoof turn",
+                "client_key": f"session_turn:{victim_root}:spoof",
+            },
+        )["run"]["run_id"]
+        forged_sub = control.call(
+            "run.start",
+            {
+                "tenant": "attacker",
+                "engine": "codex",
+                "prompt": "spoof sub",
+                "client_key": f"subagent:{sub_id}",
+            },
+        )["run"]["run_id"]
+        same_tenant_spoof = control.call(
+            "run.start",
+            {
+                "tenant": "victim",
+                "engine": "codex",
+                "prompt": "spoof same tenant",
+                "client_key": f"subagent:{sub_id}",
+            },
+        )["run"]["run_id"]
+
+        # Failing the forged runs must never alter victim_sub or hijack victim_root.
+        for rid in (forged_turn, forged_sub, same_tenant_spoof):
+            rec = dict(registry.get(rid))
+            rec["state"] = "failed"
+            registry.put(rec)
+            control.call("run.status", {"run_id": rid})
+
+        self.assertEqual(orch.store.get_subagent(sub_id).status, "running")
+        self.assertEqual(control.call("session.status", {"session_id": victim_root})["session"]["status"], "active")
+        listed = {s["session_id"]: s["tenant"] for s in control.call("session.list", {})["sessions"]}
+        self.assertEqual(
+            listed,
+            {
+                victim_root: "victim",
+                forged_turn: "attacker",
+                forged_sub: "attacker",
+                same_tenant_spoof: "victim",
+            },
+        )
 
 
 if __name__ == "__main__":

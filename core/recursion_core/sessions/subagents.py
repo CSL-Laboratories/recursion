@@ -213,7 +213,7 @@ class CrossFamilyOrchestrator:
                     meta["run_id"] = rid
             try:
                 rec, turn = self.store.record_turn(
-                    session_id, prompt, expected_revision=expected_revision, metadata=meta or None,
+                    session_id, prompt, expected_revision=expected_revision, metadata=meta or None, run_id=run_id,
                 )
             except SessionError:
                 if run_id is not None and ses_preview is not None and self._session_stopper is not None:
@@ -287,6 +287,7 @@ class CrossFamilyOrchestrator:
                 if final.status == "stopped":
                     stopped_ids.append(sub.subagent_id)
             else:
+                self.store.mark_subagent_stopping(sub.subagent_id)
                 pending_ids.append(sub.subagent_id)
         return stopped_ids, pending_ids
 
@@ -306,16 +307,25 @@ class CrossFamilyOrchestrator:
                     self.store.mark_session_status(ses.session_id, "stopping")
             stopped_ids, pending_ids = self._stop_descendants(thread_id)
             parent_pending = False
-            if is_root and ses is not None and not already_ended and self._session_stopper is not None:
+            parent_stopped_any = False
+            if is_root and ses is not None and self._session_stopper is not None:
                 try:
                     verdict = self._session_stopper(ses)
                 except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
                     parent_pending = True
                 else:
-                    if isinstance(verdict, Mapping) and verdict.get("code") not in ("stopped", "ended", None):
-                        parent_pending = True
-            if is_root and ses is not None and not already_ended and not pending_ids and not parent_pending:
-                self.store.mark_session_status(ses.session_id, "stopped")
+                    if isinstance(verdict, Mapping):
+                        code = verdict.get("code")
+                        if code not in ("stopped", "ended", None):
+                            parent_pending = True
+                        elif code == "stopped" and verdict.get("stopped_runs"):
+                            parent_stopped_any = True
+            if is_root and ses is not None:
+                if pending_ids or parent_pending:
+                    if ses.status != "stopping":
+                        self.store.mark_session_status(ses.session_id, "stopping")
+                elif not already_ended or parent_stopped_any or stopped_ids:
+                    self.store.mark_session_status(ses.session_id, "stopped")
             if pending_ids or parent_pending:
                 return {
                     "code": "pending",
@@ -325,7 +335,7 @@ class CrossFamilyOrchestrator:
                     "stopped_subagents": stopped_ids,
                     "pending_subagents": pending_ids,
                 }
-            if already_ended and not stopped_ids:
+            if already_ended and not stopped_ids and not parent_stopped_any:
                 return {
                     "code": "ended",
                     "thread_id": thread_id,
@@ -447,6 +457,8 @@ class CrossFamilyOrchestrator:
                                     confirmed = False
                             if confirmed:
                                 rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
+                            else:
+                                rec = self.store.mark_subagent_stopping(rec.subagent_id)
                     else:
                         status = launched.get("status")
                         if status in TERMINAL_SUBAGENT_STATUSES:

@@ -9,6 +9,7 @@ cascading Stops back through DaemonControl's real run.start and run.stop paths.
 from __future__ import annotations
 
 import logging
+import secrets
 import threading
 import uuid
 from collections.abc import Mapping
@@ -17,7 +18,6 @@ from typing import Any
 from recursion_core.sessions.store import (
     ENGINE_FAMILIES,
     MAX_MESSAGE_BYTES,
-    TERMINAL_SESSION_STATUSES,
     TERMINAL_SUBAGENT_STATUSES,
     SessionError,
     SessionRecord,
@@ -29,24 +29,21 @@ log = logging.getLogger(__name__)
 
 _ACTIVE_DAEMON_STATES = frozenset({"starting", "running"})
 _FAILED_DAEMON_STATES = frozenset({"start_failed", "failed", "lost_reboot"})
-_SUBAGENT_KEY_PREFIX = "subagent:"
-_TURN_KEY_PREFIX = "session_turn:"
+_TERMINAL_DAEMON_STATES = frozenset({"stopped", "ended", "start_failed", "failed", "lost_reboot"})
 
 
-def _session_status_for_run(run: Mapping[str, Any]) -> str:
+def _raw_run_state(run: Mapping[str, Any]) -> str:
     state = run.get("state")
-    if state in _ACTIVE_DAEMON_STATES:
-        return "active"
-    if state == "stop_pending":
-        return "stopping"
-    if state == "stopped":
-        return "stopped"
-    if state == "ended" or state in _FAILED_DAEMON_STATES:
-        return "ended"
+    if type(state) is str and state:
+        if state in _ACTIVE_DAEMON_STATES:
+            observed = run.get("observed")
+            if isinstance(observed, Mapping) and observed.get("state") in ("terminated", "lost_reboot"):
+                return "ended" if observed.get("state") == "terminated" else "lost_reboot"
+        return state
     observed = run.get("observed")
     if isinstance(observed, Mapping) and observed.get("state") in ("terminated", "lost_reboot"):
-        return "ended"
-    return "active"
+        return "ended" if observed.get("state") == "terminated" else "lost_reboot"
+    return "running"
 
 
 def _subagent_outcome_for_run(run: Mapping[str, Any]) -> tuple[str | None, Any, str | None]:
@@ -87,15 +84,9 @@ def _run_client_key(run: Mapping[str, Any]) -> str | None:
     return ckey if type(ckey) is str and ckey else None
 
 
-def _parse_tagged_key(ckey: str) -> tuple[str, str] | None:
-    if ckey.startswith(_SUBAGENT_KEY_PREFIX):
-        sub_id = ckey[len(_SUBAGENT_KEY_PREFIX) :]
-        return ("subagent", sub_id) if sub_id else None
-    if ckey.startswith(_TURN_KEY_PREFIX):
-        rest = ckey[len(_TURN_KEY_PREFIX) :]
-        session_id, sep, _ = rest.partition(":")
-        return ("session_turn", session_id) if sep and session_id else None
-    return None
+def _run_tenant(run: Mapping[str, Any]) -> str:
+    tenant = run.get("tenant")
+    return tenant if type(tenant) is str and tenant else "default"
 
 
 class DaemonSessionsBridge:
@@ -113,10 +104,13 @@ class DaemonSessionsBridge:
         self._registry = control_registry if control_registry is not None else getattr(control, "registry", None)
         self._lock = threading.RLock()
         self._tls = threading.local()
-        # run_id -> ("session", session_id) | ("session_turn", session_id) | ("subagent", subagent_id)
-        self._managed_runs: dict[str, tuple[str, str]] = {}
-        self._pending_keys: dict[str, tuple[str, str]] = {}
+        self._nonce = secrets.token_hex(12)
+        # run_id -> (kind, target_id, tenant) where kind in {"session", "session_turn", "subagent"}
+        self._managed_runs: dict[str, tuple[str, str, str]] = {}
+        # Unforgeable bridge-issued client_key -> (kind, target_id, tenant) while start is in flight.
+        self._issued_keys: dict[str, tuple[str, str, str]] = {}
         self._session_runs: dict[str, list[str]] = {}
+        self._run_states: dict[str, str] = {}
         self._attached = False
 
     def attach(self) -> None:
@@ -162,7 +156,7 @@ class DaemonSessionsBridge:
 
     def _call_run_start(
         self, *, tenant: str, engine: str, prompt: str, client_key: str,
-        owner: tuple[str, str],
+        owner: tuple[str, str, str],
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "tenant": tenant,
@@ -171,7 +165,7 @@ class DaemonSessionsBridge:
             "client_key": client_key,
         }
         with self._lock:
-            self._pending_keys[client_key] = owner
+            self._issued_keys[client_key] = owner
         depth = getattr(self._tls, "internal_start", 0)
         self._tls.internal_start = depth + 1
         try:
@@ -184,11 +178,12 @@ class DaemonSessionsBridge:
         with self._lock:
             if run_id is not None and result.get("code") == "started":
                 self._managed_runs[run_id] = owner
+                self._run_states[run_id] = _raw_run_state(run)
                 if owner[0] == "session_turn":
                     runs = self._session_runs.setdefault(owner[1], [])
                     if run_id not in runs:
                         runs.append(run_id)
-            self._pending_keys.pop(client_key, None)
+            self._issued_keys.pop(client_key, None)
         return dict(result)
 
     def _call_run_stop(self, run_id: str) -> Mapping[str, Any]:
@@ -206,13 +201,13 @@ class DaemonSessionsBridge:
         ses = self.orchestrator.store.get_session_by_thread(root_tid) if type(root_tid) is str else None
         tenant = ses.tenant if ses is not None and ses.tenant else "default"
         sub_id = launch_payload["subagent_id"]
-        client_key = f"{_SUBAGENT_KEY_PREFIX}{sub_id}"
+        client_key = f"bridge:{self._nonce}:subagent:{sub_id}"
         answer = self._call_run_start(
             tenant=tenant,
             engine=launch_payload["target_engine"],
             prompt=launch_payload["prompt"],
             client_key=client_key,
-            owner=("subagent", sub_id),
+            owner=("subagent", sub_id, tenant),
         )
         code = answer.get("code")
         run = answer.get("run") if isinstance(answer.get("run"), Mapping) else None
@@ -227,15 +222,16 @@ class DaemonSessionsBridge:
 
     def start_turn_run(self, turn_payload: dict[str, Any]) -> dict[str, Any]:
         session_id = turn_payload["session_id"]
+        tenant = turn_payload.get("tenant") or "default"
         raw_key = turn_payload.get("client_key")
         suffix = raw_key if type(raw_key) is str and raw_key else uuid.uuid4().hex[:16]
-        client_key = f"{_TURN_KEY_PREFIX}{session_id}:{suffix}"
+        client_key = f"bridge:{self._nonce}:turn:{session_id}:{suffix}"
         answer = self._call_run_start(
-            tenant=turn_payload.get("tenant") or "default",
+            tenant=tenant,
             engine=turn_payload["engine"],
             prompt=turn_payload["prompt"],
             client_key=client_key,
-            owner=("session_turn", session_id),
+            owner=("session_turn", session_id, tenant),
         )
         code = answer.get("code")
         run = answer.get("run") if isinstance(answer.get("run"), Mapping) else None
@@ -249,27 +245,53 @@ class DaemonSessionsBridge:
             return {"code": "stopped"}
         return self._call_run_stop(sub.child_run_id)
 
+    def _run_is_terminal(self, run_id: str) -> bool:
+        if self._registry is not None:
+            try:
+                rec = self._registry.get(run_id)
+            except Exception:  # noqa: BLE001 - fall back to cached state
+                rec = None
+            if isinstance(rec, Mapping):
+                st = _raw_run_state(rec)
+                with self._lock:
+                    self._run_states[run_id] = st
+                return st in _TERMINAL_DAEMON_STATES
+        with self._lock:
+            st = self._run_states.get(run_id)
+        return st in _TERMINAL_DAEMON_STATES if st is not None else False
+
     def stop_session_runs(self, session: SessionRecord) -> Mapping[str, Any]:
         with self._lock:
             run_ids = list(self._session_runs.get(session.session_id, ()))
         if not run_ids:
-            return {"code": "stopped"}
+            return {"code": "ended", "stopped_runs": []}
         pending: list[str] = []
         stopped: list[str] = []
         for run_id in reversed(run_ids):
+            if self._run_is_terminal(run_id):
+                continue
             try:
                 ans = self._call_run_stop(run_id)
             except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
                 pending.append(run_id)
                 continue
             code = ans.get("code") if isinstance(ans, Mapping) else None
-            if code in ("stopped", "ended", "run_unknown"):
+            if code == "stopped":
+                with self._lock:
+                    self._run_states[run_id] = "stopped"
                 stopped.append(run_id)
+            elif code in ("ended", "run_unknown"):
+                with self._lock:
+                    self._run_states[run_id] = "ended"
             else:
+                with self._lock:
+                    self._run_states[run_id] = "stop_pending"
                 pending.append(run_id)
         if pending:
             return {"code": "pending", "pending_runs": pending, "stopped_runs": stopped}
-        return {"code": "stopped", "stopped_runs": stopped}
+        if stopped:
+            return {"code": "stopped", "stopped_runs": stopped}
+        return {"code": "ended", "stopped_runs": []}
 
     # -- inbound daemon observation & registry hydration ------------------------------------------
     def hydrate_from_registry(self) -> None:
@@ -296,11 +318,16 @@ class DaemonSessionsBridge:
                     self.sync_run_record(rec)
                 with self._lock:
                     extra_ids = list(self._session_runs.get(hint, ()))
+                    owner = self._managed_runs.get(hint)
+                    if owner is not None and owner[0] in ("session", "session_turn"):
+                        extra_ids.extend(self._session_runs.get(owner[1], ()))
                 sub = self.orchestrator.store.get_subagent(hint)
                 if sub is not None and sub.child_run_id:
                     extra_ids.append(sub.child_run_id)
                 ses = self.orchestrator.store.get_session(hint) or self.orchestrator.store.get_session_by_thread(hint)
                 if ses is not None:
+                    with self._lock:
+                        extra_ids.extend(self._session_runs.get(ses.session_id, ()))
                     for desc in self.orchestrator.store.descendant_subagents(ses.thread_id):
                         if desc.child_run_id:
                             extra_ids.append(desc.child_run_id)
@@ -345,52 +372,55 @@ class DaemonSessionsBridge:
     def _apply_stop_code(self, run_id: str, code: str) -> None:
         with self._lock:
             entry = self._managed_runs.get(run_id)
+            self._run_states[run_id] = "stopped" if code == "stopped" else ("ended" if code == "ended" else "stop_pending")
         if entry is None:
             return
-        kind, target_id = entry
+        kind, target_id, _tenant = entry
         if kind == "subagent":
             if code in ("stopped", "ended"):
                 sub = self.orchestrator.store.get_subagent(target_id)
                 if sub is not None and sub.status not in TERMINAL_SUBAGENT_STATUSES:
                     self.orchestrator.store.complete_subagent(target_id, status="stopped")
+            elif code == "pending":
+                sub = self.orchestrator.store.get_subagent(target_id)
+                if sub is not None and sub.status not in TERMINAL_SUBAGENT_STATUSES:
+                    self.orchestrator.store.mark_subagent_stopping(target_id)
             return
-        if kind == "session":
-            ses = self.orchestrator.store.get_session(target_id)
-            if ses is None:
-                return
-            if code == "stopped" and self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
-                desired = "stopping"
-            else:
-                desired = "stopped" if code == "stopped" else ("ended" if code == "ended" else "stopping")
-            if ses.status != desired and ses.status not in TERMINAL_SESSION_STATUSES:
-                self.orchestrator.store.mark_session_status(target_id, desired)
+        if kind in ("session", "session_turn"):
+            self._recompute_session_status(target_id)
 
     def sync_run_record(self, run: Mapping[str, Any], *, initial_prompt: str | None = None) -> None:
         run_id = run.get("run_id")
         if type(run_id) is not str or not run_id:
             return
+        tenant = _run_tenant(run)
         ckey = _run_client_key(run)
+        raw_state = _raw_run_state(run)
         with self._lock:
+            self._run_states[run_id] = raw_state
             entry = self._managed_runs.get(run_id)
             if entry is None and ckey is not None:
-                entry = self._pending_keys.get(ckey) or _parse_tagged_key(ckey)
-                if entry is not None:
+                issued = self._issued_keys.get(ckey)
+                # Only exact bridge-issued keys with matching tenant may attach to managed targets.
+                if issued is not None and issued[2] == tenant:
+                    entry = issued
                     self._managed_runs[run_id] = entry
                     if entry[0] == "session_turn":
                         runs = self._session_runs.setdefault(entry[1], [])
                         if run_id not in runs:
                             runs.append(run_id)
+            elif entry is not None and entry[2] != tenant:
+                entry = None
         if entry is not None:
-            kind, target_id = entry
+            kind, target_id, _owner_tenant = entry
             if kind == "subagent":
                 self._sync_subagent_run(target_id, run)
-            elif kind == "session":
-                self._sync_session_status(target_id, run)
+            elif kind in ("session", "session_turn"):
+                self._recompute_session_status(target_id)
             return
         engine = run.get("engine")
         if type(engine) is not str or engine not in ENGINE_FAMILIES:
             return
-        tenant = run.get("tenant") if type(run.get("tenant")) is str and run.get("tenant") else "default"
         existing = self.orchestrator.store.get_session(run_id)
         if existing is None:
             try:
@@ -404,20 +434,52 @@ class DaemonSessionsBridge:
             except SessionError:
                 return
         with self._lock:
-            self._managed_runs[run_id] = ("session", run_id)
+            self._managed_runs[run_id] = ("session", run_id, tenant)
             runs = self._session_runs.setdefault(run_id, [])
             if run_id not in runs:
                 runs.append(run_id)
-        self._sync_session_status(run_id, run)
+        self._recompute_session_status(run_id)
 
-    def _sync_session_status(self, session_id: str, run: Mapping[str, Any]) -> None:
+    def _recompute_session_status(self, session_id: str) -> None:
         ses = self.orchestrator.store.get_session(session_id)
         if ses is None:
             return
-        desired = _session_status_for_run(run)
-        if desired == "stopped" and self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
+        with self._lock:
+            run_ids = list(self._session_runs.get(session_id, ()))
+            cached = dict(self._run_states)
+        states: list[str] = []
+        for rid in run_ids:
+            st: str | None = None
+            if self._registry is not None:
+                try:
+                    found = self._registry.get(rid)
+                except Exception:  # noqa: BLE001 - fall back to cached state
+                    found = None
+                if isinstance(found, Mapping):
+                    st = _raw_run_state(found)
+                    with self._lock:
+                        self._run_states[rid] = st
+            if st is None:
+                st = cached.get(rid)
+            if st is not None:
+                states.append(st)
+        if not states:
+            return
+        has_active_run = any(st in _ACTIVE_DAEMON_STATES for st in states)
+        has_stop_pending = any(st == "stop_pending" for st in states)
+        has_stopped = any(st == "stopped" for st in states)
+        has_active_subs = bool(self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True))
+        if has_stop_pending:
             desired = "stopping"
-        if ses.status != desired and not (ses.status in TERMINAL_SESSION_STATUSES and desired == "active"):
+        elif has_active_run:
+            desired = "stopping" if ses.status == "stopping" else "active"
+        elif has_active_subs:
+            desired = "stopping" if (has_stopped or ses.status == "stopping") else "active"
+        elif has_stopped or ses.status in ("stopping", "stopped"):
+            desired = "stopped"
+        else:
+            desired = "ended"
+        if ses.status != desired and not (ses.status == "stopped" and desired == "active"):
             self.orchestrator.store.mark_session_status(session_id, desired)
 
     def _sync_subagent_run(self, subagent_id: str, run: Mapping[str, Any]) -> None:

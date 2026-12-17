@@ -120,7 +120,7 @@ def validate_request(request: object, *, allowed_engines: Collection[str] | None
         raise RouteError(REQUEST_INVALID, "route")
     engine = route.get("engine")
     valid_engines = ENGINES if allowed_engines is None else allowed_engines
-    if engine not in valid_engines:
+    if not isinstance(engine, str) or engine not in valid_engines:
         raise RouteError(ENGINE_UNKNOWN, str(engine))
     if not isinstance(route.get("model"), str) or not route["model"]:
         raise RouteError(REQUEST_INVALID, "route.model")

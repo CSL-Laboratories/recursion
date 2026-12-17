@@ -550,6 +550,64 @@ class ExtendedProtocolTests(unittest.TestCase):
         daemon_no_mgr = mock.Mock(manager=object())
         self.assertIsNone(_fleet_launcher.read_unit_exit_code(daemon_no_mgr, "run-3", empty_dir))
 
+    def test_unhashable_engine_values_return_engine_unknown_never_type_error(self) -> None:
+        clock = FakeClock()
+        composed_hooks = control_hooks.compose()
+        service = RouteService(
+            {
+                name: factory(
+                    _RawLauncher([_jsonl_ok("ok")], clock),
+                    clock,
+                    _creds,
+                    PARENT_ENV,
+                )
+                for name, factory in composed_hooks.engines.items()
+                if name == "claude_code"
+            },
+            ConnectionBreaker(clock),
+            clock,
+        )
+        for bad_engine in (["codex"], {"name": "codex"}, 123, None):
+            req = {
+                "contract": c.CONTRACT_VERSION,
+                "request_id": "req-bad-primary",
+                "tenant": "t1",
+                "prompt": "hi",
+                "deadline_s": 5.0,
+                "route": {
+                    "engine": bad_engine,
+                    "model": "m",
+                    "connection": {"kind": "subscription", "id": "sub-1"},
+                },
+            }
+            out = service.handle(req)
+            self.assertEqual((out["status"], out["code"]), ("error", c.ENGINE_UNKNOWN))
+
+            fallback_req = {
+                "contract": c.CONTRACT_VERSION,
+                "request_id": "req-bad-fallback",
+                "tenant": "t1",
+                "prompt": "hi",
+                "deadline_s": 5.0,
+                "route": {
+                    "engine": "claude_code",
+                    "model": "m",
+                    "connection": {"kind": "subscription", "id": "sub-1"},
+                    "limits": {
+                        "on_limit": "fallback",
+                        "fallback": [
+                            {
+                                "engine": bad_engine,
+                                "model": "m2",
+                                "connection": {"kind": "subscription", "id": "sub-2"},
+                            }
+                        ],
+                    },
+                },
+            }
+            out_fb = service.handle(fallback_req)
+            self.assertEqual((out_fb["status"], out_fb["code"]), ("error", c.ENGINE_UNKNOWN))
+
 
 if __name__ == "__main__":
     unittest.main()

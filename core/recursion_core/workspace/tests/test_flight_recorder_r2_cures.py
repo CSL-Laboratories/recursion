@@ -167,13 +167,14 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
                 self.assertTrue(rc.promoted)
             db_path = Path(rec_ckpt.turnlog.path)
             db_before = os.path.getsize(db_path)
+            wal_pages_before = persist.wal_committed_page_bytes(db_path)
             spent_before = rec_ckpt.stats().ssd_bytes_written_today
             rec_ckpt.shutdown()
             db_after = os.path.getsize(db_path)
             db_growth = max(0, db_after - db_before)
             spent_after = rec_ckpt.stats().ssd_bytes_written_today
             self.assertGreater(db_growth, 0)
-            self.assertEqual(spent_after, spent_before + db_growth)
+            self.assertEqual(spent_after, spent_before + max(db_growth, wal_pages_before))
             doc_after = json.loads(persist.dwpd_sidecar_path(db_path).read_text(encoding="ascii"))
             self.assertEqual(doc_after["bytes_written"], spent_after)
             self.assertEqual(doc_after["pending_bytes"], 0)
@@ -368,6 +369,136 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             ) as rec2:
                 self.assertEqual(rec2.stats().ssd_bytes_written_today, after_shutdown_spent)
                 self.assertLessEqual(rec2.stats().ssd_bytes_written_today, daily_cap)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r4_1_cold_grading_rejects_uncaptured_file_absent_and_passes_captured_absence(self) -> None:
+        # Exact P1 repro: workspace has /target and /other; session only writes /other.
+        rubric_absent = SplitRubric((RubricCheck("gone", "file_absent", path="/target"),), rubric_id="absent.v1")
+        rubric_exists = SplitRubric((RubricCheck("here", "file_exists", path="/target"),), rubric_id="exists.v1")
+        rubric_contains = SplitRubric((RubricCheck("body", "file_contains", path="/target", expected=""),))
+        with tempfile.TemporaryDirectory(prefix="r4-uncaptured-") as tmp:
+            mount = Mount(snapshot_from_files({"/target": b"live-secret\n", "/other": b"v1\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("uncap-001", mount, mount.fork(mount.main))
+                s.write_file("/other", b"v2\n")
+                live_bundle, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+
+            live_verdict = rubric_absent.grade(live_bundle)
+            self.assertEqual(live_verdict.verdict, "FAIL")
+            self.assertEqual(live_verdict.checks[0].detail, "still_present")
+
+            cold = load_bundle_from_turnlog(db_path, "uncap-001")
+            cold_verdict = rubric_absent.grade(cold)
+            self.assertEqual(cold_verdict.verdict, "FAIL")
+            self.assertEqual(cold_verdict.checks[0].detail, "uncaptured_evidence")
+            self.assertEqual(rubric_exists.grade(cold).checks[0].detail, "uncaptured_evidence")
+            self.assertEqual(rubric_contains.grade(cold).checks[0].detail, "uncaptured_evidence")
+
+            # replay_and_grade MUST NOT return PASS or mask uncaptured evidence as replay_drift == 0.0.
+            rep = replay_and_grade(cold, rubric_absent)
+            self.assertEqual(rep.original_verdict.verdict, "FAIL")
+            self.assertEqual(rep.replayed_original_verdict.verdict, "FAIL")
+            self.assertEqual(rep.replayed_original_verdict.checks[0].detail, "uncaptured_evidence")
+            self.assertGreater(rep.replay_drift, 0.0)
+
+            # Captured deletion of /target passes file_absent accurately with replay_drift == 0.0.
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec_del:
+                sd = rec_del.start_session("del-001", mount, mount.fork(mount.main))
+                sd.delete_file("/target")
+                _bd, rc_d = sd.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_d.promoted)
+            cold_del = load_bundle_from_turnlog(db_path, "del-001")
+            rep_del = replay_and_grade(cold_del, rubric_absent)
+            self.assertEqual(rep_del.original_verdict.verdict, "PASS")
+            self.assertEqual(rep_del.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(rep_del.replay_drift, 0.0)
+
+            # Captured directory listing proves presence (without content) and proves absence of unlisted files.
+            mount_no_target = Mount(snapshot_from_files({"/other": b"v1\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec_ls:
+                sl_abs = rec_ls.start_session("ls-abs-001", mount_no_target, mount_no_target.fork(mount_no_target.main))
+                sl_abs.list_dir("/")
+                sl_abs.write_file("/other", b"v2\n")
+                _ba, rc_a = sl_abs.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_a.promoted)
+
+                sl_pres = rec_ls.start_session("ls-pres-001", mount, mount.fork(mount.main))
+                sl_pres.list_dir("/")
+                sl_pres.write_file("/other", b"v2\n")
+                _bp, rc_p = sl_pres.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_p.promoted)
+
+            cold_ls_abs = load_bundle_from_turnlog(db_path, "ls-abs-001")
+            rep_ls_abs = replay_and_grade(cold_ls_abs, rubric_absent)
+            self.assertEqual(rep_ls_abs.original_verdict.verdict, "PASS")
+            self.assertEqual(rep_ls_abs.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(rep_ls_abs.replay_drift, 0.0)
+
+            cold_ls_pres = load_bundle_from_turnlog(db_path, "ls-pres-001")
+            self.assertEqual(rubric_absent.grade(cold_ls_pres).checks[0].detail, "still_present")
+            self.assertEqual(rubric_exists.grade(cold_ls_pres).verdict, "PASS")
+            self.assertEqual(rubric_contains.grade(cold_ls_pres).checks[0].detail, "uncaptured_evidence")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r4_2_inplace_wal_checkpoint_charges_rewritten_pages_and_enforces_cap(self) -> None:
+        # Exact P2 repro: reopen existing DB, append small run, shutdown checkpoints WAL in-place (db_after == db_before).
+        now = [1_760_000_000.0]
+        mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
+        with tempfile.TemporaryDirectory(prefix="r4-inplace-ckpt-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp, clock=lambda: now[0]) as rec1:
+                for idx in range(3):
+                    s = rec1.start_session(f"seed-{idx}", mount, mount.fork(mount.main))
+                    s.record_tool_output("seed", f"seed-{idx}-" + ("a" * 300))
+                    _b, rc = s.finish(failed=True, hard_task=True)
+                    self.assertTrue(rc.promoted)
+                db_path = Path(rec1.turnlog.path)
+            db_seeded = os.path.getsize(db_path)
+            self.assertGreaterEqual(db_seeded, 32768)
+
+            # Reopen recorder #2 and append a small run that rewrites existing DB pages on shutdown.
+            rec2 = CausalFlightRecorder(turnlog_dir=tmp, clock=lambda: now[0])
+            s_small = rec2.start_session("inplace-1", mount, mount.fork(mount.main))
+            s_small.record_tool_output("tiny", "ok")
+            _bs, rc_s = s_small.finish(failed=True, hard_task=True)
+            self.assertTrue(rc_s.promoted)
+            db_before_ckpt = os.path.getsize(db_path)
+            wal_pages_before = persist.wal_committed_page_bytes(db_path)
+            spent_before_ckpt = rec2.stats().ssd_bytes_written_today
+            self.assertGreaterEqual(wal_pages_before, 4096)
+            rec2.shutdown()
+            db_after_ckpt = os.path.getsize(db_path)
+            spent_after_ckpt = rec2.stats().ssd_bytes_written_today
+            # Even when DB file size did not grow (in-place page overwrite), checkpointed page writes MUST be charged.
+            self.assertEqual(db_after_ckpt, db_before_ckpt)
+            self.assertGreaterEqual(spent_after_ckpt, spent_before_ckpt + wal_pages_before)
+            doc = json.loads(persist.dwpd_sidecar_path(db_path).read_text(encoding="ascii"))
+            self.assertEqual(doc["bytes_written"], spent_after_ckpt)
+            self.assertEqual(doc["pending_bytes"], 0)
+            self.assertEqual(doc["last_observed_wal_bytes"], 0)
+
+            # Repeated reopen + append + shutdown cycles accumulate checkpoint writes and respect the hard daily cap.
+            cap = spent_after_ckpt + 96 * 1024
+            saw_exhausted = False
+            prev_spent = spent_after_ckpt
+            for cycle in range(10):
+                with CausalFlightRecorder(
+                    turnlog_dir=tmp, max_ssd_bytes_per_day=cap, clock=lambda: now[0],
+                ) as rc_loop:
+                    self.assertEqual(rc_loop.stats().ssd_bytes_written_today, prev_spent)
+                    sc = rc_loop.start_session(f"cycle-{cycle}", mount, mount.fork(mount.main))
+                    sc.record_tool_output("tiny", f"c-{cycle}")
+                    _bc, rcc = sc.finish(failed=True, hard_task=True)
+                    if not rcc.promoted:
+                        self.assertEqual(rcc.reason, "ssd_budget_exhausted")
+                        saw_exhausted = True
+                after_cycle = rc_loop.stats().ssd_bytes_written_today
+                self.assertLessEqual(after_cycle, cap)
+                if not saw_exhausted:
+                    self.assertGreater(after_cycle, prev_spent)
+                prev_spent = after_cycle
+            self.assertTrue(saw_exhausted)
             self.assertEqual(turnlog.open_handles(), 0)
 
 

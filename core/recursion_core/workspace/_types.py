@@ -246,6 +246,7 @@ class FlightBundle:
     t0_head: Head | None = field(default=None, repr=False, compare=False)
     post_head: Head | None = field(default=None, repr=False, compare=False)
     persisted_turn_seqs: tuple[int, ...] = ()
+    partial_workspace: bool = False
 
     def approx_ram_bytes(self) -> int:
         b = self.boundary

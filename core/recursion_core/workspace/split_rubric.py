@@ -85,6 +85,10 @@ class StateOnlyEvidence:
     tool_exit_codes: tuple[int, ...]
     tool_mutations: tuple[dict, ...]
     ambient_boundary: AmbientBoundary
+    full_workspace: bool = True
+    content_captured_paths: frozenset[str] = frozenset()
+    captured_absent_paths: frozenset[str] = frozenset()
+    captured_dir_listings: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -190,27 +194,38 @@ def strip_cot_and_prose(
     )
     active_post = post_view if post_view is not None else bundle.post_view()
     t0_view = bundle.t0_view()
+    full_workspace = (active_post is not None) and (not bundle.partial_workspace)
     post_files: dict[str, bytes] = {}
     post_digests: dict[str, str] = {}
     pre_digests: dict[str, str | None] = {}
-    if active_post is not None:
+    content_captured: set[str] = set()
+    captured_absent: set[str] = set()
+    if full_workspace and active_post is not None:
         for name, blob in active_post.items():
             post_files[name] = blob.data
             post_digests[name] = blob.sha256
+            content_captured.add(name)
     else:
         blobs = bundle.boundary.content_blobs
         for name, sha in bundle.boundary.read_pre_values.items():
-            if sha is not None and sha in blobs:
+            if sha is None:
+                captured_absent.add(name)
+            elif sha in blobs:
                 post_files[name] = blobs[sha]
                 post_digests[name] = sha
+                content_captured.add(name)
         for name, sha in bundle.boundary.write_post_values.items():
             if sha is None:
                 post_files.pop(name, None)
                 post_digests.pop(name, None)
+                content_captured.discard(name)
+                captured_absent.add(name)
             elif sha in blobs:
                 post_files[name] = blobs[sha]
                 post_digests[name] = sha
-    if t0_view is not None:
+                content_captured.add(name)
+                captured_absent.discard(name)
+    if full_workspace and t0_view is not None:
         for name, blob in t0_view.items():
             pre_digests[name] = blob.sha256
     for name, sha in bundle.boundary.read_pre_values.items():
@@ -236,7 +251,7 @@ def strip_cot_and_prose(
     )
     evidence = StateOnlyEvidence(
         pre_state_hash=bundle.boundary.pre_state_hash,
-        post_state_hash=active_post.tree_digest() if active_post is not None else bundle.boundary.post_state_hash,
+        post_state_hash=active_post.tree_digest() if (full_workspace and active_post is not None) else bundle.boundary.post_state_hash,
         post_files=post_files,
         post_digests=post_digests,
         pre_digests=pre_digests,
@@ -244,8 +259,38 @@ def strip_cot_and_prose(
         tool_exit_codes=tuple(step.exit_code for step in bundle.steps),
         tool_mutations=mutations,
         ambient_boundary=bundle.ambient_boundary,
+        full_workspace=full_workspace,
+        content_captured_paths=frozenset(content_captured),
+        captured_absent_paths=frozenset(captured_absent),
+        captured_dir_listings=bundle.boundary.dir_listings,
     )
     return evidence, stats
+
+
+def _path_evidence_state(path: str, ev: StateOnlyEvidence) -> str:
+    """Classify ``path`` as ``content``, ``present_no_content``, ``absent``, or ``uncaptured``."""
+    canon = vfs_names.canonical(path)
+    if ev.full_workspace:
+        return "content" if canon in ev.post_digests else "absent"
+    if canon in ev.content_captured_paths:
+        return "content"
+    if canon in ev.captured_absent_paths:
+        return "absent"
+    dir_map = dict(ev.captured_dir_listings)
+    parts = canon.lstrip("/").split("/")
+    for depth in range(len(parts)):
+        ancestor = "/" if depth == 0 else "/" + "/".join(parts[:depth])
+        if ancestor not in dir_map:
+            continue
+        entries = dict(dir_map[ancestor])
+        kind = entries.get(parts[depth])
+        if kind is None:
+            return "absent"
+        if depth == len(parts) - 1:
+            return "present_no_content" if kind == "file" else "absent"
+        if kind == "file":
+            return "absent"
+    return "uncaptured"
 
 
 def _extract_json_key(payload: object, key_path: str):
@@ -262,14 +307,23 @@ def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
     kind = check.kind
     target = check.path or check.key_path or kind
     if kind == "file_exists":
-        ok = check.path in ev.post_digests
+        state = _path_evidence_state(check.path or "", ev)
+        if state == "uncaptured":
+            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
+        ok = state in ("content", "present_no_content")
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "present" if ok else "missing")
     if kind == "file_absent":
-        ok = check.path not in ev.post_digests
+        state = _path_evidence_state(check.path or "", ev)
+        if state == "uncaptured":
+            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
+        ok = state == "absent"
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "absent" if ok else "still_present")
     if kind == "file_contains":
+        state = _path_evidence_state(check.path or "", ev)
+        if state in ("uncaptured", "present_no_content"):
+            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         raw = ev.post_files.get(check.path or "")
         if raw is None:
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "file_missing")
@@ -278,6 +332,9 @@ def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),
                             "matched" if ok else "substring_missing")
     if kind == "file_json_equals":
+        state = _path_evidence_state(check.path or "", ev)
+        if state in ("uncaptured", "present_no_content"):
+            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         raw = ev.post_files.get(check.path or "")
         if raw is None:
             return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "file_missing")
@@ -290,6 +347,9 @@ def _evaluate_check(check: RubricCheck, ev: StateOnlyEvidence) -> CheckOutcome:
         detail = "matched" if ok else f"actual={actual!r} expected={check.expected!r}"
         return CheckOutcome(check.check_id, kind, f"{check.path}:{check.key_path}", ok, float(check.weight), detail)
     if kind == "file_digest_equals":
+        state = _path_evidence_state(check.path or "", ev)
+        if state in ("uncaptured", "present_no_content"):
+            return CheckOutcome(check.check_id, kind, target, False, float(check.weight), "uncaptured_evidence")
         actual = ev.post_digests.get(check.path or "")
         ok = actual == check.expected
         return CheckOutcome(check.check_id, kind, target, ok, float(check.weight),

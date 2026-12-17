@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from recursion_core.events import db as events_db
@@ -144,7 +144,8 @@ def actions_from_bundle(bundle: FlightBundle) -> tuple[TrajectoryAction, ...]:
 
 def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, ambient_boundary: AmbientBoundary,
                        recorder: CausalFlightRecorder | None = None, failed: bool = False, hard_task: bool = False,
-                       assistant_claim: str = "", cot_trace: str = "") -> FlightBundle:
+                       assistant_claim: str = "", cot_trace: str = "",
+                       partial_workspace: bool = False) -> FlightBundle:
     """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
     owns_recorder = recorder is None
     active_recorder = recorder if recorder is not None else CausalFlightRecorder(
@@ -179,7 +180,7 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
         replayed_bundle, _receipt = session.finish(
             failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
         )
-        return replayed_bundle
+        return replace(replayed_bundle, partial_workspace=True) if partial_workspace else replayed_bundle
     finally:
         if owns_recorder:
             active_recorder.shutdown()
@@ -204,6 +205,10 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
             and orig_step.output_digest == rep_step.output_digest
         )
     step_digests_ok = all(step_checks)
+    evidence_complete = (
+        all(c.detail != "uncaptured_evidence" for c in orig_verdict.checks)
+        and all(c.detail != "uncaptured_evidence" for c in replay_verdict.checks)
+    )
     checks = (
         pre_ok,
         post_ok,
@@ -211,6 +216,7 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
         orig_verdict.verdict == replay_verdict.verdict,
         orig_verdict.rubric_score == replay_verdict.rubric_score,
         orig_verdict.state_claim_divergence == replay_verdict.state_claim_divergence,
+        evidence_complete,
         *step_checks,
     )
     return round(sum(1 for ok in checks if not ok) / float(len(checks)), 6), step_digests_ok
@@ -221,6 +227,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
                      recorder: CausalFlightRecorder | None = None, mount: Mount | None = None) -> ReplayReport:
     """Reset to t0, replay failing trajectory (verify FAIL & drift 0.0), reset again, replay corrected."""
     detached = mount is None and (bundle.t0_mount is None or bundle.t0_head is None)
+    is_partial = detached or bundle.partial_workspace
     expected_t0 = bundle.boundary.boundary_pre_hash if detached else bundle.boundary.pre_state_hash
     original_verdict = rubric.grade(bundle)
     active_mount, branch_orig, hash_orig = reset_to_t0(bundle, mount=mount)
@@ -229,6 +236,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         active_mount, branch_orig, actions_from_bundle(bundle), run_id=f"{bundle.run_id}-replay-orig",
         ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=(bundle.outcome == "fail"),
         hard_task=bundle.hard_task, assistant_claim=bundle.assistant_claim, cot_trace=bundle.cot_trace,
+        partial_workspace=is_partial,
     )
     replayed_orig_verdict = rubric.grade(replayed_orig)
     drift, step_digests_ok = _compute_replay_drift(
@@ -244,7 +252,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         replayed_corr = execute_trajectory(
             active_mount_2, branch_corr, corrected_actions, run_id=f"{bundle.run_id}-replay-corr",
             ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=False, hard_task=bundle.hard_task,
-            assistant_claim=corrected_claim, cot_trace=corrected_cot,
+            assistant_claim=corrected_claim, cot_trace=corrected_cot, partial_workspace=is_partial,
         )
         corrected_verdict = rubric.grade(replayed_corr)
         corrected_post_hash = (replayed_corr.boundary.boundary_post_hash if detached
@@ -279,6 +287,7 @@ class CounterfactualRLFixture:
     t0_mount: Mount
     t0_head: Head
     flip_summary: dict
+    partial_workspace: bool = False
 
     def evaluate(self, actions, *, run_id: str = "rl-eval", use_flipped: bool = True,
                  assistant_claim: str = "", cot_trace: str = "") -> tuple[FlightBundle, GradeVerdict]:
@@ -291,6 +300,7 @@ class CounterfactualRLFixture:
         bundle = execute_trajectory(
             self.t0_mount, forked, actions, run_id=run_id, ambient_boundary=ambient,
             hard_task=True, assistant_claim=assistant_claim, cot_trace=cot_trace,
+            partial_workspace=self.partial_workspace,
         )
         return bundle, rubric.grade(bundle)
 
@@ -362,6 +372,7 @@ def compile_counterfactual_rl_fixture(
         flip_summary={"old_target_path": old_canon, "new_target_path": new_canon,
                       "flipped_constraints": dict(flip_constraints or {}),
                       "flipped_feature_flags": dict(flip_feature_flags or {})},
+        partial_workspace=(detached or bundle.partial_workspace),
     )
 
 

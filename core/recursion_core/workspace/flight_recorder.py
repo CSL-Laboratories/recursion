@@ -484,7 +484,8 @@ class CausalFlightRecorder:
     def _preflight_ssd_bytes_locked(self, logical_est: int, turn_count: int = 0) -> tuple[int, int]:
         if self._turnlog_target_path is None:
             return logical_est, 0
-        cur_wal = persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"]
+        cur_wal = max(persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"],
+                      persist.wal_committed_page_bytes(self._turnlog_target_path))
         wal_write = logical_est + (logical_est // 8) + max(16384, 2048 * turn_count)
         open_overhead = 0 if self._turnlog is not None else (32768 if self._turnlog_target_path.exists() else 65536)
         return wal_write + open_overhead, cur_wal + wal_write
@@ -495,30 +496,31 @@ class CausalFlightRecorder:
             self._ssd_bytes_written_today += logical_est
             return (), logical_est
         before_sizes = persist.physical_turnlog_sizes(target)
+        before_wal_bytes = persist.wal_committed_page_bytes(target)
         # Write-ahead atomic reservation BEFORE SQLite commit so a mid-commit crash never leaks allowance.
-        persist.save_dwpd_ledger(
-            target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-            pending_bytes=reserved, last_observed_files=before_sizes,
-        )
+        persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                 pending_bytes=reserved, last_observed_files=before_sizes,
+                                 last_observed_wal_bytes=before_wal_bytes)
         try:
             log_handle = self._ensure_turnlog_locked()
             turn_seqs = tuple(log_handle.append_turns(turns))
         except BaseException:
             after_err = persist.physical_turnlog_sizes(target)
-            err_delta = persist.physical_write_delta(before_sizes, after_err)
-            self._ssd_bytes_written_today += err_delta
-            persist.save_dwpd_ledger(
-                target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                pending_bytes=0, last_observed_files=after_err,
-            )
+            after_err_wal = persist.wal_committed_page_bytes(target)
+            self._ssd_bytes_written_today += (persist.physical_write_delta(before_sizes, after_err)
+                                              + max(0, before_wal_bytes - after_err_wal))
+            persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                     pending_bytes=0, last_observed_files=after_err,
+                                     last_observed_wal_bytes=after_err_wal)
             raise
         after_sizes = persist.physical_turnlog_sizes(log_handle.path)
-        charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes))
+        after_wal_bytes = persist.wal_committed_page_bytes(log_handle.path)
+        charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes)
+                      + max(0, before_wal_bytes - after_wal_bytes))
         self._ssd_bytes_written_today += charged
-        persist.save_dwpd_ledger(
-            log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-            pending_bytes=0, last_observed_files=after_sizes,
-        )
+        persist.save_dwpd_ledger(log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                 pending_bytes=0, last_observed_files=after_sizes,
+                                 last_observed_wal_bytes=after_wal_bytes)
         return turn_seqs, charged
 
     def submit(self, bundle: FlightBundle, *, _session_key: int | None = None) -> tuple[FlightBundle, PromotionReceipt]:
@@ -604,22 +606,22 @@ class CausalFlightRecorder:
             spent_now = self._ssd_bytes_written_today
         if handle is not None:
             before_sizes = persist.physical_turnlog_sizes(handle.path)
-            wal_reserve = before_sizes["wal"]
+            before_wal_bytes = persist.wal_committed_page_bytes(handle.path)
+            wal_reserve = max(before_sizes["wal"], before_wal_bytes)
             if wal_reserve > 0:
-                persist.save_dwpd_ledger(
-                    handle.path, day_ord, spent_now,
-                    pending_bytes=wal_reserve, last_observed_files=before_sizes,
-                )
+                persist.save_dwpd_ledger(handle.path, day_ord, spent_now, pending_bytes=wal_reserve,
+                                         last_observed_files=before_sizes, last_observed_wal_bytes=before_wal_bytes)
             handle.close()
             after_sizes = persist.physical_turnlog_sizes(handle.path)
-            checkpoint_delta = persist.physical_write_delta(before_sizes, after_sizes)
+            after_wal_bytes = persist.wal_committed_page_bytes(handle.path)
+            checkpoint_delta = max(persist.physical_write_delta(before_sizes, after_sizes),
+                                   max(0, before_wal_bytes - after_wal_bytes))
             with self._lock:
                 self._roll_day_locked()
                 self._ssd_bytes_written_today += checkpoint_delta
-                persist.save_dwpd_ledger(
-                    handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                    pending_bytes=0, last_observed_files=after_sizes,
-                )
+                persist.save_dwpd_ledger(handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                         pending_bytes=0, last_observed_files=after_sizes,
+                                         last_observed_wal_bytes=after_wal_bytes)
 
 
 def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> list[dict]:

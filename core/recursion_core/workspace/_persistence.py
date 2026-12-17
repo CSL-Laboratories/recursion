@@ -22,6 +22,7 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
 import time
 from pathlib import Path
 
@@ -55,6 +56,7 @@ __all__ = [
     "sanitize_turn_id",
     "save_dwpd_ledger",
     "utc_date_for_day",
+    "wal_committed_page_bytes",
 ]
 
 DWPD_LEDGER_SCHEMA = "dwpd_ledger.v1"
@@ -112,6 +114,34 @@ def physical_write_delta(before: dict[str, int], after: dict[str, int]) -> int:
     return sum(max(0, after.get(key, 0) - before.get(key, 0)) for key in ("db", "wal", "shm"))
 
 
+def wal_committed_page_bytes(turnlog_path: str | Path) -> int:
+    """Exact committed WAL frame page bytes (``checkpointed_frames * page_size``) pending in ``-wal``."""
+    wal_path = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
+    try:
+        raw = Path(wal_path).read_bytes()
+    except OSError:
+        return 0
+    if len(raw) < 32:
+        return 0
+    magic, _fmt, page_size, _ckpt, salt1, salt2, _c1, _c2 = struct.unpack_from(">8I", raw, 0)
+    if magic not in (0x377F0682, 0x377F0683) or not (512 <= page_size <= 65536) or (page_size & (page_size - 1)):
+        return len(raw)
+    stride = 24 + page_size
+    offset = 32
+    committed_frames = 0
+    pending_frames = 0
+    while offset + stride <= len(raw):
+        _pgno, db_size, f_salt1, f_salt2, _fc1, _fc2 = struct.unpack_from(">6I", raw, offset)
+        if f_salt1 != salt1 or f_salt2 != salt2:
+            break
+        pending_frames += 1
+        if db_size > 0:
+            committed_frames += pending_frames
+            pending_frames = 0
+        offset += stride
+    return committed_frames * page_size
+
+
 def save_dwpd_ledger(
     turnlog_path: str | Path,
     day_ordinal: int,
@@ -120,6 +150,7 @@ def save_dwpd_ledger(
     pending_bytes: int = 0,
     last_observed_physical_bytes: int | None = None,
     last_observed_files: dict[str, int] | None = None,
+    last_observed_wal_bytes: int | None = None,
 ) -> int:
     """Atomically persist daily SSD spend, write-ahead reserve, and per-file sizes to ``<turnlog_path>.dwpd.json``."""
     sidecar = dwpd_sidecar_path(turnlog_path)
@@ -138,6 +169,8 @@ def save_dwpd_ledger(
     else:
         obs_total = max(0, int(last_observed_physical_bytes or 0))
     doc["last_observed_physical_bytes"] = obs_total
+    if last_observed_wal_bytes is not None:
+        doc["last_observed_wal_bytes"] = max(0, int(last_observed_wal_bytes))
     payload = canonical_json(doc).encode("ascii") + b"\n"
     tmp_name = sidecar.parent / f".{sidecar.name}.{secrets.token_hex(6)}.tmp"
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -161,7 +194,7 @@ def save_dwpd_ledger(
 
 
 def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes for ``day_ordinal``, folding crash-left ``pending_bytes`` or per-file growth."""
+    """Load daily SSD bytes for ``day_ordinal``, folding crash-left ``pending_bytes`` or per-file/WAL-checkpoint writes."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     if not sidecar.is_file():
         return 0
@@ -176,7 +209,9 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
     pending = data.get("pending_bytes", 0)
     last_phys = data.get("last_observed_physical_bytes", 0)
     last_files = data.get("last_observed_files")
-    if type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0:
+    last_wal_bytes = data.get("last_observed_wal_bytes", 0)
+    if (type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0
+            or type(last_wal_bytes) is not int or last_wal_bytes < 0):
         raise ValueError("dwpd ledger recovery fields invalid")
     if last_files is not None:
         if (not isinstance(last_files, dict)
@@ -186,16 +221,20 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
         return 0
     cur_files = physical_turnlog_sizes(turnlog_path)
     cur_phys = sum(cur_files.values())
+    cur_wal_bytes = wal_committed_page_bytes(turnlog_path)
     if last_files is not None:
-        phys_excess = physical_write_delta(last_files, cur_files)
+        file_excess = physical_write_delta(last_files, cur_files)
     else:
-        phys_excess = max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0
+        file_excess = max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0
+    wal_drained = max(0, last_wal_bytes - cur_wal_bytes)
+    phys_excess = max(file_excess, wal_drained)
     unrecorded = max(pending, phys_excess)
     total = int(data["bytes_written"]) + unrecorded
     if unrecorded > 0:
         save_dwpd_ledger(
             turnlog_path, day_ordinal, total,
-            pending_bytes=0, last_observed_physical_bytes=cur_phys, last_observed_files=cur_files,
+            pending_bytes=0, last_observed_physical_bytes=cur_phys,
+            last_observed_files=cur_files, last_observed_wal_bytes=cur_wal_bytes,
         )
     return total
 
@@ -489,6 +528,7 @@ def reconstruct_bundle_from_turns(
         t0_head=None,
         post_head=None,
         persisted_turn_seqs=tuple(matched_seqs),
+        partial_workspace=True,
     )
 
 

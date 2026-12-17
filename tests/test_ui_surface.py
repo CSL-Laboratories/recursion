@@ -5,9 +5,11 @@ from __future__ import annotations
 import hmac
 import http.client
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -94,13 +96,240 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         pkg = json.loads(raw.decode("ascii"))
         self.assertIn("check", pkg["scripts"])
         self.assertIn("test:ui", pkg["scripts"])
+        self.assertIn("run_test_ui.mjs", pkg["scripts"]["test:ui"])
+
+        entry_path = _REPO_ROOT / "desktop" / "tests" / "run_test_ui.mjs"
+        self.assertTrue(entry_path.is_file())
+        entry_raw = entry_path.read_bytes()
+        self.assertTrue(all(b < 128 for b in entry_raw))
 
         node = shutil.which("node")
         if node:
             e2e_dir = pkg_path.parent
-            for script_name in ("run_ui_e2e.mjs", "check_e2e_gui.mjs", "check_e2e_desktop.mjs", "check_e2e_a11y.mjs"):
-                done = subprocess.run([node, "--check", str(e2e_dir / script_name)], capture_output=True, text=True, timeout=30)
+            for script in (
+                entry_path,
+                e2e_dir / "run_ui_e2e.mjs",
+                e2e_dir / "check_e2e_gui.mjs",
+                e2e_dir / "check_e2e_desktop.mjs",
+                e2e_dir / "check_e2e_a11y.mjs",
+            ):
+                done = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=30)
                 self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_test_ui_browser_result_evaluator_fails_closed(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node runtime unavailable")
+
+        entry_path = _REPO_ROOT / "desktop" / "tests" / "run_test_ui.mjs"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            stub_runner = tmp_dir / "stub_runner.mjs"
+            stub_runner.write_text(
+                "\n".join([
+                    'import { appendFileSync, mkdirSync } from "node:fs";',
+                    'import { dirname } from "node:path";',
+                    "const argv = process.argv.slice(2);",
+                    "const val = (flag) => { const i = argv.lastIndexOf(flag); return i >= 0 ? argv[i + 1] : null; };",
+                    "const results = val('--results');",
+                    "const outDir = val('--out');",
+                    "const exitCode = Number(process.env.STUB_EXIT || '0');",
+                    "const payload = process.env.STUB_PAYLOAD || '';",
+                    "if (outDir) mkdirSync(outDir, { recursive: true });",
+                    "if (results && process.env.STUB_TOUCH_EMPTY === '1') {",
+                    "  mkdirSync(dirname(results), { recursive: true });",
+                    "  appendFileSync(results, '');",
+                    "}",
+                    "if (results && payload) {",
+                    "  mkdirSync(dirname(results), { recursive: true });",
+                    "  appendFileSync(results, payload);",
+                    "}",
+                    "process.exit(exitCode);",
+                    "",
+                ]),
+                encoding="ascii",
+                newline="\n",
+            )
+
+            driver = tmp_dir / "driver.mjs"
+            driver.write_text(
+                "\n".join([
+                    'import { readFileSync, writeFileSync } from "node:fs";',
+                    'import { join } from "node:path";',
+                    'import { pathToFileURL } from "node:url";',
+                    "const mod = await import(pathToFileURL(process.env.ENTRY_PATH).href);",
+                    "const runner = process.env.STUB_RUNNER;",
+                    "const root = process.env.TMP_ROOT;",
+                    "const zeroCounters = Object.fromEntries(",
+                    "  ['console_errors','page_errors','unhandled_rejections','csp_violations',",
+                    "   'd48_blocked_requests','axe_critical_serious'].map((k) => [k, 0])",
+                    ");",
+                    "const makePass = (engines, overrides = {}, extraCounters = {}, latency = null) => {",
+                    "  const lines = [];",
+                    "  for (const engine of engines) {",
+                    "    for (const id of mod.EXPECTED_CHECKS) {",
+                    "      const ov = overrides[`${engine}:${id}`] || {};",
+                    "      lines.push(JSON.stringify({ id, engine, verdict: ov.verdict || 'PASS', word: ov.word || 'ok', ms: 1 }));",
+                    "    }",
+                    "    lines.push(JSON.stringify({ engine, counters: { ...zeroCounters, ...(extraCounters[engine] || {}) } }));",
+                    "    if (latency) lines.push(JSON.stringify({ engine, latency }));",
+                    "  }",
+                    "  return lines.join('\\n') + '\\n';",
+                    "};",
+                    "const invoke = (args, envExtra = {}) => {",
+                    "  const prev = {};",
+                    "  for (const k of ['STUB_EXIT', 'STUB_PAYLOAD', 'STUB_TOUCH_EMPTY']) {",
+                    "    prev[k] = process.env[k];",
+                    "    if (envExtra[k] === undefined) delete process.env[k];",
+                    "    else process.env[k] = envExtra[k];",
+                    "  }",
+                    "  try { return mod.runBrowserMode(args, { runner, cwd: root, quiet: true, stdio: 'pipe' }); }",
+                    "  finally {",
+                    "    for (const k of ['STUB_EXIT', 'STUB_PAYLOAD', 'STUB_TOUCH_EMPTY']) {",
+                    "      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];",
+                    "    }",
+                    "  }",
+                    "};",
+                    "const cases = {};",
+                    "cases.all_pass = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o1'), '--results', join(root, 'o1', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium']) }",
+                    ");",
+                    "cases.equals_pass = invoke(",
+                    "  [`--python=py`, `--out=${join(root, 'o2')}`, `--results=${join(root, 'o2', 'r.jsonl')}`, '--browsers=chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium']) }",
+                    ");",
+                    "cases.fail_record = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o3'), '--results', join(root, 'o3', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U2.1': { verdict: 'FAIL', word: 'desktop_inert_boot_failed' } }) }",
+                    ");",
+                    "cases.not_run_record = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o4'), '--results', join(root, 'o4', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U2.2': { verdict: 'NOT_RUN', word: 'browser_absent' } }) }",
+                    ");",
+                    "cases.not_applicable_record = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o4b'), '--results', join(root, 'o4b', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U1.1': { verdict: 'NOT_APPLICABLE', word: 'no_device_door_on_win32' } }) }",
+                    ");",
+                    "cases.missing_file = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o5'), '--results', join(root, 'o5', 'missing.jsonl'), '--browsers', 'chromium']",
+                    ");",
+                    "cases.empty_file = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o6'), '--results', join(root, 'o6', 'empty.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_TOUCH_EMPTY: '1' }",
+                    ");",
+                    "const stalePath = join(root, 'stale.jsonl');",
+                    "const staleOriginal = makePass(['chromium']);",
+                    "writeFileSync(stalePath, staleOriginal, 'utf8');",
+                    "cases.stale_no_new_lines = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o7'), '--results', stalePath, '--browsers', 'chromium']",
+                    ");",
+                    "cases.stale_preserved = readFileSync(stalePath, 'utf8') === staleOriginal;",
+                    "const priorFailPath = join(root, 'prior_fail.jsonl');",
+                    "const priorFail = JSON.stringify({ id: 'U2.1', engine: 'chromium', verdict: 'FAIL', word: 'old', ms: 1 }) + '\\n';",
+                    "writeFileSync(priorFailPath, priorFail, 'utf8');",
+                    "cases.append_pass_after_prior_fail = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o8'), '--results', priorFailPath, '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium']) }",
+                    ");",
+                    "cases.prior_fail_kept = readFileSync(priorFailPath, 'utf8').startsWith(priorFail);",
+                    "cases.malformed_json = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o9'), '--results', join(root, 'o9', 'bad.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: '{broken-json\\n' }",
+                    ");",
+                    "cases.partial_checks = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o10'), '--results', join(root, 'o10', 'part.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: JSON.stringify({ id: 'U1.1', engine: 'chromium', verdict: 'PASS', word: 'ok', ms: 1 }) + '\\n' }",
+                    ");",
+                    "cases.nonzero_counter = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o11'), '--results', join(root, 'o11', 'cnt.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], {}, { chromium: { console_errors: 1 } }) }",
+                    ");",
+                    "cases.ga_latency_fail = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o12'), '--results', join(root, 'o12', 'lat.jsonl'), '--browsers', 'chromium', '--gate=ga'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], {}, {}, { desktop_stop_confirm_p95: 80 }) }",
+                    ");",
+                    "cases.injected_results_pass = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o13'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium']) }",
+                    ");",
+                    "cases.runner_exit_3 = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o14'), '--results', join(root, 'o14', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_EXIT: '3' }",
+                    ");",
+                    "cases.hybrid_record = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o15'), '--results', join(root, 'o15', 'h.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: JSON.stringify({ id: 'U1.1', engine: 'chromium', verdict: 'PASS', counters: zeroCounters }) + '\\n' }",
+                    ");",
+                    "process.stdout.write(JSON.stringify(cases));",
+                    "",
+                ]),
+                encoding="ascii",
+                newline="\n",
+            )
+
+            env = {
+                **os.environ,
+                "ENTRY_PATH": str(entry_path),
+                "STUB_RUNNER": str(stub_runner),
+                "TMP_ROOT": str(tmp_dir),
+            }
+            done = subprocess.run([node, str(driver)], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            out = json.loads(done.stdout)
+
+        self.assertEqual(out["all_pass"]["exitCode"], 0, out["all_pass"])
+        self.assertTrue(out["all_pass"]["report"]["passed"])
+        self.assertEqual(out["all_pass"]["report"]["checks_passed"], 26)
+        self.assertFalse(out["all_pass"]["normalized"]["injectedResults"])
+
+        self.assertEqual(out["equals_pass"]["exitCode"], 0, out["equals_pass"])
+        self.assertEqual(out["equals_pass"]["normalized"]["forwarded"].count("--results"), 1)
+        self.assertFalse(out["equals_pass"]["normalized"]["injectedResults"])
+
+        self.assertEqual(out["fail_record"]["exitCode"], 1)
+        self.assertEqual(out["fail_record"]["report"]["reason"], "check_not_passed")
+
+        self.assertEqual(out["not_run_record"]["exitCode"], 1)
+        self.assertEqual(out["not_run_record"]["report"]["reason"], "check_not_passed")
+
+        self.assertEqual(out["not_applicable_record"]["exitCode"], 1)
+        self.assertEqual(out["not_applicable_record"]["report"]["reason"], "check_not_passed")
+
+        self.assertEqual(out["missing_file"]["exitCode"], 1)
+        self.assertEqual(out["missing_file"]["report"]["reason"], "missing_results_file")
+
+        self.assertEqual(out["empty_file"]["exitCode"], 1)
+        self.assertEqual(out["empty_file"]["report"]["reason"], "empty_results")
+
+        self.assertEqual(out["stale_no_new_lines"]["exitCode"], 1)
+        self.assertEqual(out["stale_no_new_lines"]["report"]["reason"], "empty_results")
+        self.assertTrue(out["stale_preserved"])
+
+        self.assertEqual(out["append_pass_after_prior_fail"]["exitCode"], 0)
+        self.assertTrue(out["prior_fail_kept"])
+
+        self.assertEqual(out["malformed_json"]["exitCode"], 1)
+        self.assertEqual(out["malformed_json"]["report"]["reason"], "malformed_json")
+
+        self.assertEqual(out["partial_checks"]["exitCode"], 1)
+        self.assertEqual(out["partial_checks"]["report"]["reason"], "missing_expected_checks")
+
+        self.assertEqual(out["nonzero_counter"]["exitCode"], 1)
+        self.assertEqual(out["nonzero_counter"]["report"]["reason"], "nonzero_runtime_counter")
+
+        self.assertEqual(out["ga_latency_fail"]["exitCode"], 1)
+        self.assertEqual(out["ga_latency_fail"]["report"]["reason"], "ga_latency_budget_exceeded")
+
+        self.assertEqual(out["injected_results_pass"]["exitCode"], 0)
+        self.assertTrue(out["injected_results_pass"]["normalized"]["injectedResults"])
+        self.assertEqual(out["injected_results_pass"]["normalized"]["forwarded"].count("--results"), 1)
+
+        self.assertEqual(out["runner_exit_3"]["exitCode"], 3)
+        self.assertEqual(out["runner_exit_3"]["report"]["reason"], "runner_nonzero_exit")
+
+        self.assertEqual(out["hybrid_record"]["exitCode"], 1)
+        self.assertEqual(out["hybrid_record"]["report"]["reason"], "unexpected_record")
 
     def test_workspace_render_and_loopback_gui_strict_csp(self) -> None:
         js = workspace_render.RENDER_JS

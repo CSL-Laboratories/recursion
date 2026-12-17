@@ -1,0 +1,391 @@
+// Entrypoint for desktop/tests/e2e/package.json "test:ui".
+// Offline/CI mode (no --python): syntax-checks the 4 E2E scripts and runs all desktop/tests/js suites.
+// Browser mode (--python present): normalizes CLI flags, runs desktop/tests/e2e/run_ui_e2e.mjs, reads only
+// records appended by this run, and exits nonzero unless the runner exited 0, every expected check for every
+// requested browser reported PASS, all 6 runtime counters are 0, and (for --gate ga) latency budgets hold.
+
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { CHECKS as A11Y_CHECKS } from "./e2e/check_e2e_a11y.mjs";
+import { CHECKS as DESKTOP_CHECKS } from "./e2e/check_e2e_desktop.mjs";
+import { CHECKS as GUI_CHECKS } from "./e2e/check_e2e_gui.mjs";
+import { COUNTERS, ENGINES } from "./e2e/run_ui_e2e.mjs";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const E2E_DIR = join(HERE, "e2e");
+export const JS_DIR = join(HERE, "js");
+export const E2E_SCRIPTS = Object.freeze([
+  "run_ui_e2e.mjs",
+  "check_e2e_gui.mjs",
+  "check_e2e_desktop.mjs",
+  "check_e2e_a11y.mjs",
+]);
+export const EXPECTED_CHECKS = Object.freeze([...GUI_CHECKS, ...DESKTOP_CHECKS, ...A11Y_CHECKS]);
+const EXPECTED_CHECK_SET = new Set(EXPECTED_CHECKS);
+const COUNTER_SET = new Set(COUNTERS);
+const VALUE_FLAGS = new Set(["--python", "--out", "--results", "--browsers", "--gate", "--stages"]);
+const GA_LATENCY_BUDGETS = Object.freeze({
+  desktop_stop_confirm_p95: 50,
+  gui_stop_under_load_max: 2000,
+});
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+export function stripLeadingSeparator(argv) {
+  return argv[0] === "--" ? argv.slice(1) : argv.slice();
+}
+
+export function hasPythonArg(argv) {
+  return argv.some((arg) => arg === "--python" || arg.startsWith("--python="));
+}
+
+export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
+  const forwarded = [];
+  let outPath = null;
+  let resultsPath = null;
+  let sawResultsFlag = false;
+  let browsers = [...ENGINES];
+  let gate = "progress";
+
+  const applyFlag = (flag, value) => {
+    let effective = value;
+    if (flag === "--python") {
+      if (value !== "" && (value.includes("/") || value.includes("\\"))) {
+        effective = resolve(cwd, value);
+      }
+    } else if (flag === "--out") {
+      if (value !== "") {
+        effective = resolve(cwd, value);
+        outPath = effective;
+      } else {
+        outPath = "";
+      }
+    } else if (flag === "--results") {
+      sawResultsFlag = true;
+      if (value !== "") {
+        effective = resolve(cwd, value);
+        resultsPath = effective;
+      } else {
+        resultsPath = "";
+      }
+    } else if (flag === "--browsers") {
+      browsers = value.split(",").filter(Boolean);
+    } else if (flag === "--gate") {
+      gate = value;
+    }
+    forwarded.push(flag, effective);
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token.startsWith("--") && token.includes("=")) {
+      const eq = token.indexOf("=");
+      const flag = token.slice(0, eq);
+      const value = token.slice(eq + 1);
+      if (VALUE_FLAGS.has(flag)) {
+        applyFlag(flag, value);
+        continue;
+      }
+    } else if (VALUE_FLAGS.has(token)) {
+      if (i + 1 < argv.length) {
+        applyFlag(token, argv[i + 1]);
+        i += 1;
+        continue;
+      }
+      if (token === "--results") {
+        sawResultsFlag = true;
+        resultsPath = null;
+      }
+    }
+    forwarded.push(token);
+  }
+
+  let injectedResults = false;
+  if (!sawResultsFlag && outPath) {
+    resultsPath = join(outPath, "browser-results.jsonl");
+    forwarded.push("--results", resultsPath);
+    injectedResults = true;
+  }
+
+  return { forwarded, outPath, resultsPath, browsers, gate, injectedResults };
+}
+
+export function evaluateResultsContent(text, options = {}) {
+  const browsers = Array.isArray(options.browsers) ? options.browsers : [...ENGINES];
+  const gate = options.gate ?? "progress";
+  const browserSet = new Set(browsers);
+  if (browsers.length === 0 || browserSet.size !== browsers.length || !browsers.every((b) => ENGINES.includes(b))) {
+    return { ok: false, reason: "invalid_browsers", browsers };
+  }
+
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) {
+    return {
+      ok: false,
+      reason: "empty_results",
+      browsers,
+      checks_passed: 0,
+      expected_checks: browsers.length * EXPECTED_CHECKS.length,
+    };
+  }
+
+  const seenChecks = new Map();
+  const failedChecks = [];
+  const duplicateChecks = [];
+  const unexpectedRecords = [];
+  const countersSeen = new Set();
+  const counterViolations = [];
+  const latencyViolations = [];
+  let checksPassed = 0;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    let item;
+    try {
+      item = JSON.parse(lines[idx]);
+    } catch {
+      return { ok: false, reason: "malformed_json", line: idx + 1, browsers };
+    }
+    if (!isPlainObject(item)) {
+      return { ok: false, reason: "non_object_record", line: idx + 1, browsers };
+    }
+
+    const hasCheck = Object.hasOwn(item, "id") || Object.hasOwn(item, "verdict");
+    const hasCounters = Object.hasOwn(item, "counters");
+    const hasLatency = Object.hasOwn(item, "latency");
+    if (Number(hasCheck) + Number(hasCounters) + Number(hasLatency) !== 1) {
+      unexpectedRecords.push({ line: idx + 1, record: item });
+      continue;
+    }
+
+    if (hasCheck) {
+      const validShape = typeof item.id === "string" && item.id.length > 0
+        && typeof item.engine === "string" && browserSet.has(item.engine)
+        && typeof item.verdict === "string" && EXPECTED_CHECK_SET.has(item.id);
+      if (!validShape) {
+        unexpectedRecords.push({ line: idx + 1, record: item });
+        continue;
+      }
+      const key = `${item.engine}:${item.id}`;
+      if (seenChecks.has(key)) {
+        duplicateChecks.push({ engine: item.engine, id: item.id, line: idx + 1 });
+        continue;
+      }
+      seenChecks.set(key, item.verdict);
+      if (item.verdict === "PASS") {
+        checksPassed += 1;
+      } else {
+        failedChecks.push({ engine: item.engine, id: item.id, verdict: item.verdict, word: item.word ?? "" });
+      }
+      continue;
+    }
+
+    if (hasCounters) {
+      if (typeof item.engine !== "string" || !browserSet.has(item.engine) || !isPlainObject(item.counters)) {
+        unexpectedRecords.push({ line: idx + 1, record: item });
+        continue;
+      }
+      countersSeen.add(item.engine);
+      for (const name of COUNTERS) {
+        const value = item.counters[name];
+        if (!Number.isInteger(value) || value !== 0) {
+          counterViolations.push({ engine: item.engine, counter: name, value });
+        }
+      }
+      for (const [key, value] of Object.entries(item.counters)) {
+        if (!COUNTER_SET.has(key) && (!Number.isInteger(value) || value !== 0)) {
+          counterViolations.push({ engine: item.engine, counter: key, value });
+        }
+      }
+      continue;
+    }
+
+    if (hasLatency) {
+      if (typeof item.engine !== "string" || !browserSet.has(item.engine) || !isPlainObject(item.latency)) {
+        unexpectedRecords.push({ line: idx + 1, record: item });
+        continue;
+      }
+      if (gate === "ga") {
+        for (const [metric, budget] of Object.entries(GA_LATENCY_BUDGETS)) {
+          if (Object.hasOwn(item.latency, metric)) {
+            const measured = item.latency[metric];
+            if (!Number.isInteger(measured) || measured < 0 || measured > budget) {
+              latencyViolations.push({ engine: item.engine, metric, measured, budget });
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    unexpectedRecords.push({ line: idx + 1, record: item });
+  }
+
+  const missingChecks = [];
+  for (const engine of browsers) {
+    for (const id of EXPECTED_CHECKS) {
+      if (!seenChecks.has(`${engine}:${id}`)) {
+        missingChecks.push({ engine, id });
+      }
+    }
+  }
+  const missingCounters = browsers.filter((engine) => !countersSeen.has(engine));
+  const expectedTotal = browsers.length * EXPECTED_CHECKS.length;
+
+  let reason = "ok";
+  if (unexpectedRecords.length) reason = "unexpected_record";
+  else if (duplicateChecks.length) reason = "duplicate_check_record";
+  else if (failedChecks.length) reason = "check_not_passed";
+  else if (missingChecks.length) reason = "missing_expected_checks";
+  else if (missingCounters.length) reason = "missing_engine_counters";
+  else if (counterViolations.length) reason = "nonzero_runtime_counter";
+  else if (latencyViolations.length) reason = "ga_latency_budget_exceeded";
+  else if (checksPassed !== expectedTotal) reason = "check_count_mismatch";
+
+  return {
+    ok: reason === "ok",
+    reason,
+    browsers,
+    checks_passed: checksPassed,
+    expected_checks: expectedTotal,
+    failed_checks: failedChecks,
+    missing_checks: missingChecks,
+    duplicate_checks: duplicateChecks,
+    missing_counters: missingCounters,
+    counter_violations: counterViolations,
+    latency_violations: latencyViolations,
+    unexpected_records: unexpectedRecords,
+  };
+}
+
+export function evaluateResultsFile(resultsPath, startOffset = 0, options = {}) {
+  if (!resultsPath || !existsSync(resultsPath)) {
+    return {
+      ok: false,
+      reason: "missing_results_file",
+      results_path: resultsPath ?? null,
+      browsers: options.browsers ?? [...ENGINES],
+    };
+  }
+  let raw;
+  try {
+    raw = readFileSync(resultsPath);
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "unreadable_results_file",
+      results_path: resultsPath,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  const offset = Number.isInteger(startOffset) && startOffset >= 0 && raw.length >= startOffset ? startOffset : 0;
+  const appended = raw.subarray(offset).toString("utf8");
+  return { results_path: resultsPath, ...evaluateResultsContent(appended, options) };
+}
+
+export function runBrowserMode(argv, options = {}) {
+  const cwd = options.cwd ?? process.cwd();
+  const runner = options.runner ?? join(E2E_DIR, "run_ui_e2e.mjs");
+  const normalized = normalizeBrowserArgs(stripLeadingSeparator(argv), cwd);
+  let startOffset = 0;
+  if (normalized.resultsPath) {
+    try {
+      const st = statSync(normalized.resultsPath);
+      if (st.isFile()) startOffset = st.size;
+    } catch {
+      startOffset = 0;
+    }
+  }
+
+  const run = spawnSync(process.execPath, [runner, ...normalized.forwarded], {
+    cwd: E2E_DIR,
+    stdio: options.stdio ?? "inherit",
+  });
+  if (run.error) {
+    const report = { ok: false, reason: "runner_spawn_error", error: run.error.message, exit_code: 1 };
+    if (!options.quiet) process.stderr.write(`${JSON.stringify(report)}\n`);
+    return { exitCode: 1, report, normalized };
+  }
+  const runnerStatus = run.status ?? 1;
+  if (runnerStatus !== 0) {
+    const report = { ok: false, reason: "runner_nonzero_exit", runner_exit_code: runnerStatus, exit_code: runnerStatus };
+    if (!options.quiet) process.stderr.write(`${JSON.stringify(report)}\n`);
+    return { exitCode: runnerStatus, report, normalized };
+  }
+
+  const evaluation = evaluateResultsFile(normalized.resultsPath, startOffset, {
+    browsers: normalized.browsers,
+    gate: normalized.gate,
+  });
+  if (!evaluation.ok) {
+    const report = { probe: "interactive_agent_human_surface", mode: "browser", passed: false, ...evaluation };
+    if (!options.quiet) process.stderr.write(`${JSON.stringify(report)}\n`);
+    return { exitCode: 1, report, normalized };
+  }
+
+  const report = {
+    probe: "interactive_agent_human_surface",
+    mode: "browser",
+    browsers: evaluation.browsers,
+    checks_passed: evaluation.checks_passed,
+    expected_checks: evaluation.expected_checks,
+    passed: true,
+  };
+  if (!options.quiet) process.stdout.write(`${JSON.stringify(report)}\n`);
+  return { exitCode: 0, report, normalized };
+}
+
+export function runOfflineMode(argv, options = {}) {
+  const args = stripLeadingSeparator(argv);
+  const stdio = options.stdio ?? "inherit";
+  for (const script of E2E_SCRIPTS) {
+    const checked = spawnSync(process.execPath, ["--check", join(E2E_DIR, script)], { stdio });
+    if (checked.error || checked.status !== 0) {
+      return { exitCode: checked.status ?? 1, report: { ok: false, reason: "e2e_syntax_check_failed", script } };
+    }
+  }
+  const suites = readdirSync(JS_DIR)
+    .filter((name) => name.endsWith(".mjs") && name.startsWith("check_"))
+    .sort()
+    .map((name) => join(JS_DIR, name));
+  if (suites.length === 0) {
+    return { exitCode: 1, report: { ok: false, reason: "no_js_suites" } };
+  }
+  const tested = spawnSync(process.execPath, ["--test", ...suites], { stdio });
+  if (tested.error || tested.status !== 0) {
+    return { exitCode: tested.status ?? 1, report: { ok: false, reason: "js_suites_failed" } };
+  }
+  const report = {
+    probe: "interactive_agent_human_surface",
+    mode: args.includes("--ci") ? "ci" : "local",
+    e2e_checked: E2E_SCRIPTS.length,
+    js_suites: suites.length,
+    passed: true,
+  };
+  if (!options.quiet) process.stdout.write(`${JSON.stringify(report)}\n`);
+  return { exitCode: 0, report };
+}
+
+export function main(argv = process.argv.slice(2), options = {}) {
+  const args = stripLeadingSeparator(argv);
+  return hasPythonArg(args) ? runBrowserMode(args, options) : runOfflineMode(args, options);
+}
+
+function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  const invokedPath = resolve(process.argv[1]);
+  if (process.platform === "win32") {
+    return selfPath.toLowerCase() === invokedPath.toLowerCase();
+  }
+  return selfPath === invokedPath;
+}
+
+if (isEntrypoint()) {
+  const { exitCode } = main(process.argv.slice(2));
+  process.exit(exitCode);
+}

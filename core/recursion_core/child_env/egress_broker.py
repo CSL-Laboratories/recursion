@@ -83,7 +83,7 @@ def _safe_label(raw: object) -> str:
 class EgressRefused(ValueError):
     """Outbound connection refused by egress policy. Never echoes secrets or raw addresses."""
 
-    code = "egress_refused"
+    code = "address_refused"
 
     def __init__(self, cause: str, detail: str = "", *, _pre_shown: bool = False) -> None:
         safe_detail = detail if _pre_shown else _safe_label(detail)

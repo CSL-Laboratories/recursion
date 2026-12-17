@@ -557,6 +557,87 @@ class R3FinalCureTests(unittest.TestCase):
         self.assertTrue(h2.stop(timeout_s=0.1))
         self.assertEqual(ln.active_run_ids(), ())
 
+    def test_r5_cure01_sweep_observe_many_skips_in_process_and_keeps_systemd_units(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="gv5-r5-obsmany-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        reg = daemon_mod.Registry(tmp) if sys.platform.startswith("linux") else _InMemoryDaemonRegistry()
+        if hasattr(reg, "close"):
+            self.addCleanup(reg.close)
+        seen_batches: list[list[str]] = []
+
+        class _ObserveManyManager:
+            cgroup_root = None
+            def observe_many(self, units: list[str]) -> dict[str, str]:
+                seen_batches.append(list(units))
+                return {u: "running" for u in units}
+            def observe(self, unit: str) -> str:
+                raise AssertionError(f"unexpected single observe for {unit}")
+            def stop(self, unit: str) -> None:
+                raise AssertionError(f"unexpected stop for {unit}")
+            def owned_units(self) -> set[str]:
+                return set()
+
+        ctx_mgr = mock.patch.object(daemon_mod, "require_posix", lambda: None) if not sys.platform.startswith("linux") else mock.MagicMock()
+        with ctx_mgr:
+            real_daemon = Daemon(reg, _ObserveManyManager(), boot_id=lambda: "boot-r5")
+        reg.add("run-r5-sys", "boot-r5")
+        reg.state("run-r5-sys", "running", "systemd")
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", daemon=real_daemon, state_dir=tmp)
+        handle = ln(["recursion_loop"], env={}, shell=False, run_id="run-r5-inproc")
+        self.addCleanup(ln.release, "run-r5-inproc")
+        handle.enter_loop()
+        real_daemon.sweep()
+        self.assertEqual(seen_batches, [["recursion-run-run-r5-sys.service"]])
+        self.assertEqual((reg.get("run-r5-sys").state, reg.get("run-r5-inproc").state), ("running", "running"))
+        handle.exit_loop()
+        ln.release("run-r5-inproc")
+
+    def test_r5_cure02_keyboard_interrupt_after_thread_spawn_preserves_live_worker_until_exit(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="gv5-r5-ki-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        daemon = _make_daemon(tmp)
+        if hasattr(daemon.registry, "close"):
+            self.addCleanup(daemon.registry.close)
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", daemon=daemon, state_dir=tmp)
+        handle = ln(["recursion_loop"], env={}, shell=False, run_id="run-r5-ki")
+        handle.enter_loop()
+        worker_entered, release_worker = threading.Event(), threading.Event()
+        self.addCleanup(release_worker.set)
+
+        def slow_tool(_n: str, _a: dict) -> dict:
+            worker_entered.set()
+            release_worker.wait(5.0)
+            return {"done": True}
+
+        real_start = threading.Thread.start
+
+        def interrupt_after_spawn(thread_self) -> None:
+            real_start(thread_self)
+            raise KeyboardInterrupt("interrupted during start wait")
+
+        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=interrupt_after_spawn):
+            with self.assertRaises(KeyboardInterrupt):
+                _loop_helpers.run_tool_cancellable(
+                    slow_tool, "hold", {}, cancel_event=handle.cancel_event, deadline_at=time.monotonic() + 5.0,
+                    clock=time.monotonic, on_worker=handle.track_worker, on_worker_done=handle.worker_done,
+                )
+        self.assertTrue(worker_entered.wait(2.0))
+        handle.exit_loop()
+        ln.release("run-r5-ki")
+        # Worker is genuinely alive: keep registered, open, and POPULATED until exit.
+        self.assertEqual((handle.has_live_workers, handle.closed), (True, False))
+        self.assertIn("run-r5-ki", ln.active_run_ids())
+        with mock.patch.object(daemon_launcher, "require_launcher_platform", lambda: None):
+            kt = daemon_launcher.UnitKillTree(daemon)
+        cgroup = "/in-process/recursion-run-run-r5-ki.service"
+        self.assertEqual(kt.confirm(cgroup, 0.05), POPULATED)
+        release_worker.set()
+        end_by = time.monotonic() + 2.0
+        while "run-r5-ki" in ln.active_run_ids() and time.monotonic() < end_by:
+            time.sleep(0.01)
+        self.assertEqual((ln.active_run_ids(), handle.has_live_workers, handle.closed), ((), False, True))
+        self.assertEqual((daemon.registry.get("run-r5-ki").state, kt.confirm(cgroup, 0.1)), ("terminated", EMPTY))
+
 
 if __name__ == "__main__":
     unittest.main()

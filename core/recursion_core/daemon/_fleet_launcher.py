@@ -23,6 +23,7 @@ from ._in_process_launcher import (
     in_process_request_stop,
     in_process_run_id,
     is_in_process_engine,
+    owns_in_process_run,
 )
 
 log = logging.getLogger('recursion_core.daemon.launcher')
@@ -202,5 +203,6 @@ __all__ = [
     'IN_PROCESS_CGROUP_PREFIX', 'IN_PROCESS_ENGINES', 'InProcessHandle', 'InProcessLoopLauncher',
     'OUTPUT_LIMIT_FILE', 'exit_code_from_end_record', 'freeze_cgroup', 'guarded_environment',
     'in_process_confirm', 'in_process_reconcile', 'in_process_request_stop', 'in_process_run_id',
-    'is_in_process_engine', 'read_unit_exit_code', 'record_output_limit', 'validate_guarded_engine',
+    'is_in_process_engine', 'owns_in_process_run', 'read_unit_exit_code', 'record_output_limit',
+    'validate_guarded_engine',
 ]

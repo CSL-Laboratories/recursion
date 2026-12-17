@@ -201,6 +201,12 @@ def _is_in_process_run(daemon, run, cgroup, handle):
     return False
 
 
+def owns_in_process_run(daemon, run, *, cgroup=None):
+    """Return True when ``run`` belongs to an in-process launcher on ``daemon`` (never query systemd)."""
+    _launcher, handle = _find_active_launcher_handle(daemon, run.run_id)
+    return _is_in_process_run(daemon, run, cgroup, handle)
+
+
 def in_process_reconcile(daemon, run, *, cgroup=None):
     """Reconcile an in-process run during ``Daemon.sweep`` / ``Daemon.reconcile`` without calling systemd."""
     launcher, handle = _find_active_launcher_handle(daemon, run.run_id)

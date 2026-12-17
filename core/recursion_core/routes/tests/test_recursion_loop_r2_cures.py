@@ -329,11 +329,15 @@ class EgressAndTransportR2CureTests(unittest.TestCase):
         self.assertNotIn("TOPSECRET", repr(cfg))
         self.assertNotIn("endpoint-hidden.invalid", repr(cfg))
 
-        self.assertIn("egress_refused", recovery.CATALOGUE)
-        audience, summary, steps = recovery.CATALOGUE["egress_refused"]
+        self.assertEqual(eb.EgressRefused.code, "address_refused")
+        self.assertIn("address_refused", recovery.CATALOGUE)
+        audience, summary, steps = recovery.CATALOGUE["address_refused"]
         self.assertEqual(audience, recovery.OPERATOR)
-        self.assertIn("egress", summary.lower())
+        self.assertIn("refused", summary.lower())
         self.assertTrue(steps)
+        rendered_rec = recovery.render_answer({"code": eb.EgressRefused.code, "detail": "proxy_not_supported"})
+        self.assertIn("address_refused", rendered_rec)
+        self.assertIn("proxy_not_supported", rendered_rec)
 
 
 class LifecycleToolCompactionAndComposeR2CureTests(unittest.TestCase):

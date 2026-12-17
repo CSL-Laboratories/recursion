@@ -194,8 +194,8 @@ export function renderText(text, into) {
 }
 
 // -- tool calls and traces ---------------------------------------------------------------------
-export function toolCard(t) {
-  return h("details", { class: "card tool" },
+export function toolCard(t, key, open) {
+  return h("details", { class: "card tool", "data-tool-key": key || "", open: !!open },
     h("summary", null, h("span", { class: "card-title mono" }, t.name || "tool"), pill(t.status)),
     h("div", { class: "card-body" }, h("h4", null, "Input"), h("pre", null, t.input || "(none)"),
       t.output ? [h("h4", null, "Output"), h("pre", null, t.output)] : null));

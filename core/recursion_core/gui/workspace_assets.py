@@ -207,9 +207,12 @@ function paint(view, st) {
     view.content.replaceChildren();
     note(view.content, st.result && st.result.detail ? "No answer text. " + st.result.detail : "No answer text was reported for this run.", "warn");
   }
+  const openTools = new Set([...view.extra.querySelectorAll("details.tool[open]")].map((el) => el.dataset.toolKey));
   const openTrace = view.extra.querySelector("details.trace[open]") !== null;
-  view.extra.replaceChildren(...(st.tools || []).map(toolCard), st.widgets && st.widgets.length ? widgetSet(st.widgets) : "",
-    traceCard(st, openTrace));
+  view.extra.replaceChildren(...(st.tools || []).map((t, i) => {
+    const k = t.id ? "id:" + t.id : "idx:" + i;
+    return toolCard(t, k, openTools.has(k));
+  }), st.widgets && st.widgets.length ? widgetSet(st.widgets) : "", traceCard(st, openTrace));
 }
 
 function track(runId, view, t0, isMain) {

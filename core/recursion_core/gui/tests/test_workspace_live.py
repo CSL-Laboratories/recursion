@@ -491,6 +491,8 @@ class Dispatch(Live):
         self.assertIn("S.stopArmed = { timer, threadId, runs };", APP_JS)
         self.assertIn("const stillViewing = S.current === startThreadId && view.content.isConnected;", APP_JS)
         self.assertIn("if (slot.view && slot.view.content.isConnected)", APP_JS)
+        self.assertIn('querySelectorAll("details.tool[open]")', APP_JS)
+        self.assertIn('"data-tool-key"', APP_JS)
         self.assertIn("if (stillViewing) S.current = t.id;", APP_JS)
 
     def test_codex_app_server_notifications_stream_text_tools_and_usage(self):

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp._ext_recovery import ext_errors
 from recursion_core.control.mcp.tools import Tool, check_arguments
 from recursion_core.plugin_host import polyglot_abi
 from recursion_core.plugin_security import (
@@ -384,8 +385,12 @@ class PluginToolRegistry:
         ]
 
     @staticmethod
-    def _refuse(reason: str, detail: str = "") -> dict[str, Any]:
-        out: dict[str, Any] = {"code": "plugin_refused", "reason": reason}
+    def _deny(reason: str, detail: str = "") -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "code": "scope_refused",
+            "reason": reason,
+            "errors": ext_errors("plugin_refused", reason),
+        }
         if detail:
             out["detail"] = detail
         return out
@@ -396,19 +401,19 @@ class PluginToolRegistry:
         host = self._plugin_host
         loader = getattr(host, "loader", None) if host is not None else None
         if loader is None:
-            return self._refuse("plugin_permission_revoked", "plugin host loader is unavailable")
+            return self._deny("plugin_permission_revoked", "plugin host loader is unavailable")
         if entry.plugin_id not in {pid for pid, _ in _active_modules_from_host(host)}:
-            return self._refuse("plugin_permission_revoked", f"plugin {entry.plugin_id} is not active")
+            return self._deny("plugin_permission_revoked", f"plugin {entry.plugin_id} is not active")
         live_perms = frozenset(p for p in loader.permissions(entry.plugin_id) if type(p) is str and p)
         if not live_perms or not set(entry.required_host_permissions) <= live_perms:
-            return self._refuse("plugin_permission_revoked", f"plugin {entry.plugin_id} lacks live grant")
+            return self._deny("plugin_permission_revoked", f"plugin {entry.plugin_id} lacks live grant")
         try:
             polyglot_abi.admit(
                 entry.declaration,
                 polyglot_abi.HostGrant(capabilities=frozenset(f"plugin.{p}" for p in live_perms)),
             )
         except polyglot_abi.Refused as exc:
-            return self._refuse("plugin_permission_revoked", exc.detail)
+            return self._deny("plugin_permission_revoked", exc.detail)
         return None
 
     def _check_breaker(
@@ -420,19 +425,19 @@ class PluginToolRegistry:
         try:
             # Always check the tool's own bound connection so omitting connection never skips a trip.
             if breaker.tripped(entry.connection):
-                return self._refuse("connection_tripped", f"connection {entry.connection} is tripped")
+                return self._deny("connection_tripped", f"connection {entry.connection} is tripped")
             run_id, connection = params.get("run_id"), params.get("connection")
             if effect is not None:
                 if effect.get("plugin_id") != entry.plugin_id:
-                    return self._refuse("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
+                    return self._deny("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
                 run_id, connection = effect.get("run_id"), effect.get("connection")
             eff_conn = connection if type(connection) is str and connection else entry.connection
             if type(run_id) is str and run_id:
                 breaker.check(run_id, eff_conn, entry.plugin_id)
             elif eff_conn != entry.connection and breaker.tripped(eff_conn):
-                return self._refuse("connection_tripped", f"connection {eff_conn} is tripped")
+                return self._deny("connection_tripped", f"connection {eff_conn} is tripped")
         except SecurityRefused as exc:
-            return self._refuse(exc.code, exc.detail)
+            return self._deny(exc.code, exc.detail)
         return None
 
     def _check_approval(
@@ -443,33 +448,33 @@ class PluginToolRegistry:
             return None, None
         gate = self._gate
         if gate is None:
-            return None, self._refuse("approval_gate_unconfigured", "approval gate is required for this tool")
+            return None, self._deny("approval_gate_unconfigured", "approval gate is required for this tool")
         approval_id = params.get("approval_id")
         if type(approval_id) is not str or not approval_id or effect is None:
-            return None, self._refuse("approval_required", "approval_id and effect are required")
+            return None, self._deny("approval_required", "approval_id and effect are required")
         if effect.get("plugin_id") != entry.plugin_id:
-            return None, self._refuse("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
+            return None, self._deny("effect_plugin_mismatch", "effect plugin_id does not match tool owner")
         if entry.effect_kind is not None and effect.get("kind") != entry.effect_kind:
-            return None, self._refuse("effect_kind_mismatch", f"expected effect kind {entry.effect_kind}")
+            return None, self._deny("effect_kind_mismatch", f"expected effect kind {entry.effect_kind}")
         try:
             args_digest = plugin_arguments_digest(arguments)
         except SecurityRefused as exc:
-            return None, self._refuse(exc.code, exc.detail)
+            return None, self._deny(exc.code, exc.detail)
         payload = effect.get("payload")
         if (type(payload) is not dict or payload.get("tool_name") != entry.tool_name
                 or type(payload.get("arguments_sha256")) is not str
                 or not secrets.compare_digest(payload["arguments_sha256"], args_digest)):
-            return None, self._refuse(
+            return None, self._deny(
                 "effect_arguments_mismatch",
                 "effect payload must bind tool_name and canonical arguments_sha256",
             )
         try:
             digest = gate.take(approval_id, dict(effect))
             if gate.is_vetoed(digest):
-                return None, self._refuse("approval_vetoed", "approval digest was vetoed")
+                return None, self._deny("approval_vetoed", "approval digest was vetoed")
             return digest, None
         except SecurityRefused as exc:
-            return None, self._refuse(exc.code, exc.detail)
+            return None, self._deny(exc.code, exc.detail)
 
     def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(params, Mapping):
@@ -477,7 +482,7 @@ class PluginToolRegistry:
         try:
             self._health.require_healthy()
         except SecurityRefused as exc:
-            return self._refuse(exc.code, exc.detail)
+            return self._deny(exc.code, exc.detail)
 
         entry: RegisteredPluginTool | None = None
         mcp_name, plugin_id, tool_name = params.get("mcp_name"), params.get("plugin_id"), params.get("tool_name")
@@ -487,7 +492,7 @@ class PluginToolRegistry:
             elif type(plugin_id) is str and type(tool_name) is str:
                 entry = self._tools.get((plugin_id, tool_name))
         if entry is None:
-            return self._refuse("tool_not_granted", "plugin tool is not admitted")
+            return self._deny("tool_not_granted", "plugin tool is not admitted")
 
         perm_refusal = self._check_live_host_permissions(entry)
         if perm_refusal is not None:
@@ -509,7 +514,7 @@ class PluginToolRegistry:
             for cap in sorted(requested_caps):
                 entry.admission.check_use(cap)
         except polyglot_abi.Refused as exc:
-            return self._refuse(exc.code, exc.detail)
+            return self._deny(exc.code, exc.detail)
 
         effect = params.get("effect")
         if effect is not None and type(effect) is not dict:
@@ -525,26 +530,32 @@ class PluginToolRegistry:
         try:
             raw_result = self._run_host_guarded(entry.handler, copy.deepcopy(arguments))
         except Exception as exc:  # noqa: BLE001 - plugin errors stay typed
-            return {"code": "plugin_error", "plugin_id": entry.plugin_id,
-                    "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}"}
+            return {
+                "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,
+                "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}",
+                "errors": ext_errors("plugin_error"),
+            }
         except BaseException as exc:  # noqa: BLE001 - SystemExit/KeyboardInterrupt contained safely
             if isinstance(exc, SystemExit):
                 self._health.poison(f"plugin_fatal_exit:{entry.plugin_id}")
-            return self._refuse("plugin_fatal_exit", f"{type(exc).__name__}: {exc}")
+            return self._deny("plugin_fatal_exit", f"{type(exc).__name__}: {exc}")
 
         try:
             self._health.require_healthy()
         except SecurityRefused as exc:
-            return self._refuse(exc.code, exc.detail)
+            return self._deny(exc.code, exc.detail)
 
         try:
             encoded = json.dumps(raw_result, sort_keys=True, allow_nan=False).encode("utf-8")
             if len(encoded) > _MAX_PLUGIN_RESULT_BYTES:
-                return self._refuse("result_too_large", f"result exceeds {_MAX_PLUGIN_RESULT_BYTES} bytes")
+                return self._deny("result_too_large", f"result exceeds {_MAX_PLUGIN_RESULT_BYTES} bytes")
             result_data = json.loads(encoded.decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 - non-JSON plugin output stays typed
-            return {"code": "plugin_error", "plugin_id": entry.plugin_id,
-                    "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}"}
+            return {
+                "code": "engine_error", "reason": "plugin_error", "plugin_id": entry.plugin_id,
+                "tool_name": entry.tool_name, "detail": f"{type(exc).__name__}: {exc}",
+                "errors": ext_errors("plugin_error"),
+            }
 
         answer: dict[str, Any] = {
             "code": "ok", "plugin_id": entry.plugin_id, "tool_name": entry.tool_name,

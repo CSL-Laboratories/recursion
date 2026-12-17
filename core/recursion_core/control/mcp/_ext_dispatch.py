@@ -29,6 +29,7 @@ from recursion_core.control.mcp._ext_plugins import (
     RegisteredPluginTool,
     parse_capabilities,
 )
+from recursion_core.control.mcp._ext_recovery import ext_errors
 from recursion_core.control.mcp.client import (
     CALL_DEADLINE_S,
     McpClient,
@@ -136,7 +137,7 @@ class CodeModeExecutor:
         if type(name) is not str or not name or not callable(handler):
             raise ValueError("host tool requires a non-empty name and callable handler")
         if polyglot_abi.is_reserved(name):
-            raise polyglot_abi.Refused("reserved_capability", f"{name} is reserved")
+            raise polyglot_abi.Refused("host_only", f"{name} is reserved")
         with self._lock:
             self._host_tools[name] = handler
 
@@ -170,7 +171,8 @@ class CodeModeExecutor:
         if mode not in ("inprocess", "worker"):
             return {"code": "request_invalid", "detail": "mode must be 'inprocess' or 'worker'"}
         if mode == "worker" and not self._allow_worker:
-            return {"code": "codemode_refused", "refused": "WORKER_DISABLED", "mode": mode}
+            return {"code": "scope_refused", "reason": "codemode_refused", "refused": "WORKER_DISABLED",
+                    "mode": mode, "errors": ext_errors("codemode_refused")}
 
         caps, cap_err = parse_capabilities(params.get("grants"))
         if cap_err is not None or caps is None:
@@ -178,15 +180,12 @@ class CodeModeExecutor:
         try:
             grant = polyglot_abi.HostGrant(capabilities=caps)
         except polyglot_abi.Refused as exc:
-            return {
-                "code": "codemode_refused",
-                "refused": exc.code,
-                "detail": exc.detail,
-                "mode": mode,
-            }
+            return {"code": "scope_refused", "reason": "codemode_refused", "refused": exc.code,
+                    "detail": exc.detail, "mode": mode, "errors": ext_errors("codemode_refused")}
         grant_problem = codemode.check_grant(grant)
         if grant_problem is not None:
-            return {"code": "codemode_refused", "refused": grant_problem, "mode": mode}
+            return {"code": "scope_refused", "reason": "codemode_refused", "refused": grant_problem,
+                    "mode": mode, "errors": ext_errors("codemode_refused")}
 
         max_steps = params.get("max_steps", 10_000)
         deadline_ms = params.get("deadline_ms", 5_000)
@@ -231,12 +230,8 @@ class CodeModeExecutor:
             )
 
         if outcome.refused is not None:
-            return {
-                "code": "codemode_refused",
-                "refused": outcome.refused,
-                "mode": mode,
-                "receipt": outcome.receipt,
-            }
+            return {"code": "scope_refused", "reason": "codemode_refused", "refused": outcome.refused,
+                    "mode": mode, "receipt": outcome.receipt, "errors": ext_errors("codemode_refused")}
 
         payload_text = outcome.payload.decode("ascii")
         parsed_result = json.loads(payload_text) if payload_text else None
@@ -482,9 +477,9 @@ class ExternalMcpBridge:
             return {"code": "request_invalid", "detail": "params must be an object"}
         if "command" in params or "transport" in params or "url" in params:
             return {
-                "code": "mcp_client_refused",
-                "reason": "unsafe_transport",
+                "code": "address_refused", "reason": "unsafe_transport",
                 "detail": "ad-hoc command, transport, or URL overrides are refused",
+                "errors": ext_errors("mcp_client_refused", "unsafe_transport"),
             }
         server_id = params.get("server_id")
         if type(server_id) is not str or not server_id:
@@ -497,9 +492,8 @@ class ExternalMcpBridge:
             target = self._servers.get(server_id)
         if target is None:
             return {
-                "code": "mcp_client_refused",
-                "reason": "server_not_allowlisted",
-                "server_id": server_id,
+                "code": "address_refused", "reason": "server_not_allowlisted",
+                "server_id": server_id, "errors": ext_errors("mcp_client_refused", "server_not_allowlisted"),
             }
 
         tool_name = params.get("tool_name")
@@ -509,10 +503,9 @@ class ExternalMcpBridge:
                 return {"code": "request_invalid", "detail": "tool_name is required for call_tool"}
             if target.allowed_tools is not None and tool_name not in target.allowed_tools:
                 return {
-                    "code": "mcp_client_refused",
-                    "reason": "tool_not_allowlisted",
-                    "server_id": server_id,
-                    "tool_name": tool_name,
+                    "code": "address_refused", "reason": "tool_not_allowlisted",
+                    "server_id": server_id, "tool_name": tool_name,
+                    "errors": ext_errors("mcp_client_refused", "tool_not_allowlisted"),
                 }
             if arguments is None:
                 arguments = {}
@@ -559,27 +552,21 @@ class ExternalMcpBridge:
             }
         except McpServerError as exc:
             return {
-                "code": "mcp_server_error",
-                "server_id": server_id,
-                "error": exc.error,
-                "detail": exc.detail,
-                "records": records,
+                "code": "engine_error", "reason": "mcp_server_error", "server_id": server_id,
+                "error": exc.error, "detail": exc.detail, "records": records,
+                "errors": ext_errors("mcp_server_error"),
             }
         except (McpClientError, McpSessionEnded) as exc:
             return {
-                "code": "mcp_client_error",
-                "server_id": server_id,
-                "reason": exc.code,
-                "detail": exc.detail or str(exc),
-                "records": records,
+                "code": "protocol_error", "server_id": server_id, "reason": exc.code,
+                "detail": exc.detail or str(exc), "records": records,
+                "errors": ext_errors("mcp_client_error"),
             }
         except OSError as exc:
             return {
-                "code": "mcp_client_error",
-                "server_id": server_id,
-                "reason": "transport_failed",
-                "detail": f"{type(exc).__name__}: {exc}",
-                "records": records,
+                "code": "protocol_error", "server_id": server_id, "reason": "transport_failed",
+                "detail": f"{type(exc).__name__}: {exc}", "records": records,
+                "errors": ext_errors("mcp_client_error"),
             }
         finally:
             if terminate_before_close is not None:

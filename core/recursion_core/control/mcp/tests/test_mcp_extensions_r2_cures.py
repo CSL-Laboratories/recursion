@@ -37,6 +37,7 @@ from recursion_core.control.mcp._ext_dispatch import (
     MAX_CONFIG_BYTES,
     MCP_EXTENSIONS_FILE,
     MCP_EXTENSIONS_SCHEMA,
+    AllowlistedMcpServer,
     ExtensionRuntime,
     ExternalMcpBridge,
 )
@@ -44,6 +45,7 @@ from recursion_core.control.mcp._ext_plugins import (
     PluginToolRegistry,
     build_plugin_effect,
 )
+from recursion_core.control.mcp._ext_recovery import ext_errors
 from recursion_core.control.mcp.client import McpClient
 from recursion_core.control.tests.fakes import FakeKillTree, make_api
 from recursion_core.daemon import plugins as daemon_plugins
@@ -160,30 +162,56 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
         self.breaker = ConnectionBreaker(breaker_path)
         self.addCleanup(self.breaker.close)
 
-    def test_p2_1_all_extension_codes_have_recovery_rows(self) -> None:
-        codes = (
-            "approval_gate_unconfigured",
-            "codemode_refused",
-            "effect_arguments_mismatch",
-            "effect_kind_mismatch",
-            "effect_plugin_mismatch",
-            "mcp_client_error",
-            "mcp_client_refused",
-            "mcp_server_error",
-            "plugin_error",
-            "plugin_fatal_exit",
-            "plugin_permission_revoked",
-            "plugin_refused",
-            "reserved_capability",
-            "result_too_large",
-            "tool_not_granted",
+    def test_p2_1_producer_owned_extension_recovery_renders_verbatim(self) -> None:
+        rt = ExtensionRuntime()
+        self.addCleanup(rt.close)
+        rt.plugins.register_tool(
+            plugin_id="boom",
+            tool_name="fail",
+            handler=lambda _a: (_ for _ in ()).throw(RuntimeError("boom")),
+            declaration=polyglot_abi.Declaration(needs=("text.read",)),
+            grant=polyglot_abi.HostGrant(capabilities=("text.read",)),
         )
-        for code in codes:
-            row = recovery.lookup(code)
-            self.assertIsNotNone(row, code)
-            assert row is not None
-            self.assertTrue(row["summary"], code)
-            self.assertTrue(row["next_steps"], code)
+        # 1. Code-Mode refusal (scope_refused / codemode_refused)
+        cm = rt.codemode.run({"source": "import os\nresult = 1"})
+        # 2. Plugin refusal (scope_refused / tool_not_granted)
+        pl_ref = rt.plugins.call({"plugin_id": "boom", "tool_name": "missing"})
+        # 3. Plugin handler error (engine_error / plugin_error)
+        pl_err = rt.plugins.call({"plugin_id": "boom", "tool_name": "fail"})
+        # 4. External MCP allowlist refusal (address_refused / server_not_allowlisted)
+        mcp_ref = rt.mcp_client.call({"server_id": "unlisted", "action": "list_tools"})
+        # 5. External MCP client protocol error (protocol_error)
+        rt.mcp_client.register_server(
+            AllowlistedMcpServer(
+                server_id="dead-peer",
+                transport="stdio",
+                command=(os.path.abspath(sys.executable), "-c", "import sys; sys.exit(1)"),
+            )
+        )
+        mcp_proto = rt.mcp_client.call({"server_id": "dead-peer", "action": "list_tools", "deadline_ms": 2000})
+        # 6. External MCP server JSON-RPC error (engine_error / mcp_server_error)
+        mcp_srv = {
+            "code": "engine_error",
+            "reason": "mcp_server_error",
+            "error": {"code": -32602, "message": "unknown tool"},
+            "detail": "unknown tool",
+            "errors": ext_errors("mcp_server_error"),
+        }
+        cases = (
+            ("scope_refused", cm, "Code-Mode cell"),
+            ("scope_refused", pl_ref, "not admitted"),
+            ("engine_error", pl_err, "plugin tool handler"),
+            ("address_refused", mcp_ref, "allowlist"),
+            ("protocol_error", mcp_proto, "external MCP client"),
+            ("engine_error", mcp_srv, "JSON-RPC error"),
+        )
+        for want_code, answer, needle in cases:
+            self.assertEqual(want_code, answer["code"], answer)
+            own = answer["errors"][0]
+            rendered = recovery.render_answer(answer)
+            self.assertIn(f"What happened: {own['message']}", rendered)
+            self.assertIn(f"1. {own['recovery']}", rendered)
+            self.assertIn(needle, rendered)
 
     def test_p2_4_approval_effect_cryptographically_bound_to_arguments(self) -> None:
         seen: list[dict] = []
@@ -233,8 +261,9 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
                 "effect": safe_effect,
             }
         )
-        self.assertEqual("plugin_refused", sub_refused["code"])
+        self.assertEqual("scope_refused", sub_refused["code"])
         self.assertEqual("effect_arguments_mismatch", sub_refused["reason"])
+        self.assertTrue(sub_refused["errors"][0]["recovery"])
         self.assertEqual([], seen)
 
         # Attack 2: forge effect matching destructive arguments under the same approval_id.
@@ -258,8 +287,9 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
                 "effect": evil_effect,
             }
         )
-        self.assertEqual("plugin_refused", forge_refused["code"])
+        self.assertEqual("scope_refused", forge_refused["code"])
         self.assertEqual("approval_digest_mismatch", forge_refused["reason"])
+        self.assertTrue(forge_refused["errors"][0]["recovery"])
         self.assertEqual([], seen)
 
         # Exact approved arguments succeed once, then replay is refused.
@@ -407,18 +437,20 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
         # Live permission revocation: revoke developer key turns off 'order' immediately on active plugin.
         loader.revoke_key(dev_kid)
         revoked = registry.call({"plugin_id": "real.demo", "tool_name": "order_op", "arguments": {}})
-        self.assertEqual("plugin_refused", revoked["code"])
+        self.assertEqual("scope_refused", revoked["code"])
         self.assertEqual("plugin_permission_revoked", revoked["reason"])
+        self.assertTrue(revoked["errors"][0]["recovery"])
 
         # SystemExit(1) inside plugin is contained without killing worker and poisons CoreHealth.
         fatal = registry.call({"plugin_id": "real.demo", "tool_name": "die_exit", "arguments": {}})
-        self.assertEqual("plugin_refused", fatal["code"])
+        self.assertEqual("scope_refused", fatal["code"])
         self.assertEqual("plugin_fatal_exit", fatal["reason"])
+        self.assertTrue(fatal["errors"][0]["recovery"])
         self.assertIsNotNone(health.poisoned)
 
         # After poison, subsequent calls are refused.
         after = registry.call({"plugin_id": "real.demo", "tool_name": "ok_read", "arguments": {}})
-        self.assertEqual("plugin_refused", after["code"])
+        self.assertEqual("scope_refused", after["code"])
         self.assertEqual("core_poisoned_restart_required", after["reason"])
 
         # Separate test: GIL re-enabled during plugin execution poisons CoreHealth & refuses call.
@@ -437,7 +469,7 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
             grant=polyglot_abi.HostGrant(capabilities=("text.read",)),
         )
         flipped = reg2.call({"plugin_id": "gilflip", "tool_name": "flip", "arguments": {}})
-        self.assertEqual("plugin_refused", flipped["code"])
+        self.assertEqual("scope_refused", flipped["code"])
         self.assertEqual("core_poisoned_restart_required", flipped["reason"])
         self.assertIsNotNone(health2.poisoned)
 
@@ -451,7 +483,7 @@ class R2SecurityAndRecoveryCuresTest(unittest.TestCase):
         self.assertEqual(3, reg3.bind_plugin_host(host3))
         loader3._active.pop("real.demo", None)
         unloaded = reg3.call({"plugin_id": "real.demo", "tool_name": "ok_read", "arguments": {}})
-        self.assertEqual("plugin_refused", unloaded["code"])
+        self.assertEqual("scope_refused", unloaded["code"])
         self.assertEqual("plugin_permission_revoked", unloaded["reason"])
 
     def test_p2_3_mcp_extensions_json_live_daemon_and_strict_validation(self) -> None:

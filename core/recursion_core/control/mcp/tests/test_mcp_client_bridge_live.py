@@ -180,13 +180,16 @@ class ExternalMcpClientBridgeLiveTest(unittest.TestCase):
             {"server_id": "unlisted-remote", "action": "list_tools"},
         )
         self.assertTrue(unlisted["isError"])
+        self.assertEqual("address_refused", unlisted["structuredContent"]["code"])
         self.assertEqual("server_not_allowlisted", unlisted["structuredContent"]["reason"])
+        self.assertTrue(unlisted["structuredContent"]["errors"][0]["recovery"])
 
         override = self.runtime.mcp_client.call(
             {"server_id": "x", "transport": "http", "url": "http://127.0.0.1:9999"}
         )
-        self.assertEqual("mcp_client_refused", override["code"])
+        self.assertEqual("address_refused", override["code"])
         self.assertEqual("unsafe_transport", override["reason"])
+        self.assertTrue(override["errors"][0]["recovery"])
 
         for bad in (
             AllowlistedMcpServer("bad-http", transport="http"),
@@ -316,7 +319,8 @@ class ExtensionPerformanceAndConcurrencyTest(unittest.TestCase):
             }
         )
         elapsed = time.monotonic() - t0
-        self.assertEqual("mcp_client_error", res["code"])
+        self.assertEqual("protocol_error", res["code"])
+        self.assertTrue(res["errors"][0]["recovery"])
         self.assertLess(elapsed, 6.0)
 
 

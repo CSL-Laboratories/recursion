@@ -76,7 +76,6 @@ SOCKET_METHODS = _ORCHESTRATION_METHODS | _EXTENSION_METHODS
 
 _PLUGIN_TRANSIENT_REFUSALS = frozenset({
     "request_invalid",
-    "plugin_refused",
     "scope_refused",
     "unavailable",
 })

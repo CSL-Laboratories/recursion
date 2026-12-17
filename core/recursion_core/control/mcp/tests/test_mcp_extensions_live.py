@@ -197,7 +197,9 @@ class CodeModeExtensionLiveTest(unittest.TestCase):
             },
         )
         self.assertTrue(timeout["isError"])
-        self.assertEqual("codemode_refused", timeout["structuredContent"]["code"])
+        self.assertEqual("scope_refused", timeout["structuredContent"]["code"])
+        self.assertEqual("codemode_refused", timeout["structuredContent"]["reason"])
+        self.assertTrue(timeout["structuredContent"]["errors"][0]["recovery"])
         self.assertIn(timeout["structuredContent"]["refused"], ("DEADLINE_EXCEEDED", "STEP_LIMIT"))
 
     def test_refuses_reserved_tier_s0_grants_and_disallowed_operations(self) -> None:
@@ -208,8 +210,10 @@ class CodeModeExtensionLiveTest(unittest.TestCase):
                 {"source": "result = 1", "grants": bad_grant},
             )
             self.assertTrue(refused["isError"], bad_grant)
-            self.assertEqual("codemode_refused", refused["structuredContent"]["code"])
+            self.assertEqual("scope_refused", refused["structuredContent"]["code"])
+            self.assertEqual("codemode_refused", refused["structuredContent"]["reason"])
             self.assertEqual("reserved_in_grant", refused["structuredContent"]["refused"])
+            self.assertTrue(refused["structuredContent"]["errors"][0]["recovery"])
 
         for bad_source in ("import os\nresult = 1", "result = open('/etc/passwd')", "result = eval('1+1')"):
             refused = self.dispatcher(
@@ -218,8 +222,10 @@ class CodeModeExtensionLiveTest(unittest.TestCase):
                 {"source": bad_source},
             )
             self.assertTrue(refused["isError"], bad_source)
-            self.assertEqual("codemode_refused", refused["structuredContent"]["code"])
+            self.assertEqual("scope_refused", refused["structuredContent"]["code"])
+            self.assertEqual("codemode_refused", refused["structuredContent"]["reason"])
             self.assertTrue(refused["structuredContent"]["refused"].startswith("LINT_"))
+            self.assertTrue(refused["structuredContent"]["errors"][0]["recovery"])
 
 
 class PluginToolSecurityLiveTest(unittest.TestCase):
@@ -515,8 +521,9 @@ class PluginToolSecurityLiveTest(unittest.TestCase):
             control_hooks.OWNER,
             lambda m, p=None: {"code": "ok"},
         )
-        self.assertEqual("plugin_refused", denied["code"])
+        self.assertEqual("scope_refused", denied["code"])
         self.assertEqual("tool_not_granted", denied["reason"])
+        self.assertTrue(denied["errors"][0]["recovery"])
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

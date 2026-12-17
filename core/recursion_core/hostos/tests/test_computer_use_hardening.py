@@ -198,6 +198,33 @@ class ComputerUseHardeningTests(unittest.TestCase):
         self.assertEqual("[REDACTED]", r_state["value"])
         self.assertNotIn("s3cr3t", json.dumps(r_state))
 
+        # List-of-dict metadata pairs and states dicts also protect the parent; benign pairs stay unredacted.
+        for sample, leaked in (
+            ({"role": "text", "attributes": [{"name": "secure", "value": "true"}], "value": "pw1"}, "pw1"),
+            ({"role": "text", "attributes": [{"name": "type", "value": "password"}], "value": "pw2"}, "pw2"),
+            ({"role": "text", "attributes": [{"key": "isSecure", "value": "1"}], "value": "pw3"}, "pw3"),
+            ({"role": "text", "states": [{"secure": True}], "value": "pw4"}, "pw4"),
+        ):
+            with self.subTest(leaked=leaked):
+                out = redact_accessibility_tree(sample)
+                self.assertTrue(out["redacted"])
+                self.assertEqual("[REDACTED]", out["value"])
+                self.assertNotIn(leaked, json.dumps(out))
+
+        benign = {"role": "text", "attributes": [{"name": "role", "value": "button"}], "value": "ok-text"}
+        r_benign = redact_accessibility_tree(benign)
+        self.assertNotIn("redacted", r_benign)
+        self.assertEqual("ok-text", r_benign["value"])
+
+        # Deeply nested metadata (depth > 8) fails closed and redacts parent value.
+        deep: dict = {"leaf": "x"}
+        for _ in range(10):
+            deep = {"nest": deep}
+        r_deep = redact_accessibility_tree({"role": "text", "attributes": deep, "value": "deep-secret"})
+        self.assertTrue(r_deep["redacted"])
+        self.assertEqual("[REDACTED]", r_deep["value"])
+        self.assertNotIn("deep-secret", json.dumps(r_deep))
+
         # Non-secret parent window with a secret child must NOT redact a normal sibling.
         win = {
             "id": "root", "role": "window",

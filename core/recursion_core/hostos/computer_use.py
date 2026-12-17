@@ -327,9 +327,33 @@ def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
     return bool(words & (_SECRET_STATE_WORDS if include_states else _SECRET_WORDS))
 
 
+_META_MAX_DEPTH = 8
+
+
+def _meta_list_is_secret(items: list[Any] | tuple[Any, ...], depth: int) -> bool:
+    if depth > _META_MAX_DEPTH:
+        return True
+    for item in items[:64]:
+        if type(item) is str and _str_is_secret_marker(item, include_states=True):
+            return True
+        if isinstance(item, Mapping) and _meta_mapping_is_secret(item, depth + 1):
+            return True
+        if isinstance(item, (list, tuple)) and _meta_list_is_secret(item, depth + 1):
+            return True
+    return False
+
+
 def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
-    if depth > 2:
-        return False
+    if depth > _META_MAX_DEPTH:
+        return True
+    pair_key = next((meta[k] for k in ("name", "key", "attr", "attribute") if type(meta.get(k)) is str), None)
+    if pair_key is not None and ("value" in meta or "val" in meta):
+        pair_val = meta["value"] if "value" in meta else meta["val"]
+        norm_pk = _norm_key(pair_key)
+        if norm_pk in _SECRET_FLAG_KEYS and _is_truthy_flag(pair_val):
+            return True
+        if norm_pk in _SECRET_ID_KEYS and type(pair_val) is str and _str_is_secret_marker(pair_val, include_states=True):
+            return True
     for key, val in meta.items():
         if type(key) is not str:
             continue
@@ -342,7 +366,7 @@ def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
             if _meta_mapping_is_secret(val, depth + 1):
                 return True
         elif isinstance(val, (list, tuple)) and norm_k not in _CHILD_CONTAINER_KEYS:
-            if any(type(item) is str and _str_is_secret_marker(item, include_states=True) for item in val[:64]):
+            if _meta_list_is_secret(val, depth + 1):
                 return True
     return False
 
@@ -360,7 +384,7 @@ def _is_secret_node(node: Mapping[str, Any]) -> bool:
             if _meta_mapping_is_secret(val, 1):
                 return True
         elif isinstance(val, (list, tuple)) and norm_k not in _CHILD_CONTAINER_KEYS:
-            if any(type(item) is str and _str_is_secret_marker(item, include_states=True) for item in val[:64]):
+            if _meta_list_is_secret(val, 1):
                 return True
     return False
 

@@ -610,23 +610,33 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         self.assertEqual(res_warnings, [], [str(w.message) for w in res_warnings])
 
     def test_posix_group_kill_and_escaping_pipe_drain_close_handles(self) -> None:
-        class FakePipe:
-            def __init__(self) -> None:
+        class BlockingPipe:
+            def __init__(self, first: bytes) -> None:
+                self._first = first
+                self._unblock = threading.Event()
                 self.closed = False
+
+            def read(self, _size: int = -1) -> bytes:
+                if self._first:
+                    data, self._first = self._first, b""
+                    return data
+                self._unblock.wait(timeout=5.0)
+                return b""
 
             def close(self) -> None:
                 self.closed = True
+                self._unblock.set()
 
         class FakeProc:
             def __init__(self, pid: int) -> None:
                 self.pid = pid
-                self.stdin = FakePipe()
-                self.stdout = FakePipe()
-                self.stderr = FakePipe()
+                self.stdin = BlockingPipe(b"")
+                self.stdout = BlockingPipe(b"partial-out")
+                self.stderr = BlockingPipe(b"partial-err")
                 self.returncode: int | None = None
                 self.terminated = 0
                 self.killed = 0
-                self.waited = 0
+                self.polled = 0
 
             def terminate(self) -> None:
                 self.terminated += 1
@@ -634,11 +644,8 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
             def kill(self) -> None:
                 self.killed += 1
 
-            def communicate(self, timeout=None):
-                raise subprocess.TimeoutExpired(["x"], timeout or 1, output=b"partial-out", stderr=b"partial-err")
-
-            def wait(self, timeout=None) -> int:
-                self.waited += 1
+            def poll(self) -> int | None:
+                self.polled += 1
                 self.returncode = -9
                 return -9
 
@@ -648,22 +655,90 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
             proc = FakeProc(4321)
             sigterm = getattr(ci_parallel.signal, "SIGTERM", 15)
             sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
-            with mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda p, s: signals.append((p, s)), create=True), \
+            with mock.patch.object(ci_parallel, "DRAIN_TIMEOUT_SECONDS", 0.05), \
+                    mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda p, s: signals.append((p, s)), create=True), \
                     mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
                     mock.patch.object(ci_parallel.time, "sleep"):
                 out_b, err_b = ci_parallel._kill_and_reap(proc)
             self.assertEqual(signals, [(4321, sigterm), (4321, sigkill)])
             self.assertEqual((out_b, err_b), (b"partial-out", b"partial-err"))
             self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
-            self.assertGreaterEqual(proc.waited, 1)
+            self.assertGreaterEqual(proc.polled, 1)
 
             # PermissionError on killpg falls back to direct proc.terminate / proc.kill.
             proc2 = FakeProc(4322)
             with mock.patch.object(ci_parallel.os, "killpg", side_effect=PermissionError("denied"), create=True), \
-                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
-                    mock.patch.object(ci_parallel.time, "sleep"):
-                ci_parallel._terminate_process_tree(proc2, grace=0.01)
+                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
+                ci_parallel._terminate_process_tree(proc2, grace=0.0)
             self.assertEqual((proc2.terminated, proc2.killed), (1, 1))
+
+    def test_abort_after_never_signals_reaped_process_or_races_reap(self) -> None:
+        class RaceProc:
+            def __init__(self, pid: int, rc: int | None = None) -> None:
+                self.pid = pid
+                self.returncode: int | None = rc
+
+            def poll(self) -> int | None:
+                self.returncode = 0
+                return 0
+
+            def terminate(self) -> None:
+                pass
+
+            def kill(self) -> None:
+                pass
+
+        sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
+        for platform_name in ("posix", "nt"):
+            with self.subTest(platform=platform_name), mock.patch.object(ci_parallel.os, "name", platform_name):
+                # 1) Already reaped (via wait_and_reap or reaped=True): abort_after must never signal.
+                tracker = ci_parallel.ProcTracker()
+                p_done = RaceProc(9001)
+                tracked = ci_parallel._TrackedProc(p_done)
+                self.assertTrue(tracker.register(1, tracked))
+                self.assertTrue(tracked.wait_and_reap(time.monotonic() + 1.0))
+                self.assertTrue(tracked.reaped)
+                calls: list[object] = []
+                with mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda *a: calls.append(a), create=True), \
+                        mock.patch.object(ci_parallel, "_taskkill_tree", side_effect=lambda pid: calls.append(pid) or True), \
+                        mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
+                    tracker.abort_after(-1)
+                self.assertEqual(calls, [])
+
+                # 2) Concurrent reap vs abort_after: every signal must observe unreaped state under lock.
+                violations: list[str] = []
+                for idx in range(30):
+                    t_race = ci_parallel.ProcTracker()
+                    rp = RaceProc(9100 + idx)
+                    tr = ci_parallel._TrackedProc(rp)
+                    t_race.register(1, tr)
+                    barrier = threading.Barrier(2, timeout=5.0)
+
+                    def check_unreaped(*_args, cur_tr=tr, cur_rp=rp):
+                        if cur_tr.reaped or cur_rp.returncode is not None:
+                            violations.append(f"signaled after reap pid={cur_rp.pid}")
+                        return True
+
+                    def do_reap() -> None:
+                        barrier.wait()
+                        tr.wait_and_reap(time.monotonic() + 1.0)
+
+                    def do_abort() -> None:
+                        barrier.wait()
+                        t_race.abort_after(-1)
+
+                    with mock.patch.object(ci_parallel, "TERM_GRACE_SECONDS", 0.005), \
+                            mock.patch.object(ci_parallel.os, "killpg", side_effect=check_unreaped, create=True), \
+                            mock.patch.object(ci_parallel, "_taskkill_tree", side_effect=check_unreaped), \
+                            mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True):
+                        th1 = threading.Thread(target=do_reap)
+                        th2 = threading.Thread(target=do_abort)
+                        th1.start()
+                        th2.start()
+                        th1.join(timeout=5.0)
+                        th2.join(timeout=5.0)
+                    self.assertTrue(tr.is_reaped())
+                self.assertEqual(violations, [])
 
 
 if __name__ == "__main__":

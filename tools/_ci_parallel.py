@@ -189,8 +189,66 @@ def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
         if stream is not None:
             try:
                 stream.close()
-            except OSError:
+            except (OSError, ValueError, RuntimeError):
                 pass
+
+
+def _read_pipe(stream: Any, chunks: list[bytes], done: threading.Event) -> None:
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except (OSError, ValueError, RuntimeError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except (OSError, ValueError, RuntimeError):
+            pass
+        done.set()
+
+
+class _PipeDrain:
+    """Drains proc stdout/stderr in daemon threads without calling proc.communicate()."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._proc = proc
+        self._out: list[bytes] = []
+        self._err: list[bytes] = []
+        self._out_done = threading.Event()
+        self._err_done = threading.Event()
+        self._threads: list[threading.Thread] = []
+        for stream, bucket, done in (
+            (proc.stdout, self._out, self._out_done),
+            (proc.stderr, self._err, self._err_done),
+        ):
+            if stream is None:
+                done.set()
+                continue
+            thread = threading.Thread(
+                target=_read_pipe, args=(stream, bucket, done), name="ci-gate-pipe", daemon=True
+            )
+            thread.start()
+            self._threads.append(thread)
+
+    def wait(self, deadline: float) -> bool:
+        for done in (self._out_done, self._err_done):
+            if not done.wait(timeout=max(0.0, deadline - time.monotonic())):
+                return False
+        for thread in self._threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+        return all(not thread.is_alive() for thread in self._threads)
+
+    def finish(self, timeout: float = DRAIN_TIMEOUT_SECONDS) -> tuple[bytes, bytes]:
+        if not self.wait(time.monotonic() + timeout):
+            _close_pipes(self._proc)
+            for thread in self._threads:
+                thread.join(timeout=0.1)
+        else:
+            _close_pipes(self._proc)
+        return b"".join(self._out), b"".join(self._err)
 
 
 def _signal_posix_group(proc: subprocess.Popen[bytes], sig: int) -> None:
@@ -220,47 +278,83 @@ def _taskkill_tree(pid: int) -> bool:
         return False
 
 
+class _TrackedProc:
+    """Per-process lock pinning PID/PGID against recycling until reaping completes."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self.proc = proc
+        self.lock = threading.Lock()
+        self.reaped = proc.returncode is not None
+        self.reaped_event = threading.Event()
+        if self.reaped:
+            self.reaped_event.set()
+
+    def is_reaped(self) -> bool:
+        with self.lock:
+            return self.reaped
+
+    def signal_term_locked(self) -> bool:
+        """Signal tree under self.lock if unreaped; returns True if POSIX grace is needed."""
+        with self.lock:
+            if self.reaped or self.proc.returncode is not None:
+                self.reaped = True
+                self.reaped_event.set()
+                return False
+            if os.name == "nt":
+                if not _taskkill_tree(self.proc.pid):
+                    try:
+                        self.proc.kill()
+                    except OSError:
+                        pass
+                return False
+            _signal_posix_group(self.proc, signal.SIGTERM)
+            return True
+
+    def signal_kill_locked(self) -> None:
+        """Send POSIX SIGKILL to the process group under self.lock if still unreaped."""
+        with self.lock:
+            if self.reaped or self.proc.returncode is not None:
+                self.reaped = True
+                self.reaped_event.set()
+                return
+            _signal_posix_group(self.proc, signal.SIGKILL)
+
+    def kill_tree(self, *, grace: float = TERM_GRACE_SECONDS) -> None:
+        if self.signal_term_locked():
+            if grace > 0:
+                self.reaped_event.wait(timeout=grace)
+            self.signal_kill_locked()
+
+    def wait_and_reap(self, deadline: float) -> bool:
+        """Poll and reap proc strictly under self.lock so signaling never races PID reuse."""
+        while True:
+            with self.lock:
+                if self.reaped or self.proc.returncode is not None:
+                    self.reaped = True
+                    self.reaped_event.set()
+                    return True
+                if self.proc.poll() is not None:
+                    self.reaped = True
+                    self.reaped_event.set()
+                    return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.02, remaining))
+
+
 def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
     """Terminate proc and all descendants (process group on POSIX, taskkill /T on Windows)."""
-    if os.name == "nt":
-        if not _taskkill_tree(proc.pid):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-        return
-    _signal_posix_group(proc, signal.SIGTERM)
-    if grace > 0:
-        time.sleep(grace)
-    _signal_posix_group(proc, signal.SIGKILL)
+    _TrackedProc(proc).kill_tree(grace=grace)
 
 
 def _kill_and_reap(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
-    """Kill the entire process tree, drain output with a strict bound, close pipes, and reap."""
-    _terminate_process_tree(proc)
-    out_bytes = b""
-    err_bytes = b""
-    try:
-        out_raw, err_raw = proc.communicate(timeout=DRAIN_TIMEOUT_SECONDS)
-        out_bytes = out_raw or b""
-        err_bytes = err_raw or b""
-    except subprocess.TimeoutExpired as exc:
-        out_bytes = exc.stdout if isinstance(exc.stdout, bytes) else b""
-        err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else b""
-        _close_pipes(proc)
-        try:
-            proc.wait(timeout=DRAIN_TIMEOUT_SECONDS)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    except OSError:
-        pass
-    finally:
-        _close_pipes(proc)
-        if proc.returncode is None:
-            try:
-                proc.wait(timeout=DRAIN_TIMEOUT_SECONDS)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+    """Kill the entire process tree, drain pipes with a strict bound, close handles, and reap."""
+    tracked = _TrackedProc(proc)
+    drain = _PipeDrain(proc)
+    tracked.kill_tree()
+    out_bytes, err_bytes = drain.finish(DRAIN_TIMEOUT_SECONDS)
+    tracked.wait_and_reap(time.monotonic() + DRAIN_TIMEOUT_SECONDS)
     return out_bytes, err_bytes
 
 
@@ -269,22 +363,18 @@ class ProcTracker:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._procs: dict[int, subprocess.Popen[bytes]] = {}
+        self._procs: dict[int, _TrackedProc] = {}
         self._cutoff: int | None = None
 
     def should_skip(self, index: int) -> bool:
         with self._lock:
             return self._cutoff is not None and index > self._cutoff
 
-    def is_registered(self, index: int, proc: subprocess.Popen[bytes]) -> bool:
-        with self._lock:
-            return self._procs.get(index) is proc and proc.returncode is None
-
-    def register(self, index: int, proc: subprocess.Popen[bytes]) -> bool:
+    def register(self, index: int, tracked: _TrackedProc) -> bool:
         with self._lock:
             if self._cutoff is not None and index > self._cutoff:
                 return False
-            self._procs[index] = proc
+            self._procs[index] = tracked
             return True
 
     def unregister(self, index: int) -> None:
@@ -296,23 +386,20 @@ class ProcTracker:
         with self._lock:
             if self._cutoff is None or cutoff < self._cutoff:
                 self._cutoff = cutoff
-            victims = [(idx, proc) for idx, proc in self._procs.items() if idx > self._cutoff]
+            victims = [tracked for idx, tracked in self._procs.items() if idx > self._cutoff]
         if not victims:
             return
-        if os.name == "nt":
-            for _idx, proc in victims:
-                _terminate_process_tree(proc)
+        pending = [tracked for tracked in victims if tracked.signal_term_locked()]
+        if not pending:
             return
-        for _idx, proc in victims:
-            _signal_posix_group(proc, signal.SIGTERM)
         deadline = time.monotonic() + TERM_GRACE_SECONDS
         while time.monotonic() < deadline:
-            if not any(self.is_registered(idx, proc) for idx, proc in victims):
+            pending = [tracked for tracked in pending if not tracked.is_reaped()]
+            if not pending:
                 return
-            time.sleep(0.02)
-        for idx, proc in victims:
-            if self.is_registered(idx, proc):
-                _signal_posix_group(proc, signal.SIGKILL)
+            time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+        for tracked in pending:
+            tracked.signal_kill_locked()
 
 
 def execute_test_subprocess(
@@ -358,17 +445,25 @@ def execute_test_subprocess(
             stderr=subprocess.PIPE,
             **_spawn_kwargs(),
         )
+        tracked = _TrackedProc(proc)
+        drain: _PipeDrain | None = None
         registered = False
         try:
             if tracker is not None:
-                if not tracker.register(step_index, proc):
-                    _kill_and_reap(proc)
+                if not tracker.register(step_index, tracked):
+                    tracked.kill_tree()
+                    _close_pipes(proc)
+                    tracked.wait_and_reap(time.monotonic() + DRAIN_TIMEOUT_SECONDS)
                     return StepOutcome(step, header)
                 registered = True
-            try:
-                out_bytes, err_bytes = proc.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                out_bytes, err_bytes = _kill_and_reap(proc)
+            drain = _PipeDrain(proc)
+            deadline = time.monotonic() + timeout
+            pipes_done = drain.wait(deadline)
+            reaped = pipes_done and tracked.wait_and_reap(deadline)
+            if not reaped:
+                tracked.kill_tree()
+                out_bytes, err_bytes = drain.finish(DRAIN_TIMEOUT_SECONDS)
+                tracked.wait_and_reap(time.monotonic() + DRAIN_TIMEOUT_SECONDS)
                 return StepOutcome(
                     step,
                     header,
@@ -376,11 +471,16 @@ def execute_test_subprocess(
                     stderr=_decode_output(err_bytes),
                     error=timeout_error(display, timeout),
                 )
+            out_bytes, err_bytes = drain.finish(DRAIN_TIMEOUT_SECONDS)
         finally:
-            if proc.returncode is None:
-                _kill_and_reap(proc)
+            if not tracked.is_reaped():
+                tracked.kill_tree()
+            if drain is not None:
+                drain.finish(DRAIN_TIMEOUT_SECONDS)
             else:
                 _close_pipes(proc)
+            if not tracked.is_reaped():
+                tracked.wait_and_reap(time.monotonic() + DRAIN_TIMEOUT_SECONDS)
             if registered and tracker is not None:
                 tracker.unregister(step_index)
         stdout = _decode_output(out_bytes)

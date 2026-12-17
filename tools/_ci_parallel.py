@@ -35,6 +35,15 @@ SERIAL_TESTS: frozenset[str] = frozenset(
         "tools/test_host_measure.py",
         "core/recursion_core/daemon/tests/test_gui_early_answer_whole.py",
         "core/recursion_core/approvals/tests/test_soundgate_barrier.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_0.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_1.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_2.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_3.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_4.py",
+        "core/recursion_core/child_env/tests/test_simulated_windows_share_5.py",
+        "core/recursion_core/control/mcp/client/tests/test_590c7_flood_guard_and_late_progress.py",
+        "core/recursion_core/control/mcp/client/tests/test_answer_and_listing_bounds.py",
+        "core/recursion_core/control/mcp/client/tests/test_text_outbox_and_numbers.py",
     }
 )
 
@@ -184,6 +193,13 @@ def _spawn_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+def _step_scratch_base() -> str | None:
+    """Use /tmp on macOS so per-step TMPDIR stays short enough for 104-byte AF_UNIX paths."""
+    if sys.platform == "darwin" and Path("/tmp").is_dir():
+        return "/tmp"
+    return None
+
+
 def _read_file_bytes(path: Path) -> bytes:
     try:
         return path.read_bytes()
@@ -236,8 +252,8 @@ class _TrackedProc:
         with self.lock:
             return self.reaped
 
-    def signal_term_locked(self) -> bool:
-        """Signal tree under self.lock if unreaped; returns True if POSIX SIGKILL escalation owns abort."""
+    def begin_posix_abort_locked(self) -> bool:
+        """Acquire POSIX abort ownership (or immediately taskkill on Windows) under self.lock."""
         with self.lock:
             if self.reaped or self.proc.returncode is not None:
                 self.reaped = True
@@ -258,8 +274,13 @@ class _TrackedProc:
                 return False
             self.abort_in_progress = True
             self.abort_done_event.clear()
-            _signal_posix_group(self.proc, signal.SIGTERM)
             return True
+
+    def send_posix_term_locked(self) -> None:
+        """Send POSIX SIGTERM under self.lock while abort_in_progress pins the PGID."""
+        with self.lock:
+            if not self.reaped and self.proc.returncode is None:
+                _signal_posix_group(self.proc, signal.SIGTERM)
 
     def finish_posix_abort_locked(self) -> None:
         """Send POSIX SIGKILL under self.lock while PGID stays pinned, then release reap barrier."""
@@ -272,13 +293,17 @@ class _TrackedProc:
                 self.abort_done_event.set()
 
     def kill_tree(self, *, grace: float = TERM_GRACE_SECONDS) -> None:
-        if self.signal_term_locked():
-            try:
+        acquired = False
+        try:
+            acquired = self.begin_posix_abort_locked()
+            if acquired:
+                self.send_posix_term_locked()
                 if grace > 0:
                     time.sleep(grace)
-            finally:
+        finally:
+            if acquired:
                 self.finish_posix_abort_locked()
-        else:
+        if not acquired:
             self.abort_done_event.wait(timeout=TERM_GRACE_SECONDS + 1.0)
 
     def wait_and_reap(self, deadline: float) -> bool:
@@ -343,11 +368,13 @@ class ProcTracker:
             victims = [tracked for idx, tracked in self._procs.items() if idx > self._cutoff]
         if not victims:
             return
-        pending = [tracked for tracked in victims if tracked.signal_term_locked()]
-        if not pending:
-            return
+        pending: list[_TrackedProc] = []
         try:
-            if TERM_GRACE_SECONDS > 0:
+            for tracked in victims:
+                if tracked.begin_posix_abort_locked():
+                    pending.append(tracked)
+                    tracked.send_posix_term_locked()
+            if pending and TERM_GRACE_SECONDS > 0:
                 time.sleep(TERM_GRACE_SECONDS)
         finally:
             for tracked in pending:
@@ -375,7 +402,9 @@ def execute_test_subprocess(
     )
     if tracker is not None and tracker.should_skip(step_index):
         return StepOutcome(step, header)
-    with tempfile.TemporaryDirectory(prefix="g-", ignore_cleanup_errors=True) as scratch:
+    with tempfile.TemporaryDirectory(
+        prefix="g-", dir=_step_scratch_base(), ignore_cleanup_errors=True
+    ) as scratch:
         scratch_path = Path(scratch)
         child_tmp = scratch_path / "t"
         child_tmp.mkdir(mode=0o700)

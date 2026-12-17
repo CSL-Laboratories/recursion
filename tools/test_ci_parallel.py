@@ -158,9 +158,7 @@ class DeterministicParallelEngineTests(unittest.TestCase):
             return ci_parallel.StepOutcome(step, f"RUN {step.key}")
 
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            ci_parallel.run_steps(
-                steps, jobs=4, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker
-            )
+            ci_parallel.run_steps(steps, jobs=4, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker)
             with self.assertRaises(SystemExit) as raised:
                 gate.finish()
         self.assertIn("CI_GATE_FAIL: 2 red step(s)", str(raised.exception))
@@ -192,11 +190,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
             queued_ran.append(step.key)
             return ci_parallel.StepOutcome(step, f"RUN {step.key}")
 
-        with contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit) as raised:
-                ci_parallel.run_steps(
-                    steps, jobs=3, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker
-                )
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as raised:
+            ci_parallel.run_steps(steps, jobs=3, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker)
         self.assertEqual(str(raised.exception), "gate failed: fast_red (exit 2)")
         self.assertEqual(out.getvalue().splitlines(), ["RUN slow_ok", "slow-finished", "RUN fast_red"])
         self.assertEqual(queued_ran, [])
@@ -209,46 +204,33 @@ class DeterministicParallelEngineTests(unittest.TestCase):
         def worker(step: ci_parallel.StepSpec, _tracker, _idx: int) -> ci_parallel.StepOutcome:
             return ci_parallel.StepOutcome(step, f"RUN {step.key}", error=SystemExit(f"gate failed: {step.key} (exit 1)"))
 
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            with self.assertRaises(SystemExit) as raised:
-                ci_parallel.run_steps(
-                    steps, jobs=3, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker
-                )
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            ci_parallel.run_steps(steps, jobs=3, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=worker)
         self.assertIn("CI_GATE_FAIL: 2 red step(s)", str(raised.exception))
         red_lines = [line for line in out.getvalue().splitlines() if line.startswith("CI_GATE_RED")]
         self.assertIn("CI_GATE_MAX_RED=2", red_lines[0])
-        self.assertEqual(
-            red_lines[1:],
-            [
-                "CI_GATE_RED count=2 (red steps in run order)",
-                "CI_GATE_RED 1/2 gate failed: bad_0 (exit 1)",
-                "CI_GATE_RED 2/2 gate failed: bad_1 (exit 1)",
-            ],
-        )
+        self.assertEqual(red_lines[1:], [
+            "CI_GATE_RED count=2 (red steps in run order)",
+            "CI_GATE_RED 1/2 gate failed: bad_0 (exit 1)",
+            "CI_GATE_RED 2/2 gate failed: bad_1 (exit 1)",
+        ])
 
     def test_jobs_one_uses_exact_sequential_fallback(self) -> None:
         steps = self._steps(("a", False), ("b", True), ("c", False))
         seen: list[str] = []
         gate = ci_gate.GateRun(keep_going=True, max_red=20)
         ci_parallel.run_steps(
-            steps,
-            jobs=1,
-            gate=gate,
-            counts_out={},
+            steps, jobs=1, gate=gate, counts_out={},
             run_serial=lambda step: seen.append(step.key),
             run_parallel=lambda *_a: self.fail("parallel worker must not run when jobs=1"),
         )
         self.assertEqual(seen, ["a", "b", "c"])
 
     def test_serial_tagged_steps_act_as_strict_barriers(self) -> None:
-        steps = self._steps(
-            ("p0", False), ("p1", False), ("s_mid", True), ("p2", False), ("p3", False), ("s_end", True)
-        )
-        b1 = threading.Barrier(2, timeout=5.0)
-        b2 = threading.Barrier(2, timeout=5.0)
+        steps = self._steps(("p0", False), ("p1", False), ("s_mid", True), ("p2", False), ("p3", False), ("s_end", True))
+        b1, b2 = threading.Barrier(2, timeout=5.0), threading.Barrier(2, timeout=5.0)
         events: list[str] = []
-        active = 0
-        lock = threading.Lock()
+        active, lock = 0, threading.Lock()
         gate = ci_gate.GateRun(keep_going=True, max_red=20)
 
         def run_parallel(step: ci_parallel.StepSpec, _tracker, _idx: int) -> ci_parallel.StepOutcome:
@@ -270,16 +252,14 @@ class DeterministicParallelEngineTests(unittest.TestCase):
                 events.append(f"serial:{step.key}")
 
         with contextlib.redirect_stdout(io.StringIO()):
-            ci_parallel.run_steps(
-                steps, jobs=4, gate=gate, counts_out={}, run_serial=run_serial, run_parallel=run_parallel
-            )
-        mid = events.index("serial:s_mid")
-        end = events.index("serial:s_end")
+            ci_parallel.run_steps(steps, jobs=4, gate=gate, counts_out={}, run_serial=run_serial, run_parallel=run_parallel)
+        mid, end = events.index("serial:s_mid"), events.index("serial:s_end")
         self.assertEqual(set(events[:mid]), {"done:p0", "done:p1"})
         self.assertEqual(set(events[mid + 1 : end]), {"done:p2", "done:p3"})
         self.assertEqual(end, len(events) - 1)
 
     def test_build_steps_tags_programs_and_serial_tests(self) -> None:
+        self.assertTrue(ci_parallel.SERIAL_TESTS <= set(ci_gate.assert_tests_accounted()))
         contract = [
             ("schemas/control-plane/v3/planning/materialize.py", "--check"),
             ("scripts/tests/v3/planning/schema.test.py",),
@@ -288,13 +268,11 @@ class DeterministicParallelEngineTests(unittest.TestCase):
             ("core/recursion_core/tui/tests/test_stop_load.py",),
             ("core/recursion_core/daemon/tests/test_gui_early_answer_whole.py",),
             ("core/recursion_core/approvals/tests/test_soundgate_barrier.py",),
+            ("core/recursion_core/child_env/tests/test_simulated_windows_share_0.py",),
+            ("core/recursion_core/control/mcp/client/tests/test_590c7_flood_guard_and_late_progress.py",),
             ("tools/test_example.py",),
         ]
-        built = ci_parallel.build_steps(
-            contract,
-            extra,
-            strict_files={"core/recursion_core/tui/tests/test_stop_load.py"},
-        )
+        built = ci_parallel.build_steps(contract, extra, strict_files={"core/recursion_core/tui/tests/test_stop_load.py"})
         self.assertEqual(
             [(s.key, s.kind, s.count, s.serial) for s in built],
             [
@@ -303,6 +281,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
                 ("core/recursion_core/tui/tests/test_stop_load.py", "test", True, True),
                 ("core/recursion_core/daemon/tests/test_gui_early_answer_whole.py", "test", False, True),
                 ("core/recursion_core/approvals/tests/test_soundgate_barrier.py", "test", False, True),
+                ("core/recursion_core/child_env/tests/test_simulated_windows_share_0.py", "test", False, True),
+                ("core/recursion_core/control/mcp/client/tests/test_590c7_flood_guard_and_late_progress.py", "test", False, True),
                 ("tools/test_example.py", "test", False, False),
             ],
         )
@@ -773,6 +753,38 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
                 self.assertFalse(self._pid_alive(55))
             with mock.patch.object(Path, "read_text", return_value="Name:\tpython\nState:\tS (sleeping)\nPid:\t55\n"):
                 self.assertTrue(self._pid_alive(55))
+
+    def test_darwin_scratch_base_uses_short_tmp_path(self) -> None:
+        with mock.patch.object(ci_parallel.sys, "platform", "darwin"), mock.patch.object(Path, "is_dir", return_value=True):
+            self.assertEqual(ci_parallel._step_scratch_base(), "/tmp")
+        with mock.patch.object(ci_parallel.sys, "platform", "linux"):
+            self.assertIsNone(ci_parallel._step_scratch_base())
+
+    def test_keyboard_interrupt_mid_sigterm_releases_abort_barrier(self) -> None:
+        sigterm = getattr(ci_parallel.signal, "SIGTERM", 15)
+        sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
+        seen: list[int] = []
+
+        class InterruptProc:
+            pid = 8888
+            returncode: int | None = None
+
+        def interrupted_signal(_proc, sig: int) -> None:
+            seen.append(sig)
+            if sig == sigterm:
+                raise KeyboardInterrupt("mid-sigterm")
+
+        tracker = ci_parallel.ProcTracker()
+        tracked = ci_parallel._TrackedProc(InterruptProc())
+        tracker.register(1, tracked)
+        with mock.patch.object(ci_parallel.os, "name", "posix"), \
+                mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
+                mock.patch.object(ci_parallel, "_signal_posix_group", side_effect=interrupted_signal):
+            with self.assertRaises(KeyboardInterrupt):
+                tracker.abort_after(-1)
+        self.assertEqual(seen, [sigterm, sigkill])
+        self.assertFalse(tracked.abort_in_progress)
+        self.assertTrue(tracked.abort_done_event.is_set())
 
 
 if __name__ == "__main__":

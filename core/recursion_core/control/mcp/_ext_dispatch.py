@@ -663,11 +663,11 @@ class ExtensionRuntime:
         if method == "ext.host.persistence":
             return dispatch_host_persistence(payload)
         if method == "ext.tools.list":
+            host_tools = ["recursion_ext_computer_use", "recursion_ext_host_persistence"] if self.host_tools_enabled else []
             return {
                 "code": "ok", "plugin_tools": self.plugins.export_descriptor_dicts(),
                 "external_servers": self.mcp_client.list_servers(), "host_persistence": describe_host(),
-                "computer_use": self.computer_use.status(),
-                "host_tools": ["recursion_ext_computer_use", "recursion_ext_host_persistence"],
+                "computer_use": self.computer_use.status(), "host_tools": host_tools,
             }
         return {"code": "method_unknown", "method": str(method)}
 

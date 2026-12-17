@@ -25,7 +25,7 @@ from recursion_core.daemon_install import launchd as daemon_launchd
 from recursion_core.daemon_install import unit as daemon_unit
 from recursion_core.daemon_install.errors import InstallRefused
 from recursion_core.daemon_install.install import plan_commands as plan_commands_linux
-from recursion_core.win32 import UserLock, Win32Refused, open_state_dir
+from recursion_core.win32 import UserLock, Win32Refused
 from recursion_core.win32.lock import LOCK_NAME as WIN32_LOCK_NAME
 from recursion_core.win32.paths import (
     STATE_NAME as WIN32_STATE_NAME, backend as win32_backend, check_owned as win32_check_owned,
@@ -115,8 +115,7 @@ class InstanceLock:
         if releaser is not None:
             releaser()
 
-    def __enter__(self) -> InstanceLock:
-        return self
+    def __enter__(self) -> InstanceLock: return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
         self.release()
@@ -125,7 +124,6 @@ class InstanceLock:
 
 def normalize_platform(platform: str | None = None) -> str:
     """Normalize a platform identifier to ``linux``, ``darwin``, or ``win32``."""
-
     raw = sys.platform if platform is None else platform
     if type(raw) is not str or not raw.strip():
         raise PersistenceRefused("request_invalid", "platform_invalid", "platform must be a non-empty string")
@@ -165,14 +163,9 @@ def _map_win32_refusal(exc: Win32Refused) -> PersistenceRefused:
 class _LocalAppDataProxy:
     """Delegates Win32 API calls to ``inner`` while pinning ``local_appdata()``."""
 
-    def __init__(self, inner: object, local_appdata: str) -> None:
-        self._inner, self._local_appdata = inner, local_appdata
-
-    def local_appdata(self) -> str:
-        return self._local_appdata
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._inner, name)
+    def __init__(self, inner: object, local_appdata: str) -> None: self._inner, self._local_appdata = inner, local_appdata
+    def local_appdata(self) -> str: return self._local_appdata
+    def __getattr__(self, name: str) -> Any: return getattr(self._inner, name)
 
 
 class HostPersistence:
@@ -184,7 +177,6 @@ class HostPersistence:
 
     def describe_host(self) -> dict[str, Any]:
         """Return a JSON-safe capability descriptor without spawning subprocesses or mutating disk."""
-
         return {
             "platform": self.platform, "supervisor": self.supervisor, "lock_backend": self.lock_backend,
             "acl_backend": self.acl_backend, "runtime_dir_strategy": self.runtime_dir_strategy,
@@ -192,20 +184,17 @@ class HostPersistence:
             "native_host": normalize_platform(sys.platform) == self.platform,
         }
 
-    def plan_service(self, action: str = "install", **kwargs: Any) -> ServicePlan:
-        raise NotImplementedError
-
-    def verify_state_root(self, path: str | None = None, **kwargs: Any) -> StateRootCheck:
-        raise NotImplementedError
-
-    def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock:
-        raise NotImplementedError
+    def plan_service(self, action: str = "install", **kwargs: Any) -> ServicePlan: raise NotImplementedError
+    def verify_state_root(self, path: str | None = None, **kwargs: Any) -> StateRootCheck: raise NotImplementedError
+    def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock: raise NotImplementedError
 
 
 class _PosixPersistence(HostPersistence):
-    """Shared POSIX 0700 state root verification and flock instance locking."""
+    """Shared POSIX 0700 state root verification and dir_fd + flock instance locking."""
 
-    def verify_state_root(self, path: str | None = None, *, create: bool = False, repair: bool = False) -> StateRootCheck:
+    def _open_verified_dir_fd(
+        self, path: str | None, *, create: bool = False, repair: bool = False,
+    ) -> tuple[int, StateRootCheck]:
         clean = _validate_posix_path(path)
         if not (hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")):
             raise PersistenceRefused("unavailable", "posix_platform_required", "POSIX directory checks require geteuid/O_DIRECTORY/O_NOFOLLOW")
@@ -248,25 +237,35 @@ class _PosixPersistence(HostPersistence):
                 if stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != uid:
                     raise PersistenceRefused("scope_refused", "state_dir_mode", f"{clean} could not be secured to 0o700")
                 repaired = True
-            return StateRootCheck(self.platform, clean, self.acl_backend, True, repaired, str(uid))
-        finally:
+            return fd, StateRootCheck(self.platform, clean, self.acl_backend, True, repaired, str(uid))
+        except BaseException:
             os.close(fd)
+            raise
+
+    def verify_state_root(self, path: str | None = None, *, create: bool = False, repair: bool = False) -> StateRootCheck:
+        dir_fd, checked = self._open_verified_dir_fd(path, create=create, repair=repair)
+        os.close(dir_fd)
+        return checked
 
     def acquire_instance_lock(
         self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME, create: bool = True,
     ) -> InstanceLock:
-        name, checked = _validate_lock_name(lock_name), self.verify_state_root(state_dir, create=create, repair=False)
+        name = _validate_lock_name(lock_name)
         try:
             import fcntl
         except ImportError:
             raise PersistenceRefused("unavailable", "flock_unavailable", "fcntl.flock is unavailable on this host") from None
+        dir_fd, checked = self._open_verified_dir_fd(state_dir, create=create, repair=False)
         lock_path = os.path.join(checked.path, name)
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         try:
-            fd = os.open(lock_path, flags, 0o600)
-        except OSError as exc:
-            reason = "symlink_refused" if exc.errno == errno.ELOOP else "lock_open_failed"
-            raise PersistenceRefused("scope_refused", reason, f"{type(exc).__name__}: {exc}") from None
+            try:
+                fd = os.open(name, flags, 0o600, dir_fd=dir_fd)
+            except OSError as exc:
+                reason = "symlink_refused" if exc.errno == errno.ELOOP else "lock_open_failed"
+                raise PersistenceRefused("scope_refused", reason, f"{type(exc).__name__}: {exc}") from None
+        finally:
+            os.close(dir_fd)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
@@ -416,32 +415,21 @@ class Win32Persistence(HostPersistence):
             sddl = protected_sddl(sid) if sid is not None else ""
         except Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
-        return ServicePlan(
-            self.platform, self.supervisor, action, WIN32_LOCK_NAME, (), "win32_state_dacl",
-            sddl, state_dir, _win32_join(state_dir, WIN32_LOCK_NAME), self.cli_gate_status,
-        )
+        return ServicePlan(self.platform, self.supervisor, action, WIN32_LOCK_NAME, (), "win32_state_dacl",
+                           sddl, state_dir, _win32_join(state_dir, WIN32_LOCK_NAME), self.cli_gate_status)
 
     def verify_state_root(
-        self, path: str | None = None, *, create: bool = False, repair: bool = True, api: object | None = None,
+        self, path: str | None = None, *, create: bool = False, repair: bool = False, api: object | None = None,
     ) -> StateRootCheck:
         real, expected_state = self._bind_api(path, api)
         try:
-            if create:
-                state, handle = open_state_dir(real)
-                try:
-                    sid = real.current_user_sid()  # type: ignore[attr-defined]
-                finally:
-                    real.release_handle(handle)  # type: ignore[attr-defined]
-                if expected_state is not None and state.casefold() != expected_state.casefold():
-                    raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
-                return StateRootCheck(self.platform, state, self.acl_backend, True, bool(repair), sid)
-            return self._verify_existing_readonly(real, expected_state=expected_state, repair=repair)
+            return self._verify_state_dir(real, expected_state=expected_state, create=bool(create), repair=bool(repair))
         except Win32Refused as exc:
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
 
-    def _verify_existing_readonly(self, real: Any, *, expected_state: str | None, repair: bool) -> StateRootCheck:
+    def _verify_state_dir(self, real: Any, *, expected_state: str | None, create: bool, repair: bool) -> StateRootCheck:
         sid, raw_root = real.current_user_sid(), real.local_appdata()
         sddl = protected_sddl(sid)
         if type(raw_root) is not str or not raw_root:
@@ -452,15 +440,28 @@ class Win32Persistence(HostPersistence):
         root, names = win32_split_root(state)
         handle = real.open_root(root)
         try:
-            for idx, name in enumerate(names):
-                self._require_dir_probe(real.describe(handle))
+            self._require_dir_probe(real.describe(handle))
+            for name in names[:-1]:
                 child = real.open_dir(handle, name)
                 real.release_handle(handle)
                 handle = child
                 if handle is None:
-                    if idx < len(names) - 1:
-                        raise Win32Refused("localappdata_missing")
-                    raise PersistenceRefused("unavailable", "state_dir_missing", f"{state} does not exist")
+                    raise Win32Refused("localappdata_missing")
+                self._require_dir_probe(real.describe(handle))
+            parent, handle = handle, None
+            try:
+                handle = real.open_dir(parent, names[-1])
+                if handle is None:
+                    if not create:
+                        raise PersistenceRefused("unavailable", "state_dir_missing", f"{state} does not exist")
+                    try:
+                        handle = real.create_dir(parent, names[-1], sddl)
+                    except FileExistsError:
+                        handle = real.open_dir(parent, names[-1])
+                    if handle is None:
+                        raise Win32Refused("path_refused")
+            finally:
+                real.release_handle(parent)
             seen = real.describe(handle)
             self._require_dir_probe(seen)
             if (seen.owner or "").upper() != sid.upper():

@@ -195,14 +195,12 @@ _HOST_PERSISTENCE_SCHEMA: dict[str, Any] = {
         "action": {"type": "string", "minLength": 1, "maxLength": 32},
         "platform": {"type": "string", "minLength": 1, "maxLength": 32},
         "service_action": {"type": "string", "minLength": 1, "maxLength": 16},
-        "path": {"type": "string", "minLength": 1, "maxLength": 4096},
         "state_home": {"type": "string", "minLength": 1, "maxLength": 4096},
         "log_dir": {"type": "string", "minLength": 1, "maxLength": 4096},
         "local_appdata": {"type": "string", "minLength": 1, "maxLength": 4096},
         "user_sid": {"type": "string", "minLength": 1, "maxLength": 128},
         "label": {"type": "string", "minLength": 1, "maxLength": 128},
         "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-        "create": {"type": "string", "minLength": 1, "maxLength": 8},
     },
     "additionalProperties": False,
 }
@@ -229,10 +227,10 @@ HOST_EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "recursion_ext_host_persistence",
         "method": "ext.host.persistence",
-        "title": "Inspect or plan cross-OS host persistence",
+        "title": "Describe or plan cross-OS host persistence",
         "description": (
-            "Describe host persistence capabilities, render non-executing systemd/launchd/win32 "
-            "service plans, or verify owner-only state directory security."
+            "Read-only host persistence capability descriptor ('describe') and pure in-memory "
+            "non-executing systemd/launchd/win32 service plan renderer ('plan_service')."
         ),
         "inputSchema": _HOST_PERSISTENCE_SCHEMA,
         "annotations": mcp_tools.READ,

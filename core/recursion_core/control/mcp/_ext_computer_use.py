@@ -4,9 +4,9 @@
   ``CoreHealth``, ``ConnectionBreaker``, explicit ``allow_observe`` opt-in for read-only
   observation, and cryptographically bound ``ApprovalGate`` approval for every mutating
   desktop input action. Never raises out of ``call(params)``.
-* ``dispatch_host_persistence``: daemon-side MCP dispatcher for ``ext.host.persistence``
-  exposing cross-OS capability descriptors, non-executing service plans, and owner-only
-  state root checks.
+* ``dispatch_host_persistence``: strictly read-only daemon-side MCP dispatcher for
+  ``ext.host.persistence`` exposing cross-OS capability descriptors (``describe``) and
+  pure in-memory non-executing service plans (``plan_service``) with zero disk I/O.
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ class ComputerUseBridge:
         breaker: ConnectionBreaker | None = None, connection: str = COMPUTER_USE_CONNECTION,
         max_steps: int = 200, max_actions_per_minute: int = 60, clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._lock, self._clock = threading.RLock(), clock
+        self._lock, self._budget_gate_lock, self._clock = threading.RLock(), threading.Lock(), clock
         self._health = CoreHealth() if health is None else health
         self._gate, self._breaker, self._connection = gate, breaker, connection
         self._configured = backend is not None or gate is not None or bool(allow_observe)
@@ -204,39 +204,54 @@ class ComputerUseBridge:
             return _scope_deny(exc.code, exc.detail)
         return None
 
-    def _check_approval(
+    def _validate_approval_envelope(
         self, action: str, normalized_args: Mapping[str, Any],
         params: Mapping[str, Any], effect: Mapping[str, Any] | None,
-    ) -> tuple[str | None, dict[str, Any] | None]:
+    ) -> tuple[ApprovalGate | None, str | None, dict[str, Any] | None]:
         with self._lock:
             gate = self._gate
         if gate is None:
-            return None, _scope_deny("approval_gate_unconfigured", "ApprovalGate required for mutating computer-use actions")
+            return None, None, _scope_deny("approval_gate_unconfigured", "ApprovalGate required for mutating computer-use actions")
         approval_id = params.get("approval_id")
         if type(approval_id) is not str or not approval_id or effect is None:
-            return None, _scope_deny("approval_required", "approval_id and effect are required")
+            return None, None, _scope_deny("approval_required", "approval_id and effect are required")
         if effect.get("plugin_id") != COMPUTER_USE_PLUGIN_ID:
-            return None, _scope_deny("effect_plugin_mismatch", f"expected plugin_id {COMPUTER_USE_PLUGIN_ID}")
+            return None, None, _scope_deny("effect_plugin_mismatch", f"expected plugin_id {COMPUTER_USE_PLUGIN_ID}")
         if effect.get("kind") != COMPUTER_USE_EFFECT_KIND:
-            return None, _scope_deny("effect_kind_mismatch", f"expected effect kind {COMPUTER_USE_EFFECT_KIND}")
+            return None, None, _scope_deny("effect_kind_mismatch", f"expected effect kind {COMPUTER_USE_EFFECT_KIND}")
         try:
             expected_digest = computer_use_arguments_digest(normalized_args)
         except SecurityRefused as exc:
-            return None, _scope_deny(exc.code, exc.detail)
+            return None, None, _scope_deny(exc.code, exc.detail)
         payload = effect.get("payload")
         if (
             type(payload) is not dict or payload.get("action") != action
             or type(payload.get("arguments_sha256")) is not str
             or not secrets.compare_digest(payload["arguments_sha256"], expected_digest)
         ):
-            return None, _scope_deny("effect_arguments_mismatch", "effect payload must bind action and arguments_sha256")
-        try:
-            digest = gate.take(approval_id, dict(effect))
-            if gate.is_vetoed(digest):
-                return None, _scope_deny("approval_vetoed", "approval digest was vetoed")
-            return digest, None
-        except SecurityRefused as exc:
-            return None, _scope_deny(exc.code, exc.detail)
+            return None, None, _scope_deny("effect_arguments_mismatch", "effect payload must bind action and arguments_sha256")
+        return gate, approval_id, None
+
+    def _take_approval_and_budget(
+        self, driver: ComputerUseDriver, gate: ApprovalGate, action: str,
+        approval_id: str, effect: Mapping[str, Any],
+    ) -> tuple[str | None, dict[str, int] | None, dict[str, Any] | None]:
+        with self._budget_gate_lock:
+            try:
+                driver.preflight(action)
+            except ComputerUseError as exc:
+                return None, None, _map_driver_error(exc)
+            try:
+                digest = gate.take(approval_id, dict(effect))
+                if gate.is_vetoed(digest):
+                    return None, None, _scope_deny("approval_vetoed", "approval digest was vetoed")
+            except SecurityRefused as exc:
+                return None, None, _scope_deny(exc.code, exc.detail)
+            try:
+                budget_state = driver.consume_budget()
+            except ComputerUseError as exc:
+                return None, None, _map_driver_error(exc)
+            return digest, budget_state, None
 
     def _call_inner(self, params: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(params, Mapping):
@@ -284,11 +299,16 @@ class ComputerUseBridge:
             })
 
         assert action in MUTATING_ACTIONS
-        approval_digest, approval_denied = self._check_approval(action, normalized, params, effect)
-        if approval_denied is not None:
-            return approval_denied
+        gate, approval_id, envelope_denied = self._validate_approval_envelope(action, normalized, params, effect)
+        if envelope_denied is not None or gate is None or approval_id is None or effect is None:
+            return envelope_denied if envelope_denied is not None else _scope_deny("approval_required", "approval required")
+        approval_digest, budget_state, preflight_denied = self._take_approval_and_budget(
+            driver, gate, action, approval_id, effect,
+        )
+        if preflight_denied is not None:
+            return preflight_denied
         try:
-            result, budget_state = driver.execute_mutating(action, normalized)
+            result = driver.run_mutating_unlocked(action, normalized)
         except ComputerUseError as exc:
             return _map_driver_error(exc)
         return self._check_json_size({
@@ -317,31 +337,17 @@ class ComputerUseBridge:
             return _scope_deny("computer_use_fatal_exit", f"{type(exc).__name__}: {exc}")
 
 
-def _parse_bool_arg(raw: Any, *, default: bool = False) -> bool | None:
-    if raw is None:
-        return default
-    if type(raw) is bool:
-        return raw
-    if type(raw) is str:
-        low = raw.strip().lower()
-        if low in ("1", "true", "yes", "on"):
-            return True
-        if low in ("0", "false", "no", "off"):
-            return False
-    return None
-
-
 def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Dispatch one ``ext.host.persistence`` request cleanly; never raises."""
+    """Dispatch one strictly read-only ``ext.host.persistence`` request; never touches disk or raises."""
 
     try:
         payload: Mapping[str, Any] = {} if params is None else params
         if not isinstance(payload, Mapping):
             return _invalid_answer("invalid_argument", "params must be an object", kind="host_persistence_refused")
         action = payload.get("action", "describe")
-        if type(action) is not str or action not in ("describe", "plan", "verify_state_root"):
+        if type(action) is not str or action not in ("describe", "plan_service"):
             return _invalid_answer(
-                "unknown_action", "action must be 'describe', 'plan', or 'verify_state_root'",
+                "unknown_action", "action must be 'describe' or 'plan_service'",
                 kind="host_persistence_refused",
             )
         platform = payload.get("platform")
@@ -353,21 +359,12 @@ def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any
         backend = persistence_for(platform)
         if action == "describe":
             return {"code": "ok", "action": "describe", "host": backend.describe_host()}
-        if action == "plan":
-            svc_action = payload.get("service_action", "install")
-            if type(svc_action) is not str:
-                return _invalid_answer("action", "service_action must be a string", kind="host_persistence_refused")
-            kwargs = {k: payload[k] for k in ("state_home", "log_dir", "local_appdata", "user_sid", "label", "uid")
-                      if k in payload and payload[k] is not None}
-            return {"code": "ok", "action": "plan", "plan": backend.plan_service(svc_action, **kwargs).to_dict()}
-        create_flag = _parse_bool_arg(payload.get("create"), default=False)
-        if create_flag is None:
-            return _invalid_answer("invalid_argument", "create must be 'yes' or 'no'", kind="host_persistence_refused")
-        path = payload.get("path")
-        if path is not None and type(path) is not str:
-            return _invalid_answer("path_refused", "path must be a string", kind="host_persistence_refused")
-        checked = backend.verify_state_root(path, create=create_flag, repair=False)
-        return {"code": "ok", "action": "verify_state_root", "status": checked.to_dict()}
+        svc_action = payload.get("service_action", "install")
+        if type(svc_action) is not str:
+            return _invalid_answer("action", "service_action must be a string", kind="host_persistence_refused")
+        kwargs = {k: payload[k] for k in ("state_home", "log_dir", "local_appdata", "user_sid", "label", "uid")
+                  if k in payload and payload[k] is not None}
+        return {"code": "ok", "action": "plan_service", "plan": backend.plan_service(svc_action, **kwargs).to_dict()}
     except PersistenceRefused as exc:
         if exc.code == "request_invalid":
             return _invalid_answer(exc.reason, exc.detail, kind="host_persistence_refused")

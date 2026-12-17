@@ -222,22 +222,29 @@ class CrossOsPersistenceDispatchTests(unittest.TestCase):
             win.verify_state_root(create=False, repair=False, api=fake)
         self.assertEqual(("unavailable", "state_dir_missing"), (missing.exception.code, missing.exception.reason))
 
-        # Create + verify owner-only protected DACL.
+        # Create + verify owner-only protected DACL (repair=False default must NOT call apply_handle).
         created = win.verify_state_root(create=True, api=fake)
         self.assertTrue(created.verified)
+        self.assertFalse(created.repaired)
         self.assertEqual(_TEST_SID, created.owner)
         self.assertEqual([], fake.open_handles())
+        self.assertFalse(any(call[0] == "apply_handle" for call in fake.calls))
 
-        # Read-only verify passes on clean state dir and refuses loose DACL when repair=False.
+        # Read-only verify passes on clean dir; loose DACL refuses when repair=False (even with create=True!) without apply_handle.
         ro = win.verify_state_root(create=False, repair=False, api=fake)
         self.assertTrue(ro.verified)
         self.assertFalse(ro.repaired)
         fake.objects[plan.state_dir].dacl = f"D:P(A;;FA;;;{_TEST_SID})(A;;FA;;;WD)"
-        with self.assertRaises(PersistenceRefused) as loose:
-            win.verify_state_root(create=False, repair=False, api=fake)
-        self.assertEqual(("scope_refused", "dacl_refused"), (loose.exception.code, loose.exception.reason))
+        for create_flag in (False, True):
+            with self.subTest(create=create_flag), self.assertRaises(PersistenceRefused) as loose:
+                win.verify_state_root(create=create_flag, repair=False, api=fake)
+            self.assertEqual(("scope_refused", "dacl_refused"), (loose.exception.code, loose.exception.reason))
+        self.assertFalse(any(call[0] == "apply_handle" for call in fake.calls))
         repaired = win.verify_state_root(create=False, repair=True, api=fake)
         self.assertTrue(repaired.repaired)
+        self.assertTrue(any(call[0] == "apply_handle" for call in fake.calls))
+        clean_again = win.verify_state_root(create=False, repair=True, api=fake)
+        self.assertFalse(clean_again.repaired)
 
         # Foreign owner and reparse points are refused without mutation.
         foreign_fake = RecordingFake(user_sid=_TEST_SID, local_appdata=_TEST_LOCAL)
@@ -389,6 +396,51 @@ class CrossOsPersistenceDispatchTests(unittest.TestCase):
         self.assertEqual(1, len(turn["session"]["turns"]))
         self.assertLessEqual(resume_ms, 500.0, f"cross-OS restart resume took {resume_ms:.2f} ms")
 
+    def test_posix_acquire_instance_lock_uses_dir_fd_without_toctou(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        open_calls: list[tuple[tuple, dict]] = []
+        closed_fds: list[int] = []
+        flock_calls: list[tuple[int, int]] = []
+        dir_fd, lock_fd = 701, 702
+
+        def _fake_open(*args, **kwargs):
+            open_calls.append((args, dict(kwargs)))
+            if len(open_calls) == 1:
+                return dir_fd
+            return lock_fd
+
+        def _fake_fstat(fd: int):
+            if fd == dir_fd:
+                return SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=1000)
+            return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_uid=1000)
+
+        fake_fcntl = SimpleNamespace(
+            LOCK_EX=2, LOCK_NB=4, LOCK_UN=8,
+            flock=lambda fd, op: flock_calls.append((fd, op)),
+        )
+        with (
+            mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}),
+            mock.patch.object(os, "geteuid", lambda: 1000, create=True),
+            mock.patch.object(os, "O_NOFOLLOW", 0x20000, create=True),
+            mock.patch.object(os, "O_DIRECTORY", 0x10000, create=True),
+            mock.patch.object(os, "open", side_effect=_fake_open),
+            mock.patch.object(os, "fstat", side_effect=_fake_fstat),
+            mock.patch.object(os, "close", side_effect=lambda fd: closed_fds.append(fd)),
+        ):
+            held = LinuxPersistence().acquire_instance_lock("/var/lib/recursion", create=False)
+            self.assertEqual(2, len(open_calls))
+            self.assertEqual("/var/lib/recursion", open_calls[0][0][0])
+            self.assertEqual("recursion-daemon.lock", open_calls[1][0][0])
+            self.assertEqual(dir_fd, open_calls[1][1].get("dir_fd"))
+            self.assertIn(dir_fd, closed_fds)
+            self.assertNotIn(lock_fd, closed_fds)
+            self.assertEqual([(lock_fd, 6)], flock_calls)
+            held.release()
+            self.assertIn(lock_fd, closed_fds)
+            self.assertEqual((lock_fd, 8), flock_calls[-1])
+
 
 class LazyImportInvariantTests(unittest.TestCase):
     """Importing hostos, persistence, computer_use, or control.client loads no subprocess or win32._api."""
@@ -415,6 +467,7 @@ class LazyImportInvariantTests(unittest.TestCase):
             "recursion_core.hostos",
             "recursion_core.hostos.persistence",
             "recursion_core.hostos.computer_use",
+            "recursion_core.hostos._computer_use_host",
             "recursion_core.control.client",
         ):
             with self.subTest(module=mod):

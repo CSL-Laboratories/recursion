@@ -20,20 +20,27 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
-import os
+import re
 import struct
-import sys
 import threading
 import time
+import unicodedata
 import zlib
 from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 
+from recursion_core.hostos._computer_use_host import (
+    TRUSTED_POSIX_BIN_DIRS,
+    XDOTOOL_KEYSYMS,
+    HostDesktopBackend,
+    _XDOTOOL_KEYSYMS,
+)
+
 __all__ = [
     "ALL_ACTIONS", "ALLOWED_BUTTONS", "ALLOWED_KEYS", "ALLOWED_MODIFIERS",
     "MAX_SCREENSHOT_BYTES", "MAX_SCREEN_DIM", "MAX_SCROLL_DELTA", "MAX_TYPE_TEXT_BYTES",
-    "MUTATING_ACTIONS", "OBSERVE_ACTIONS",
+    "MUTATING_ACTIONS", "OBSERVE_ACTIONS", "TRUSTED_POSIX_BIN_DIRS", "XDOTOOL_KEYSYMS",
     "ActionBudget", "ComputerUseBackend", "ComputerUseDriver", "ComputerUseError",
     "HeadlessDesktopBackend", "HostDesktopBackend",
     "normalize_action_arguments", "redact_accessibility_tree",
@@ -45,6 +52,7 @@ ALL_ACTIONS = OBSERVE_ACTIONS | MUTATING_ACTIONS
 
 MAX_SCREEN_DIM, MAX_SCREENSHOT_BYTES, MAX_TYPE_TEXT_BYTES = 16384, 2_097_152, 4096
 MAX_SCROLL_DELTA, MAX_CLICKS, MAX_TREE_DEPTH, MAX_TREE_NODES = 5000, 3, 16, 256
+_DISALLOWED_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 
 ALLOWED_BUTTONS = frozenset({"left", "right", "middle"})
 ALLOWED_MODIFIERS = frozenset({"shift", "ctrl", "alt", "meta", "cmd"})
@@ -59,9 +67,24 @@ ALLOWED_KEYS = frozenset(
     }
 )
 
-_SECRET_ROLES = frozenset({"password", "password_text", "password_field", "secure_text", "secure_input", "pin", "secret"})
-_SECRET_TOKENS = ("password", "passwd", "passphrase", "secret", "credential", "api_key", "pin_code")
-_SENSITIVE_VALUE_KEYS = ("value", "text", "raw_value", "secret", "placeholder_secret")
+_SECRET_FLAG_KEYS = frozenset({
+    "secure", "sensitive", "ispassword", "password", "protected", "issecure", "axsecure", "secret",
+})
+_SECRET_ID_KEYS = frozenset({
+    "role", "subrole", "kind", "type", "id", "name", "label", "title",
+    "axrole", "axsubrole", "axroledescription", "axdescription", "ariarole", "arialabel",
+})
+_SECRET_ROLES = frozenset({
+    "password", "passwordtext", "passwordfield", "securetext", "secureinput", "axsecuretextfield",
+    "pin", "passcode", "secret",
+})
+_SECRET_SUBSTR = ("password", "passwd", "passphrase", "passcode", "secure", "secret", "credential", "token")
+_SECRET_WORDS = frozenset({"pin", "secret", "password", "passcode", "secure", "credential", "token"})
+_SAFE_STRUCTURAL_KEYS = frozenset({
+    "id", "role", "subrole", "kind", "type", "bounds", "secure", "sensitive",
+    "ispassword", "protected", "issecure", "axsecure", "redacted", "truncated",
+    "focused", "enabled", "visible", "axrole", "axsubrole", "ariarole",
+})
 _REDACTED = "[REDACTED]"
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -94,14 +117,23 @@ class ActionBudget:
         while self._window and self._window[0] <= cutoff:
             self._window.popleft()
 
+    def _check_locked(self, now: float) -> None:
+        self._prune_locked(now)
+        if self._steps_used >= self._max_steps:
+            raise ComputerUseError("scope_refused", "step_budget_exceeded", f"session step cap of {self._max_steps} reached")
+        if len(self._window) >= self._max_per_min:
+            raise ComputerUseError("scope_refused", "rate_budget_exceeded", f"rate cap of {self._max_per_min}/min reached")
+
+    def check(self) -> None:
+        """Verify step and rate capacity without consuming a step."""
+        now = float(self._clock())
+        with self._lock:
+            self._check_locked(now)
+
     def consume(self) -> dict[str, int]:
         now = float(self._clock())
         with self._lock:
-            self._prune_locked(now)
-            if self._steps_used >= self._max_steps:
-                raise ComputerUseError("scope_refused", "step_budget_exceeded", f"session step cap of {self._max_steps} reached")
-            if len(self._window) >= self._max_per_min:
-                raise ComputerUseError("scope_refused", "rate_budget_exceeded", f"rate cap of {self._max_per_min}/min reached")
+            self._check_locked(now)
             self._steps_used += 1
             self._window.append(now)
             return {
@@ -166,9 +198,14 @@ def _check_type_text(value: Any) -> str:
     if not 1 <= len(encoded) <= MAX_TYPE_TEXT_BYTES:
         raise ComputerUseError("request_invalid", "invalid_argument", f"text UTF-8 length must be in [1, {MAX_TYPE_TEXT_BYTES}]")
     for ch in value:
-        code = ord(ch)
-        if code == 0 or ((code < 0x20 or code == 0x7F) and ch not in ("\n", "\t")):
-            raise ComputerUseError("request_invalid", "control_char_refused", "text contains NUL or disallowed ASCII control char")
+        if ch in ("\n", "\t"):
+            continue
+        cat = unicodedata.category(ch)
+        if ch == "\x00" or cat in _DISALLOWED_UNICODE_CATS:
+            raise ComputerUseError(
+                "request_invalid", "control_char_refused",
+                f"text contains disallowed character U+{ord(ch):04X} (category {cat})",
+            )
     return value
 
 
@@ -253,20 +290,45 @@ def normalize_action_arguments(
         "dx": _check_int(raw.get("dx", 0), "dx", -MAX_SCROLL_DELTA, MAX_SCROLL_DELTA),
         "dy": _check_int(raw.get("dy", 0), "dy", -MAX_SCROLL_DELTA, MAX_SCROLL_DELTA),
     }
+    if out["dx"] == 0 and out["dy"] == 0:
+        raise ComputerUseError("request_invalid", "invalid_argument", "scroll requires non-zero dx or dy")
     if "x" in raw or "y" in raw:
         out["x"] = _check_int(raw.get("x"), "x", 0, bound_w)
         out["y"] = _check_int(raw.get("y"), "y", 0, bound_h)
     return out
 
 
+def _norm_key(key: str) -> str:
+    return key.lower().replace("_", "").replace("-", "")
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    return val is True or (type(val) is str and val.strip().lower() in ("true", "1", "yes"))
+
+
+def _is_sensitive_value_key(key: str, *, inherited_secret: bool) -> bool:
+    norm = _norm_key(key)
+    if norm in _SAFE_STRUCTURAL_KEYS:
+        return False
+    if not inherited_secret and norm == "name":
+        return False
+    return True
+
+
 def _is_secret_node(node: Mapping[str, Any]) -> bool:
-    if node.get("secure") is True or node.get("sensitive") is True or node.get("is_password") is True:
-        return True
-    for key in ("role", "kind", "type", "id", "name", "label"):
-        val = node.get(key)
-        if type(val) is str:
+    for key, val in node.items():
+        if type(key) is not str:
+            continue
+        norm_k = _norm_key(key)
+        if norm_k in _SECRET_FLAG_KEYS and _is_truthy_flag(val):
+            return True
+        if norm_k in _SECRET_ID_KEYS and type(val) is str:
             low = val.strip().lower()
-            if (key in ("role", "kind", "type") and low in _SECRET_ROLES) or any(tok in low for tok in _SECRET_TOKENS):
+            compact = re.sub(r"[^a-z0-9]+", "", low)
+            if compact in _SECRET_ROLES or any(tok in low for tok in _SECRET_SUBSTR):
+                return True
+            words = {w.lower() for w in re.split(r"[^a-zA-Z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", val)) if w}
+            if words & _SECRET_WORDS:
                 return True
     return False
 
@@ -274,37 +336,65 @@ def _is_secret_node(node: Mapping[str, Any]) -> bool:
 def redact_accessibility_tree(
     root: Mapping[str, Any], *, max_depth: int = MAX_TREE_DEPTH, max_nodes: int = MAX_TREE_NODES,
 ) -> dict[str, Any]:
-    """Copy an accessibility tree while redacting password/secure nodes and bounding size."""
-
+    """Recursively copy an accessibility tree while redacting secret subtrees and bounding size."""
     budget = [max(1, min(int(max_nodes), MAX_TREE_NODES))]
     depth_cap = max(1, min(int(max_depth), MAX_TREE_DEPTH))
+    any_trunc = [False]
 
-    def _walk(node: Mapping[str, Any], depth: int) -> dict[str, Any]:
+    def _walk_val(val: Any, depth: int, secret: bool, sens_key: bool, trunc: list[bool]) -> Any:
+        if isinstance(val, Mapping):
+            if depth >= depth_cap or budget[0] <= 0:
+                trunc[0] = any_trunc[0] = True
+                return {"truncated": True}
+            return _walk_map(val, depth + 1, secret)
+        if isinstance(val, (list, tuple)):
+            items: list[Any] = []
+            for item in val:
+                if isinstance(item, Mapping):
+                    if depth >= depth_cap or budget[0] <= 0:
+                        trunc[0] = any_trunc[0] = True
+                        break
+                    items.append(_walk_map(item, depth + 1, secret))
+                elif isinstance(item, (list, tuple)):
+                    if depth >= depth_cap or budget[0] <= 0:
+                        trunc[0] = any_trunc[0] = True
+                        break
+                    items.append(_walk_val(item, depth + 1, secret, sens_key, trunc))
+                elif type(item) is str:
+                    items.append(_REDACTED if (secret and sens_key) else item)
+                elif type(item) in (int, float, bool) or item is None:
+                    items.append(item)
+                else:
+                    items.append(_REDACTED if secret else str(item)[:64])
+            return items
+        if type(val) is str:
+            return _REDACTED if (secret and sens_key) else val
+        if type(val) in (int, float, bool) or val is None:
+            return val
+        return _REDACTED if secret else str(val)[:64]
+
+    def _walk_map(node: Mapping[str, Any], depth: int, parent_secret: bool) -> dict[str, Any]:
         budget[0] -= 1
-        secret = _is_secret_node(node)
-        cleaned: dict[str, Any] = {
-            k: (_REDACTED if (secret and k in _SENSITIVE_VALUE_KEYS) else copy.deepcopy(v))
-            for k, v in node.items() if k != "children"
-        }
+        secret = parent_secret or _is_secret_node(node)
+        cleaned: dict[str, Any] = {}
+        trunc = [False]
+        for k, v in node.items():
+            if type(k) is not str:
+                continue
+            sens_key = _is_sensitive_value_key(k, inherited_secret=parent_secret)
+            cleaned[k] = _walk_val(v, depth, secret, sens_key, trunc)
         if secret:
             cleaned["redacted"] = True
-            if not any(k in cleaned for k in ("value", "text")):
+            if not any(k in cleaned for k in ("value", "text", "AXValue")):
                 cleaned["value"] = _REDACTED
-        children_raw = node.get("children")
-        if isinstance(children_raw, list) and depth < depth_cap and budget[0] > 0:
-            kids: list[dict[str, Any]] = []
-            for child in children_raw:
-                if budget[0] <= 0:
-                    cleaned["truncated"] = True
-                    break
-                if isinstance(child, Mapping):
-                    kids.append(_walk(child, depth + 1))
-            cleaned["children"] = kids
-        elif isinstance(children_raw, list) and children_raw:
-            cleaned["children"], cleaned["truncated"] = [], True
+        if trunc[0]:
+            cleaned["truncated"] = True
         return cleaned
 
-    return _walk(root, 1)
+    out = _walk_map(root, 1, False)
+    if any_trunc[0]:
+        out["truncated"] = True
+    return out
 
 
 class ComputerUseBackend(Protocol):
@@ -313,6 +403,7 @@ class ComputerUseBackend(Protocol):
     backend_name: str
 
     def screen_bounds(self) -> tuple[int, int]: ...
+    def check_available(self, action: str) -> None: ...
     def observe(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]: ...
     def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]: ...
     def capabilities(self) -> dict[str, Any]: ...
@@ -340,6 +431,10 @@ class HeadlessDesktopBackend:
 
     def screen_bounds(self) -> tuple[int, int]:
         return self._width, self._height
+
+    def check_available(self, action: str) -> None:
+        if action not in ALL_ACTIONS:
+            raise ComputerUseError("request_invalid", "unknown_action", str(action))
 
     def capabilities(self) -> dict[str, Any]:
         return {"backend": self.backend_name, "display_available": True, "width": self._width, "height": self._height, "actions": sorted(ALL_ACTIONS)}
@@ -419,118 +514,42 @@ class HeadlessDesktopBackend:
             return self.state_snapshot()
 
 
-class HostDesktopBackend:
-    """Fail-closed OS-native desktop probe and non-shell command adapter."""
-
-    backend_name = "host_desktop"
-
-    def __init__(self, *, width: int = 1920, height: int = 1080, timeout_s: float = 5.0) -> None:
-        self._width, self._height = min(max(1, int(width)), MAX_SCREEN_DIM), min(max(1, int(height)), MAX_SCREEN_DIM)
-        self._timeout_s = max(0.5, min(float(timeout_s), 30.0))
-
-    def screen_bounds(self) -> tuple[int, int]:
-        return self._width, self._height
-
-    @staticmethod
-    def _which(binary: str) -> str | None:
-        import shutil
-
-        return shutil.which(binary)
-
-    def _display_available(self) -> bool:
-        return bool(sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
-
-    def capabilities(self) -> dict[str, Any]:
-        tools = {name: bool(self._which(name)) for name in ("xdotool", "scrot", "grim", "screencapture")}
-        return {
-            "backend": self.backend_name, "platform": sys.platform, "display_available": self._display_available(),
-            "width": self._width, "height": self._height, "tools_detected": tools,
-        }
-
-    def _run_pinned(self, argv: list[str]) -> bytes:
-        import subprocess
-
-        try:
-            done = subprocess.run(argv, shell=False, capture_output=True, timeout=self._timeout_s, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"{type(exc).__name__}: {exc}") from None
-        if done.returncode != 0:
-            raise ComputerUseError("engine_error", "host_desktop_failed", f"tool exited {done.returncode}")
-        return done.stdout
-
-    def observe(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if not self._display_available():
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"no active desktop display on {sys.platform}")
-        if action == "screenshot":
-            grim = self._which("grim")
-            if grim and os.environ.get("WAYLAND_DISPLAY"):
-                raw = self._run_pinned([grim, "-t", "png", "-"])
-                if len(raw) > MAX_SCREENSHOT_BYTES:
-                    raise ComputerUseError("scope_refused", "screenshot_too_large", "screenshot exceeds 2 MiB")
-                return {
-                    "mime_type": "image/png", "width": self._width, "height": self._height,
-                    "bytes_len": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
-                    "data_base64": base64.b64encode(raw).decode("ascii"),
-                }
-        raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {sys.platform}")
-
-    def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        if not self._display_available():
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"no active desktop display on {sys.platform}")
-        xdotool = self._which("xdotool")
-        if not xdotool or not os.environ.get("DISPLAY"):
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
-        btn_map = {"left": "1", "middle": "2", "right": "3"}
-        if action == "move":
-            argv = [xdotool, "mousemove", "--", str(arguments["x"]), str(arguments["y"])]
-        elif action == "click":
-            argv = [xdotool, "mousemove", "--", str(arguments["x"]), str(arguments["y"]),
-                    "click", "--repeat", str(arguments["clicks"]), btn_map[arguments["button"]]]
-        elif action == "drag":
-            btn = btn_map[arguments["button"]]
-            argv = [xdotool, "mousemove", "--", str(arguments["x"]), str(arguments["y"]),
-                    "mousedown", btn, "mousemove", "--", str(arguments["to_x"]), str(arguments["to_y"]), "mouseup", btn]
-        elif action == "type_text":
-            argv = [xdotool, "type", "--clearmodifiers", "--", arguments["text"]]
-        elif action == "key_press":
-            argv = [xdotool, "key", "--clearmodifiers", "--", "+".join([*arguments["modifiers"], arguments["key"]])]
-        elif action == "scroll":
-            btn = "5" if arguments["dy"] >= 0 else "4"
-            argv = [xdotool, "click", "--repeat", str(max(1, min(abs(arguments["dy"]) // 100 or 1, 20))), btn]
-        else:
-            raise ComputerUseError("request_invalid", "unknown_action", action)
-        self._run_pinned(argv)
-        return {"executed": True, "action": action}
-
-
 class ComputerUseDriver:
-    """Enforces observe opt-in, normalization, budgets, output bounds, and secret redaction."""
+    """Enforces observe opt-in, normalization, preflight, budgets, output bounds, and secret redaction."""
 
     def __init__(self, backend: ComputerUseBackend, *, allow_observe: bool = False, budget: ActionBudget | None = None) -> None:
         self._backend, self._allow_observe = backend, bool(allow_observe)
         self._budget = ActionBudget() if budget is None else budget
 
     @property
-    def backend(self) -> ComputerUseBackend:
-        return self._backend
+    def backend(self) -> ComputerUseBackend: return self._backend
 
     @property
-    def allow_observe(self) -> bool:
-        return self._allow_observe
+    def allow_observe(self) -> bool: return self._allow_observe
 
     @property
-    def budget(self) -> ActionBudget:
-        return self._budget
+    def budget(self) -> ActionBudget: return self._budget
 
     def normalize(self, action: str, raw_args: Mapping[str, Any] | None) -> dict[str, Any]:
         width, height = self._backend.screen_bounds()
         return normalize_action_arguments(action, raw_args, max_width=width, max_height=height)
+
+    def preflight(self, action: str) -> None:
+        """Non-mutating budget and backend availability check run before burning one-shot approvals."""
+        self._budget.check()
+        checker = getattr(self._backend, "check_available", None)
+        if callable(checker):
+            checker(action)
+
+    def consume_budget(self) -> dict[str, int]:
+        return self._budget.consume()
 
     def observe(self, action: str, normalized_args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
         if action not in OBSERVE_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not an observe action")
         if not self._allow_observe:
             raise ComputerUseError("scope_refused", "observe_disabled", "desktop observation requires explicit allow_observe=True")
+        self.preflight(action)
         budget_state = self._budget.consume()
         raw = self._backend.observe(action, copy.deepcopy(normalized_args))
         if action == "screenshot":
@@ -543,8 +562,14 @@ class ComputerUseDriver:
             return dict(raw), budget_state
         return redact_accessibility_tree(raw, max_depth=normalized_args["max_depth"], max_nodes=normalized_args["max_nodes"]), budget_state
 
+    def run_mutating_unlocked(self, action: str, normalized_args: dict[str, Any]) -> dict[str, Any]:
+        if action not in MUTATING_ACTIONS:
+            raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not a mutating action")
+        return dict(self._backend.execute(action, copy.deepcopy(normalized_args)))
+
     def execute_mutating(self, action: str, normalized_args: dict[str, Any]) -> tuple[dict[str, Any], dict[str, int]]:
         if action not in MUTATING_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", f"{action} is not a mutating action")
+        self.preflight(action)
         budget_state = self._budget.consume()
-        return dict(self._backend.execute(action, copy.deepcopy(normalized_args))), budget_state
+        return self.run_mutating_unlocked(action, normalized_args), budget_state

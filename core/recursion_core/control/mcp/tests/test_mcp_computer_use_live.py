@@ -44,7 +44,7 @@ from recursion_core.control.mcp._ext_computer_use import (
     ComputerUseBridge,
     build_computer_use_effect,
 )
-from recursion_core.control.mcp.client import McpClient
+from recursion_core.control.mcp.client import McpClient, McpServerError
 from recursion_core.control.tests.fakes import FakeKillTree, make_api
 from recursion_core.control_transport import UnixControlServer
 from recursion_core.daemon.control_adapter import DaemonControl
@@ -341,6 +341,42 @@ class ComputerUseSecurityAndValidationTest(unittest.TestCase):
             if saved_wl is not None:
                 os.environ["WAYLAND_DISPLAY"] = saved_wl
 
+    def test_preflight_budget_and_unavailable_do_not_burn_one_shot_approval(self) -> None:
+        # 1. Exhausted rate budget refuses WITHOUT consuming the one-shot approval; later retry succeeds.
+        self.bridge = ComputerUseBridge(
+            backend=self.desktop, allow_observe=True, health=self.health,
+            gate=self.gate, max_steps=5, max_actions_per_minute=1, clock=lambda: self.mono_s[0],
+        )
+        self.assertEqual("ok", self.bridge.call({"action": "accessibility_tree"})["code"])
+        aid, eff = self._approve("click", {"x": 150, "y": 180}, note="preserve-on-budget")
+        denied = self.bridge.call({"action": "click", "arguments": {"x": 150, "y": 180}, "approval_id": aid, "effect": eff})
+        self.assertEqual(("scope_refused", "rate_budget_exceeded"), (denied["code"], denied["reason"]))
+
+        self.mono_s[0] += 61.0
+        retried = self.bridge.call({"action": "click", "arguments": {"x": 150, "y": 180}, "approval_id": aid, "effect": eff})
+        self.assertEqual("ok", retried["code"], retried)
+        self.assertEqual(1, retried["result"]["submit_clicks"])
+
+        # 2. Unavailable host backend refuses WITHOUT burning the approval; switching backend succeeds with same approval.
+        saved_disp, saved_wl = os.environ.pop("DISPLAY", None), os.environ.pop("WAYLAND_DISPLAY", None)
+        try:
+            host_bridge = ComputerUseBridge(backend=HostDesktopBackend(), gate=self.gate, clock=lambda: self.mono_s[0])
+            norm = host_bridge._driver.normalize("move", {"x": 40, "y": 50})
+            eff2 = build_computer_use_effect(action="move", arguments=norm, run_id="run-cu-1", extra_payload={"n": "unavail"})
+            aid2, dig2 = self.gate.request(eff2)
+            self.gate.decide(aid2, dig2, "op-secret", True)
+            unavail = host_bridge.call({"action": "move", "arguments": {"x": 40, "y": 50}, "approval_id": aid2, "effect": eff2})
+            self.assertEqual(("unavailable", "host_desktop_unavailable"), (unavail["code"], unavail["reason"]))
+            host_bridge.configure(backend=self.desktop)
+            ok2 = host_bridge.call({"action": "move", "arguments": {"x": 40, "y": 50}, "approval_id": aid2, "effect": eff2})
+            self.assertEqual("ok", ok2["code"], ok2)
+            self.assertEqual({"x": 40, "y": 50}, ok2["result"]["cursor"])
+        finally:
+            if saved_disp is not None:
+                os.environ["DISPLAY"] = saved_disp
+            if saved_wl is not None:
+                os.environ["WAYLAND_DISPLAY"] = saved_wl
+
 
 class StdioMcpComputerUseLiveTest(unittest.TestCase):
     def test_stdio_mcp_advertises_and_dispatches_computer_use_and_host_persistence(self) -> None:
@@ -392,18 +428,25 @@ class StdioMcpComputerUseLiveTest(unittest.TestCase):
         self.assertIn("recursion_ext_computer_use", tool_names)
         self.assertIn("recursion_ext_host_persistence", tool_names)
 
-        # 1. Host persistence describe + launchd/win32 plans over MCP stdio.
+        # 1. Host persistence is strictly READ-ONLY: describe + plan_service work; verify_state_root / path / create refused.
         hp_desc = client.call_tool("recursion_ext_host_persistence", {"action": "describe", "platform": "darwin"})
         self.assertFalse(hp_desc["isError"], hp_desc)
         self.assertEqual("launchd_agent", hp_desc["structuredContent"]["host"]["supervisor"])
 
         hp_win = client.call_tool(
             "recursion_ext_host_persistence",
-            {"action": "plan", "platform": "win32", "service_action": "install",
+            {"action": "plan_service", "platform": "win32", "service_action": "install",
              "local_appdata": "D:\\State\\Local", "user_sid": "S-1-5-21-1-2-3-1001"},
         )
         self.assertFalse(hp_win["isError"], hp_win)
         self.assertEqual("win32_state_dacl", hp_win["structuredContent"]["plan"]["artifact_kind"])
+
+        hp_mut = client.call_tool("recursion_ext_host_persistence", {"action": "verify_state_root"})
+        self.assertTrue(hp_mut["isError"], hp_mut)
+        self.assertEqual(("request_invalid", "unknown_action"), (hp_mut["structuredContent"]["code"], hp_mut["structuredContent"]["reason"]))
+
+        with self.assertRaises(McpServerError):
+            client.call_tool("recursion_ext_host_persistence", {"action": "describe", "path": "/tmp/x", "create": "yes"})
 
         # 2. Computer-Use status + observe (redacted!) + unapproved refusal + approved click over MCP stdio.
         cu_status = client.call_tool("recursion_ext_computer_use", {"action": "status"})
@@ -454,6 +497,32 @@ class StdioMcpComputerUseLiveTest(unittest.TestCase):
             self.assertEqual(("linux", "darwin", "win32")[idx % 3], plat)
             self.assertEqual("ok", code)
             self.assertTrue(redacted)
+
+    def test_host_tools_advertisement_gated_identically_for_socket_and_inprocess_clients(self) -> None:
+        bare_rt = extension_tools.ExtensionRuntime()
+        self.addCleanup(bare_rt.close)
+        self.assertFalse(bare_rt.host_tools_enabled)
+        listed_off = bare_rt.dispatch("ext.tools.list", {})
+        self.assertEqual([], listed_off["host_tools"])
+
+        class _SocketProxy:
+            def call(self, method: str, params: dict) -> dict:
+                return bare_rt.dispatch(method, params)
+
+        inproc_off = {t.name for t in extension_tools.composed_extension_tool_table(runtime=bare_rt, environ={})}
+        socket_off = {t.name for t in extension_tools.composed_extension_tool_table(_SocketProxy(), query_api=True, environ={})}
+        self.assertEqual(inproc_off, socket_off)
+        self.assertNotIn("recursion_ext_computer_use", socket_off)
+        self.assertNotIn("recursion_ext_host_persistence", socket_off)
+
+        bare_rt.enable_host_tools(True)
+        listed_on = bare_rt.dispatch("ext.tools.list", {})
+        self.assertEqual(["recursion_ext_computer_use", "recursion_ext_host_persistence"], listed_on["host_tools"])
+        inproc_on = {t.name for t in extension_tools.composed_extension_tool_table(runtime=bare_rt, environ={})}
+        socket_on = {t.name for t in extension_tools.composed_extension_tool_table(_SocketProxy(), query_api=True, environ={})}
+        self.assertEqual(inproc_on, socket_on)
+        self.assertIn("recursion_ext_computer_use", socket_on)
+        self.assertIn("recursion_ext_host_persistence", socket_on)
 
 
 @unittest.skipUnless(CAN_SERVE, "requires AF_UNIX, SO_PEERCRED and os.geteuid (POSIX/Linux)")

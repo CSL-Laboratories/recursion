@@ -18,6 +18,7 @@ from recursion_core.sessions.store import (
     TERMINAL_SESSION_STATUSES,
     TERMINAL_SUBAGENT_STATUSES,
     SessionError,
+    SessionRecord,
     SessionStore,
     SubagentRecord,
     family_for_engine,
@@ -28,7 +29,10 @@ DEFAULT_AWAIT_TIMEOUT_MS = 30_000
 MAX_TIMEOUT_MS = 300_000
 
 Starter = Callable[[dict[str, Any]], Any]
+TurnStarter = Callable[[dict[str, Any]], Mapping[str, Any] | None]
 Stopper = Callable[[SubagentRecord], Mapping[str, Any] | None]
+SessionStopper = Callable[[SessionRecord], Mapping[str, Any] | None]
+RefreshHook = Callable[[str | None], None]
 RoutePolicy = Callable[[dict[str, Any]], str | tuple[str, str] | None]
 
 
@@ -56,14 +60,20 @@ class CrossFamilyOrchestrator:
         store: SessionStore | None = None,
         *,
         starter: Starter | None = None,
+        turn_starter: TurnStarter | None = None,
         stopper: Stopper | None = None,
+        session_stopper: SessionStopper | None = None,
+        refresh_hook: RefreshHook | None = None,
         route_policy: RoutePolicy | None = None,
         clock: Callable[[], float] = time.time,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store = store if store is not None else SessionStore(clock=clock, monotonic=monotonic)
         self._starter = starter
+        self._turn_starter = turn_starter
         self._stopper = stopper
+        self._session_stopper = session_stopper
+        self._refresh_hook = refresh_hook
         self._route_policy = route_policy
         self._clock = clock
         self._monotonic = monotonic
@@ -71,11 +81,29 @@ class CrossFamilyOrchestrator:
     def set_starter(self, starter: Starter | None) -> None:
         self._starter = starter
 
+    def set_turn_starter(self, turn_starter: TurnStarter | None) -> None:
+        self._turn_starter = turn_starter
+
     def set_stopper(self, stopper: Stopper | None) -> None:
         self._stopper = stopper
 
+    def set_session_stopper(self, session_stopper: SessionStopper | None) -> None:
+        self._session_stopper = session_stopper
+
+    def set_refresh_hook(self, refresh_hook: RefreshHook | None) -> None:
+        self._refresh_hook = refresh_hook
+
     def set_route_policy(self, route_policy: RoutePolicy | None) -> None:
         self._route_policy = route_policy
+
+    def refresh(self, hint: str | None = None) -> None:
+        hook = self._refresh_hook
+        if hook is None:
+            return
+        try:
+            hook(hint)
+        except Exception:  # noqa: BLE001 - read-only refresh never breaks orchestration
+            pass
 
     def _check_route_policy(self, descriptor: dict[str, Any]) -> None:
         policy = self._route_policy
@@ -151,13 +179,54 @@ class CrossFamilyOrchestrator:
             metadata = data.get("metadata")
             if metadata is not None and not isinstance(metadata, Mapping):
                 raise SessionError("request_invalid", "metadata")
-            rec, turn = self.store.record_turn(
-                session_id,
-                prompt,
-                expected_revision=expected_revision,
-                metadata=dict(metadata) if metadata is not None else None,
-            )
-            return {"code": "ok", "session": rec.to_dict(), "turn": turn}
+            self.refresh(session_id if type(session_id) is str else None)
+            meta = dict(metadata) if metadata is not None else {}
+            run_id: str | None = None
+            ses_preview: SessionRecord | None = None
+            if self._turn_starter is not None:
+                ses_preview = self.store.preview_turn(session_id, prompt, expected_revision=expected_revision)
+                client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
+                try:
+                    launched = self._turn_starter(
+                        {
+                            "session_id": ses_preview.session_id,
+                            "thread_id": ses_preview.thread_id,
+                            "tenant": ses_preview.tenant,
+                            "engine": ses_preview.engine,
+                            "family": ses_preview.family,
+                            "prompt": prompt,
+                            "client_key": client_key if type(client_key) is str and client_key else None,
+                        }
+                    )
+                except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
+                    return {"code": "start_failed", "detail": type(exc).__name__}
+                if not isinstance(launched, Mapping) or launched.get("code") != "ok":
+                    detail = (
+                        launched.get("detail")
+                        if isinstance(launched, Mapping) and type(launched.get("detail")) is str and launched.get("detail")
+                        else "turn_start_failed"
+                    )
+                    return {"code": "start_failed", "detail": detail}
+                rid = launched.get("run_id")
+                if type(rid) is str and rid:
+                    run_id = rid
+                    meta["run_id"] = rid
+            try:
+                rec, turn = self.store.record_turn(
+                    session_id, prompt, expected_revision=expected_revision, metadata=meta or None,
+                )
+            except SessionError:
+                if run_id is not None and ses_preview is not None and self._session_stopper is not None:
+                    if self.store.is_thread_stopped(ses_preview.thread_id):
+                        try:
+                            self._session_stopper(ses_preview)
+                        except Exception:  # noqa: BLE001 - best-effort cleanup of late turn run
+                            pass
+                raise
+            answer: dict[str, Any] = {"code": "ok", "session": rec.to_dict(), "turn": turn}
+            if run_id is not None:
+                answer["run_id"] = run_id
+            return answer
         except SessionError as err:
             return err.answer()
 
@@ -165,6 +234,7 @@ class CrossFamilyOrchestrator:
         try:
             data = _mapping(params)
             sid = strict_text(data.get("session_id"), field="session_id")
+            self.refresh(sid)
             rec = self.store.get_session(sid)
             if rec is None:
                 return {"code": "session_unknown", "session_id": sid}
@@ -179,6 +249,7 @@ class CrossFamilyOrchestrator:
             status = data.get("status")
             if status is not None and (type(status) is not str or status not in SESSION_STATUSES):
                 raise SessionError("request_invalid", "status")
+            self.refresh(None)
             records, next_after = self.store.list_sessions(
                 limit=data.get("limit"),
                 after=data.get("after"),
@@ -223,6 +294,7 @@ class CrossFamilyOrchestrator:
         """Propagate a truthful cascading Stop to thread_id and all active descendants."""
 
         try:
+            self.refresh(thread_id if type(thread_id) is str else None)
             root_tid = self.store.mark_thread_stopping(thread_id)
             ses = self.store.get_session_by_thread(root_tid)
             is_root = thread_id == root_tid
@@ -233,10 +305,18 @@ class CrossFamilyOrchestrator:
                 else:
                     self.store.mark_session_status(ses.session_id, "stopping")
             stopped_ids, pending_ids = self._stop_descendants(thread_id)
-            if is_root and ses is not None and not already_ended:
-                if not pending_ids:
-                    self.store.mark_session_status(ses.session_id, "stopped")
-            if pending_ids:
+            parent_pending = False
+            if is_root and ses is not None and not already_ended and self._session_stopper is not None:
+                try:
+                    verdict = self._session_stopper(ses)
+                except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
+                    parent_pending = True
+                else:
+                    if isinstance(verdict, Mapping) and verdict.get("code") not in ("stopped", "ended", None):
+                        parent_pending = True
+            if is_root and ses is not None and not already_ended and not pending_ids and not parent_pending:
+                self.store.mark_session_status(ses.session_id, "stopped")
+            if pending_ids or parent_pending:
                 return {
                     "code": "pending",
                     "thread_id": thread_id,
@@ -270,12 +350,14 @@ class CrossFamilyOrchestrator:
             data = _mapping(params)
             if "session_id" in data and data["session_id"] is not None:
                 sid = strict_text(data["session_id"], field="session_id")
+                self.refresh(sid)
                 rec = self.store.get_session(sid)
                 if rec is None:
                     return {"code": "session_unknown", "session_id": sid}
                 return self.stop_thread(rec.thread_id)
             if "thread_id" in data and data["thread_id"] is not None:
                 tid = strict_text(data["thread_id"], field="thread_id")
+                self.refresh(tid)
                 return self.stop_thread(tid)
             raise SessionError("request_invalid", "session_id")
         except SessionError as err:
@@ -294,7 +376,11 @@ class CrossFamilyOrchestrator:
             prompt = data.get("prompt")
             depth = data.get("depth")
 
-            # Derive store-verified lineage, parent engine/family, and effective depth before policy check.
+            # Sync live daemon runs first, then derive store-verified lineage before policy check.
+            if type(parent_run_id) is str:
+                self.refresh(parent_run_id)
+            if type(thread_id) is str and thread_id != parent_run_id:
+                self.refresh(thread_id)
             validated_family = family_for_engine(target_engine, target_family)
             policy_descriptor = self.store.preview_subagent_spawn(
                 parent_run_id=parent_run_id,
@@ -336,33 +422,42 @@ class CrossFamilyOrchestrator:
                     launched = self._starter(launch_payload)
                 except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
                     self.store.complete_subagent(
-                        rec.subagent_id,
-                        status="failed",
-                        error=f"starter_error:{type(exc).__name__}",
+                        rec.subagent_id, status="failed", error=f"starter_error:{type(exc).__name__}",
                     )
-                    return {
-                        "code": "start_failed",
-                        "subagent_id": rec.subagent_id,
-                        "detail": type(exc).__name__,
-                    }
+                    return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": type(exc).__name__}
                 if isinstance(launched, Mapping):
+                    if launched.get("start_failed"):
+                        detail = launched.get("detail")
+                        text = detail if type(detail) is str and detail else "start_failed"
+                        self.store.complete_subagent(rec.subagent_id, status="failed", error=f"starter_error:{text}")
+                        return {"code": "start_failed", "subagent_id": rec.subagent_id, "detail": text}
                     child_run_id = launched.get("run_id") or launched.get("child_run_id")
                     if type(child_run_id) is str and child_run_id:
                         rec = self.store.update_subagent_launch(rec.subagent_id, child_run_id=child_run_id)
-                    status = launched.get("status")
-                    if status in TERMINAL_SUBAGENT_STATUSES:
-                        rec = self.store.complete_subagent(
-                            rec.subagent_id,
-                            status=status,
-                            result=launched.get("result"),
-                            error=launched.get("error"),
-                        )
-                    elif status is None and "result" in launched and not launched.get("async"):
-                        rec = self.store.complete_subagent(
-                            rec.subagent_id,
-                            status="completed",
-                            result=launched.get("result"),
-                        )
+                    stopped_during_launch = rec.status == "stopped" or self.store.is_thread_stopped(rec.child_thread_id)
+                    if stopped_during_launch:
+                        if self._stopper is not None and rec.child_run_id:
+                            confirmed = True
+                            try:
+                                verdict = self._stopper(rec)
+                            except Exception:  # noqa: BLE001 - unconfirmed stop stays pending
+                                confirmed = False
+                            else:
+                                if isinstance(verdict, Mapping) and verdict.get("code") not in ("stopped", "ended", None):
+                                    confirmed = False
+                            if confirmed:
+                                rec = self.store.complete_subagent(rec.subagent_id, status="stopped", error=None)
+                    else:
+                        status = launched.get("status")
+                        if status in TERMINAL_SUBAGENT_STATUSES:
+                            rec = self.store.complete_subagent(
+                                rec.subagent_id, status=status,
+                                result=launched.get("result"), error=launched.get("error"),
+                            )
+                        elif status is None and "result" in launched and not launched.get("async"):
+                            rec = self.store.complete_subagent(
+                                rec.subagent_id, status="completed", result=launched.get("result"),
+                            )
             handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
             rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)
             return {
@@ -404,6 +499,7 @@ class CrossFamilyOrchestrator:
             data = _mapping(params)
             sub_id = strict_text(data.get("subagent_id"), field="subagent_id")
             timeout_ms = _timeout_ms(data.get("timeout_ms"), DEFAULT_AWAIT_TIMEOUT_MS)
+            self.refresh(sub_id)
             rec, timed_out = self.store.await_subagent(sub_id, timeout_ms / 1000.0)
             if rec is None:
                 return {"code": "subagent_unknown", "subagent_id": sub_id}
@@ -440,7 +536,9 @@ class CrossFamilyOrchestrator:
     def list_thread_agents(self, params: Mapping[str, Any] | None) -> dict[str, Any]:
         try:
             data = _mapping(params)
-            root_tid, agents = self.store.list_thread_agents(data.get("thread_id"))
+            tid = data.get("thread_id")
+            self.refresh(tid if type(tid) is str else None)
+            root_tid, agents = self.store.list_thread_agents(tid)
             return {"code": "ok", "thread_id": root_tid, "agents": agents}
         except SessionError as err:
             return err.answer()

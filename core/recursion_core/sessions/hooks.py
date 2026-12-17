@@ -6,6 +6,13 @@ non-conflicting session read/turn methods (session.list, session.status,
 session.turn) into hooks.methods, and binds the orchestrator to the composition
 via weak-key lookup (orchestrator_of(hooks)).
 
+At service startup (SessionsService.start(context)), the service attaches a
+DaemonSessionsBridge to context.control and context.control_registry: pre-existing
+daemon runs are hydrated, every live run.start automatically populates a live
+session and root thread, session.list/session.status stay synced with the control
+registry, session.turn and cross-family subagent.spawn launch real daemon runs
+via run.start, and cascading Stops execute real run.stop calls.
+
 Code-Over-Doc Precedence: existing composition tests pin session.start as
 unimplemented in default daemon boot and session.stop as unregistered in default
 compose(); install(hooks, orchestrator, include_lifecycle_methods=True) enables
@@ -21,9 +28,11 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
+from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 from recursion_core.sessions.subagents import CrossFamilyOrchestrator
 
 __all__ = [
+    "DaemonSessionsBridge",
     "SessionsService",
     "handlers",
     "install",
@@ -37,11 +46,13 @@ SERVICE_NAME = "sessions"
 _ORCHESTRATORS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SERVICES: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
-_TRANSIENT_REFUSALS = frozenset({"request_invalid", "session_unknown", "scope_refused", "busy", "conflict"})
+_TRANSIENT_REFUSALS = frozenset(
+    {"request_invalid", "session_unknown", "scope_refused", "busy", "conflict", "start_failed"}
+)
 
 
 class SessionsService:
-    """S13 composition service hosting one CrossFamilyOrchestrator."""
+    """S13 composition service hosting one CrossFamilyOrchestrator bound to DaemonControl."""
 
     def __init__(self, orchestrator: CrossFamilyOrchestrator | None = None) -> None:
         self.name = SERVICE_NAME
@@ -49,6 +60,9 @@ class SessionsService:
         self._lock = threading.RLock()
         self._ready = False
         self.store = None
+        self.control = None
+        self.control_registry = None
+        self._bridge: DaemonSessionsBridge | None = None
 
     @property
     def ready(self) -> bool:
@@ -56,14 +70,35 @@ class SessionsService:
             return self._ready
 
     def start(self, context) -> None:
+        prev_bridge = None
+        new_bridge = None
         with self._lock:
+            prev_bridge, self._bridge = self._bridge, None
             self.store = getattr(context, "store", None)
+            self.control = getattr(context, "control", None)
+            self.control_registry = getattr(context, "control_registry", None)
+            if self.control is not None or self.control_registry is not None:
+                new_bridge = DaemonSessionsBridge(
+                    self.orchestrator,
+                    control=self.control,
+                    control_registry=self.control_registry,
+                )
+                self._bridge = new_bridge
             self._ready = True
+        if prev_bridge is not None:
+            prev_bridge.detach()
+        if new_bridge is not None:
+            new_bridge.attach()
 
     def stop(self, context=None) -> None:
         with self._lock:
+            bridge, self._bridge = self._bridge, None
             self._ready = False
             self.store = None
+            self.control = None
+            self.control_registry = None
+        if bridge is not None:
+            bridge.detach()
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         return self.orchestrator.dispatch(method, params)
@@ -76,6 +111,7 @@ def _session_tenant(orchestrator: CrossFamilyOrchestrator):
         sid = params.get("session_id") if isinstance(params, Mapping) else None
         if type(sid) is not str or not sid:
             raise NotAccepted({"code": "request_invalid", "detail": "session_id"})
+        orchestrator.refresh(sid)
         rec = orchestrator.store.get_session(sid)
         if rec is None:
             raise NotAccepted({"code": "session_unknown", "session_id": sid})

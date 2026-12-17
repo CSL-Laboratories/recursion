@@ -783,7 +783,27 @@ class DaemonControl:
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
+        self._observers_lock = threading.Lock()
+        self._run_observers = []
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
+
+    def add_run_observer(self, observer):
+        with self._observers_lock:
+            if observer not in self._run_observers:
+                self._run_observers.append(observer)
+
+    def remove_run_observer(self, observer):
+        with self._observers_lock:
+            self._run_observers = [item for item in self._run_observers if item != observer]
+
+    def _notify_run_observers(self, method, params, answer):
+        with self._observers_lock:
+            observers = tuple(self._run_observers)
+        for observer in observers:
+            try:
+                observer(method, params, answer)
+            except Exception:  # noqa: BLE001 - an observer failure never breaks control replies
+                log.exception('run observer failed on %s', method)
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
@@ -829,6 +849,8 @@ class DaemonControl:
             for run in answer['runs']:
                 if isinstance(run, dict):
                     self._observe(run, full=False)
+        if method in ('run.start', 'run.status', 'run.stop'):
+            self._notify_run_observers(method, params, answer)
         return answer
 
     def _list(self, params, reserved_bytes):
@@ -853,7 +875,10 @@ class DaemonControl:
             used += _wire_size(run) + (1 if i else 0)
             if used > budget and i:
                 kept = runs[:i]
-                return {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
+                paged = {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
+                self._notify_run_observers('run.list', params, paged)
+                return paged
+        self._notify_run_observers('run.list', params, answer)
         return answer
 
     def _is_table_method(self, method):

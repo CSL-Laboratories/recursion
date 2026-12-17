@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -174,8 +175,9 @@ class FleetJsonRoutesAndInventoryTests(unittest.TestCase):
         composed_hooks = control_hooks.compose()
         bare_hooks = control_hooks.bare()
         with contextlib.ExitStack() as stack:
-            if NOT_POSIX:
+            if sys.platform != "linux":
                 stack.enter_context(mock.patch.object(control_adapter, "require_launcher_platform", lambda: None))
+            if NOT_POSIX:
                 stack.enter_context(mock.patch.object(control_adapter, "owner_only_file", lambda _info: True))
             with self.assertRaises(control_adapter.RoutesUnreadable):
                 control_adapter.load_routes(routes_path)

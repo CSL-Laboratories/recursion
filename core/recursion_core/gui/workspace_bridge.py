@@ -1,0 +1,412 @@
+"""The workspace's live bridge over the GUI's ``ControlClient``: engines, sessions, runs, widgets, Stop.
+
+Every read and every act goes through the client, as the operator page's do: the route inventory
+(``client.routes``), the page methods (``client.control``, seam S11: ``session.*`` and ``run.*``)
+and the run Stop (``client.stop_run``). Answers come back as the control API gave them, with the
+workspace's own reading beside them, never in their place.
+
+Engines. The nine routed engines of the catalogue (``routes.engines.ROUTED``) are always listed. An
+engine with a route in the daemon's inventory carries that route; one without is listed from the
+catalogue and labelled so (``source: "catalogue"``, not configured). Nothing is invented: a start
+on an unconfigured engine is sent and the daemon's own refusal is shown.
+
+Sessions. When the daemon answers ``session.*`` (a sessions lane is composed), the workspace shows
+its sessions as they are. When it answers ``method_unknown`` or ``unsupported``, or the page path is
+not attached, the workspace BRIDGES: it keeps a bounded session record of its own (``mode:
+"bridged"``) and runs each turn as one ``run.start``, with the earlier turns of that session given
+to the engine as context in the prompt. The record lists every turn with its run id, so the state
+stays visible and every turn can be read (``run.status``) and stopped like any run.
+
+Subagents. A subagent is a run started for a parent run, usually on another engine family. The
+lineage (parent -> children, with each run's last seen state) is kept beside the runs.
+
+Stop goes only through ``client.stop_run`` and shows the state the control API reported: a Stop
+that is ``pending`` reads pending. Threads: one lock guards the bridge's records; no call to the
+client is made while it is held.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+
+from ..routes.engines import MATURITY, ROUTED
+from .client import ControlError
+from .workspace_stream import read_stream, usage_of
+from .workspace_widgets import compile_widgets, widgets_for
+
+__all__ = ["ENGINE_META", "SCHEMA", "BadInput", "WorkspaceBridge"]
+
+SCHEMA = "recursion.workspace.v1"
+TENANT = "workspace"
+ENGINE_META = {
+    "claude_code": ("Claude Code", "anthropic", "Anthropic"), "codex": ("Codex", "openai", "OpenAI"),
+    "opencode": ("OpenCode", "multi", "Multi-provider"), "antigravity": ("Antigravity", "google", "Google"),
+    "grok": ("Grok", "xai", "xAI"), "gemini_cli": ("Gemini CLI", "google", "Google"),
+    "cursor": ("Cursor", "cursor", "Cursor"), "pi": ("Pi", "multi", "Multi-provider"),
+    "hermes": ("Hermes", "nous", "Nous"),
+}
+LIVE_STATES = frozenset({"starting", "running", "stop_pending", "pending"})
+UNSUPPORTED = frozenset({"method_unknown", "unsupported"})
+MAX_PROMPT = 32768
+MAX_CONTEXT = 98304
+MAX_ANSWER_KEPT = 8192
+MAX_SESSIONS = 64
+MAX_TURNS = 128
+MAX_RUNS = 512
+MAX_TRACE = 32768
+_KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
+_RUN = re.compile(r"[A-Za-z0-9_.:-]{1,128}", re.ASCII)
+_SESSION = re.compile(r"ses-[A-Za-z0-9_-]{1,60}", re.ASCII)
+
+
+class BadInput(ValueError):
+    """A dispatch the bridge refuses before anything is sent. ``code`` names the field."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _text(params, name, limit, *, required=True):
+    value = params.get(name)
+    if value is None and not required:
+        return None
+    if type(value) is not str or not value.strip() or len(value) > limit:
+        raise BadInput(name)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BadInput(name) from None
+    return value
+
+
+def _engine(params, name="engine"):
+    value = params.get(name)
+    if type(value) is not str or value not in ENGINE_META:
+        raise BadInput(name)
+    return value
+
+
+def _ident(params, name, pattern, *, required=True):
+    value = params.get(name)
+    if value is None and not required:
+        return None
+    if type(value) is not str or not pattern.fullmatch(value):
+        raise BadInput(name)
+    return value
+
+
+def _key(params):
+    value = params.get("client_key")
+    if value is None:
+        return "ws-" + secrets.token_hex(12)
+    if type(value) is not str or not _KEY.fullmatch(value):
+        raise BadInput("client_key")
+    return value
+
+
+def _run_id_of(answer):
+    run = answer.get("run") if type(answer.get("run")) is dict else {}
+    for value in (answer.get("run_id"), run.get("run_id")):
+        if type(value) is str and _RUN.fullmatch(value):
+            return value
+    return None
+
+
+def _first_line(text, limit=80):
+    line = text.strip().splitlines()[0] if text.strip() else ""
+    return line if len(line) <= limit else line[:limit - 3] + "..."
+
+
+def _bounded(value, limit=MAX_TRACE):
+    try:
+        size = len(json.dumps(value, sort_keys=True))
+    except (TypeError, ValueError):
+        return {"withheld": "not JSON data"}
+    return value if size <= limit else {"withheld": "record larger than %d bytes" % limit}
+
+
+class WorkspaceBridge:
+    def __init__(self, client, *, clock=time.time) -> None:
+        self._client, self._clock = client, clock
+        self._lock = threading.Lock()
+        self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
+        self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
+
+    # -- the control API ---------------------------------------------------------------------
+    def _control(self, method, params) -> dict:
+        try:
+            return self._client.control(method, params)
+        except ControlError as exc:
+            if exc.refused == "not_found":
+                return {"code": "unsupported", "detail": "page_methods_not_attached"}
+            if exc.refused is not None:
+                return {"code": "unavailable", "detail": exc.refused}
+            if exc.code in ("method_invalid", "params_invalid"):
+                return {"code": "request_invalid", "detail": exc.code}
+            return {"code": "outcome_unknown", "detail": exc.code}
+
+    def engines(self) -> dict:
+        try:
+            routes, live, detail = self._client.routes(), True, "control API attached"
+        except ControlError as exc:
+            routes, live, detail = [], False, exc.code
+        rows = []
+        for name in ROUTED:
+            label, family, family_label = ENGINE_META.get(name, (name, "other", "Other"))
+            route = next((r for r in routes if type(r) is dict and r.get("engine") == name), None)
+            row = {"name": name, "label": label, "family": family, "family_label": family_label,
+                   "maturity": MATURITY.get(name), "source": "catalogue", "configured": False,
+                   "route_id": None, "blocker": None}
+            if route is not None:
+                blocker = route.get("blocker")
+                row.update(source="route", configured=route.get("configured") is True,
+                           route_id=route.get("id") if type(route.get("id")) is str else None,
+                           blocker=blocker[:240] if type(blocker) is str and blocker else None)
+            rows.append(row)
+        return {"live": live, "detail": detail, "engines": rows}
+
+    # -- records -----------------------------------------------------------------------------
+    def _note_run(self, run_id, **fields) -> None:
+        with self._lock:
+            entry = self._runs.setdefault(run_id, {"run_id": run_id, "parent_run_id": None, "role": "run",
+                                                   "session_id": None, "engine": None, "state": None,
+                                                   "title": "", "started_at": self._clock()})
+            entry.update({k: v for k, v in fields.items() if v is not None})
+            self._runs.move_to_end(run_id)
+            while len(self._runs) > MAX_RUNS:
+                self._runs.popitem(last=False)
+
+    def lineage(self) -> list:
+        with self._lock:
+            rows = [dict(r) for r in self._runs.values()]
+        for row in rows:
+            row["family"] = ENGINE_META.get(row.get("engine"), ("", "other", ""))[1]
+        return rows
+
+    def _bridged_view(self, session) -> dict:
+        turns = [dict(t) for t in session["turns"]]
+        with self._lock:
+            for turn in turns:
+                seen = self._runs.get(turn.get("run_id") or "")
+                turn["state"] = seen.get("state") if seen else turn.get("state")
+        live = any(t.get("state") in LIVE_STATES for t in turns)
+        return {**{k: v for k, v in session.items() if k != "turns"}, "turns": turns,
+                "state": "live" if live else "idle"}
+
+    def _bridged(self, session_id):
+        with self._lock:
+            session = self._sessions.get(session_id)
+            return None if session is None else {**session, "turns": [dict(t) for t in session["turns"]]}
+
+    def sessions(self) -> dict:
+        answer = self._control("session.list", {"limit": 100})
+        with self._lock:
+            kept = [{**s, "turns": [dict(t) for t in s["turns"]]} for s in reversed(self._sessions.values())]
+        bridged = [self._bridged_view(s) for s in kept]
+        if answer.get("code") == "ok" and type(answer.get("sessions")) is list:
+            live = [{**s, "mode": "live"} for s in answer["sessions"] if type(s) is dict]
+            return {"mode": "live", "detail": "the daemon's sessions", "sessions": bridged + live}
+        mode = "bridged" if answer.get("code") in UNSUPPORTED else "unavailable"
+        return {"mode": mode, "detail": "%s: %s" % (answer.get("code"), answer.get("detail")),
+                "sessions": bridged}
+
+    def runs(self, limit=50) -> dict:
+        answer = self._control("run.list", {"limit": limit})
+        runs = answer.get("runs") if type(answer.get("runs")) is list else []
+        for run in runs:
+            if type(run) is dict and type(run.get("run_id")) is str:
+                with self._lock:
+                    if run["run_id"] in self._runs:
+                        self._runs[run["run_id"]]["state"] = run.get("state")
+        return {"code": answer.get("code"), "detail": answer.get("detail"),
+                "runs": [_bounded(r, 4096) for r in runs if type(r) is dict]}
+
+    def bootstrap(self) -> dict:
+        engines = self.engines()
+        return {"schema": SCHEMA, "connection": {"live": engines["live"], "detail": engines["detail"]},
+                "engines": engines["engines"], "sessions": self.sessions(), "runs": self.runs(),
+                "lineage": self.lineage(), "families": sorted({m[1] for m in ENGINE_META.values()}),
+                "limits": {"prompt": MAX_PROMPT, "sessions": MAX_SESSIONS, "turns": MAX_TURNS},
+                "stop": {"path": "/api/workspace/stop", "confirm": "explicit"}}
+
+    # -- starts ------------------------------------------------------------------------------
+    def _start_run(self, engine, prompt, key, *, title, session_id=None, parent=None, role="run") -> dict:
+        answer = self._control("run.start", {"tenant": TENANT, "engine": engine, "prompt": prompt,
+                                             "client_key": key})
+        run_id = _run_id_of(answer)
+        if run_id is not None:
+            state = answer.get("run", {}).get("state") if type(answer.get("run")) is dict else None
+            self._note_run(run_id, engine=engine, session_id=session_id, parent_run_id=parent, role=role,
+                           title=_first_line(title), state=state or answer.get("code"))
+        return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id,
+                "answer": _bounded(answer, 8192)}
+
+    def _context_prompt(self, session, prompt) -> tuple[str, int]:
+        parts, used, count = [], len(prompt), 0
+        for turn in reversed(session["turns"]):
+            piece = "User: %s\nAssistant: %s" % (turn.get("prompt", ""), turn.get("answer") or "(no answer read)")
+            if used + len(piece) > MAX_CONTEXT:
+                break
+            parts.insert(0, piece)
+            used, count = used + len(piece), count + 1
+        if not parts:
+            return prompt, 0
+        head = ("Earlier turns of this conversation (Recursion workspace session %s):\n\n"
+                % session["session_id"])
+        return head + "\n\n".join(parts) + "\n\nUser (this turn): " + prompt, count
+
+    def session_start(self, params) -> dict:
+        engine, prompt, key = _engine(params), _text(params, "prompt", MAX_PROMPT), _key(params)
+        answer = self._control("session.start", {"command_id": key, "tenant": TENANT, "engine": engine,
+                                                 "prompt": prompt})
+        if answer.get("code") not in UNSUPPORTED:
+            return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
+        label, family, _ = ENGINE_META[engine]
+        session = {"session_id": "ses-ws" + secrets.token_hex(8), "mode": "bridged", "engine": engine,
+                   "family": family, "title": _first_line(prompt), "created_at": self._clock(), "turns": [],
+                   "bridged_because": "%s: %s" % (answer.get("code"), answer.get("detail"))}
+        with self._lock:
+            self._sessions[session["session_id"]] = session
+            while len(self._sessions) > MAX_SESSIONS:
+                self._sessions.popitem(last=False)
+        return self._bridged_turn(session["session_id"], engine, prompt, key)
+
+    def _bridged_turn(self, session_id, engine, prompt, key) -> dict:
+        session = self._bridged(session_id)
+        if session is None:
+            raise BadInput("session_id")
+        if len(session["turns"]) >= MAX_TURNS:
+            return {"code": "request_invalid", "detail": "turn_limit", "mode": "bridged"}
+        full, context = self._context_prompt(session, prompt)
+        started = self._start_run(engine, full, key, title=prompt, session_id=session_id, role="turn")
+        turn = {"turn_id": "turn-ws%d" % (len(session["turns"]) + 1), "run_id": started["run_id"],
+                "engine": engine, "prompt": prompt, "context_turns": context, "answer": None,
+                "started_at": self._clock(), "state": started["code"]}
+        with self._lock:
+            kept = self._sessions.get(session_id)
+            if kept is not None:
+                kept["turns"].append(turn)
+                self._sessions.move_to_end(session_id)
+        view = self._bridged(session_id)
+        return {"code": started["code"], "detail": started["detail"], "mode": "bridged",
+                "run_id": started["run_id"], "turn": turn, "answer": started["answer"],
+                "session": self._bridged_view(view) if view is not None else None}
+
+    def session_turn(self, params) -> dict:
+        session_id = _ident(params, "session_id", _SESSION)
+        prompt, key = _text(params, "prompt", MAX_PROMPT), _key(params)
+        if self._bridged(session_id) is not None:
+            return self._bridged_turn(session_id, _engine(params), prompt, key)
+        revision = params.get("expected_revision")
+        if type(revision) is not int or revision < 1:
+            raise BadInput("expected_revision")
+        answer = self._control("session.turn", {"command_id": key, "session_id": session_id, "text": prompt,
+                                                "expected_revision": revision})
+        return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
+
+    def session_status(self, params) -> dict:
+        session_id = _ident(params, "session_id", _SESSION)
+        kept = self._bridged(session_id)
+        if kept is not None:
+            return {"code": "ok", "mode": "bridged", "session": self._bridged_view(kept)}
+        answer = self._control("session.status", {"session_id": session_id})
+        return {"code": answer.get("code"), "mode": "live", "answer": _bounded(answer)}
+
+    def run_start(self, params) -> dict:
+        engine, prompt, key = _engine(params), _text(params, "prompt", MAX_PROMPT), _key(params)
+        parent = _ident(params, "parent_run_id", _RUN, required=False)
+        session_id = _ident(params, "session_id", _SESSION, required=False)
+        role = "subagent" if parent is not None else "run"
+        return self._start_run(engine, prompt, key, title=prompt, session_id=session_id, parent=parent, role=role)
+
+    def subagent(self, params) -> dict:
+        if params.get("parent_run_id") is None:
+            raise BadInput("parent_run_id")
+        return self.run_start(params)
+
+    # -- reads -------------------------------------------------------------------------------
+    def run_status(self, params) -> dict:
+        run_id = _ident(params, "run_id", _RUN)
+        answer = self._control("run.status", {"run_id": run_id})
+        run = answer.get("run") if type(answer.get("run")) is dict else None
+        if answer.get("code") != "ok" or run is None:
+            return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
+        streamed = read_stream(run.get("output"))
+        result = run.get("result") if type(run.get("result")) is dict else None
+        text, widgets = widgets_for(result, params.get("viewport")) if result else ("", [])
+        if not text:
+            text, more = widgets_for({"text": streamed["text"]}, params.get("viewport"))
+            widgets = widgets or more
+        state = run.get("state") if type(run.get("state")) is str else "unknown"
+        done = state not in LIVE_STATES
+        self._note_run(run_id, state=state, engine=run.get("engine") if type(run.get("engine")) is str else None)
+        if done and text:
+            self._keep_answer(run_id, text)
+        trace = {k: v for k, v in run.items() if k != "output"}
+        if result is not None:
+            trace["result"] = {k: v for k, v in result.items() if k != "text"}
+        observed = run.get("observed") if type(run.get("observed")) is dict else {}
+        return {"code": "ok", "run_id": run_id, "state": state, "live": not done, "text": text,
+                "tools": streamed["tools"], "widgets": widgets, "usage": usage_of(result, streamed),
+                "result": None if result is None else {k: result.get(k) for k in ("status", "code", "detail")},
+                "observed": observed.get("state"), "stream_lines": streamed["lines"],
+                "trace": _bounded(trace), "lineage": self._lineage_of(run_id)}
+
+    def _keep_answer(self, run_id, text) -> None:
+        with self._lock:
+            for session in self._sessions.values():
+                for turn in session["turns"]:
+                    if turn.get("run_id") == run_id and turn.get("answer") is None:
+                        turn["answer"] = text[:MAX_ANSWER_KEPT]
+                        return
+
+    def _lineage_of(self, run_id) -> dict:
+        with self._lock:
+            entry = dict(self._runs.get(run_id) or {})
+            children = [r["run_id"] for r in self._runs.values() if r.get("parent_run_id") == run_id]
+        return {"parent_run_id": entry.get("parent_run_id"), "role": entry.get("role"), "children": children}
+
+    # -- Stop --------------------------------------------------------------------------------
+    def stop(self, run_id) -> dict:
+        """The run Stop through ``client.stop_run``; the state shown is the one the control API reported."""
+        try:
+            data = self._client.stop_run(run_id)
+        except ControlError as exc:
+            if exc.code == "run_id_invalid":
+                return {"code": "refused", "sent": False, "detail": exc.code, "state": None}
+            if exc.refused is not None:
+                return {"code": "refused", "sent": True, "detail": exc.refused, "state": None}
+            return {"code": "unknown", "sent": True, "detail": exc.code, "state": None,
+                    "note": "The control API did not answer; check the run before assuming it stopped."}
+        state = data.get("state") if type(data.get("state")) is str else None
+        if state is not None:
+            self._note_run(run_id, state=state)
+        return {"code": data.get("code") if type(data.get("code")) is str else "not reported", "sent": True,
+                "state": state or "not reported", "run_id": run_id, "answer": _bounded(data, 8192)}
+
+    # -- the dispatch table ------------------------------------------------------------------
+    def dispatch(self, op, params) -> dict:
+        if type(params) is not dict:
+            raise BadInput("params")
+        if op == "run.stop":
+            if params.get("confirm") != "explicit":
+                raise BadInput("confirm")
+            return self.stop(_ident(params, "run_id", _RUN))
+        table = {
+            "bootstrap": lambda p: self.bootstrap(), "engines": lambda p: self.engines(),
+            "session.list": lambda p: self.sessions(), "session.start": self.session_start,
+            "session.turn": self.session_turn, "session.status": self.session_status,
+            "run.list": lambda p: self.runs(), "run.start": self.run_start, "run.status": self.run_status,
+            "subagent.spawn": self.subagent, "lineage": lambda p: {"code": "ok", "lineage": self.lineage()},
+            "surface.compile": lambda p: compile_widgets(p.get("doc"), p.get("viewport")),
+        }
+        handler = table.get(op) if type(op) is str else None
+        if handler is None:
+            raise BadInput("op")
+        return handler(params)

@@ -1,0 +1,445 @@
+"""The workspace's ES module: ``APP_JS`` is ``workspace_render.RENDER_JS`` followed by the application.
+
+The application talks only to this origin: ``GET /api/workspace/bootstrap``, ``POST
+/api/workspace/dispatch`` and ``POST /api/workspace/stop``, with ``credentials: "same-origin"``
+(the device cookie the core's door reads) and a JSON body, so a cross-site form cannot forge one.
+
+* Rail: threads (bridged or live sessions) with engine family badges and search; the
+  cross-family subagent lineage tree with live status pills; the dark/light theme toggle.
+* Stream: user bubbles, assistant answers (text, code, diffs), tool-call and trace cards, S1
+  widgets; each run is polled through ``run.status`` while it is live.
+* Composer: auto-growing textarea (Enter sends, Shift+Enter is a new line), the engine picker,
+  the subagent switch and picker, Send, and Stop: two presses (the second confirms), then the
+  state the control API reported, ``pending`` included, never an invented "stopped".
+* Telemetry: connection pill and six figures. TTFT is OBSERVED by this page (first answer text
+  seen, at poll granularity); token counts, cache reads and cost are the ones the run REPORTED;
+  a figure nobody reported shows ``--``.
+"""
+
+from __future__ import annotations
+
+from .workspace_render import RENDER_JS
+
+__all__ = ["APP_JS"]
+
+_APP = r"""
+// -- application -----------------------------------------------------------------------------
+const S = { engines: [], byName: new Map(), live: false, mode: "", threads: new Map(), current: null,
+            lineage: new Map(), views: new Map(), polls: new Set(), stopArmed: null, focusRun: null };
+const SUGGESTIONS = [
+  ["Review my last diff", "Find bugs and risky changes before I merge."],
+  ["Explain this repository", "Map the main modules and how they connect."],
+  ["Write tests for a module", "Cover the edge cases with plain unittest."],
+  ["Plan a refactor", "Split a large file into focused modules."]];
+
+async function api(path, body) {
+  const init = body === undefined
+    ? { method: "GET", credentials: "same-origin", headers: { Accept: "application/json" } }
+    : { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(body) };
+  try {
+    const res = await fetch(path, init);
+    let data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    return { ok: res.ok, status: res.status, data };
+  } catch (_) {
+    return { ok: false, status: 0, data: null };
+  }
+}
+const dispatch = (op, params) => api("/api/workspace/dispatch", { op, params });
+function key() {
+  const b = new Uint8Array(12);
+  crypto.getRandomValues(b);
+  return "wsk-" + Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+const meta = (name) => S.byName.get(name) || { name, label: name || "engine", family: "other", family_label: "" };
+
+// -- connection and telemetry ------------------------------------------------------------------
+function setConn(state, label, detail) {
+  const el = $("conn");
+  el.dataset.state = state;
+  $("conn-label").textContent = label;
+  el.title = detail || "";
+}
+const fmtTok = (n) => n === null || n === undefined ? null : n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k" : String(n);
+function setMetric(id, text, title) { const el = $(id); el.textContent = text; el.parentElement.title = title || ""; }
+function updateMetrics() {
+  const t = S.current ? S.threads.get(S.current) : null;
+  const eng = meta(t ? t.engine : $("engine-picker").value);
+  setMetric("m-engine", eng.label + (eng.family_label ? " - " + eng.family_label : ""), "Active engine and model family");
+  const last = t && t.turns.length ? t.turns[t.turns.length - 1] : null;
+  const st = last ? S.views.get(last.run_id) : null;
+  const m = st ? st.metrics : {};
+  setMetric("m-ttft", m.ttft ? Math.round(m.ttft) + " ms" : "--", "Time to first answer text, observed by this page at poll granularity");
+  const u = (st && st.usage) || {};
+  const secs = u.duration_ms ? u.duration_ms / 1000 : m.done && m.t0 ? (m.done - m.t0) / 1000 : null;
+  setMetric("m-tps", u.output_tokens && secs ? (u.output_tokens / secs).toFixed(1) + " tok/s" : "--",
+    "Reported output tokens over " + (u.duration_ms ? "the reported duration" : "the observed duration"));
+  setMetric("m-cache", u.cache_hit_pct === null || u.cache_hit_pct === undefined ? "--" : u.cache_hit_pct + "%",
+    "Prompt tokens read from cache, as reported: cache reads / (input + cache reads)");
+  const subs = [...S.lineage.values()].filter((r) => r.role === "subagent");
+  setMetric("m-sub", subs.filter((r) => tone(r.state) === "live").length + " live / " + subs.length, "Cross-family subagent runs");
+  const ctx = [u.input_tokens, u.cache_read_tokens, u.cache_write_tokens].some((v) => v !== null && v !== undefined)
+    ? (u.input_tokens || 0) + (u.cache_read_tokens || 0) + (u.cache_write_tokens || 0) : null;
+  const parts = [ctx !== null ? fmtTok(ctx) + " ctx" : null, u.cost_usd !== null && u.cost_usd !== undefined ? "$" + Number(u.cost_usd).toFixed(4) : null].filter(Boolean);
+  setMetric("m-cost", parts.join(" / ") || "--", "Context tokens and cost of the last turn, as reported" + (u.source ? " (" + u.source + ")" : ""));
+}
+
+// -- engines -------------------------------------------------------------------------------------
+function fillPickers() {
+  const main = $("engine-picker"), sub = $("subagent-picker");
+  const keep = main.value, keepSub = sub.value;
+  const groups = (sel) => {
+    sel.replaceChildren();
+    const conf = S.engines.filter((e) => e.configured), cat = S.engines.filter((e) => !e.configured);
+    const opt = (e) => h("option", { value: e.name }, e.label + " - " + e.family_label + (e.configured ? "" : " (not configured)"));
+    if (conf.length) sel.append(h("optgroup", { label: "Configured routes" }, conf.map(opt)));
+    if (cat.length) sel.append(h("optgroup", { label: "Catalogue (no route configured)" }, cat.map(opt)));
+  };
+  groups(main); groups(sub);
+  const first = (S.engines.find((e) => e.configured) || S.engines[0] || {}).name;
+  main.value = keep && S.byName.has(keep) ? keep : first || "";
+  const other = S.engines.find((e) => e.configured && e.family !== meta(main.value).family) ||
+    S.engines.find((e) => e.family !== meta(main.value).family);
+  sub.value = keepSub && S.byName.has(keepSub) ? keepSub : (other ? other.name : main.value);
+  syncComposer();
+}
+
+// -- rail --------------------------------------------------------------------------------------
+function threadFromSession(s) {
+  const turns = (s.turns || []).map((t) => ({ prompt: t.prompt || t.text || "", run_id: t.run_id || null,
+    engine: t.engine || s.engine, subagents: [], context: t.context_turns || 0 }));
+  const eng = s.engine || (s.route && s.route.engine) || (turns[0] && turns[0].engine) || "";
+  return { id: s.session_id, title: s.title || (turns[0] && turns[0].prompt) || s.session_id, engine: eng,
+           mode: s.mode || "live", revision: s.revision || null, state: s.state || "", turns };
+}
+function renderRail() {
+  const q = $("thread-search").value.trim().toLowerCase();
+  const list = $("thread-list");
+  const rows = [...S.threads.values()].reverse().filter((t) =>
+    !q || t.title.toLowerCase().includes(q) || meta(t.engine).label.toLowerCase().includes(q));
+  list.replaceChildren(...rows.map((t) => {
+    const m = meta(t.engine);
+    const b = h("button", { type: "button", class: "thread", "aria-current": S.current === t.id ? "true" : "false",
+      on: { click: () => openThread(t.id) } },
+      h("span", { class: "thread-title" }, t.title),
+      h("span", { class: "thread-meta" }, familyBadge(m.label, m.family), t.mode === "bridged" ? "bridged" : "live session",
+        " - " + t.turns.length + (t.turns.length === 1 ? " turn" : " turns")));
+    return h("li", null, b);
+  }));
+  $("threads-empty").hidden = rows.length > 0;
+  $("threads-empty").textContent = q ? "No thread matches." : "No threads yet. Start one below.";
+  renderLineage();
+}
+function renderLineage() {
+  const rows = [...S.lineage.values()];
+  const kids = new Map();
+  for (const r of rows) if (r.parent_run_id) (kids.get(r.parent_run_id) || kids.set(r.parent_run_id, []).get(r.parent_run_id)).push(r);
+  const node = (r) => {
+    const m = meta(r.engine);
+    const children = kids.get(r.run_id) || [];
+    return h("li", null, h("div", { class: "node" }, familyBadge(m.label, m.family), pill(r.state), h("span", { class: "rid", title: r.run_id }, r.run_id)),
+      children.length ? h("ul", null, children.map(node)) : null);
+  };
+  const roots = [...kids.keys()].map((id) => S.lineage.get(id) || { run_id: id, engine: "", state: "unknown" });
+  $("lineage-tree").replaceChildren(...roots.map(node));
+  const subs = rows.filter((r) => r.role === "subagent").length;
+  $("lineage-count").textContent = String(subs);
+  $("lineage-empty").hidden = roots.length > 0;
+  updateMetrics();
+}
+
+// -- stream ------------------------------------------------------------------------------------
+function scrollDown() { const s = $("stream"); s.scrollTop = s.scrollHeight; }
+function showEmpty(on) { $("empty").hidden = !on; }
+function userMsg(text) { return h("li", { class: "msg msg-user" }, h("div", { class: "bubble" }, text)); }
+function assistantMsg(engine) {
+  const m = meta(engine);
+  const head = h("div", { class: "msg-head" }, familyBadge(m.label, m.family));
+  const content = h("div", { class: "content" }, h("span", { class: "typing", "aria-label": "waiting for the engine" }, h("i"), h("i"), h("i")));
+  const extra = h("div"), subs = h("div"), foot = h("div", { class: "msg-foot" });
+  const li = h("li", { class: "msg msg-assistant" }, h("div", { class: "avatar", "aria-hidden": "true" }, "R"),
+    h("div", { class: "msg-body" }, head, content, extra, subs, foot));
+  return { li, head, content, extra, subs, foot, state: null };
+}
+function note(into, text, t) { into.append(h("p", { class: "note", "data-tone": t || "" }, text)); }
+
+function paint(view, st) {
+  const prev = view.lastText;
+  view.head.replaceChildren(view.head.firstChild, pill(st.state), h("span", { class: "run-id", title: st.run_id }, st.run_id));
+  if (st.text && st.text !== prev) {
+    view.content.replaceChildren();
+    renderText(st.text, view.content);
+    view.lastText = st.text;
+    const copy = st.text;
+    view.foot.replaceChildren(copyButton(() => copy, "Copy answer"));
+  } else if (!st.text && !st.live) {
+    view.content.replaceChildren();
+    note(view.content, st.result && st.result.detail ? "No answer text. " + st.result.detail : "No answer text was reported for this run.", "warn");
+  }
+  const openTrace = view.extra.querySelector("details.trace[open]") !== null;
+  view.extra.replaceChildren(...(st.tools || []).map(toolCard), st.widgets && st.widgets.length ? widgetSet(st.widgets) : "",
+    traceCard(st, openTrace));
+}
+
+function track(runId, view, t0, isMain) {
+  if (!runId || S.polls.has(runId)) return;
+  S.polls.add(runId);
+  const metrics = { t0, ttft: null, done: null };
+  let n = 0;
+  const tick = async () => {
+    const width = Math.max(320, Math.min(1600, Math.round($("stream").clientWidth - 120)));
+    const r = await dispatch("run.status", { run_id: runId, viewport: { width, height: 1400, dpr_milli: Math.round((window.devicePixelRatio || 1) * 1000) } });
+    if (!r.ok || !r.data || r.data.code !== "ok") {
+      view.content.replaceChildren();
+      note(view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
+      S.polls.delete(runId);
+      return;
+    }
+    const st = r.data;
+    if (st.text && metrics.ttft === null && t0) metrics.ttft = performance.now() - t0;
+    if (!st.live && metrics.done === null) metrics.done = performance.now();
+    st.metrics = metrics;
+    S.views.set(runId, st);
+    const row = S.lineage.get(runId);
+    if (row) row.state = st.state;
+    paint(view, st);
+    if (isMain && S.focusRun === runId) scrollDown();
+    updateMetrics();
+    renderLineage();
+    syncComposer();
+    if (st.live) setTimeout(tick, n++ < 20 ? 900 : 2500);
+    else S.polls.delete(runId);
+  };
+  tick();
+}
+
+function renderTurn(thread, turn, t0) {
+  $("messages").append(userMsg(turn.prompt));
+  const view = assistantMsg(turn.engine || thread.engine);
+  $("messages").append(view.li);
+  if (turn.context) note(view.foot, "Bridged turn: " + turn.context + " earlier turn(s) sent to the engine as context.");
+  if (turn.run_id) track(turn.run_id, view, t0, true);
+  for (const sub of turn.subagents || []) spawnView(view, sub, t0);
+  return view;
+}
+function spawnView(parentView, sub, t0) {
+  const m = meta(sub.engine);
+  const v = assistantMsg(sub.engine);
+  const box = h("section", { class: "subagent fam-" + m.family, "aria-label": "Subagent " + m.label },
+    h("div", { class: "subagent-head" }, "Cross-family subagent (" + (m.family_label || "other family") + ")"),
+    v.head, v.content, v.extra, v.foot);
+  parentView.subs.append(box);
+  if (sub.run_id) track(sub.run_id, v, t0, false);
+  else note(v.content, "Subagent not started: " + (sub.detail || sub.code || "refused"), "err");
+}
+
+function openThread(id) {
+  S.current = id;
+  const t = S.threads.get(id);
+  $("messages").replaceChildren();
+  showEmpty(!t || !t.turns.length);
+  if (t) {
+    $("engine-picker").value = S.byName.has(t.engine) ? t.engine : $("engine-picker").value;
+    for (const turn of t.turns) renderTurn(t, turn, null);
+  }
+  $("app").dataset.rail = "";
+  renderRail();
+  syncComposer();
+  scrollDown();
+}
+
+// -- composer ------------------------------------------------------------------------------------
+function liveRuns() {
+  const t = S.current ? S.threads.get(S.current) : null;
+  if (!t) return [];
+  const ids = t.turns.flatMap((x) => [x.run_id, ...(x.subagents || []).map((s) => s.run_id)]).filter(Boolean);
+  return ids.filter((id) => { const st = S.views.get(id); return st ? st.live : S.polls.has(id); });
+}
+function syncComposer() {
+  const text = $("composer-input").value.trim();
+  $("send-btn").disabled = !text || !$("engine-picker").value;
+  const running = liveRuns().length > 0;
+  $("stop-btn").disabled = !running;
+  if (!running) disarmStop();
+  $("subagent-wrap").hidden = !$("subagent-toggle").checked;
+  updateMetrics();
+}
+function grow() {
+  const ta = $("composer-input");
+  ta.style.height = "auto";
+  ta.style.height = Math.min(ta.scrollHeight, Math.round(window.innerHeight * 0.4)) + "px";
+}
+function status(text) { $("composer-status").textContent = text || ""; $("composer-status").title = text || ""; }
+
+async function send(ev) {
+  if (ev) ev.preventDefault();
+  const prompt = $("composer-input").value.trim();
+  const engine = $("engine-picker").value;
+  if (!prompt || !engine) return;
+  $("composer-input").value = "";
+  grow();
+  const thread = S.current ? S.threads.get(S.current) : null;
+  const t0 = performance.now();
+  showEmpty(false);
+  $("messages").append(userMsg(prompt));
+  const view = assistantMsg(engine);
+  $("messages").append(view.li);
+  scrollDown();
+  status("Sending");
+  const params = { prompt, engine, client_key: key() };
+  let r;
+  if (thread && thread.id) {
+    r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
+  } else {
+    r = await dispatch("session.start", params);
+  }
+  const d = r.data || {};
+  status("");
+  if (!r.ok) {
+    view.content.replaceChildren();
+    note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
+    return;
+  }
+  const session = d.session || (d.answer && d.answer.session);
+  const runId = d.run_id || null;
+  let t = thread;
+  if (session && session.session_id) {
+    const fresh = threadFromSession({ ...session, mode: d.mode || session.mode });
+    t = S.threads.get(fresh.id) || fresh;
+    t.revision = fresh.revision || t.revision;
+    if (!S.threads.has(t.id)) S.threads.set(t.id, t);
+    if (d.mode === "bridged") t.turns = fresh.turns.map((x, i) => ({ ...x, subagents: (t.turns[i] || {}).subagents || [] }));
+    S.current = t.id;
+  }
+  const turn = t ? t.turns[t.turns.length - 1] : null;
+  if (!runId) {
+    view.content.replaceChildren();
+    const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
+    note(view.content, d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused"), d.code === "ok" ? "" : "err");
+    renderRail();
+    return;
+  }
+  S.lineage.set(runId, { run_id: runId, engine, role: "turn", state: d.code, parent_run_id: null });
+  S.focusRun = runId;
+  if (turn && turn.context) note(view.foot, "Bridged turn: " + turn.context + " earlier turn(s) sent to the engine as context.");
+  track(runId, view, t0, true);
+  if ($("subagent-toggle").checked) {
+    const subEngine = $("subagent-picker").value;
+    const s = await dispatch("subagent.spawn", { prompt, engine: subEngine, parent_run_id: runId,
+      session_id: t ? t.id : null, client_key: key() });
+    const sd = s.data || {};
+    const sub = { run_id: sd.run_id || null, engine: subEngine, code: sd.code, detail: sd.detail || (sd.answer && sd.answer.detail) };
+    if (turn) turn.subagents = [...(turn.subagents || []), sub];
+    if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId });
+    spawnView(view, sub, t0);
+  }
+  renderRail();
+  syncComposer();
+}
+
+function disarmStop() {
+  if (S.stopArmed) clearTimeout(S.stopArmed);
+  S.stopArmed = null;
+  $("stop-btn").dataset.confirm = "false";
+  $("stop-label").textContent = "Stop";
+}
+async function stop() {
+  const ids = liveRuns();
+  if (!ids.length) return;
+  if (!S.stopArmed) {
+    $("stop-btn").dataset.confirm = "true";
+    $("stop-label").textContent = "Confirm stop (" + ids.length + ")";
+    status("Press again to stop " + ids.length + " run(s)");
+    S.stopArmed = setTimeout(() => { disarmStop(); status(""); }, 4000);
+    return;
+  }
+  disarmStop();
+  status("Stop sent");
+  const said = [];
+  for (const id of ids) {
+    const r = await api("/api/workspace/stop", { run_id: id, confirm: "explicit" });
+    const d = r.data || {};
+    said.push(d.state && d.state !== "not reported" ? d.state : d.code === "unknown" ? "unknown (no answer)" : d.detail || d.code || "HTTP " + r.status);
+  }
+  status("Stop: " + [...new Set(said)].join(", ") + " (as reported)");
+}
+
+// -- startup -------------------------------------------------------------------------------------
+async function bootstrap(first) {
+  const r = await api("/api/workspace/bootstrap");
+  if (!r.ok || !r.data) {
+    S.live = false;
+    setConn("offline", "Offline", r.status === 401 ? "This device is not authenticated" : r.status ? "HTTP " + r.status : "The daemon did not answer");
+    return;
+  }
+  const d = r.data;
+  S.live = !!(d.connection && d.connection.live);
+  setConn(S.live ? "live" : "offline", S.live ? "Live Connected" : "Offline", (d.connection && d.connection.detail) || "");
+  S.engines = d.engines || [];
+  S.byName = new Map(S.engines.map((e) => [e.name, e]));
+  if (first) fillPickers();
+  const sessions = (d.sessions && d.sessions.sessions) || [];
+  S.mode = (d.sessions && d.sessions.mode) || "";
+  $("session-mode").textContent = S.mode === "live" ? "live sessions" : S.mode === "bridged" ? "bridged over runs" : "";
+  $("session-mode").title = (d.sessions && d.sessions.detail) || "";
+  for (const s of sessions) {
+    const t = threadFromSession(s);
+    const had = S.threads.get(t.id);
+    if (had) { t.turns.forEach((x, i) => { x.subagents = (had.turns[i] || {}).subagents || []; }); }
+    S.threads.set(t.id, had && had.turns.length > t.turns.length ? had : t);
+  }
+  for (const row of d.lineage || []) S.lineage.set(row.run_id, { ...(S.lineage.get(row.run_id) || {}), ...row });
+  renderRail();
+}
+
+function applyTheme(theme) {
+  if (theme) document.documentElement.dataset.theme = theme;
+  const light = (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")) === "light";
+  $("theme-label").textContent = light ? "Dark mode" : "Light mode";
+  $("theme-toggle").setAttribute("aria-pressed", String(light));
+}
+
+function init() {
+  let saved = null;
+  try { saved = localStorage.getItem("recursion.theme"); } catch (_) { saved = null; }
+  applyTheme(saved === "light" || saved === "dark" ? saved : null);
+  $("theme-toggle").addEventListener("click", () => {
+    const light = $("theme-toggle").getAttribute("aria-pressed") === "true";
+    applyTheme(light ? "dark" : "light");
+    try { localStorage.setItem("recursion.theme", light ? "dark" : "light"); } catch (_) { /* private mode */ }
+  });
+  $("suggestions").replaceChildren(...SUGGESTIONS.map(([title, sub]) => h("li", null,
+    h("button", { type: "button", class: "suggestion", on: { click: () => {
+      $("composer-input").value = title + ": " + sub; grow(); syncComposer(); $("composer-input").focus(); } } },
+      h("strong", null, title), h("span", null, sub)))));
+  $("composer").addEventListener("submit", send);
+  $("composer-input").addEventListener("input", () => { grow(); syncComposer(); });
+  $("composer-input").addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (!$("send-btn").disabled) send(); }
+  });
+  $("engine-picker").addEventListener("change", syncComposer);
+  $("subagent-toggle").addEventListener("change", syncComposer);
+  $("stop-btn").addEventListener("click", stop);
+  $("new-thread").addEventListener("click", () => {
+    S.current = null; $("messages").replaceChildren(); showEmpty(true); renderRail(); syncComposer(); $("composer-input").focus();
+  });
+  $("thread-search").addEventListener("input", renderRail);
+  $("rail-toggle").addEventListener("click", () => {
+    const open = $("app").dataset.rail !== "open";
+    $("app").dataset.rail = open ? "open" : "";
+    $("rail-toggle").setAttribute("aria-expanded", String(open));
+  });
+  document.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") { ev.preventDefault(); $("thread-search").focus(); }
+    if (ev.key === "Escape" && S.stopArmed) { disarmStop(); status(""); }
+  });
+  bootstrap(true).then(() => { syncComposer(); $("composer-input").focus(); });
+  setInterval(() => bootstrap(false), 15000);
+}
+
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
+else init();
+"""
+
+APP_JS = RENDER_JS + _APP

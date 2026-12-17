@@ -9,8 +9,10 @@ from pathlib import Path
 import re
 import stat
 import threading
+import uuid
 
 from recursion_core.child_env import EnvRefused, build_child_env, policy as _env_policy
+from recursion_core.routes import contract as _route_contract
 
 from . import END_RECORD, RUN_ID, UNIT
 
@@ -20,6 +22,7 @@ OUTPUT_LIMIT_FILE = 'output.limit.json'
 _GUARDED_ENGINE_NAME = re.compile(r'[a-z][a-z0-9_]*')
 _GUARDED_ROUTE_CREDS = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY')
 _END_RECORD_MAX_BYTES = 65536
+IN_PROCESS_ENGINES = frozenset({'recursion_loop'})
 
 
 def freeze_cgroup(cgroup_root, group):
@@ -185,3 +188,130 @@ def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
     if opencode_no_update is not None:
         launched['OPENCODE_DISABLE_AUTOUPDATE'] = opencode_no_update
     return validated, launched, Path(route_home)
+
+
+def is_in_process_engine(engine):
+    """True when ``engine`` runs natively in-process without spawning an external CLI binary."""
+    return isinstance(engine, str) and engine in IN_PROCESS_ENGINES
+
+
+class InProcessHandle:
+    """Cancellable run handle for an in-process ``recursion_loop`` execution with truthful Stop."""
+
+    def __init__(self, run_id, engine, *, on_fence=None):
+        self.run_id = run_id
+        self.engine = engine
+        self._cancel = threading.Event()
+        self._lock = threading.Lock()
+        self._on_fence = on_fence
+        self.fenced = []
+        self._exit_code = None
+        self._closed = False
+
+    @property
+    def cancel_event(self):
+        return self._cancel
+
+    @property
+    def stopped(self):
+        return self._cancel.is_set()
+
+    @property
+    def closed(self):
+        with self._lock:
+            return self._closed
+
+    @property
+    def exit_code(self):
+        with self._lock:
+            return self._exit_code
+
+    def output_limit(self):
+        return None
+
+    def mark_completed(self, code=0):
+        with self._lock:
+            if not self.fenced and self._exit_code is None:
+                self._exit_code = int(code)
+
+    def fence(self, reason):
+        cb = None
+        with self._lock:
+            self.fenced.append(str(reason))
+            if self._exit_code is None:
+                self._exit_code = -15
+            cb = self._on_fence
+        self._cancel.set()
+        if callable(cb):
+            try:
+                cb(reason)
+            except Exception:  # noqa: BLE001 - fence callback failure never suppresses cancellation
+                log.exception('in-process fence callback failed for %s', self.run_id)
+
+    def stop(self, reason='stop'):
+        self.fence(reason)
+        return self._cancel.is_set()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            uncompleted = self._exit_code is None
+        if uncompleted:
+            self._cancel.set()
+
+
+class InProcessLoopLauncher:
+    """In-process launch seam for ``recursion_loop`` requiring no external CLI binary."""
+
+    is_in_process = True
+
+    def __init__(self, engine='recursion_loop', daemon=None, manager=None, state_dir=None):
+        validated = validate_guarded_engine(engine)
+        if validated not in IN_PROCESS_ENGINES:
+            raise ValueError(engine)
+        self.engine = validated
+        self._daemon = daemon
+        self._manager = manager
+        self._state = Path(state_dir) if state_dir is not None else None
+        self._lock = threading.Lock()
+        self._active = {}
+
+    def __call__(self, argv=None, *, env=None, shell=False, run_id=None, on_fence=None, **options):
+        if shell is not False or options:
+            raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'launch_option_denied')
+        if argv is not None:
+            if not isinstance(argv, list) or not all(isinstance(a, str) and '\0' not in a for a in argv):
+                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'argv_malformed')
+        if env is not None:
+            if not isinstance(env, dict):
+                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
+            for name, value in env.items():
+                if not isinstance(name, str) or not isinstance(value, str) or '\0' in name or '\0' in value:
+                    raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
+                if _env_policy._DENIED.search(name):
+                    raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'in_process_env_denied:{name}')
+        effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
+        handle = InProcessHandle(effective_id, self.engine, on_fence=on_fence)
+        with self._lock:
+            if effective_id in self._active:
+                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')
+            self._active[effective_id] = handle
+        return handle
+
+    def stop(self, run_id, reason='stop'):
+        """Cancel an active in-process run truthfully and return True when fenced."""
+        with self._lock:
+            handle = self._active.get(run_id)
+        if handle is None:
+            return False
+        return handle.stop(reason)
+
+    def active_run_ids(self):
+        with self._lock:
+            return tuple(sorted(self._active))
+
+    def release(self, run_id):
+        with self._lock:
+            handle = self._active.pop(run_id, None)
+        if handle is not None:
+            handle.close()

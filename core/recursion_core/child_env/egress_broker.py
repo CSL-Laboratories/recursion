@@ -1,0 +1,555 @@
+"""Single zero-custody egress chokepoint for outbound direct-loop connections.
+
+Every outbound connection from ``recursion_loop`` and ``local_uds`` passes through
+``validate_egress`` before a socket is opened:
+  * Same-UID user-owned ``AF_UNIX`` sockets (``unix:///abs/path``), refusing leaf
+    symlinks, untrusted parent chains, group/world-writable or wrong-UID sockets,
+    and verifying peer UID via ``peercred.get_peer_cred`` on POSIX.
+  * Loopback HTTP (``127.0.0.1``, ``[::1]``, ``localhost``) for local inference
+    servers (``llama-server``, ``vLLM``, ``SGLang``).
+  * Explicitly allowlisted HTTPS provider endpoints, refusing plaintext ``http://``
+    to non-loopback hosts, cloud metadata, RFC1918, link-local, CGNAT, NAT64,
+    reserved/obfuscated IPs, and unsafe proxy / ``NO_PROXY`` settings.
+  * Zero credential custody: ephemeral ``Authorization`` headers are fetched via
+    caller-supplied callables strictly at socket write time and never stored.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import ipaddress
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import stat
+
+from recursion_core.child_env import policy as _policy
+from recursion_core.control_transport.peercred import PeerCred, get_peer_cred
+
+__all__ = [
+    "AuthProvider", "DEFAULT_ALLOWED_HTTPS_HOSTS", "DEFAULT_POLICY", "EgressBroker",
+    "EgressPolicy", "EgressRefused", "EgressTarget", "bearer_auth_provider",
+    "validate_egress", "validate_ip_address", "verify_uds_peer",
+]
+
+DEFAULT_ALLOWED_HTTPS_HOSTS: frozenset[str] = frozenset({
+    "api.anthropic.com", "api.openai.com", "api.x.ai", "generativelanguage.googleapis.com",
+})
+_METADATA_HOSTS: frozenset[str] = frozenset({
+    "metadata", "metadata.google.internal", "metadata.goog", "metadata.azure.internal",
+    "metadata.azure.com", "metadata.packet.net", "instance-data", "instance-data.ec2.internal",
+})
+_METADATA_V4 = (ipaddress.ip_network("169.254.169.254/32"), ipaddress.ip_network("169.254.170.2/32"),
+                ipaddress.ip_network("100.100.100.200/32"))
+_METADATA_V6 = (ipaddress.ip_network("fd00:ec2::254/128"),)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_RFC1918_NETS = (ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"),
+                 ipaddress.ip_network("192.168.0.0/16"))
+_ULA_NET = ipaddress.ip_network("fc00::/7")
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+_LINK_LOCAL_V6 = ipaddress.ip_network("fe80::/10")
+_NAT64_NETS = (ipaddress.ip_network("64:ff9b::/96"), ipaddress.ip_network("64:ff9b:1::/48"),
+               ipaddress.ip_network("::/96"))
+
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
+_HEADER_NAME_RE = re.compile(r"\A[A-Za-z0-9-]{1,64}\Z", re.ASCII)
+_HEADER_VAL_RE = re.compile(r"\A[\x20-\x7e]{0,8192}\Z", re.ASCII)
+_METHOD_RE = re.compile(r"\A[A-Z]{1,16}\Z", re.ASCII)
+_REQ_PATH_RE = re.compile(r"\A/[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{0,4096}\Z", re.ASCII)
+_CRED_HEADERS = frozenset({"authorization", "x-api-key", "api-key", "x-goog-api-key"})
+_SUBSCRIPTION_MARKS = ("sk-ant-oat",)
+_MAX_TARGET_LEN = 2048
+
+
+class EgressRefused(ValueError):
+    """Outbound connection refused by egress policy. Never echoes secrets or query text."""
+
+    code = "egress_refused"
+
+    def __init__(self, cause: str, target: str = "") -> None:
+        safe_target = _sanitize_label(target)
+        super().__init__(f"{cause}: {safe_target}" if safe_target else cause)
+        self.cause = cause
+        self.target = safe_target
+
+    def __repr__(self) -> str:
+        return f"EgressRefused(cause={self.cause!r}, target={self.target!r})"
+
+
+def _sanitize_label(raw: object) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    head = raw.split("?", 1)[0].split("#", 1)[0]
+    if "://" in head:
+        scheme, _, rest = head.partition("://")
+        if "@" in rest.split("/", 1)[0]:
+            rest = rest.split("@", 1)[-1]
+        head = f"{scheme}://{rest}"
+    return _CONTROL_RE.sub("", _SURROGATE_RE.sub("", head))[:160]
+
+
+@dataclass(frozen=True, slots=True)
+class EgressTarget:
+    """Validated outbound destination returned by ``validate_egress``."""
+
+    transport: str
+    scheme: str
+    host: str
+    port: int
+    path: str
+    origin: str
+    uds_path: str | None = None
+    resolved_ips: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class EgressPolicy:
+    """Immutable egress allowlist and transport policy."""
+
+    allowed_https_hosts: frozenset[str] = DEFAULT_ALLOWED_HTTPS_HOSTS
+    allow_loopback_http: bool = True
+    allow_uds: bool = True
+    allow_https: bool = True
+    require_same_uid_uds: bool = True
+    resolve_dns: bool = False
+    proxy_env: Mapping[str, str] | None = field(default=None, repr=False)
+
+    def normalized_https_hosts(self) -> frozenset[str]:
+        return frozenset(h.lower().rstrip(".") for h in self.allowed_https_hosts if isinstance(h, str) and h)
+
+
+DEFAULT_POLICY = EgressPolicy()
+AuthProvider = Callable[[EgressTarget], tuple[str, str] | None]
+Resolver = Callable[[str, int], Sequence[str]]
+
+
+def bearer_auth_provider(
+    secret_fn: Callable[[], str | None],
+    *,
+    header_name: str = "authorization",
+    scheme: str = "Bearer",
+) -> AuthProvider:
+    """Build a zero-custody auth provider fetching an ephemeral secret per request."""
+    if not callable(secret_fn):
+        raise TypeError("secret_fn must be callable")
+    name = header_name.lower() if isinstance(header_name, str) else ""
+    if name not in _CRED_HEADERS:
+        raise ValueError("header_name must be an allowed credential header")
+    if not isinstance(scheme, str) or (scheme and not re.fullmatch(r"[A-Za-z0-9._-]+", scheme, re.ASCII)):
+        raise ValueError("scheme must be an ASCII token or empty")
+
+    def provide(target: EgressTarget) -> tuple[str, str] | None:
+        secret = secret_fn()
+        if secret is None:
+            return None
+        if not isinstance(secret, str) or not secret:
+            raise EgressRefused("credential_missing", target.origin)
+        return (name, f"{scheme} {secret}" if scheme else secret)
+
+    return provide
+
+
+def validate_ip_address(raw_ip: str) -> str | None:
+    """Return an SSRF refusal cause when ``raw_ip`` is non-public or blocked, else None."""
+    try:
+        addr = ipaddress.ip_address(raw_ip.strip("[]"))
+    except ValueError:
+        return "ip_malformed"
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _METADATA_V6):
+            return "ssrf_metadata_refused"
+        if addr.ipv4_mapped is not None:
+            return validate_ip_address(str(addr.ipv4_mapped))
+        if addr.is_loopback:
+            return "ssrf_loopback_refused"
+        if any(addr in net for net in _NAT64_NETS):
+            return "ssrf_reserved_ip_refused"
+        if addr in _LINK_LOCAL_V6 or addr.is_link_local:
+            return "ssrf_link_local_refused"
+        if addr in _ULA_NET or addr.is_private:
+            return "ssrf_private_ip_refused"
+        if addr.is_unspecified or addr.is_multicast or addr.is_reserved or not addr.is_global:
+            return "ssrf_reserved_ip_refused"
+        return None
+    if any(addr in net for net in _METADATA_V4):
+        return "ssrf_metadata_refused"
+    if addr in _LINK_LOCAL_V4 or addr.is_link_local:
+        return "ssrf_link_local_refused"
+    if addr in _CGNAT_NET:
+        return "ssrf_cgnat_refused"
+    if addr.is_loopback:
+        return "ssrf_loopback_refused"
+    if addr.is_unspecified:
+        return "ssrf_reserved_ip_refused"
+    if any(addr in net for net in _RFC1918_NETS) or addr.is_private:
+        return "ssrf_private_ip_refused"
+    if addr.is_multicast or addr.is_reserved or not addr.is_global:
+        return "ssrf_reserved_ip_refused"
+    return None
+
+
+def _parse_ip(bare_host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(bare_host)
+    except ValueError:
+        return None
+
+
+def _is_canonical_loopback(host: str) -> bool:
+    lowered = host.lower()
+    if lowered.startswith("[") and lowered.endswith("]"):
+        addr = _parse_ip(lowered[1:-1])
+        return isinstance(addr, ipaddress.IPv6Address) and addr.is_loopback
+    bare = lowered[:-1] if lowered.endswith(".") else lowered
+    if bare == "localhost":
+        return True
+    addr = _parse_ip(bare)
+    return isinstance(addr, ipaddress.IPv4Address) and addr.is_loopback
+
+
+def _check_proxy_env(env: Mapping[str, str] | None, target_host: str, *, is_loopback: bool) -> None:
+    if not env:
+        return
+    has_proxy = False
+    for names, schemes in ((_policy.VALUE_URLS, ("http", "https")), (_policy.VALUE_ALL_PROXY, _policy._ALL_PROXY_SCHEMES)):
+        for name in names:
+            val = env.get(name)
+            if not val:
+                continue
+            if not isinstance(val, str) or "\0" in val:
+                raise EgressRefused("proxy_malformed", name)
+            cause = _policy._unsafe_proxy(val, schemes)
+            if cause is not None:
+                raise EgressRefused(cause, name)
+            has_proxy = True
+    no_proxy_lists: list[tuple[str, str]] = []
+    for name in _policy.NO_PROXY_NAMES:
+        if name not in env:
+            continue
+        val = env[name]
+        if not isinstance(val, str):
+            raise EgressRefused("no_proxy_unparseable", name)
+        if any("\0" in entry for entry in _policy._no_proxy_entries(val)):
+            raise EgressRefused("no_proxy_unparseable", name)
+        no_proxy_lists.append((name, val))
+    if has_proxy and no_proxy_lists:
+        hosts = () if (is_loopback or not target_host) else (target_host,)
+        bypass = _policy._no_proxy_bypass(no_proxy_lists, hosts)
+        if bypass is not None:
+            raise EgressRefused(bypass.cause, bypass.name or "NO_PROXY")
+        if target_host and not is_loopback:
+            for name, val in no_proxy_lists:
+                found = _policy._no_proxy_route_bypass(val, target_host)
+                if found is not None:
+                    raise EgressRefused(found[1], name)
+
+
+def _validate_uds(target: str, policy: EgressPolicy) -> EgressTarget:
+    if not policy.allow_uds:
+        raise EgressRefused("uds_disabled", target)
+    raw_path = target[7:] if target.startswith("unix://") else target[5:] if target.startswith("unix:") else ""
+    if not raw_path or any(ch in raw_path for ch in ("?", "#", "@", "\0")):
+        raise EgressRefused("uds_path_malformed", target)
+    if _CONTROL_RE.search(raw_path) or _SURROGATE_RE.search(raw_path):
+        raise EgressRefused("uds_path_malformed", target)
+    if not raw_path.startswith("/") or ".." in Path(raw_path).parts:
+        raise EgressRefused("uds_path_unsafe", target)
+    if _policy._PERSPECTIVE.match(raw_path):
+        raise EgressRefused("uds_path_perspective", target)
+    euid_fn = getattr(os, "geteuid", None)
+    if getattr(socket, "AF_UNIX", None) is None or os.name == "nt" or euid_fn is None:
+        raise EgressRefused("uds_unsupported", target)
+    euid = euid_fn()
+    clean_path = raw_path.rstrip("/")
+    if not clean_path or clean_path == "/":
+        raise EgressRefused("uds_path_malformed", target)
+    real_parent, missing_parent, parent_cause = _policy._resolve(os.path.dirname(clean_path))
+    if parent_cause is not None or missing_parent or real_parent is None or not _policy._owned_chain(real_parent):
+        raise EgressRefused("uds_parent_unsafe", target)
+    leaf_path = os.path.join(real_parent, os.path.basename(clean_path))
+    try:
+        st = os.lstat(leaf_path)
+    except OSError:
+        raise EgressRefused("uds_missing", target) from None
+    if stat.S_ISLNK(st.st_mode):
+        raise EgressRefused("uds_symlink_refused", target)
+    if not stat.S_ISSOCK(st.st_mode):
+        raise EgressRefused("uds_not_socket", target)
+    if st.st_mode & 0o022:
+        raise EgressRefused("uds_permissions_unsafe", target)
+    if policy.require_same_uid_uds and st.st_uid != euid:
+        raise EgressRefused("uds_uid_mismatch", target)
+    return EgressTarget("uds", "unix", "", 0, "/v1/chat/completions", f"unix://{leaf_path}", uds_path=leaf_path)
+
+
+def _default_resolver(host: str, port: int) -> tuple[str, ...]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise EgressRefused("dns_lookup_failed", host) from None
+    seen: list[str] = []
+    for _fam, _kind, _proto, _canon, sockaddr in infos:
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        if ip_str not in seen:
+            seen.append(ip_str)
+    return tuple(seen)
+
+
+def validate_egress(
+    target: object,
+    *,
+    policy: EgressPolicy = DEFAULT_POLICY,
+    env: Mapping[str, str] | None = None,
+    resolver: Resolver | None = None,
+) -> EgressTarget:
+    """Validate an outbound URL or ``unix://`` UDS target before any socket is created."""
+    if type(policy) is not EgressPolicy:
+        raise TypeError("policy must be an EgressPolicy")
+    if not isinstance(target, str) or not target or len(target) > _MAX_TARGET_LEN:
+        raise EgressRefused("target_malformed")
+    if _CONTROL_RE.search(target) or _SURROGATE_RE.search(target) or any(ch.isspace() for ch in target):
+        raise EgressRefused("target_malformed", target)
+    effective_env = env if env is not None else policy.proxy_env
+    if target.lower().startswith("unix:"):
+        _check_proxy_env(effective_env, "", is_loopback=True)
+        return _validate_uds(target, policy)
+    url_cause = _policy._unsafe_base_url(target)
+    if url_cause is not None:
+        raise EgressRefused(url_cause, target)
+    match = _policy._BASE_URL.match(target)
+    if match is None:
+        raise EgressRefused("base_url_malformed", target)
+    scheme = match["scheme"].lower()
+    host_lower = match["host"].lower()
+    bare_host = host_lower[1:-1] if host_lower.startswith("[") else host_lower.rstrip(".")
+    port = int(match["port"]) if match["port"] is not None else (443 if scheme == "https" else 80)
+    path = match["path"] or ""
+    canonical_ip = _parse_ip(bare_host)
+    if canonical_ip is None and _policy._host_addresses(bare_host):
+        raise EgressRefused("host_obfuscated", target)
+    if scheme == "http":
+        if not _is_canonical_loopback(host_lower):
+            raise EgressRefused("plaintext_http_refused", target)
+        if not policy.allow_loopback_http:
+            raise EgressRefused("loopback_http_disabled", target)
+        _check_proxy_env(effective_env, bare_host, is_loopback=True)
+        dial_host = str(canonical_ip) if canonical_ip is not None else "127.0.0.1"
+        origin_host = f"[{dial_host}]" if ":" in dial_host else bare_host
+        return EgressTarget("loopback_http", "http", bare_host, port, path, f"http://{origin_host}:{port}",
+                            resolved_ips=(dial_host,))
+    if scheme != "https":
+        raise EgressRefused("scheme_refused", target)
+    if not policy.allow_https:
+        raise EgressRefused("https_disabled", target)
+    if bare_host in _METADATA_HOSTS:
+        raise EgressRefused("ssrf_metadata_refused", target)
+    if canonical_ip is not None:
+        ip_cause = validate_ip_address(str(canonical_ip))
+        if ip_cause is not None:
+            raise EgressRefused(ip_cause, target)
+    if bare_host not in policy.normalized_https_hosts():
+        raise EgressRefused("https_host_not_allowlisted", target)
+    _check_proxy_env(effective_env, bare_host, is_loopback=False)
+    pinned_ips: tuple[str, ...] = (str(canonical_ip),) if canonical_ip is not None else ()
+    if not pinned_ips and (resolver is not None or policy.resolve_dns):
+        raw_ips = tuple((resolver or _default_resolver)(bare_host, port))
+        if not raw_ips:
+            raise EgressRefused("dns_lookup_empty", target)
+        validated: list[str] = []
+        for candidate in raw_ips:
+            if not isinstance(candidate, str) or not candidate:
+                raise EgressRefused("dns_lookup_invalid", target)
+            ip_cause = validate_ip_address(candidate)
+            if ip_cause is not None:
+                raise EgressRefused(ip_cause, target)
+            validated.append(str(ipaddress.ip_address(candidate.strip("[]"))))
+        pinned_ips = tuple(validated)
+    origin_host = f"[{bare_host}]" if ":" in bare_host else bare_host
+    port_part = "" if port == 443 else f":{port}"
+    return EgressTarget("https", "https", bare_host, port, path, f"https://{origin_host}{port_part}",
+                        resolved_ips=pinned_ips)
+
+
+def verify_uds_peer(sock: socket.socket, *, expected_uid: int | None = None) -> PeerCred:
+    """Verify peer UID on a connected AF_UNIX socket via ``peercred.get_peer_cred``."""
+    euid_fn = getattr(os, "geteuid", None)
+    want_uid = expected_uid if expected_uid is not None else (euid_fn() if euid_fn is not None else None)
+    if want_uid is None:
+        raise EgressRefused("uds_peercred_unsupported")
+    try:
+        cred = get_peer_cred(sock)
+    except OSError:
+        raise EgressRefused("uds_peercred_failed") from None
+    if cred.uid != want_uid:
+        raise EgressRefused("uds_peer_uid_mismatch")
+    return cred
+
+
+def _validate_header_pair(raw_name: object, raw_value: object, *, allow_credential: bool) -> tuple[str, str]:
+    if type(raw_name) is not str or not _HEADER_NAME_RE.fullmatch(raw_name):
+        raise EgressRefused("header_name_invalid")
+    name = raw_name.lower()
+    if not allow_credential and name in _CRED_HEADERS:
+        raise EgressRefused("credential_header_must_use_provider", name)
+    if type(raw_value) is not str or not _HEADER_VAL_RE.fullmatch(raw_value):
+        raise EgressRefused("header_value_invalid", name)
+    if any(mark in raw_value.lower() for mark in _SUBSCRIPTION_MARKS):
+        raise EgressRefused("subscription_token_refused", name)
+    return name, raw_value
+
+
+def _format_http_request(
+    target: EgressTarget,
+    method: str,
+    path: str,
+    headers: Mapping[str, str] | Sequence[tuple[str, str]],
+    body: bytes,
+    *,
+    auth_provider: AuthProvider | None = None,
+) -> bytes:
+    if not isinstance(method, str) or not _METHOD_RE.fullmatch(method):
+        raise EgressRefused("http_method_invalid", target.origin)
+    if not isinstance(path, str) or not _REQ_PATH_RE.fullmatch(path):
+        raise EgressRefused("http_path_invalid", target.origin)
+    if not isinstance(body, (bytes, bytearray)):
+        raise TypeError("body must be bytes")
+    pairs = list(headers.items()) if isinstance(headers, Mapping) else list(headers)
+    clean: dict[str, str] = {}
+    for pair in pairs:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise EgressRefused("header_malformed", target.origin)
+        name, val = _validate_header_pair(pair[0], pair[1], allow_credential=False)
+        if name in clean:
+            raise EgressRefused("header_duplicate", name)
+        clean[name] = val
+    if target.transport == "uds":
+        host_header = "localhost"
+    elif target.transport == "https" and target.port == 443:
+        host_header = f"[{target.host}]" if ":" in target.host else target.host
+    else:
+        host_header = f"[{target.host}]:{target.port}" if ":" in target.host else f"{target.host}:{target.port}"
+    clean.setdefault("host", host_header)
+    clean.setdefault("connection", "close")
+    clean.setdefault("accept", "text/event-stream, application/json")
+    clean.setdefault("user-agent", "recursion-core/1.0")
+    if body or method == "POST":
+        clean["content-length"] = str(len(body))
+    lines = [f"{method} {path} HTTP/1.1", *(f"{n}: {clean[n]}" for n in sorted(clean))]
+    if auth_provider is not None:
+        injected = auth_provider(target)
+        if injected is not None:
+            if type(injected) is not tuple or len(injected) != 2:
+                raise EgressRefused("auth_provider_malformed", target.origin)
+            auth_name, auth_val = _validate_header_pair(injected[0], injected[1], allow_credential=True)
+            if auth_name not in _CRED_HEADERS:
+                raise EgressRefused("auth_provider_header_not_allowed", auth_name)
+            lines.append(f"{auth_name}: {auth_val}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + bytes(body)
+
+
+def _safe_shut(sock: socket.socket | None) -> None:
+    if sock is not None:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+class EgressBroker:
+    """Zero-custody egress broker gating every outbound socket open and HTTP write."""
+
+    def __init__(self, policy: EgressPolicy = DEFAULT_POLICY) -> None:
+        if type(policy) is not EgressPolicy:
+            raise TypeError("policy must be an EgressPolicy")
+        self._policy = policy
+
+    @property
+    def policy(self) -> EgressPolicy:
+        return self._policy
+
+    def __repr__(self) -> str:
+        p = self._policy
+        return (f"EgressBroker(allow_uds={p.allow_uds!r}, allow_loopback_http={p.allow_loopback_http!r}, "
+                f"allow_https={p.allow_https!r}, https_hosts={len(p.allowed_https_hosts)})")
+
+    def validate(self, target: object, *, env: Mapping[str, str] | None = None,
+                 resolver: Resolver | None = None) -> EgressTarget:
+        return validate_egress(target, policy=self._policy, env=env, resolver=resolver)
+
+    def open_socket(
+        self,
+        target: object,
+        *,
+        timeout_s: float = 10.0,
+        env: Mapping[str, str] | None = None,
+        resolver: Resolver | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> tuple[socket.socket, EgressTarget]:
+        """Validate ``target`` and return a connected socket (and verified UDS/TLS peer)."""
+        validated = self.validate(target, env=env, resolver=resolver)
+        if validated.transport == "uds":
+            af_unix = getattr(socket, "AF_UNIX", None)
+            if af_unix is None or validated.uds_path is None:
+                raise EgressRefused("uds_unsupported", validated.origin)
+            sock = socket.socket(af_unix, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(timeout_s)
+                sock.connect(validated.uds_path)
+                if self._policy.require_same_uid_uds:
+                    verify_uds_peer(sock)
+                return sock, validated
+            except BaseException:
+                _safe_shut(sock)
+                raise
+        if validated.resolved_ips:
+            dial_host = validated.resolved_ips[0]
+            family = socket.AF_INET6 if ":" in dial_host else socket.AF_INET
+            raw_sock = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                fast_nt_loop = os.name == "nt" and validated.transport == "loopback_http" and timeout_s >= 2.0
+                if not fast_nt_loop:
+                    raw_sock.settimeout(timeout_s)
+                raw_sock.connect((dial_host, validated.port))
+                if fast_nt_loop:
+                    raw_sock.settimeout(timeout_s)
+            except BaseException:
+                _safe_shut(raw_sock)
+                raise
+        else:
+            raw_sock = socket.create_connection((validated.host, validated.port), timeout=timeout_s)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        if validated.transport == "loopback_http":
+            return raw_sock, validated
+        ctx = ssl_context
+        if ctx is None:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = True
+            ctx.verify_mode = ssl.CERT_REQUIRED
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            tls_sock = ctx.wrap_socket(raw_sock, server_hostname=validated.host)
+        except BaseException:
+            _safe_shut(raw_sock)
+            raise
+        return tls_sock, validated
+
+    def write_http_request(
+        self,
+        sock: socket.socket,
+        target: EgressTarget,
+        method: str,
+        path: str,
+        headers: Mapping[str, str] | Sequence[tuple[str, str]],
+        body: bytes,
+        *,
+        auth_provider: AuthProvider | None = None,
+    ) -> None:
+        """Write an HTTP/1.1 request to ``sock`` with zero-custody auth injection."""
+        sock.sendall(_format_http_request(target, method, path, headers, body, auth_provider=auth_provider))

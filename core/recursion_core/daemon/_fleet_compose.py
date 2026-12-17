@@ -6,6 +6,7 @@ import math
 import os
 
 from recursion_core.child_env import profile_for as child_env_profile_for
+from recursion_core.daemon._fleet_launcher import InProcessLoopLauncher, is_in_process_engine
 
 
 def _entry_option(entry, *keys):
@@ -53,8 +54,10 @@ def parse_routes_data(data, *, wired_engines, default_wired, error_cls):
 
 
 def make_fleet_launcher(daemon, manager, state_dir, production_cls, guarded_cls):
-    """Return an engine -> launcher factory selecting ``ProductionLauncher`` or ``GuardedProductionLauncher``."""
+    """Return an engine -> launcher factory for production, guarded, or in-process engines."""
     def factory(engine):
+        if is_in_process_engine(engine):
+            return InProcessLoopLauncher(engine, daemon=daemon, manager=manager, state_dir=state_dir)
         if child_env_profile_for(engine) is not None:
             return production_cls(engine, daemon, manager, state_dir)
         return guarded_cls(engine, daemon, manager, state_dir)
@@ -87,5 +90,10 @@ def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, e
             raw_pin = _entry_option(entry, 'antigravity_pin', 'pin')
             if raw_pin is not None:
                 options['pin'] = raw_pin
+        elif engine == 'recursion_loop':
+            for key in ('endpoint', 'local_engine', 'serving_profile', 'max_turns'):
+                val = _entry_option(entry, key)
+                if val is not None:
+                    options[key] = val
         adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
     return adapters

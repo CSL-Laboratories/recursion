@@ -18,9 +18,11 @@ import os
 from pathlib import Path
 import re
 import select
+import selectors
 import socket
 import ssl
 import stat
+import sys
 import threading
 import time
 from typing import Any
@@ -541,6 +543,15 @@ def _need_rem(cancel_event: Any, deadline: float, clock: Callable[[], float], st
     return rem
 
 
+def _wait_socket(sock: socket.socket, events: int, timeout_s: float, *, connect: bool = False) -> bool:
+    if connect and sys.platform == "win32":
+        _r, wlist, xlist = select.select([], [sock], [sock], timeout_s)
+        return bool(wlist or xlist)
+    with selectors.DefaultSelector() as sel:
+        sel.register(sock, events)
+        return bool(sel.select(timeout_s))
+
+
 def _connect_socket(sock: socket.socket, addr: Any, deadline: float, *,
                     cancel_event: Any, clock: Callable[[], float]) -> None:
     rem = _need_rem(cancel_event, deadline, clock, "connect")
@@ -558,8 +569,7 @@ def _connect_socket(sock: socket.socket, addr: Any, deadline: float, *,
     if err in _CONNECT_IN_PROGRESS:
         while True:
             rem = _need_rem(cancel_event, deadline, clock, "connect")
-            _r, wlist, xlist = select.select([], [sock], [sock], min(0.02, rem))
-            if wlist or xlist:
+            if _wait_socket(sock, selectors.EVENT_WRITE, min(0.02, rem), connect=True):
                 err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 break
     if err != 0:
@@ -587,9 +597,9 @@ def _wrap_tls(ctx: ssl.SSLContext, raw_sock: socket.socket, server_hostname: str
                 tls_sock.do_handshake()
                 break
             except ssl.SSLWantReadError:
-                select.select([tls_sock], [], [], min(0.02, rem))
+                _wait_socket(tls_sock, selectors.EVENT_READ, min(0.02, rem))
             except ssl.SSLWantWriteError:
-                select.select([], [tls_sock], [], min(0.02, rem))
+                _wait_socket(tls_sock, selectors.EVENT_WRITE, min(0.02, rem))
         tls_sock.settimeout(max(0.001, _need_rem(cancel_event, deadline, clock, "tls")))
         return tls_sock
     except BaseException:
@@ -652,10 +662,10 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
             try:
                 written = sock.send(view[sent:sent + 65536])
             except ssl.SSLWantReadError:
-                select.select([sock], [], [], wait_s)
+                _wait_socket(sock, selectors.EVENT_READ, wait_s)
                 continue
             except (ssl.SSLWantWriteError, BlockingIOError):
-                select.select([], [sock], [], wait_s)
+                _wait_socket(sock, selectors.EVENT_WRITE, wait_s)
                 continue
             if written == 0:
                 raise BrokenPipeError("socket connection broken during write")

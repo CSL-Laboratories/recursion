@@ -360,6 +360,71 @@ class UdsValidationAndPeerCredTests(unittest.TestCase):
         finally:
             srv.close()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX fd >= 1024 test")
+    def test_posix_high_fd_above_1024_polls_without_select_range_error(self) -> None:
+        import resource
+        import selectors
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard != resource.RLIM_INFINITY and hard < 1100:
+            self.skipTest("RLIMIT_NOFILE hard limit < 1100")
+        target_soft = 1200 if hard == resource.RLIM_INFINITY else min(1200, hard)
+        if soft < target_soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target_soft, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(2)
+        received = bytearray()
+
+        def serve() -> None:
+            conn, _ = srv.accept()
+            try:
+                conn.settimeout(2.0)
+                while True:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                    if b'{"high_fd":true}' in received:
+                        break
+            finally:
+                conn.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        filler_fds: list[int] = []
+        sock = None
+        try:
+            while not filler_fds or filler_fds[-1] < 1050:
+                filler_fds.append(os.open(os.devnull, os.O_RDONLY))
+            broker = eb.EgressBroker()
+            cancel = threading.Event()
+            sock, target = broker.open_socket(
+                f"http://127.0.0.1:{port}/v1/chat/completions", timeout_s=2.0, cancel_event=cancel,
+            )
+            self.assertGreaterEqual(sock.fileno(), 1024)
+            self.assertTrue(eb._wait_socket(sock, selectors.EVENT_WRITE, 0.05, connect=True))
+            eb._wait_socket(sock, selectors.EVENT_READ, 0.01)
+            broker.write_http_request(
+                sock, target, "POST", "/v1/chat/completions", {}, b'{"high_fd":true}',
+                cancel_event=cancel, timeout_s=2.0,
+            )
+        finally:
+            if sock is not None:
+                sock.close()
+            thread.join(2.0)
+            srv.close()
+            for fd in filler_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.assertIn(b'{"high_fd":true}', bytes(received))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -124,21 +124,23 @@ class FlightRecorderP1CureTests(unittest.TestCase):
                         deferred += 1
                     self.assertLessEqual(rec1.stats().ssd_bytes_written_today, daily_cap)
                 self.assertGreater(deferred, 0)
-                spent_before_restart = rec1.stats().ssd_bytes_written_today
+                spent_before_shutdown = rec1.stats().ssd_bytes_written_today
+            spent_after_shutdown = rec1.stats().ssd_bytes_written_today
+            self.assertGreaterEqual(spent_after_shutdown, spent_before_shutdown)
             self.assertEqual(turnlog.open_handles(), 0)
 
             # Recreating a brand-new recorder on the SAME UTC day retains prior physical SSD spend.
             with CausalFlightRecorder(
                 turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
             ) as rec2:
-                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_before_restart)
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_after_shutdown)
                 s_blocked = rec2.start_session("dwpd-after-restart", mount, mount.fork(mount.main))
                 s_blocked.read_file("/configs/node.json")
                 _b_blk, r_blk = s_blocked.finish(failed=True, hard_task=True)
                 self.assertFalse(r_blk.promoted)
                 self.assertEqual(r_blk.reason, "ssd_budget_exhausted")
                 self.assertEqual(r_blk.ssd_bytes_written, 0)
-                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_before_restart)
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_after_shutdown)
 
                 # Advancing to the next UTC day resets daily spend and permits writes again.
                 now[0] += 86400.0

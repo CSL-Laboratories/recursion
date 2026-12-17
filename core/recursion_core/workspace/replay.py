@@ -31,6 +31,7 @@ from recursion_core.events import turn_codec
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs.capture import snapshot_from_files
 from recursion_core.vfs.overlay import Branch, Head, Mount, View
+from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace.flight_recorder import (
     AmbientBoundary,
     CausalFlightRecorder,
@@ -85,12 +86,14 @@ class ReplayReport:
     corrected_verdict: GradeVerdict | None
     t0_boundary_pre_hash: str = ""
     detached_replay: bool = False
+    step_output_digests_matched: bool = True
 
     def to_dict(self) -> dict:
         return {
             "t0_pre_state_hash": self.t0_pre_state_hash,
             "t0_boundary_pre_hash": self.t0_boundary_pre_hash,
             "detached_replay": self.detached_replay,
+            "step_output_digests_matched": self.step_output_digests_matched,
             "t0_reset_before_original_verified": self.t0_reset_before_original_verified,
             "t0_reset_before_corrected_verified": self.t0_reset_before_corrected_verified,
             "original_post_state_hash": self.original_post_state_hash,
@@ -104,12 +107,12 @@ class ReplayReport:
 
 
 def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
-    files: dict[str, bytes] = {}
-    blobs = bundle.boundary.content_blobs
-    for mapping in (bundle.boundary.read_pre_values, bundle.boundary.write_pre_values):
-        for path, sha in mapping.items():
-            if sha is not None and sha in blobs:
-                files[path] = blobs[sha]
+    b = bundle.boundary
+    files = persist.materialize_boundary_files(
+        {**b.read_pre_values, **b.write_pre_values},
+        b.content_blobs,
+        b.dir_listings,
+    )
     return Mount(snapshot_from_files(files))
 
 
@@ -184,7 +187,7 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
 
 def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
                           orig_verdict: GradeVerdict, replay_verdict: GradeVerdict,
-                          *, detached: bool = False) -> float:
+                          *, detached: bool = False) -> tuple[float, bool]:
     if detached:
         pre_ok = captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash
         post_ok = captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash
@@ -193,6 +196,14 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
                   and captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash)
         post_ok = (captured.boundary.post_state_hash == replayed.boundary.post_state_hash
                    and captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash)
+    step_checks = [len(captured.steps) == len(replayed.steps)]
+    for orig_step, rep_step in zip(captured.steps, replayed.steps):
+        step_checks.append(
+            orig_step.tool == rep_step.tool
+            and orig_step.exit_code == rep_step.exit_code
+            and orig_step.output_digest == rep_step.output_digest
+        )
+    step_digests_ok = all(step_checks)
     checks = (
         pre_ok,
         post_ok,
@@ -200,8 +211,9 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
         orig_verdict.verdict == replay_verdict.verdict,
         orig_verdict.rubric_score == replay_verdict.rubric_score,
         orig_verdict.state_claim_divergence == replay_verdict.state_claim_divergence,
+        *step_checks,
     )
-    return round(sum(1 for ok in checks if not ok) / float(len(checks)), 6)
+    return round(sum(1 for ok in checks if not ok) / float(len(checks)), 6), step_digests_ok
 
 
 def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_actions=None,
@@ -219,7 +231,9 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         hard_task=bundle.hard_task, assistant_claim=bundle.assistant_claim, cot_trace=bundle.cot_trace,
     )
     replayed_orig_verdict = rubric.grade(replayed_orig)
-    drift = _compute_replay_drift(bundle, replayed_orig, original_verdict, replayed_orig_verdict, detached=detached)
+    drift, step_digests_ok = _compute_replay_drift(
+        bundle, replayed_orig, original_verdict, replayed_orig_verdict, detached=detached,
+    )
     t0_ok_2, corrected_verdict, corrected_post_hash = False, None, None
     if corrected_actions is not None:
         if detached:
@@ -246,6 +260,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
         corrected_verdict=corrected_verdict,
         t0_boundary_pre_hash=bundle.boundary.boundary_pre_hash,
         detached_replay=detached,
+        step_output_digests_matched=step_digests_ok,
     )
 
 

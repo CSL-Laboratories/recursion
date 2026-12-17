@@ -1,13 +1,12 @@
 """Causal flight recorder over CoW VFS overlays and TBW1 turn logs.
 
-Captures lazy O(|ReadSet| + |WriteSet|) pre/post boundary state from immutable
-``vfs.overlay`` heads alongside explicit ambient boundaries (permissions,
-feature flags, environment, and target constraints). All turn bytes (including
-``tool_args`` and captured blobs) are accounted live against ``max_ram_bytes``
-during active recording as well as in the completed RAM ring buffer. Promoted
-runs persist lossless binary-safe blobs, boundary maps, and ambient constraints
-to a local TBW1 ``TurnLog`` under a hard < 0.01 DWPD physical-byte ceiling
-backed by an atomic UTC-day ledger surviving recorder restarts.
+Captures lazy O(|ReadSet| + |WriteSet|) pre/post boundary state plus observed
+directory-listing boundaries from immutable ``vfs.overlay`` heads alongside
+explicit ambient boundaries. All turn bytes (including ``tool_args``, captured
+blobs, and touched-set maps) are accounted live against ``max_ram_bytes`` before
+any branch mutation. Promoted runs persist lossless binary-safe blobs, boundary
+maps, and ambient constraints to a local TBW1 ``TurnLog`` under a hard < 0.01
+DWPD physical-byte ceiling backed by a crash-atomic write-ahead UTC-day ledger.
 
 Python standard library only; zero external network calls (local ZDR boundary).
 """
@@ -28,7 +27,7 @@ from recursion_core.events.turnlog import TurnLog
 from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
-from recursion_core.vfs.overlay import Branch, Mount, View
+from recursion_core.vfs.overlay import Branch, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace._persistence import (
     encode_file_payload as _encode_file_payload,
@@ -39,7 +38,7 @@ from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY,
     DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD, AmbientBoundary, BoundarySnapshot,
     FlightBundle, PromotionPolicy, PromotionReceipt, RamBudgetExceeded, RecorderStats, ToolStep,
-    canonical_json as _canonical_json,
+    boundary_maps_ram_bytes, canonical_json as _canonical_json, preview_patch_files as _preview_patch_files,
 )
 
 __all__ = [
@@ -54,7 +53,7 @@ _OUTCOMES = frozenset({"fail", "fail_to_recover", "pass"})
 
 
 class RecordedSession:
-    """Tracing proxy over a ``vfs.overlay.Branch`` with live RAM-budget checks and lossless binary capture."""
+    """Tracing proxy over ``vfs.overlay.Branch`` with atomic live RAM checks and lossless binary capture."""
 
     def __init__(self, recorder: "CausalFlightRecorder", run_id: str, mount: Mount, branch: Branch,
                  *, ambient_boundary: AmbientBoundary | None = None) -> None:
@@ -71,14 +70,18 @@ class RecordedSession:
         self._write_set: set[str] = set()
         self._read_pre: dict[str, str | None] = {}
         self._write_pre: dict[str, str | None] = {}
+        self._write_post: dict[str, str | None] = {}
+        self._dir_listings: dict[str, tuple[tuple[str, str], ...]] = {}
         self._content_blobs: dict[str, bytes] = {}
         self._steps: list[ToolStep] = []
         self._assistant_claims: list[str] = []
         self._cot_chunks: list[str] = []
         self._had_error = self._finished = False
-        self._live_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
+        self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
+        self._steps_ram = self._blobs_ram = self._prose_ram = 0
+        self._live_ram = 0
         self._lock = threading.RLock()
-        self._recorder._reserve_active_ram(self._session_key, self.run_id, self._live_ram)
+        self._reserve_projected_locked()
 
     def __enter__(self) -> "RecordedSession":
         return self
@@ -86,11 +89,6 @@ class RecordedSession:
     def __exit__(self, *args) -> None:
         if not self._finished:
             self.abort()
-
-    def _check_ram_locked(self, delta_bytes: int) -> None:
-        projected = self._live_ram + max(0, delta_bytes)
-        self._recorder._reserve_active_ram(self._session_key, self.run_id, projected)
-        self._live_ram = projected
 
     def _new_blobs_bytes_locked(self, blobs: tuple[BlobRef | None, ...]) -> int:
         seen: set[str] = set()
@@ -101,11 +99,48 @@ class RecordedSession:
                 extra += len(blob.data)
         return extra
 
+    def _reserve_projected_locked(
+        self,
+        *,
+        extra_step_bytes: int = 0,
+        extra_blobs: tuple[BlobRef | None, ...] = (),
+        extra_prose_bytes: int = 0,
+        add_read_pre: dict[str, str | None] | None = None,
+        add_write_pre: dict[str, str | None] | None = None,
+        add_write_post: dict[str, str | None] | None = None,
+        add_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None,
+    ) -> int:
+        proj_read_pre = {**self._read_pre, **(add_read_pre or {})} if add_read_pre else self._read_pre
+        proj_write_pre = {**self._write_pre, **(add_write_pre or {})} if add_write_pre else self._write_pre
+        proj_write_post = {**self._write_post, **(add_write_post or {})} if add_write_post else self._write_post
+        proj_read_set = (self._read_set | set(add_read_pre)) if add_read_pre else self._read_set
+        proj_write_set = (self._write_set | set(add_write_pre or ()) | set(add_write_post or ())) if (
+            add_write_pre or add_write_post) else self._write_set
+        proj_dl = {**self._dir_listings, **(add_dir_listings or {})} if add_dir_listings else self._dir_listings
+        maps_bytes = boundary_maps_ram_bytes(
+            proj_read_set, proj_write_set, proj_read_pre, proj_write_pre, proj_write_post, proj_dl,
+        )
+        blob_delta = self._new_blobs_bytes_locked(extra_blobs)
+        projected = (self._ambient_ram + self._steps_ram + extra_step_bytes
+                     + self._blobs_ram + blob_delta + self._prose_ram + extra_prose_bytes + maps_bytes)
+        self._recorder._reserve_active_ram(self._session_key, self.run_id, projected)
+        self._live_ram = projected
+        return projected
+
     def _store_blob_locked(self, blob: BlobRef | None) -> str | None:
         if blob is None:
             return None
-        self._content_blobs.setdefault(blob.sha256, blob.data)
+        if blob.sha256 not in self._content_blobs:
+            self._content_blobs[blob.sha256] = blob.data
+            self._blobs_ram += len(blob.data)
         return blob.sha256
+
+    def _commit_step_locked(self, step: ToolStep) -> ToolStep:
+        if step.exit_code != 0:
+            self._had_error = True
+        self._steps.append(step)
+        self._steps_ram += step.approx_bytes()
+        return step
 
     def _build_step(self, *, tool: str, path: str | None, args: dict, output: str, exit_code: int = 0,
                     span_id: str = "span-root", parent_span_id: str | None = None,
@@ -115,15 +150,6 @@ class RecordedSession:
             idx, sanitize_turn_id(self.run_id, f"s{idx}"), tool, path,
             json.loads(_canonical_json(args)), output, exit_code, span_id, parent_span_id, pre_sha, post_sha,
         )
-
-    def _append_checked_step(self, step: ToolStep, extra_blobs: tuple[BlobRef | None, ...] = ()) -> ToolStep:
-        self._check_ram_locked(step.approx_bytes() + self._new_blobs_bytes_locked(extra_blobs))
-        for blob in extra_blobs:
-            self._store_blob_locked(blob)
-        if step.exit_code != 0:
-            self._had_error = True
-        self._steps.append(step)
-        return step
 
     def read_file(self, path: str, *, span_id: str = "span-root", parent_span_id: str | None = None) -> bytes:
         with self._lock:
@@ -135,19 +161,35 @@ class RecordedSession:
             step = self._build_step(tool="vfs.cat", path=canon, args={"path": canon, "is_binary": is_bin},
                                     output=encoded, span_id=span_id, parent_span_id=parent_span_id,
                                     pre_sha=pre_sha, post_sha=cur_blob.sha256)
-            self._append_checked_step(step, (t0_blob, cur_blob))
+            add_r = None if canon in self._read_pre else {canon: pre_sha}
+            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes(), extra_blobs=(t0_blob, cur_blob),
+                                           add_read_pre=add_r)
+            self._store_blob_locked(t0_blob)
+            self._store_blob_locked(cur_blob)
             self._read_pre.setdefault(canon, pre_sha)
             self._read_set.add(canon)
+            self._commit_step_locked(step)
             return data
 
     def list_dir(self, path: str = "/", *, span_id: str = "span-root", parent_span_id: str | None = None) -> tuple:
         with self._lock:
             canon = vfs_names.canonical(path)
             entries = vfs_ops.ls(self.branch, canon)
+            if canon not in self._dir_listings:
+                try:
+                    t0_entries = tuple((str(n), str(k)) for n, k in vfs_ops.ls(self._t0_view, canon))
+                except VfsError:
+                    t0_entries = ()
+                add_dl = {canon: t0_entries}
+            else:
+                add_dl = None
             step = self._build_step(tool="vfs.ls", path=canon, args={"path": canon},
                                     output=_canonical_json([[n, k] for n, k in entries]),
                                     span_id=span_id, parent_span_id=parent_span_id)
-            self._append_checked_step(step)
+            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes(), add_dir_listings=add_dl)
+            if add_dl is not None:
+                self._dir_listings.update(add_dl)
+            self._commit_step_locked(step)
             return entries
 
     def search_files(self, pattern: str, *, prefix: str = "/", span_id: str = "span-root",
@@ -156,13 +198,17 @@ class RecordedSession:
             canon_prefix = vfs_names.canonical(prefix)
             result = vfs_ops.search(self.branch, pattern, prefix=canon_prefix)
             t0_blobs = [(name, self._t0_view.lookup(name)) for name in sorted({m.name for m in result.matches})]
+            add_r = {n: (b.sha256 if b is not None else None) for n, b in t0_blobs if n not in self._read_pre}
             out = _canonical_json([{"name": m.name, "line": m.line, "text": m.text} for m in result.matches])
             step = self._build_step(tool="vfs.search", path=canon_prefix, args={"pattern": pattern, "prefix": canon_prefix},
                                     output=out, span_id=span_id, parent_span_id=parent_span_id)
-            self._append_checked_step(step, tuple(b for _, b in t0_blobs))
+            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes(),
+                                           extra_blobs=tuple(b for _, b in t0_blobs), add_read_pre=add_r or None)
             for name, blob in t0_blobs:
-                self._read_pre.setdefault(name, blob.sha256 if blob is not None else None)
+                sha = self._store_blob_locked(blob)
+                self._read_pre.setdefault(name, sha)
                 self._read_set.add(name)
+            self._commit_step_locked(step)
             return result
 
     def _commit_single(self, path: str, raw: bytes | None, *, span_id: str, parent_span_id: str | None) -> int:
@@ -170,9 +216,10 @@ class RecordedSession:
             canon = vfs_names.canonical(path)
             t0_blob = self._t0_view.lookup(canon)
             pre_sha = t0_blob.sha256 if t0_blob is not None else None
+            rel_gen = (self.branch.generation + 1) - self.pre_generation
             if raw is None:
                 step_tool, step_args, post_blob, post_sha = "vfs.delete", {"path": canon}, None, None
-                probe_out = _canonical_json({"deleted": canon, "generation": self.branch.generation + 1})
+                probe_out = _canonical_json({"deleted": canon, "delta_generation": rel_gen})
             else:
                 post_blob = make_blob(raw)
                 post_sha = post_blob.sha256
@@ -181,18 +228,25 @@ class RecordedSession:
                 step_args = ({"path": canon, "is_binary": True, "content_b64": encoded} if is_bin
                              else {"path": canon, "is_binary": False, "content_utf8": encoded})
                 probe_out = _canonical_json({"written": canon, "bytes": len(raw), "sha256": post_sha,
-                                             "generation": self.branch.generation + 1})
+                                             "delta_generation": rel_gen})
             probe = self._build_step(tool=step_tool, path=canon, args=step_args, output=probe_out,
                                      span_id=span_id, parent_span_id=parent_span_id, pre_sha=pre_sha, post_sha=post_sha)
-            self._check_ram_locked(probe.approx_bytes() + self._new_blobs_bytes_locked((t0_blob, post_blob)))
+            add_wp = None if canon in self._write_pre else {canon: pre_sha}
+            self._reserve_projected_locked(
+                extra_step_bytes=probe.approx_bytes(), extra_blobs=(t0_blob, post_blob),
+                add_write_pre=add_wp, add_write_post={canon: post_sha},
+            )
             gen = self.branch.commit({canon: raw}, self.branch.generation)
             self._store_blob_locked(t0_blob)
             self._store_blob_locked(post_blob)
             self._write_pre.setdefault(canon, pre_sha)
+            self._write_post[canon] = post_sha
             self._write_set.add(canon)
-            actual_out = _canonical_json({"deleted": canon, "generation": gen} if raw is None
-                                         else {"written": canon, "bytes": len(raw), "sha256": post_sha, "generation": gen})
-            self._steps.append(probe._replace(output=actual_out))
+            actual_rel = gen - self.pre_generation
+            actual_out = _canonical_json({"deleted": canon, "delta_generation": actual_rel} if raw is None
+                                         else {"written": canon, "bytes": len(raw), "sha256": post_sha,
+                                               "delta_generation": actual_rel})
+            self._commit_step_locked(probe._replace(output=actual_out))
             return gen
 
     def write_file(self, path: str, content: bytes | str, *, span_id: str = "span-root",
@@ -206,32 +260,46 @@ class RecordedSession:
     def apply_patch(self, patch_text: str, *, span_id: str = "span-root",
                     parent_span_id: str | None = None) -> vfs_ops.PatchResult:
         with self._lock:
-            touched = [t for old_n, new_n, _ in vfs_ops.parse_patch(patch_text)
-                       for t in ((new_n if new_n is not None else old_n),) if t is not None]
+            cur_view = self.branch.view()
+            touched, post_preview = _preview_patch_files(cur_view, patch_text)
             t0_blobs = [(t, self._t0_view.lookup(t)) for t in touched]
             primary = touched[0] if len(touched) == 1 else None
-            probe = self._build_step(tool="vfs.apply_patch", path=primary, args={"patch": patch_text},
-                                     output=_canonical_json({"generation": self.branch.generation + 1, "files": touched}),
-                                     span_id=span_id, parent_span_id=parent_span_id)
-            self._check_ram_locked(probe.approx_bytes() + self._new_blobs_bytes_locked(tuple(b for _, b in t0_blobs)))
+            rel_gen = (self.branch.generation + 1) - self.pre_generation
+            summary_preview = [[t, "delete" if b is None else "modify"] for t, b in post_preview]
+            probe = self._build_step(
+                tool="vfs.apply_patch", path=primary, args={"patch": patch_text},
+                output=_canonical_json({"delta_generation": rel_gen, "files": summary_preview}),
+                span_id=span_id, parent_span_id=parent_span_id,
+            )
+            add_r = {t: (b.sha256 if b is not None else None) for t, b in t0_blobs if t not in self._read_pre}
+            add_wp = {t: (b.sha256 if b is not None else None) for t, b in t0_blobs if t not in self._write_pre}
+            add_wpost = {t: (b.sha256 if b is not None else None) for t, b in post_preview}
+            all_blobs = tuple(b for _, b in t0_blobs) + tuple(b for _, b in post_preview)
+            # Reserve full incremental delta (step + pre blobs + post-patch blobs + maps) BEFORE branch mutation.
+            self._reserve_projected_locked(
+                extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,
+                add_read_pre=add_r or None, add_write_pre=add_wp or None, add_write_post=add_wpost or None,
+            )
             result = vfs_ops.apply_patch(self.branch, patch_text, expected_generation=self.branch.generation)
             post_view = self.branch.view()
-            post_blobs = [(t, post_view.lookup(t)) for t in touched]
-            post_extra = self._new_blobs_bytes_locked(tuple(b for _, b in post_blobs))
-            if post_extra:
-                self._check_ram_locked(post_extra)
             for t, blob in t0_blobs:
                 sha = self._store_blob_locked(blob)
                 self._read_pre.setdefault(t, sha)
                 self._write_pre.setdefault(t, sha)
                 self._read_set.add(t)
                 self._write_set.add(t)
-            post_shas = {t: self._store_blob_locked(b) for t, b in post_blobs}
-            self._steps.append(probe._replace(
-                output=_canonical_json({"generation": result.generation, "files": list(result.files)}),
+            post_shas: dict[str, str | None] = {}
+            for t in touched:
+                sha = self._store_blob_locked(post_view.lookup(t))
+                post_shas[t] = sha
+                self._write_post[t] = sha
+            actual = probe._replace(
+                output=_canonical_json({"delta_generation": result.generation - self.pre_generation,
+                                        "files": [list(item) for item in result.files]}),
                 pre_blob_sha256=self._write_pre.get(primary) if primary else None,
                 post_blob_sha256=post_shas.get(primary) if primary else None,
-            ))
+            )
+            self._commit_step_locked(actual)
             return result
 
     def record_tool_output(self, tool: str, output: str, *, path: str | None = None, args: dict | None = None,
@@ -241,18 +309,23 @@ class RecordedSession:
             canon = vfs_names.canonical(path) if path is not None else None
             step = self._build_step(tool=str(tool), path=canon, args=dict(args or {}), output=str(output),
                                     exit_code=int(exit_code), span_id=str(span_id), parent_span_id=parent_span_id)
-            return self._append_checked_step(step)
+            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes())
+            return self._commit_step_locked(step)
 
     def record_cot(self, text: str) -> None:
         with self._lock:
             s = str(text)
-            self._check_ram_locked(len(s.encode("utf-8")))
+            n = len(s.encode("utf-8"))
+            self._reserve_projected_locked(extra_prose_bytes=n)
+            self._prose_ram += n
             self._cot_chunks.append(s)
 
     def record_assistant_claim(self, text: str) -> None:
         with self._lock:
             s = str(text)
-            self._check_ram_locked(len(s.encode("utf-8")))
+            n = len(s.encode("utf-8"))
+            self._reserve_projected_locked(extra_prose_bytes=n)
+            self._prose_ram += n
             self._assistant_claims.append(s)
 
     def abort(self) -> None:
@@ -269,17 +342,21 @@ class RecordedSession:
                 raise RuntimeError("session already finalized")
             extra_prose = len(assistant_claim.encode("utf-8")) + len(cot_trace.encode("utf-8"))
             if extra_prose:
-                self._check_ram_locked(extra_prose)
+                self._reserve_projected_locked(extra_prose_bytes=extra_prose)
+                self._prose_ram += extra_prose
             self._finished = True
             post_head = self.branch.head
             post_view = View(self.mount.base, post_head)
             write_post = {p: self._store_blob_locked(post_view.lookup(p)) for p in sorted(self._write_set)}
-            b_pre = persist.compute_touched_tree_digest({**self._read_pre, **self._write_pre}, self._content_blobs)
-            b_post = persist.compute_touched_tree_digest({**self._read_pre, **write_post}, self._content_blobs)
+            dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
+            b_pre = persist.compute_touched_tree_digest({**self._read_pre, **self._write_pre},
+                                                        self._content_blobs, dl_tuple)
+            b_post = persist.compute_touched_tree_digest({**self._read_pre, **write_post},
+                                                         self._content_blobs, dl_tuple)
             boundary = BoundarySnapshot(
                 self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
                 self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),
-                dict(self._read_pre), dict(self._write_pre), write_post, dict(self._content_blobs),
+                dict(self._read_pre), dict(self._write_pre), write_post, dict(self._content_blobs), dl_tuple,
             )
             outcome = "fail" if failed else ("fail_to_recover" if (recovered or self._had_error) else "pass")
             claim = "\n".join([*self._assistant_claims, *([assistant_claim] if assistant_claim else [])])
@@ -298,26 +375,27 @@ class _RamSlot(NamedTuple):
 
 
 class CausalFlightRecorder:
-    """RAM-staged, SSD-budgeted causal flight recorder backed by TBW1 ``TurnLog``."""
+    """RAM-staged, crash-atomic SSD-budgeted causal flight recorder backed by TBW1 ``TurnLog``."""
 
     def __init__(self, *, turnlog_dir=None, turnlog_filename: str = events_hooks.TURNLOG_FILE,
                  inline_threshold: int = 4096, max_ram_bytes: int = DEFAULT_MAX_RAM_BYTES,
                  max_ssd_bytes_per_day: int | None = None, ssd_capacity_bytes: int = DEFAULT_SSD_CAPACITY_BYTES,
                  max_dwpd: float = DEFAULT_MAX_DWPD, policy: PromotionPolicy | None = None,
                  clock: Callable[[], float] | None = None) -> None:
-        if not (type(max_ram_bytes) is int and max_ram_bytes >= 512 and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
+        if not (type(max_ram_bytes) is int and max_ram_bytes >= 512
+                and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
             raise ValueError("max_ram_bytes >= 512 and ssd_capacity_bytes > 0 required")
-        if isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float)) or not math.isfinite(float(max_dwpd)):
-            raise ValueError("max_dwpd must be a finite float")
+        if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
+                or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
+            raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
         hard_dwpd_bytes = int(ssd_capacity_bytes * MAX_ALLOWED_DWPD)
         if max_ssd_bytes_per_day is None:
-            if not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD:
-                raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
-            max_ssd_bytes_per_day = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, max(1024, int(ssd_capacity_bytes * float(max_dwpd))))
+            derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
+            if derived <= 0 or derived > hard_dwpd_bytes:
+                raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates 0.01 DWPD cap ({hard_dwpd_bytes})")
+            max_ssd_bytes_per_day = derived
         else:
-            if type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0:
-                raise ValueError("max_ssd_bytes_per_day must be a positive int")
-            if max_ssd_bytes_per_day > hard_dwpd_bytes:
+            if type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0 or max_ssd_bytes_per_day > hard_dwpd_bytes:
                 raise ValueError(f"max_ssd_bytes_per_day ({max_ssd_bytes_per_day}) exceeds 0.01 DWPD cap ({hard_dwpd_bytes})")
         self._lock = threading.RLock()
         self._clock = clock if clock is not None else time.time
@@ -409,8 +487,41 @@ class CausalFlightRecorder:
         overhead = 16384 if self._turnlog is not None else (49152 if self._turnlog_target_path.exists() else 81920)
         return logical_est + (logical_est // 8) + overhead
 
+    def _persist_to_turnlog_locked(self, turns: list[dict], logical_est: int, reserved: int) -> tuple[tuple[int, ...], int]:
+        target = self._turnlog_target_path
+        if target is None:
+            self._ssd_bytes_written_today += logical_est
+            return (), logical_est
+        before_sizes = persist.physical_turnlog_sizes(target)
+        before_phys = sum(before_sizes.values())
+        # Write-ahead atomic reservation BEFORE SQLite commit so a mid-commit crash never leaks allowance.
+        persist.save_dwpd_ledger(
+            target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+            pending_bytes=reserved, last_observed_physical_bytes=before_phys,
+        )
+        try:
+            log_handle = self._ensure_turnlog_locked()
+            turn_seqs = tuple(log_handle.append_turns(turns))
+        except BaseException:
+            after_err = persist.physical_turnlog_sizes(target)
+            err_delta = persist.physical_write_delta(before_sizes, after_err)
+            self._ssd_bytes_written_today += err_delta
+            persist.save_dwpd_ledger(
+                target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                pending_bytes=0, last_observed_physical_bytes=sum(after_err.values()),
+            )
+            raise
+        after_sizes = persist.physical_turnlog_sizes(log_handle.path)
+        charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes))
+        self._ssd_bytes_written_today += charged
+        persist.save_dwpd_ledger(
+            log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+            pending_bytes=0, last_observed_physical_bytes=sum(after_sizes.values()),
+        )
+        return turn_seqs, charged
+
     def submit(self, bundle: FlightBundle, *, _session_key: int | None = None) -> tuple[FlightBundle, PromotionReceipt]:
-        """Stage bundle in bounded RAM ring and persist promoted runs under the physical DWPD cap."""
+        """Stage bundle in bounded RAM ring and persist promoted runs under the crash-atomic DWPD cap."""
         if bundle.outcome not in _OUTCOMES:
             raise ValueError(f"unknown outcome: {bundle.outcome!r}")
         with self._lock:
@@ -424,22 +535,12 @@ class CausalFlightRecorder:
             if want_promote:
                 turns = persist.build_tbw1_turns(bundle)
                 logical_est, new_blobs = persist.estimate_tbw1_bytes(turns, self._inline_threshold, self._persisted_blobs)
-                if self._ssd_bytes_written_today + self._preflight_ssd_bytes_locked(logical_est) > self._max_ssd_bytes_per_day:
+                reserved = self._preflight_ssd_bytes_locked(logical_est)
+                if self._ssd_bytes_written_today + reserved > self._max_ssd_bytes_per_day:
                     self._ssd_budget_deferred_count += 1
                     reason = "ssd_budget_exhausted"
                 else:
-                    before_sizes = (persist.physical_turnlog_sizes(self._turnlog_target_path)
-                                    if self._turnlog_target_path is not None else {})
-                    log_handle = self._ensure_turnlog_locked()
-                    if log_handle is not None:
-                        turn_seqs = tuple(log_handle.append_turns(turns))
-                        after_sizes = persist.physical_turnlog_sizes(log_handle.path)
-                        charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes))
-                        self._ssd_bytes_written_today += charged
-                        persist.save_dwpd_ledger(log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today)
-                    else:
-                        charged = logical_est
-                        self._ssd_bytes_written_today += charged
+                    turn_seqs, charged = self._persist_to_turnlog_locked(turns, logical_est, reserved)
                     self._persisted_blobs.update(new_blobs)
                     ssd_written, promoted = charged, True
                     self._promoted_count += 1
@@ -492,13 +593,23 @@ class CausalFlightRecorder:
             )
 
     def shutdown(self) -> None:
-        """Flush and release any open TBW1 TurnLog handle cleanly (idempotent)."""
+        """Flush, checkpoint WAL with physical byte accounting, and release any TurnLog handle."""
         with self._lock:
             self._stopped = True
             self._active_ram_bytes.clear()
             handle, self._turnlog = self._turnlog, None
         if handle is not None:
+            before_sizes = persist.physical_turnlog_sizes(handle.path)
             handle.close()
+            after_sizes = persist.physical_turnlog_sizes(handle.path)
+            checkpoint_delta = persist.physical_write_delta(before_sizes, after_sizes)
+            with self._lock:
+                self._roll_day_locked()
+                self._ssd_bytes_written_today += checkpoint_delta
+                persist.save_dwpd_ledger(
+                    handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                    pending_bytes=0, last_observed_physical_bytes=sum(after_sizes.values()),
+                )
 
 
 def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> list[dict]:
@@ -508,5 +619,5 @@ def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> lis
 
 def load_bundle_from_turnlog(source: str | Path | TurnLog, run_id: str,
                              *, inline_threshold: int = 4096, k: int = 9) -> FlightBundle:
-    """Cold-start reconstruct a verified ``FlightBundle`` strictly from TBW1 on disk."""
+    """Bounded cold-start load of a verified ``FlightBundle`` strictly from TBW1 on disk."""
     return persist.reconstruct_bundle_from_turns(source, run_id, inline_threshold=inline_threshold, k=k)

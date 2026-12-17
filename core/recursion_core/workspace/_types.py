@@ -10,6 +10,8 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
+from recursion_core.vfs import ops as vfs_ops
+from recursion_core.vfs.capture import BlobRef, make_blob
 from recursion_core.vfs.overlay import Head, Mount, View
 
 __all__ = [
@@ -27,7 +29,9 @@ __all__ = [
     "RamBudgetExceeded",
     "RecorderStats",
     "ToolStep",
+    "boundary_maps_ram_bytes",
     "canonical_json",
+    "preview_patch_files",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -135,6 +139,10 @@ class ToolStep(NamedTuple):
     pre_blob_sha256: str | None = None
     post_blob_sha256: str | None = None
 
+    @property
+    def output_digest(self) -> str:
+        return hashlib.sha256(self.output.encode("utf-8")).hexdigest()
+
     def approx_bytes(self) -> int:
         args_len = len(canonical_json(self.args).encode("utf-8"))
         out_len = len(self.output.encode("utf-8"))
@@ -151,6 +159,7 @@ class ToolStep(NamedTuple):
             "path": self.path or "",
             "args_json": canonical_json(self.args),
             "output": self.output,
+            "output_sha256": self.output_digest,
             "exit_code": self.exit_code,
             "span_id": self.span_id,
             "parent_span_id": self.parent_span_id or "",
@@ -161,6 +170,7 @@ class ToolStep(NamedTuple):
     def to_dict(self) -> dict:
         out = self._asdict()
         out["args"] = json.loads(canonical_json(self.args))
+        out["output_digest"] = self.output_digest
         return out
 
 
@@ -180,6 +190,7 @@ class BoundarySnapshot(NamedTuple):
     write_pre_values: dict[str, str | None]
     write_post_values: dict[str, str | None]
     content_blobs: dict[str, bytes]
+    dir_listings: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
 
     @property
     def touched_paths(self) -> tuple[str, ...]:
@@ -189,8 +200,33 @@ class BoundarySnapshot(NamedTuple):
     def captured_blob_bytes(self) -> int:
         return sum(len(data) for data in self.content_blobs.values())
 
+    def dir_listings_dict(self) -> dict[str, tuple[tuple[str, str], ...]]:
+        return dict(self.dir_listings)
+
     def modified_paths(self) -> tuple[str, ...]:
         return tuple(sorted(p for p in self.write_set if self.write_pre_values.get(p) != self.write_post_values.get(p)))
+
+
+def boundary_maps_ram_bytes(
+    read_set,
+    write_set,
+    read_pre_values: dict,
+    write_pre_values: dict,
+    write_post_values: dict,
+    dir_listings,
+) -> int:
+    """Canonical RAM byte accounting for all touched-set and directory-listing boundary maps."""
+    dl_obj = ({d: [[n, k] for n, k in ents] for d, ents in sorted(dir_listings.items())}
+              if isinstance(dir_listings, dict)
+              else {d: [[n, k] for n, k in ents] for d, ents in dir_listings})
+    return (
+        len(canonical_json(sorted(read_set)))
+        + len(canonical_json(sorted(write_set)))
+        + len(canonical_json(read_pre_values))
+        + len(canonical_json(write_pre_values))
+        + len(canonical_json(write_post_values))
+        + len(canonical_json(dl_obj))
+    )
 
 
 @dataclass(frozen=True)
@@ -216,9 +252,9 @@ class FlightBundle:
         steps_bytes = sum(s.approx_bytes() for s in self.steps)
         prose_bytes = len(self.assistant_claim.encode("utf-8")) + len(self.cot_trace.encode("utf-8"))
         amb_bytes = len(canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
-        maps_bytes = (len(canonical_json(b.read_pre_values))
-                      + len(canonical_json(b.write_pre_values))
-                      + len(canonical_json(b.write_post_values)))
+        maps_bytes = boundary_maps_ram_bytes(
+            b.read_set, b.write_set, b.read_pre_values, b.write_pre_values, b.write_post_values, b.dir_listings,
+        )
         return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes, 256)
 
     def t0_view(self) -> View | None:
@@ -286,3 +322,38 @@ class RecorderStats(NamedTuple):
     ssd_budget_deferred_count: int
     dwpd_ceiling: float
     dwpd_used_today: float
+
+
+def preview_patch_files(view: View, patch_text: str) -> tuple[list[str], list[tuple[str, BlobRef | None]]]:
+    """Dry-run ``patch_text`` against ``view`` in memory to compute exact post-patch image blobs."""
+    parsed = vfs_ops.parse_patch(patch_text)
+    touched: list[str] = []
+    post_items: list[tuple[str, BlobRef | None]] = []
+    for old_name, new_name, hunks in parsed:
+        name = new_name if new_name is not None else old_name
+        if name is None:
+            continue
+        touched.append(name)
+        cur = view.lookup(name)
+        data: bytes | None = (b"" if cur is None else None) if old_name is None else (cur.data if cur is not None else None)
+        if data is None:
+            post_items.append((name, None))
+            continue
+        lines = data.splitlines(keepends=True)
+        out: list[bytes] = []
+        upto = 0
+        valid = True
+        for hunk in hunks:
+            start = hunk.old_start if hunk.old_count == 0 else hunk.old_start - 1
+            if start < upto or start + hunk.old_count > len(lines) or tuple(lines[start:start + hunk.old_count]) != hunk.old:
+                valid = False
+                break
+            out.extend(lines[upto:start])
+            out.extend(hunk.new)
+            upto = start + hunk.old_count
+        if not valid or new_name is None:
+            post_items.append((name, None))
+        else:
+            out.extend(lines[upto:])
+            post_items.append((name, make_blob(b"".join(out))))
+    return touched, post_items

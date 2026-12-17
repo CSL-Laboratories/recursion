@@ -4,20 +4,23 @@ Provides exact physical write accounting over SQLite WAL databases without
 opening extra SQLite connections:
 * Full SQLite WAL header (32B) and cumulative per-frame checksum validation
   for both little-endian (``0x377F0682``) and big-endian (``0x377F0683``) WALs;
-* Unique dirty-page deduplication by ``page_no`` (matching SQLite's checkpoint
-  behavior where multiple frames for the same page write that page once);
-* WAL-index (``-shm``) ``nBackfill`` inspection to detect and charge partial or
-  automatic checkpoints that retain the WAL file on disk;
-* Crash-atomic write-ahead DWPD ledger (``<turnlog_path>.dwpd.json``) that
-  reconciles actual on-disk progress without double-charging unspent
-  reservations when a crash occurs before SQLite writes or checkpoints.
+* Exact SQLite ``walCheckpoint`` page filtering (``prev < last_frame[pgno] <= new``)
+  and unique dirty-page deduplication by ``page_no``;
+* Retained-WAL frame-reuse accounting (charging rewritten WAL header/frames even
+  when the retained ``-wal`` file size does not grow) summed independently with
+  SHM growth and DB/checkpoint writes;
+* WAL-index (``-shm``) ``nBackfill`` inspection plus pre-checkpoint candidate DB
+  page hashing (``pending_page_hashes``) to detect mid-checkpoint crashes before
+  ``nBackfill`` publication without double-charging unspent reservations.
 
 Python standard library only; pure 7-bit ASCII, zero external network calls.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import secrets
 import struct
@@ -25,23 +28,32 @@ import time
 from pathlib import Path
 from typing import NamedTuple
 
-from recursion_core.workspace._types import canonical_json
+from recursion_core.workspace._types import (
+    DEFAULT_MAX_SSD_BYTES_PER_DAY,
+    MAX_ALLOWED_DWPD,
+    canonical_json,
+)
 
 __all__ = [
     "DWPD_LEDGER_SCHEMA",
     "DWPD_SIDECAR_SUFFIX",
     "WalState",
+    "combined_physical_writes",
     "dwpd_sidecar_path",
     "load_dwpd_ledger",
+    "load_dwpd_state",
     "newly_backfilled_page_bytes",
     "physical_turnlog_bytes",
     "physical_turnlog_sizes",
     "physical_write_delta",
     "read_wal_state",
     "save_dwpd_ledger",
+    "snapshot_db_page_hashes",
     "utc_date_for_day",
+    "validate_dwpd_budget",
     "wal_checksum",
     "wal_committed_page_bytes",
+    "wal_write_bytes",
 ]
 
 DWPD_LEDGER_SCHEMA = "dwpd_ledger.v1"
@@ -59,20 +71,35 @@ class WalState(NamedTuple):
     page_size: int = 0
     committed_pgnos: tuple[int, ...] = ()
     backfilled_frames: int = 0
+    mid_ckpt_charged: tuple[tuple[int, int], ...] = ()
 
     @property
     def committed_frames(self) -> int:
         return len(self.committed_pgnos)
+
+    def last_frame_by_pgno(self) -> dict[int, int]:
+        out: dict[int, int] = {}
+        for idx, pgno in enumerate(self.committed_pgnos, 1):
+            out[pgno] = idx
+        return out
 
     @property
     def unique_committed_bytes(self) -> int:
         return len(set(self.committed_pgnos)) * self.page_size if self.page_size > 0 else 0
 
     @property
+    def unbackfilled_pgnos(self) -> tuple[int, ...]:
+        if self.page_size <= 0:
+            return ()
+        charged = dict(self.mid_ckpt_charged)
+        return tuple(sorted(
+            pgno for pgno, lf in self.last_frame_by_pgno().items()
+            if lf > self.backfilled_frames and lf > charged.get(pgno, 0)
+        ))
+
+    @property
     def unbackfilled_unique_bytes(self) -> int:
-        if self.page_size <= 0 or self.backfilled_frames >= len(self.committed_pgnos):
-            return 0
-        return len(set(self.committed_pgnos[self.backfilled_frames:])) * self.page_size
+        return len(self.unbackfilled_pgnos) * self.page_size if self.page_size > 0 else 0
 
     def to_dict(self) -> dict:
         return {
@@ -82,7 +109,32 @@ class WalState(NamedTuple):
             "committed_frames": self.committed_frames,
             "backfilled_frames": self.backfilled_frames,
             "unbackfilled_unique_bytes": self.unbackfilled_unique_bytes,
+            "mid_ckpt_charged": [[p, f] for p, f in self.mid_ckpt_charged],
         }
+
+
+def validate_dwpd_budget(
+    max_ram_bytes: int,
+    ssd_capacity_bytes: int,
+    max_dwpd: float,
+    max_ssd_bytes_per_day: int | None,
+) -> int:
+    """Validate recorder RAM/SSD parameters and enforce a strict ``< 0.01`` DWPD daily ceiling."""
+    if not (type(max_ram_bytes) is int and max_ram_bytes >= 512
+            and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
+        raise ValueError("max_ram_bytes >= 512 and ssd_capacity_bytes > 0 required")
+    if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
+            or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
+        raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
+    if max_ssd_bytes_per_day is None:
+        derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
+        if derived <= 0 or derived * 100 >= ssd_capacity_bytes:
+            raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates < 0.01 DWPD cap")
+        return derived
+    if (type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0
+            or max_ssd_bytes_per_day * 100 >= ssd_capacity_bytes):
+        raise ValueError(f"max_ssd_bytes_per_day ({max_ssd_bytes_per_day}) violates < 0.01 DWPD cap")
+    return max_ssd_bytes_per_day
 
 
 def utc_date_for_day(day_ordinal: int) -> str:
@@ -134,14 +186,12 @@ def _read_shm_backfill(turnlog_path: str | Path, wal_salt_bytes: bytes, max_fram
     if len(shm) < 100 or shm[0:48] != shm[48:96]:
         return 0
     i_version = struct.unpack_from("=I", shm, 0)[0]
-    is_init = shm[12]
-    if i_version != _WAL_FORMAT_VERSION or is_init != 1 or shm[32:40] != wal_salt_bytes:
+    if i_version != _WAL_FORMAT_VERSION or shm[12] != 1 or shm[32:40] != wal_salt_bytes:
         return 0
-    n_backfill = struct.unpack_from("=I", shm, 96)[0]
-    return min(max(0, int(n_backfill)), max_frames)
+    return min(max(0, int(struct.unpack_from("=I", shm, 96)[0])), max_frames)
 
 
-def read_wal_state(turnlog_path: str | Path) -> WalState:
+def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[int, int], ...] = ()) -> WalState:
     """Parse ``-wal`` (with full header + cumulative frame checksums) and ``-shm`` ``nBackfill``."""
     wal_path = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
     try:
@@ -177,7 +227,7 @@ def read_wal_state(turnlog_path: str | Path) -> WalState:
             pending.clear()
         offset += stride
     backfilled = _read_shm_backfill(turnlog_path, raw[16:24], len(committed))
-    return WalState(salt1, salt2, page_size, tuple(committed), backfilled)
+    return WalState(salt1, salt2, page_size, tuple(committed), backfilled, tuple(sorted(mid_ckpt_charged)))
 
 
 def wal_committed_page_bytes(turnlog_path: str | Path) -> int:
@@ -185,35 +235,97 @@ def wal_committed_page_bytes(turnlog_path: str | Path) -> int:
     return read_wal_state(turnlog_path).unique_committed_bytes
 
 
+def _wal_fields(state: WalState | dict) -> tuple[int, int, int, int, int, int, dict[int, int]]:
+    if isinstance(state, WalState):
+        return (state.salt1, state.salt2, state.page_size, state.committed_frames,
+                state.backfilled_frames, state.unbackfilled_unique_bytes, dict(state.mid_ckpt_charged))
+    raw_charged = state.get("mid_ckpt_charged", ())
+    charged_map = {int(pair[0]): int(pair[1]) for pair in raw_charged}
+    return (int(state.get("salt1", 0)), int(state.get("salt2", 0)), int(state.get("page_size", 0)),
+            int(state.get("committed_frames", 0)), int(state.get("backfilled_frames", 0)),
+            int(state.get("unbackfilled_unique_bytes", 0)), charged_map)
+
+
 def newly_backfilled_page_bytes(prev_wal: WalState | dict | None, cur_wal: WalState) -> int:
-    """Unique dirty-page bytes newly backfilled into the main DB between ``prev_wal`` and ``cur_wal``."""
+    """Exact unique DB page bytes copied by SQLite ``walCheckpoint`` (``prev < last_frame[pgno] <= new``)."""
     if prev_wal is None:
         if cur_wal.backfilled_frames > 0 and cur_wal.page_size > 0:
-            return len(set(cur_wal.committed_pgnos[:cur_wal.backfilled_frames])) * cur_wal.page_size
+            last_f = cur_wal.last_frame_by_pgno()
+            copied = [p for p, lf in last_f.items() if lf <= cur_wal.backfilled_frames]
+            return len(copied) * cur_wal.page_size
         return 0
-    if isinstance(prev_wal, WalState):
-        p_s1, p_s2 = prev_wal.salt1, prev_wal.salt2
-        p_pgsz = prev_wal.page_size
-        p_back = prev_wal.backfilled_frames
-        p_unback_bytes = prev_wal.unbackfilled_unique_bytes
-    else:
-        p_s1 = int(prev_wal.get("salt1", 0))
-        p_s2 = int(prev_wal.get("salt2", 0))
-        p_pgsz = int(prev_wal.get("page_size", 0))
-        p_back = int(prev_wal.get("backfilled_frames", 0))
-        p_unback_bytes = int(prev_wal.get("unbackfilled_unique_bytes", 0))
-    same_gen = (p_pgsz > 0 and cur_wal.page_size == p_pgsz
-                and cur_wal.salt1 == p_s1 and cur_wal.salt2 == p_s2)
+    p_s1, p_s2, p_pgsz, _p_cf, p_back, p_unback_bytes, p_charged = _wal_fields(prev_wal)
+    same_gen = p_pgsz > 0 and cur_wal.page_size == p_pgsz and cur_wal.salt1 == p_s1 and cur_wal.salt2 == p_s2
     if same_gen:
         if cur_wal.backfilled_frames > p_back:
-            sliced = cur_wal.committed_pgnos[p_back:cur_wal.backfilled_frames]
-            return len(set(sliced)) * cur_wal.page_size
+            last_f = cur_wal.last_frame_by_pgno()
+            copied = [
+                pgno for pgno, lf in last_f.items()
+                if p_back < lf <= cur_wal.backfilled_frames and lf > p_charged.get(pgno, 0)
+            ]
+            return len(copied) * cur_wal.page_size
         return 0
-    # Different generation or WAL truncated/removed: previous unbackfilled pages were checkpointed.
+    # New WAL generation or WAL truncated/removed: previous generation's unbackfilled pages were checkpointed.
     total = p_unback_bytes
     if cur_wal.page_size > 0 and cur_wal.backfilled_frames > 0:
-        total += len(set(cur_wal.committed_pgnos[:cur_wal.backfilled_frames])) * cur_wal.page_size
+        last_f = cur_wal.last_frame_by_pgno()
+        total += sum(1 for lf in last_f.values() if lf <= cur_wal.backfilled_frames) * cur_wal.page_size
     return total
+
+
+def wal_write_bytes(
+    prev_wal: WalState | dict | None,
+    cur_wal: WalState,
+    prev_files: dict[str, int] | None,
+    cur_files: dict[str, int],
+) -> int:
+    """Physical bytes written to ``-wal``, including frame writes reusing retained WAL space."""
+    wal_growth = max(0, cur_files.get("wal", 0) - (prev_files.get("wal", 0) if prev_files is not None else 0))
+    if cur_wal.page_size <= 0:
+        return wal_growth
+    stride = 24 + cur_wal.page_size
+    if prev_wal is None:
+        logical_wal = (32 + cur_wal.committed_frames * stride) if cur_wal.committed_frames > 0 else 0
+        return max(wal_growth, logical_wal)
+    p_s1, p_s2, p_pgsz, p_cf, _p_back, _p_unback, _p_ch = _wal_fields(prev_wal)
+    same_gen = p_pgsz > 0 and cur_wal.page_size == p_pgsz and cur_wal.salt1 == p_s1 and cur_wal.salt2 == p_s2
+    if same_gen:
+        logical_wal = max(0, cur_wal.committed_frames - p_cf) * stride
+    else:
+        logical_wal = 32 + cur_wal.committed_frames * stride
+    return max(wal_growth, logical_wal)
+
+
+def combined_physical_writes(
+    prev_files: dict[str, int] | None,
+    cur_files: dict[str, int],
+    prev_wal: WalState | dict | None,
+    cur_wal: WalState,
+) -> int:
+    """Sum independent WAL writes, SHM growth, and DB/checkpoint writes without dropping either."""
+    wal_written = wal_write_bytes(prev_wal, cur_wal, prev_files, cur_files)
+    shm_growth = max(0, cur_files.get("shm", 0) - (prev_files.get("shm", 0) if prev_files is not None else 0))
+    db_growth = max(0, cur_files.get("db", 0) - (prev_files.get("db", 0) if prev_files is not None else 0))
+    backfilled = newly_backfilled_page_bytes(prev_wal, cur_wal)
+    return wal_written + shm_growth + max(db_growth, backfilled)
+
+
+def _read_db_page_hash(db_path: str, pgno: int, page_size: int) -> str:
+    try:
+        with open(db_path, "rb") as fh:
+            fh.seek((pgno - 1) * page_size)
+            chunk = fh.read(page_size)
+    except OSError:
+        return "missing"
+    return "missing" if len(chunk) < page_size else hashlib.sha256(chunk).hexdigest()
+
+
+def snapshot_db_page_hashes(turnlog_path: str | Path, wal_state: WalState) -> dict[str, str]:
+    """Hash only the candidate DB page offsets about to be overwritten by a WAL checkpoint."""
+    if wal_state.page_size <= 0:
+        return {}
+    db_path = os.path.abspath(os.fspath(turnlog_path))
+    return {str(pgno): _read_db_page_hash(db_path, pgno, wal_state.page_size) for pgno in wal_state.unbackfilled_pgnos}
 
 
 def save_dwpd_ledger(
@@ -226,8 +338,9 @@ def save_dwpd_ledger(
     last_observed_physical_bytes: int | None = None,
     last_observed_files: dict[str, int] | None = None,
     last_observed_wal: WalState | dict | None = None,
+    pending_page_hashes: dict[str, str] | None = None,
 ) -> int:
-    """Atomically persist daily SSD spend, reservation metadata, and WAL/file baselines."""
+    """Atomically persist daily SSD spend, reservation metadata, and WAL/file/page baselines."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     doc: dict = {
@@ -247,6 +360,8 @@ def save_dwpd_ledger(
     doc["last_observed_physical_bytes"] = obs_total
     if last_observed_wal is not None:
         doc["last_observed_wal"] = last_observed_wal.to_dict() if isinstance(last_observed_wal, WalState) else dict(last_observed_wal)
+    if pending_page_hashes:
+        doc["pending_page_hashes"] = {str(k): str(v) for k, v in sorted(pending_page_hashes.items())}
     payload = canonical_json(doc).encode("ascii") + b"\n"
     tmp_name = sidecar.parent / f".{sidecar.name}.{secrets.token_hex(6)}.tmp"
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -276,10 +391,17 @@ def _validate_wal_dict(wal_dict) -> None:
         val = wal_dict.get(key, 0)
         if type(val) is not int or val < 0:
             raise ValueError(f"dwpd ledger wal field invalid: {key}")
+    charged = wal_dict.get("mid_ckpt_charged", [])
+    if not isinstance(charged, list) or any(
+        not isinstance(item, list) or len(item) != 2
+        or type(item[0]) is not int or item[0] < 1 or type(item[1]) is not int or item[1] < 1
+        for item in charged
+    ):
+        raise ValueError("dwpd ledger mid_ckpt_charged invalid")
 
 
 def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes, reconciling actual on-disk progress without double-charging unspent reserves."""
+    """Load daily SSD bytes, reconciling actual WAL/SHM/DB/mid-checkpoint progress without double-charging."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     if not sidecar.is_file():
         return 0
@@ -296,54 +418,82 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
     last_phys = data.get("last_observed_physical_bytes", 0)
     last_files = data.get("last_observed_files")
     last_wal = data.get("last_observed_wal")
+    pending_hashes = data.get("pending_page_hashes")
     if type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0:
         raise ValueError("dwpd ledger recovery fields invalid")
-    if last_files is not None:
-        if (not isinstance(last_files, dict)
-                or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))):
-            raise ValueError("dwpd ledger file map invalid")
+    if last_files is not None and (
+        not isinstance(last_files, dict)
+        or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))
+    ):
+        raise ValueError("dwpd ledger file map invalid")
     if last_wal is not None:
         _validate_wal_dict(last_wal)
+    if pending_hashes is not None and (
+        not isinstance(pending_hashes, dict)
+        or any(not isinstance(k, str) or not isinstance(v, str) for k, v in pending_hashes.items())
+    ):
+        raise ValueError("dwpd ledger pending_page_hashes invalid")
     if data["day_ordinal"] != int(day_ordinal):
         return 0
+
     cur_files = physical_turnlog_sizes(turnlog_path)
     cur_phys = sum(cur_files.values())
-    cur_wal = read_wal_state(turnlog_path)
-    file_delta = (physical_write_delta(last_files, cur_files) if last_files is not None
-                  else (max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0))
-    db_growth = max(0, cur_files["db"] - int(last_files.get("db", 0))) if last_files is not None else file_delta
-    backfilled = newly_backfilled_page_bytes(last_wal, cur_wal) if last_wal is not None else 0
-
+    prev_charged_map: dict[int, int] = {}
+    if last_wal is not None:
+        prev_charged_map = {int(pair[0]): int(pair[1]) for pair in last_wal.get("mid_ckpt_charged", ())}
+    cur_wal_raw = read_wal_state(turnlog_path)
     same_wal_gen = (
         last_wal is not None
-        and cur_wal.page_size == int(last_wal.get("page_size", 0))
-        and cur_wal.salt1 == int(last_wal.get("salt1", 0))
-        and cur_wal.salt2 == int(last_wal.get("salt2", 0))
+        and cur_wal_raw.page_size > 0
+        and cur_wal_raw.page_size == int(last_wal.get("page_size", 0))
+        and cur_wal_raw.salt1 == int(last_wal.get("salt1", 0))
+        and cur_wal_raw.salt2 == int(last_wal.get("salt2", 0))
     )
-    wal_unchanged = (
-        same_wal_gen
-        and cur_wal.committed_frames == int(last_wal.get("committed_frames", 0))
-        and cur_wal.backfilled_frames == int(last_wal.get("backfilled_frames", 0))
-        and (last_files is None or cur_files["wal"] == int(last_files.get("wal", 0)))
-    )
-    no_disk_progress = (file_delta == 0 and wal_unchanged)
-    if no_disk_progress:
-        reconciled = 0
-    elif pending_kind == "checkpoint":
-        if last_wal is not None:
-            reconciled = max(db_growth, backfilled)
-        else:
-            reconciled = max(db_growth, pending)
+    carry_charged_map = dict(prev_charged_map) if same_wal_gen else {}
+    cur_wal = cur_wal_raw._replace(mid_ckpt_charged=tuple(sorted(carry_charged_map.items())))
+
+    # Detect mid-checkpoint DB page overwrites that happened before nBackfill publication.
+    mid_changed: dict[int, int] = {}
+    if pending_kind == "checkpoint" and pending_hashes and same_wal_gen and cur_wal.page_size > 0:
+        db_abs = os.path.abspath(os.fspath(turnlog_path))
+        prev_cf = int(last_wal.get("committed_frames", 0))
+        prev_last_f = {pg: idx for idx, pg in enumerate(cur_wal.committed_pgnos[:prev_cf], 1)}
+        for pg_str, old_hash in sorted(pending_hashes.items()):
+            pgno = int(pg_str)
+            lf_at_ckpt = prev_last_f.get(pgno, prev_cf)
+            if lf_at_ckpt > carry_charged_map.get(pgno, 0) and _read_db_page_hash(db_abs, pgno, cur_wal.page_size) != old_hash:
+                mid_changed[pgno] = lf_at_ckpt
+    if mid_changed:
+        merged_charged = dict(carry_charged_map)
+        merged_charged.update(mid_changed)
+        cur_wal = cur_wal._replace(mid_ckpt_charged=tuple(sorted(merged_charged.items())))
+
+    if last_files is None and last_wal is None:
+        reconciled = max(max(0, cur_phys - last_phys), pending) if (last_phys > 0 or pending > 0) else 0
     else:
-        if last_wal is not None and not same_wal_gen and cur_files["wal"] == 0 and pending > 0:
-            reconciled = max(file_delta, backfilled, pending)
-        elif last_wal is None and last_files is None and pending > 0:
-            reconciled = max(file_delta, pending)
+        wal_written = wal_write_bytes(last_wal, cur_wal, last_files, cur_files)
+        shm_growth = max(0, cur_files["shm"] - int(last_files.get("shm", 0))) if last_files is not None else 0
+        db_growth = max(0, cur_files["db"] - int(last_files.get("db", 0))) if last_files is not None else 0
+        if same_wal_gen and cur_wal.page_size > 0:
+            p_back = int(last_wal.get("backfilled_frames", 0))
+            cur_last_f = cur_wal.last_frame_by_pgno()
+            bf_pgnos = (
+                {
+                    pgno for pgno, lf in cur_last_f.items()
+                    if p_back < lf <= cur_wal.backfilled_frames and lf > carry_charged_map.get(pgno, 0)
+                }
+                if cur_wal.backfilled_frames > p_back else set()
+            )
+            ckpt_bytes = len(bf_pgnos | set(mid_changed)) * cur_wal.page_size
         else:
-            reconciled = max(file_delta, backfilled)
+            ckpt_bytes = newly_backfilled_page_bytes(last_wal, cur_wal) if last_wal is not None else 0
+        db_part = max(db_growth, ckpt_bytes)
+        if pending_kind == "checkpoint" and last_wal is None and cur_files["wal"] == 0:
+            db_part = max(db_part, pending)
+        reconciled = wal_written + shm_growth + db_part
 
     total = int(data["bytes_written"]) + reconciled
-    if pending > 0 or reconciled > 0:
+    if pending > 0 or reconciled > 0 or pending_hashes:
         save_dwpd_ledger(
             turnlog_path, day_ordinal, total,
             pending_bytes=0, pending_kind="",
@@ -352,3 +502,22 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
             last_observed_wal=cur_wal,
         )
     return total
+
+
+def load_dwpd_state(turnlog_path: str | Path, day_ordinal: int) -> tuple[int, WalState]:
+    """Load daily SSD bytes AND reconciled ``WalState`` (preserving ``mid_ckpt_charged``)."""
+    spent = load_dwpd_ledger(turnlog_path, day_ordinal)
+    cur_wal = read_wal_state(turnlog_path)
+    sidecar = dwpd_sidecar_path(turnlog_path)
+    if sidecar.is_file():
+        try:
+            data = json.loads(sidecar.read_bytes().decode("ascii"))
+            lw = data.get("last_observed_wal")
+            if (isinstance(lw, dict) and data.get("day_ordinal") == int(day_ordinal)
+                    and cur_wal.page_size > 0 and cur_wal.page_size == int(lw.get("page_size", 0))
+                    and cur_wal.salt1 == int(lw.get("salt1", 0)) and cur_wal.salt2 == int(lw.get("salt2", 0))):
+                charged = tuple(sorted((int(p[0]), int(p[1])) for p in lw.get("mid_ckpt_charged", ())))
+                cur_wal = cur_wal._replace(mid_ckpt_charged=charged)
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+    return spent, cur_wal

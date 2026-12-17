@@ -30,21 +30,27 @@ from recursion_core.workspace._dwpd import (
     DWPD_LEDGER_SCHEMA,
     DWPD_SIDECAR_SUFFIX,
     WalState,
+    combined_physical_writes,
     dwpd_sidecar_path,
     load_dwpd_ledger,
+    load_dwpd_state,
     newly_backfilled_page_bytes,
     physical_turnlog_bytes,
     physical_turnlog_sizes,
     physical_write_delta,
     read_wal_state,
     save_dwpd_ledger,
+    snapshot_db_page_hashes,
     utc_date_for_day,
+    validate_dwpd_budget,
     wal_checksum,
     wal_committed_page_bytes,
+    wal_write_bytes,
 )
 from recursion_core.workspace._types import (
     AmbientBoundary,
     BoundarySnapshot,
+    EvidenceProvenance,
     FlightBundle,
     ToolStep,
     canonical_json,
@@ -56,12 +62,14 @@ __all__ = [
     "WalState",
     "build_tbw1_turns",
     "canonical_json",
+    "combined_physical_writes",
     "compute_touched_tree_digest",
     "dwpd_sidecar_path",
     "encode_file_payload",
     "estimate_tbw1_bytes",
     "export_zdr_bundle",
     "load_dwpd_ledger",
+    "load_dwpd_state",
     "materialize_boundary_files",
     "newly_backfilled_page_bytes",
     "physical_turnlog_bytes",
@@ -71,9 +79,12 @@ __all__ = [
     "reconstruct_bundle_from_turns",
     "sanitize_turn_id",
     "save_dwpd_ledger",
+    "snapshot_db_page_hashes",
     "utc_date_for_day",
+    "validate_dwpd_budget",
     "wal_checksum",
     "wal_committed_page_bytes",
+    "wal_write_bytes",
 ]
 
 _SAFE_TURN_CHAR = re.compile(r"[^A-Za-z0-9_-]+")
@@ -154,10 +165,15 @@ def estimate_tbw1_bytes(
 
 
 def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
-    """Serialize steps, ReadSet/WriteSet binary-safe blobs, dir listings, and boundary metadata into TBW1."""
+    """Serialize steps, ReadSet/WriteSet + provenance blobs, dir listings, and boundary metadata into TBW1."""
     turns = [{"turn_id": step.turn_id, "kind": "turn", "payload": step.to_turn_payload(bundle.run_id)}
              for step in bundle.steps]
-    for sha, raw in sorted(bundle.boundary.content_blobs.items()):
+    all_blobs = dict(bundle.boundary.content_blobs)
+    prov = bundle.evidence_provenance
+    if prov is not None:
+        for sha, raw in prov.known_blobs:
+            all_blobs.setdefault(sha, raw)
+    for sha, raw in sorted(all_blobs.items()):
         turns.append({
             "turn_id": sanitize_turn_id(bundle.run_id, f"blob-{sha[:16]}"),
             "kind": "turn",
@@ -171,36 +187,49 @@ def build_tbw1_turns(bundle: FlightBundle) -> list[dict]:
         })
     b = bundle.boundary
     dl_json = canonical_json({d: [[n, k] for n, k in ents] for d, ents in b.dir_listings})
+    prov_json = ""
+    if prov is not None:
+        prov_json = canonical_json({
+            "known_contents": [[p, s] for p, s in prov.known_contents],
+            "known_absent": list(prov.known_absent),
+            "known_dirs": {d: [[n, k] for n, k in ents] for d, ents in prov.known_dirs},
+            "blob_shas": sorted({s for s, _ in prov.known_blobs}),
+        })
+    boundary_record = {
+        "record_kind": "causal_boundary",
+        "schema": bundle.schema,
+        "run_id": bundle.run_id,
+        "outcome": bundle.outcome,
+        "hard_task": bundle.hard_task,
+        "pre_state_hash": b.pre_state_hash,
+        "post_state_hash": b.post_state_hash,
+        "boundary_pre_hash": b.boundary_pre_hash,
+        "boundary_post_hash": b.boundary_post_hash,
+        "pre_generation": b.pre_generation,
+        "post_generation": b.post_generation,
+        "total_workspace_files": b.total_workspace_files,
+        "read_set": list(b.read_set),
+        "write_set": list(b.write_set),
+        "read_pre_json": canonical_json(b.read_pre_values),
+        "write_pre_json": canonical_json(b.write_pre_values),
+        "write_post_json": canonical_json(b.write_post_values),
+        "dir_listings_json": dl_json,
+        "dir_listings_digest": hashlib.sha256(dl_json.encode("ascii")).hexdigest(),
+        "ambient_json": canonical_json(bundle.ambient_boundary.to_dict(redact_env_secrets=False)),
+        "ambient_digest": bundle.ambient_boundary.digest(),
+        "assistant_claim": bundle.assistant_claim,
+        "cot_trace": bundle.cot_trace,
+        "blob_shas": sorted(b.content_blobs),
+        "step_count": len(bundle.steps),
+    }
+    if bundle.partial_workspace or prov is not None:
+        boundary_record["partial_workspace"] = bool(bundle.partial_workspace)
+        boundary_record["provenance_json"] = prov_json
+        boundary_record["all_blob_shas"] = sorted(all_blobs)
     turns.append({
         "turn_id": sanitize_turn_id(bundle.run_id, "boundary"),
         "kind": "effect",
-        "payload": {
-            "record_kind": "causal_boundary",
-            "schema": bundle.schema,
-            "run_id": bundle.run_id,
-            "outcome": bundle.outcome,
-            "hard_task": bundle.hard_task,
-            "pre_state_hash": b.pre_state_hash,
-            "post_state_hash": b.post_state_hash,
-            "boundary_pre_hash": b.boundary_pre_hash,
-            "boundary_post_hash": b.boundary_post_hash,
-            "pre_generation": b.pre_generation,
-            "post_generation": b.post_generation,
-            "total_workspace_files": b.total_workspace_files,
-            "read_set": list(b.read_set),
-            "write_set": list(b.write_set),
-            "read_pre_json": canonical_json(b.read_pre_values),
-            "write_pre_json": canonical_json(b.write_pre_values),
-            "write_post_json": canonical_json(b.write_post_values),
-            "dir_listings_json": dl_json,
-            "dir_listings_digest": hashlib.sha256(dl_json.encode("ascii")).hexdigest(),
-            "ambient_json": canonical_json(bundle.ambient_boundary.to_dict(redact_env_secrets=False)),
-            "ambient_digest": bundle.ambient_boundary.digest(),
-            "assistant_claim": bundle.assistant_claim,
-            "cot_trace": bundle.cot_trace,
-            "blob_shas": sorted(b.content_blobs),
-            "step_count": len(bundle.steps),
-        },
+        "payload": boundary_record,
     })
     return turns
 
@@ -295,9 +324,28 @@ def reconstruct_bundle_from_turns(
 
     if boundary_payload is None:
         raise KeyError(f"no promoted causal boundary found in turnlog for run_id={run_id!r}")
-    for required_sha in boundary_payload["blob_shas"]:
+    required_blob_shas = boundary_payload.get("all_blob_shas", boundary_payload["blob_shas"])
+    for required_sha in required_blob_shas:
         if required_sha not in blobs:
             raise ValueError(f"missing_persisted_blob:{required_sha}")
+    boundary_blobs = {sha: blobs[sha] for sha in boundary_payload["blob_shas"]}
+    prov_obj: EvidenceProvenance | None = None
+    prov_json_raw = boundary_payload.get("provenance_json", "")
+    if prov_json_raw:
+        pd = json.loads(prov_json_raw)
+        prov_blob_shas = pd.get("blob_shas", [])
+        for sha in prov_blob_shas:
+            if sha not in blobs:
+                raise ValueError(f"missing_persisted_blob:{sha}")
+        prov_obj = EvidenceProvenance(
+            known_contents=tuple((str(p), str(s)) for p, s in pd.get("known_contents", ())),
+            known_absent=tuple(str(p) for p in pd.get("known_absent", ())),
+            known_dirs=tuple(
+                (str(d), tuple((str(n), str(k)) for n, k in ents))
+                for d, ents in sorted(pd.get("known_dirs", {}).items())
+            ),
+            known_blobs=tuple((str(sha), blobs[str(sha)]) for sha in sorted(prov_blob_shas)),
+        )
     amb_data = json.loads(boundary_payload["ambient_json"])
     ambient = AmbientBoundary.create(
         permissions=amb_data.get("permissions", ()),
@@ -356,7 +404,7 @@ def reconstruct_bundle_from_turns(
         read_pre_values=read_pre,
         write_pre_values=write_pre,
         write_post_values=write_post,
-        content_blobs=blobs,
+        content_blobs=boundary_blobs,
         dir_listings=dir_listings,
     )
     return FlightBundle(
@@ -374,6 +422,7 @@ def reconstruct_bundle_from_turns(
         post_head=None,
         persisted_turn_seqs=tuple(matched_seqs),
         partial_workspace=True,
+        evidence_provenance=prov_obj,
     )
 
 

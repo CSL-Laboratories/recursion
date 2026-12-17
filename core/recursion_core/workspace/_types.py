@@ -241,6 +241,14 @@ class EvidenceProvenance:
     known_dirs: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = ()
     known_blobs: tuple[tuple[str, bytes], ...] = ()
 
+    def approx_bytes(self) -> int:
+        meta = canonical_json({
+            "known_contents": [[p, s] for p, s in self.known_contents],
+            "known_absent": list(self.known_absent),
+            "known_dirs": {d: [[n, k] for n, k in ents] for d, ents in self.known_dirs},
+        })
+        return len(meta) + sum(len(raw) for _, raw in self.known_blobs)
+
 
 @dataclass(frozen=True)
 class FlightBundle:
@@ -270,7 +278,8 @@ class FlightBundle:
         maps_bytes = boundary_maps_ram_bytes(
             b.read_set, b.write_set, b.read_pre_values, b.write_pre_values, b.write_post_values, b.dir_listings,
         )
-        return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes, 256)
+        prov_bytes = self.evidence_provenance.approx_bytes() if self.evidence_provenance is not None else 0
+        return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes + prov_bytes, 256)
 
     def t0_view(self) -> View | None:
         return None if (self.t0_mount is None or self.t0_head is None) else View(self.t0_mount.base, self.t0_head)
@@ -383,26 +392,49 @@ def is_dir_listed_file(canon: str, partial_dir_listings: dict[str, tuple[tuple[s
     return entries is not None and any(n == leaf and k == "file" for n, k in entries)
 
 
+def _dir_is_nonempty(
+    dir_path: str,
+    all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
+    write_post: dict[str, str | None],
+) -> bool:
+    prefix = "/" if dir_path == "/" else f"{dir_path}/"
+    if any(p.startswith(prefix) and sha is not None for p, sha in write_post.items()):
+        return True
+    if dir_path not in all_dir_listings:
+        return True
+    for name, kind in all_dir_listings[dir_path]:
+        child = f"/{name}" if dir_path == "/" else f"{dir_path}/{name}"
+        if kind == "file":
+            if write_post.get(child, "UNTOUCHED") is not None:
+                return True
+        elif kind == "dir" and _dir_is_nonempty(child, all_dir_listings, write_post):
+            return True
+    return False
+
+
 def overlay_partial_dir_listing(
     canon: str,
-    base_entries: tuple[tuple[str, str], ...],
+    all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
     write_post: dict[str, str | None],
 ) -> tuple[tuple[str, str], ...]:
-    """Overlay live session writes/deletes onto a captured partial t0 directory listing."""
-    merged = dict(base_entries)
+    """Overlay live session writes/deletes onto captured partial t0 listings, pruning emptied dirs."""
+    merged = dict(all_dir_listings[canon])
     prefix = "/" if canon == "/" else f"{canon}/"
     for path, post_sha in write_post.items():
-        if not path.startswith(prefix):
+        if not path.startswith(prefix) or post_sha is not None:
             continue
-        rest = path[len(prefix):]
-        head, sep, _ = rest.partition("/")
-        if not head:
-            continue
-        if sep:
-            if post_sha is not None:
-                merged[head] = "dir"
-        elif post_sha is None:
+        head, sep, _ = path[len(prefix):].partition("/")
+        if head and not sep and merged.get(head) == "file":
             merged.pop(head, None)
-        else:
-            merged[head] = "file"
+    for path, post_sha in write_post.items():
+        if not path.startswith(prefix) or post_sha is None:
+            continue
+        head, sep, _ = path[len(prefix):].partition("/")
+        if head:
+            merged[head] = "dir" if sep else "file"
+    for head, kind in list(merged.items()):
+        if kind == "dir":
+            sub_path = f"/{head}" if canon == "/" else f"{canon}/{head}"
+            if not _dir_is_nonempty(sub_path, all_dir_listings, write_post):
+                merged.pop(head, None)
     return tuple(sorted(merged.items()))

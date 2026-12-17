@@ -21,7 +21,13 @@ from recursion_core.workspace.flight_recorder import (
     CausalFlightRecorder,
     load_bundle_from_turnlog,
 )
-from recursion_core.workspace.replay import TrajectoryAction, replay_and_grade, reset_to_t0
+from recursion_core.workspace.replay import (
+    TrajectoryAction,
+    execute_trajectory,
+    provenance_from_bundle,
+    replay_and_grade,
+    reset_to_t0,
+)
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
 
 
@@ -254,6 +260,250 @@ class FlightRecorderRound5CureTests(unittest.TestCase):
         with CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=99_999) as ok_rec:
             self.assertEqual(ok_rec.stats().max_ssd_bytes_per_day, 99_999)
             self.assertLess(ok_rec.stats().dwpd_ceiling, 0.01)
+
+    def test_r6_1_provenance_attached_before_submit_and_persisted_across_cold_reload(self) -> None:
+        secret = b"real-secret-payload\n"
+        secret_sha = hashlib.sha256(secret).hexdigest()
+        rubric_absent = SplitRubric((RubricCheck("gone", "file_absent", path="/target"),))
+        rubric_content = SplitRubric((
+            RubricCheck("contains", "file_contains", path="/target", expected="real-secret"),
+            RubricCheck("digest", "file_digest_equals", path="/target", expected=secret_sha),
+        ))
+        with tempfile.TemporaryDirectory(prefix="r6-prov-src-") as tmp_src, tempfile.TemporaryDirectory(prefix="r6-prov-rep-") as tmp_rep:
+            mount = Mount(snapshot_from_files({"/target": secret, "/other": b"v1\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp_src) as rec_src:
+                s1 = rec_src.start_session("src-only-other", mount, mount.fork(mount.main))
+                s1.write_file("/other", b"v2\n")
+                _b1, rc1 = s1.finish(failed=True, hard_task=True)
+                self.assertTrue(rc1.promoted)
+
+                s2 = rec_src.start_session("src-read-target", mount, mount.fork(mount.main))
+                s2.read_file("/target")
+                s2.write_file("/other", b"v2\n")
+                _b2, rc2 = s2.finish(failed=True, hard_task=True)
+                self.assertTrue(rc2.promoted)
+                src_db = Path(rec_src.turnlog.path)
+
+            # Part A: Source captured only /other; detached replay runs ls("/") inside a persisting recorder.
+            cold_1 = load_bundle_from_turnlog(src_db, "src-only-other")
+            prov_1 = provenance_from_bundle(cold_1)
+            m1, b1, _h1 = reset_to_t0(cold_1)
+            with CausalFlightRecorder(turnlog_dir=tmp_rep) as rec_rep:
+                rep_bundle = execute_trajectory(
+                    m1, b1, (TrajectoryAction(tool="vfs.ls", path="/"),),
+                    run_id="rep-ls-root", ambient_boundary=cold_1.ambient_boundary,
+                    recorder=rec_rep, failed=True, hard_task=True,
+                    partial_workspace=True, source_provenance=prov_1,
+                )
+                cached_bundle = rec_rep.recent_bundles()[-1]
+                rep_db = Path(rec_rep.turnlog.path)
+            cold_rep_1 = load_bundle_from_turnlog(rep_db, "rep-ls-root")
+            for candidate in (rep_bundle, cached_bundle, cold_rep_1):
+                verdict = rubric_absent.grade(candidate)
+                self.assertEqual(verdict.verdict, "FAIL")
+                self.assertEqual(verdict.checks[0].detail, "uncaptured_evidence")
+
+            # Part B: Source captured /target content; empty detached replay persists & reloads provenance blobs cleanly.
+            cold_2 = load_bundle_from_turnlog(src_db, "src-read-target")
+            prov_2 = provenance_from_bundle(cold_2)
+            m2, b2, _h2 = reset_to_t0(cold_2)
+            with CausalFlightRecorder(turnlog_dir=tmp_rep) as rec_rep2:
+                rep_empty = execute_trajectory(
+                    m2, b2, (), run_id="rep-empty-keep-target", ambient_boundary=cold_2.ambient_boundary,
+                    recorder=rec_rep2, failed=True, hard_task=True,
+                    partial_workspace=True, source_provenance=prov_2,
+                )
+                cached_empty = rec_rep2.recent_bundles()[-1]
+            cold_rep_2 = load_bundle_from_turnlog(rep_db, "rep-empty-keep-target")
+            for candidate in (rep_empty, cached_empty, cold_rep_2):
+                verdict = rubric_content.grade(candidate)
+                self.assertEqual(verdict.verdict, "PASS")
+                self.assertEqual(verdict.rubric_score, 1.0)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r6_2_retained_wal_space_reuse_charges_rewritten_frames_without_file_growth(self) -> None:
+        pgsz = 512
+        stride = 24 + pgsz
+        retained_size = 32 + 2 * stride
+        with tempfile.TemporaryDirectory(prefix="r6-wal-reuse-") as tmp:
+            db_path = Path(tmp) / "reuse.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            db_path.write_bytes(b"\x00" * (4 * pgsz))
+
+            # Write 1 committed frame padded to retained_size (simulating retained 2-frame WAL file).
+            w1_raw = _build_wal_bytes(pgsz, [(2, 4, b"\x01" * pgsz)], salt1=100, salt2=200)
+            wal_path.write_bytes(bytes(w1_raw) + b"\x00" * (retained_size - len(w1_raw)))
+            files_1, st_1 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(files_1["wal"], retained_size)
+            self.assertEqual(st_1.committed_frames, 1)
+
+            # Advance committed_frames 1 -> 2 within same salt generation at CONSTANT file size.
+            w2_raw = _build_wal_bytes(pgsz, [(2, 4, b"\x01" * pgsz), (3, 4, b"\x02" * pgsz)], salt1=100, salt2=200)
+            wal_path.write_bytes(bytes(w2_raw))
+            files_2, st_2 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(files_2["wal"], retained_size)
+            self.assertEqual(dwpd.wal_write_bytes(st_1, st_2, files_1, files_2), stride)
+
+            # Restart WAL with new salt generation writing 1 frame into retained space at CONSTANT file size.
+            w3_raw = _build_wal_bytes(pgsz, [(4, 4, b"\x03" * pgsz)], salt1=101, salt2=201)
+            wal_path.write_bytes(bytes(w3_raw) + b"\xFF" * (retained_size - len(w3_raw)))
+            files_3, st_3 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(files_3["wal"], retained_size)
+            self.assertEqual(dwpd.wal_write_bytes(st_2, st_3, files_2, files_3), 32 + stride)
+
+    def test_r6_3_sum_independent_wal_shm_and_db_checkpoint_writes(self) -> None:
+        pgsz = 512
+        stride = 24 + pgsz  # 536; header + 1 frame = 568
+        day_ord = 20_500
+        with tempfile.TemporaryDirectory(prefix="r6-sum-indep-") as tmp:
+            db_path = Path(tmp) / "sum.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            db_path.write_bytes(b"\x00" * (4 * pgsz))
+
+            # Prior state: 1 unbackfilled 512B page in WAL gen (1, 10), wal file = 568B.
+            wal_path.write_bytes(bytes(_build_wal_bytes(pgsz, [(2, 4, b"\x0A" * pgsz)], salt1=1, salt2=10)))
+            files_prev, st_prev = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            dwpd.save_dwpd_ledger(db_path, day_ord, 1000, last_observed_files=files_prev, last_observed_wal=st_prev)
+
+            # Transition: page 2 checkpointed in-place (db size unchanged) AND WAL restarted in-place with 1 new frame.
+            wal_path.write_bytes(bytes(_build_wal_bytes(pgsz, [(3, 4, b"\x0B" * pgsz)], salt1=2, salt2=20)))
+            files_cur, st_cur = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(files_cur["db"], files_prev["db"])
+            self.assertEqual(files_cur["wal"], files_prev["wal"])
+            # 568B WAL write + 512B in-place DB checkpoint = 1080B (NOT max(568, 512) == 568!).
+            self.assertEqual(dwpd.combined_physical_writes(files_prev, files_cur, st_prev, st_cur), 568 + 512)
+            # Independent SHM growth is also summed cleanly.
+            files_with_shm = {**files_cur, "shm": files_prev["shm"] + 4096}
+            self.assertEqual(dwpd.combined_physical_writes(files_prev, files_with_shm, st_prev, st_cur), 568 + 4096 + 512)
+            # Ledger recovery reconciles the exact 1080B sum.
+            self.assertEqual(dwpd.load_dwpd_ledger(db_path, day_ord), 1000 + 1080)
+
+    def test_r6_4_mid_checkpoint_db_page_overwrite_detected_without_double_charging(self) -> None:
+        pgsz = 512
+        day_ord = 20_501
+        with tempfile.TemporaryDirectory(prefix="r6-mid-ckpt-") as tmp:
+            db_path = Path(tmp) / "midckpt.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            db_path.write_bytes(b"\x11" * (4 * pgsz))
+            wal_path.write_bytes(bytes(_build_wal_bytes(
+                pgsz, [(2, 4, b"\x22" * pgsz), (3, 4, b"\x33" * pgsz)], salt1=77, salt2=88,
+            )))
+            files_0, wal_0 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            hashes_0 = dwpd.snapshot_db_page_hashes(db_path, wal_0)
+            self.assertEqual(sorted(hashes_0.keys()), ["2", "3"])
+
+            # Case A: True crash BEFORE any DB page write -> 0 bytes charged, reservation cleared.
+            dwpd.save_dwpd_ledger(
+                db_path, day_ord, 5000, pending_bytes=1024, pending_kind="checkpoint",
+                last_observed_files=files_0, last_observed_wal=wal_0, pending_page_hashes=hashes_0,
+            )
+            spent_a, wal_a = dwpd.load_dwpd_state(db_path, day_ord)
+            self.assertEqual(spent_a, 5000)
+            self.assertEqual(wal_a.mid_ckpt_charged, ())
+
+            # Case B: Crash MID-checkpoint after overwriting page 2 in-place (nBackfill still 0, DB size unchanged).
+            dwpd.save_dwpd_ledger(
+                db_path, day_ord, 5000, pending_bytes=1024, pending_kind="checkpoint",
+                last_observed_files=files_0, last_observed_wal=wal_0, pending_page_hashes=hashes_0,
+            )
+            with open(db_path, "r+b") as fh:
+                fh.seek((2 - 1) * pgsz)
+                fh.write(b"\x22" * pgsz)
+            spent_mid, wal_mid = dwpd.load_dwpd_state(db_path, day_ord)
+            self.assertEqual(spent_mid, 5000 + pgsz)
+            self.assertEqual(wal_mid.mid_ckpt_charged, ((2, 1),))
+            self.assertEqual(wal_mid.unbackfilled_pgnos, (3,))
+            self.assertEqual(wal_mid.unbackfilled_unique_bytes, pgsz)
+
+            # Completing checkpoint later (same WAL gen advancing nBackfill 0 -> 2) charges ONLY page 3 (no double charge).
+            wal_done = wal_mid._replace(backfilled_frames=2)
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(wal_mid, wal_done), pgsz)
+            # Completing via TRUNCATE (WAL removed) also charges ONLY page 3.
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(wal_mid, dwpd.WalState()), pgsz)
+            # If frame 3 re-dirties page 2 before completion, both page 3 AND the new frame 3 of page 2 are charged.
+            wal_redirty = dwpd.WalState(77, 88, pgsz, (2, 3, 2), backfilled_frames=3, mid_ckpt_charged=wal_mid.mid_ckpt_charged)
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(wal_mid, wal_redirty), 2 * pgsz)
+
+    def test_r6_5_reader_limited_checkpoint_skips_superseded_pages_beyond_backfill(self) -> None:
+        pgsz = 512
+        # Frames (2, 2): reader pins backfill at 1, then releases to 2 -> 0 + 512 = 512B (NOT 1024B).
+        w0 = dwpd.WalState(10, 20, pgsz, (2, 2), backfilled_frames=0)
+        w1 = dwpd.WalState(10, 20, pgsz, (2, 2), backfilled_frames=1)
+        w2 = dwpd.WalState(10, 20, pgsz, (2, 2), backfilled_frames=2)
+        self.assertEqual(dwpd.newly_backfilled_page_bytes(w0, w1), 0)
+        self.assertEqual(dwpd.newly_backfilled_page_bytes(w1, w2), 512)
+
+        # Interleaved frames (2, 3, 2): 0->1 copies 0B, 1->2 copies page 3 (512B), 2->3 copies page 2 (512B).
+        m0 = dwpd.WalState(10, 20, pgsz, (2, 3, 2), backfilled_frames=0)
+        m1 = dwpd.WalState(10, 20, pgsz, (2, 3, 2), backfilled_frames=1)
+        m2 = dwpd.WalState(10, 20, pgsz, (2, 3, 2), backfilled_frames=2)
+        m3 = dwpd.WalState(10, 20, pgsz, (2, 3, 2), backfilled_frames=3)
+        self.assertEqual(dwpd.newly_backfilled_page_bytes(m0, m1), 0)
+        self.assertEqual(dwpd.newly_backfilled_page_bytes(m1, m2), 512)
+        self.assertEqual(dwpd.newly_backfilled_page_bytes(m2, m3), 512)
+
+        # Real SQLite verification: reader pinned between two updates to the same row/page.
+        with tempfile.TemporaryDirectory(prefix="r6-sqlite-reader-") as tmp:
+            db_path = Path(tmp) / "pinned.sqlite3"
+            with contextlib.closing(sqlite3.connect(str(db_path))) as wconn, \
+                    contextlib.closing(sqlite3.connect(str(db_path))) as rconn:
+                wconn.execute("PRAGMA journal_mode=WAL")
+                wconn.execute("PRAGMA wal_autocheckpoint=0")
+                wconn.execute("CREATE TABLE kv(k INTEGER PRIMARY KEY, v TEXT)")
+                wconn.execute("INSERT INTO kv VALUES (1, 'v0')")
+                wconn.commit()
+                wconn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                # Tx 1 updates row 1 -> WAL frame(s) for table leaf page.
+                wconn.execute("UPDATE kv SET v = 'v1' WHERE k = 1")
+                wconn.commit()
+                # Pin reader at snapshot after Tx 1.
+                rconn.execute("BEGIN")
+                self.assertEqual(rconn.execute("SELECT v FROM kv WHERE k = 1").fetchone()[0], "v1")
+                # Tx 2 updates the SAME row 1 -> supersedes the same page in a later WAL frame.
+                wconn.execute("UPDATE kv SET v = 'v2' WHERE k = 1")
+                wconn.commit()
+                st_before = dwpd.read_wal_state(db_path)
+                self.assertGreater(st_before.committed_frames, 1)
+                self.assertEqual(st_before.unique_committed_bytes, st_before.page_size)
+                # Reader-limited PASSIVE checkpoint advances nBackfill partially, skipping superseded page.
+                wconn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                st_pinned = dwpd.read_wal_state(db_path)
+                charge_pinned = dwpd.newly_backfilled_page_bytes(st_before, st_pinned)
+                self.assertEqual(charge_pinned, 0)
+                # Release reader and complete checkpoint -> charges the single unique page ONCE.
+                rconn.rollback()
+                wconn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                st_done = dwpd.read_wal_state(db_path)
+                charge_done = dwpd.newly_backfilled_page_bytes(st_pinned, st_done)
+                self.assertEqual(charge_pinned + charge_done, st_before.unique_committed_bytes)
+
+    def test_r6_6_deleting_last_child_prunes_empty_virtual_dir_on_cold_replay(self) -> None:
+        cases = (
+            ("prune-single", {"/d/f": b"hello\n"}, ("/", "/d"), "/d/f", ()),
+            ("prune-nested", {"/a/b/c.txt": b"nested\n"}, ("/", "/a", "/a/b"), "/a/b/c.txt", ()),
+            ("keep-sibling", {"/d/f": b"one\n", "/d/g": b"two\n"}, ("/", "/d"), "/d/f", (("d", "dir"),)),
+        )
+        with tempfile.TemporaryDirectory(prefix="r6-dir-prune-") as tmp:
+            for run_id, init_files, ls_dirs, del_path, expected_root_after in cases:
+                mount = Mount(snapshot_from_files(init_files))
+                with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                    s = rec.start_session(run_id, mount, mount.fork(mount.main))
+                    for d in ls_dirs:
+                        s.list_dir(d)
+                    s.delete_file(del_path)
+                    root_after = s.list_dir("/")
+                    self.assertEqual(root_after, expected_root_after)
+                    _b, rc = s.finish(failed=True, hard_task=True)
+                    self.assertTrue(rc.promoted)
+                    db_path = Path(rec.turnlog.path)
+                cold = load_bundle_from_turnlog(db_path, run_id)
+                rubric = SplitRubric((RubricCheck("gone", "file_absent", path=del_path),))
+                rep = replay_and_grade(cold, rubric)
+                self.assertTrue(rep.detached_replay)
+                self.assertTrue(rep.step_output_digests_matched)
+                self.assertEqual(rep.replay_drift, 0.0)
+                self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

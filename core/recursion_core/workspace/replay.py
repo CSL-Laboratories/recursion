@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 
 from recursion_core.events import db as events_db
@@ -171,6 +171,7 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
     try:
         session = active_recorder.start_session(
             run_id, mount, branch, ambient_boundary=ambient_boundary, partial_dir_listings=partial_dirs,
+            partial_workspace=partial_workspace, evidence_provenance=(source_provenance if partial_workspace else None),
         )
         for act in actions:
             args = dict(act.args or {})
@@ -208,8 +209,6 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
         replayed_bundle, _receipt = session.finish(
             failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
         )
-        if partial_workspace:
-            return replace(replayed_bundle, partial_workspace=True, evidence_provenance=source_provenance)
         return replayed_bundle
     finally:
         if owns_recorder:

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import collections
 import json
-import math
 import os
 import threading
 import time
@@ -29,18 +28,12 @@ from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
 from recursion_core.vfs.overlay import Branch, Mount, VfsError, View
 from recursion_core.workspace import _persistence as persist
-from recursion_core.workspace._persistence import (
-    encode_file_payload as _encode_file_payload,
-    export_zdr_bundle,
-    sanitize_turn_id,
-)
+from recursion_core.workspace._persistence import encode_file_payload as _encode_file_payload, export_zdr_bundle, sanitize_turn_id
 from recursion_core.workspace._types import (
-    BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY,
-    DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD, AmbientBoundary, BoundarySnapshot,
-    FlightBundle, PromotionPolicy, PromotionReceipt, RamBudgetExceeded, RecorderStats, ToolStep,
-    boundary_maps_ram_bytes, canonical_json as _canonical_json,
-    is_dir_listed_file as _is_dir_listed_file,
-    overlay_partial_dir_listing as _overlay_partial_dir_listing,
+    BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD,
+    AmbientBoundary, BoundarySnapshot, EvidenceProvenance, FlightBundle, PromotionPolicy, PromotionReceipt,
+    RamBudgetExceeded, RecorderStats, ToolStep, boundary_maps_ram_bytes, canonical_json as _canonical_json,
+    is_dir_listed_file as _is_dir_listed_file, overlay_partial_dir_listing as _overlay_partial_dir_listing,
     preview_patch_files as _preview_patch_files,
 )
 
@@ -60,13 +53,19 @@ class RecordedSession:
 
     def __init__(self, recorder: "CausalFlightRecorder", run_id: str, mount: Mount, branch: Branch,
                  *, ambient_boundary: AmbientBoundary | None = None,
-                 partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None) -> None:
+                 partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None,
+                 partial_workspace: bool = False,
+                 evidence_provenance: EvidenceProvenance | None = None) -> None:
         if type(mount) is not Mount or type(branch) is not Branch or branch.mount is not mount:
             raise TypeError("RecordedSession requires a vfs Mount and one of its Branches")
         self._recorder, self.run_id, self.mount, self.branch = recorder, str(run_id), mount, branch
         self._session_key = recorder._next_session_key()
         self.ambient_boundary = ambient_boundary or AmbientBoundary.create()
-        self._partial_dir_listings = dict(partial_dir_listings) if partial_dir_listings is not None else None
+        self._partial_workspace, self._evidence_provenance = bool(partial_workspace), evidence_provenance
+        self._partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = (
+            dict(partial_dir_listings) if partial_dir_listings is not None
+            else (dict(evidence_provenance.known_dirs) if self._partial_workspace and evidence_provenance is not None else None)
+        )
         self.t0_head = branch.head
         self._t0_view = View(mount.base, self.t0_head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
@@ -76,7 +75,8 @@ class RecordedSession:
         self._dir_listings, self._content_blobs = {}, {}
         self._steps, self._assistant_claims, self._cot_chunks = [], [], []
         self._had_error = self._finished = False
-        self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
+        prov_ram = evidence_provenance.approx_bytes() if evidence_provenance is not None else 0
+        self._ambient_ram = len(_canonical_json(self.ambient_boundary.to_dict()).encode("utf-8")) + prov_ram
         self._steps_ram = self._blobs_ram = self._prose_ram = self._live_ram = 0
         self._lock = threading.RLock()
         self._reserve_projected_locked()
@@ -166,8 +166,12 @@ class RecordedSession:
         with self._lock:
             canon = vfs_names.canonical(path)
             if self._partial_dir_listings is not None and canon in self._partial_dir_listings:
+                if canon != vfs_names.ROOT and self.branch.view().lookup(canon) is not None:
+                    raise VfsError("not_a_directory", f"{canon} is a file")
                 t0_base = self._partial_dir_listings[canon]
-                entries = _overlay_partial_dir_listing(canon, t0_base, self._write_post)
+                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
+                if not entries and canon != vfs_names.ROOT:
+                    raise VfsError("not_found", f"{canon} is not in this view")
                 add_dl = None if canon in self._dir_listings else {canon: t0_base}
             else:
                 entries = vfs_ops.ls(self.branch, canon)
@@ -360,6 +364,7 @@ class RecordedSession:
             bundle = FlightBundle(
                 BUNDLE_SCHEMA, self.run_id, outcome, bool(hard_task), self.ambient_boundary, boundary,
                 tuple(self._steps), claim, cot, self.mount, self.t0_head, post_head,
+                partial_workspace=self._partial_workspace, evidence_provenance=self._evidence_provenance,
             )
         return self._recorder.submit(bundle, _session_key=self._session_key)
 
@@ -378,26 +383,10 @@ class CausalFlightRecorder:
                  max_ssd_bytes_per_day: int | None = None, ssd_capacity_bytes: int = DEFAULT_SSD_CAPACITY_BYTES,
                  max_dwpd: float = DEFAULT_MAX_DWPD, policy: PromotionPolicy | None = None,
                  clock: Callable[[], float] | None = None) -> None:
-        if not (type(max_ram_bytes) is int and max_ram_bytes >= 512
-                and type(ssd_capacity_bytes) is int and ssd_capacity_bytes > 0):
-            raise ValueError("max_ram_bytes >= 512 and ssd_capacity_bytes > 0 required")
-        if (isinstance(max_dwpd, bool) or not isinstance(max_dwpd, (int, float))
-                or not math.isfinite(float(max_dwpd)) or not 0.0 < float(max_dwpd) < MAX_ALLOWED_DWPD):
-            raise ValueError("max_dwpd must satisfy 0 < max_dwpd < 0.01")
-        if max_ssd_bytes_per_day is None:
-            derived = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, int(ssd_capacity_bytes * float(max_dwpd)))
-            if derived <= 0 or derived * 100 >= ssd_capacity_bytes:
-                raise ValueError(f"derived max_ssd_bytes_per_day ({derived}) violates < 0.01 DWPD cap")
-            max_ssd_bytes_per_day = derived
-        else:
-            if (type(max_ssd_bytes_per_day) is not int or max_ssd_bytes_per_day <= 0
-                    or max_ssd_bytes_per_day * 100 >= ssd_capacity_bytes):
-                raise ValueError(f"max_ssd_bytes_per_day ({max_ssd_bytes_per_day}) violates < 0.01 DWPD cap")
-        self._lock = threading.RLock()
-        self._clock = clock if clock is not None else time.time
+        max_ssd = persist.validate_dwpd_budget(max_ram_bytes, ssd_capacity_bytes, max_dwpd, max_ssd_bytes_per_day)
+        self._lock, self._clock = threading.RLock(), (clock if clock is not None else time.time)
         self._policy = policy or PromotionPolicy()
-        self._max_ram_bytes, self._max_ssd_bytes_per_day = max_ram_bytes, max_ssd_bytes_per_day
-        self._ssd_capacity_bytes = ssd_capacity_bytes
+        self._max_ram_bytes, self._max_ssd_bytes_per_day, self._ssd_capacity_bytes = max_ram_bytes, max_ssd, ssd_capacity_bytes
         self._turnlog_dir, self._turnlog_filename, self._inline_threshold = turnlog_dir, turnlog_filename, inline_threshold
         self._turnlog_target_path = (Path(os.path.abspath(os.fspath(turnlog_dir))) / turnlog_filename
                                      if turnlog_dir is not None else None)
@@ -406,10 +395,7 @@ class CausalFlightRecorder:
         self._session_counter = self._ram_bytes_used = self._ram_evicted_count = 0
         self._trivial_dropped_count = self._promoted_count = self._ssd_budget_deferred_count = 0
         self._ssd_day_ordinal = self._current_day()
-        self._ssd_bytes_written_today = (persist.load_dwpd_ledger(self._turnlog_target_path, self._ssd_day_ordinal)
-                                         if self._turnlog_target_path is not None else 0)
-        self._last_wal_state = (persist.read_wal_state(self._turnlog_target_path)
-                                if self._turnlog_target_path is not None else persist.WalState())
+        self._reload_dwpd_locked(self._ssd_day_ordinal)
         self._persisted_blobs, self._promoted_receipts, self._stopped = set(), {}, False
 
     def __enter__(self) -> "CausalFlightRecorder":
@@ -426,12 +412,27 @@ class CausalFlightRecorder:
             self._session_counter += 1
             return self._session_counter
 
+    def _reload_dwpd_locked(self, day: int) -> None:
+        if self._turnlog_target_path is not None:
+            self._ssd_bytes_written_today, self._last_wal_state = persist.load_dwpd_state(self._turnlog_target_path, day)
+            self._last_file_sizes = persist.physical_turnlog_sizes(self._turnlog_target_path)
+        else:
+            self._ssd_bytes_written_today, self._last_wal_state = 0, persist.WalState()
+            self._last_file_sizes = {"db": 0, "wal": 0, "shm": 0}
+
     def _roll_day_locked(self) -> None:
         today = self._current_day()
         if today != self._ssd_day_ordinal:
             self._ssd_day_ordinal = today
-            self._ssd_bytes_written_today = (persist.load_dwpd_ledger(self._turnlog_target_path, today)
-                                             if self._turnlog_target_path is not None else 0)
+            self._reload_dwpd_locked(today)
+
+    def _read_wal_carried_locked(self, target: str | Path) -> persist.WalState:
+        cur = persist.read_wal_state(target)
+        prev = self._last_wal_state
+        if (cur.page_size > 0 and prev.mid_ckpt_charged and cur.page_size == prev.page_size
+                and cur.salt1 == prev.salt1 and cur.salt2 == prev.salt2):
+            return cur._replace(mid_ckpt_charged=prev.mid_ckpt_charged)
+        return cur
 
     def _reserve_active_ram(self, session_key: int, run_id: str, needed_bytes: int) -> None:
         with self._lock:
@@ -462,11 +463,12 @@ class CausalFlightRecorder:
     def turnlog_path(self) -> Path | None:
         return self._turnlog_target_path
 
-    def start_session(self, run_id: str, mount: Mount, branch: Branch,
-                      *, ambient_boundary: AmbientBoundary | None = None,
-                      partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None) -> RecordedSession:
+    def start_session(self, run_id: str, mount: Mount, branch: Branch, *, ambient_boundary: AmbientBoundary | None = None,
+                      partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None,
+                      partial_workspace: bool = False, evidence_provenance: EvidenceProvenance | None = None) -> RecordedSession:
         return RecordedSession(self, run_id, mount, branch, ambient_boundary=ambient_boundary,
-                               partial_dir_listings=partial_dir_listings)
+                               partial_dir_listings=partial_dir_listings, partial_workspace=partial_workspace,
+                               evidence_provenance=evidence_provenance)
 
     def _evict_ram_for_locked(self, incoming_bytes: int) -> int:
         evicted = 0
@@ -478,27 +480,30 @@ class CausalFlightRecorder:
             self._trivial_dropped_count += int(not oldest.promoted)
         return evicted
 
+    def _save_clean_ledger_locked(self, target: str | Path, files: dict[str, int], wal: persist.WalState) -> None:
+        self._last_file_sizes, self._last_wal_state = files, wal
+        persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
+                                 pending_bytes=0, last_observed_files=files, last_observed_wal=wal)
+
     def _sync_wal_backfill_locked(self) -> int:
         if self._turnlog_target_path is None:
             return 0
-        cur_wal = persist.read_wal_state(self._turnlog_target_path)
-        backfilled = persist.newly_backfilled_page_bytes(self._last_wal_state, cur_wal)
-        if backfilled > 0:
-            self._roll_day_locked()
-            self._ssd_bytes_written_today += backfilled
-            self._last_wal_state = cur_wal
-            persist.save_dwpd_ledger(self._turnlog_target_path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                     pending_bytes=0, last_observed_files=persist.physical_turnlog_sizes(self._turnlog_target_path),
-                                     last_observed_wal=cur_wal)
-        elif cur_wal.page_size > 0 and self._last_wal_state.page_size == 0:
-            self._last_wal_state = cur_wal
-        return backfilled
+        self._roll_day_locked()
+        cur_files = persist.physical_turnlog_sizes(self._turnlog_target_path)
+        cur_wal = self._read_wal_carried_locked(self._turnlog_target_path)
+        delta = persist.combined_physical_writes(self._last_file_sizes, cur_files, self._last_wal_state, cur_wal)
+        if delta > 0:
+            self._ssd_bytes_written_today += delta
+            self._save_clean_ledger_locked(self._turnlog_target_path, cur_files, cur_wal)
+        elif cur_wal != self._last_wal_state or cur_files != self._last_file_sizes:
+            self._last_file_sizes, self._last_wal_state = cur_files, cur_wal
+        return delta
 
     def _preflight_ssd_bytes_locked(self, logical_est: int, turn_count: int = 0) -> tuple[int, int]:
         if self._turnlog_target_path is None:
             return logical_est, 0
         self._sync_wal_backfill_locked()
-        cur_wal_state = persist.read_wal_state(self._turnlog_target_path)
+        cur_wal_state = self._read_wal_carried_locked(self._turnlog_target_path)
         cur_wal = max(persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"], cur_wal_state.unbackfilled_unique_bytes)
         wal_write = logical_est + (logical_est // 8) + max(16384, 2048 * turn_count)
         open_overhead = 0 if self._turnlog is not None else (32768 if self._turnlog_target_path.exists() else 65536)
@@ -509,27 +514,21 @@ class CausalFlightRecorder:
         if target is None:
             self._ssd_bytes_written_today += logical_est
             return (), logical_est
-        before_sizes, before_wal = persist.physical_turnlog_sizes(target), persist.read_wal_state(target)
+        before_sizes, before_wal = persist.physical_turnlog_sizes(target), self._read_wal_carried_locked(target)
         persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=reserved,
                                  pending_kind="append", last_observed_files=before_sizes, last_observed_wal=before_wal)
         try:
             log_handle = self._ensure_turnlog_locked()
             turn_seqs = tuple(log_handle.append_turns(turns))
         except BaseException:
-            after_err, after_err_wal = persist.physical_turnlog_sizes(target), persist.read_wal_state(target)
-            self._ssd_bytes_written_today += (persist.physical_write_delta(before_sizes, after_err)
-                                              + persist.newly_backfilled_page_bytes(before_wal, after_err_wal))
-            self._last_wal_state = after_err_wal
-            persist.save_dwpd_ledger(target, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=0,
-                                     last_observed_files=after_err, last_observed_wal=after_err_wal)
+            after_err, after_err_wal = persist.physical_turnlog_sizes(target), self._read_wal_carried_locked(target)
+            self._ssd_bytes_written_today += persist.combined_physical_writes(before_sizes, after_err, before_wal, after_err_wal)
+            self._save_clean_ledger_locked(target, after_err, after_err_wal)
             raise
-        after_sizes, after_wal = persist.physical_turnlog_sizes(log_handle.path), persist.read_wal_state(log_handle.path)
-        charged = max(logical_est, persist.physical_write_delta(before_sizes, after_sizes)
-                      + persist.newly_backfilled_page_bytes(before_wal, after_wal))
+        after_sizes, after_wal = persist.physical_turnlog_sizes(log_handle.path), self._read_wal_carried_locked(log_handle.path)
+        charged = max(logical_est, persist.combined_physical_writes(before_sizes, after_sizes, before_wal, after_wal))
         self._ssd_bytes_written_today += charged
-        self._last_wal_state = after_wal
-        persist.save_dwpd_ledger(log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today, pending_bytes=0,
-                                 last_observed_files=after_sizes, last_observed_wal=after_wal)
+        self._save_clean_ledger_locked(log_handle.path, after_sizes, after_wal)
         return turn_seqs, charged
 
     def submit(self, bundle: FlightBundle, *, _session_key: int | None = None) -> tuple[FlightBundle, PromotionReceipt]:
@@ -607,7 +606,7 @@ class CausalFlightRecorder:
             )
 
     def shutdown(self) -> None:
-        """Write-ahead reserve WAL checkpoint bytes, flush and release TurnLog, and persist exact checkpoint delta."""
+        """Write-ahead reserve WAL checkpoint bytes and candidate page hashes, release TurnLog, and persist exact delta."""
         with self._lock:
             self._stopped = True
             self._active_ram_bytes.clear()
@@ -615,23 +614,23 @@ class CausalFlightRecorder:
             self._sync_wal_backfill_locked()
             handle, self._turnlog = self._turnlog, None
             day_ord, spent_now = self._ssd_day_ordinal, self._ssd_bytes_written_today
+            before_wal = self._read_wal_carried_locked(handle.path) if handle is not None else persist.WalState()
         if handle is not None:
-            before_sizes, before_wal = persist.physical_turnlog_sizes(handle.path), persist.read_wal_state(handle.path)
-            wal_reserve = max(before_sizes["wal"], before_wal.unbackfilled_unique_bytes)
-            if wal_reserve > 0:
+            before_sizes = persist.physical_turnlog_sizes(handle.path)
+            wal_reserve = before_wal.unbackfilled_unique_bytes or (before_sizes["wal"] if before_wal.page_size == 0 else 0)
+            page_hashes = persist.snapshot_db_page_hashes(handle.path, before_wal)
+            if wal_reserve > 0 or page_hashes:
                 persist.save_dwpd_ledger(handle.path, day_ord, spent_now, pending_bytes=wal_reserve,
                                          pending_kind="checkpoint", last_observed_files=before_sizes,
-                                         last_observed_wal=before_wal)
+                                         last_observed_wal=before_wal, pending_page_hashes=page_hashes)
             handle.close()
-            after_sizes, after_wal = persist.physical_turnlog_sizes(handle.path), persist.read_wal_state(handle.path)
-            checkpoint_delta = max(persist.physical_write_delta(before_sizes, after_sizes),
-                                   persist.newly_backfilled_page_bytes(before_wal, after_wal))
+            after_sizes = persist.physical_turnlog_sizes(handle.path)
             with self._lock:
+                after_wal = self._read_wal_carried_locked(handle.path)
+                checkpoint_delta = persist.combined_physical_writes(before_sizes, after_sizes, before_wal, after_wal)
                 self._roll_day_locked()
                 self._ssd_bytes_written_today += checkpoint_delta
-                self._last_wal_state = after_wal
-                persist.save_dwpd_ledger(handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                                         pending_bytes=0, last_observed_files=after_sizes, last_observed_wal=after_wal)
+                self._save_clean_ledger_locked(handle.path, after_sizes, after_wal)
 
 
 def load_persisted_steps(log_handle: TurnLog, turn_seqs: tuple[int, ...]) -> list[dict]:

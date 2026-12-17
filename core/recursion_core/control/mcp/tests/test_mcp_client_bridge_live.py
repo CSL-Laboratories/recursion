@@ -282,6 +282,43 @@ class ExtensionPerformanceAndConcurrencyTest(unittest.TestCase):
             self.assertEqual(idx * 2, pl_val)
             self.assertEqual("ok", ext_code)
 
+    def test_stalled_stdio_server_with_large_request_terminates_without_deadlock(self) -> None:
+        stall_script = (
+            "import json, sys, time\n"
+            "line = sys.stdin.readline()\n"
+            "req = json.loads(line)\n"
+            "resp = {'jsonrpc': '2.0', 'id': req['id'], 'result': {"
+            "'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}, "
+            "'serverInfo': {'name': 'stall', 'version': '1'}}}\n"
+            "sys.stdout.write(json.dumps(resp) + '\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30.0)\n"
+        )
+        runtime = ExtensionRuntime()
+        self.addCleanup(runtime.close)
+        runtime.mcp_client.register_server(
+            AllowlistedMcpServer(
+                server_id="stall-peer",
+                transport="stdio",
+                command=(os.path.abspath(sys.executable), "-u", "-c", stall_script),
+                allowed_tools=frozenset({"big_tool"}),
+                max_deadline_s=2.0,
+            )
+        )
+        t0 = time.monotonic()
+        res = runtime.mcp_client.call(
+            {
+                "server_id": "stall-peer",
+                "action": "call_tool",
+                "tool_name": "big_tool",
+                "arguments": {"blob": "x" * (256 * 1024)},
+                "deadline_ms": 300,
+            }
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual("mcp_client_error", res["code"])
+        self.assertLess(elapsed, 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

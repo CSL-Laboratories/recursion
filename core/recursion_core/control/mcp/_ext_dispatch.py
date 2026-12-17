@@ -439,11 +439,11 @@ class ExternalMcpBridge:
     def _open_streams(
         self,
         target: AllowlistedMcpServer,
-    ) -> tuple[BinaryIO, BinaryIO, Callable[[], None]]:
+    ) -> tuple[BinaryIO, BinaryIO, Callable[[], None] | None, Callable[[], None]]:
         if target.transport == "pipe":
             assert target.stream_factory is not None
             instream, outstream, closer = target.stream_factory()
-            return instream, outstream, (closer if callable(closer) else (lambda: None))
+            return instream, outstream, None, (closer if callable(closer) else (lambda: None))
         env = {k: v for k, v in os.environ.items() if k.upper() in _CHILD_ENV_ALLOW}
         if target.env_overrides:
             for key, value in target.env_overrides.items():
@@ -459,16 +459,23 @@ class ExternalMcpBridge:
         )
         assert proc.stdin is not None and proc.stdout is not None
 
-        def tear_down() -> None:
-            _clean_stream(proc.stdin)
+        def terminate_before_close() -> None:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
                 proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+        def tear_down() -> None:
+            terminate_before_close()
+            _clean_stream(proc.stdin)
             _clean_stream(proc.stdout)
 
-        return proc.stdout, proc.stdin, tear_down
+        return proc.stdout, proc.stdin, terminate_before_close, tear_down
 
     def call(self, params: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(params, Mapping):
@@ -519,10 +526,11 @@ class ExternalMcpBridge:
 
         records: list[dict[str, Any]] = []
         instream = outstream = None
+        terminate_before_close: Callable[[], None] | None = None
         tear_down: Callable[[], None] = lambda: None
         client: McpClient | None = None
         try:
-            instream, outstream, tear_down = self._open_streams(target)
+            instream, outstream, terminate_before_close, tear_down = self._open_streams(target)
             client = McpClient(instream, outstream, on_record=records.append)
             client.open(deadline_s=deadline_s)
             if action == "list_tools":
@@ -574,6 +582,11 @@ class ExternalMcpBridge:
                 "records": records,
             }
         finally:
+            if terminate_before_close is not None:
+                try:
+                    terminate_before_close()
+                except Exception:  # noqa: BLE001 - teardown stays non-throwing
+                    pass
             if client is not None:
                 try:
                     client.close()

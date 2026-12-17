@@ -33,6 +33,7 @@ from recursion_core.workspace._types import (
     BUNDLE_SCHEMA, DEFAULT_MAX_DWPD, DEFAULT_MAX_RAM_BYTES, DEFAULT_SSD_CAPACITY_BYTES, MAX_ALLOWED_DWPD,
     AmbientBoundary, BoundarySnapshot, EvidenceProvenance, FlightBundle, PromotionPolicy, PromotionReceipt,
     RamBudgetExceeded, RecorderStats, ToolStep, boundary_maps_ram_bytes, canonical_json as _canonical_json,
+    emptied_ancestor_dir_listings as _emptied_ancestor_dir_listings,
     is_dir_listed_file as _is_dir_listed_file, overlay_partial_dir_listing as _overlay_partial_dir_listing,
     preview_patch_files as _preview_patch_files,
 )
@@ -69,8 +70,7 @@ class RecordedSession:
         self.t0_head = branch.head
         self._t0_view = View(mount.base, self.t0_head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
-        self._t0_files = frozenset(name for name, _ in self._t0_view.items())
-        self._total_workspace_files = len(self._t0_files)
+        self._total_workspace_files = sum(1 for _ in self._t0_view.items())
         self._read_set, self._write_set = set(), set()
         self._read_pre, self._write_pre, self._write_post = {}, {}, {}
         self._dir_listings, self._content_blobs = {}, {}
@@ -170,7 +170,7 @@ class RecordedSession:
                 if canon != vfs_names.ROOT and self.branch.view().lookup(canon) is not None:
                     raise VfsError("not_a_directory", f"{canon} is a file")
                 t0_base = self._partial_dir_listings[canon]
-                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post, self._t0_files)
+                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
                 if not entries and canon != vfs_names.ROOT:
                     raise VfsError("not_found", f"{canon} is not in this view")
                 add_dl = None if canon in self._dir_listings else {canon: t0_base}
@@ -233,11 +233,14 @@ class RecordedSession:
             probe = self._build_step(tool=step_tool, path=canon, args=step_args, output=probe_out,
                                      span_id=span_id, parent_span_id=parent_span_id, pre_sha=pre_sha, post_sha=post_sha)
             add_wp = None if canon in self._write_pre else {canon: pre_sha}
-            self._reserve_projected_locked(
-                extra_step_bytes=probe.approx_bytes(), extra_blobs=(t0_blob, post_blob),
-                add_write_pre=add_wp, add_write_post={canon: post_sha},
-            )
+            emptied_dirs = (_emptied_ancestor_dir_listings(self._t0_view, self.branch.view(), (canon,), self._dir_listings)
+                            if raw is None and not self._partial_workspace else None)
+            self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=(t0_blob, post_blob),
+                                           add_write_pre=add_wp, add_write_post={canon: post_sha},
+                                           add_dir_listings=emptied_dirs or None)
             gen = self.branch.commit({canon: raw}, self.branch.generation)
+            if emptied_dirs:
+                self._dir_listings.update(emptied_dirs)
             self._store_blob_locked(t0_blob)
             self._store_blob_locked(post_blob)
             self._write_pre.setdefault(canon, pre_sha)
@@ -276,12 +279,16 @@ class RecordedSession:
             add_wp = {t: (b.sha256 if b is not None else None) for t, b in t0_blobs if t not in self._write_pre}
             add_wpost = {t: (b.sha256 if b is not None else None) for t, b in post_preview}
             all_blobs = tuple(b for _, b in t0_blobs) + tuple(b for _, b in post_preview)
-            # Reserve full incremental delta (step + pre blobs + post-patch blobs + maps) BEFORE branch mutation.
-            self._reserve_projected_locked(
-                extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,
-                add_read_pre=add_r or None, add_write_pre=add_wp or None, add_write_post=add_wpost or None,
-            )
+            del_paths = [t for t, b in post_preview if b is None]
+            live_paths = [t for t, b in post_preview if b is not None]
+            emptied_dirs = (_emptied_ancestor_dir_listings(self._t0_view, cur_view, del_paths, self._dir_listings, live_paths=live_paths)
+                            if del_paths and not self._partial_workspace else None)
+            self._reserve_projected_locked(extra_step_bytes=probe.approx_bytes(), extra_blobs=all_blobs,
+                                           add_read_pre=add_r or None, add_write_pre=add_wp or None,
+                                           add_write_post=add_wpost or None, add_dir_listings=emptied_dirs or None)
             result = vfs_ops.apply_patch(self.branch, patch_text, expected_generation=self.branch.generation)
+            if emptied_dirs:
+                self._dir_listings.update(emptied_dirs)
             post_view = self.branch.view()
             for t, blob in t0_blobs:
                 sha = self._store_blob_locked(blob)
@@ -289,11 +296,8 @@ class RecordedSession:
                 self._write_pre.setdefault(t, sha)
                 self._read_set.add(t)
                 self._write_set.add(t)
-            post_shas: dict[str, str | None] = {}
-            for t in touched:
-                sha = self._store_blob_locked(post_view.lookup(t))
-                post_shas[t] = sha
-                self._write_post[t] = sha
+            post_shas = {t: self._store_blob_locked(post_view.lookup(t)) for t in touched}
+            self._write_post.update(post_shas)
             actual = probe._replace(
                 output=_canonical_json({"delta_generation": result.generation - self.pre_generation,
                                         "files": [list(item) for item in result.files]}),
@@ -313,21 +317,19 @@ class RecordedSession:
             self._reserve_projected_locked(extra_step_bytes=step.approx_bytes())
             return self._commit_step_locked(step)
 
-    def record_cot(self, text: str) -> None:
+    def _record_prose(self, target: list[str], text: str) -> None:
         with self._lock:
             s = str(text)
             n = len(s.encode("utf-8"))
             self._reserve_projected_locked(extra_prose_bytes=n)
             self._prose_ram += n
-            self._cot_chunks.append(s)
+            target.append(s)
+
+    def record_cot(self, text: str) -> None:
+        self._record_prose(self._cot_chunks, text)
 
     def record_assistant_claim(self, text: str) -> None:
-        with self._lock:
-            s = str(text)
-            n = len(s.encode("utf-8"))
-            self._reserve_projected_locked(extra_prose_bytes=n)
-            self._prose_ram += n
-            self._assistant_claims.append(s)
+        self._record_prose(self._assistant_claims, text)
 
     def abort(self) -> None:
         """Release this active session's RAM reservation without submitting a bundle."""
@@ -350,12 +352,10 @@ class RecordedSession:
             post_view = View(self.mount.base, post_head)
             write_post = {p: self._store_blob_locked(post_view.lookup(p)) for p in sorted(self._write_set)}
             dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
-            b_pre = persist.compute_touched_tree_digest(
-                {**self._read_pre, **self._write_pre}, self._content_blobs, dl_tuple, provenance=self._evidence_provenance,
-            )
-            b_post = persist.compute_touched_tree_digest(
-                {**self._read_pre, **write_post}, self._content_blobs, dl_tuple, provenance=self._evidence_provenance,
-            )
+            b_pre = persist.compute_touched_tree_digest({**self._read_pre, **self._write_pre}, self._content_blobs,
+                                                        dl_tuple, provenance=self._evidence_provenance)
+            b_post = persist.compute_touched_tree_digest({**self._read_pre, **write_post}, self._content_blobs,
+                                                         dl_tuple, provenance=self._evidence_provenance)
             boundary = BoundarySnapshot(
                 self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
                 self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),

@@ -388,10 +388,13 @@ def reconstruct_bundle_from_turns(
         (str(d), tuple((str(n), str(k)) for n, k in ents))
         for d, ents in sorted(raw_dl.items())
     )
-    if compute_touched_tree_digest({**read_pre, **write_pre}, blobs, provenance=prov_obj) != boundary_payload["boundary_pre_hash"]:
-        raise ValueError("boundary_pre_hash_mismatch")
-    if compute_touched_tree_digest({**read_pre, **write_post}, blobs, provenance=prov_obj) != boundary_payload["boundary_post_hash"]:
-        raise ValueError("boundary_post_hash_mismatch")
+    pre_map, post_map = {**read_pre, **write_pre}, {**read_pre, **write_post}
+    if compute_touched_tree_digest(pre_map, blobs, provenance=prov_obj) != boundary_payload["boundary_pre_hash"]:
+        if prov_obj is None or compute_touched_tree_digest(pre_map, blobs) != boundary_payload["boundary_pre_hash"]:
+            raise ValueError("boundary_pre_hash_mismatch")
+    if compute_touched_tree_digest(post_map, blobs, provenance=prov_obj) != boundary_payload["boundary_post_hash"]:
+        if prov_obj is None or compute_touched_tree_digest(post_map, blobs) != boundary_payload["boundary_post_hash"]:
+            raise ValueError("boundary_post_hash_mismatch")
     steps: list[ToolStep] = []
     for turn_id, p in sorted(raw_steps, key=lambda pair: int(pair[1]["step_index"])):
         step = ToolStep(

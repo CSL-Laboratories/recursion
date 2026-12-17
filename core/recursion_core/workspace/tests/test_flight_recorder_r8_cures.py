@@ -1,0 +1,276 @@
+"""Round-8 regression tests for raw WAL tail hashing, same-content crash recovery, O(1) session RAM, emptied-dir capture, and legacy v1 provenance hashes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from recursion_core.events import hooks as events_hooks
+from recursion_core.events import turnlog
+from recursion_core.vfs.capture import snapshot_from_files
+from recursion_core.vfs.overlay import Mount
+from recursion_core.workspace import _dwpd as dwpd
+from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace.flight_recorder import (
+    CausalFlightRecorder,
+    RamBudgetExceeded,
+    load_bundle_from_turnlog,
+)
+from recursion_core.workspace.replay import (
+    TrajectoryAction,
+    execute_trajectory,
+    provenance_from_bundle,
+    replay_and_grade,
+    reset_to_t0,
+)
+from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
+
+
+def _build_wal_bytes(
+    page_size: int,
+    frames: list[tuple[int, int, bytes]],
+    *,
+    salt1: int = 0x11223344,
+    salt2: int = 0x55667788,
+) -> bytearray:
+    hdr_prefix = struct.pack(">6I", 0x377F0682, 3007000, page_size, 0, salt1, salt2)
+    hc0, hc1 = dwpd.wal_checksum(hdr_prefix, 0, 0, big_endian=False)
+    out = bytearray(hdr_prefix + struct.pack(">2I", hc0, hc1))
+    s0, s1 = hc0, hc1
+    for pgno, db_size, page_data in frames:
+        assert len(page_data) == page_size
+        f_prefix = struct.pack(">2I", pgno, db_size)
+        s0, s1 = dwpd.wal_checksum(f_prefix, s0, s1, big_endian=False)
+        s0, s1 = dwpd.wal_checksum(page_data, s0, s1, big_endian=False)
+        out.extend(f_prefix)
+        out.extend(struct.pack(">4I", salt1, salt2, s0, s1))
+        out.extend(page_data)
+    return out
+
+
+class FlightRecorderRound8CureTests(unittest.TestCase):
+    def test_r8_1_raw_uncommitted_wal_frame_overwrite_with_deferred_checksum_charged(self) -> None:
+        pgsz, stride, day_ord = 512, 536, 20_510
+        with tempfile.TemporaryDirectory(prefix="r8-raw-wal-") as tmp:
+            db_path = Path(tmp) / "deferred.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            db_path.write_bytes(b"\x00" * (4 * pgsz))
+
+            # Frame 1 committed + Frame 2 spilled uncommitted (both valid checksums, same salt).
+            raw_v1 = _build_wal_bytes(
+                pgsz, [(2, 4, b"\x01" * pgsz), (3, 0, b"\x02" * pgsz)], salt1=19, salt2=29,
+            )
+            wal_path.write_bytes(bytes(raw_v1))
+            f1, st1 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual((st1.committed_frames, st1.valid_frames), (1, 2))
+            self.assertEqual(len(st1.tail_frame_hashes), 1)
+            dwpd.save_dwpd_ledger(db_path, day_ord, 3000, last_observed_files=f1, last_observed_wal=st1)
+
+            # Overwrite spilled frame 2's payload in place WITHOUT repairing its checksum (valid_frames drops 2 -> 1!).
+            raw_v2 = bytearray(raw_v1)
+            f2_payload_off = 32 + stride + 24
+            raw_v2[f2_payload_off:f2_payload_off + pgsz] = b"\xEE" * pgsz
+            wal_path.write_bytes(bytes(raw_v2))
+            f2, st2 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(f2["wal"], f1["wal"])
+            self.assertEqual((st2.committed_frames, st2.valid_frames), (1, 1))
+            self.assertEqual(dwpd.wal_write_bytes(st1, st2, f1, f2), stride)
+            self.assertEqual(dwpd.load_dwpd_ledger(db_path, day_ord), 3000 + stride)
+            # Re-reading unchanged state charges 0.
+            self.assertEqual(dwpd.wal_write_bytes(st2, st2, f2, f2), 0)
+
+            # Later commit repairs frame 2 checksum + db_size -> charges the real rewrite (1 * stride).
+            raw_v3 = _build_wal_bytes(
+                pgsz, [(2, 4, b"\x01" * pgsz), (3, 4, b"\xEE" * pgsz)], salt1=19, salt2=29,
+            )
+            wal_path.write_bytes(bytes(raw_v3))
+            f3, st3 = dwpd.physical_turnlog_sizes(db_path), dwpd.read_wal_state(db_path)
+            self.assertEqual(st3.committed_frames, 2)
+            self.assertEqual(dwpd.wal_write_bytes(st2, st3, f2, f3), stride)
+
+    def test_r8_2_distinguishable_vs_same_content_mid_checkpoint_crash_recovery(self) -> None:
+        pgsz, day_ord = 512, 20_511
+        with tempfile.TemporaryDirectory(prefix="r8-same-vs-diff-") as tmp:
+            # Case A: pg 1 different-content + pg 2 same-content; BOTH written + mtime advanced -> 1024B charged!
+            db_a = Path(tmp) / "case_a.sqlite3"
+            wal_a = Path(f"{db_a}-wal")
+            db_a.write_bytes(b"\x11" * pgsz + b"\x22" * pgsz + b"\x00" * (2 * pgsz))
+            wal_a.write_bytes(bytes(_build_wal_bytes(
+                pgsz, [(1, 4, b"\xAA" * pgsz), (2, 4, b"\x22" * pgsz)], salt1=41, salt2=42,
+            )))
+            files_a, st_a = dwpd.physical_turnlog_sizes(db_a), dwpd.read_wal_state(db_a)
+            hashes_a = dwpd.snapshot_db_page_hashes(db_a, st_a)
+            mtime_a = dwpd.db_file_mtime_ns(db_a)
+            dwpd.save_dwpd_ledger(
+                db_a, day_ord, 4000, pending_bytes=2 * pgsz, pending_kind="checkpoint",
+                last_observed_files=files_a, last_observed_wal=st_a,
+                pending_page_hashes=hashes_a, pending_db_mtime_ns=mtime_a,
+            )
+            doc_a = json.loads(dwpd.dwpd_sidecar_path(db_a).read_text(encoding="ascii"))
+            self.assertEqual(doc_a["pending_same_content_pgnos"], [2])
+            with open(db_a, "r+b") as fh:
+                fh.seek(0)
+                fh.write(b"\xAA" * pgsz)
+                fh.write(b"\x22" * pgsz)
+            st_os_a = os.stat(db_a)
+            if st_os_a.st_mtime_ns <= mtime_a:
+                os.utime(db_a, ns=(st_os_a.st_atime_ns, mtime_a + 10_000_000))
+            spent_a, rec_wal_a = dwpd.load_dwpd_state(db_a, day_ord)
+            self.assertEqual(spent_a, 4000 + 2 * pgsz)
+            self.assertEqual(rec_wal_a.mid_ckpt_charged, ((1, 1), (2, 2)))
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(rec_wal_a, rec_wal_a._replace(backfilled_frames=2)), 0)
+
+            # Case B: pg 1 different-content NOT written + pg 2 same-content WRITTEN -> 512B now + 512B on resume!
+            db_b = Path(tmp) / "case_b.sqlite3"
+            wal_b = Path(f"{db_b}-wal")
+            db_b.write_bytes(b"\x11" * pgsz + b"\x22" * pgsz + b"\x00" * (2 * pgsz))
+            wal_b.write_bytes(bytes(_build_wal_bytes(
+                pgsz, [(1, 4, b"\xAA" * pgsz), (2, 4, b"\x22" * pgsz)], salt1=43, salt2=44,
+            )))
+            files_b, st_b = dwpd.physical_turnlog_sizes(db_b), dwpd.read_wal_state(db_b)
+            hashes_b = dwpd.snapshot_db_page_hashes(db_b, st_b)
+            mtime_b = dwpd.db_file_mtime_ns(db_b)
+            dwpd.save_dwpd_ledger(
+                db_b, day_ord, 4000, pending_bytes=2 * pgsz, pending_kind="checkpoint",
+                last_observed_files=files_b, last_observed_wal=st_b,
+                pending_page_hashes=hashes_b, pending_db_mtime_ns=mtime_b,
+            )
+            with open(db_b, "r+b") as fh:
+                fh.seek(pgsz)
+                fh.write(b"\x22" * pgsz)
+            st_os_b = os.stat(db_b)
+            if st_os_b.st_mtime_ns <= mtime_b:
+                os.utime(db_b, ns=(st_os_b.st_atime_ns, mtime_b + 10_000_000))
+            spent_b, rec_wal_b = dwpd.load_dwpd_state(db_b, day_ord)
+            self.assertEqual(spent_b, 4000 + pgsz)
+            self.assertEqual(rec_wal_b.mid_ckpt_charged, ((2, 2),))
+            # Completing checkpoint later charges ONLY the remaining 512B for pg 1 (zero double-charge).
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(rec_wal_b, rec_wal_b._replace(backfilled_frames=2)), pgsz)
+            self.assertEqual(dwpd.newly_backfilled_page_bytes(rec_wal_b, dwpd.WalState()), pgsz)
+
+    def test_r8_3_uncaptured_sibling_survives_and_emptied_ancestors_captured_for_delete_and_patch(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="r8-sibling-") as tmp:
+            # (a) /d/f + /d/g: ls("/") -> delete /d/f -> ls("/") MUST keep "d" without capturing /d.
+            m_sib = Mount(snapshot_from_files({"/d/f": b"one\n", "/d/g": b"two\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s_sib = rec.start_session("sib-keep", m_sib, m_sib.fork(m_sib.main))
+                self.assertEqual(s_sib.list_dir("/"), (("d", "dir"),))
+                s_sib.delete_file("/d/f")
+                self.assertEqual(s_sib.list_dir("/"), (("d", "dir"),))
+                b_sib, rc_sib = s_sib.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_sib.promoted)
+                self.assertNotIn("/d", b_sib.boundary.dir_listings_dict())
+
+                # (b) /d/f only deleted via apply_patch: ls("/") -> apply_patch(delete /d/f) -> ls("/") returns ().
+                m_patch = Mount(snapshot_from_files({"/d/f": b"sole\n"}))
+                del_patch = "--- a/d/f\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-sole\n"
+                s_p = rec.start_session("patch-empty-dir", m_patch, m_patch.fork(m_patch.main))
+                self.assertEqual(s_p.list_dir("/"), (("d", "dir"),))
+                s_p.apply_patch(del_patch)
+                self.assertEqual(s_p.list_dir("/"), ())
+                live_ram = rec.stats().ram_bytes_used - b_sib.approx_ram_bytes()
+                b_p, rc_p = s_p.finish(failed=True, hard_task=True)
+                self.assertTrue(rc_p.promoted)
+                self.assertEqual(live_ram, b_p.approx_ram_bytes())
+                self.assertEqual(b_p.boundary.dir_listings_dict().get("/d"), (("f", "file"),))
+                db_path = Path(rec.turnlog.path)
+
+            cold_sib = load_bundle_from_turnlog(db_path, "sib-keep")
+            rep_sib = replay_and_grade(cold_sib, SplitRubric((RubricCheck("gone", "file_absent", path="/d/f"),)))
+            self.assertTrue(rep_sib.step_output_digests_matched)
+            self.assertEqual(rep_sib.replay_drift, 0.0)
+            self.assertEqual(rep_sib.replayed_original_verdict.verdict, "PASS")
+
+            cold_p = load_bundle_from_turnlog(db_path, "patch-empty-dir")
+            rep_p = replay_and_grade(cold_p, SplitRubric((RubricCheck("gone", "file_absent", path="/d/f"),)))
+            self.assertTrue(rep_p.step_output_digests_matched)
+            self.assertEqual(rep_p.replay_drift, 0.0)
+            self.assertEqual(rep_p.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r8_4_ten_thousand_file_workspace_uses_o1_session_init_ram(self) -> None:
+        files = {f"/dir_{i // 100:03d}/f_{i:05d}.txt": b"x" for i in range(10_000)}
+        mount = Mount(snapshot_from_files(files))
+        with CausalFlightRecorder(max_ram_bytes=512) as rec:
+            branch = mount.fork(mount.main)
+            sess = rec.start_session("big-10k", mount, branch)
+            self.assertFalse(hasattr(sess, "_t0_files"))
+            self.assertEqual(sess._total_workspace_files, 10_000)
+            self.assertLess(rec.stats().ram_bytes_used, 256)
+            sess.abort()
+            self.assertEqual(rec.stats().ram_bytes_used, 0)
+        # Atomic RAM check: delete_file capturing deep emptied ancestors fails BEFORE branch mutation on OOM.
+        deep_path = "/a/b/c/d/e/f/g/h/i/j/k/sole_file.txt"
+        m_deep = Mount(snapshot_from_files({deep_path: b"x" * 200}))
+        with CausalFlightRecorder(max_ram_bytes=512) as rec_tight:
+            br_deep = m_deep.fork(m_deep.main)
+            s_deep = rec_tight.start_session("deep-oom", m_deep, br_deep)
+            with self.assertRaises(RamBudgetExceeded):
+                s_deep.delete_file(deep_path)
+            self.assertEqual(br_deep.generation, 0)
+            self.assertEqual(br_deep.view().lookup(deep_path).data, b"x" * 200)
+            s_deep.abort()
+            self.assertEqual(rec_tight.stats().ram_bytes_used, 0)
+
+    def test_r8_5_legacy_v1_provenance_boundary_hash_backward_compatible_and_tamper_rejected(self) -> None:
+        secret = b"legacy-v1-secret\n"
+        rubric = SplitRubric((RubricCheck("body", "file_contains", path="/target", expected="legacy-v1-secret"),))
+        with tempfile.TemporaryDirectory(prefix="r8-v1-compat-") as tmp_src, \
+                tempfile.TemporaryDirectory(prefix="r8-v1-leg-") as tmp_leg, \
+                tempfile.TemporaryDirectory(prefix="r8-v1-bad-") as tmp_bad:
+            mount = Mount(snapshot_from_files({"/target": secret, "/other": b"v1\n"}))
+            with CausalFlightRecorder(turnlog_dir=tmp_src) as rec_src:
+                s = rec_src.start_session("v1-src", mount, mount.fork(mount.main))
+                s.read_file("/target")
+                s.write_file("/other", b"v2\n")
+                _b, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                src_db = Path(rec_src.turnlog.path)
+            cold_1 = load_bundle_from_turnlog(src_db, "v1-src")
+            m1, b1, _ = reset_to_t0(cold_1)
+            empty_rep = execute_trajectory(
+                m1, b1, (), run_id="v1-empty", ambient_boundary=cold_1.ambient_boundary,
+                failed=True, hard_task=True, partial_workspace=True,
+                source_provenance=provenance_from_bundle(cold_1),
+            )
+            # Build legacy v1 turns whose boundary_pre_hash/boundary_post_hash were computed with provenance=None.
+            legacy_turns = persist.build_tbw1_turns(empty_rep)
+            empty_tree_digest = persist.compute_touched_tree_digest({}, {})
+            legacy_turns[-1]["payload"]["boundary_pre_hash"] = empty_tree_digest
+            legacy_turns[-1]["payload"]["boundary_post_hash"] = empty_tree_digest
+            tl_leg = events_hooks.open_turnlog(tmp_leg)
+            try:
+                tl_leg.append_turns(legacy_turns)
+                leg_db = Path(tl_leg.path)
+            finally:
+                tl_leg.close()
+
+            loaded_leg = load_bundle_from_turnlog(leg_db, "v1-empty")
+            _ml, bl, _hl = reset_to_t0(loaded_leg)
+            self.assertEqual(bl.view().lookup("/target").data, secret)
+            rep_leg = replay_and_grade(loaded_leg, rubric, corrected_actions=(TrajectoryAction(tool="vfs.cat", path="/target"),))
+            self.assertEqual(rep_leg.corrected_verdict.verdict, "PASS")
+
+            # Tampered hash MUST still be rejected with boundary_pre_hash_mismatch.
+            tampered_turns = persist.build_tbw1_turns(empty_rep)
+            tampered_turns[-1]["payload"]["boundary_pre_hash"] = hashlib.sha256(b"tampered").hexdigest()
+            tl_bad = events_hooks.open_turnlog(tmp_bad)
+            try:
+                tl_bad.append_turns(tampered_turns)
+                bad_db = Path(tl_bad.path)
+            finally:
+                tl_bad.close()
+            with self.assertRaisesRegex(ValueError, "boundary_pre_hash_mismatch"):
+                load_bundle_from_turnlog(bad_db, "v1-empty")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+if __name__ == "__main__":
+    unittest.main()

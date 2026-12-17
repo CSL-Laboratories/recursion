@@ -133,6 +133,15 @@ def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
     return Mount(snapshot_from_files(files))
 
 
+def _detached_expected_t0_hash(bundle: FlightBundle) -> str:
+    b = bundle.boundary
+    if bundle.evidence_provenance is not None:
+        pre_map = {**b.read_pre_values, **b.write_pre_values}
+        if b.boundary_pre_hash == persist.compute_touched_tree_digest(pre_map, b.content_blobs):
+            return persist.compute_touched_tree_digest(pre_map, b.content_blobs, provenance=bundle.evidence_provenance)
+    return b.boundary_pre_hash
+
+
 def reset_to_t0(bundle: FlightBundle, *, mount: Mount | None = None, head: Head | None = None) -> tuple[Mount, Branch, str]:
     """Restore exact t0 state via O(1) persistent AVL fork (live) or O(|ReadSet|+|WriteSet|) boundary."""
     active_mount = mount if mount is not None else bundle.t0_mount
@@ -143,7 +152,7 @@ def reset_to_t0(bundle: FlightBundle, *, mount: Mount | None = None, head: Head 
     else:
         active_mount = _reconstruct_mount_from_boundary(bundle)
         forked = active_mount.fork(active_mount.main)
-        expected_hash = bundle.boundary.boundary_pre_hash
+        expected_hash = _detached_expected_t0_hash(bundle)
     restored_hash = forked.view().tree_digest()
     if restored_hash != expected_hash:
         raise ReplayDriftError(f"t0 hash mismatch: expected {expected_hash}, got {restored_hash}")
@@ -260,7 +269,7 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
     detached = mount is None and (bundle.t0_mount is None or bundle.t0_head is None)
     is_partial = detached or bundle.partial_workspace
     source_prov = provenance_from_bundle(bundle) if is_partial else None
-    expected_t0 = bundle.boundary.boundary_pre_hash if detached else bundle.boundary.pre_state_hash
+    expected_t0 = _detached_expected_t0_hash(bundle) if detached else bundle.boundary.pre_state_hash
     original_verdict = rubric.grade(bundle)
     active_mount, branch_orig, hash_orig = reset_to_t0(bundle, mount=mount)
     t0_ok_1 = hash_orig == expected_t0
@@ -361,7 +370,7 @@ def compile_counterfactual_rl_fixture(
     if detached:
         active_mount = _reconstruct_mount_from_boundary(bundle)
         active_head = active_mount.main.head
-        expected_hash = bundle.boundary.boundary_pre_hash
+        expected_hash = _detached_expected_t0_hash(bundle)
     else:
         expected_hash = bundle.boundary.pre_state_hash
     t0_hash = View(active_mount.base, active_head).tree_digest()

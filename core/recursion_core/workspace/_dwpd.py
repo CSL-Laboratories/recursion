@@ -35,25 +35,11 @@ from recursion_core.workspace._types import (
 )
 
 __all__ = [
-    "DWPD_LEDGER_SCHEMA",
-    "DWPD_SIDECAR_SUFFIX",
-    "WalState",
-    "combined_physical_writes",
-    "db_file_mtime_ns",
-    "dwpd_sidecar_path",
-    "load_dwpd_ledger",
-    "load_dwpd_state",
-    "newly_backfilled_page_bytes",
-    "physical_turnlog_bytes",
-    "physical_turnlog_sizes",
-    "physical_write_delta",
-    "read_wal_state",
-    "save_dwpd_ledger",
-    "snapshot_db_page_hashes",
-    "utc_date_for_day",
-    "validate_dwpd_budget",
-    "wal_checksum",
-    "wal_committed_page_bytes",
+    "DWPD_LEDGER_SCHEMA", "DWPD_SIDECAR_SUFFIX", "WalState", "combined_physical_writes",
+    "db_file_mtime_ns", "dwpd_sidecar_path", "load_dwpd_ledger", "load_dwpd_state",
+    "newly_backfilled_page_bytes", "physical_turnlog_bytes", "physical_turnlog_sizes",
+    "physical_write_delta", "read_wal_state", "save_dwpd_ledger", "snapshot_db_page_hashes",
+    "utc_date_for_day", "validate_dwpd_budget", "wal_checksum", "wal_committed_page_bytes",
     "wal_write_bytes",
 ]
 
@@ -77,6 +63,8 @@ class WalState(NamedTuple):
     last_valid_cksum: tuple[int, int] = (0, 0)
     mx_page: int = 0
     valid_cksums: tuple[tuple[int, int], ...] = ()
+    tail_frame_hashes: tuple[tuple[int, str], ...] = ()
+    frame_hashes: tuple[tuple[int, str], ...] = ()
 
     @property
     def committed_frames(self) -> int:
@@ -120,16 +108,13 @@ class WalState(NamedTuple):
 
     def to_dict(self) -> dict:
         return {
-            "salt1": self.salt1,
-            "salt2": self.salt2,
-            "page_size": self.page_size,
-            "committed_frames": self.committed_frames,
-            "valid_frames": self.effective_valid_frames,
+            "salt1": self.salt1, "salt2": self.salt2, "page_size": self.page_size,
+            "committed_frames": self.committed_frames, "valid_frames": self.effective_valid_frames,
             "last_valid_cksum": [self.last_valid_cksum[0], self.last_valid_cksum[1]],
-            "mx_page": self.mx_page,
-            "backfilled_frames": self.backfilled_frames,
+            "mx_page": self.mx_page, "backfilled_frames": self.backfilled_frames,
             "unbackfilled_unique_bytes": self.unbackfilled_unique_bytes,
             "mid_ckpt_charged": [[p, f] for p, f in self.mid_ckpt_charged],
+            "tail_frame_hashes": [[idx, h] for idx, h in self.tail_frame_hashes],
         }
 
 
@@ -260,9 +245,18 @@ def read_wal_state(turnlog_path: str | Path, *, mid_ckpt_charged: tuple[tuple[in
         offset += stride
     backfilled = _read_shm_backfill(turnlog_path, raw[16:24], len(committed))
     last_ck = valid_cksums[-1] if valid_cksums else (hdr_c0, hdr_c1)
+    total_slots = (len(raw) - 32) // stride
+    frame_hashes: list[tuple[int, str]] = []
+    for idx in range(1, total_slots + 1):
+        off = 32 + (idx - 1) * stride
+        _pg, _dbsz, f_s1, f_s2 = struct.unpack_from(">4I", raw, off)
+        if f_s1 == salt1 and f_s2 == salt2:
+            frame_hashes.append((idx, hashlib.sha256(mv[off:off + stride]).hexdigest()[:16]))
+    cf_count = len(committed)
+    tail_hashes = tuple((idx, h) for idx, h in frame_hashes if idx > cf_count)
     return WalState(
         salt1, salt2, page_size, tuple(committed), backfilled, tuple(sorted(mid_ckpt_charged)),
-        len(valid_cksums), last_ck, mx_page, tuple(valid_cksums),
+        len(valid_cksums), last_ck, mx_page, tuple(valid_cksums), tail_hashes, tuple(frame_hashes),
     )
 
 
@@ -275,16 +269,16 @@ def _wal_fields(state: WalState | dict):
     if isinstance(state, WalState):
         return (state.salt1, state.salt2, state.page_size, state.committed_frames, state.backfilled_frames,
                 state.unbackfilled_unique_bytes, dict(state.mid_ckpt_charged),
-                state.effective_valid_frames, state.last_valid_cksum, state.mx_page)
-    raw_charged = state.get("mid_ckpt_charged", ())
-    charged_map = {int(pair[0]): int(pair[1]) for pair in raw_charged}
+                state.effective_valid_frames, state.last_valid_cksum, state.mx_page, dict(state.tail_frame_hashes))
+    charged_map = {int(pair[0]): int(pair[1]) for pair in state.get("mid_ckpt_charged", ())}
+    tail_map = {int(pair[0]): str(pair[1]) for pair in state.get("tail_frame_hashes", ())}
     cf = int(state.get("committed_frames", 0))
     vf = max(int(state.get("valid_frames", cf)), cf)
     raw_ck = state.get("last_valid_cksum")
     last_ck = (int(raw_ck[0]), int(raw_ck[1])) if isinstance(raw_ck, list) and len(raw_ck) == 2 else (0, 0)
     return (int(state.get("salt1", 0)), int(state.get("salt2", 0)), int(state.get("page_size", 0)),
             cf, int(state.get("backfilled_frames", 0)), int(state.get("unbackfilled_unique_bytes", 0)),
-            charged_map, vf, last_ck, int(state.get("mx_page", 0)))
+            charged_map, vf, last_ck, int(state.get("mx_page", 0)), tail_map)
 
 
 def newly_backfilled_page_bytes(prev_wal: WalState | dict | None, cur_wal: WalState) -> int:
@@ -292,25 +286,20 @@ def newly_backfilled_page_bytes(prev_wal: WalState | dict | None, cur_wal: WalSt
     if prev_wal is None:
         if cur_wal.backfilled_frames > 0 and cur_wal.page_size > 0:
             last_f = cur_wal.last_frame_by_pgno()
-            copied = [p for p, lf in last_f.items() if lf <= cur_wal.backfilled_frames]
-            return len(copied) * cur_wal.page_size
+            return sum(1 for lf in last_f.values() if lf <= cur_wal.backfilled_frames) * cur_wal.page_size
         return 0
-    p_s1, p_s2, p_pgsz, _p_cf, p_back, p_unback_bytes, p_charged, _p_vf, _p_ck, _p_mx = _wal_fields(prev_wal)
+    p_s1, p_s2, p_pgsz, _p_cf, p_back, p_unback_bytes, p_charged, _p_vf, _p_ck, _p_mx, _p_tail = _wal_fields(prev_wal)
     same_gen = p_pgsz > 0 and cur_wal.page_size == p_pgsz and cur_wal.salt1 == p_s1 and cur_wal.salt2 == p_s2
     if same_gen:
         if cur_wal.backfilled_frames > p_back:
             last_f = cur_wal.last_frame_by_pgno()
-            copied = [
-                pgno for pgno, lf in last_f.items()
-                if p_back < lf <= cur_wal.backfilled_frames and lf > p_charged.get(pgno, 0)
-            ]
+            copied = [pgno for pgno, lf in last_f.items()
+                      if p_back < lf <= cur_wal.backfilled_frames and lf > p_charged.get(pgno, 0)]
             return len(copied) * cur_wal.page_size
         return 0
-    # New WAL generation or WAL truncated/removed: previous generation's unbackfilled pages were checkpointed.
     total = p_unback_bytes
     if cur_wal.page_size > 0 and cur_wal.backfilled_frames > 0:
-        last_f = cur_wal.last_frame_by_pgno()
-        total += sum(1 for lf in last_f.values() if lf <= cur_wal.backfilled_frames) * cur_wal.page_size
+        total += sum(1 for lf in cur_wal.last_frame_by_pgno().values() if lf <= cur_wal.backfilled_frames) * cur_wal.page_size
     return total
 
 
@@ -320,25 +309,32 @@ def wal_write_bytes(
     prev_files: dict[str, int] | None,
     cur_files: dict[str, int],
 ) -> int:
-    """Physical bytes written to ``-wal``, including retained-WAL reuse and uncommitted cache-spill frames."""
+    """Physical bytes written to ``-wal``, including retained-WAL reuse and raw uncommitted spill frames."""
     wal_growth = max(0, cur_files.get("wal", 0) - (prev_files.get("wal", 0) if prev_files is not None else 0))
     if cur_wal.page_size <= 0:
         return wal_growth
     stride = 24 + cur_wal.page_size
     cur_vf = cur_wal.effective_valid_frames
+    cur_raw_count = max(cur_vf, len(cur_wal.frame_hashes))
     if prev_wal is None:
-        logical_wal = (32 + cur_vf * stride) if cur_vf > 0 else 0
-        return max(wal_growth, logical_wal)
-    p_s1, p_s2, p_pgsz, p_cf, _p_back, _p_unback, _p_ch, p_vf, p_ck, _p_mx = _wal_fields(prev_wal)
+        return max(wal_growth, (32 + cur_raw_count * stride) if cur_raw_count > 0 else 0)
+    p_s1, p_s2, p_pgsz, p_cf, _p_back, _p_unback, _p_ch, p_vf, p_ck, _p_mx, p_tail = _wal_fields(prev_wal)
     same_gen = p_pgsz > 0 and cur_wal.page_size == p_pgsz and cur_wal.salt1 == p_s1 and cur_wal.salt2 == p_s2
     if not same_gen:
-        logical_wal = 32 + cur_vf * stride
-    elif cur_vf == p_vf and (p_ck == (0, 0) or cur_wal.last_valid_cksum == p_ck):
+        return max(wal_growth, 32 + cur_raw_count * stride)
+    cur_fh, cur_tail = dict(cur_wal.frame_hashes), dict(cur_wal.tail_frame_hashes)
+    if cur_fh or cur_tail or p_tail:
+        new_frames = sum(
+            1 for idx in range(p_cf + 1, cur_wal.committed_frames + 1)
+            if idx not in p_tail or cur_fh.get(idx) != p_tail[idx]
+        )
+        new_frames += sum(1 for idx, h in cur_tail.items() if p_tail.get(idx) != h)
+        return max(wal_growth, new_frames * stride)
+    if cur_vf == p_vf and (p_ck == (0, 0) or cur_wal.last_valid_cksum == p_ck):
         logical_wal = 0
     elif cur_vf > p_vf:
         prefix_ok = p_vf == 0 or p_ck == (0, 0) or cur_wal.cksum_at(p_vf) == p_ck
-        new_frames = (cur_vf - p_vf) if prefix_ok else max(0, cur_vf - p_cf)
-        logical_wal = new_frames * stride
+        logical_wal = ((cur_vf - p_vf) if prefix_ok else max(0, cur_vf - p_cf)) * stride
     else:
         logical_wal = max(0, cur_vf - p_cf) * stride
     return max(wal_growth, logical_wal)
@@ -376,29 +372,47 @@ def snapshot_db_page_hashes(turnlog_path: str | Path, wal_state: WalState) -> di
     return {str(pgno): _read_db_page_hash(db_path, pgno, wal_state.page_size) for pgno in wal_state.unbackfilled_pgnos}
 
 
+def _read_wal_frame_page_hash(wal_path: str, frame_idx: int, page_size: int) -> str:
+    if frame_idx < 1 or page_size <= 0:
+        return ""
+    try:
+        with open(wal_path, "rb") as fh:
+            fh.seek(32 + (frame_idx - 1) * (24 + page_size) + 24)
+            chunk = fh.read(page_size)
+    except OSError:
+        return ""
+    return "" if len(chunk) < page_size else hashlib.sha256(chunk).hexdigest()
+
+
+def _compute_same_content_pgnos(
+    turnlog_path: str | Path, pending_page_hashes: dict[str, str], wal_ref: WalState | dict | None,
+) -> list[int]:
+    wal_obj = wal_ref if isinstance(wal_ref, WalState) else read_wal_state(turnlog_path)
+    if wal_obj.page_size <= 0:
+        return []
+    wal_abs = f"{os.path.abspath(os.fspath(turnlog_path))}-wal"
+    last_f = wal_obj.last_frame_by_pgno()
+    return sorted(
+        int(pg_str) for pg_str, db_hash in pending_page_hashes.items()
+        if db_hash != "missing" and last_f.get(int(pg_str), 0) > 0
+        and _read_wal_frame_page_hash(wal_abs, last_f[int(pg_str)], wal_obj.page_size) == db_hash
+    )
+
+
 def save_dwpd_ledger(
-    turnlog_path: str | Path,
-    day_ordinal: int,
-    bytes_written: int,
-    *,
-    pending_bytes: int = 0,
-    pending_kind: str = "",
-    last_observed_physical_bytes: int | None = None,
-    last_observed_files: dict[str, int] | None = None,
-    last_observed_wal: WalState | dict | None = None,
-    pending_page_hashes: dict[str, str] | None = None,
-    pending_db_mtime_ns: int | None = None,
+    turnlog_path: str | Path, day_ordinal: int, bytes_written: int, *, pending_bytes: int = 0,
+    pending_kind: str = "", last_observed_physical_bytes: int | None = None,
+    last_observed_files: dict[str, int] | None = None, last_observed_wal: WalState | dict | None = None,
+    pending_page_hashes: dict[str, str] | None = None, pending_db_mtime_ns: int | None = None,
+    pending_same_content_pgnos: list[int] | tuple[int, ...] | None = None,
 ) -> int:
     """Atomically persist daily SSD spend, reservation metadata, and WAL/file/page baselines."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     doc: dict = {
-        "schema": DWPD_LEDGER_SCHEMA,
-        "date_utc": utc_date_for_day(day_ordinal),
-        "day_ordinal": int(day_ordinal),
-        "bytes_written": max(0, int(bytes_written)),
-        "pending_bytes": max(0, int(pending_bytes)),
-        "pending_kind": str(pending_kind),
+        "schema": DWPD_LEDGER_SCHEMA, "date_utc": utc_date_for_day(day_ordinal),
+        "day_ordinal": int(day_ordinal), "bytes_written": max(0, int(bytes_written)),
+        "pending_bytes": max(0, int(pending_bytes)), "pending_kind": str(pending_kind),
     }
     if last_observed_files is not None:
         files_map = {k: max(0, int(last_observed_files.get(k, 0))) for k in ("db", "wal", "shm")}
@@ -411,8 +425,11 @@ def save_dwpd_ledger(
         doc["last_observed_wal"] = last_observed_wal.to_dict() if isinstance(last_observed_wal, WalState) else dict(last_observed_wal)
     if pending_page_hashes:
         doc["pending_page_hashes"] = {str(k): str(v) for k, v in sorted(pending_page_hashes.items())}
-        mtime_ns = db_file_mtime_ns(turnlog_path) if pending_db_mtime_ns is None else max(0, int(pending_db_mtime_ns))
-        doc["pending_db_mtime_ns"] = mtime_ns
+        doc["pending_db_mtime_ns"] = db_file_mtime_ns(turnlog_path) if pending_db_mtime_ns is None else max(0, int(pending_db_mtime_ns))
+        doc["pending_same_content_pgnos"] = (
+            _compute_same_content_pgnos(turnlog_path, pending_page_hashes, last_observed_wal)
+            if pending_same_content_pgnos is None else sorted({int(p) for p in pending_same_content_pgnos})
+        )
     elif pending_db_mtime_ns is not None:
         doc["pending_db_mtime_ns"] = max(0, int(pending_db_mtime_ns))
     payload = canonical_json(doc).encode("ascii") + b"\n"
@@ -457,6 +474,12 @@ def _validate_wal_dict(wal_dict) -> None:
         for item in charged
     ):
         raise ValueError("dwpd ledger mid_ckpt_charged invalid")
+    raw_tail = wal_dict.get("tail_frame_hashes", [])
+    if not isinstance(raw_tail, list) or any(
+        not isinstance(it, list) or len(it) != 2 or type(it[0]) is not int or it[0] < 1 or not isinstance(it[1], str)
+        for it in raw_tail
+    ):
+        raise ValueError("dwpd ledger tail_frame_hashes invalid")
 
 
 def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
@@ -477,12 +500,14 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
     last_phys = data.get("last_observed_physical_bytes", 0)
     last_files = data.get("last_observed_files")
     last_wal = data.get("last_observed_wal")
-    pending_hashes = data.get("pending_page_hashes")
-    pending_mtime = data.get("pending_db_mtime_ns")
+    pending_hashes, pending_mtime = data.get("pending_page_hashes"), data.get("pending_db_mtime_ns")
+    pending_same = data.get("pending_same_content_pgnos")
     if type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0:
         raise ValueError("dwpd ledger recovery fields invalid")
     if pending_mtime is not None and (type(pending_mtime) is not int or pending_mtime < 0):
         raise ValueError("dwpd ledger pending_db_mtime_ns invalid")
+    if pending_same is not None and (not isinstance(pending_same, list) or any(type(p) is not int or p < 1 for p in pending_same)):
+        raise ValueError("dwpd ledger pending_same_content_pgnos invalid")
     if last_files is not None and (
         not isinstance(last_files, dict)
         or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))
@@ -514,26 +539,29 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
     carry_charged_map = dict(prev_charged_map) if same_wal_gen else {}
     cur_wal = cur_wal_raw._replace(mid_ckpt_charged=tuple(sorted(carry_charged_map.items())))
 
-    # Detect mid-checkpoint DB page overwrites (both changed bytes and same-content mtime advances) before nBackfill.
+    # Detect mid-checkpoint DB overwrites: Pass 1 checks distinguishable pages, Pass 2 checks same-content pages via mtime.
     mid_changed: dict[int, int] = {}
     if pending_kind == "checkpoint" and pending_hashes and same_wal_gen and cur_wal.page_size > 0:
         db_abs = os.path.abspath(os.fspath(turnlog_path))
         prev_cf = int(last_wal.get("committed_frames", 0))
         prev_last_f = {pg: idx for idx, pg in enumerate(cur_wal.committed_pgnos[:prev_cf], 1)}
+        same_content_set = (
+            {int(p) for p in pending_same}
+            if pending_same is not None
+            else set(_compute_same_content_pgnos(turnlog_path, pending_hashes, cur_wal))
+        )
         for pg_str, old_hash in sorted(pending_hashes.items()):
             pgno = int(pg_str)
+            if pgno in same_content_set:
+                continue
             lf_at_ckpt = prev_last_f.get(pgno, prev_cf)
             if lf_at_ckpt > carry_charged_map.get(pgno, 0) and _read_db_page_hash(db_abs, pgno, cur_wal.page_size) != old_hash:
                 mid_changed[pgno] = lf_at_ckpt
-        if not mid_changed and pending_mtime is not None and pending_mtime > 0 and db_file_mtime_ns(turnlog_path) > pending_mtime:
-            cand = [
-                (int(pg_str), prev_last_f.get(int(pg_str), prev_cf))
-                for pg_str in sorted(pending_hashes)
-            ]
-            cand = [(pg, lf) for pg, lf in cand if lf > carry_charged_map.get(pg, 0)]
-            max_pages = min(len(cand), pending // cur_wal.page_size) if pending > 0 else len(cand)
-            for pg, lf in cand[:max_pages]:
-                mid_changed[pg] = lf
+        if same_content_set and pending_mtime is not None and pending_mtime > 0 and db_file_mtime_ns(turnlog_path) > pending_mtime:
+            for pgno in sorted(same_content_set):
+                lf_at_ckpt = prev_last_f.get(pgno, prev_cf)
+                if lf_at_ckpt > carry_charged_map.get(pgno, 0):
+                    mid_changed[pgno] = lf_at_ckpt
     if mid_changed:
         merged_charged = dict(carry_charged_map)
         merged_charged.update(mid_changed)

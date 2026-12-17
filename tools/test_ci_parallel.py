@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import gc
 import importlib.util
 import io
 import os
@@ -13,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -302,6 +305,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
         ]
         extra = [
             ("core/recursion_core/tui/tests/test_stop_load.py",),
+            ("core/recursion_core/daemon/tests/test_gui_early_answer_whole.py",),
+            ("core/recursion_core/approvals/tests/test_soundgate_barrier.py",),
             ("tools/test_example.py",),
         ]
         built = ci_parallel.build_steps(
@@ -315,6 +320,8 @@ class DeterministicParallelEngineTests(unittest.TestCase):
                 ("schemas/control-plane/v3/planning/materialize.py --check", "program", False, True),
                 ("scripts/tests/v3/planning/schema.test.py", "test", False, False),
                 ("core/recursion_core/tui/tests/test_stop_load.py", "test", True, True),
+                ("core/recursion_core/daemon/tests/test_gui_early_answer_whole.py", "test", False, True),
+                ("core/recursion_core/approvals/tests/test_soundgate_barrier.py", "test", False, True),
                 ("tools/test_example.py", "test", False, False),
             ],
         )
@@ -467,6 +474,196 @@ class SubprocessIsolationAndGateIntegrationTests(unittest.TestCase):
         self.assertIsInstance(outcome.error, SystemExit)
         self.assertIn("did not end within 1 seconds", str(outcome.error))
         self.assertIn("RUN_TIMEOUT", str(outcome.error))
+
+    @staticmethod
+    def _pid_alive(pid: int) -> bool:
+        if os.name == "nt":
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _assert_pids_dead(self, pids: list[int], timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not any(self._pid_alive(pid) for pid in pids):
+                return
+            time.sleep(0.05)
+        alive = [pid for pid in pids if self._pid_alive(pid)]
+        self.fail(f"process(es) survived cleanup: {alive}")
+
+    def _write_grandchild_sleeper(self, rel: str, pid_file: Path) -> None:
+        _write(
+            self.repo / rel,
+            "import os, subprocess, sys, time, unittest\n"
+            "from pathlib import Path\n"
+            "class Spawner(unittest.TestCase):\n"
+            "    def test_spawns_grandchild(self):\n"
+            "        # Grandchild inherits stdout and stderr pipes directly.\n"
+            "        gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"        tmp = Path({str(pid_file)!r} + '.tmp')\n"
+            f"        tmp.write_text(f'{{os.getpid()}},{{gc.pid}}\\n', encoding='utf-8')\n"
+            f"        tmp.replace(Path({str(pid_file)!r}))\n"
+            "        time.sleep(60)\n",
+        )
+
+    def test_timeout_kills_grandchild_holding_inherited_pipes_and_closes_handles(self) -> None:
+        pid_file = self.repo / "timeout_pids.txt"
+        rel = "tools/test_grandchild_timeout.py"
+        self._write_grandchild_sleeper(rel, pid_file)
+        step = ci_parallel.StepSpec(rel, "test", rel, count=False, serial=False)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            started = time.monotonic()
+            outcome = ci_parallel.execute_test_subprocess(
+                step,
+                root=self.repo,
+                timeout=2,
+                has_script_entry=ci_gate.has_script_entry,
+                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
+                counted_module_name=ci_gate.counted_module_name,
+                read_counts=ci_gate.read_counts,
+                core_root=ci_gate.CORE_ROOT,
+            )
+            elapsed = time.monotonic() - started
+            gc.collect()
+        self.assertLess(elapsed, 12.0, "timeout stalled waiting on grandchild open pipes")
+        self.assertIsInstance(outcome.error, SystemExit)
+        self.assertIn("RUN_TIMEOUT", str(outcome.error))
+        self.assertTrue(pid_file.is_file(), "test child never spawned grandchild before timeout")
+        pids = [int(part) for part in pid_file.read_text(encoding="utf-8").strip().split(",")]
+        self.assertEqual(len(pids), 2)
+        self._assert_pids_dead(pids)
+        res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warnings, [], [str(w.message) for w in res_warnings])
+
+    def test_fail_fast_abort_kills_in_flight_grandchild_and_closes_handles(self) -> None:
+        pid_file = self.repo / "abort_pids.txt"
+        rel_fail = "tools/test_a_wait_then_fail.py"
+        rel_hang = "tools/test_b_grandchild_hang.py"
+        _write(
+            self.repo / rel_fail,
+            "import time, unittest\n"
+            "from pathlib import Path\n"
+            "class WaitFail(unittest.TestCase):\n"
+            "    def test_wait_then_fail(self):\n"
+            f"        marker = Path({str(pid_file)!r})\n"
+            "        deadline = time.monotonic() + 10.0\n"
+            "        while not marker.is_file() and time.monotonic() < deadline:\n"
+            "            time.sleep(0.05)\n"
+            "        self.assertTrue(marker.is_file(), 'sibling never wrote pid file')\n"
+            "        self.fail('planned fail-fast trigger')\n",
+        )
+        self._write_grandchild_sleeper(rel_hang, pid_file)
+        steps = [
+            ci_parallel.StepSpec(rel_fail, "test", rel_fail, count=False, serial=False),
+            ci_parallel.StepSpec(rel_hang, "test", rel_hang, count=False, serial=False),
+        ]
+        gate = ci_gate.GateRun(keep_going=False, max_red=20)
+
+        def run_parallel(step: ci_parallel.StepSpec, tracker: ci_parallel.ProcTracker, idx: int):
+            return ci_parallel.execute_test_subprocess(
+                step,
+                root=self.repo,
+                timeout=30,
+                has_script_entry=ci_gate.has_script_entry,
+                unittest_runner=ci_gate.UNITTEST_FILE_RUNNER,
+                counted_module_name=ci_gate.counted_module_name,
+                read_counts=ci_gate.read_counts,
+                core_root=ci_gate.CORE_ROOT,
+                tracker=tracker,
+                step_index=idx,
+            )
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            started = time.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    ci_parallel.run_steps(
+                        steps, jobs=2, gate=gate, counts_out={}, run_serial=lambda _s: None, run_parallel=run_parallel
+                    )
+            elapsed = time.monotonic() - started
+            gc.collect()
+        self.assertLess(elapsed, 12.0, "fail-fast abort stalled waiting on grandchild open pipes")
+        self.assertIn(rel_fail, str(raised.exception))
+        pids = [int(part) for part in pid_file.read_text(encoding="utf-8").strip().split(",")]
+        self.assertEqual(len(pids), 2)
+        self._assert_pids_dead(pids)
+        res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+        self.assertEqual(res_warnings, [], [str(w.message) for w in res_warnings])
+
+    def test_posix_group_kill_and_escaping_pipe_drain_close_handles(self) -> None:
+        class FakePipe:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.stdin = FakePipe()
+                self.stdout = FakePipe()
+                self.stderr = FakePipe()
+                self.returncode: int | None = None
+                self.terminated = 0
+                self.killed = 0
+                self.waited = 0
+
+            def terminate(self) -> None:
+                self.terminated += 1
+
+            def kill(self) -> None:
+                self.killed += 1
+
+            def communicate(self, timeout=None):
+                raise subprocess.TimeoutExpired(["x"], timeout or 1, output=b"partial-out", stderr=b"partial-err")
+
+            def wait(self, timeout=None) -> int:
+                self.waited += 1
+                self.returncode = -9
+                return -9
+
+        with mock.patch.object(ci_parallel.os, "name", "posix"):
+            self.assertEqual(ci_parallel._spawn_kwargs(), {"start_new_session": True})
+            signals: list[tuple[int, int]] = []
+            proc = FakeProc(4321)
+            sigterm = getattr(ci_parallel.signal, "SIGTERM", 15)
+            sigkill = getattr(ci_parallel.signal, "SIGKILL", 9)
+            with mock.patch.object(ci_parallel.os, "killpg", side_effect=lambda p, s: signals.append((p, s)), create=True), \
+                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
+                    mock.patch.object(ci_parallel.time, "sleep"):
+                out_b, err_b = ci_parallel._kill_and_reap(proc)
+            self.assertEqual(signals, [(4321, sigterm), (4321, sigkill)])
+            self.assertEqual((out_b, err_b), (b"partial-out", b"partial-err"))
+            self.assertTrue(proc.stdin.closed and proc.stdout.closed and proc.stderr.closed)
+            self.assertGreaterEqual(proc.waited, 1)
+
+            # PermissionError on killpg falls back to direct proc.terminate / proc.kill.
+            proc2 = FakeProc(4322)
+            with mock.patch.object(ci_parallel.os, "killpg", side_effect=PermissionError("denied"), create=True), \
+                    mock.patch.object(ci_parallel.signal, "SIGKILL", sigkill, create=True), \
+                    mock.patch.object(ci_parallel.time, "sleep"):
+                ci_parallel._terminate_process_tree(proc2, grace=0.01)
+            self.assertEqual((proc2.terminated, proc2.killed), (1, 1))
 
 
 if __name__ == "__main__":

@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -21,13 +23,18 @@ from typing import Any, NamedTuple
 JOBS_ENV = "RECURSION_CI_JOBS"
 DEFAULT_MAX_WORKERS = 4
 TEMP_ENV_KEYS = ("TMPDIR", "TEMP", "TMP")
+TERM_GRACE_SECONDS = 0.25
+DRAIN_TIMEOUT_SECONDS = 2.0
+TASKKILL_TIMEOUT_SECONDS = 5.0
 
-# Test files that must run alone (gate self-test or tight latency/RSS measurements).
+# Test files that must run alone (gate self-test or tight latency/RSS/timing tests).
 SERIAL_TESTS: frozenset[str] = frozenset(
     {
         "tools/test_ci_gate.py",
         "core/recursion_core/tui/tests/test_stop_load.py",
         "tools/test_host_measure.py",
+        "core/recursion_core/daemon/tests/test_gui_early_answer_whole.py",
+        "core/recursion_core/approvals/tests/test_soundgate_barrier.py",
     }
 )
 
@@ -171,30 +178,90 @@ def _decode_output(raw: bytes | None) -> str:
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
-def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+def _spawn_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _close_pipes(proc: subprocess.Popen[bytes]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
+def _signal_posix_group(proc: subprocess.Popen[bytes], sig: int) -> None:
     try:
-        proc.terminate()
-    except OSError:
-        return
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
         try:
-            proc.kill()
+            if sig == signal.SIGTERM:
+                proc.terminate()
+            else:
+                proc.kill()
         except OSError:
-            return
+            pass
+
+
+def _taskkill_tree(pid: int) -> bool:
+    try:
+        result = subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=TASKKILL_TIMEOUT_SECONDS,
+            check=False,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def _terminate_process_tree(proc: subprocess.Popen[bytes], *, grace: float = TERM_GRACE_SECONDS) -> None:
+    """Terminate proc and all descendants (process group on POSIX, taskkill /T on Windows)."""
+    if os.name == "nt":
+        if not _taskkill_tree(proc.pid):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    _signal_posix_group(proc, signal.SIGTERM)
+    if grace > 0:
+        time.sleep(grace)
+    _signal_posix_group(proc, signal.SIGKILL)
 
 
 def _kill_and_reap(proc: subprocess.Popen[bytes]) -> tuple[bytes, bytes]:
+    """Kill the entire process tree, drain output with a strict bound, close pipes, and reap."""
+    _terminate_process_tree(proc)
+    out_bytes = b""
+    err_bytes = b""
     try:
-        proc.kill()
+        out_raw, err_raw = proc.communicate(timeout=DRAIN_TIMEOUT_SECONDS)
+        out_bytes = out_raw or b""
+        err_bytes = err_raw or b""
+    except subprocess.TimeoutExpired as exc:
+        out_bytes = exc.stdout if isinstance(exc.stdout, bytes) else b""
+        err_bytes = exc.stderr if isinstance(exc.stderr, bytes) else b""
+        _close_pipes(proc)
+        try:
+            proc.wait(timeout=DRAIN_TIMEOUT_SECONDS)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     except OSError:
         pass
-    try:
-        out_bytes, err_bytes = proc.communicate(timeout=5.0)
-        return out_bytes or b"", err_bytes or b""
-    except (OSError, subprocess.TimeoutExpired):
-        return b"", b""
+    finally:
+        _close_pipes(proc)
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=DRAIN_TIMEOUT_SECONDS)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    return out_bytes, err_bytes
 
 
 class ProcTracker:
@@ -209,17 +276,16 @@ class ProcTracker:
         with self._lock:
             return self._cutoff is not None and index > self._cutoff
 
+    def is_registered(self, index: int, proc: subprocess.Popen[bytes]) -> bool:
+        with self._lock:
+            return self._procs.get(index) is proc and proc.returncode is None
+
     def register(self, index: int, proc: subprocess.Popen[bytes]) -> bool:
         with self._lock:
             if self._cutoff is not None and index > self._cutoff:
-                aborted = True
-            else:
-                self._procs[index] = proc
-                aborted = False
-        if aborted:
-            _terminate_proc(proc)
-            return False
-        return True
+                return False
+            self._procs[index] = proc
+            return True
 
     def unregister(self, index: int) -> None:
         with self._lock:
@@ -230,9 +296,23 @@ class ProcTracker:
         with self._lock:
             if self._cutoff is None or cutoff < self._cutoff:
                 self._cutoff = cutoff
-            victims = [proc for idx, proc in self._procs.items() if idx > self._cutoff]
-        for proc in victims:
-            _terminate_proc(proc)
+            victims = [(idx, proc) for idx, proc in self._procs.items() if idx > self._cutoff]
+        if not victims:
+            return
+        if os.name == "nt":
+            for _idx, proc in victims:
+                _terminate_process_tree(proc)
+            return
+        for _idx, proc in victims:
+            _signal_posix_group(proc, signal.SIGTERM)
+        deadline = time.monotonic() + TERM_GRACE_SECONDS
+        while time.monotonic() < deadline:
+            if not any(self.is_registered(idx, proc) for idx, proc in victims):
+                return
+            time.sleep(0.02)
+        for idx, proc in victims:
+            if self.is_registered(idx, proc):
+                _signal_posix_group(proc, signal.SIGKILL)
 
 
 def execute_test_subprocess(
@@ -276,23 +356,32 @@ def execute_test_subprocess(
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_spawn_kwargs(),
         )
-        if tracker is not None and not tracker.register(step_index, proc):
-            _kill_and_reap(proc)
-            return StepOutcome(step, header)
+        registered = False
         try:
-            out_bytes, err_bytes = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            out_bytes, err_bytes = _kill_and_reap(proc)
-            return StepOutcome(
-                step,
-                header,
-                stdout=_decode_output(out_bytes),
-                stderr=_decode_output(err_bytes),
-                error=timeout_error(display, timeout),
-            )
-        finally:
             if tracker is not None:
+                if not tracker.register(step_index, proc):
+                    _kill_and_reap(proc)
+                    return StepOutcome(step, header)
+                registered = True
+            try:
+                out_bytes, err_bytes = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                out_bytes, err_bytes = _kill_and_reap(proc)
+                return StepOutcome(
+                    step,
+                    header,
+                    stdout=_decode_output(out_bytes),
+                    stderr=_decode_output(err_bytes),
+                    error=timeout_error(display, timeout),
+                )
+        finally:
+            if proc.returncode is None:
+                _kill_and_reap(proc)
+            else:
+                _close_pipes(proc)
+            if registered and tracker is not None:
                 tracker.unregister(step_index)
         stdout = _decode_output(out_bytes)
         stderr = _decode_output(err_bytes)

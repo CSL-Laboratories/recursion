@@ -365,6 +365,52 @@ class ComputerUseHardeningTests(unittest.TestCase):
         res2 = backend.observe("screenshot", {"format": "png"})
         self.assertNotEqual(res1["sha256"], res2["sha256"])
 
+    def test_concurrent_native_desktop_actions_serialize_through_completion(self) -> None:
+        import threading, time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+        from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge, build_computer_use_effect
+        from recursion_core.plugin_security import ApprovalGate
+
+        backend = HostDesktopBackend(width=1280, height=720)
+        gate = ApprovalGate(
+            draw=lambda *_: None, authenticate=lambda cred: "operator_ui" if cred == "ok" else None, clock=lambda: 1000,
+        )
+        bridge = ComputerUseBridge(backend=backend, gate=gate)
+        state, ctr_lock, barrier = {"active": 0, "max_active": 0, "runs": 0}, threading.Lock(), threading.Barrier(2)
+
+        def _fake_run(argv: list[str], *, max_bytes: int | None = None) -> bytes:
+            with ctr_lock:
+                state["active"] += 1
+                state["runs"] += 1
+                state["max_active"] = max(state["max_active"], state["active"])
+            try:
+                time.sleep(0.06)
+                return b""
+            finally:
+                with ctr_lock:
+                    state["active"] -= 1
+
+        def _make_req(action: str, raw: dict, note: str) -> dict:
+            eff = build_computer_use_effect(
+                action=action, arguments=bridge._driver.normalize(action, raw), run_id="run-ser", extra_payload={"n": note},
+            )
+            aid, dig = gate.request(eff)
+            gate.decide(aid, dig, "ok", True)
+            return {"action": action, "arguments": raw, "approval_id": aid, "effect": eff}
+
+        req1, req2 = _make_req("click", {"x": 50, "y": 60}, "c1"), _make_req("drag", {"x": 10, "y": 20, "to_x": 300, "to_y": 400}, "d2")
+        with (
+            mock.patch.object(backend, "check_available", return_value=None),
+            mock.patch.object(backend, "_resolve_binary", return_value="/usr/bin/xdotool"),
+            mock.patch.object(backend, "_run_pinned", side_effect=_fake_run),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            f1 = pool.submit(lambda: (barrier.wait(timeout=5.0), bridge.call(req1))[1])
+            f2 = pool.submit(lambda: (barrier.wait(timeout=5.0), bridge.call(req2))[1])
+            self.assertEqual(("ok", "ok"), (f1.result(timeout=5.0)["code"], f2.result(timeout=5.0)["code"]))
+        self.assertEqual((2, 1), (state["runs"], state["max_active"]))
+
 
 if __name__ == "__main__":
     unittest.main()

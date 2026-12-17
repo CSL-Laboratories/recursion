@@ -81,6 +81,7 @@ class HostDesktopBackend:
         self._height = min(max(1, int(height)), MAX_SCREEN_DIM)
         self._timeout_s = max(0.2, min(float(timeout_s), 30.0))
         self._trusted_bin_dirs = TRUSTED_POSIX_BIN_DIRS if trusted_bin_dirs is None else tuple(trusted_bin_dirs)
+        self._exec_lock = threading.Lock()
 
     def screen_bounds(self) -> tuple[int, int]:
         return self._width, self._height
@@ -273,9 +274,10 @@ class HostDesktopBackend:
     def execute(self, action: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from recursion_core.hostos.computer_use import ComputerUseError
 
-        self.check_available(action)
-        xdotool = self._resolve_binary("xdotool")
-        if xdotool is None:
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
-        self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
-        return {"executed": True, "action": action}
+        with self._exec_lock:
+            self.check_available(action)
+            xdotool = self._resolve_binary("xdotool")
+            if xdotool is None:
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
+            self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
+            return {"executed": True, "action": action}

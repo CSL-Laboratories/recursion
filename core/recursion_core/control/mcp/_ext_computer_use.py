@@ -112,7 +112,8 @@ class ComputerUseBridge:
         breaker: ConnectionBreaker | None = None, connection: str = COMPUTER_USE_CONNECTION,
         max_steps: int = 200, max_actions_per_minute: int = 60, clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._lock, self._budget_gate_lock, self._clock = threading.RLock(), threading.Lock(), clock
+        self._lock, self._budget_gate_lock, self._action_lock = threading.RLock(), threading.Lock(), threading.Lock()
+        self._clock = clock
         self._health = CoreHealth() if health is None else health
         self._gate, self._breaker, self._connection = gate, breaker, connection
         self._configured = backend is not None or gate is not None or bool(allow_observe)
@@ -315,7 +316,8 @@ class ComputerUseBridge:
         if preflight_denied is not None:
             return preflight_denied
         try:
-            result = driver.run_mutating_unlocked(action, normalized)
+            with self._action_lock:
+                result = driver.run_mutating_unlocked(action, normalized)
         except ComputerUseError as exc:
             return _map_driver_error(exc)
         return self._check_json_size({

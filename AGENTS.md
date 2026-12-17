@@ -41,6 +41,8 @@ Run from repo root (pass `-c core.longpaths=true` to Git on Windows):
 - **Deps & license:** Keep `dependencies = []` in `pyproject.toml` (`plugins` extra: optional `cryptography>=43`); Apache-2.0, zero call-home defaults.
 - **Hygiene:** Pure 7-bit ASCII, LF-only on edited/added files. Zero secrets, personal emails, local paths, AI trailers, or barred GitHub trigger stems in commits/PRs.
 - **Git & Linear:** Branch `csl-<N>-<slug>`, put `CSL-N` in PR title. Never commit to `master`, never force-push, never merge as an agent.
+- **Code-Over-Doc Precedence:** If live code, tests, or `CORE-PACKAGES.toml` conflict with prose documentation, treat live verified code/tests as ground truth for current state and report the doc drift rather than blindly copying stale prose.
+- **`INFEASIBLE_SPEC` Escape Hatch:** If a task's preconditions or external dependencies are impossible to satisfy cleanly without weakening assertions or shipping unwired dead code, halt and emit `INFEASIBLE_SPEC` with a minimal reproducer instead of hacking around tests.
 
 ## Code Review Rules
 

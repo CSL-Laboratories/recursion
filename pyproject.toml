@@ -86,7 +86,6 @@ wheel-exclude = [
     # Staged subsystems (tested in-repo; excluded from wheel until wired into live runtime)
     "recursion_core/approvals/soundgate.py",
     "recursion_core/cgroup_leaf",
-    "recursion_core/control/mcp/client",
     "recursion_core/control/operator_reads.py",
     "recursion_core/control/operator_reads_socket.py",
     "recursion_core/daemon/engine_user.py",
@@ -94,10 +93,6 @@ wheel-exclude = [
     "recursion_core/daemon_install/launchd.py",
     "recursion_core/events/turn_codec.py",
     "recursion_core/events/turnlog.py",
-    "recursion_core/gui/codemode.py",
-    "recursion_core/gui/codemode_bridge.py",
-    "recursion_core/gui/codemode_worker.py",
-    "recursion_core/plugin_host/polyglot_abi.py",
     "recursion_core/plugin_host/ring_lease.py",
     "recursion_core/plugin_security/capability_diff.py",
     "recursion_core/plugin_security/confirm.py",

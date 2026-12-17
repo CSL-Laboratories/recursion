@@ -1,0 +1,416 @@
+"""Control MCP harness extension tool table and live dispatcher.
+
+Composes the full Control MCP tool surface for live stdio and in-process sessions:
+
+* Four legacy run verbs (``recursion_run_list``, ``recursion_run_status``,
+  ``recursion_run_start``, ``recursion_run_stop``)
+* Four cross-family orchestration tools (``spawn_subagent``, ``await_subagent``,
+  ``list_thread_agents``, ``send_thread_message``)
+* Three core harness extension tools:
+  - ``recursion_codemode_run_cell`` -> ``ext.codemode.run``
+  - ``recursion_plugin_tool_call``  -> ``ext.plugin.call``
+  - ``recursion_mcp_client_call``   -> ``ext.mcp.call``
+* Dynamic per-granted-plugin MCP tool descriptors exported by admitted plugins.
+
+All schemas adhere strictly to ``control/mcp/tools.py``'s supported JSON Schema subset so
+``server.LegacySession`` validates every call before any side effect occurs.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import stat
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from recursion_core.control import mcp_tools
+from recursion_core.control.mcp import hooks as mcp_hooks
+from recursion_core.control.mcp import socket_check
+from recursion_core.control.mcp import tools as mcp_table
+from recursion_core.control.mcp._ext_plugins import (
+    CONTROL_ENVELOPE_KEYS,
+    PluginToolRegistry,
+    RegisteredPluginTool,
+    build_plugin_effect,
+    plugin_arguments_digest,
+)
+from recursion_core.control.mcp._ext_dispatch import (
+    AllowlistedMcpServer,
+    CodeModeExecutor,
+    ExtensionRuntime,
+    ExternalMcpBridge,
+)
+from recursion_core.control.mcp.tools import Tool, check_arguments
+from recursion_core.gui import codemode
+
+__all__ = [
+    "AllowlistedMcpServer",
+    "CodeModeExecutor",
+    "EXTENSIONS_ENV",
+    "EXTENSION_TOOLS",
+    "ExtensionRuntime",
+    "ExternalMcpBridge",
+    "PluginToolRegistry",
+    "RegisteredPluginTool",
+    "composed_extension_tool_table",
+    "dispatch",
+    "extension_descriptors",
+    "extension_tool_table",
+    "extensions_enabled",
+    "make_dispatcher",
+]
+
+EXTENSIONS_ENV = "RECURSION_MCP_EXTENSIONS"
+_TRUSTED_MARKERS = ("gui-device-token", "mcp-extensions.json")
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+_FALSY = frozenset({"0", "false", "no", "off"})
+
+_CODEMODE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "source": {"type": "string", "minLength": 1, "maxLength": codemode.MAX_SOURCE_CHARS},
+        "inputs": {"type": "object"},
+        "grants": {"type": "string", "maxLength": 4096},
+        "mode": {"type": "string", "minLength": 1, "maxLength": 16},
+        "max_steps": {"type": "integer", "minimum": 1, "maximum": 1_000_000},
+        "deadline_ms": {"type": "integer", "minimum": 10, "maximum": 30_000},
+        "max_payload_bytes": {
+            "type": "integer",
+            "minimum": codemode.PAYLOAD_MIN,
+            "maximum": codemode.PAYLOAD_CAP,
+        },
+        "publish_widget": {"type": "string", "minLength": 1, "maxLength": 8},
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "human": {"type": "string", "minLength": 1, "maxLength": 128},
+        "expected_reuse": {"type": "integer", "minimum": 1, "maximum": 1000},
+    },
+    "required": ["source"],
+    "additionalProperties": False,
+}
+
+_PLUGIN_CALL_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "plugin_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "tool_name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "arguments": {"type": "object"},
+        "requested_capabilities": {"type": "string", "maxLength": 4096},
+        "approval_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "effect": {"type": "object"},
+        "run_id": {"type": "string", "minLength": 1, "maxLength": 128},
+        "connection": {"type": "string", "minLength": 1, "maxLength": 128},
+    },
+    "required": ["plugin_id", "tool_name"],
+    "additionalProperties": False,
+}
+
+_MCP_CLIENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "server_id": {"type": "string", "minLength": 1, "maxLength": 64},
+        "action": {"type": "string", "minLength": 1, "maxLength": 16},
+        "tool_name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "arguments": {"type": "object"},
+        "deadline_ms": {"type": "integer", "minimum": 50, "maximum": 60_000},
+    },
+    "required": ["server_id"],
+    "additionalProperties": False,
+}
+
+_EXT_LOCAL_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
+EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "recursion_codemode_run_cell",
+        "method": "ext.codemode.run",
+        "title": "Run a Code-Mode cell",
+        "description": (
+            "Execute a linted, bounded Python Code-Mode cell in-process or in an isolated worker "
+            "with explicit capability grants and optional S1 widget publication."
+        ),
+        "inputSchema": _CODEMODE_SCHEMA,
+        "annotations": _EXT_LOCAL_ANNOTATIONS,
+    },
+    {
+        "name": "recursion_plugin_tool_call",
+        "method": "ext.plugin.call",
+        "title": "Call a granted plugin tool",
+        "description": (
+            "Invoke an admitted plugin-contributed tool guarded by polyglot ABI capabilities, "
+            "core health, connection breaker, and operator approval gates."
+        ),
+        "inputSchema": _PLUGIN_CALL_SCHEMA,
+        "annotations": _EXT_LOCAL_ANNOTATIONS,
+    },
+    {
+        "name": "recursion_mcp_client_call",
+        "method": "ext.mcp.call",
+        "title": "Call an allowlisted external MCP server",
+        "description": (
+            "List or invoke tools on an explicitly allowlisted external MCP server over a "
+            "validated safe transport."
+        ),
+        "inputSchema": _MCP_CLIENT_SCHEMA,
+        "annotations": mcp_tools.START,
+    },
+)
+
+_CORE_EXTENSION_NAMES = frozenset(entry["name"] for entry in EXTENSION_TOOLS)
+_LEGACY_NAMES = frozenset(entry["name"] for entry in mcp_tools.TOOLS)
+_CROSS_NAMES = frozenset(entry["name"] for entry in mcp_hooks.CROSS_FAMILY_TOOLS)
+
+
+def extension_descriptors() -> list[dict[str, Any]]:
+    """Return tools/list descriptors for the three core harness extension tools."""
+
+    out: list[dict[str, Any]] = []
+    for entry in EXTENSION_TOOLS:
+        annotations = {"title": entry["title"], **entry["annotations"]}
+        out.append(
+            {
+                "name": entry["name"],
+                "title": entry["title"],
+                "description": entry["description"],
+                "inputSchema": copy.deepcopy(entry["inputSchema"]),
+                "annotations": annotations,
+            }
+        )
+    return out
+
+
+def extension_tool_table() -> tuple[Tool, ...]:
+    """Build and schema-validate Tool entries for the three core harness extension tools."""
+
+    descriptors = {item["name"]: item for item in extension_descriptors()}
+    built: list[Tool] = []
+    for entry in EXTENSION_TOOLS:
+        descriptor = copy.deepcopy(descriptors[entry["name"]])
+        mcp_table._require_supported(descriptor["inputSchema"], entry["name"])
+        if descriptor["inputSchema"].get("type") != "object":
+            raise mcp_table.SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
+        built.append(Tool(entry["name"], entry["method"], descriptor))
+    return tuple(built)
+
+
+def _provider_for_api(api: Any) -> Any:
+    if api is None:
+        return None
+    direct = getattr(api, "_mcp_provider", None)
+    if direct is not None:
+        return direct
+    hooks = getattr(api, "_hooks", None)
+    if hooks is None:
+        return None
+    try:
+        return mcp_hooks.provider_of(hooks)
+    except KeyError:
+        return None
+
+
+def _tools_from_exported_dicts(items: Any) -> list[Tool]:
+    if not isinstance(items, Sequence) or isinstance(items, (str, bytes)):
+        return []
+    out: list[Tool] = []
+    for item in items:
+        if isinstance(item, Tool):
+            out.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            continue
+        desc = item.get("descriptor") if isinstance(item.get("descriptor"), Mapping) else item
+        name = desc.get("name") if isinstance(desc, Mapping) else None
+        schema = desc.get("inputSchema") if isinstance(desc, Mapping) else None
+        if type(name) is not str or not name or not isinstance(schema, Mapping):
+            continue
+        if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES:
+            continue
+        try:
+            cloned = copy.deepcopy(dict(desc))
+            mcp_table._require_supported(cloned["inputSchema"], name)
+            if cloned["inputSchema"].get("type") != "object":
+                continue
+            out.append(Tool(name, "ext.plugin.call", cloned))
+        except (mcp_table.SchemaUnsupported, TypeError, ValueError):
+            continue
+    return out
+
+
+def composed_extension_tool_table(
+    api: Any = None,
+    *,
+    runtime: ExtensionRuntime | None = None,
+    plugin_tools: Sequence[Tool | Mapping[str, Any]] | None = None,
+    query_api: bool = False,
+) -> tuple[Tool, ...]:
+    """Return the full live tool table: legacy + cross-family + extensions + granted plugin tools."""
+
+    base = list(mcp_hooks.composed_tool_table()) + list(extension_tool_table())
+    seen = {tool.name for tool in base}
+    dynamic: list[Tool] = []
+
+    if plugin_tools is not None:
+        dynamic.extend(_tools_from_exported_dicts(plugin_tools))
+    elif runtime is not None:
+        dynamic.extend(runtime.plugins.tool_descriptors())
+    else:
+        provider = _provider_for_api(api)
+        if provider is not None and getattr(provider, "runtime", None) is not None:
+            dynamic.extend(provider.runtime.plugins.tool_descriptors())
+        elif query_api and api is not None and callable(getattr(api, "call", None)):
+            try:
+                answer = api.call("ext.tools.list", {})
+            except Exception:  # noqa: BLE001 - dynamic discovery failure keeps base tools serving
+                answer = None
+            if isinstance(answer, Mapping) and answer.get("code") == "ok":
+                dynamic.extend(_tools_from_exported_dicts(answer.get("plugin_tools")))
+
+    for tool in dynamic:
+        if tool.name not in seen:
+            seen.add(tool.name)
+            base.append(tool)
+    return tuple(base)
+
+
+def _format_outcome(method: str, result: Any) -> dict[str, Any]:
+    body = result if isinstance(result, dict) else {"code": "control_api_unavailable", "delivered": "unknown"}
+    return {
+        "content": [{"type": "text", "text": json.dumps(body, sort_keys=True)}],
+        "structuredContent": body,
+        "isError": mcp_tools.is_error(method, body),
+    }
+
+
+def make_dispatcher(
+    api: Any = None,
+    *,
+    runtime: ExtensionRuntime | None = None,
+    orchestrator: Any = None,
+    tools: Sequence[Tool] | None = None,
+    forward_to_api: bool | None = None,
+) -> Callable[[Any, str, Mapping[str, Any] | None], dict[str, Any]]:
+    """Build a ``call_tool(api, name, arguments)`` dispatcher for the composed extension table."""
+
+    table = (
+        tuple(tools)
+        if tools is not None
+        else composed_extension_tool_table(api, runtime=runtime)
+    )
+    by_name = {tool.name: tool for tool in table}
+    use_api_only = bool(forward_to_api) if forward_to_api is not None else (
+        runtime is None and orchestrator is None
+    )
+
+    def _call(target_api: Any, name: str, arguments: Mapping[str, Any] | None) -> dict[str, Any]:
+        active_api = api if target_api is None else target_api
+        if type(name) is not str:
+            return _format_outcome("unknown", {"code": "method_unknown", "detail": str(name)})
+        if name in _LEGACY_NAMES:
+            return mcp_tools.call_tool(active_api, name, arguments)
+        tool = by_name.get(name)
+        if tool is None:
+            return _format_outcome("unknown", {"code": "method_unknown", "detail": name})
+
+        payload: Any = (
+            {} if arguments is None else dict(arguments) if isinstance(arguments, Mapping) else arguments
+        )
+        problem = check_arguments(tool.input_schema, payload)
+        if problem is not None:
+            return _format_outcome(tool.method, {"code": "request_invalid", "detail": problem})
+
+        if name in _CROSS_NAMES:
+            if not use_api_only and orchestrator is not None:
+                result = orchestrator.dispatch(tool.method, payload)
+            else:
+                result = active_api.call(tool.method, payload)
+            return _format_outcome(tool.method, result)
+
+        if name in _CORE_EXTENSION_NAMES:
+            if not use_api_only and runtime is not None:
+                result = runtime.dispatch(tool.method, payload)
+            else:
+                result = active_api.call(tool.method, payload)
+            return _format_outcome(tool.method, result)
+
+        # Dynamic granted-plugin tool descriptor: extract optional control envelope fields.
+        tool_args = dict(payload) if isinstance(payload, Mapping) else {}
+        wrapped: dict[str, Any] = {"mcp_name": name}
+        for key in CONTROL_ENVELOPE_KEYS:
+            if key in tool_args:
+                wrapped[key] = tool_args.pop(key)
+        wrapped["arguments"] = tool_args
+        if not use_api_only and runtime is not None:
+            result = runtime.dispatch("ext.plugin.call", wrapped)
+        else:
+            result = active_api.call("ext.plugin.call", wrapped)
+        return _format_outcome("ext.plugin.call", result)
+
+    return _call
+
+
+def dispatch(
+    api: Any,
+    name: str,
+    arguments: Mapping[str, Any] | None = None,
+    *,
+    runtime: ExtensionRuntime | None = None,
+    orchestrator: Any = None,
+    tools: Sequence[Tool] | None = None,
+    forward_to_api: bool | None = None,
+) -> dict[str, Any]:
+    """One-shot extension tool dispatch helper."""
+
+    fn = make_dispatcher(
+        api,
+        runtime=runtime,
+        orchestrator=orchestrator,
+        tools=tools,
+        forward_to_api=forward_to_api,
+    )
+    return fn(api, name, arguments)
+
+
+def _has_trusted_marker(directory: str) -> bool:
+    if not hasattr(os, "geteuid"):
+        return False
+    uid = os.geteuid()
+    for name in _TRUSTED_MARKERS:
+        candidate = os.path.join(directory, name)
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077) == 0:
+            return True
+    return False
+
+
+def extensions_enabled(api: Any, environ: Mapping[str, str] | None = None) -> bool:
+    """Decide whether ``control.mcp.__main__`` serves the full composed extension tool surface.
+
+    Precedence:
+    1. Explicit ``RECURSION_MCP_EXTENSIONS`` environment override (``1/true/yes/on`` vs ``0/false/no/off``).
+    2. For a ``CheckedSocketAPI`` against a Unix daemon socket: enabled automatically when the
+       socket directory holds an owner-only regular non-symlink marker published by a composed
+       daemon (``gui-device-token`` or ``mcp-extensions.json``), and stays at the four legacy
+       run tools against bare legacy ``ControlAPI`` listeners with zero extra startup RPCs.
+    3. For in-process APIs: enabled by default with zero unsolicited startup RPCs.
+    """
+
+    env = os.environ if environ is None else environ
+    override = env.get(EXTENSIONS_ENV)
+    if type(override) is str and override.strip():
+        lower = override.strip().lower()
+        if lower in _TRUTHY:
+            return True
+        if lower in _FALSY:
+            return False
+    if isinstance(api, socket_check.CheckedSocketAPI):
+        return _has_trusted_marker(os.path.dirname(api.path))
+    return True

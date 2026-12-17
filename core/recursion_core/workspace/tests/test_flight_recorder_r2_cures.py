@@ -116,14 +116,11 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             real_save = persist.save_dwpd_ledger
             calls: list[dict] = []
 
-            def crash_on_post_commit(path, day, written, *, pending_bytes=0, last_observed_physical_bytes=0):
-                calls.append({"written": written, "pending": pending_bytes, "phys": last_observed_physical_bytes})
+            def crash_on_post_commit(path, day, written, *, pending_bytes=0, **kwargs):
+                calls.append({"written": written, "pending": pending_bytes, **kwargs})
                 if pending_bytes == 0:
                     raise RuntimeError("simulated_crash_after_sqlite_commit")
-                return real_save(
-                    path, day, written,
-                    pending_bytes=pending_bytes, last_observed_physical_bytes=last_observed_physical_bytes,
-                )
+                return real_save(path, day, written, pending_bytes=pending_bytes, **kwargs)
 
             rec_crash = CausalFlightRecorder(
                 turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
@@ -285,6 +282,92 @@ class FlightRecorderRound2CureTests(unittest.TestCase):
             self.assertEqual(rep2.replay_drift, 0.0)
             with self.assertRaises(TurnLogRefusal):
                 load_bundle_from_turnlog(db_path, "unrelated-run-001", inline_threshold=4096)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r3_1_shutdown_checkpoint_crash_recovers_db_growth_via_per_file_and_pending(self) -> None:
+        now = [1_760_000_000.0]
+        mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
+        with tempfile.TemporaryDirectory(prefix="r3-ckpt-crash-") as tmp:
+            rec = CausalFlightRecorder(turnlog_dir=tmp, clock=lambda: now[0])
+            for idx in range(4):
+                sx = rec.start_session(f"r3-ckpt-{idx}", mount, mount.fork(mount.main))
+                sx.record_tool_output("dump", ("CKPT_" + str(idx) + "_" + "b" * 80 + "\n") * 80)
+                _b, rc = sx.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+            db_path = Path(rec.turnlog.path)
+            before_sizes = persist.physical_turnlog_sizes(db_path)
+            spent_before = rec.stats().ssd_bytes_written_today
+            self.assertGreater(before_sizes["wal"], 0)
+
+            real_save = persist.save_dwpd_ledger
+
+            def crash_after_checkpoint(path, day, written, *, pending_bytes=0, **kwargs):
+                if pending_bytes == 0:
+                    raise RuntimeError("simulated_crash_after_wal_checkpoint")
+                return real_save(path, day, written, pending_bytes=pending_bytes, **kwargs)
+
+            with mock.patch.object(persist, "save_dwpd_ledger", side_effect=crash_after_checkpoint):
+                with self.assertRaises(RuntimeError):
+                    rec.shutdown()
+            after_sizes = persist.physical_turnlog_sizes(db_path)
+            db_growth = after_sizes["db"] - before_sizes["db"]
+            self.assertGreater(db_growth, 0)
+            self.assertEqual(after_sizes["wal"], 0)
+            # Aggregate file size shrank on WAL/SHM removal even though DB grew.
+            self.assertLess(sum(after_sizes.values()), sum(before_sizes.values()))
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            # Part A: Restart recovers full spend via write-ahead pending_bytes + per-file tracking.
+            with CausalFlightRecorder(turnlog_dir=tmp, clock=lambda: now[0]) as rec_restarted:
+                recovered = rec_restarted.stats().ssd_bytes_written_today
+                self.assertGreaterEqual(recovered, spent_before + before_sizes["wal"])
+                self.assertGreaterEqual(recovered, spent_before + db_growth)
+                doc = json.loads(persist.dwpd_sidecar_path(db_path).read_text(encoding="ascii"))
+                self.assertEqual(doc["pending_bytes"], 0)
+                self.assertEqual(doc["last_observed_files"], after_sizes)
+
+            # Part B: Even if pending_bytes == 0, per-file last_observed_files catches DB growth when WAL shrinks.
+            day_ord = int(now[0] // 86400)
+            persist.save_dwpd_ledger(
+                db_path, day_ord, spent_before,
+                pending_bytes=0, last_observed_files=before_sizes,
+            )
+            per_file_recovered = persist.load_dwpd_ledger(db_path, day_ord)
+            self.assertEqual(per_file_recovered, spent_before + db_growth)
+
+    def test_r3_2_shutdown_checkpoint_never_exceeds_max_ssd_bytes_per_day(self) -> None:
+        now = [1_760_000_000.0]
+        mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
+        daily_cap = 160 * 1024
+        with tempfile.TemporaryDirectory(prefix="r3-cap-") as tmp:
+            rec = CausalFlightRecorder(
+                turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
+            )
+            promoted_count = 0
+            deferred_count = 0
+            for idx in range(20):
+                sx = rec.start_session(f"cap-run-{idx}", mount, mount.fork(mount.main))
+                sx.record_tool_output("probe", f"step-{idx}-" + ("z" * 1800))
+                _b, rc = sx.finish(failed=True, hard_task=True)
+                if rc.promoted:
+                    promoted_count += 1
+                else:
+                    self.assertEqual(rc.reason, "ssd_budget_exhausted")
+                    deferred_count += 1
+                self.assertLessEqual(rec.stats().ssd_bytes_written_today, daily_cap)
+            self.assertGreater(promoted_count, 0)
+            self.assertGreater(deferred_count, 0)
+            # WAL checkpoint on shutdown MUST remain strictly within max_ssd_bytes_per_day.
+            rec.shutdown()
+            after_shutdown_spent = rec.stats().ssd_bytes_written_today
+            self.assertLessEqual(after_shutdown_spent, daily_cap)
+            self.assertEqual(turnlog.open_handles(), 0)
+            # Restart retains exact post-shutdown spend <= daily_cap.
+            with CausalFlightRecorder(
+                turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
+            ) as rec2:
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, after_shutdown_spent)
+                self.assertLessEqual(rec2.stats().ssd_bytes_written_today, daily_cap)
             self.assertEqual(turnlog.open_handles(), 0)
 
 

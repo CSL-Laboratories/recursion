@@ -481,11 +481,13 @@ class CausalFlightRecorder:
             self._trivial_dropped_count += int(not oldest.promoted)
         return evicted
 
-    def _preflight_ssd_bytes_locked(self, logical_est: int) -> int:
+    def _preflight_ssd_bytes_locked(self, logical_est: int, turn_count: int = 0) -> tuple[int, int]:
         if self._turnlog_target_path is None:
-            return logical_est
-        overhead = 16384 if self._turnlog is not None else (49152 if self._turnlog_target_path.exists() else 81920)
-        return logical_est + (logical_est // 8) + overhead
+            return logical_est, 0
+        cur_wal = persist.physical_turnlog_sizes(self._turnlog_target_path)["wal"]
+        wal_write = logical_est + (logical_est // 8) + max(16384, 2048 * turn_count)
+        open_overhead = 0 if self._turnlog is not None else (32768 if self._turnlog_target_path.exists() else 65536)
+        return wal_write + open_overhead, cur_wal + wal_write
 
     def _persist_to_turnlog_locked(self, turns: list[dict], logical_est: int, reserved: int) -> tuple[tuple[int, ...], int]:
         target = self._turnlog_target_path
@@ -493,11 +495,10 @@ class CausalFlightRecorder:
             self._ssd_bytes_written_today += logical_est
             return (), logical_est
         before_sizes = persist.physical_turnlog_sizes(target)
-        before_phys = sum(before_sizes.values())
         # Write-ahead atomic reservation BEFORE SQLite commit so a mid-commit crash never leaks allowance.
         persist.save_dwpd_ledger(
             target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-            pending_bytes=reserved, last_observed_physical_bytes=before_phys,
+            pending_bytes=reserved, last_observed_files=before_sizes,
         )
         try:
             log_handle = self._ensure_turnlog_locked()
@@ -508,7 +509,7 @@ class CausalFlightRecorder:
             self._ssd_bytes_written_today += err_delta
             persist.save_dwpd_ledger(
                 target, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                pending_bytes=0, last_observed_physical_bytes=sum(after_err.values()),
+                pending_bytes=0, last_observed_files=after_err,
             )
             raise
         after_sizes = persist.physical_turnlog_sizes(log_handle.path)
@@ -516,7 +517,7 @@ class CausalFlightRecorder:
         self._ssd_bytes_written_today += charged
         persist.save_dwpd_ledger(
             log_handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-            pending_bytes=0, last_observed_physical_bytes=sum(after_sizes.values()),
+            pending_bytes=0, last_observed_files=after_sizes,
         )
         return turn_seqs, charged
 
@@ -535,12 +536,12 @@ class CausalFlightRecorder:
             if want_promote:
                 turns = persist.build_tbw1_turns(bundle)
                 logical_est, new_blobs = persist.estimate_tbw1_bytes(turns, self._inline_threshold, self._persisted_blobs)
-                reserved = self._preflight_ssd_bytes_locked(logical_est)
-                if self._ssd_bytes_written_today + reserved > self._max_ssd_bytes_per_day:
+                write_res, ckpt_res = self._preflight_ssd_bytes_locked(logical_est, len(turns))
+                if self._ssd_bytes_written_today + write_res + ckpt_res > self._max_ssd_bytes_per_day:
                     self._ssd_budget_deferred_count += 1
                     reason = "ssd_budget_exhausted"
                 else:
-                    turn_seqs, charged = self._persist_to_turnlog_locked(turns, logical_est, reserved)
+                    turn_seqs, charged = self._persist_to_turnlog_locked(turns, logical_est, write_res)
                     self._persisted_blobs.update(new_blobs)
                     ssd_written, promoted = charged, True
                     self._promoted_count += 1
@@ -593,13 +594,22 @@ class CausalFlightRecorder:
             )
 
     def shutdown(self) -> None:
-        """Flush, checkpoint WAL with physical byte accounting, and release any TurnLog handle."""
+        """Write-ahead reserve WAL checkpoint bytes, flush and release TurnLog, and persist exact checkpoint delta."""
         with self._lock:
             self._stopped = True
             self._active_ram_bytes.clear()
+            self._roll_day_locked()
             handle, self._turnlog = self._turnlog, None
+            day_ord = self._ssd_day_ordinal
+            spent_now = self._ssd_bytes_written_today
         if handle is not None:
             before_sizes = persist.physical_turnlog_sizes(handle.path)
+            wal_reserve = before_sizes["wal"]
+            if wal_reserve > 0:
+                persist.save_dwpd_ledger(
+                    handle.path, day_ord, spent_now,
+                    pending_bytes=wal_reserve, last_observed_files=before_sizes,
+                )
             handle.close()
             after_sizes = persist.physical_turnlog_sizes(handle.path)
             checkpoint_delta = persist.physical_write_delta(before_sizes, after_sizes)
@@ -608,7 +618,7 @@ class CausalFlightRecorder:
                 self._ssd_bytes_written_today += checkpoint_delta
                 persist.save_dwpd_ledger(
                     handle.path, self._ssd_day_ordinal, self._ssd_bytes_written_today,
-                    pending_bytes=0, last_observed_physical_bytes=sum(after_sizes.values()),
+                    pending_bytes=0, last_observed_files=after_sizes,
                 )
 
 

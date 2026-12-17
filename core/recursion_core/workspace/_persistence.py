@@ -118,19 +118,27 @@ def save_dwpd_ledger(
     bytes_written: int,
     *,
     pending_bytes: int = 0,
-    last_observed_physical_bytes: int = 0,
+    last_observed_physical_bytes: int | None = None,
+    last_observed_files: dict[str, int] | None = None,
 ) -> int:
-    """Atomically persist daily SSD spend and write-ahead reservation to ``<turnlog_path>.dwpd.json``."""
+    """Atomically persist daily SSD spend, write-ahead reserve, and per-file sizes to ``<turnlog_path>.dwpd.json``."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     sidecar.parent.mkdir(parents=True, exist_ok=True)
-    payload = canonical_json({
+    doc: dict = {
         "schema": DWPD_LEDGER_SCHEMA,
         "date_utc": utc_date_for_day(day_ordinal),
         "day_ordinal": int(day_ordinal),
         "bytes_written": max(0, int(bytes_written)),
         "pending_bytes": max(0, int(pending_bytes)),
-        "last_observed_physical_bytes": max(0, int(last_observed_physical_bytes)),
-    }).encode("ascii") + b"\n"
+    }
+    if last_observed_files is not None:
+        files_map = {k: max(0, int(last_observed_files.get(k, 0))) for k in ("db", "wal", "shm")}
+        doc["last_observed_files"] = files_map
+        obs_total = sum(files_map.values()) if last_observed_physical_bytes is None else max(0, int(last_observed_physical_bytes))
+    else:
+        obs_total = max(0, int(last_observed_physical_bytes or 0))
+    doc["last_observed_physical_bytes"] = obs_total
+    payload = canonical_json(doc).encode("ascii") + b"\n"
     tmp_name = sidecar.parent / f".{sidecar.name}.{secrets.token_hex(6)}.tmp"
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
              | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -153,7 +161,7 @@ def save_dwpd_ledger(
 
 
 def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
-    """Load daily SSD bytes for ``day_ordinal``, folding crash-left ``pending_bytes`` or physical growth."""
+    """Load daily SSD bytes for ``day_ordinal``, folding crash-left ``pending_bytes`` or per-file growth."""
     sidecar = dwpd_sidecar_path(turnlog_path)
     if not sidecar.is_file():
         return 0
@@ -167,18 +175,27 @@ def load_dwpd_ledger(turnlog_path: str | Path, day_ordinal: int) -> int:
         raise ValueError("dwpd ledger schema invalid")
     pending = data.get("pending_bytes", 0)
     last_phys = data.get("last_observed_physical_bytes", 0)
+    last_files = data.get("last_observed_files")
     if type(pending) is not int or pending < 0 or type(last_phys) is not int or last_phys < 0:
         raise ValueError("dwpd ledger recovery fields invalid")
+    if last_files is not None:
+        if (not isinstance(last_files, dict)
+                or any(type(last_files.get(k, 0)) is not int or last_files.get(k, 0) < 0 for k in ("db", "wal", "shm"))):
+            raise ValueError("dwpd ledger file map invalid")
     if data["day_ordinal"] != int(day_ordinal):
         return 0
-    cur_phys = physical_turnlog_bytes(turnlog_path)
-    phys_excess = max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0
+    cur_files = physical_turnlog_sizes(turnlog_path)
+    cur_phys = sum(cur_files.values())
+    if last_files is not None:
+        phys_excess = physical_write_delta(last_files, cur_files)
+    else:
+        phys_excess = max(0, cur_phys - last_phys) if (last_phys > 0 or pending > 0) else 0
     unrecorded = max(pending, phys_excess)
     total = int(data["bytes_written"]) + unrecorded
     if unrecorded > 0:
         save_dwpd_ledger(
             turnlog_path, day_ordinal, total,
-            pending_bytes=0, last_observed_physical_bytes=cur_phys,
+            pending_bytes=0, last_observed_physical_bytes=cur_phys, last_observed_files=cur_files,
         )
     return total
 

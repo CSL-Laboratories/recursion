@@ -328,12 +328,13 @@ def _str_is_secret_marker(val: str, *, include_states: bool = False) -> bool:
 
 
 _META_MAX_DEPTH = 8
+_META_MAX_ITEMS = 64
 
 
 def _meta_list_is_secret(items: list[Any] | tuple[Any, ...], depth: int) -> bool:
-    if depth > _META_MAX_DEPTH:
+    if depth > _META_MAX_DEPTH or len(items) > _META_MAX_ITEMS:
         return True
-    for item in items[:64]:
+    for item in items:
         if type(item) is str and _str_is_secret_marker(item, include_states=True):
             return True
         if isinstance(item, Mapping) and _meta_mapping_is_secret(item, depth + 1):
@@ -344,7 +345,7 @@ def _meta_list_is_secret(items: list[Any] | tuple[Any, ...], depth: int) -> bool
 
 
 def _meta_mapping_is_secret(meta: Mapping[str, Any], depth: int = 0) -> bool:
-    if depth > _META_MAX_DEPTH:
+    if depth > _META_MAX_DEPTH or len(meta) > _META_MAX_ITEMS:
         return True
     pair_key = next((meta[k] for k in ("name", "key", "attr", "attribute") if type(meta.get(k)) is str), None)
     if pair_key is not None and ("value" in meta or "val" in meta):

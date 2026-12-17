@@ -225,6 +225,18 @@ class ComputerUseHardeningTests(unittest.TestCase):
         self.assertEqual("[REDACTED]", r_deep["value"])
         self.assertNotIn("deep-secret", json.dumps(r_deep))
 
+        # Oversized metadata lists and mappings (> 64 entries) fail closed so trailing secret markers never leak.
+        for label, node, leaked in (
+            ("states_65", {"role": "text", "states": ["focused"] * 64 + ["protected"], "value": "should-not-leak"}, "should-not-leak"),
+            ("attrs_list_65", {"role": "text", "attributes": [{"name": "k", "value": "v"}] * 64 + [{"name": "type", "value": "password"}], "value": "pw-at-64"}, "pw-at-64"),
+            ("attrs_map_65", {"role": "text", "attributes": {f"k{i}": "v" for i in range(65)}, "value": "wide-map-secret"}, "wide-map-secret"),
+        ):
+            with self.subTest(case=label):
+                out = redact_accessibility_tree(node)
+                self.assertTrue(out["redacted"])
+                self.assertEqual("[REDACTED]", out["value"])
+                self.assertNotIn(leaked, json.dumps(out))
+
         # Non-secret parent window with a secret child must NOT redact a normal sibling.
         win = {
             "id": "root", "role": "window",

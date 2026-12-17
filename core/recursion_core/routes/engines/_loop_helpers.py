@@ -195,7 +195,12 @@ def run_tool_cancellable(
     worker = threading.Thread(target=_worker, name=f"recursion-tool-{name[:24]}", daemon=True)
     if on_worker is not None:
         on_worker(worker)
-    worker.start()
+    try:
+        worker.start()
+    except BaseException:
+        if on_worker_done is not None:
+            on_worker_done(worker)
+        raise
 
     while True:
         if cancel_event is not None and cancel_event.is_set():

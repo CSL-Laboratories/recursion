@@ -17,7 +17,9 @@ from unittest import mock
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.registry import EMPTY, POPULATED, InMemoryRunRegistry
+import recursion_core.daemon as daemon_mod
 from recursion_core.daemon import (
+    Daemon,
     Run,
     TERMINAL,
     _fleet_compose,
@@ -27,7 +29,7 @@ from recursion_core.daemon import (
 )
 from recursion_core.routes import ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
-from recursion_core.routes.engines import local_uds, recursion_loop as rl
+from recursion_core.routes.engines import _loop_helpers, local_uds, recursion_loop as rl
 from recursion_core.routes.tests.test_recursion_loop_live import (
     _MockStreamingServer,
     _chunked_bytes,
@@ -392,6 +394,168 @@ class R3FinalCureTests(unittest.TestCase):
         adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "", {})
         res = adapter.run(_route_req(srv.endpoint, kind="subscription", conn_id="s"), time.monotonic() + 5.0)
         self.assertEqual((res["code"], res["detail"]), (c.PROTOCOL_ERROR, "invalid_utf8_json"), res)
+
+    def test_r4_cure01_real_daemon_sweep_reconciles_live_stopping_and_drained_in_process_runs(self) -> None:
+        def handler(conn, _req, idx, _stop) -> None:
+            if idx == 0:
+                frames = [
+                    _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
+                        {"index": 0, "id": "tc-sw", "function": {"name": "hold", "arguments": "{}"}},
+                    ]}, "finish_reason": "tool_calls"}]}),
+                    b"data: [DONE]\n\n",
+                ]
+                conn.sendall(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n" + _chunked_bytes(frames)
+                )
+                return
+            _send_sse_ok(conn, ["SHOULD-NOT-RUN"])
+
+        srv = _MockStreamingServer(handler)
+        self.addCleanup(srv.close)
+
+        tmp = Path(tempfile.mkdtemp(prefix="gv5-r4-sweep-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        if sys.platform.startswith("linux"):
+            reg = daemon_mod.Registry(tmp)
+            self.addCleanup(reg.close)
+        else:
+            reg = _InMemoryDaemonRegistry()
+
+        class _StrictNoSystemdManager:
+            cgroup_root = None
+
+            def stop(self, unit: str) -> None:
+                raise AssertionError(f"systemd stop must not run for in-process unit {unit}")
+
+            def observe(self, unit: str) -> str:
+                raise AssertionError(f"systemd observe must not run for in-process unit {unit}")
+
+            def processes_gone(self, unit: str) -> bool:
+                raise AssertionError(f"systemd processes_gone must not run for in-process unit {unit}")
+
+            def owned_units(self) -> set[str]:
+                return set()
+
+        if sys.platform.startswith("linux"):
+            real_daemon = Daemon(reg, _StrictNoSystemdManager(), boot_id=lambda: "boot-r4")
+        else:
+            with mock.patch.object(daemon_mod, "require_posix", lambda: None):
+                real_daemon = Daemon(reg, _StrictNoSystemdManager(), boot_id=lambda: "boot-r4")
+
+        entered = threading.Event()
+        release_hung = threading.Event()
+        self.addCleanup(release_hung.set)
+
+        def hold_tool(_name: str, _args: dict) -> dict:
+            entered.set()
+            release_hung.wait(5.0)
+            return {"late": True}
+
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", daemon=real_daemon, state_dir=tmp)
+        ad = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "", {}, tool_executor=hold_tool)
+        out: dict = {}
+        t = threading.Thread(
+            target=lambda: out.setdefault("res", ad.run(
+                _route_req(srv.endpoint, rid="run-r4-sweep", kind="subscription", conn_id="s"),
+                time.monotonic() + 10.0,
+            )),
+            daemon=True,
+        )
+        t.start()
+        self.assertTrue(entered.wait(2.0))
+
+        # (a) Live active run stays 'running' across real Daemon.sweep(), never 'unknown'.
+        real_daemon.sweep()
+        self.assertEqual(real_daemon.registry.get("run-r4-sweep").state, "running")
+
+        # (b) Stopped run with live uncooperative worker stays non-terminated ('stopping'),
+        #     consistent with UnitKillTree.confirm() == POPULATED.
+        with mock.patch.object(daemon_launcher, "require_launcher_platform", lambda: None):
+            kt = daemon_launcher.UnitKillTree(real_daemon)
+        cgroup = "/in-process/recursion-run-run-r4-sweep.service"
+        kt.request_stop(cgroup)
+        self.assertEqual(kt.confirm(cgroup, 0.08), POPULATED)
+        t.join(2.0)
+        self.assertEqual((out["res"]["code"], out["res"]["detail"]), (c.ENGINE_EXITED, "cancelled"))
+        real_daemon.sweep()
+        row_stopping = real_daemon.registry.get("run-r4-sweep")
+        self.assertEqual(row_stopping.state, "stopping")
+        self.assertNotIn(row_stopping.state, TERMINAL)
+        self.assertEqual(kt.confirm(cgroup, 0.05), POPULATED)
+
+        # (c) Once the worker exits, real Daemon.sweep() transitions cleanly to 'terminated'.
+        release_hung.set()
+        end_by = time.monotonic() + 2.0
+        while "run-r4-sweep" in ln.active_run_ids() and time.monotonic() < end_by:
+            time.sleep(0.01)
+        real_daemon.sweep()
+        row_done = real_daemon.registry.get("run-r4-sweep")
+        self.assertEqual(row_done.state, "terminated")
+        self.assertTrue(row_done.stop_requested)
+        self.assertEqual(kt.confirm(cgroup, 0.1), EMPTY)
+
+    def test_r4_cure02_failed_thread_start_rolls_back_worker_registration(self) -> None:
+        # (a) Direct run_tool_cancellable rollback on Thread.start failure.
+        handle = _fleet_launcher.InProcessHandle("run-r4-th1", "recursion_loop")
+        with mock.patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaises(RuntimeError):
+                _loop_helpers.run_tool_cancellable(
+                    lambda _n, _a: {"ok": True}, "echo", {},
+                    cancel_event=handle.cancel_event,
+                    deadline_at=time.monotonic() + 5.0,
+                    clock=time.monotonic,
+                    on_worker=handle.track_worker,
+                    on_worker_done=handle.worker_done,
+                )
+        self.assertFalse(handle.has_live_workers)
+        self.assertTrue(handle.stop(timeout_s=0.1))
+
+        # (b) End-to-end RecursionLoopAdapter rollback: active_run_ids drains cleanly with zero phantom worker.
+        def tool_req_handler(conn, _req, _idx, _stop) -> None:
+            frames = [
+                _sse_frame({"choices": [{"index": 0, "delta": {"tool_calls": [
+                    {"index": 0, "id": "tc-fail", "function": {"name": "echo", "arguments": "{}"}},
+                ]}, "finish_reason": "tool_calls"}]}),
+                b"data: [DONE]\n\n",
+            ]
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n\r\n" + _chunked_bytes(frames)
+            )
+
+        srv = _MockStreamingServer(tool_req_handler)
+        self.addCleanup(srv.close)
+        captured: list[object] = []
+
+        class _CapturingLauncher(_fleet_launcher.InProcessLoopLauncher):
+            def __call__(self, *args, **kwargs):
+                h = super().__call__(*args, **kwargs)
+                captured.append(h)
+                return h
+
+        ln = _CapturingLauncher()
+        ad = rl.RecursionLoopAdapter(
+            ln, time.monotonic, lambda _c, _e: "", {},
+            tool_executor=lambda _n, _a: {"ok": True},
+        )
+        real_start = threading.Thread.start
+
+        def fail_tool_thread(thread_self) -> None:
+            if thread_self.name.startswith("recursion-tool-"):
+                raise RuntimeError("can't start new thread")
+            real_start(thread_self)
+
+        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=fail_tool_thread):
+            with self.assertRaises(RuntimeError):
+                ad.run(_route_req(srv.endpoint, rid="run-r4-th2", kind="subscription", conn_id="s"),
+                       time.monotonic() + 5.0)
+        self.assertEqual(len(captured), 1)
+        h2 = captured[0]
+        self.assertFalse(h2.has_live_workers)
+        self.assertTrue(h2.closed)
+        self.assertTrue(h2.stop(timeout_s=0.1))
+        self.assertEqual(ln.active_run_ids(), ())
 
 
 if __name__ == "__main__":

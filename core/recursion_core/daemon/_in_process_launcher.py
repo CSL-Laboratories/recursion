@@ -176,6 +176,61 @@ def in_process_request_stop(daemon, cgroup):
     return True
 
 
+def _find_active_launcher_handle(daemon, run_id):
+    for launcher in _launchers_for_daemon(daemon):
+        handle = launcher.get_active_handle(run_id)
+        if handle is not None:
+            return launcher, handle
+    return None, None
+
+
+def _is_in_process_run(daemon, run, cgroup, handle):
+    if handle is not None or in_process_run_id(cgroup) == run.run_id:
+        return True
+    if isinstance(run.detail, str) and run.detail.startswith('in_process'):
+        return True
+    reg = getattr(daemon, 'registry', None)
+    ctrl_id = getattr(reg, 'control_identity', None)
+    if callable(ctrl_id):
+        try:
+            _recorded, group = ctrl_id(run.run_id)
+            if in_process_run_id(group) == run.run_id:
+                return True
+        except Exception:  # noqa: BLE001 - unreadable control record falls back to normal reconcile
+            pass
+    return False
+
+
+def in_process_reconcile(daemon, run, *, cgroup=None):
+    """Reconcile an in-process run during ``Daemon.sweep`` / ``Daemon.reconcile`` without calling systemd."""
+    launcher, handle = _find_active_launcher_handle(daemon, run.run_id)
+    if not _is_in_process_run(daemon, run, cgroup, handle):
+        return False
+    if handle is not None:
+        if run.stop_requested and not handle.stopped:
+            handle.fence('stop')
+        if handle.is_running:
+            if run.stop_requested:
+                state = 'stopping'
+                detail = 'in_process_worker_alive' if handle.has_live_workers else 'in_process_stopping'
+            else:
+                state, detail = 'running', 'in_process'
+        else:
+            if launcher is not None:
+                launcher._reap_if_drained(run.run_id, handle)
+            state = 'terminated'
+            detail = 'in_process_stopped' if (run.stop_requested or handle.stopped) else 'in_process_ended'
+    else:
+        state = 'terminated'
+        detail = 'in_process_stopped' if run.stop_requested else 'in_process_ended'
+    if (state, detail[:500]) != (run.state, run.detail):
+        daemon.registry.state(run.run_id, state, detail)
+    stop_resend = getattr(daemon, '_stop_resend', None)
+    if isinstance(stop_resend, dict):
+        stop_resend.pop(run.run_id, None)
+    return True
+
+
 def in_process_confirm(daemon, cgroup, timeout_s):
     """Handle ``UnitKillTree.confirm`` for an in-process cgroup; return registry status or None."""
     run_id = in_process_run_id(cgroup)
@@ -258,7 +313,10 @@ class InProcessHandle:
     @property
     def is_running(self):
         with self._lock:
-            loop_live = self._loop_entered and not self._finished.is_set()
+            if self._loop_entered:
+                loop_live = not self._finished.is_set()
+            else:
+                loop_live = not (self._closed or self._release_requested or self._cancel.is_set())
             return loop_live or self._has_live_workers_locked()
 
     def output_limit(self):

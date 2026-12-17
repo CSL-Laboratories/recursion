@@ -48,7 +48,7 @@ except ImportError:  # Windows, as above
 import threading
 import time
 
-from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env
+from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env, profile_for
 from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
 from recursion_core.control.registry import EMPTY, POPULATED, REMOVED, TIMEOUT, UNKNOWN
@@ -796,7 +796,7 @@ class ProductionLauncher:
     def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
                  max_output_bytes=MAX_OUTPUT_BYTES):
         require_launcher_platform()
-        if engine not in ENGINE_PROFILES:
+        if profile_for(engine) is None:
             raise ValueError(engine)
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir)
@@ -814,7 +814,9 @@ class ProductionLauncher:
         A credential-like name the adapter selected and the policy would drop refuses the launch:
         the child would otherwise run on a different sign-in than the route names.
         """
-        profile = ENGINE_PROFILES[self.engine]
+        profile = profile_for(self.engine)
+        if profile is None:
+            raise ValueError(self.engine)
         parent = {str(k): v for k, v in dict(env).items()}
         key = parent.pop(profile.key_name, None) if profile.key_name else None
         switches = tuple(name for name in profile.provider_switches if name in parent)
@@ -845,9 +847,7 @@ class ProductionLauncher:
                 'StandardError=append:%s' % (run_dir / 'stderr.log'))
 
     # -- launch --------------------------------------------------------------------------------
-    def __call__(self, argv, *, env, shell=False, **options):
-        if shell is not False or options:
-            raise refused('launch_option_denied')
+    def _prepare_run_context(self, argv):
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and '\0' not in a for a in argv):
             raise refused('argv_malformed')
         ctx = getattr(_current, 'ctx', None)
@@ -873,16 +873,25 @@ class ProductionLauncher:
                 # The bind can wait on the store for longer than the start waits. The start has then
                 # given up and been answered: launch nothing for it.
                 raise refused('start_abandoned')
+        return ctx
+
+    def __call__(self, argv, *, env, shell=False, **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
         validated = self.child_environment(env)
         try:
             executable = _resolve_executable(argv[0], validated)
         except EnvRefused as exc:
             raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-        payload = json.dumps(validated.to_dict()).encode('utf-8')
+        home = self._state / 'homes' / self.engine
+        return self._spawn_unit(ctx, executable, argv, validated.to_dict(), home)
+
+    def _spawn_unit(self, ctx, executable, argv, env_dict, home):
+        payload = json.dumps(env_dict).encode('utf-8')
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
         run_dir = private_dir(self._state / 'runs' / ctx.run_id)
-        home = self._state / 'homes' / self.engine
         if not _unit_path_ok(run_dir) or not _unit_path_ok(home):
             raise refused('state_path_not_unit_safe')
         unit = f'recursion-run-{ctx.run_id}.service'
@@ -970,6 +979,76 @@ class ProductionLauncher:
             self._daemon.stop(run_id)
         except Exception:  # noqa: BLE001
             log.exception('cleanup of failed launch %s did not finish', run_id)
+
+
+_GUARDED_ENGINE_NAME = re.compile(r'[a-z][a-z0-9_]*')
+_GUARDED_ROUTE_CREDS = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY')
+
+
+class GuardedProductionLauncher(ProductionLauncher):
+    """Production unit launcher for fleet engines whose child env is validated by subscription_routes or a
+    dedicated fleet policy rather than ``child_env.ENGINE_PROFILES`` / ``ROUTE_PROFILES``."""
+
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
+        require_launcher_platform()
+        if not isinstance(engine, str) or not _GUARDED_ENGINE_NAME.fullmatch(engine):
+            raise ValueError(engine)
+        self.engine, self._daemon, self._manager = engine, daemon, manager
+        self._state = Path(state_dir)
+        self._python = python or sys.executable
+        self._start_timeout_s = start_timeout_s
+        self._max_output_bytes = max_output_bytes
+
+    def _guarded_environment(self, env):
+        parent = {str(k): v for k, v in dict(env).items()}
+        if self.engine == 'devin':
+            devin_key = parent.pop('DEVIN_API_KEY', None)
+            if devin_key is not None and (not isinstance(devin_key, str) or not devin_key or '\0' in devin_key):
+                raise refused('child_env:DEVIN_API_KEY:route_key_malformed')
+            home = private_dir(self._state / 'homes' / self.engine)
+            try:
+                validated = build_child_env('codex', home=str(home), auth_mode='subscription', parent=parent)
+            except EnvRefused as exc:
+                raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+            lost = sorted(name for name in parent
+                          if name not in validated and name != 'HOME' and _env_policy._DENIED.search(name))
+            if lost:
+                raise refused(f'child_env:{lost[0]}:not_carried_by_policy')
+            launched = validated.to_dict()
+            if devin_key is not None:
+                launched['DEVIN_API_KEY'] = devin_key
+            return validated, launched, home
+        from recursion_core.subscription_routes.validated_launch import launch_env
+
+        route_home = parent.get('HOME')
+        if not isinstance(route_home, str) or not route_home or '\0' in route_home:
+            raise refused('child_env:HOME:home_unsafe')
+        opencode_no_update = None
+        if self.engine == 'opencode' and parent.get('OPENCODE_DISABLE_AUTOUPDATE') == '1':
+            opencode_no_update = parent.pop('OPENCODE_DISABLE_AUTOUPDATE')
+        creds = [name for name in _GUARDED_ROUTE_CREDS if name in parent]
+        if len(creds) > 1:
+            raise refused('child_env:route:extra_credential_env')
+        cred_name = creds[0] if creds else ''
+        try:
+            validated, launched = launch_env(parent, route_home=route_home, credential_env=cred_name)
+        except EnvRefused as exc:
+            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+        if opencode_no_update is not None:
+            launched['OPENCODE_DISABLE_AUTOUPDATE'] = opencode_no_update
+        return validated, launched, Path(route_home)
+
+    def __call__(self, argv, *, env, shell=False, engine_config=(), model='', **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
+        validated, launched, home = self._guarded_environment(env)
+        try:
+            executable = _resolve_executable(argv[0], validated)
+        except EnvRefused as exc:
+            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+        return self._spawn_unit(ctx, executable, argv, launched, home)
 
 
 class UnitKillTree:

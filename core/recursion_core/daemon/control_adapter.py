@@ -64,6 +64,7 @@ import threading
 import time
 import uuid
 
+from recursion_core.child_env import profile_for as child_env_profile_for
 from recursion_core.control.api import ControlAPI
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.client import socket_directory
@@ -82,8 +83,8 @@ from . import RUN_ID, TERMINAL
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
-from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
-                       private_dir, require_launcher_platform)
+from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
+                       bound_run, private_dir, require_launcher_platform)
 from .plugins import LEDGER_FILE, REVOCATION_FILE, PluginHost
 
 log = logging.getLogger(__name__)
@@ -1435,6 +1436,21 @@ class Composition:
                                 item.close()
 
 
+def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, environ):
+    """Build one route adapter per registered factory in ``hooks.engines`` order.
+
+    Seeded adapters keep their exact order when no extra engines are registered; any fleet engine
+    registered via ``routes.driver_hooks`` (or another registrant) is constructed through its factory.
+    """
+    adapters = {}
+    for engine, factory in hooks.engines.items():
+        entry = routes.get(engine)
+        engine_launcher = launcher_factory(engine)
+        options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
+        adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
+    return adapters
+
+
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
                     confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None, hooks=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
@@ -1502,12 +1518,13 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
     plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **(plugin_options or {}))
-    adapters = {}
-    for engine, cls in (('claude_code', ClaudeCodeAdapter), ('codex', CodexAdapter)):
-        entry = routes.get(engine)
-        launcher = ProductionLauncher(engine, daemon, manager, state_dir)
-        options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
-        adapters[engine] = cls(launcher, clock, no_custody, environ, **options)
+
+    def _make_launcher(engine):
+        if child_env_profile_for(engine) is not None:
+            return ProductionLauncher(engine, daemon, manager, state_dir)
+        return GuardedProductionLauncher(engine, daemon, manager, state_dir)
+
+    adapters = build_engine_adapters(hooks, routes, _make_launcher, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable)

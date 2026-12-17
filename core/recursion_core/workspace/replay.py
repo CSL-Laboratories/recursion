@@ -18,6 +18,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -178,6 +179,7 @@ def actions_from_bundle(bundle: FlightBundle) -> tuple[TrajectoryAction, ...]:
 
 
 _VFS_TOOLS = frozenset({"vfs.cat", "vfs.ls", "vfs.search", "vfs.write", "vfs.delete", "vfs.apply_patch"})
+_CANONICAL_VFS_ERR_RE = re.compile(r"error:[a-z0-9_]+:.*")
 
 
 def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_workspace: bool) -> None:
@@ -203,7 +205,8 @@ def _dispatch_vfs_action(session, act: TrajectoryAction, args: dict, *, partial_
     except (VfsError, ValueError, KeyError) as exc:
         if act.exit_code != 0:
             code = getattr(exc, "code", type(exc).__name__)
-            err_out = f"error:{code}:{target_path}" if (not act.output or act.output.startswith("error:")) else act.output
+            is_canon = not act.output or bool(_CANONICAL_VFS_ERR_RE.fullmatch(act.output))
+            err_out = f"error:{code}:{target_path}" if is_canon else act.output
             session.record_tool_output(act.tool, err_out, path=act.path, args=args, exit_code=act.exit_code,
                                        span_id=act.span_id, parent_span_id=act.parent_span_id)
         elif (partial_workspace and act.tool == "vfs.cat" and isinstance(exc, VfsError)

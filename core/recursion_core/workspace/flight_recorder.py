@@ -34,6 +34,7 @@ from recursion_core.workspace._types import (
     AmbientBoundary, BoundarySnapshot, EvidenceProvenance, FlightBundle, PromotionPolicy, PromotionReceipt,
     RamBudgetExceeded, RecorderStats, ToolStep, boundary_maps_ram_bytes, canonical_json as _canonical_json,
     emptied_ancestor_dir_listings as _emptied_ancestor_dir_listings,
+    failed_vfs_prerequisite_paths as _failed_vfs_prereqs,
     is_dir_listed_file as _is_dir_listed_file, overlay_partial_dir_listing as _overlay_partial_dir_listing,
     preview_patch_files as _preview_patch_files,
 )
@@ -52,11 +53,10 @@ _OUTCOMES = frozenset({"fail", "fail_to_recover", "pass"})
 class RecordedSession:
     """Tracing proxy over ``vfs.overlay.Branch`` with atomic live RAM checks and lossless binary capture."""
 
-    def __init__(self, recorder: "CausalFlightRecorder", run_id: str, mount: Mount, branch: Branch,
-                 *, ambient_boundary: AmbientBoundary | None = None,
+    def __init__(self, recorder: "CausalFlightRecorder", run_id: str, mount: Mount, branch: Branch, *,
+                 ambient_boundary: AmbientBoundary | None = None,
                  partial_dir_listings: dict[str, tuple[tuple[str, str], ...]] | None = None,
-                 partial_workspace: bool = False,
-                 evidence_provenance: EvidenceProvenance | None = None) -> None:
+                 partial_workspace: bool = False, evidence_provenance: EvidenceProvenance | None = None) -> None:
         if type(mount) is not Mount or type(branch) is not Branch or branch.mount is not mount:
             raise TypeError("RecordedSession requires a vfs Mount and one of its Branches")
         self._recorder, self.run_id, self.mount, self.branch = recorder, str(run_id), mount, branch
@@ -67,8 +67,7 @@ class RecordedSession:
             dict(partial_dir_listings) if partial_dir_listings is not None
             else (dict(evidence_provenance.known_dirs) if self._partial_workspace and evidence_provenance is not None else None)
         )
-        self.t0_head = branch.head
-        self._t0_view = View(mount.base, self.t0_head)
+        self.t0_head, self._t0_view = branch.head, View(mount.base, branch.head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
         self._total_workspace_files = (len(self._t0_view.base.names) if self._t0_view.head.root is None
                                        else sum(1 for _ in self._t0_view.items()))
@@ -126,8 +125,7 @@ class RecordedSession:
         return blob.sha256
 
     def _commit_step_locked(self, step: ToolStep) -> ToolStep:
-        if step.exit_code != 0:
-            self._had_error = True
+        self._had_error = self._had_error or (step.exit_code != 0)
         self._steps.append(step)
         self._steps_ram += step.approx_bytes()
         return step
@@ -206,12 +204,14 @@ class RecordedSession:
                                     output=out, span_id=span_id, parent_span_id=parent_span_id)
             self._reserve_projected_locked(extra_step_bytes=step.approx_bytes(),
                                            extra_blobs=tuple(b for _, b in t0_blobs), add_read_pre=add_r or None)
-            for name, blob in t0_blobs:
-                sha = self._store_blob_locked(blob)
-                self._read_pre.setdefault(name, sha)
-                self._read_set.add(name)
+            self._store_reads_locked(t0_blobs)
             self._commit_step_locked(step)
             return result
+
+    def _store_reads_locked(self, pairs: list[tuple[str, BlobRef | None]]) -> None:
+        for name, blob in pairs:
+            self._read_pre.setdefault(name, self._store_blob_locked(blob))
+            self._read_set.add(name)
 
     def _commit_single(self, path: str, raw: bytes | None, *, span_id: str, parent_span_id: str | None) -> int:
         with self._lock:
@@ -315,7 +315,13 @@ class RecordedSession:
             canon = vfs_names.canonical(path) if path is not None else None
             step = self._build_step(tool=str(tool), path=canon, args=dict(args or {}), output=str(output),
                                     exit_code=int(exit_code), span_id=str(span_id), parent_span_id=parent_span_id)
-            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes())
+            reqs = (_failed_vfs_prereqs(self._t0_view, step.tool, canon, step.args)
+                    if step.exit_code != 0 and not self._partial_workspace else ())
+            req_blobs = [(p, self._t0_view.lookup(p)) for p in reqs if p not in self._read_pre]
+            add_r = {p: (b.sha256 if b is not None else None) for p, b in req_blobs}
+            self._reserve_projected_locked(extra_step_bytes=step.approx_bytes(),
+                                           extra_blobs=tuple(b for _, b in req_blobs), add_read_pre=add_r or None)
+            self._store_reads_locked(req_blobs)
             return self._commit_step_locked(step)
 
     def _record_prose(self, target: list[str], text: str) -> None:
@@ -326,11 +332,8 @@ class RecordedSession:
             self._prose_ram += n
             target.append(s)
 
-    def record_cot(self, text: str) -> None:
-        self._record_prose(self._cot_chunks, text)
-
-    def record_assistant_claim(self, text: str) -> None:
-        self._record_prose(self._assistant_claims, text)
+    def record_cot(self, text: str) -> None: self._record_prose(self._cot_chunks, text)
+    def record_assistant_claim(self, text: str) -> None: self._record_prose(self._assistant_claims, text)
 
     def abort(self) -> None:
         """Release this active session's RAM reservation without submitting a bundle."""
@@ -402,14 +405,9 @@ class CausalFlightRecorder:
         self._reload_dwpd_locked(self._ssd_day_ordinal)
         self._persisted_blobs, self._promoted_receipts, self._stopped = set(), {}, False
 
-    def __enter__(self) -> "CausalFlightRecorder":
-        return self
-
-    def __exit__(self, *args) -> None:
-        self.shutdown()
-
-    def _current_day(self) -> int:
-        return int(self._clock() // 86400)
+    def __enter__(self) -> "CausalFlightRecorder": return self
+    def __exit__(self, *args) -> None: self.shutdown()
+    def _current_day(self) -> int: return int(self._clock() // 86400)
 
     def _next_session_key(self) -> int:
         with self._lock:

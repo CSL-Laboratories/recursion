@@ -10,9 +10,10 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
+from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs.capture import BlobRef, make_blob
-from recursion_core.vfs.overlay import Head, Mount, View
+from recursion_core.vfs.overlay import Head, Mount, VfsError, View
 
 __all__ = [
     "AmbientBoundary",
@@ -33,6 +34,7 @@ __all__ = [
     "boundary_maps_ram_bytes",
     "canonical_json",
     "emptied_ancestor_dir_listings",
+    "failed_vfs_prerequisite_paths",
     "is_dir_listed_file",
     "overlay_partial_dir_listing",
     "preview_patch_files",
@@ -391,6 +393,79 @@ def is_dir_listed_file(canon: str, partial_dir_listings: dict[str, tuple[tuple[s
     leaf = parts[-1]
     entries = partial_dir_listings.get(parent)
     return entries is not None and any(n == leaf and k == "file" for n, k in entries)
+
+
+_VFS_PREREQ_TOOLS = frozenset({"vfs.cat", "vfs.ls", "vfs.search", "vfs.write", "vfs.delete", "vfs.apply_patch"})
+
+
+def _safe_canon(raw) -> str | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return vfs_names.canonical(raw)
+    except ValueError:
+        return None
+
+
+def _patch_candidate_paths(patch_text: str) -> list[str]:
+    paths: list[str] = []
+    try:
+        for old_name, new_name, _hunks in vfs_ops.parse_patch(patch_text):
+            target = new_name if new_name is not None else old_name
+            if target:
+                paths.append(target)
+        return paths
+    except VfsError:
+        pass
+    for line in patch_text.splitlines():
+        if line.startswith(("--- ", "+++ ")):
+            raw = line[4:].split("\t", 1)[0].strip()
+            if raw == "/dev/null":
+                continue
+            if raw.startswith(("a/", "b/")):
+                raw = "/" + raw[2:]
+            canon = _safe_canon(raw)
+            if canon is not None:
+                paths.append(canon)
+    return paths
+
+
+def failed_vfs_prerequisite_paths(t0_view: View, tool: str, path: str | None, args: dict) -> tuple[str, ...]:
+    """Collect t0 prerequisite paths (targets, blocking file ancestors, dir witnesses) for failed VFS steps."""
+    if tool not in _VFS_PREREQ_TOOLS:
+        return ()
+    candidates: list[str] = []
+    if tool == "vfs.apply_patch":
+        patch_text = args.get("patch") if isinstance(args, dict) else None
+        if isinstance(patch_text, str):
+            candidates.extend(_patch_candidate_paths(patch_text))
+    else:
+        raw_target = path if path is not None else (args.get("path") if isinstance(args, dict) else None)
+        canon = _safe_canon(raw_target)
+        if canon is not None:
+            candidates.append(canon)
+        if tool == "vfs.search" and isinstance(args, dict):
+            pfx = _safe_canon(args.get("prefix"))
+            if pfx is not None:
+                candidates.append(pfx)
+    reqs: set[str] = set()
+    for cand in candidates:
+        if cand == vfs_names.ROOT:
+            continue
+        reqs.add(cand)
+        if t0_view.lookup(cand) is None:
+            first_child = next(t0_view.iter_files(cand), None)
+            if first_child is not None:
+                reqs.add(first_child[0])
+        parts = cand.lstrip("/").split("/")
+        for depth in range(1, len(parts)):
+            anc = "/" + "/".join(parts[:depth])
+            if t0_view.lookup(anc) is not None:
+                reqs.add(anc)
+        folded = t0_view.base.case_index.get(cand.lower())
+        if folded is not None and folded != cand and t0_view.lookup(folded) is not None:
+            reqs.add(folded)
+    return tuple(sorted(reqs))
 
 
 def emptied_ancestor_dir_listings(

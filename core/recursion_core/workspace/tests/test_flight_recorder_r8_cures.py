@@ -379,6 +379,54 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
         self.assertEqual(rep_drift.steps[0].exit_code, 0)
         self.assertEqual(rep_drift.steps[0].output, "exists-now\n")
 
+    @_NEED_LOCK
+    def test_r11_failed_vfs_prerequisites_cold_replay_and_strict_canonical_error(self) -> None:
+        mount = Mount(snapshot_from_files({"/app.txt": b"original\n", "/blocker": b"file-blocks-dir\n"}))
+        bad_patch = "--- a/app.txt\n+++ b/app.txt\n@@ -1,1 +1,1 @@\n-WRONG\n+NEW\n"
+        prose_err = "error: file /missing does not exist"
+        rubric = SplitRubric((
+            RubricCheck("app_ok", "file_contains", path="/app.txt", expected="original"),
+            RubricCheck("tools_ok", "all_tool_exits_ok"),
+        ))
+        with tempfile.TemporaryDirectory(prefix="r11-failed-prereqs-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                sess = rec.start_session("r11-failed-cold", mount, mount.fork(mount.main))
+                sess.record_tool_output("vfs.apply_patch", "error:context_mismatch:None", path=None,
+                                        args={"patch": bad_patch}, exit_code=1)
+                sess.record_tool_output("vfs.write", "error:not_a_directory:/blocker/child", path="/blocker/child",
+                                        args={"path": "/blocker/child", "content_utf8": "nope\n"}, exit_code=1)
+                sess.record_tool_output("vfs.cat", prose_err, path="/missing",
+                                        args={"path": "/missing"}, exit_code=1)
+                live_bundle, rc = sess.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+            self.assertIn("/app.txt", live_bundle.boundary.read_pre_values)
+            self.assertIn("/blocker", live_bundle.boundary.read_pre_values)
+
+            # Live replay preserves prose_err verbatim and achieves replay_drift == 0.0.
+            live_rep = replay_and_grade(live_bundle, rubric)
+            self.assertEqual(live_rep.replay_drift, 0.0)
+            self.assertTrue(live_rep.step_output_digests_matched)
+
+            # Cold detached replay reproduces context_mismatch (NOT not_found), blocker conflict, and prose_err verbatim.
+            cold = load_bundle_from_turnlog(db_path, "r11-failed-cold")
+            cold_rep = replay_and_grade(cold, rubric)
+            self.assertTrue(cold_rep.detached_replay)
+            self.assertTrue(cold_rep.t0_reset_before_original_verified)
+            self.assertTrue(cold_rep.step_output_digests_matched)
+            self.assertEqual(cold_rep.replay_drift, 0.0)
+            self.assertEqual(cold_rep.replayed_original_verdict.verdict, "FAIL")
+            # Confirm exact prose_err was NOT rewritten to error:not_found:/missing.
+            m_c, b_c, _ = reset_to_t0(cold)
+            rep_exec = execute_trajectory(
+                m_c, b_c, (TrajectoryAction(tool="vfs.cat", path="/missing", args={"path": "/missing"},
+                                            output=prose_err, exit_code=1),),
+                run_id="r11-prose-check", ambient_boundary=cold.ambient_boundary,
+                partial_workspace=True, source_provenance=provenance_from_bundle(cold),
+            )
+            self.assertEqual(rep_exec.steps[0].output, prose_err)
+            self.assertEqual(turnlog.open_handles(), 0)
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

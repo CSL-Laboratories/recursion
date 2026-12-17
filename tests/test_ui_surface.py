@@ -21,6 +21,7 @@ if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
 from recursion_core.control import hooks as control_hooks
+from recursion_core.daemon import evidence_ui_harness
 from recursion_core.daemon.gui import LoopbackGUI
 from recursion_core.gui import hooks as gui_hooks
 from recursion_core.gui import surface_render_plan as srp
@@ -176,21 +177,24 @@ class InteractiveSurfaceProbe(unittest.TestCase):
                     "  }",
                     "  return lines.join('\\n') + '\\n';",
                     "};",
-                    "const invoke = (args, envExtra = {}) => {",
+                    "const invoke = (args, envExtra = {}, opts = {}) => {",
                     "  const prev = {};",
                     "  for (const k of ['STUB_EXIT', 'STUB_PAYLOAD', 'STUB_TOUCH_EMPTY']) {",
                     "    prev[k] = process.env[k];",
                     "    if (envExtra[k] === undefined) delete process.env[k];",
                     "    else process.env[k] = envExtra[k];",
                     "  }",
-                    "  try { return mod.runBrowserMode(args, { runner, cwd: root, quiet: true, stdio: 'pipe' }); }",
+                    "  try { return mod.runBrowserMode(args, { runner, cwd: root, quiet: true, stdio: 'pipe', ...opts }); }",
                     "  finally {",
                     "    for (const k of ['STUB_EXIT', 'STUB_PAYLOAD', 'STUB_TOUCH_EMPTY']) {",
                     "      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];",
                     "    }",
                     "  }",
                     "};",
-                    "const cases = {};",
+                    "const cases = { ui_platform_caps: mod.UI_PLATFORM_CAPS };",
+                    "const win32GuiNa = Object.fromEntries(",
+                    "  Array.from({ length: 8 }, (_, idx) => [`chromium:U1.${idx + 1}`, { verdict: 'NOT_APPLICABLE', word: 'no_device_door_on_win32' }])",
+                    ");",
                     "cases.all_pass = invoke(",
                     "  ['--python', 'py', '--out', join(root, 'o1'), '--results', join(root, 'o1', 'r.jsonl'), '--browsers', 'chromium'],",
                     "  { STUB_PAYLOAD: makePass(['chromium']) }",
@@ -207,9 +211,25 @@ class InteractiveSurfaceProbe(unittest.TestCase):
                     "  ['--python', 'py', '--out', join(root, 'o4'), '--results', join(root, 'o4', 'r.jsonl'), '--browsers', 'chromium'],",
                     "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U2.2': { verdict: 'NOT_RUN', word: 'browser_absent' } }) }",
                     ");",
-                    "cases.not_applicable_record = invoke(",
+                    "cases.win32_pinned_na_pass = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o4a'), '--results', join(root, 'o4a', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], win32GuiNa) },",
+                    "  { platform: 'win32' }",
+                    ");",
+                    "cases.linux_same_na_fails = invoke(",
                     "  ['--python', 'py', '--out', join(root, 'o4b'), '--results', join(root, 'o4b', 'r.jsonl'), '--browsers', 'chromium'],",
-                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U1.1': { verdict: 'NOT_APPLICABLE', word: 'no_device_door_on_win32' } }) }",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], win32GuiNa) },",
+                    "  { platform: 'linux' }",
+                    ");",
+                    "cases.win32_wrong_word_na_fails = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o4c'), '--results', join(root, 'o4c', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U1.1': { verdict: 'NOT_APPLICABLE', word: 'wrong_reason' } }) },",
+                    "  { platform: 'win32' }",
+                    ");",
+                    "cases.win32_unpinned_id_na_fails = invoke(",
+                    "  ['--python', 'py', '--out', join(root, 'o4d'), '--results', join(root, 'o4d', 'r.jsonl'), '--browsers', 'chromium'],",
+                    "  { STUB_PAYLOAD: makePass(['chromium'], { 'chromium:U2.1': { verdict: 'NOT_APPLICABLE', word: 'no_device_door_on_win32' } }) },",
+                    "  { platform: 'win32' }",
                     ");",
                     "cases.missing_file = invoke(",
                     "  ['--python', 'py', '--out', join(root, 'o5'), '--results', join(root, 'o5', 'missing.jsonl'), '--browsers', 'chromium']",
@@ -293,8 +313,26 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         self.assertEqual(out["not_run_record"]["exitCode"], 1)
         self.assertEqual(out["not_run_record"]["report"]["reason"], "check_not_passed")
 
-        self.assertEqual(out["not_applicable_record"]["exitCode"], 1)
-        self.assertEqual(out["not_applicable_record"]["report"]["reason"], "check_not_passed")
+        expected_caps = {
+            f"{check_id}:{plat}": word
+            for (check_id, plat), word in evidence_ui_harness.UI_PLATFORM_CAPS.items()
+        }
+        self.assertEqual(out["ui_platform_caps"], expected_caps)
+
+        self.assertEqual(out["win32_pinned_na_pass"]["exitCode"], 0, out["win32_pinned_na_pass"])
+        self.assertTrue(out["win32_pinned_na_pass"]["report"]["passed"])
+        self.assertEqual(out["win32_pinned_na_pass"]["report"]["checks_passed"], 18)
+        self.assertEqual(out["win32_pinned_na_pass"]["report"]["checks_not_applicable"], 8)
+        self.assertEqual(out["win32_pinned_na_pass"]["report"]["expected_checks"], 26)
+
+        self.assertEqual(out["linux_same_na_fails"]["exitCode"], 1)
+        self.assertEqual(out["linux_same_na_fails"]["report"]["reason"], "check_not_passed")
+
+        self.assertEqual(out["win32_wrong_word_na_fails"]["exitCode"], 1)
+        self.assertEqual(out["win32_wrong_word_na_fails"]["report"]["reason"], "check_not_passed")
+
+        self.assertEqual(out["win32_unpinned_id_na_fails"]["exitCode"], 1)
+        self.assertEqual(out["win32_unpinned_id_na_fails"]["report"]["reason"], "check_not_passed")
 
         self.assertEqual(out["missing_file"]["exitCode"], 1)
         self.assertEqual(out["missing_file"]["report"]["reason"], "missing_results_file")

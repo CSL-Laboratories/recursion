@@ -2,7 +2,8 @@
 // Offline/CI mode (no --python): syntax-checks the 4 E2E scripts and runs all desktop/tests/js suites.
 // Browser mode (--python present): normalizes CLI flags, runs desktop/tests/e2e/run_ui_e2e.mjs, reads only
 // records appended by this run, and exits nonzero unless the runner exited 0, every expected check for every
-// requested browser reported PASS, all 6 runtime counters are 0, and (for --gate ga) latency budgets hold.
+// requested browser reported PASS (or a UI_PLATFORM_CAPS-pinned NOT_APPLICABLE with matching reason for this
+// platform), all 6 runtime counters are 0, and (for --gate ga) latency budgets hold.
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -31,6 +32,37 @@ const GA_LATENCY_BUDGETS = Object.freeze({
   desktop_stop_confirm_p95: 50,
   gui_stop_under_load_max: 2000,
 });
+// Parity with core/recursion_core/daemon/evidence_ui_harness.py UI_PLATFORM_CAPS (UH-2).
+export const UI_PLATFORM_CAPS = Object.freeze({
+  "U1.1:win32": "no_device_door_on_win32",
+  "U1.2:win32": "no_device_door_on_win32",
+  "U1.3:win32": "no_device_door_on_win32",
+  "U1.4:win32": "no_device_door_on_win32",
+  "U1.5:win32": "no_device_door_on_win32",
+  "U1.6:win32": "no_device_door_on_win32",
+  "U1.7:win32": "no_device_door_on_win32",
+  "U1.8:win32": "no_device_door_on_win32",
+  "U3.1:win32": "no_posix_pty_on_win32",
+  "U3.2:win32": "no_posix_pty_on_win32",
+  "U3.3:win32": "no_posix_pty_on_win32",
+  "U3.4:win32": "no_posix_pty_on_win32",
+  "U3.5:win32": "no_posix_pty_on_win32",
+  "U3.4:darwin": "no_daemon_on_darwin",
+  "U3.5:darwin": "no_daemon_on_darwin",
+  "U3.7:linux": "conpty_is_win32_only",
+  "U3.7:darwin": "conpty_is_win32_only",
+});
+
+export function platformWord(rawPlatform = process.platform) {
+  if (rawPlatform === "win32") return "win32";
+  if (rawPlatform === "darwin") return "darwin";
+  return "linux";
+}
+
+export function isPinnedNotApplicable(id, platform, word) {
+  const key = `${id}:${platformWord(platform)}`;
+  return Object.hasOwn(UI_PLATFORM_CAPS, key) && typeof word === "string" && UI_PLATFORM_CAPS[key] === word;
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -118,9 +150,10 @@ export function normalizeBrowserArgs(argv, cwd = process.cwd()) {
 export function evaluateResultsContent(text, options = {}) {
   const browsers = Array.isArray(options.browsers) ? options.browsers : [...ENGINES];
   const gate = options.gate ?? "progress";
+  const platform = platformWord(options.platform ?? process.platform);
   const browserSet = new Set(browsers);
   if (browsers.length === 0 || browserSet.size !== browsers.length || !browsers.every((b) => ENGINES.includes(b))) {
-    return { ok: false, reason: "invalid_browsers", browsers };
+    return { ok: false, reason: "invalid_browsers", browsers, platform };
   }
 
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
@@ -129,7 +162,9 @@ export function evaluateResultsContent(text, options = {}) {
       ok: false,
       reason: "empty_results",
       browsers,
+      platform,
       checks_passed: 0,
+      checks_not_applicable: 0,
       expected_checks: browsers.length * EXPECTED_CHECKS.length,
     };
   }
@@ -142,6 +177,7 @@ export function evaluateResultsContent(text, options = {}) {
   const counterViolations = [];
   const latencyViolations = [];
   let checksPassed = 0;
+  let checksNotApplicable = 0;
 
   for (let idx = 0; idx < lines.length; idx += 1) {
     let item;
@@ -178,6 +214,8 @@ export function evaluateResultsContent(text, options = {}) {
       seenChecks.set(key, item.verdict);
       if (item.verdict === "PASS") {
         checksPassed += 1;
+      } else if (item.verdict === "NOT_APPLICABLE" && isPinnedNotApplicable(item.id, platform, item.word)) {
+        checksNotApplicable += 1;
       } else {
         failedChecks.push({ engine: item.engine, id: item.id, verdict: item.verdict, word: item.word ?? "" });
       }
@@ -235,6 +273,7 @@ export function evaluateResultsContent(text, options = {}) {
   }
   const missingCounters = browsers.filter((engine) => !countersSeen.has(engine));
   const expectedTotal = browsers.length * EXPECTED_CHECKS.length;
+  const acceptedChecks = checksPassed + checksNotApplicable;
 
   let reason = "ok";
   if (unexpectedRecords.length) reason = "unexpected_record";
@@ -244,13 +283,15 @@ export function evaluateResultsContent(text, options = {}) {
   else if (missingCounters.length) reason = "missing_engine_counters";
   else if (counterViolations.length) reason = "nonzero_runtime_counter";
   else if (latencyViolations.length) reason = "ga_latency_budget_exceeded";
-  else if (checksPassed !== expectedTotal) reason = "check_count_mismatch";
+  else if (checksPassed === 0 || acceptedChecks !== expectedTotal) reason = "check_count_mismatch";
 
   return {
     ok: reason === "ok",
     reason,
     browsers,
+    platform,
     checks_passed: checksPassed,
+    checks_not_applicable: checksNotApplicable,
     expected_checks: expectedTotal,
     failed_checks: failedChecks,
     missing_checks: missingChecks,
@@ -320,6 +361,7 @@ export function runBrowserMode(argv, options = {}) {
   const evaluation = evaluateResultsFile(normalized.resultsPath, startOffset, {
     browsers: normalized.browsers,
     gate: normalized.gate,
+    platform: options.platform,
   });
   if (!evaluation.ok) {
     const report = { probe: "interactive_agent_human_surface", mode: "browser", passed: false, ...evaluation };
@@ -330,8 +372,10 @@ export function runBrowserMode(argv, options = {}) {
   const report = {
     probe: "interactive_agent_human_surface",
     mode: "browser",
+    platform: evaluation.platform,
     browsers: evaluation.browsers,
     checks_passed: evaluation.checks_passed,
+    checks_not_applicable: evaluation.checks_not_applicable,
     expected_checks: evaluation.expected_checks,
     passed: true,
   };

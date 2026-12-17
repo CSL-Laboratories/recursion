@@ -1,0 +1,97 @@
+"""The GUI lane's registrant (``control/hooks.py`` ``REGISTRANTS``) and the workspace's page-method path.
+
+``register(hooks)`` declares the workspace capability: the page methods (seam S11) that the
+Classic-Chatbot workspace (``gui.workspace``) may call through ``POST /v1/control``. It only
+registers: it opens nothing, starts no thread and reads no state. It registers no method handler
+and no service, so the admission gate and every table answer stay what they were.
+
+Importing this module binds the S1 widget compiler (``gui.workspace_widgets`` over
+``gui.surface_ir`` and ``gui.surface_render_plan``) into the daemon's composition: both modules
+are reached from the shipped entrypoints through this registrant and through ``gui.surface``.
+
+``bind_page(client, control, hooks)`` is called once by the composition root
+(``daemon/__main__.py``), after ``compose_control`` and before the page is served. It wraps the
+GUI client's transport so that ``POST /v1/control`` reaches ``control.call`` for a method in
+``hooks.page_methods()`` only, authorized first as the page's principal (``DEVICE``). Any other
+method answers 404, exactly as a daemon with no page methods does; every other path goes to the
+transport it wrapped, unchanged (Stop, the route inventory, the O7 reads).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+
+from recursion_core.control.hooks import DEVICE
+
+from .client import PAGE_CONTROL
+from .workspace_widgets import compile_widgets
+
+__all__ = ["PAGE_METHODS", "WIDGET_COMPILER", "bind_page", "page_transport", "register"]
+
+log = logging.getLogger(__name__)
+
+# What the workspace calls. run.stop is not here: Stop goes through the page's own Stop path
+# (``POST /v1/runs/stop``), which keeps its reserved request threads in ``daemon/gui.py``.
+PAGE_METHODS = frozenset({
+    "session.list", "session.start", "session.turn", "session.status",
+    "run.list", "run.start", "run.status",
+})
+WIDGET_COMPILER = compile_widgets
+_MAX_PAGE_BODY = 1 << 20
+
+
+def _page_methods() -> frozenset:
+    return PAGE_METHODS
+
+
+def register(hooks) -> None:
+    """Declare the workspace's page methods (S11). Opens nothing, starts nothing, reads nothing."""
+    hooks.set("page_methods", _page_methods)
+
+
+def _answer(status: int, value: object) -> tuple[int, bytes]:
+    return status, json.dumps(value, sort_keys=True).encode()
+
+
+def page_transport(transport, call, hooks):
+    """``transport`` plus ``POST /v1/control`` for ``hooks.page_methods()`` only, as the page (``DEVICE``)."""
+
+    def send(method, path, body):
+        if (method, path) != ("POST", PAGE_CONTROL):
+            return transport(method, path, body)
+        if body is not None and len(body) > _MAX_PAGE_BODY:
+            return _answer(400, {"error": "request_invalid"})
+        try:
+            payload = json.loads(body or b"")
+        except ValueError:
+            payload = None
+        if type(payload) is not dict or not set(payload) <= {"method", "params"}:
+            return _answer(400, {"error": "request_invalid"})
+        name, params = payload.get("method"), payload.get("params")
+        if params is None:
+            params = {}
+        if type(name) is not str or type(params) is not dict:
+            return _answer(400, {"error": "request_invalid"})
+        allowed = hooks.page_methods() if hooks is not None else frozenset()
+        if name not in allowed:
+            return _answer(404, {"error": "not_found"})
+        refusal = hooks.authorize(DEVICE, name, params)
+        if refusal is not None:
+            return _answer(200, dict(refusal))
+        try:
+            answer = call(name, params)
+        except Exception:  # noqa: BLE001 - after dispatch: not a statement that nothing ran
+            log.exception("page method %s failed", name)
+            return _answer(502, {"error": "page_method_failed"})
+        try:
+            return _answer(200, answer)
+        except (TypeError, ValueError):
+            return _answer(502, {"error": "answer_not_json"})
+
+    return send
+
+
+def bind_page(client, control, hooks) -> None:
+    """Attach the page-method path to the GUI client, once, at composition (before serving)."""
+    client.attach(lambda transport: page_transport(transport, control.call, hooks))

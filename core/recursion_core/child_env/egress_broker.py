@@ -625,6 +625,49 @@ def _dial_pinned_ips(pinned_ips: tuple[str, ...], port: int, timeout_s: float, *
     raise last_err
 
 
+def _send_all_cancellable(sock: socket.socket, data: bytes, *,
+                          cancel_event: Any, timeout_s: float | None,
+                          clock: Callable[[], float]) -> None:
+    if timeout_s is not None and not (timeout_s > 0):
+        raise EgressTimeout("egress write timeout")
+    deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+    _check_egress_control(cancel_event, deadline_at, clock, "write")
+    if cancel_event is None or not callable(getattr(sock, "send", None)) or not _has_selectable_fd(sock):
+        if deadline_at is not None and callable(getattr(sock, "settimeout", None)):
+            sock.settimeout(max(0.001, _need_rem(cancel_event, deadline_at, clock, "write")))
+        try:
+            sock.sendall(data)
+        except (TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                raise EgressCancelled("egress write cancelled") from None
+            raise EgressTimeout("egress write timeout") from None
+        return
+    prev_timeout = sock.gettimeout() if callable(getattr(sock, "gettimeout", None)) else None
+    sock.setblocking(False)
+    view, sent, total = memoryview(data), 0, len(data)
+    try:
+        while sent < total:
+            rem = _check_egress_control(cancel_event, deadline_at, clock, "write")
+            wait_s = 0.02 if rem is None else min(0.02, rem)
+            try:
+                written = sock.send(view[sent:sent + 65536])
+            except ssl.SSLWantReadError:
+                select.select([sock], [], [], wait_s)
+                continue
+            except (ssl.SSLWantWriteError, BlockingIOError):
+                select.select([], [sock], [], wait_s)
+                continue
+            if written == 0:
+                raise BrokenPipeError("socket connection broken during write")
+            sent += written
+    finally:
+        with contextlib.suppress(OSError):
+            if deadline_at is not None:
+                sock.settimeout(max(0.001, deadline_at - clock()))
+            else:
+                sock.settimeout(prev_timeout)
+
+
 class EgressBroker:
     """Zero-custody egress broker gating every outbound socket open and HTTP write."""
 
@@ -691,6 +734,13 @@ class EgressBroker:
 
     def write_http_request(self, sock: socket.socket, target: EgressTarget, method: str, path: str,
                            headers: Mapping[str, str] | Sequence[tuple[str, str]], body: bytes, *,
-                           auth_provider: AuthProvider | None = None) -> None:
-        """Write an HTTP/1.1 request to ``sock`` with zero-custody auth injection."""
-        sock.sendall(_format_http_request(target, method, path, headers, body, auth_provider=auth_provider))
+                           auth_provider: AuthProvider | None = None, cancel_event: Any = None,
+                           timeout_s: float | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+        """Write an HTTP/1.1 request to ``sock`` with zero-custody auth injection and cancellation."""
+        if timeout_s is not None and not (timeout_s > 0):
+            raise EgressTimeout("egress write timeout")
+        deadline_at = clock() + float(timeout_s) if timeout_s is not None else None
+        _check_egress_control(cancel_event, deadline_at, clock, "write")
+        raw = _format_http_request(target, method, path, headers, body, auth_provider=auth_provider)
+        rem = _check_egress_control(cancel_event, deadline_at, clock, "write")
+        _send_all_cancellable(sock, raw, cancel_event=cancel_event, timeout_s=rem, clock=clock)

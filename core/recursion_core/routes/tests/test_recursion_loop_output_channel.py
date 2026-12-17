@@ -598,11 +598,16 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         err_gui = usage_of(res_err)
         self.assertEqual((err_gui["input_tokens"], err_gui["output_tokens"]), (60, 18))
 
-    def test_stalled_tls_handshake_observes_cancel_and_timeout_without_socket_leaks(self) -> None:
+    def _start_stalled_peer(self, *, rcvbuf: int | None = None) -> int:
         release_peer = threading.Event()
-        accepted_conns: list[socket.socket] = []
+        accepted: list[socket.socket] = []
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if rcvbuf is not None:
+            try:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            except OSError:
+                pass
         srv.bind(("127.0.0.1", 0))
         port = srv.getsockname()[1]
         srv.listen(8)
@@ -614,8 +619,8 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
                     conn, _ = srv.accept()
                 except OSError:
                     continue
-                accepted_conns.append(conn)
-            for conn in accepted_conns:
+                accepted.append(conn)
+            for conn in accepted:
                 try:
                     conn.close()
                 except OSError:
@@ -624,54 +629,47 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
         peer_thread = threading.Thread(target=accept_and_stall, daemon=True)
         peer_thread.start()
 
-        def cleanup_peer() -> None:
+        def cleanup() -> None:
             release_peer.set()
             peer_thread.join(2.0)
             srv.close()
 
-        self.addCleanup(cleanup_peer)
+        self.addCleanup(cleanup)
+        return port
+
+    def _timed_cancel(self, delay_s: float = 0.05) -> threading.Event:
+        ev = threading.Event()
+        timer = threading.Timer(delay_s, ev.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        return ev
+
+    def test_stalled_tls_handshake_observes_cancel_and_timeout_without_socket_leaks(self) -> None:
+        port = self._start_stalled_peer()
         endpoint = f"https://api.openai.com:{port}/v1/chat/completions"
         broker = eb.EgressBroker()
-        pin_loopback = lambda *_a, **_kw: ("127.0.0.1",)
-
-        with mock.patch.object(eb, "_lookup_and_pin_ips", side_effect=pin_loopback):
-            # (a) EgressBroker.open_socket aborts stalled TLS handshake on cancel in < 0.5s (not 5s).
-            cancel_a = threading.Event()
-            t_a = threading.Timer(0.05, cancel_a.set)
-            t_a.start()
-            self.addCleanup(t_a.cancel)
+        with mock.patch.object(eb, "_lookup_and_pin_ips", side_effect=lambda *_a, **_kw: ("127.0.0.1",)):
             t0 = time.monotonic()
             with self.assertRaises(eb.EgressCancelled):
-                broker.open_socket(endpoint, timeout_s=5.0, cancel_event=cancel_a)
+                broker.open_socket(endpoint, timeout_s=5.0, cancel_event=self._timed_cancel())
             self.assertLess(time.monotonic() - t0, 0.5)
 
-            # (b) LocalUdsClient maps stalled TLS cancel to StreamCancelled in < 0.5s.
-            cancel_b = threading.Event()
-            t_b = threading.Timer(0.05, cancel_b.set)
-            t_b.start()
-            self.addCleanup(t_b.cancel)
             client = local_uds.LocalUdsClient(broker=broker)
             t1 = time.monotonic()
             with self.assertRaises(local_uds.StreamCancelled):
                 list(client.stream_chat_completion(
                     endpoint, {"model": "gpt-4.1", "messages": [{"role": "user", "content": "hi"}]},
-                    cancel_event=cancel_b, deadline_at=time.monotonic() + 5.0,
+                    cancel_event=self._timed_cancel(), deadline_at=time.monotonic() + 5.0,
                 ))
             self.assertLess(time.monotonic() - t1, 0.5)
 
-            # (c) DirectLoopSession.run_turn reports cancellation (not deadline_exceeded) in < 0.5s.
-            cancel_c = threading.Event()
-            t_c = threading.Timer(0.05, cancel_c.set)
-            t_c.start()
-            self.addCleanup(t_c.cancel)
             session = rl.DirectLoopSession(endpoint=endpoint, model="gpt-4.1")
             t2 = time.monotonic()
-            res = session.run_turn("hi", deadline_at=time.monotonic() + 5.0, cancel_event=cancel_c)
+            res = session.run_turn("hi", deadline_at=time.monotonic() + 5.0, cancel_event=self._timed_cancel())
             self.assertLess(time.monotonic() - t2, 0.5)
             self.assertEqual((res["status"], res["code"], res["detail"]), ("error", c.ENGINE_EXITED, "cancelled"))
             self.assertNotEqual(res["code"], c.DEADLINE_EXCEEDED)
 
-            # (d) Without cancellation, short timeout_s=0.15 raises EgressTimeout / StreamTimeout cleanly.
             t3 = time.monotonic()
             with self.assertRaises(eb.EgressTimeout):
                 broker.open_socket(endpoint, timeout_s=0.15)
@@ -684,6 +682,81 @@ class BoundedDnsAndFinishReasonTests(unittest.TestCase):
                     deadline_at=time.monotonic() + 0.15,
                 ))
             self.assertLess(time.monotonic() - t4, 0.5)
+
+    def test_stalled_reader_large_request_write_observes_cancellation_without_leaks(self) -> None:
+        port = self._start_stalled_peer(rcvbuf=4096)
+        endpoint = f"http://127.0.0.1:{port}/v1/chat/completions"
+        broker = eb.EgressBroker()
+        big_body = b"x" * (8 * 1024 * 1024)
+
+        sock, target = broker.open_socket(endpoint, timeout_s=5.0)
+        try:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            except OSError:
+                pass
+            t0 = time.monotonic()
+            with self.assertRaises(eb.EgressCancelled):
+                broker.write_http_request(
+                    sock, target, "POST", "/v1/chat/completions", {}, big_body,
+                    cancel_event=self._timed_cancel(), timeout_s=5.0,
+                )
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            sock.close()
+
+        real_open = broker.open_socket
+
+        def open_small_sndbuf(*args, **kwargs):
+            s, tgt = real_open(*args, **kwargs)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            except OSError:
+                pass
+            return s, tgt
+
+        with mock.patch.object(broker, "open_socket", side_effect=open_small_sndbuf):
+            client = local_uds.LocalUdsClient(broker=broker)
+            t1 = time.monotonic()
+            with self.assertRaises(local_uds.StreamCancelled):
+                list(client.stream_chat_completion(
+                    endpoint, {"model": "local-m", "messages": [{"role": "user", "content": "y" * (8 * 1024 * 1024)}]},
+                    cancel_event=self._timed_cancel(), deadline_at=time.monotonic() + 5.0,
+                ))
+            self.assertLess(time.monotonic() - t1, 0.5)
+
+    def test_remote_openai_compatible_stream_requests_include_usage_by_default(self) -> None:
+        seen_bodies: list[dict] = []
+
+        def handler(conn, req, _idx, _stop) -> None:
+            body = req["body"]
+            seen_bodies.append(body)
+            include = isinstance(body.get("stream_options"), dict) and body["stream_options"].get("include_usage") is True
+            frame: dict = {"choices": [{"index": 0, "delta": {"content": "remote-ok"}, "finish_reason": "stop"}]}
+            if include:
+                frame["usage"] = {"prompt_tokens": 120, "completion_tokens": 24,
+                                  "prompt_tokens_details": {"cached_tokens": 40}}
+            wire = _sse_frame(frame) + b"data: [DONE]\n\n"
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + wire)
+
+        srv = _MockStreamingServer(handler)
+        self.addCleanup(srv.close)
+        # Default local_engine=None on /v1/chat/completions requests include_usage=True and reports real usage.
+        session = rl.DirectLoopSession(endpoint=srv.endpoint, model="gpt-4.1")
+        res = session.run_turn("hi remote", deadline_at=time.monotonic() + 5.0)
+        self.assertEqual((res["status"], res["text"]), ("ok", "remote-ok"))
+        self.assertEqual(seen_bodies[0].get("stream_options"), {"include_usage": True})
+        gui_u = usage_of(res)
+        self.assertEqual((gui_u["input_tokens"], gui_u["output_tokens"], gui_u["cache_read_tokens"]), (120, 24, 40))
+        # Ollama /api/chat and Anthropic /v1/messages do not inject stream_options.
+        for path, host in (("/api/chat", "127.0.0.1"), ("/v1/messages", "api.anthropic.com")):
+            probe: dict[str, object] = {"stream": True}
+            local_uds._apply_stream_usage_option(probe, path, host, None)
+            self.assertNotIn("stream_options", probe)
+        # Explicit caller stream_options keys are preserved without clobbering include_usage=False.
+        custom: dict[str, object] = {"stream": True, "stream_options": {"include_usage": False, "extra": 1}}
+        local_uds._apply_stream_usage_option(custom, "/v1/chat/completions", "api.openai.com", None)
+        self.assertEqual(custom["stream_options"], {"include_usage": False, "extra": 1})
 
 
 if __name__ == "__main__":

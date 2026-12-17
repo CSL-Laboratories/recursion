@@ -461,6 +461,26 @@ def _request_path(target: EgressTarget, local_profile: LocalEngineProfile | None
     return local_profile.default_path if local_profile is not None else "/v1/chat/completions"
 
 
+def _apply_stream_usage_option(body_dict: dict[str, object], req_path: str, host: str,
+                               local_profile: LocalEngineProfile | None) -> None:
+    if body_dict.get("stream") is not True:
+        return
+    if local_profile is not None:
+        want = local_profile.supports_stream_usage
+    else:
+        clean_path = req_path.split("?", 1)[0].rstrip("/").lower()
+        want = clean_path.endswith("/chat/completions") and host.lower() != "api.anthropic.com"
+    if not want:
+        return
+    existing = body_dict.get("stream_options")
+    if existing is None:
+        body_dict["stream_options"] = {"include_usage": True}
+    elif isinstance(existing, Mapping):
+        merged = dict(existing)
+        merged.setdefault("include_usage", True)
+        body_dict["stream_options"] = merged
+
+
 def _parse_json_frame(data: str) -> tuple[list[StreamChunk], str | None, bool]:
     try:
         parsed = json.loads(data)
@@ -506,9 +526,6 @@ class LocalUdsClient:
         if local_profile is not None:
             for key, val in local_profile.extra_body:
                 body_dict.setdefault(key, val)
-            if local_profile.supports_stream_usage and body_dict.get("stream") is True:
-                body_dict.setdefault("stream_options", {"include_usage": True})
-        body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         connect_timeout = self._limits.connect_timeout_s if rem_pre is None else min(self._limits.connect_timeout_s, rem_pre)
         try:
             sock, target = self._broker.open_socket(
@@ -523,15 +540,22 @@ class LocalUdsClient:
             raise StreamTimeout("stream deadline exceeded during connect") from None
         try:
             rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
-            sock.settimeout(self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post))
+            write_timeout = self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post)
+            sock.settimeout(write_timeout)
+            req_path = _request_path(target, local_profile)
+            _apply_stream_usage_option(body_dict, req_path, target.host, local_profile)
+            body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             req_headers = dict(headers) if isinstance(headers, Mapping) else dict(headers)
             req_headers.setdefault("content-type", "application/json")
             try:
                 self._broker.write_http_request(
-                    sock, target, "POST", _request_path(target, local_profile),
-                    req_headers, body_bytes, auth_provider=auth_provider,
+                    sock, target, "POST", req_path, req_headers, body_bytes,
+                    auth_provider=auth_provider, cancel_event=cancel_event,
+                    timeout_s=write_timeout, clock=self._clock,
                 )
-            except (TimeoutError, socket.timeout):
+            except EgressCancelled:
+                raise StreamCancelled("stream cancelled during write") from None
+            except (EgressTimeout, TimeoutError, socket.timeout):
                 if cancel_event is not None and cancel_event.is_set():
                     raise StreamCancelled("stream cancelled during write") from None
                 raise StreamTimeout("stream deadline exceeded during write") from None

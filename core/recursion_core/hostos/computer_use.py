@@ -6,7 +6,7 @@ desktop input (``click``, ``move``, ``drag``, ``type_text``, ``key_press``, ``sc
   button/key/modifier allowlists, UTF-8 text bounds rejecting NUL and non-printable ASCII
   control characters except ``\\n``/``\\t``, scroll bounds).
 * Mandatory redaction of password / secure-input accessibility nodes so secrets never leak.
-* Bounded screenshot payloads (``<= 2 MiB``) with SHA-256 digest and dimensions.
+* Bounded screenshot payloads (``<= 720_000`` bytes, fitting 1 MiB transport frame after base64).
 * Per-session step and per-minute rate budget enforcement.
 * ``HeadlessDesktopBackend``: deterministic virtual desktop with valid PNG rendering.
 * ``HostDesktopBackend``: lazy OS-native probe & non-shell adapter (``shell=False`` + hard
@@ -50,7 +50,7 @@ OBSERVE_ACTIONS = frozenset({"screenshot", "accessibility_tree"})
 MUTATING_ACTIONS = frozenset({"click", "move", "drag", "type_text", "key_press", "scroll"})
 ALL_ACTIONS = OBSERVE_ACTIONS | MUTATING_ACTIONS
 
-MAX_SCREEN_DIM, MAX_SCREENSHOT_BYTES, MAX_TYPE_TEXT_BYTES = 16384, 2_097_152, 4096
+MAX_SCREEN_DIM, MAX_SCREENSHOT_BYTES, MAX_TYPE_TEXT_BYTES = 16384, 720_000, 4096
 MAX_SCROLL_DELTA, MAX_CLICKS, MAX_TREE_DEPTH, MAX_TREE_NODES = 5000, 3, 16, 256
 _DISALLOWED_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
 

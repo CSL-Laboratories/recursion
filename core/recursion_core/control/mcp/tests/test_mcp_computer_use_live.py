@@ -6,8 +6,8 @@ Exercises:
   vetoed, expired, replayed, wrong plugin_id/kind).
 * Cryptographically bound ``ApprovalGate`` approval executing click, move, drag, type_text,
   key_press, and scroll on ``HeadlessDesktopBackend``.
-* Real valid PNG screenshot bounds (``<= 2 MiB``) and mandatory password-node redaction in
-  ``accessibility_tree``.
+* Real valid PNG screenshot bounds (``<= 720_000`` raw bytes, fitting the 1 MiB control frame
+  after base64 + envelope) and mandatory password-node redaction in ``accessibility_tree``.
 * Strict input validation, step/rate budgets, ``ConnectionBreaker``, ``CoreHealth`` poison,
   ``SystemExit`` containment, and fail-closed ``HostDesktopBackend`` on headless hosts.
 * Live MCP stdio server (``entry.main`` + ``McpClient``) advertising and dispatching
@@ -47,6 +47,7 @@ from recursion_core.control.mcp._ext_computer_use import (
 from recursion_core.control.mcp.client import McpClient, McpServerError
 from recursion_core.control.tests.fakes import FakeKillTree, make_api
 from recursion_core.control_transport import UnixControlServer
+from recursion_core.control_transport.framing import MAX_FRAME_BYTES, encode_frame
 from recursion_core.daemon.control_adapter import DaemonControl
 from recursion_core.hostos.computer_use import (
     MAX_SCREENSHOT_BYTES,
@@ -67,24 +68,16 @@ _SECRET = "TOP-SECRET-API-PASSWORD-98765"
 
 
 class _FakeDaemonRegistry:
-    def get(self, run_id: str) -> object:
-        raise KeyError(run_id)
+    def get(self, run_id: str) -> object: raise KeyError(run_id)
 
 
 class _FakeDaemon:
-    def __init__(self) -> None:
-        self.registry = _FakeDaemonRegistry()
-        self.closed = False
+    def __init__(self) -> None: self.registry, self.closed = _FakeDaemonRegistry(), False
 
 
 class _FakeStarter:
-    def __init__(self) -> None:
-        self.results: dict = {}
-        self.failures: dict = {}
-        self.calls: list = []
-
-    def active(self, _run_id: str) -> bool:
-        return False
+    def __init__(self) -> None: self.results, self.failures, self.calls = {}, {}, []
+    def active(self, _run_id: str) -> bool: return False
 
 
 def _make_composed_daemon(test: unittest.TestCase):
@@ -300,16 +293,34 @@ class ComputerUseSecurityAndValidationTest(unittest.TestCase):
         self.assertEqual(("scope_refused", "step_budget_exceeded"), (step_hit["code"], step_hit["reason"]))
         self._assert_renders_recovery(step_hit)
 
-        # Oversized screenshot (> 2 MiB) refused.
-        class _HugeShot(HeadlessDesktopBackend):
+        # Max-size screenshot fits the 1 MiB control frame; oversized PNGs and giant envelopes refuse cleanly inside the frame.
+        class _SizedShot(HeadlessDesktopBackend):
+            def __init__(self, size: int) -> None:
+                super().__init__()
+                self._size = size
             def observe(self, action: str, arguments: dict) -> dict:
-                blob = b"A" * (MAX_SCREENSHOT_BYTES + 32)
+                blob = b"A" * self._size
                 return {"mime_type": "image/png", "width": 10, "height": 10, "bytes_len": len(blob),
                         "sha256": "0" * 64, "data_base64": base64.b64encode(blob).decode("ascii")}
 
-        huge = ComputerUseBridge(backend=_HugeShot(), allow_observe=True).call({"action": "screenshot"})
-        self.assertEqual(("scope_refused", "screenshot_too_large"), (huge["code"], huge["reason"]))
-        self._assert_renders_recovery(huge)
+        max_ok = ComputerUseBridge(backend=_SizedShot(MAX_SCREENSHOT_BYTES), allow_observe=True).call({"action": "screenshot"})
+        self.assertEqual("ok", max_ok["code"], max_ok)
+        framed_ok = encode_frame({"id": "req-shot-ok", "ok": True, "result": max_ok})
+        self.assertLessEqual(len(framed_ok) - 4, MAX_FRAME_BYTES)
+
+        for over_len in (MAX_SCREENSHOT_BYTES + 1, 1_049_988):
+            huge = ComputerUseBridge(backend=_SizedShot(over_len), allow_observe=True).call({"action": "screenshot"})
+            self.assertEqual(("scope_refused", "screenshot_too_large"), (huge["code"], huge["reason"]))
+            self._assert_renders_recovery(huge)
+            self.assertLessEqual(len(encode_frame({"id": "req-over", "ok": True, "result": huge})) - 4, MAX_FRAME_BYTES)
+
+        class _HugeTree(HeadlessDesktopBackend):
+            def observe(self, action: str, arguments: dict) -> dict:
+                return {"id": "root", "role": "window", "blob": "X" * (MAX_FRAME_BYTES + 4096)}
+
+        too_big = ComputerUseBridge(backend=_HugeTree(), allow_observe=True).call({"action": "accessibility_tree"})
+        self.assertEqual(("scope_refused", "result_too_large"), (too_big["code"], too_big["reason"]))
+        self.assertLessEqual(len(encode_frame({"id": "req-big", "ok": True, "result": too_big})) - 4, MAX_FRAME_BYTES)
 
         # Breaker trip blocks computer-use immediately.
         self.breaker.report(COMPUTER_USE_CONNECTION, "rate_limit")

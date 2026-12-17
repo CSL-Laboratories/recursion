@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from recursion_core.control.mcp._ext_recovery import ext_errors
+from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.hostos.computer_use import (
     ALL_ACTIONS, MUTATING_ACTIONS, OBSERVE_ACTIONS, ActionBudget, ComputerUseBackend,
     ComputerUseDriver, ComputerUseError, HostDesktopBackend,
@@ -44,7 +45,7 @@ COMPUTER_USE_DEFAULT_SCOPE: dict[str, str] = {
     "adapter": "hostos", "environment": "local",
 }
 _ALLOWED_PLATFORMS = frozenset({"linux", "darwin", "win32"})
-_MAX_RESULT_BYTES = 3 * 1024 * 1024
+_MAX_RESULT_BYTES = MAX_FRAME_BYTES - 16_384
 
 
 def computer_use_arguments_digest(arguments: Mapping[str, Any]) -> str:
@@ -324,7 +325,7 @@ class ComputerUseBridge:
 
     @staticmethod
     def _check_json_size(answer: dict[str, Any]) -> dict[str, Any]:
-        encoded = json.dumps(answer, sort_keys=True, allow_nan=False).encode("utf-8")
+        encoded = json.dumps(answer, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
         if len(encoded) > _MAX_RESULT_BYTES:
             return _scope_deny("result_too_large", f"response exceeds {_MAX_RESULT_BYTES} bytes")
         return answer

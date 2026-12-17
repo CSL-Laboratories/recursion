@@ -126,8 +126,8 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "Pause briefly until the rolling one-minute window clears before retrying.",
     ),
     "screenshot_too_large": (
-        "The captured screenshot exceeded the 2 MiB payload limit and was refused.",
-        "Reduce capture dimensions or capture format size so the screenshot fits under 2 MiB.",
+        "The captured screenshot exceeded the 720 KB payload limit for the 1 MiB control frame and was refused.",
+        "Reduce capture dimensions or capture format size so the encoded screenshot fits inside the 1 MiB frame.",
     ),
     "host_desktop_unavailable": (
         "No live local desktop display or native host input backend is available on this host.",

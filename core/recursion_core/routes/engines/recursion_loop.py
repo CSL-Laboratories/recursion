@@ -564,7 +564,17 @@ class RecursionLoopAdapter(RouteAdapter):
                 clock=self._clock, wall_clock=self._wall, stream_id=rid,
             )
             headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
-            on_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
+            caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
+            handle_delta = getattr(handle, "publish_delta", None) if handle is not None else None
+            if callable(caller_delta) and callable(handle_delta):
+                def _combined_delta(chunk: str) -> None:
+                    handle_delta(chunk)
+                    caller_delta(chunk)
+                on_delta: Callable[[str], None] | None = _combined_delta
+            elif callable(handle_delta):
+                on_delta = handle_delta
+            else:
+                on_delta = caller_delta
             on_worker = getattr(handle, "track_worker", None) if handle is not None else None
             on_worker_done = getattr(handle, "worker_done", None) if handle is not None else None
             enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None

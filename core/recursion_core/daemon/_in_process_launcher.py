@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 import uuid
@@ -22,6 +24,7 @@ log = logging.getLogger('recursion_core.daemon.launcher')
 _ENGINE_NAME_RE = re.compile(r'[a-z][a-z0-9_]*')
 IN_PROCESS_ENGINES = frozenset({'recursion_loop'})
 IN_PROCESS_CGROUP_PREFIX = '/in-process/'
+MAX_IN_PROCESS_OUTPUT_BYTES = 1024 * 1024 * 1024
 _DAEMON_LAUNCHERS_LOCK = threading.Lock()
 _DAEMON_LAUNCHERS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
@@ -53,21 +56,95 @@ def _prepare_in_process_context(ctx, engine):
 
 
 def _ensure_in_process_run_dir(state_dir, run_id):
-    if state_dir is None or os.name == 'nt':
-        return
+    if state_dir is None or not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        return None
     try:
         if not state_dir.exists() or state_dir.is_symlink():
-            return
+            return None
         runs_root = state_dir / 'runs'
         if not runs_root.exists() and not runs_root.is_symlink():
             os.mkdir(runs_root, 0o700)
         if runs_root.is_symlink():
-            return
+            return None
         run_dir = runs_root / run_id
         if not run_dir.exists() and not run_dir.is_symlink():
             os.mkdir(run_dir, 0o700)
+        info = os.lstat(run_dir)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            return None
+        euid_fn = getattr(os, 'geteuid', None)
+        if euid_fn is not None and info.st_uid != euid_fn():
+            return None
+        return run_dir
     except OSError:
-        return
+        return None
+
+
+class _BoundedOutputWriter:
+    """Bounded, immediately visible JSONL delta writer for ``runs/<run_id>/stdout.jsonl``."""
+
+    def __init__(self, run_dir, *, max_bytes=MAX_IN_PROCESS_OUTPUT_BYTES):
+        self._lock, self._max_bytes, self._fd, self._written, self._capped = threading.Lock(), max_bytes, None, 0, False
+        path = Path(run_dir) / 'stdout.jsonl'
+        try:
+            if path.is_symlink():
+                return
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    os.close(fd)
+                    return
+                if os.name != 'nt' and hasattr(os, 'fchmod') and (info.st_mode & 0o077):
+                    os.fchmod(fd, 0o600)
+                self._written, self._fd = info.st_size, fd
+            except BaseException:
+                os.close(fd)
+                raise
+        except OSError:
+            log.warning('in-process stdout.jsonl could not be opened under %s', run_dir)
+
+    @property
+    def capped(self):
+        with self._lock:
+            return self._capped
+
+    def _close_locked(self):
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def write_delta(self, text, *, item_id='direct-main'):
+        if not isinstance(text, str) or not text:
+            return False
+        raw = (json.dumps({'method': 'item/agentMessage/delta', 'params': {'itemId': item_id, 'delta': text}},
+                          separators=(',', ':'), ensure_ascii=False) + '\n').encode('utf-8')
+        with self._lock:
+            if self._capped or self._fd is None:
+                return False
+            if self._written + len(raw) > self._max_bytes:
+                self._capped = True
+                self._close_locked()
+                return False
+            try:
+                view = memoryview(raw)
+                while view:
+                    view = view[os.write(self._fd, view):]
+                self._written += len(raw)
+                return True
+            except OSError:
+                log.warning('in-process stdout.jsonl write stopped after OSError')
+                self._capped = True
+                self._close_locked()
+                return False
+
+    def close(self):
+        with self._lock:
+            self._close_locked()
 
 
 def _attach_in_process_launcher(daemon, launcher):
@@ -265,13 +342,14 @@ def in_process_confirm(daemon, cgroup, timeout_s):
 class InProcessHandle:
     """Cancellable run handle for an in-process ``recursion_loop`` execution with truthful Stop."""
 
-    def __init__(self, run_id, engine, *, on_fence=None):
+    def __init__(self, run_id, engine, *, on_fence=None, output_writer=None):
         self.run_id = run_id
         self.engine = engine
         self._cancel = threading.Event()
         self._finished = threading.Event()
         self._lock = threading.Lock()
         self._on_fence = on_fence
+        self._output_writer = output_writer
         self.fenced = []
         self._exit_code = None
         self._closed = False
@@ -328,11 +406,22 @@ class InProcessHandle:
     def output_limit(self):
         return None
 
+    def publish_delta(self, text):
+        writer = self._output_writer
+        if writer is not None:
+            writer.write_delta(text)
+
+    def _close_output(self):
+        writer = self._output_writer
+        if writer is not None:
+            writer.close()
+
     def enter_loop(self):
         with self._lock:
             self._loop_entered = True
 
     def exit_loop(self):
+        self._close_output()
         self._finished.set()
 
     def track_worker(self, worker):
@@ -422,6 +511,7 @@ class InProcessHandle:
         return done
 
     def close(self):
+        self._close_output()
         with self._lock:
             uncompleted = self._exit_code is None
             if not self._has_live_workers_locked():
@@ -435,13 +525,17 @@ class InProcessLoopLauncher:
 
     is_in_process = True
 
-    def __init__(self, engine='recursion_loop', daemon=None, manager=None, state_dir=None):
+    def __init__(self, engine='recursion_loop', daemon=None, manager=None, state_dir=None, *,
+                 max_output_bytes=MAX_IN_PROCESS_OUTPUT_BYTES):
         if not isinstance(engine, str) or not _ENGINE_NAME_RE.fullmatch(engine) or engine not in IN_PROCESS_ENGINES:
             raise ValueError(engine)
+        if type(max_output_bytes) is not int or max_output_bytes < 1:
+            raise ValueError('max_output_bytes must be a positive int')
         self.engine = engine
         self._daemon = daemon
         self._manager = manager
         self._state = Path(state_dir) if state_dir is not None else None
+        self._max_output_bytes = max_output_bytes
         self._lock = threading.Lock()
         self._active = {}
         _attach_in_process_launcher(daemon, self)
@@ -485,8 +579,10 @@ class InProcessLoopLauncher:
             handle.close()
             raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED,
                                              f'daemon_registry_failed:{type(exc).__name__}') from None
+        run_dir = _ensure_in_process_run_dir(self._state, effective_id)
+        if run_dir is not None:
+            handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes)
         if ctx is not None:
-            _ensure_in_process_run_dir(self._state, effective_id)
             ctx.launches += 1
             if not ctx.launched(inproc_cgroup, handle):
                 with self._lock:

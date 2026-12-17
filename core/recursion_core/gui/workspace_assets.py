@@ -25,7 +25,7 @@ __all__ = ["APP_JS"]
 _APP = r"""
 // -- application -----------------------------------------------------------------------------
 const S = { engines: [], byName: new Map(), live: false, mode: "", threads: new Map(), current: null,
-            lineage: new Map(), views: new Map(), polls: new Map(), stopArmed: null, focusRun: null };
+            lineage: new Map(), views: new Map(), polls: new Map(), stopArmed: null, focusRun: null, pendingSeq: 0 };
 const SUGGESTIONS = [
   ["Review my last diff", "Find bugs and risky changes before I merge."],
   ["Explain this repository", "Map the main modules and how they connect."],
@@ -136,8 +136,29 @@ function mergeSubagents(existing, fromLineage) {
   }
   return out;
 }
+function turnKey(x) {
+  return x && x.turn_id ? "t:" + x.turn_id : (x && x.run_id ? "r:" + x.run_id : null);
+}
+function mergeTurns(prevTurns, nextTurns) {
+  const byKey = new Map();
+  for (const p of prevTurns || []) {
+    const k = turnKey(p);
+    if (k) byKey.set(k, p.subagents || []);
+  }
+  return (nextTurns || []).map((x, i) => {
+    const k = turnKey(x);
+    const prevSubs = (k && byKey.get(k)) || (!k && ((prevTurns || [])[i] || {}).subagents) || [];
+    return { ...x, subagents: mergeSubagents(prevSubs, x.subagents) };
+  });
+}
+function findTurn(turns, turnId, runId) {
+  if (!turns || !turns.length) return null;
+  return (turnId && turns.find((x) => x.turn_id === turnId)) ||
+         (runId && turns.find((x) => x.run_id === runId)) ||
+         turns[turns.length - 1];
+}
 function threadFromSession(s) {
-  const turns = (s.turns || []).map((t) => ({ prompt: t.prompt || t.text || "", run_id: t.run_id || null,
+  const turns = (s.turns || []).map((t) => ({ turn_id: t.turn_id || null, prompt: t.prompt || t.text || "", run_id: t.run_id || null,
     engine: t.engine || s.engine, subagents: lineageChildren(t.run_id), context: t.context_turns || 0 }));
   const eng = s.engine || (s.route && s.route.engine) || (turns[0] && turns[0].engine) || "";
   return { id: s.session_id, title: s.title || (turns[0] && turns[0].prompt) || s.session_id, engine: eng,
@@ -351,8 +372,9 @@ async function send(ev) {
   if (!prompt || !engine) return;
   $("composer-input").value = "";
   grow();
-  const thread = S.current ? S.threads.get(S.current) : null;
-  const startThreadId = thread ? thread.id : null;
+  let thread = S.current ? S.threads.get(S.current) : null;
+  let startThreadId = thread ? thread.id : null;
+  let pending = null;
   const wantSub = $("subagent-toggle").checked;
   const subEngine = $("subagent-picker").value;
   const t0 = performance.now();
@@ -364,33 +386,74 @@ async function send(ev) {
   status("Sending");
   const params = { prompt, engine, client_key: key() };
   let r;
-  if (thread && thread.id) {
+  if (!thread) {
+    const pid = "pending-" + (++S.pendingSeq);
+    let finishStart;
+    const starting = new Promise((res) => { finishStart = res; });
+    pending = { id: pid, title: prompt.slice(0, 80), engine, mode: S.mode || "bridged", revision: null,
+                state: "live", turns: [{ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 }],
+                pending: true, starting, finishStart };
+    S.threads.set(pid, pending);
+    S.current = pid;
+    startThreadId = pid;
+    renderRail();
+    r = await dispatch("session.start", params);
+  } else if (thread.pending) {
+    thread.turns.push({ turn_id: null, prompt, run_id: null, engine, subagents: [], context: 0 });
+    renderRail();
+    const resolvedId = await thread.starting;
+    if (!resolvedId) {
+      if (view.content.isConnected) {
+        status("");
+        view.content.replaceChildren();
+        note(view.content, "Not sent: the initial message did not start a session.", "err");
+      }
+      renderRail();
+      syncComposer();
+      return;
+    }
+    thread = S.threads.get(resolvedId) || thread;
+    startThreadId = resolvedId;
     r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
   } else {
-    r = await dispatch("session.start", params);
+    r = await dispatch("session.turn", { ...params, session_id: thread.id, expected_revision: thread.revision || 1 });
   }
   const d = r.data || {};
   const stillViewing = S.current === startThreadId && view.content.isConnected;
   if (stillViewing) status("");
   if (!r.ok) {
+    if (pending) {
+      S.threads.delete(pending.id);
+      if (S.current === pending.id) S.current = null;
+      pending.finishStart(null);
+    }
     if (stillViewing) {
       view.content.replaceChildren();
       note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
     }
+    renderRail();
+    syncComposer();
     return;
   }
   const session = d.session || (d.answer && d.answer.session);
   const runId = d.run_id || null;
   let t = thread;
   if (session && session.session_id) {
+    if (pending) S.threads.delete(pending.id);
     const fresh = threadFromSession({ ...session, mode: d.mode || session.mode });
     t = S.threads.get(fresh.id) || fresh;
     t.revision = fresh.revision || t.revision;
     if (!S.threads.has(t.id)) S.threads.set(t.id, t);
-    if (d.mode === "bridged") t.turns = fresh.turns.map((x, i) => ({ ...x, subagents: (t.turns[i] || {}).subagents || [] }));
-    if (stillViewing) S.current = t.id;
+    if (d.mode === "bridged") t.turns = mergeTurns(t.turns, fresh.turns);
+    if (stillViewing || (pending && S.current === pending.id)) S.current = t.id;
+    if (pending) pending.finishStart(t.id);
+  } else if (pending) {
+    S.threads.delete(pending.id);
+    if (S.current === pending.id) S.current = null;
+    pending.finishStart(null);
   }
-  const turn = t ? t.turns[t.turns.length - 1] : null;
+  const turnId = (d.turn && d.turn.turn_id) || null;
+  const turn = t ? findTurn(t.turns, turnId, runId) : null;
   if (!runId) {
     if (stillViewing) {
       view.content.replaceChildren();
@@ -414,7 +477,8 @@ async function send(ev) {
       session_id: t ? t.id : null, client_key: key() });
     const sd = s.data || {};
     const sub = { run_id: sd.run_id || null, engine: subEngine, code: sd.code, detail: sd.detail || (sd.answer && sd.answer.detail) };
-    if (turn) turn.subagents = [...(turn.subagents || []), sub];
+    const targetTurn = (t && findTurn(t.turns, turnId, runId)) || turn;
+    if (targetTurn) targetTurn.subagents = mergeSubagents(targetTurn.subagents, [sub]);
     if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId, session_id: t ? t.id : null });
     if (view.content.isConnected && S.current === (t ? t.id : startThreadId)) spawnView(view, sub, t0);
     else if (sub.run_id) track(sub.run_id, null, t0, false);
@@ -478,7 +542,7 @@ async function bootstrap(first) {
     const t = threadFromSession(s);
     const had = S.threads.get(t.id);
     if (had) {
-      t.turns.forEach((x, i) => { x.subagents = mergeSubagents((had.turns[i] || {}).subagents, x.subagents); });
+      t.turns = mergeTurns(had.turns, t.turns);
       had.turns.forEach((x) => { x.subagents = mergeSubagents(x.subagents, lineageChildren(x.run_id)); });
     }
     S.threads.set(t.id, had && had.turns.length > t.turns.length ? had : t);

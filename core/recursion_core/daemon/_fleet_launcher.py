@@ -13,6 +13,18 @@ import threading
 from recursion_core.child_env import EnvRefused, build_child_env, policy as _env_policy
 
 from . import END_RECORD, RUN_ID, UNIT
+from ._in_process_launcher import (
+    IN_PROCESS_CGROUP_PREFIX,
+    IN_PROCESS_ENGINES,
+    InProcessHandle,
+    InProcessLoopLauncher,
+    in_process_confirm,
+    in_process_reconcile,
+    in_process_request_stop,
+    in_process_run_id,
+    is_in_process_engine,
+    owns_in_process_run,
+)
 
 log = logging.getLogger('recursion_core.daemon.launcher')
 
@@ -185,3 +197,12 @@ def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
     if opencode_no_update is not None:
         launched['OPENCODE_DISABLE_AUTOUPDATE'] = opencode_no_update
     return validated, launched, Path(route_home)
+
+
+__all__ = [
+    'IN_PROCESS_CGROUP_PREFIX', 'IN_PROCESS_ENGINES', 'InProcessHandle', 'InProcessLoopLauncher',
+    'OUTPUT_LIMIT_FILE', 'exit_code_from_end_record', 'freeze_cgroup', 'guarded_environment',
+    'in_process_confirm', 'in_process_reconcile', 'in_process_request_stop', 'in_process_run_id',
+    'is_in_process_engine', 'owns_in_process_run', 'read_unit_exit_code', 'record_output_limit',
+    'validate_guarded_engine',
+]

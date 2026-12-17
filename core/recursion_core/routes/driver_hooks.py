@@ -25,6 +25,7 @@ from recursion_core.routes import _fleet_drivers as fleet
 from recursion_core.routes import _fleet_pins as pins
 from recursion_core.routes import contract as c
 from recursion_core.routes.engines import opencode as oc
+from recursion_core.routes.engines.recursion_loop import recursion_loop_factory
 from recursion_core.routes.profile_route import ProfileRouteAdapter
 from recursion_core.routes.wrapper_route import WrapperRouteAdapter
 from recursion_core.subscription_routes import WrapperInstall
@@ -33,6 +34,7 @@ parse_wrapper_pin = pins.parse_wrapper_pin
 parse_antigravity_pin = pins.parse_antigravity_pin
 
 FLEET_ENGINES = ("opencode", "grok", "antigravity", "cursor", "gemini_cli", "pi", "hermes", "devin")
+DIRECT_LOOP_ENGINES = ("recursion_loop",)
 OPENCODE_CHILD_ENV = oc.CHILD_ENV
 
 
@@ -249,13 +251,26 @@ FACTORIES = {
     "pi": pi_factory,
     "hermes": hermes_factory,
     "devin": devin_factory,
+    "recursion_loop": recursion_loop_factory,
 }
+DIRECT_LOOP_FACTORIES = {"recursion_loop": recursion_loop_factory}
 
 
-def register(hooks) -> None:
+def register_direct_loop(hooks) -> None:
+    """Register the native in-process ``recursion_loop`` factory into ``hooks.engines``."""
+    engines = getattr(hooks, "engines", None)
+    if engines is None or not callable(getattr(engines, "register", None)):
+        raise TypeError("hooks")
+    for name in DIRECT_LOOP_ENGINES:
+        engines.register(name, DIRECT_LOOP_FACTORIES[name])
+
+
+def register(hooks, *, include_direct_loop: bool = False) -> None:
     """Register every fleet engine factory into ``hooks.engines`` (called once by ``control.hooks.compose()``)."""
     engines = getattr(hooks, "engines", None)
     if engines is None or not callable(getattr(engines, "register", None)):
         raise TypeError("hooks")
     for name in FLEET_ENGINES:
         engines.register(name, FACTORIES[name])
+    if include_direct_loop:
+        register_direct_loop(hooks)

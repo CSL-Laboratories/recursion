@@ -6,7 +6,8 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "check": "node --check run_ui_e2e.mjs && node --check check_e2e_gui.mjs && node --check check_e2e_desktop.mjs && node --check check_e2e_a11y.mjs"
+    "check": "node --check run_ui_e2e.mjs && node --check check_e2e_gui.mjs && node --check check_e2e_desktop.mjs && node --check check_e2e_a11y.mjs",
+    "test:ui": "node -e \"const c=require('node:child_process'),f=require('node:fs'),p=require('node:path'),a=process.argv.slice(1);if(a.includes('--python')){const r=c.spawnSync(process.execPath,['run_ui_e2e.mjs',...a],{stdio:'inherit'});process.exit(r.status??1);}for(const s of ['run_ui_e2e.mjs','check_e2e_gui.mjs','check_e2e_desktop.mjs','check_e2e_a11y.mjs']){c.execFileSync(process.execPath,['--check',s],{stdio:'inherit'});}const j=f.readdirSync('../js').filter(n=>n.endsWith('.mjs')&&n.startsWith('check_')).sort().map(n=>p.join('..','js',n));c.execFileSync(process.execPath,['--test',...j],{stdio:'inherit'});console.log(JSON.stringify({probe:'interactive_agent_human_surface',mode:a.includes('--ci')?'ci':'local',e2e_checked:4,js_suites:j.length,passed:true}));\" --"
   },
   "devDependencies": {
     "axe-core": "4.14.1",

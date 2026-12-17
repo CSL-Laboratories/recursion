@@ -1,0 +1,248 @@
+"""GV-7 executable probe: interactive UI surface, package.json test:ui, and 120 Hz fps bound."""
+
+from __future__ import annotations
+
+import hmac
+import http.client
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_CORE_ROOT = str(_REPO_ROOT / "core")
+if _CORE_ROOT not in sys.path:
+    sys.path.insert(0, _CORE_ROOT)
+
+from recursion_core.control import hooks as control_hooks
+from recursion_core.daemon.gui import LoopbackGUI
+from recursion_core.gui import hooks as gui_hooks
+from recursion_core.gui import surface_render_plan as srp
+from recursion_core.gui import workspace_render
+from recursion_core.gui.client import ControlClient
+from recursion_core.gui.workspace import CSP_PAGE
+from recursion_core.tui import frame_budget as fb
+
+_SECRET = "gv7-ui-surface-token"
+
+
+def _s1_widget_doc(step: int) -> dict:
+    target = {"width": 44, "height": 44}
+    return {
+        "version": "s1.widgets/1",
+        "scope": "#workspace",
+        "theme": {
+            "background": "#ffffff", "text": "#1a1a1a", "large_text": "#595959",
+            "ui": "#767676", "large_pt": 18, "large_bold": False,
+        },
+        "widgets": [
+            {
+                "type": "ComparisonTable", "id": "metrics", "title": "Live metrics", "live": "off",
+                "columns": [
+                    {"id": "metric", "label": "Metric", "kind": "text", "action_id": "sort_m", "target": target},
+                    {"id": "val", "label": "Value", "kind": "number", "action_id": "sort_v", "target": target},
+                ],
+                "sort_key": "val", "direction": "asc",
+                "rows": [
+                    {"id": "r1", "cells": ["Frame", step], "provenance": "https://example.org/frame"},
+                ],
+            },
+            {
+                "type": "DiffAndFormCard", "id": "change", "title": "Delta", "live": "polite",
+                "added_lines": 2, "removed_lines": 1, "reversibility": "reversible", "controls": [],
+                "actions": [{"type": "ActionButton", "label": "Apply", "action_id": "apply", "target": target}],
+            },
+        ],
+    }
+
+
+class _MiniGuiDaemon:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.runs: dict[str, dict] = {}
+
+    def transport(self, method: str, path: str, body: bytes | None):
+        if (method, path) == ("GET", "/v1/routes"):
+            return 200, json.dumps({"routes": []}).encode("utf-8")
+        if (method, path) == ("POST", "/v1/runs/stop"):
+            run_id = json.loads(body or b"{}").get("run_id", "")
+            return 200, json.dumps({"code": "pending", "run_id": run_id, "state": "pending"}).encode("utf-8")
+        return 404, b'{"error":"not_found"}'
+
+    def call(self, method: str, params: dict | None = None) -> dict:
+        with self._lock:
+            if method == "run.list":
+                return {"code": "ok", "runs": list(self.runs.values())}
+            return {"code": "method_unknown", "detail": method}
+
+
+def _door(env: dict) -> bool:
+    offered = env.get("HTTP_AUTHORIZATION")
+    return type(offered) is str and hmac.compare_digest(offered.encode("ascii"), f"Bearer {_SECRET}".encode("ascii"))
+
+
+class InteractiveSurfaceProbe(unittest.TestCase):
+    def test_desktop_e2e_package_json_exposes_test_ui_and_ascii_lf(self) -> None:
+        pkg_path = _REPO_ROOT / "desktop" / "tests" / "e2e" / "package.json"
+        raw = pkg_path.read_bytes()
+        self.assertTrue(all(b < 128 for b in raw))
+        self.assertNotIn(b"\r", raw)
+        pkg = json.loads(raw.decode("ascii"))
+        self.assertIn("check", pkg["scripts"])
+        self.assertIn("test:ui", pkg["scripts"])
+
+        node = shutil.which("node")
+        if node:
+            e2e_dir = pkg_path.parent
+            for script_name in ("run_ui_e2e.mjs", "check_e2e_gui.mjs", "check_e2e_desktop.mjs", "check_e2e_a11y.mjs"):
+                done = subprocess.run([node, "--check", str(e2e_dir / script_name)], capture_output=True, text=True, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_workspace_render_and_loopback_gui_strict_csp(self) -> None:
+        js = workspace_render.RENDER_JS
+        self.assertTrue(js.isascii())
+        for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+            self.assertNotIn(sink, js)
+
+        hooks = control_hooks.Hooks()
+        gui_hooks.register(hooks)
+        hooks.freeze()
+        daemon = _MiniGuiDaemon()
+        client = ControlClient(daemon.transport)
+        gui_hooks.bind_page(client, daemon, hooks)
+
+        with LoopbackGUI(client, _door, port=0) as gui:
+            port = gui.address[1]
+            host = f"127.0.0.1:{port}"
+            origin = f"http://{host}"
+
+            def _req(method: str, path: str, body: dict | None = None, extra_headers: dict | None = None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+                    hdrs = {"Host": host, "Authorization": f"Bearer {_SECRET}"}
+                    if method == "POST":
+                        hdrs.update({"Origin": origin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json"})
+                    if extra_headers:
+                        hdrs.update(extra_headers)
+                    data = b"" if body is None else json.dumps(body).encode("utf-8")
+                    if method == "POST":
+                        hdrs["Content-Length"] = str(len(data))
+                    for k, v in hdrs.items():
+                        conn.putheader(k, v)
+                    conn.endheaders(data if method == "POST" else None)
+                    resp = conn.getresponse()
+                    return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+                finally:
+                    conn.close()
+
+            status, headers, _html = _req("GET", "/workspace", extra_headers={"Sec-Fetch-Site": "none"})
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["content-security-policy"], CSP_PAGE)
+
+            js_status, js_headers, js_body = _req(
+                "GET", "/workspace/app.js", extra_headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
+            )
+            self.assertEqual(js_status, 200)
+            self.assertIn("text/javascript", js_headers["content-type"])
+            self.assertIn(b"export function paintPlan", js_body)
+
+            post_status, _hdrs, raw = _req(
+                "POST",
+                "/api/workspace/dispatch",
+                {"op": "surface.compile", "params": {"doc": _s1_widget_doc(1)}},
+            )
+            self.assertEqual(post_status, 200)
+            compiled = json.loads(raw.decode("utf-8"))
+            self.assertEqual(compiled["code"], "ok", compiled)
+            self.assertTrue(compiled["plan"]["fits_120hz_budget"])
+
+    def test_frame_budget_120hz_priority_coalescing_and_stop_fence(self) -> None:
+        self.assertEqual(fb.SLOT_NS_120HZ, 8_333_333)
+        self.assertEqual(fb.FRAME_HZ, 120)
+        clock = fb.VirtualClock()
+        sched = fb.FrameScheduler(period_ns=fb.SLOT_NS_120HZ, cost_ns_per_op=1000, clock=clock)
+        order: list[str] = []
+        for lane in reversed(fb.LANES):
+            self.assertTrue(sched.offer(lane, lane, 1, lambda _o, _c, ln=lane: order.append(ln)))
+        sched.run_frame()
+        self.assertEqual(order, list(fb.LANES))
+
+        patches: list[int] = []
+        sched.on_patch = lambda: patches.append(1)
+        clock.advance(fb.SLOT_NS_120HZ)
+        for _ in range(32):
+            self.assertTrue(sched.note_token())
+        sched.run_frame()
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(sched.coalesced, 31)
+
+        retired = sched.stop()
+        self.assertEqual(retired, 1)
+        self.assertFalse(sched.offer(fb.VIEWPORT, "stale", 1, lambda _o, _c: None, epoch=retired))
+        self.assertEqual(sched.resume(), 2)
+
+    def test_hyperopt_interactive_surface_120hz_fps_bound(self) -> None:
+        viewport = srp.Viewport(1280, 800, 1000)
+        sched = fb.FrameScheduler(period_ns=fb.SLOT_NS_120HZ, clock=time.perf_counter_ns)
+        state: dict[str, object] = {"step": 0, "prev": srp.compile_surface_plan(_s1_widget_doc(0), viewport, target="webgpu")}
+        damage_counts: list[int] = []
+
+        def _render_patch() -> None:
+            step = int(state["step"]) + 1
+            state["step"] = step
+            curr = srp.compile_surface_plan(_s1_widget_doc(step), viewport, target="webgpu")
+            self.assertTrue(curr.fits_120hz_budget)
+            prev = state["prev"]
+            patch = srp.diff_render_plans(prev, curr)
+            self.assertFalse(patch.full)
+            self.assertGreaterEqual(len(patch.regions), 1)
+            self.assertLessEqual(len(patch.regions), srp.MAX_SCISSOR_REGIONS)
+            damage_counts.append(len(patch.regions))
+            state["prev"] = curr
+
+        sched.on_patch = _render_patch
+
+        def _run_one_frame() -> float:
+            t0 = time.perf_counter()
+            sched.offer(fb.INPUT_ECHO, "key", 1, lambda _o, _c: None)
+            for _ in range(8):
+                sched.note_token()
+            sched.run_frame()
+            return (time.perf_counter() - t0) * 1000.0
+
+        for _ in range(12):
+            _run_one_frame()
+        damage_counts.clear()
+
+        frame_count = 120
+        t_start = time.perf_counter()
+        frame_times_ms = [_run_one_frame() for _ in range(frame_count)]
+        total_s = max(time.perf_counter() - t_start, 1e-9)
+        fps = frame_count / total_s
+
+        frame_times_ms.sort()
+        frame_p99_ms = frame_times_ms[int(0.99 * (len(frame_times_ms) - 1))]
+        limit_hz = 120.0
+        metrics = {
+            "probe": "interactive_agent_human_surface",
+            "metric": "fps",
+            "value": round(fps, 2),
+            "frame_p99_ms": round(frame_p99_ms, 3),
+            "limit": limit_hz,
+            "unit": "hz",
+            "frames": frame_count,
+            "passed": fps >= limit_hz,
+        }
+        print(json.dumps(metrics, sort_keys=True), flush=True)
+        self.assertEqual(len(damage_counts), frame_count)
+        self.assertGreaterEqual(fps, limit_hz, f"fps={fps:.2f}hz below {limit_hz}hz")
+        self.assertLessEqual(frame_p99_ms, fb.SLOT_NS_120HZ / 1e6, f"frame_p99_ms={frame_p99_ms:.3f}ms")
+
+
+if __name__ == "__main__":
+    unittest.main()

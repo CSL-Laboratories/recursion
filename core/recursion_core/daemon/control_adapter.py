@@ -53,7 +53,6 @@ import errno
 import hmac
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -79,12 +78,13 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
+from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from ._run_observers import RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes, _unit_bytes
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
-from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
-                       private_dir, require_launcher_platform)
+from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
+                       bound_run, private_dir, require_launcher_platform)
 from .plugins import LEDGER_FILE, REVOCATION_FILE, PluginHost
 
 log = logging.getLogger(__name__)
@@ -390,13 +390,14 @@ def _json_object(pairs):
     return obj
 
 
-def load_routes(path):
+def load_routes(path, *, wired_engines=None):
     """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
 
     Each entry is the route part of a ``recursion.route/v0`` request (model, connection, and the
     engine's own fields) plus ``deadline_s`` and an optional absolute ``binary``. Nothing is
     defaulted: an engine with no entry cannot be started. A repeated key in any object is refused.
-    The file must be a regular file of ours that no one else can write.
+    The file must be a regular file of ours that no one else can write. ``wired_engines`` defaults
+    to ``WIRED_ENGINES``; ``compose_control`` passes ``hooks.engines.names()``.
     """
     require_launcher_platform()  # the owner check below needs a uid
     path = Path(path)
@@ -410,29 +411,7 @@ def load_routes(path):
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
-    routes = data.get('routes') if isinstance(data, dict) else None
-    if not isinstance(routes, dict):
-        raise RoutesUnreadable('routes file has no "routes" object')
-    out = {}
-    for engine, entry in routes.items():
-        if engine not in WIRED_ENGINES or not isinstance(entry, dict):
-            raise RoutesUnreadable(f'route {engine!r}: only claude_code and codex are wired')
-        deadline = entry.get('deadline_s')
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        try:
-            seconds = float(deadline)
-        except OverflowError:
-            raise RoutesUnreadable(f'route {engine}: deadline_s') from None
-        if not math.isfinite(seconds):  # json.loads reads NaN and Infinity; neither is a deadline
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        binary = entry.get('binary')
-        if binary is not None and not (isinstance(binary, str) and os.path.isabs(binary)):
-            raise RoutesUnreadable(f'route {engine}: binary must be an absolute path')
-        route = {k: v for k, v in entry.items() if k not in ('deadline_s', 'binary')}
-        route['engine'] = engine
-        out[engine] = {'route': route, 'deadline_s': seconds, 'binary': binary}
-    return out
+    return parse_routes_data(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES, error_cls=RoutesUnreadable)
 
 
 def route_connection(entry):
@@ -775,7 +754,7 @@ class DaemonControl:
     """``call(method, params) -> dict`` for the socket, the CLI and the GUI."""
 
     def __init__(self, api, registry, daemon, starter, state_dir, *, routes=None, plugins=None, breaker=None,
-                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None):
+                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None, wired_engines=None):
         self.api, self.registry, self.daemon, self.starter = api, registry, daemon, starter
         self._list_reply_bytes = list_reply_bytes
         self._state = Path(state_dir)
@@ -786,6 +765,7 @@ class DaemonControl:
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
         self._run_observers = RunObserverRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
+        self._wired_engines = WIRED_ENGINES if wired_engines is None else tuple(wired_engines)
 
     def add_run_observer(self, observer):
         self._run_observers.add(observer)
@@ -905,14 +885,19 @@ class DaemonControl:
             return self._dispatch_table(method, params, principal)
         return self._answer(method, params, 0, principal)
 
-    def route_records(self):
+    def route_records(self, *, wired_engines=None):
         """The route inventory: what this daemon can launch, what it serves, and its plugins.
 
         Read from the routes the daemon loaded and the plugin host, at the time of the call.
         No bar is claimed: the daemon records no bar evidence, so every row is beta (O50).
         """
+        if wired_engines is not None:
+            engines = tuple(wired_engines)
+        else:
+            engines = tuple(engine for engine in self._wired_engines
+                            if engine in WIRED_ENGINES or engine in self._routes)
         records = []
-        for engine in WIRED_ENGINES:
+        for engine in engines:
             entry = self._routes.get(engine)
             record = {'id': f'engine:{engine}', 'class': 'engine', 'engine': engine, 'sign_in': '',
                       'configured': False, 'maturity': 'beta', 'beta': True, 'bars': {}}
@@ -1421,17 +1406,6 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     if not isinstance(manager, EngineUnitManager):
         raise TypeError('compose_control needs an EngineUnitManager')
     state_dir = Path(state_dir)
-    if routes is None:
-        config = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion' / ROUTES_FILE
-        try:
-            routes = load_routes(config)
-        except RoutesUnreadable as exc:
-            log.error('no route can start: %s', exc)
-            routes = {}
-    for engine, entry in sorted(routes.items()):
-        unsupported = route_unsupported(entry)
-        if unsupported is not None:
-            log.error('route %s cannot start (%s): %s', engine, route_contract.LAUNCH_REFUSED, unsupported)
     config_dir = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion'
     registry = DurableRunRegistry(daemon.registry, processes=pid_alive(manager))
     # Before any store is opened. SystemExit is not an Exception, so the open below does not catch it,
@@ -1442,6 +1416,17 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     # Every installed lane's registrant registers once and the tables freeze, before any store is opened. A registrant
     # that fails stops the start (HookError); nothing has been opened yet.
     hooks = control_hooks.compose() if hooks is None else hooks
+    if routes is None:
+        config = config_dir / ROUTES_FILE
+        try:
+            routes = load_routes(config, wired_engines=hooks.engines.names())
+        except RoutesUnreadable as exc:
+            log.error('no route can start: %s', exc)
+            routes = {}
+    for engine, entry in sorted(routes.items()):
+        unsupported = route_unsupported(entry)
+        if unsupported is not None:
+            log.error('route %s cannot start (%s): %s', engine, route_contract.LAUNCH_REFUSED, unsupported)
     stored = breaker = breaker_unavailable = None
     route_breaker = ConnectionBreaker(clock)
     try:
@@ -1457,19 +1442,16 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
     plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **(plugin_options or {}))
-    adapters = {}
-    for engine, cls in (('claude_code', ClaudeCodeAdapter), ('codex', CodexAdapter)):
-        entry = routes.get(engine)
-        launcher = ProductionLauncher(engine, daemon, manager, state_dir)
-        options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
-        adapters[engine] = cls(launcher, clock, no_custody, environ, **options)
+    launcher_factory = make_fleet_launcher(daemon, manager, state_dir, ProductionLauncher, GuardedProductionLauncher)
+    adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable)
     api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)
     control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
                             breaker=breaker, breaker_store='durable' if breaker is not None
-                            else f'unavailable: {breaker_unavailable}', hooks=hooks)
+                            else f'unavailable: {breaker_unavailable}', hooks=hooks,
+                            wired_engines=hooks.engines.names())
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
     if loaded_settings is None:

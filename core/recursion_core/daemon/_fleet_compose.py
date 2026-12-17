@@ -1,0 +1,91 @@
+"""Multi-CLI fleet adapter and route-loading helpers for ``daemon.control_adapter``."""
+
+from __future__ import annotations
+
+import math
+import os
+
+from recursion_core.child_env import profile_for as child_env_profile_for
+
+
+def _entry_option(entry, *keys):
+    if not isinstance(entry, dict):
+        return None
+    for key in keys:
+        if key in entry and entry[key] is not None:
+            return entry[key]
+    route = entry.get('route')
+    if isinstance(route, dict):
+        for key in keys:
+            if key in route and route[key] is not None:
+                return route[key]
+    return None
+
+
+def parse_routes_data(data, *, wired_engines, default_wired, error_cls):
+    """Validate parsed ``routes.json`` data against ``wired_engines`` and build route entries."""
+    routes = data.get('routes') if isinstance(data, dict) else None
+    if not isinstance(routes, dict):
+        raise error_cls('routes file has no "routes" object')
+    allowed = default_wired if wired_engines is None else tuple(wired_engines)
+    out = {}
+    for engine, entry in routes.items():
+        if engine not in allowed or not isinstance(entry, dict):
+            if allowed == default_wired:
+                raise error_cls(f'route {engine!r}: only claude_code and codex are wired')
+            raise error_cls(f'route {engine!r}: engine is not wired')
+        deadline = entry.get('deadline_s')
+        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
+            raise error_cls(f'route {engine}: deadline_s')
+        try:
+            seconds = float(deadline)
+        except OverflowError:
+            raise error_cls(f'route {engine}: deadline_s') from None
+        if not math.isfinite(seconds):  # json.loads reads NaN and Infinity; neither is a deadline
+            raise error_cls(f'route {engine}: deadline_s')
+        binary = entry.get('binary')
+        if binary is not None and not (isinstance(binary, str) and os.path.isabs(binary)):
+            raise error_cls(f'route {engine}: binary must be an absolute path')
+        route = {k: v for k, v in entry.items() if k not in ('deadline_s', 'binary')}
+        route['engine'] = engine
+        out[engine] = {'route': route, 'deadline_s': seconds, 'binary': binary}
+    return out
+
+
+def make_fleet_launcher(daemon, manager, state_dir, production_cls, guarded_cls):
+    """Return an engine -> launcher factory selecting ``ProductionLauncher`` or ``GuardedProductionLauncher``."""
+    def factory(engine):
+        if child_env_profile_for(engine) is not None:
+            return production_cls(engine, daemon, manager, state_dir)
+        return guarded_cls(engine, daemon, manager, state_dir)
+    return factory
+
+
+def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, environ):
+    """Build one route adapter per registered factory in ``hooks.engines`` order.
+
+    Seeded adapters keep their exact order when no extra engines are registered; any fleet engine
+    registered via ``routes.driver_hooks`` (or another registrant) is constructed through its factory,
+    forwarding optional ``binary`` and JSON wrapper/Antigravity pin metadata when present.
+    """
+    adapters = {}
+    for engine, factory in hooks.engines.items():
+        entry = routes.get(engine)
+        engine_launcher = launcher_factory(engine)
+        options = {}
+        if isinstance(entry, dict) and entry.get('binary'):
+            options['binary'] = entry['binary']
+        if engine in ('pi', 'hermes'):
+            raw_wrapper = _entry_option(entry, 'wrapper')
+            if raw_wrapper is not None:
+                options['wrapper'] = raw_wrapper
+        elif engine == 'cursor':
+            raw_pin = _entry_option(entry, 'wrapper', 'pin')
+            if raw_pin is not None:
+                options['pin'] = raw_pin
+        elif engine == 'antigravity':
+            raw_pin = _entry_option(entry, 'antigravity_pin', 'pin')
+            if raw_pin is not None:
+                options['pin'] = raw_pin
+        adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
+    return adapters

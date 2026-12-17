@@ -257,7 +257,9 @@ class DaemonSessionsBridge:
                 runs = self._session_runs.get(session_id)
                 if runs is not None and run_id in runs:
                     runs.remove(run_id)
-                self._managed_runs.pop(run_id, None)
+                prev = self._managed_runs.get(run_id)
+                tenant = prev[2] if prev is not None else "default"
+                self._managed_runs[run_id] = ("aborted_turn", session_id, tenant)
             self._release_pending_turn(session_id)
             self._recompute_session_status(session_id)
 

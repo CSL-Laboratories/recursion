@@ -476,6 +476,9 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         self.assertEqual(len(stopped_rids), 1)
         after = control.call("session.status", {"session_id": root_id})
         self.assertEqual(after["session"]["status"], "active")
+        # Subsequent session.list must NOT promote the aborted turn run into a standalone root session.
+        listed = control.call("session.list", {})
+        self.assertEqual([s["session_id"] for s in listed["sessions"]], [root_id])
 
 
 if __name__ == "__main__":

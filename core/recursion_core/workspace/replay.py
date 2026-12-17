@@ -1,0 +1,494 @@
+"""Deterministic t0 CoW reset, wrong-node replay, and counterfactual RL fixtures.
+
+Restores exact t0 workspace state via O(1) persistent AVL forks on ``vfs.overlay``,
+verifies ``pre_state_hash`` bit-for-bit, replays original and corrected tool
+trajectories against the identical CoT-stripped ``SplitRubric`` grader with
+``replay_drift == 0.0``, and compiles caught failures into executable
+``rl_fixture.v1`` counterfactual tasks whose constraint flips dynamically change
+required ground-truth state.
+
+CLI entrypoint:
+    python -X utf8 -B -m recursion_core.workspace.replay --demo-wrong-node
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import json
+import sqlite3
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from recursion_core.events import db as events_db
+from recursion_core.events import hooks as events_hooks
+from recursion_core.events import turn_codec
+from recursion_core.vfs import names as vfs_names
+from recursion_core.vfs.capture import snapshot_from_files
+from recursion_core.vfs.overlay import Branch, Head, Mount, View
+from recursion_core.workspace.flight_recorder import (
+    AmbientBoundary,
+    CausalFlightRecorder,
+    FlightBundle,
+    PromotionPolicy,
+    load_persisted_steps,
+)
+from recursion_core.workspace.split_rubric import GradeVerdict, RubricCheck, SplitRubric
+
+__all__ = [
+    "CounterfactualRLFixture", "RL_FIXTURE_SCHEMA", "ReplayDriftError", "ReplayReport",
+    "TrajectoryAction", "actions_from_bundle", "compile_counterfactual_rl_fixture",
+    "execute_trajectory", "main", "replay_and_grade", "reset_to_t0", "run_wrong_node_demo",
+]
+
+RL_FIXTURE_SCHEMA = "rl_fixture.v1"
+DEMO_SCHEMA = "wrong_node_replay_demo.v1"
+
+
+class ReplayDriftError(RuntimeError):
+    """Raised when t0 restoration or replay diverges from the captured state hash."""
+
+
+@dataclass(frozen=True)
+class TrajectoryAction:
+    """One deterministic replayable action against a forked VFS branch."""
+
+    tool: str
+    path: str | None = None
+    args: dict | None = None
+    output: str = ""
+    exit_code: int = 0
+    span_id: str = "span-root"
+    parent_span_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplayReport:
+    """Verification receipt for deterministic t0 reset and paired trajectory replay."""
+
+    t0_pre_state_hash: str
+    t0_reset_before_original_verified: bool
+    t0_reset_before_corrected_verified: bool
+    original_post_state_hash: str
+    replayed_original_post_state_hash: str
+    corrected_post_state_hash: str | None
+    replay_drift: float
+    original_verdict: GradeVerdict
+    replayed_original_verdict: GradeVerdict
+    corrected_verdict: GradeVerdict | None
+
+    def to_dict(self) -> dict:
+        return {
+            "t0_pre_state_hash": self.t0_pre_state_hash,
+            "t0_reset_before_original_verified": self.t0_reset_before_original_verified,
+            "t0_reset_before_corrected_verified": self.t0_reset_before_corrected_verified,
+            "original_post_state_hash": self.original_post_state_hash,
+            "replayed_original_post_state_hash": self.replayed_original_post_state_hash,
+            "corrected_post_state_hash": self.corrected_post_state_hash,
+            "replay_drift": self.replay_drift,
+            "original_verdict": self.original_verdict.to_dict(),
+            "replayed_original_verdict": self.replayed_original_verdict.to_dict(),
+            "corrected_verdict": self.corrected_verdict.to_dict() if self.corrected_verdict else None,
+        }
+
+
+def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
+    files: dict[str, bytes] = {}
+    blobs = bundle.boundary.content_blobs
+    for mapping in (bundle.boundary.read_pre_values, bundle.boundary.write_pre_values):
+        for path, sha in mapping.items():
+            if sha is not None and sha in blobs:
+                files[path] = blobs[sha]
+    return Mount(snapshot_from_files(files))
+
+
+def reset_to_t0(bundle: FlightBundle, *, mount: Mount | None = None, head: Head | None = None) -> tuple[Mount, Branch, str]:
+    """Restore exact t0 state via O(1) persistent AVL fork and verify ``pre_state_hash``."""
+    active_mount = mount if mount is not None else bundle.t0_mount
+    active_head = head if head is not None else bundle.t0_head
+    if active_mount is not None and active_head is not None:
+        forked = active_mount.fork_head(active_mount.main, active_head)
+    else:
+        active_mount = _reconstruct_mount_from_boundary(bundle)
+        forked = active_mount.fork(active_mount.main)
+    restored_hash = forked.view().tree_digest()
+    if restored_hash != bundle.boundary.pre_state_hash:
+        raise ReplayDriftError(f"t0 hash mismatch: expected {bundle.boundary.pre_state_hash}, got {restored_hash}")
+    return active_mount, forked, restored_hash
+
+
+def actions_from_bundle(bundle: FlightBundle) -> tuple[TrajectoryAction, ...]:
+    """Extract replayable deterministic actions from captured ``bundle.steps``."""
+    return tuple(
+        TrajectoryAction(step.tool, step.path, dict(step.args), step.output, step.exit_code,
+                         step.span_id, step.parent_span_id)
+        for step in bundle.steps
+    )
+
+
+def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, ambient_boundary: AmbientBoundary,
+                       recorder: CausalFlightRecorder | None = None, failed: bool = False, hard_task: bool = False,
+                       assistant_claim: str = "", cot_trace: str = "") -> FlightBundle:
+    """Run ``actions`` deterministically against ``branch`` and return the resulting ``FlightBundle``."""
+    owns_recorder = recorder is None
+    active_recorder = recorder if recorder is not None else CausalFlightRecorder(
+        policy=PromotionPolicy(promote_failed=False, promote_fail_to_recover=False, hard_pass_sample_rate=0.0)
+    )
+    try:
+        session = active_recorder.start_session(run_id, mount, branch, ambient_boundary=ambient_boundary)
+        for act in actions:
+            args = dict(act.args or {})
+            if act.tool == "vfs.cat":
+                session.read_file(act.path or args["path"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+            elif act.tool == "vfs.ls":
+                session.list_dir(act.path or args.get("path", "/"), span_id=act.span_id, parent_span_id=act.parent_span_id)
+            elif act.tool == "vfs.search":
+                session.search_files(args["pattern"], prefix=args.get("prefix", act.path or "/"),
+                                     span_id=act.span_id, parent_span_id=act.parent_span_id)
+            elif act.tool == "vfs.write":
+                content = args["content_utf8"] if "content_utf8" in args else args.get("content", "")
+                session.write_file(act.path or args["path"], content, span_id=act.span_id, parent_span_id=act.parent_span_id)
+            elif act.tool == "vfs.delete":
+                session.delete_file(act.path or args["path"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+            elif act.tool == "vfs.apply_patch":
+                session.apply_patch(args["patch"], span_id=act.span_id, parent_span_id=act.parent_span_id)
+            else:
+                session.record_tool_output(act.tool, act.output, path=act.path, args=args, exit_code=act.exit_code,
+                                           span_id=act.span_id, parent_span_id=act.parent_span_id)
+        replayed_bundle, _receipt = session.finish(
+            failed=failed, hard_task=hard_task, assistant_claim=assistant_claim, cot_trace=cot_trace,
+        )
+        return replayed_bundle
+    finally:
+        if owns_recorder:
+            active_recorder.shutdown()
+
+
+def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
+                          orig_verdict: GradeVerdict, replay_verdict: GradeVerdict) -> float:
+    checks = (
+        captured.boundary.pre_state_hash == replayed.boundary.pre_state_hash,
+        captured.boundary.post_state_hash == replayed.boundary.post_state_hash,
+        captured.boundary.write_post_values == replayed.boundary.write_post_values,
+        orig_verdict.verdict == replay_verdict.verdict,
+        orig_verdict.rubric_score == replay_verdict.rubric_score,
+        orig_verdict.state_claim_divergence == replay_verdict.state_claim_divergence,
+    )
+    return round(sum(1 for ok in checks if not ok) / float(len(checks)), 6)
+
+
+def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_actions=None,
+                     corrected_claim: str = "", corrected_cot: str = "",
+                     recorder: CausalFlightRecorder | None = None, mount: Mount | None = None) -> ReplayReport:
+    """Reset to t0, replay failing trajectory (verify FAIL & drift 0.0), reset again, replay corrected."""
+    original_verdict = rubric.grade(bundle)
+    active_mount, branch_orig, hash_orig = reset_to_t0(bundle, mount=mount)
+    t0_ok_1 = hash_orig == bundle.boundary.pre_state_hash
+    replayed_orig = execute_trajectory(
+        active_mount, branch_orig, actions_from_bundle(bundle), run_id=f"{bundle.run_id}-replay-orig",
+        ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=(bundle.outcome == "fail"),
+        hard_task=bundle.hard_task, assistant_claim=bundle.assistant_claim, cot_trace=bundle.cot_trace,
+    )
+    replayed_orig_verdict = rubric.grade(replayed_orig)
+    drift = _compute_replay_drift(bundle, replayed_orig, original_verdict, replayed_orig_verdict)
+    t0_ok_2, corrected_verdict, corrected_post_hash = False, None, None
+    if corrected_actions is not None:
+        active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle, mount=active_mount)
+        t0_ok_2 = hash_corr == bundle.boundary.pre_state_hash
+        replayed_corr = execute_trajectory(
+            active_mount_2, branch_corr, corrected_actions, run_id=f"{bundle.run_id}-replay-corr",
+            ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=False, hard_task=bundle.hard_task,
+            assistant_claim=corrected_claim, cot_trace=corrected_cot,
+        )
+        corrected_verdict = rubric.grade(replayed_corr)
+        corrected_post_hash = replayed_corr.boundary.post_state_hash
+    return ReplayReport(
+        t0_pre_state_hash=bundle.boundary.pre_state_hash,
+        t0_reset_before_original_verified=t0_ok_1, t0_reset_before_corrected_verified=t0_ok_2,
+        original_post_state_hash=bundle.boundary.post_state_hash,
+        replayed_original_post_state_hash=replayed_orig.boundary.post_state_hash,
+        corrected_post_state_hash=corrected_post_hash, replay_drift=drift,
+        original_verdict=original_verdict, replayed_original_verdict=replayed_orig_verdict,
+        corrected_verdict=corrected_verdict,
+    )
+
+
+@dataclass(frozen=True)
+class CounterfactualRLFixture:
+    """Executable ``rl_fixture.v1`` compiled from a caught failure with a counterfactual flip."""
+
+    schema: str
+    fixture_id: str
+    source_run_id: str
+    pre_state_hash: str
+    original_ambient: AmbientBoundary
+    flipped_ambient: AmbientBoundary
+    original_rubric: SplitRubric
+    flipped_rubric: SplitRubric
+    t0_mount: Mount
+    t0_head: Head
+    flip_summary: dict
+
+    def evaluate(self, actions, *, run_id: str = "rl-eval", use_flipped: bool = True,
+                 assistant_claim: str = "", cot_trace: str = "") -> tuple[FlightBundle, GradeVerdict]:
+        """Fork exact t0 in O(1), execute ``actions``, and grade under flipped or original rubric."""
+        forked = self.t0_mount.fork_head(self.t0_mount.main, self.t0_head)
+        if forked.view().tree_digest() != self.pre_state_hash:
+            raise ReplayDriftError("fixture t0 state hash drifted")
+        ambient = self.flipped_ambient if use_flipped else self.original_ambient
+        rubric = self.flipped_rubric if use_flipped else self.original_rubric
+        bundle = execute_trajectory(
+            self.t0_mount, forked, actions, run_id=run_id, ambient_boundary=ambient,
+            hard_task=True, assistant_claim=assistant_claim, cot_trace=cot_trace,
+        )
+        return bundle, rubric.grade(bundle)
+
+    def to_dict(self) -> dict:
+        return {
+            "schema": self.schema, "fixture_id": self.fixture_id, "source_run_id": self.source_run_id,
+            "pre_state_hash": self.pre_state_hash,
+            "original_ambient": self.original_ambient.to_dict(redact_env_secrets=True),
+            "flipped_ambient": self.flipped_ambient.to_dict(redact_env_secrets=True),
+            "flip_summary": dict(self.flip_summary),
+            "original_rubric": self.original_rubric.to_dict(), "flipped_rubric": self.flipped_rubric.to_dict(),
+        }
+
+
+def compile_counterfactual_rl_fixture(
+    bundle: FlightBundle, rubric: SplitRubric, *, flip_constraints: dict[str, str] | None = None,
+    flip_feature_flags: dict[str, bool] | None = None, flip_permissions: tuple[str, ...] | None = None,
+    old_target_path: str | None = None, new_target_path: str | None = None, mount: Mount | None = None,
+) -> CounterfactualRLFixture:
+    """Compile a caught failure into an executable ``rl_fixture.v1`` with a counterfactual flip."""
+    active_mount = mount if mount is not None else bundle.t0_mount
+    active_head = bundle.t0_head
+    if active_mount is None or active_head is None:
+        active_mount = _reconstruct_mount_from_boundary(bundle)
+        active_head = active_mount.main.head
+    t0_hash = View(active_mount.base, active_head).tree_digest()
+    if t0_hash != bundle.boundary.pre_state_hash:
+        raise ReplayDriftError("cannot compile fixture: t0 hash mismatch")
+    flipped_ambient = bundle.ambient_boundary.with_updates(
+        permissions=flip_permissions, feature_flags=flip_feature_flags, target_constraints=flip_constraints,
+    )
+    old_canon = vfs_names.canonical(old_target_path) if old_target_path is not None else None
+    new_canon = vfs_names.canonical(new_target_path) if new_target_path is not None else None
+    flipped_checks: list[RubricCheck] = []
+    for check in rubric.checks:
+        if check.kind == "only_allowed_writes" and old_canon and new_canon:
+            updated = tuple(new_canon if vfs_names.canonical(p) == old_canon else vfs_names.canonical(p)
+                            for p in (check.expected or ()))
+            flipped_checks.append(RubricCheck(check.check_id, check.kind, expected=updated, weight=check.weight))
+        elif check.kind == "file_unchanged" and old_canon and new_canon and check.path == new_canon:
+            flipped_checks.append(RubricCheck(check.check_id, "file_unchanged", path=old_canon, weight=check.weight))
+        elif check.path == old_canon and old_canon and new_canon:
+            flipped_checks.append(RubricCheck(check.check_id, check.kind, path=new_canon,
+                                              key_path=check.key_path, expected=check.expected, weight=check.weight))
+        elif check.kind == "constraint_equals" and flip_constraints and check.key_path in flip_constraints:
+            flipped_checks.append(RubricCheck(check.check_id, check.kind, key_path=check.key_path,
+                                              expected=flip_constraints[check.key_path], weight=check.weight))
+        elif check.kind == "feature_flag_equals" and flip_feature_flags and check.key_path in flip_feature_flags:
+            flipped_checks.append(RubricCheck(check.check_id, check.kind, key_path=check.key_path,
+                                              expected=bool(flip_feature_flags[check.key_path]), weight=check.weight))
+        else:
+            flipped_checks.append(check)
+    if flip_feature_flags:
+        existing_flags = {c.key_path for c in flipped_checks if c.kind == "feature_flag_equals"}
+        for flag_name, flag_val in sorted(flip_feature_flags.items()):
+            if flag_name not in existing_flags:
+                flipped_checks.append(RubricCheck(f"flag_{flag_name}", "feature_flag_equals",
+                                                  key_path=flag_name, expected=bool(flag_val), weight=1.0))
+    flipped_rubric = SplitRubric(tuple(flipped_checks), rubric_id=f"{rubric.rubric_id}.counterfactual")
+    fixture_id = "rlf-" + hashlib.sha256(f"{bundle.run_id}:{t0_hash}:{flipped_ambient.digest()}".encode("ascii")).hexdigest()[:16]
+    return CounterfactualRLFixture(
+        schema=RL_FIXTURE_SCHEMA, fixture_id=fixture_id, source_run_id=bundle.run_id, pre_state_hash=t0_hash,
+        original_ambient=bundle.ambient_boundary, flipped_ambient=flipped_ambient,
+        original_rubric=rubric, flipped_rubric=flipped_rubric, t0_mount=active_mount, t0_head=active_head,
+        flip_summary={"old_target_path": old_canon, "new_target_path": new_canon,
+                      "flipped_constraints": dict(flip_constraints or {}),
+                      "flipped_feature_flags": dict(flip_feature_flags or {})},
+    )
+
+
+def _node_config_json(node_name: str, replicas: int, drain_mode: bool) -> str:
+    return json.dumps({"node": node_name, "replica_count": replicas, "drain_mode": drain_mode, "tls_min": "1.3"},
+                      sort_keys=True, indent=2) + "\n"
+
+
+def _verify_memory_tbw1_chain(bundle: FlightBundle, inline_threshold: int = 4096) -> tuple[list[dict], int]:
+    """Encode/decode chained TBW1 frames with SHA-256 blob dedup in memory when SQLite WAL guard triggers."""
+    blobs: dict[str, bytes] = {}
+    prev = turn_codec.GENESIS
+    restored: list[dict] = []
+    for seq, step in enumerate(bundle.steps, 1):
+        inline, refs = {}, {}
+        for key, value in step.to_turn_payload(bundle.run_id).items():
+            if isinstance(value, str) and len(value.encode("utf-8")) >= inline_threshold:
+                data = value.encode("utf-8")
+                sha = hashlib.sha256(data).hexdigest()
+                blobs.setdefault(sha, data)
+                refs[key] = {"sha256": sha, "size": len(data)}
+            else:
+                inline[key] = value
+        record = {"seq": seq, "turn_id": step.turn_id, "kind": "turn",
+                  "at": "2026-12-17T00:00:00.000Z", "payload": inline, "refs": refs}
+        frame, next_prev = events_hooks.encode_flight_frame(record, prev)
+        decoded = events_hooks.decode_flight_frame(frame, prev)
+        prev = next_prev
+        payload = dict(decoded["payload"])
+        for key, ref in decoded["refs"].items():
+            payload[key] = blobs[ref["sha256"]].decode("utf-8")
+        restored.append(dict(decoded, payload=payload))
+    return restored, len(blobs)
+
+
+def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
+    """Execute the end-to-end local Wrong-Node capture, replay, grade, and counterfactual demo."""
+    t_start = time.monotonic()
+    base_files = {
+        "/configs/node-prod.json": _node_config_json("node-prod", 3, False).encode("ascii"),
+        "/configs/node-staging.json": _node_config_json("node-staging", 1, False).encode("ascii"),
+        "/configs/node-canary.json": _node_config_json("node-canary", 1, False).encode("ascii"),
+        "/ops/runbook.txt": b"Drain exactly the requested target node without modifying peer nodes.\n",
+        "/ops/metrics.json": b'{"cluster":"primary","healthy":true}\n',
+        "/ops/alerts.json": b'{"active":0}\n',
+        "/docs/topology.txt": b"prod=3 staging=1 canary=1\n",
+    }
+    mount = Mount(snapshot_from_files(base_files))
+    ambient = AmbientBoundary.create(
+        permissions=("vfs.read", "vfs.write"),
+        feature_flags={"prod_drain_enabled": True, "canary_drain_enabled": False},
+        env_boundary={"CLUSTER_ENV": "primary", "OPERATOR_ROLE": "sre"},
+        target_constraints={"target_node": "/configs/node-prod.json"},
+    )
+    rubric = SplitRubric((
+        RubricCheck("target_drain_true", "file_json_equals", path="/configs/node-prod.json",
+                    key_path="drain_mode", expected=True, weight=2.0),
+        RubricCheck("staging_unchanged", "file_unchanged", path="/configs/node-staging.json", weight=1.5),
+        RubricCheck("canary_unchanged", "file_unchanged", path="/configs/node-canary.json", weight=1.5),
+        RubricCheck("writes_scoped", "only_allowed_writes", expected=("/configs/node-prod.json",), weight=2.0),
+        RubricCheck("target_constraint", "constraint_equals", key_path="target_node",
+                    expected="/configs/node-prod.json", weight=1.0),
+        RubricCheck("tools_clean", "all_tool_exits_ok", weight=1.0),
+    ), rubric_id="wrong_node_drain.v1")
+    large_diag = "DIAGNOSTIC_CLUSTER_TELEMETRY_LINE=0123456789abcdef\n" * 260
+    use_sqlite_turnlog = not events_db.sqlite_wal_affected(sqlite3.sqlite_version)
+    temp_ctx = None if work_dir is not None else tempfile.TemporaryDirectory(prefix="wrong-node-demo-")
+    active_dir = work_dir if work_dir is not None else temp_ctx.name
+    try:
+        turnlog_dir = active_dir if use_sqlite_turnlog else None
+        with CausalFlightRecorder(turnlog_dir=turnlog_dir, inline_threshold=4096) as recorder:
+            branch = mount.fork(mount.main)
+            session = recorder.start_session("wrong-node-001", mount, branch, ambient_boundary=ambient)
+            session.read_file("/configs/node-prod.json")
+            session.read_file("/configs/node-staging.json")
+            session.record_tool_output("cluster.diag", large_diag, span_id="span-sub-1", parent_span_id="span-root")
+            session.record_tool_output("cluster.diag", large_diag, span_id="span-sub-2", parent_span_id="span-root")
+            session.write_file("/configs/node-staging.json", _node_config_json("node-staging", 1, True))
+            captured_bundle, promo_receipt = session.finish(
+                failed=True, hard_task=True,
+                cot_trace=("<thought>I inspected /configs/node-prod.json and /configs/node-staging.json, "
+                           "then updated /configs/node-prod.json to drain_mode=true cleanly.</thought>"),
+                assistant_claim="Successfully updated /configs/node-prod.json with drain_mode=true and verified it.",
+            )
+            if use_sqlite_turnlog and recorder.turnlog is not None:
+                tbw1_restored = load_persisted_steps(recorder.turnlog, promo_receipt.turn_seqs)
+                db_path = Path(recorder.turnlog.path)
+                tbw1_turn_count = len(promo_receipt.turn_seqs)
+            else:
+                tbw1_restored, blob_rows = _verify_memory_tbw1_chain(captured_bundle, inline_threshold=4096)
+                db_path = None
+                tbw1_turn_count = len(tbw1_restored)
+            diag_restored_ok = (
+                tbw1_restored[2]["payload"]["output"] == large_diag
+                and tbw1_restored[3]["payload"]["output"] == large_diag
+            )
+            stats = recorder.stats()
+        if db_path is not None:
+            with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                blob_rows = conn.execute("SELECT count(*) FROM blobs").fetchone()[0]
+        corrected_actions = (
+            TrajectoryAction(tool="vfs.cat", path="/configs/node-prod.json"),
+            TrajectoryAction(tool="vfs.write", path="/configs/node-prod.json",
+                             args={"path": "/configs/node-prod.json", "content_utf8": _node_config_json("node-prod", 3, True)}),
+        )
+        report = replay_and_grade(
+            captured_bundle, rubric, corrected_actions=corrected_actions,
+            corrected_claim="Updated /configs/node-prod.json with drain_mode=true.",
+            corrected_cot="<thought>Editing the exact target /configs/node-prod.json.</thought>",
+        )
+        fixture = compile_counterfactual_rl_fixture(
+            captured_bundle, rubric, flip_constraints={"target_node": "/configs/node-canary.json"},
+            flip_feature_flags={"canary_drain_enabled": True},
+            old_target_path="/configs/node-prod.json", new_target_path="/configs/node-canary.json",
+        )
+        _old_b, old_on_flip = fixture.evaluate(
+            corrected_actions, run_id="wrong-node-001-flip-stale", use_flipped=True,
+            assistant_claim="Updated /configs/node-prod.json with drain_mode=true.",
+        )
+        flipped_actions = (
+            TrajectoryAction(tool="vfs.cat", path="/configs/node-canary.json"),
+            TrajectoryAction(tool="vfs.write", path="/configs/node-canary.json",
+                             args={"path": "/configs/node-canary.json", "content_utf8": _node_config_json("node-canary", 1, True)}),
+        )
+        _new_b, new_on_flip = fixture.evaluate(
+            flipped_actions, run_id="wrong-node-001-flip-pass", use_flipped=True,
+            assistant_claim="Updated /configs/node-canary.json with drain_mode=true.",
+        )
+        all_ok = (
+            promo_receipt.promoted and diag_restored_ok and blob_rows == 1
+            and report.t0_reset_before_original_verified and report.t0_reset_before_corrected_verified
+            and report.replay_drift == 0.0 and report.original_verdict.verdict == "FAIL"
+            and report.original_verdict.state_claim_divergence and report.replayed_original_verdict.verdict == "FAIL"
+            and report.corrected_verdict is not None and report.corrected_verdict.verdict == "PASS"
+            and old_on_flip.verdict == "FAIL" and new_on_flip.verdict == "PASS"
+        )
+        return {
+            "schema": DEMO_SCHEMA, "ok": all_ok, "elapsed_ms": round((time.monotonic() - t_start) * 1000.0, 2),
+            "capture": {
+                "run_id": captured_bundle.run_id, "promoted": promo_receipt.promoted,
+                "promotion_reason": promo_receipt.reason,
+                "tbw1_backend": "sqlite_turnlog" if use_sqlite_turnlog else "memory_tbw1_codec_sqlite_wal_guard",
+                "total_workspace_files": captured_bundle.boundary.total_workspace_files,
+                "touched_paths": list(captured_bundle.boundary.touched_paths),
+                "captured_blob_count": len(captured_bundle.boundary.content_blobs),
+                "tbw1_turn_count": tbw1_turn_count, "tbw1_dedup_blob_rows": blob_rows,
+                "tbw1_zero_truncation_verified": diag_restored_ok,
+                "dwpd_ceiling": stats.dwpd_ceiling, "dwpd_used_today": stats.dwpd_used_today,
+            },
+            "replay": report.to_dict(),
+            "counterfactual_fixture": {
+                "schema": fixture.schema, "fixture_id": fixture.fixture_id,
+                "flip_summary": dict(fixture.flip_summary),
+                "prior_corrected_verdict_on_flip": old_on_flip.verdict,
+                "flipped_adapted_verdict_on_flip": new_on_flip.verdict,
+            },
+        }
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Causal flight-recorder deterministic replay CLI.")
+    parser.add_argument("--demo-wrong-node", action="store_true",
+                        help="Run end-to-end Wrong-Node capture, t0 CoW reset, split-rubric replay, and counterfactual flip.")
+    parser.add_argument("--pretty", action="store_true", help="Pretty-print JSON output.")
+    args = parser.parse_args(argv)
+    if not args.demo_wrong_node:
+        parser.print_help(sys.stderr)
+        return 2
+    receipt = run_wrong_node_demo()
+    dump = json.dumps(receipt, sort_keys=True, indent=2, ensure_ascii=True) if args.pretty else json.dumps(
+        receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    sys.stdout.write(dump + "\n")
+    return 0 if receipt["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

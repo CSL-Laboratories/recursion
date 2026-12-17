@@ -70,7 +70,8 @@ class RecordedSession:
         self.t0_head = branch.head
         self._t0_view = View(mount.base, self.t0_head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
-        self._total_workspace_files = sum(1 for _ in self._t0_view.items())
+        self._total_workspace_files = (len(self._t0_view.base.names) if self._t0_view.head.root is None
+                                       else sum(1 for _ in self._t0_view.items()))
         self._read_set, self._write_set = set(), set()
         self._read_pre, self._write_pre, self._write_post = {}, {}, {}
         self._dir_listings, self._content_blobs = {}, {}

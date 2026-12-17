@@ -142,6 +142,15 @@ def _detached_expected_t0_hash(bundle: FlightBundle) -> str:
     return b.boundary_pre_hash
 
 
+def _detached_expected_post_hash(bundle: FlightBundle) -> str:
+    b = bundle.boundary
+    if bundle.evidence_provenance is not None:
+        post_map = {**b.read_pre_values, **b.write_post_values}
+        if b.boundary_post_hash == persist.compute_touched_tree_digest(post_map, b.content_blobs):
+            return persist.compute_touched_tree_digest(post_map, b.content_blobs, provenance=bundle.evidence_provenance)
+    return b.boundary_post_hash
+
+
 def reset_to_t0(bundle: FlightBundle, *, mount: Mount | None = None, head: Head | None = None) -> tuple[Mount, Branch, str]:
     """Restore exact t0 state via O(1) persistent AVL fork (live) or O(|ReadSet|+|WriteSet|) boundary."""
     active_mount = mount if mount is not None else bundle.t0_mount
@@ -230,8 +239,8 @@ def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
                           orig_verdict: GradeVerdict, replay_verdict: GradeVerdict,
                           *, detached: bool = False) -> tuple[float, bool]:
     if detached:
-        pre_ok = captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash
-        post_ok = captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash
+        pre_ok = _detached_expected_t0_hash(captured) == replayed.boundary.boundary_pre_hash
+        post_ok = _detached_expected_post_hash(captured) == replayed.boundary.boundary_post_hash
     else:
         pre_ok = (captured.boundary.pre_state_hash == replayed.boundary.pre_state_hash
                   and captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash)
@@ -302,13 +311,13 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
     return ReplayReport(
         t0_pre_state_hash=bundle.boundary.pre_state_hash,
         t0_reset_before_original_verified=t0_ok_1, t0_reset_before_corrected_verified=t0_ok_2,
-        original_post_state_hash=(bundle.boundary.boundary_post_hash if detached else bundle.boundary.post_state_hash),
+        original_post_state_hash=(_detached_expected_post_hash(bundle) if detached else bundle.boundary.post_state_hash),
         replayed_original_post_state_hash=(replayed_orig.boundary.boundary_post_hash if detached
                                            else replayed_orig.boundary.post_state_hash),
         corrected_post_state_hash=corrected_post_hash, replay_drift=drift,
         original_verdict=original_verdict, replayed_original_verdict=replayed_orig_verdict,
         corrected_verdict=corrected_verdict,
-        t0_boundary_pre_hash=bundle.boundary.boundary_pre_hash,
+        t0_boundary_pre_hash=(expected_t0 if detached else bundle.boundary.boundary_pre_hash),
         detached_replay=detached,
         step_output_digests_matched=step_digests_ok,
     )

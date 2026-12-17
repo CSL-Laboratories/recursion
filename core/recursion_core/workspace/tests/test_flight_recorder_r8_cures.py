@@ -7,11 +7,13 @@ import json
 import os
 import struct
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
+from recursion_core.vfs import capture as vfs_capture
 from recursion_core.vfs.capture import snapshot_from_files
 from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace import _dwpd as dwpd
@@ -254,6 +256,10 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             _ml, bl, _hl = reset_to_t0(loaded_leg)
             self.assertEqual(bl.view().lookup("/target").data, secret)
             rep_leg = replay_and_grade(loaded_leg, rubric, corrected_actions=(TrajectoryAction(tool="vfs.cat", path="/target"),))
+            self.assertTrue(rep_leg.t0_reset_before_original_verified)
+            self.assertEqual(rep_leg.replay_drift, 0.0)
+            self.assertEqual(rep_leg.replayed_original_verdict.verdict, "PASS")
+            self.assertEqual(rep_leg.original_post_state_hash, rep_leg.replayed_original_post_state_hash)
             self.assertEqual(rep_leg.corrected_verdict.verdict, "PASS")
 
             # Tampered hash MUST still be rejected with boundary_pre_hash_mismatch.
@@ -268,6 +274,29 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "boundary_pre_hash_mismatch"):
                 load_bundle_from_turnlog(bad_db, "v1-empty")
             self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_r9_streaming_tree_digest_and_o1_tracemalloc_peak_on_10k_files(self) -> None:
+        files = {f"/dir_{i // 100:03d}/f_{i:05d}.txt": b"x" for i in range(10_000)}
+        mount = Mount(snapshot_from_files(files))
+        base_branch = mount.fork(mount.main)
+        mut_branch = mount.fork(mount.main)
+        mut_branch.commit({"/dir_050/f_05000.txt": b"mutated-overlay-bytes"}, mut_branch.generation)
+        mut_view = mut_branch.view()
+        self.assertEqual(mut_view.tree_digest(), vfs_capture.tree_digest(list(mut_view.items())))
+        self.assertEqual(base_branch.view().tree_digest(), mount.base.tree_digest)
+
+        with CausalFlightRecorder(max_ram_bytes=512) as rec:
+            for label, branch in (("base-10k", base_branch), ("overlay-10k", mut_branch)):
+                tracemalloc.start()
+                try:
+                    sess = rec.start_session(label, mount, branch)
+                    _cur, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, 64 * 1024)
+                self.assertEqual(sess._total_workspace_files, 10_000)
+                sess.abort()
+            self.assertEqual(rec.stats().ram_bytes_used, 0)
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

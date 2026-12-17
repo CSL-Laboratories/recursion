@@ -1,0 +1,635 @@
+"""Live native direct streaming agentic loop (``recursion_loop`` engine).
+
+Implements ``routes.base.RouteAdapter`` and ``factory(launcher, clock, credentials,
+environ, **options)`` plus ``DirectLoopSession`` for stateful multi-turn streaming
+without spawning an external CLI binary.
+
+Wires all three serving helpers directly into the live hot path:
+  * ``routes.serving_profile``: profile selection, ordered tool results, billed reuse.
+  * ``routes.prompt_cache_plan``: strict header guard, 4-tier prompt planning,
+    deterministic prefix anchors, and ``CacheLedger`` prefix-hit accounting.
+  * ``routes.compaction_guard``: TTL-aware compaction hysteresis, Tier 0/1 byte-exact
+    preservation across Tier 2 history compaction, L0 pin preservation, and active
+    stream ``DisplaySyncState`` metering.
+
+Every outbound call flows through ``child_env.egress_broker`` and
+``routes.engines.local_uds`` with zero-custody auth injection and cancellable
+streaming + tool execution.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+import contextlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import threading
+import time
+from typing import Any
+
+from recursion_core.child_env.egress_broker import (
+    AuthProvider, DEFAULT_POLICY, EgressBroker, EgressPolicy, EgressRefused, bearer_auth_provider,
+)
+from recursion_core.routes import compaction_guard as cg
+from recursion_core.routes import contract as c
+from recursion_core.routes import prompt_cache_plan as pcp
+from recursion_core.routes import serving_profile as sp
+from recursion_core.routes import usage as u
+from recursion_core.routes.base import Credentials, RouteAdapter
+from recursion_core.routes.engines._loop_helpers import (
+    CombinedCancel, TurnUsageAccumulator, accumulate_tool_deltas, combine_cancel,
+    compact_history_records, openai_messages, openai_tools, run_tool_cancellable,
+)
+from recursion_core.routes.engines.local_uds import (
+    DEFAULT_LIMITS, LocalUdsClient, StreamCancelled, StreamHttpError,
+    StreamLimitExceeded, StreamLimits, StreamProtocolError, StreamTimeout,
+    ToolCallDelta, resolve_local_profile,
+)
+
+__all__ = [
+    "CombinedCancel", "DEFAULT_SYSTEM_PROMPT", "DEFAULT_WATERMARKS", "DirectLoopConfig",
+    "DirectLoopSession", "ENGINE", "RecursionLoopAdapter", "ToolExecutor",
+    "recursion_loop_factory", "run_direct_turn",
+]
+
+ENGINE = "recursion_loop"
+DEFAULT_SYSTEM_PROMPT = "You are a direct local Recursion agentic loop."
+DEFAULT_WATERMARKS = cg.CompactionWatermarks(
+    low_water=4_096, soft_water=16_384, high_water=24_576, hard_water=32_768,
+    cooldown_turns=1, min_gain_tokens=64, max_attempts=3,
+)
+_MAX_TURNS_CEILING = 32
+_ALLOWED_API_KEY_ENVS = (
+    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "RECURSION_LOOP_API_KEY",
+)
+_SUCCESS_FINISH_REASONS = frozenset({"", "stop", "end_turn", "tool_calls", "tool_use", "function_call"})
+_TOOL_FINISH_REASONS = frozenset({"tool_calls", "tool_use", "function_call"})
+ToolExecutor = Callable[..., Any]
+
+
+@dataclass(frozen=True, slots=True)
+class DirectLoopConfig:
+    """Configuration for a direct streaming ``recursion_loop`` session or adapter."""
+
+    endpoint: str | None = field(default=None, repr=False)
+    local_engine: str | None = None
+    serving_profile: sp.Profile | str | None = None
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
+    tools: tuple[Mapping[str, Any], ...] = ()
+    rules: tuple[str, ...] = ()
+    facts: Mapping[str, Any] | None = None
+    watermarks: cg.CompactionWatermarks = DEFAULT_WATERMARKS
+    capacity_tokens: int | None = None
+    plan_settings: pcp.PlanSettings = pcp.DEFAULT_SETTINGS
+    egress_policy: EgressPolicy = DEFAULT_POLICY
+    stream_limits: StreamLimits = DEFAULT_LIMITS
+    max_turns: int = 8
+    constraint_ledger: cg.ConstraintLedger | None = None
+    keep_recent_history: int = 2
+
+    def __post_init__(self) -> None:
+        if type(self.max_turns) is not int or not 1 <= self.max_turns <= _MAX_TURNS_CEILING:
+            raise ValueError(f"max_turns must be between 1 and {_MAX_TURNS_CEILING}")
+        if type(self.keep_recent_history) is not int or self.keep_recent_history < 0:
+            raise ValueError("keep_recent_history must be a non-negative integer")
+
+
+def _select_serving_profile(explicit: sp.Profile | str | None, local_engine: str | None, endpoint: str) -> sp.Profile:
+    if isinstance(explicit, sp.Profile):
+        return explicit
+    if isinstance(explicit, str) and explicit:
+        return sp.PROFILES[explicit] if explicit in sp.PROFILES else resolve_local_profile(explicit).serving_profile
+    if local_engine is not None:
+        return resolve_local_profile(local_engine).serving_profile
+    if endpoint.lower().startswith(("unix:", "http://127.", "http://[::1]", "http://localhost")):
+        return sp.PROFILES["vllm_apc_v1"]
+    return sp.PROFILES["openai_responses_v1"]
+
+
+def _rfc3339_utc(epoch_s: float) -> str:
+    return datetime.fromtimestamp(epoch_s, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _prompt_tokens(settings: pcp.PlanSettings) -> Callable[[sp.Prompt], int]:
+    return lambda prompt: pcp.estimated_tokens(len(prompt.data), settings)
+
+
+class DirectLoopSession:
+    """Stateful direct streaming session wiring serving_profile, prompt_cache_plan, and compaction_guard."""
+
+    def __init__(
+        self,
+        *,
+        endpoint: str,
+        model: str,
+        config: DirectLoopConfig | None = None,
+        client: LocalUdsClient | None = None,
+        tool_executor: ToolExecutor | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+        stream_id: str = "direct-main",
+    ) -> None:
+        cfg = config if config is not None else DirectLoopConfig(endpoint=endpoint)
+        if not isinstance(endpoint, str) or not endpoint:
+            raise ValueError("endpoint must be a non-empty string")
+        if not isinstance(model, str) or not model or any(ch.isspace() for ch in model):
+            raise ValueError("model must be a non-empty token")
+        self._config, self._endpoint, self._model = cfg, endpoint, model
+        self._profile = _select_serving_profile(cfg.serving_profile, cfg.local_engine, endpoint)
+        self._plan_settings = pcp.check_settings(cfg.plan_settings)
+        self._broker = EgressBroker(cfg.egress_policy)
+        self._client = client if client is not None else LocalUdsClient(
+            broker=self._broker, limits=cfg.stream_limits, clock=clock,
+        )
+        self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
+        self._ledger = pcp.CacheLedger(self._profile, self._plan_settings)
+        self._compactor = cg.CompactionController(self._profile, cfg.watermarks, capacity_tokens=cfg.capacity_tokens)
+        self._display = cg.DisplaySyncState(stream_id)
+        self._history: list[dict[str, Any]] = []
+        self._last_prompt: sp.Prompt | None = None
+        self._last_turn_at: float | None = None
+        self._turn_counter = 0
+        self._display_rev = 0
+        self._lock = threading.RLock()
+
+    @property
+    def profile(self) -> sp.Profile:
+        return self._profile
+
+    @property
+    def cache_ledger(self) -> pcp.CacheLedger:
+        return self._ledger
+
+    @property
+    def compaction_controller(self) -> cg.CompactionController:
+        return self._compactor
+
+    @property
+    def display_sync(self) -> cg.DisplaySyncState:
+        return self._display
+
+    @property
+    def history(self) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(dict(item) for item in self._history)
+
+    def _pinned_rules(self) -> tuple[str, ...]:
+        pinned = list(self._config.constraint_ledger.render_pinned_block()) if self._config.constraint_ledger else []
+        pinned.extend(self._config.rules)
+        return tuple(pinned)
+
+    def _build_blocks(self, history: Sequence[Mapping[str, Any]], turn_prompt: str,
+                      *, turn_index: int, now_rfc3339: str) -> list[tuple[str, Any]]:
+        blocks: list[tuple[str, Any]] = [("system", self._config.system_prompt)]
+        blocks.extend(("tool", dict(tool)) for tool in self._config.tools)
+        blocks.extend(("policy", rule) for rule in self._pinned_rules())
+        blocks.extend(("fact", (k, v)) for k, v in sorted((self._config.facts or {}).items()))
+        blocks.extend(("history", dict(entry)) for entry in history)
+        blocks.extend((("clock", now_rfc3339), ("counter", ("turn", turn_index)), ("turn", turn_prompt)))
+        return blocks
+
+    def _plan_and_guard(self, turn_prompt: str, outbound_headers: Mapping[str, str], events: list[dict],
+                        *, inter_turn_gap_s: int | None = None) -> tuple[pcp.RequestPlan, list[dict[str, Any]]]:
+        now_wall, now_mono = self._wall(), self._clock()
+        gap_s = (0 if self._last_turn_at is None else max(0, int(now_mono - self._last_turn_at))) \
+            if inter_turn_gap_s is None else max(0, int(inter_turn_gap_s))
+        self._turn_counter += 1
+        stamp = _rfc3339_utc(now_wall)
+        blocks = self._build_blocks(self._history, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
+        plan = pcp.plan_request(self._profile, blocks, headers=outbound_headers, settings=self._plan_settings)
+        previous = self._last_prompt if self._last_prompt is not None else plan.prompt
+        required_rules = (self._config.constraint_ledger.render_pinned_block()
+                          if self._config.constraint_ledger is not None else None)
+        token_counter = _prompt_tokens(self._plan_settings)
+        compacted_history: list[dict[str, Any]] | None = None
+
+        def do_compact(cand: sp.Prompt) -> sp.Prompt:
+            nonlocal compacted_history
+            before = token_counter(cand)
+            wm = self._config.watermarks
+            best_hist: list[dict[str, Any]] | None = None
+            best_prompt: sp.Prompt | None = None
+            for keep in range(self._config.keep_recent_history, -1, -1):
+                trial_hist = compact_history_records(self._history, keep_recent=keep)
+                trial_blocks = self._build_blocks(trial_hist, turn_prompt,
+                                                  turn_index=self._turn_counter, now_rfc3339=stamp)
+                trial_prompt = pcp.partition(trial_blocks, settings=self._plan_settings)
+                after = token_counter(trial_prompt)
+                best_hist, best_prompt = trial_hist, trial_prompt
+                if after < before and (before - after) >= wm.min_gain_tokens and after < wm.hard_water:
+                    break
+            compacted_history = best_hist
+            return best_prompt if best_prompt is not None else cand
+
+        transition = self._compactor.advance(
+            previous, plan.prompt, inter_turn_gap_s=gap_s, token_counter=token_counter,
+            compact_fn=do_compact, required_pinned_rules=required_rules,
+        )
+        if transition.compacted and compacted_history is not None:
+            self._history = compacted_history
+            rebuilt = self._build_blocks(self._history, turn_prompt, turn_index=self._turn_counter, now_rfc3339=stamp)
+            plan = pcp.plan_request(self._profile, rebuilt, headers=outbound_headers, settings=self._plan_settings)
+            self._display_rev += 1
+            self._display.commit_turn(self._display_rev, transition.before_tokens)
+            self._display_rev += 1
+            self._display.commit_compaction(self._display_rev, transition.after_tokens)
+            events.append(c.event("compaction", f"{ENGINE}.compaction_guard", {
+                "action": transition.decision.action.value, "before_tokens": transition.before_tokens,
+                "after_tokens": transition.after_tokens, "revision": transition.revision,
+            }))
+        else:
+            self._display_rev += 1
+            self._display.commit_turn(self._display_rev, transition.after_tokens)
+        reused_bytes = self._ledger.observe(plan)
+        self._last_prompt, self._last_turn_at = plan.prompt, now_mono
+        events.append(c.event("cache_plan", f"{ENGINE}.prompt_cache_plan", {
+            "profile_id": plan.profile_id, "head_sha256": plan.head_sha256[:16],
+            "request_bytes": plan.request_bytes, "reused_bytes": reused_bytes,
+            "live_tokens": self._display.live_tokens, "marks": len(plan.marks),
+        }))
+        return plan, list(self._history)
+
+    def _run_tools(
+        self,
+        calls: Sequence[Mapping[str, Any]],
+        cancel_event: Any,
+        deadline_at: float,
+        events: list[dict],
+        *,
+        on_worker: Callable[[threading.Thread], None] | None = None,
+        on_worker_done: Callable[[threading.Thread], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        raw_results: list[tuple[int, dict[str, Any]]] = []
+        pending_events: list[dict] = []
+        for idx, call in enumerate(calls):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("cancelled before tool call")
+            if self._clock() >= deadline_at:
+                raise StreamTimeout("deadline exceeded before tool call")
+            name, call_id = str(call.get("name", "")), str(call.get("id", f"call_{idx}"))
+            raw_args = str(call.get("arguments", "{}"))
+            try:
+                parsed = json.loads(raw_args) if raw_args.strip() else {}
+                if not isinstance(parsed, Mapping):
+                    parsed = {"value": parsed}
+            except ValueError:
+                parsed = None
+            if parsed is None:
+                output: Any = {"error": "invalid_tool_arguments"}
+            elif self._tool_executor is None:
+                output = {"error": "tool_executor_unavailable"}
+            else:
+                output = run_tool_cancellable(
+                    self._tool_executor, name, parsed,
+                    cancel_event=cancel_event, deadline_at=deadline_at,
+                    clock=self._clock, on_worker=on_worker, on_worker_done=on_worker_done,
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("cancelled after tool call")
+            text_out = output if isinstance(output, str) else json.dumps(output, sort_keys=True, separators=(",", ":"))
+            pending_events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
+            raw_results.append((idx, {"role": "tool", "tool_call_id": call_id, "name": name, "content": text_out}))
+        events.extend(pending_events)
+        return sp.ordered_results(raw_results)
+
+    def run_turn(
+        self,
+        prompt: str,
+        *,
+        request_id: str = "direct-1",
+        connection_id: str = "local:default",
+        deadline_at: float | None = None,
+        cancel_event: Any = None,
+        auth_provider: AuthProvider | None = None,
+        headers: Mapping[str, str] = (),
+        proxy_env: Mapping[str, str] | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        inter_turn_gap_s: int | None = None,
+        on_worker: Callable[[threading.Thread], None] | None = None,
+        on_worker_done: Callable[[threading.Thread], None] | None = None,
+    ) -> dict:
+        """Execute one direct streaming turn (including bounded multi-turn tool calls)."""
+        with self._lock:
+            eff_deadline = deadline_at if deadline_at is not None else self._clock() + 60.0
+            events: list[dict] = []
+            text_parts: list[str] = []
+            usage_acc = TurnUsageAccumulator(ENGINE, connection_id, self._model, self._profile)
+            turn_input = prompt
+
+            def _finish(code: str | None, *, detail: str = "", include_text: bool = True,
+                        unread_if_empty: bool = False) -> dict:
+                usage_acc.emit_turn(events, unread_if_empty=unread_if_empty)
+                return c.result(request_id, code, text="".join(text_parts) if include_text else "",
+                                events=events, detail=detail)
+
+            outbound_headers = {
+                "accept": "text/event-stream", "content-type": "application/json",
+                "user-agent": f"{self._plan_settings.client_name}/1.0",
+            }
+            for k, v in (headers.items() if isinstance(headers, Mapping) else headers):
+                outbound_headers[k] = v
+            for round_idx in range(self._config.max_turns):
+                if cancel_event is not None and cancel_event.is_set():
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
+                if self._clock() >= eff_deadline:
+                    return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
+                try:
+                    plan, snap_hist = self._plan_and_guard(
+                        turn_input, outbound_headers, events,
+                        inter_turn_gap_s=inter_turn_gap_s if round_idx == 0 else 0,
+                    )
+                except (pcp.HeaderRefused, pcp.HeadJitter, sp.PrefixJitter) as exc:
+                    return _finish(c.LAUNCH_REFUSED, include_text=False, detail=str(exc))
+                except cg.CompactionRefused as exc:
+                    detail = "context_full" if "context full" in str(exc) else "compaction_refused"
+                    return _finish(c.ENGINE_ERROR, detail=detail)
+                messages = openai_messages(self._config.system_prompt, self._pinned_rules(),
+                                           self._config.facts or {}, snap_hist, turn_input)
+                payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
+                if self._config.tools:
+                    payload["tools"] = openai_tools(self._config.tools)
+                round_text: list[str] = []
+                tool_deltas: list[ToolCallDelta] = []
+                round_finish_reason: str | None = None
+                round_usage: dict[str, int] = {}
+                try:
+                    try:
+                        stream = self._client.stream_chat_completion(
+                            self._endpoint, payload, headers=plan.headers, auth_provider=auth_provider,
+                            cancel_event=cancel_event, deadline_at=eff_deadline, proxy_env=proxy_env,
+                            local_engine=self._config.local_engine,
+                        )
+                        with contextlib.closing(stream):
+                            for chunk in stream:
+                                if chunk.kind == "text_delta" and chunk.text:
+                                    round_text.append(chunk.text)
+                                    text_parts.append(chunk.text)
+                                    if on_delta is not None:
+                                        on_delta(chunk.text)
+                                elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
+                                    tool_deltas.append(chunk.tool_call)
+                                elif chunk.kind == "usage" and chunk.usage is not None:
+                                    for key in u.COUNTS:
+                                        val = u.whole(chunk.usage.get(key))
+                                        if val is not None:
+                                            round_usage[key] = val
+                                elif chunk.kind == "done":
+                                    round_finish_reason = chunk.finish_reason
+                    finally:
+                        usage_acc.record_round(round_usage)
+                except EgressRefused as exc:
+                    return _finish(c.LAUNCH_REFUSED, include_text=False, detail=exc.cause)
+                except StreamCancelled:
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
+                except StreamTimeout:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
+                except StreamLimitExceeded:
+                    return _finish(c.ENGINE_ERROR, detail="output_limit")
+                except StreamProtocolError as exc:
+                    return _finish(c.PROTOCOL_ERROR, detail=str(exc))
+                except StreamHttpError as exc:
+                    usage_acc.emit_turn(events)
+                    return self._http_error_result(request_id, exc, text_parts, events)
+                except OSError as exc:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    return _finish(c.ENGINE_ERROR, detail=f"engine io: {type(exc).__name__}")
+                if cancel_event is not None and cancel_event.is_set():
+                    return _finish(c.ENGINE_EXITED, detail="cancelled")
+                calls = accumulate_tool_deltas(tool_deltas)
+                norm_reason = (round_finish_reason or "").strip().lower()
+                if norm_reason not in _SUCCESS_FINISH_REASONS or (norm_reason in _TOOL_FINISH_REASONS and not calls):
+                    safe_reason = "".join(
+                        ch for ch in (round_finish_reason or "").strip() if 32 < ord(ch) < 127
+                    )[:64] or "missing_tool_calls"
+                    return _finish(c.ENGINE_ERROR, detail=f"incomplete stream: finish_reason={safe_reason}")
+                assistant_text = "".join(round_text)
+                if calls:
+                    usage_acc.emit_call(events)
+                    wire_calls = [
+                        {"id": item["id"], "type": "function",
+                         "function": {"name": item["name"], "arguments": item["arguments"]}}
+                        for item in calls
+                    ]
+                    try:
+                        tool_msgs = self._run_tools(
+                            calls, cancel_event, eff_deadline, events,
+                            on_worker=on_worker, on_worker_done=on_worker_done,
+                        )
+                    except StreamCancelled:
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    except StreamTimeout:
+                        return _finish(c.DEADLINE_EXCEEDED, detail="recursion deadline")
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _finish(c.ENGINE_EXITED, detail="cancelled")
+                    if turn_input:
+                        self._history.append({"role": "user", "content": turn_input})
+                    self._history.append({"role": "assistant", "content": assistant_text, "tool_calls": wire_calls})
+                    self._history.extend(tool_msgs)
+                    turn_input = ""
+                    continue
+                if turn_input:
+                    self._history.append({"role": "user", "content": turn_input})
+                self._history.append({"role": "assistant", "content": assistant_text})
+                return _finish(None, unread_if_empty=True)
+            return _finish(c.ENGINE_ERROR, detail="max_turns_exceeded")
+
+    def _http_error_result(self, request_id: str, exc: StreamHttpError,
+                           text_parts: list[str], events: list[dict]) -> dict:
+        if exc.status_code == 429 or exc.error_type in ("rate_limit", "rate_limit_exceeded"):
+            reset_at = self._clock() + exc.retry_after_s if exc.retry_after_s is not None else None
+            limit = c.limit_signal("connection", f"{ENGINE}.http_429", reset_at=reset_at)
+            return c.result(request_id, c.PLAN_LIMIT, text="".join(text_parts),
+                            limit=limit, events=events, detail="rate_limit")
+        if exc.status_code in (401, 403):
+            return c.result(request_id, c.AUTH_FAILED, text="".join(text_parts),
+                            events=events, detail=f"http_{exc.status_code}")
+        if c.sounds_like_quota(exc.message):
+            return c.result(request_id, c.SHORT_FAULT, text="".join(text_parts),
+                            events=events, detail=f"untyped quota-like text on {self._model}")
+        return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
+                        events=events, detail=f"http_{exc.status_code}")
+
+
+def run_direct_turn(
+    endpoint: str,
+    model: str,
+    prompt: str,
+    *,
+    config: DirectLoopConfig | None = None,
+    auth_provider: AuthProvider | None = None,
+    tool_executor: ToolExecutor | None = None,
+    cancel_event: Any = None,
+    deadline_s: float = 60.0,
+    clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time,
+    on_delta: Callable[[str], None] | None = None,
+) -> dict:
+    """One-shot direct streaming turn helper backed by ``DirectLoopSession``."""
+    session = DirectLoopSession(
+        endpoint=endpoint, model=model, config=config,
+        tool_executor=tool_executor, clock=clock, wall_clock=wall_clock,
+    )
+    return session.run_turn(
+        prompt, deadline_at=clock() + deadline_s, cancel_event=cancel_event,
+        auth_provider=auth_provider, on_delta=on_delta,
+    )
+
+
+class RecursionLoopAdapter(RouteAdapter):
+    """``RouteAdapter`` implementation for the native in-process ``recursion_loop`` engine."""
+
+    engine = ENGINE
+
+    def __init__(
+        self,
+        launcher,
+        clock: Callable[[], float],
+        credentials: Credentials,
+        parent_env: Mapping[str, str],
+        *,
+        endpoint: str | None = None,
+        local_engine: str | None = None,
+        serving_profile: sp.Profile | str | None = None,
+        egress_policy: EgressPolicy = DEFAULT_POLICY,
+        plan_settings: pcp.PlanSettings = pcp.DEFAULT_SETTINGS,
+        watermarks: cg.CompactionWatermarks = DEFAULT_WATERMARKS,
+        stream_limits: StreamLimits = DEFAULT_LIMITS,
+        tool_executor: ToolExecutor | None = None,
+        tools: Sequence[Mapping[str, Any]] = (),
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        rules: Sequence[str] = (),
+        facts: Mapping[str, Any] | None = None,
+        max_turns: int = 8,
+        binary: str | None = None,
+        wall_clock: Callable[[], float] | None = None,
+    ) -> None:
+        super().__init__(launcher, clock, credentials, parent_env, wall_clock=wall_clock)
+        self._endpoint, self._local_engine, self._serving_profile = endpoint, local_engine, serving_profile
+        self._egress_policy, self._plan_settings = egress_policy, plan_settings
+        self._watermarks, self._stream_limits = watermarks, stream_limits
+        self._tool_executor, self._tools = tool_executor, tuple(dict(t) for t in tools)
+        self._system_prompt, self._rules = system_prompt, tuple(rules)
+        self._facts = dict(facts) if facts is not None else None
+        self._max_turns, self._binary = max_turns, binary
+
+    def _auth_provider_for(self, request: Mapping[str, Any]) -> AuthProvider | None:
+        conn = request["route"]["connection"]
+        if conn["kind"] != "api_key":
+            return None
+        env_name = conn.get("credential_env", "")
+        if env_name not in _ALLOWED_API_KEY_ENVS:
+            raise c.RouteError(c.LAUNCH_REFUSED, f"credential_env {env_name} not allowed for {self.engine}")
+        conn_id = conn["id"]
+
+        def fetch() -> str:
+            try:
+                value = self._credentials(conn_id, env_name)
+            except KeyError:
+                value = ""
+            if not isinstance(value, str) or not value:
+                raise EgressRefused("credential_missing", conn_id)
+            return value
+
+        return bearer_auth_provider(fetch)
+
+    def run(self, request: dict, deadline_at: float) -> dict:
+        rid, route = request["request_id"], request["route"]
+        model = route["model"]
+        if not isinstance(model, str) or not model or model.startswith("-") or any(ch.isspace() for ch in model):
+            return c.result(rid, c.LAUNCH_REFUSED, detail="model")
+        endpoint = route.get("endpoint") or route.get("base_url") or self._endpoint
+        if not isinstance(endpoint, str) or not endpoint:
+            return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing")
+        try:
+            auth_provider = self._auth_provider_for(request)
+        except c.RouteError as exc:
+            return c.result(rid, exc.code, detail=exc.detail)
+        handle = None
+        caller_cancel = request.get("cancel_event")
+        if getattr(self._launcher, "is_in_process", False):
+            try:
+                handle = self._launcher([ENGINE, "--model", model], env={}, shell=False, run_id=rid)
+            except c.RouteError as exc:
+                return c.result(rid, exc.code, detail=exc.detail)
+            except OSError as exc:
+                return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(exc).__name__}")
+        cancel_event = combine_cancel(caller_cancel, getattr(handle, "cancel_event", None) if handle is not None else None)
+        entered = False
+        try:
+            cfg = DirectLoopConfig(
+                endpoint=endpoint,
+                local_engine=route.get("local_engine") or self._local_engine,
+                serving_profile=route.get("serving_profile") or self._serving_profile,
+                system_prompt=str(route.get("system_prompt") or self._system_prompt),
+                tools=tuple(route.get("tools", self._tools)),
+                rules=tuple(route.get("rules", self._rules)),
+                facts=route.get("facts") if isinstance(route.get("facts"), Mapping) else self._facts,
+                watermarks=self._watermarks, plan_settings=self._plan_settings,
+                egress_policy=self._egress_policy, stream_limits=self._stream_limits,
+                max_turns=int(route.get("max_turns", self._max_turns)),
+            )
+            session = DirectLoopSession(
+                endpoint=endpoint, model=model, config=cfg, tool_executor=self._tool_executor,
+                clock=self._clock, wall_clock=self._wall, stream_id=rid,
+            )
+            headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
+            caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
+            handle_delta = getattr(handle, "publish_delta", None) if handle is not None else None
+            if callable(caller_delta) and callable(handle_delta):
+                def _combined_delta(chunk: str) -> None:
+                    handle_delta(chunk)
+                    caller_delta(chunk)
+                on_delta: Callable[[str], None] | None = _combined_delta
+            elif callable(handle_delta):
+                on_delta = handle_delta
+            else:
+                on_delta = caller_delta
+            on_worker = getattr(handle, "track_worker", None) if handle is not None else None
+            on_worker_done = getattr(handle, "worker_done", None) if handle is not None else None
+            enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
+            if callable(enter_loop):
+                enter_loop()
+                entered = True
+            res = session.run_turn(
+                request["prompt"], request_id=rid, connection_id=c.connection_key(route),
+                deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
+                headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
+                on_worker=on_worker, on_worker_done=on_worker_done,
+            )
+            if handle is not None:
+                mark_done = getattr(handle, "mark_completed", None)
+                if callable(mark_done):
+                    if res["code"] is None:
+                        mark_done(0)
+                    elif res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled":
+                        mark_done(-15)
+                    else:
+                        mark_done(1)
+            return res
+        except ValueError as exc:
+            if handle is not None:
+                mark_done = getattr(handle, "mark_completed", None)
+                if callable(mark_done):
+                    mark_done(1)
+            return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
+        finally:
+            if handle is not None:
+                if entered:
+                    exit_loop = getattr(handle, "exit_loop", None)
+                    if callable(exit_loop):
+                        exit_loop()
+                release = getattr(self._launcher, "release", None)
+                if callable(release):
+                    release(getattr(handle, "run_id", rid))
+                else:
+                    handle.close()
+
+
+def recursion_loop_factory(launcher, clock: Callable[[], float], credentials: Credentials,
+                           environ: Mapping[str, str], **options) -> RecursionLoopAdapter:
+    """EngineTable factory for the native ``recursion_loop`` direct streaming adapter."""
+    return RecursionLoopAdapter(launcher, clock, credentials, environ, **options)

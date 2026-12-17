@@ -56,13 +56,9 @@ from recursion_core.routes import contract as c
 from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
-from ._fleet_launcher import (
-    freeze_cgroup,
-    guarded_environment as _guarded_environment,
-    read_unit_exit_code as _read_unit_exit_code,
-    record_output_limit,
-    validate_guarded_engine as _validate_guarded_engine,
-)
+from ._fleet_launcher import (freeze_cgroup, guarded_environment as _guarded_environment, in_process_confirm,
+                             in_process_request_stop, read_unit_exit_code as _read_unit_exit_code,
+                             record_output_limit, validate_guarded_engine as _validate_guarded_engine)
 from .engine_exec import MAX_ENV_BYTES
 
 log = logging.getLogger(__name__)
@@ -981,8 +977,8 @@ class UnitKillTree:
         return unit[len('recursion-run-'):-len('.service')]
 
     def request_stop(self, cgroup):
-        # Durable Stop intent first, then systemctl stop (SIGINT, about 2 s, SIGKILL the rest). The
-        # path goes with it: a launch whose control record was never written has no other one to walk.
+        if in_process_request_stop(self._daemon, cgroup):
+            return
         self._daemon.stop(self.run_id_of(cgroup), cgroup=cgroup)
 
     def confirm(self, cgroup, timeout_s):
@@ -994,6 +990,9 @@ class UnitKillTree:
         control record, and a sweep or a fence can end it for a run whose record carries no cgroup
         without ever looking at this path. The receipt names this path, so this path is walked.
         """
+        inproc = in_process_confirm(self._daemon, cgroup, timeout_s)
+        if inproc is not None:
+            return inproc
         run_id = self.run_id_of(cgroup)
         deadline = self._clock() + timeout_s
         while True:

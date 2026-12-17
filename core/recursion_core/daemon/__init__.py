@@ -948,8 +948,10 @@ class Daemon:
             return
         boot = self.boot_id()
         if run.boot_id and boot and run.boot_id != boot:
-            self.registry.state(run.run_id, 'lost_reboot',
-                                f'started in boot {run.boot_id}; not relaunched')
+            self.registry.state(run.run_id, 'lost_reboot', f'started in boot {run.boot_id}; not relaunched')
+            return
+        from ._in_process_launcher import in_process_reconcile
+        if in_process_reconcile(self, run, cgroup=cgroup):
             return
         try:
             if boot is None:
@@ -966,10 +968,8 @@ class Daemon:
                     raise
                 self._stop_resend.pop(run.run_id, None)
             elif run.stop_requested:
-                # The last request failed and its wait is not over: only look, and keep saying why.
-                detail = detail or run.detail
-            # The sweep's one read of every unit (``observed``) stands in only for a run with no recorded Stop,
-            # whose reconcile only looks; an answer that read did not decide is read here, as before.
+                detail = detail or run.detail  # last request failed and wait is not over: only look
+            # The sweep's bulk read stands in only for a run with no recorded Stop; undecided entries fall back below.
             observation = None if observed is None or run.stop_requested else observed.get(run.unit)
             if observation not in ('running', 'empty', 'gone'):
                 observation = self.manager.observe(run.unit)
@@ -1124,11 +1124,10 @@ class Daemon:
             return False
 
     def _observe_many(self, runs):
-        """One read of the units the sweep will only look at, from a manager that offers ``observe_many``; {} from
-        any other (every stand-in) or when that read fails. A terminal run is not looked at, and a run with a
-        recorded Stop is left out: its reconcile sends the stop first and must look after it."""
+        """One bulk read for non-terminal, non-stopped systemd runs; {} when unavailable or on error."""
+        from ._in_process_launcher import owns_in_process_run
         many = getattr(self.manager, 'observe_many', None)
-        units = [run.unit for run in runs if run.state not in TERMINAL and not run.stop_requested]
+        units = [r.unit for r in runs if r.state not in TERMINAL and not r.stop_requested and not owns_in_process_run(self, r)]
         if not callable(many) or not units:
             return {}
         try:

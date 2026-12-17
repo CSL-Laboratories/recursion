@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+import time
 import uuid
 
 from recursion_core.child_env import EnvRefused, build_child_env, policy as _env_policy
@@ -195,6 +196,45 @@ def is_in_process_engine(engine):
     return isinstance(engine, str) and engine in IN_PROCESS_ENGINES
 
 
+def _current_run_context():
+    from . import launcher as _daemon_launcher
+    return getattr(_daemon_launcher._current, 'ctx', None)
+
+
+def _prepare_in_process_context(ctx, engine):
+    if ctx.cancelled:
+        raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
+    if ctx.launches:
+        raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')
+    if ctx.breaker is not None and ctx.admitted is None:
+        raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'breaker_admission_missing')
+    if ctx.breaker is not None and ctx.admitted is not None and not ctx.bound:
+        error = ctx.breaker.bind_run(ctx.run_id, ctx.admitted[0], engine, ctx.admitted[1])
+        if error is not None:
+            raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'breaker_bind_failed:' + error)
+        ctx.bound = True
+        if ctx.cancelled:
+            raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
+
+
+def _ensure_in_process_run_dir(state_dir, run_id):
+    if state_dir is None or os.name == 'nt':
+        return
+    try:
+        if not state_dir.exists() or state_dir.is_symlink():
+            return
+        runs_root = state_dir / 'runs'
+        if not runs_root.exists() and not runs_root.is_symlink():
+            os.mkdir(runs_root, 0o700)
+        if runs_root.is_symlink():
+            return
+        run_dir = runs_root / run_id
+        if not run_dir.exists() and not run_dir.is_symlink():
+            os.mkdir(run_dir, 0o700)
+    except OSError:
+        return
+
+
 class InProcessHandle:
     """Cancellable run handle for an in-process ``recursion_loop`` execution with truthful Stop."""
 
@@ -202,11 +242,16 @@ class InProcessHandle:
         self.run_id = run_id
         self.engine = engine
         self._cancel = threading.Event()
+        self._finished = threading.Event()
         self._lock = threading.Lock()
         self._on_fence = on_fence
         self.fenced = []
         self._exit_code = None
         self._closed = False
+        self._loop_entered = False
+        self._workers = []
+        self._stop_pending = False
+        self._stop_returned = False
 
     @property
     def cancel_event(self):
@@ -226,8 +271,30 @@ class InProcessHandle:
         with self._lock:
             return self._exit_code
 
+    @property
+    def stop_pending(self):
+        with self._lock:
+            return self._stop_pending
+
+    @property
+    def has_live_workers(self):
+        with self._lock:
+            return any(worker.is_alive() for worker in self._workers)
+
     def output_limit(self):
         return None
+
+    def enter_loop(self):
+        with self._lock:
+            self._loop_entered = True
+
+    def exit_loop(self):
+        self._finished.set()
+
+    def track_worker(self, worker):
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+            self._workers.append(worker)
 
     def mark_completed(self, code=0):
         with self._lock:
@@ -248,9 +315,31 @@ class InProcessHandle:
             except Exception:  # noqa: BLE001 - fence callback failure never suppresses cancellation
                 log.exception('in-process fence callback failed for %s', self.run_id)
 
-    def stop(self, reason='stop'):
+    def stop(self, reason='stop', *, timeout_s=1.0):
+        """Cancel and wait boundedly for loop and tool workers; return False if any worker stays live."""
         self.fence(reason)
-        return self._cancel.is_set()
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._lock:
+            entered = self._loop_entered
+        if entered:
+            rem = deadline - time.monotonic()
+            if rem > 0:
+                self._finished.wait(rem)
+        with self._lock:
+            workers = list(self._workers)
+        for worker in workers:
+            rem = deadline - time.monotonic()
+            if rem > 0 and worker.is_alive():
+                worker.join(rem)
+        with self._lock:
+            self._workers = [w for w in self._workers if w.is_alive()]
+            loop_done = (not self._loop_entered) or self._finished.is_set()
+            workers_done = not self._workers
+            done = loop_done and workers_done
+            self._stop_pending = not done
+            if done:
+                self._stop_returned = True
+            return done
 
     def close(self):
         with self._lock:
@@ -290,21 +379,40 @@ class InProcessLoopLauncher:
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'env_malformed')
                 if _env_policy._DENIED.search(name):
                     raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, f'in_process_env_denied:{name}')
-        effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
+        ctx = _current_run_context()
+        inproc_cgroup = None
+        if ctx is not None:
+            _prepare_in_process_context(ctx, self.engine)
+            effective_id = ctx.run_id
+            unit = f'recursion-run-{effective_id}.service'
+            if not UNIT.fullmatch(unit):
+                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_id')
+            inproc_cgroup = f'/in-process/{unit}'
+        else:
+            effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
         handle = InProcessHandle(effective_id, self.engine, on_fence=on_fence)
         with self._lock:
             if effective_id in self._active:
                 raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')
             self._active[effective_id] = handle
+        if ctx is not None:
+            _ensure_in_process_run_dir(self._state, effective_id)
+            ctx.launches += 1
+            if not ctx.launched(inproc_cgroup, handle):
+                with self._lock:
+                    self._active.pop(effective_id, None)
+                handle.fence('start_abandoned')
+                handle.close()
+                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
         return handle
 
-    def stop(self, run_id, reason='stop'):
-        """Cancel an active in-process run truthfully and return True when fenced."""
+    def stop(self, run_id, reason='stop', *, timeout_s=1.0):
+        """Cancel an active in-process run truthfully and return True only when stopped."""
         with self._lock:
             handle = self._active.get(run_id)
         if handle is None:
             return False
-        return handle.stop(reason)
+        return handle.stop(reason, timeout_s=timeout_s)
 
     def active_run_ids(self):
         with self._lock:

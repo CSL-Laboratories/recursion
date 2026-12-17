@@ -69,7 +69,7 @@ class EgressUrlAndSsrfTests(unittest.TestCase):
 
     def test_https_allowlist_and_ssrf_ip_blocks(self) -> None:
         for host in ("api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com", "api.x.ai"):
-            target = eb.validate_egress(f"https://{host}/v1/chat/completions")
+            target = eb.validate_egress(f"https://{host}/v1/chat/completions", resolver=lambda _h, _p: ("93.184.216.34",))
             self.assertEqual((target.transport, target.host, target.port), ("https", host, 443))
 
         for bad_url in (
@@ -173,7 +173,7 @@ class ProxyAndZeroCustodyTests(unittest.TestCase):
             self.assertNotIn("10.0.0.0/8/8", str(ctx.exception))
 
         safe_env = {"HTTPS_PROXY": "http://127.0.0.1:3128", "NO_PROXY": "localhost,127.0.0.1"}
-        ok_https = eb.validate_egress("https://api.openai.com/v1", env=safe_env)
+        ok_https = eb.validate_egress("https://api.openai.com/v1", env=safe_env, resolver=lambda _h, _p: ("93.184.216.34",))
         ok_loop = eb.validate_egress("http://127.0.0.1:8080/v1", env=safe_env)
         self.assertEqual((ok_https.transport, ok_loop.transport), ("https", "loopback_http"))
 

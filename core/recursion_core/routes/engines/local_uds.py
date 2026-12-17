@@ -1,10 +1,11 @@
 """Stdlib-only OpenAI-compatible streaming client over AF_UNIX UDS and loopback HTTP.
 
 Every outbound connection is strictly gated through ``child_env.egress_broker``.
-Supports Server-Sent Events (SSE), newline-delimited JSON (NDJSON), and single-body
-JSON responses with bounded header/line/payload caps, truthful ``cancel_event`` abort,
-deterministic socket cleanup, and local serving profiles for ``llama_server``,
-``vllm``, and ``sglang`` wired directly to ``routes.serving_profile``.
+Supports Server-Sent Events (SSE, including multiline ``data:`` events), newline-delimited
+JSON (NDJSON), and single-body JSON responses with bounded header/line/payload caps,
+protocol-level completion checks (refusing truncated streams), truthful ``cancel_event``
+abort before and after connect and during error-body reads, deterministic socket cleanup,
+and local serving profiles for ``llama_server``, ``vllm``, and ``sglang``.
 """
 
 from __future__ import annotations
@@ -125,7 +126,7 @@ class StreamLimitExceeded(StreamError):
 
 
 class StreamProtocolError(StreamError):
-    """Malformed HTTP response, chunked transfer framing, or JSON payload."""
+    """Malformed HTTP response, chunked transfer framing, truncation, or JSON payload."""
 
 
 class StreamHttpError(StreamError):
@@ -151,6 +152,22 @@ def _shut_socket(sock: socket.socket | None) -> None:
         pass
 
 
+def _check_cancel_and_deadline(
+    cancel_event: threading.Event | None,
+    deadline_at: float | None,
+    clock: Callable[[], float],
+    stage: str,
+) -> float | None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise StreamCancelled(f"stream cancelled {stage}")
+    if deadline_at is None:
+        return None
+    remaining = deadline_at - clock()
+    if remaining <= 0:
+        raise StreamTimeout(f"stream deadline exceeded {stage}")
+    return remaining
+
+
 class _BoundedSocketReader:
     """Poll-friendly raw socket reader enforcing cancel_event, deadlines, and byte caps."""
 
@@ -161,13 +178,9 @@ class _BoundedSocketReader:
         self._buf, self._eof = bytearray(), False
 
     def _check_control(self) -> float:
-        if self._cancel is not None and self._cancel.is_set():
-            raise StreamCancelled("stream cancelled")
-        if self._deadline is None:
+        remaining = _check_cancel_and_deadline(self._cancel, self._deadline, self._clock, "during read")
+        if remaining is None:
             return self._limits.read_poll_s
-        remaining = self._deadline - self._clock()
-        if remaining <= 0:
-            raise StreamTimeout("stream deadline exceeded")
         return min(remaining, self._limits.read_poll_s)
 
     def _fill(self, max_chunk: int = 16384) -> bool:
@@ -345,7 +358,7 @@ def _collect_block_chunks(block: Mapping[str, object], chunks: list[StreamChunk]
             chunks.append(StreamChunk("tool_call_delta", tool_call=ToolCallDelta(idx, call_id, name, args)))
 
 
-def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChunk], str | None]:
+def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChunk], str | None, bool]:
     chunks: list[StreamChunk] = []
     finish_reason: str | None = None
     if isinstance(obj.get("error"), Mapping):
@@ -367,10 +380,12 @@ def _chunks_from_event_object(obj: Mapping[str, object]) -> tuple[list[StreamChu
     usage = _extract_usage(obj.get("usage"))
     if usage is not None:
         chunks.append(StreamChunk("usage", usage=usage))
-    return chunks, finish_reason
+    done_flag = obj.get("done") is True or finish_reason is not None
+    return chunks, finish_reason, done_flag
 
 
-def _iter_lines(body_chunks: Iterator[bytes], max_line_bytes: int) -> Iterator[bytes]:
+def _iter_lines(body_chunks: Iterator[bytes], max_line_bytes: int) -> Iterator[tuple[bytes, bool]]:
+    """Yield ``(line_bytes, terminated_by_lf)`` enforcing ``max_line_bytes``."""
     pending = bytearray()
     for piece in body_chunks:
         pending.extend(piece)
@@ -384,11 +399,11 @@ def _iter_lines(body_chunks: Iterator[bytes], max_line_bytes: int) -> Iterator[b
                 raise StreamLimitExceeded("stream line exceeded limit")
             line = bytes(pending[:nl]).rstrip(b"\r")
             del pending[:nl + 1]
-            yield line
+            yield line, True
     if pending:
         if len(pending) > max_line_bytes:
             raise StreamLimitExceeded("stream line exceeded limit")
-        yield bytes(pending).rstrip(b"\r")
+        yield bytes(pending).rstrip(b"\r"), False
 
 
 def _raise_http_error(status_code: int, headers: Mapping[str, str], reader: _BoundedSocketReader) -> None:
@@ -399,6 +414,8 @@ def _raise_http_error(status_code: int, headers: Mapping[str, str], reader: _Bou
             if taken < 65536:
                 body_parts.append(piece[:65536 - taken])
                 taken += len(body_parts[-1])
+    except (StreamCancelled, StreamTimeout):
+        raise
     except StreamError:
         pass
     err_type, msg = None, ""
@@ -425,6 +442,16 @@ def _request_path(target: EgressTarget, local_profile: LocalEngineProfile | None
             return target.path.rstrip("/") + "/chat/completions"
         return target.path
     return local_profile.default_path if local_profile is not None else "/v1/chat/completions"
+
+
+def _parse_json_frame(data: str) -> tuple[list[StreamChunk], str | None, bool]:
+    try:
+        parsed = json.loads(data)
+    except ValueError:
+        raise StreamProtocolError("stream frame is not valid json") from None
+    if not isinstance(parsed, Mapping):
+        raise StreamProtocolError("stream frame must be a json object")
+    return _chunks_from_event_object(parsed)
 
 
 class LocalUdsClient:
@@ -455,8 +482,7 @@ class LocalUdsClient:
         resolver: Resolver | None = None,
     ) -> Iterator[StreamChunk]:
         """Validate ``endpoint`` via ``EgressBroker`` and yield typed ``StreamChunk`` items."""
-        if cancel_event is not None and cancel_event.is_set():
-            raise StreamCancelled("stream cancelled before connect")
+        rem_pre = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "before connect")
         local_profile = resolve_local_profile(local_engine) if local_engine is not None else None
         body_dict = dict(payload)
         body_dict.setdefault("stream", True)
@@ -466,16 +492,13 @@ class LocalUdsClient:
             if local_profile.supports_stream_usage and body_dict.get("stream") is True:
                 body_dict.setdefault("stream_options", {"include_usage": True})
         body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-        connect_timeout = self._limits.connect_timeout_s
-        if deadline_at is not None:
-            left = deadline_at - self._clock()
-            if left <= 0:
-                raise StreamTimeout("stream deadline exceeded before connect")
-            connect_timeout = min(connect_timeout, left)
+        connect_timeout = self._limits.connect_timeout_s if rem_pre is None else min(self._limits.connect_timeout_s, rem_pre)
         sock, target = self._broker.open_socket(
             endpoint, timeout_s=connect_timeout, env=proxy_env, resolver=resolver, ssl_context=self._ssl_context,
         )
         try:
+            rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
+            sock.settimeout(self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post))
             req_headers = dict(headers) if isinstance(headers, Mapping) else dict(headers)
             req_headers.setdefault("content-type", "application/json")
             self._broker.write_http_request(
@@ -490,49 +513,69 @@ class LocalUdsClient:
             is_sse, is_ndjson = "text/event-stream" in ctype, ("ndjson" in ctype or "jsonl" in ctype)
             if not is_sse and not is_ndjson and "application/json" in ctype:
                 raw_json = b"".join(reader.iter_body_chunks(resp_headers))
-                try:
-                    parsed = json.loads(raw_json.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    raise StreamProtocolError("invalid json response body") from None
-                if not isinstance(parsed, Mapping):
-                    raise StreamProtocolError("json response body must be an object")
-                chunks, finish = _chunks_from_event_object(parsed)
+                chunks, finish, _done = _parse_json_frame(raw_json.decode("utf-8"))
                 yield from chunks
                 yield StreamChunk("done", finish_reason=finish or "stop")
                 return
-            last_finish: str | None = None
-            for raw_line in _iter_lines(reader.iter_body_chunks(resp_headers), self._limits.max_line_bytes):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise StreamCancelled("stream cancelled")
-                if not raw_line:
-                    continue
-                try:
-                    line = raw_line.decode("utf-8")
-                except UnicodeDecodeError:
-                    raise StreamProtocolError("non-utf8 stream line") from None
-                if line.startswith(":"):
-                    continue
-                if line.startswith("data:"):
-                    data = line[5:].lstrip(" ")
-                elif is_sse and line.startswith(("event:", "id:", "retry:")):
-                    continue
-                else:
-                    data = line.strip()
-                if not data:
-                    continue
-                if data == "[DONE]":
-                    yield StreamChunk("done", finish_reason=last_finish or "stop")
-                    return
-                try:
-                    parsed = json.loads(data)
-                except ValueError:
-                    raise StreamProtocolError("stream frame is not valid json") from None
-                if not isinstance(parsed, Mapping):
-                    raise StreamProtocolError("stream frame must be a json object")
-                chunks, finish = _chunks_from_event_object(parsed)
-                if finish is not None:
-                    last_finish = finish
-                yield from chunks
-            yield StreamChunk("done", finish_reason=last_finish or "stop")
+            yield from self._parse_event_stream(reader, resp_headers, is_sse=is_sse, cancel_event=cancel_event)
         finally:
             _shut_socket(sock)
+
+    def _parse_event_stream(
+        self,
+        reader: _BoundedSocketReader,
+        resp_headers: Mapping[str, str],
+        *,
+        is_sse: bool,
+        cancel_event: threading.Event | None,
+    ) -> Iterator[StreamChunk]:
+        last_finish: str | None = None
+        completed = False
+        sse_lines: list[str] = []
+        sse_bytes = 0
+        for raw_line, had_lf in _iter_lines(reader.iter_body_chunks(resp_headers), self._limits.max_line_bytes):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("stream cancelled")
+            if not raw_line:
+                if sse_lines:
+                    payload = "\n".join(sse_lines)
+                    sse_lines.clear()
+                    sse_bytes = 0
+                    if payload == "[DONE]":
+                        yield StreamChunk("done", finish_reason=last_finish or "stop")
+                        return
+                    chunks, finish, done_flag = _parse_json_frame(payload)
+                    if finish is not None:
+                        last_finish = finish
+                    completed = completed or done_flag
+                    yield from chunks
+                continue
+            try:
+                line = raw_line.decode("utf-8")
+            except UnicodeDecodeError:
+                raise StreamProtocolError("non-utf8 stream line") from None
+            if line.startswith(":"):
+                continue
+            if line.startswith("data:"):
+                if not had_lf:
+                    raise StreamProtocolError("truncated_stream")
+                piece = line[6:] if line.startswith("data: ") else line[5:]
+                sse_bytes += len(piece) + 1
+                if sse_bytes > self._limits.max_line_bytes:
+                    raise StreamLimitExceeded("sse event exceeded limit")
+                sse_lines.append(piece)
+                continue
+            if is_sse and line.startswith(("event:", "id:", "retry:")):
+                continue
+            if is_sse or sse_lines:
+                raise StreamProtocolError("malformed sse stream line")
+            chunks, finish, done_flag = _parse_json_frame(line.strip())
+            if finish is not None:
+                last_finish = finish
+            completed = completed or done_flag
+            yield from chunks
+        if sse_lines:
+            raise StreamProtocolError("truncated_stream")
+        if not completed:
+            raise StreamProtocolError("truncated_stream")
+        yield StreamChunk("done", finish_reason=last_finish or "stop")

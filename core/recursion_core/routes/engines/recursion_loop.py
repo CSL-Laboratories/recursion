@@ -13,15 +13,15 @@ Wires all three serving helpers directly into the live hot path:
     stream ``DisplaySyncState`` metering.
 
 Every outbound call flows through ``child_env.egress_broker`` and
-``routes.engines.local_uds`` with zero-custody auth injection and ``threading.Event``
-cancellation.
+``routes.engines.local_uds`` with zero-custody auth injection and cancellable
+streaming + tool execution.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import threading
@@ -37,6 +37,10 @@ from recursion_core.routes import prompt_cache_plan as pcp
 from recursion_core.routes import serving_profile as sp
 from recursion_core.routes import usage as u
 from recursion_core.routes.base import Credentials, RouteAdapter
+from recursion_core.routes.engines._loop_helpers import (
+    CombinedCancel, accumulate_tool_deltas, combine_cancel, compact_history_records,
+    openai_messages, openai_tools, run_tool_cancellable, usage_event,
+)
 from recursion_core.routes.engines.local_uds import (
     DEFAULT_LIMITS, LocalUdsClient, StreamCancelled, StreamHttpError,
     StreamLimitExceeded, StreamLimits, StreamProtocolError, StreamTimeout,
@@ -44,8 +48,9 @@ from recursion_core.routes.engines.local_uds import (
 )
 
 __all__ = [
-    "DEFAULT_SYSTEM_PROMPT", "DEFAULT_WATERMARKS", "DirectLoopConfig", "DirectLoopSession",
-    "ENGINE", "RecursionLoopAdapter", "ToolExecutor", "recursion_loop_factory", "run_direct_turn",
+    "CombinedCancel", "DEFAULT_SYSTEM_PROMPT", "DEFAULT_WATERMARKS", "DirectLoopConfig",
+    "DirectLoopSession", "ENGINE", "RecursionLoopAdapter", "ToolExecutor",
+    "recursion_loop_factory", "run_direct_turn",
 ]
 
 ENGINE = "recursion_loop"
@@ -58,14 +63,14 @@ _MAX_TURNS_CEILING = 32
 _ALLOWED_API_KEY_ENVS = (
     "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "XAI_API_KEY", "RECURSION_LOOP_API_KEY",
 )
-ToolExecutor = Callable[[str, Mapping[str, Any]], Any]
+ToolExecutor = Callable[..., Any]
 
 
 @dataclass(frozen=True, slots=True)
 class DirectLoopConfig:
     """Configuration for a direct streaming ``recursion_loop`` session or adapter."""
 
-    endpoint: str | None = None
+    endpoint: str | None = field(default=None, repr=False)
     local_engine: str | None = None
     serving_profile: sp.Profile | str | None = None
     system_prompt: str = DEFAULT_SYSTEM_PROMPT
@@ -106,77 +111,6 @@ def _rfc3339_utc(epoch_s: float) -> str:
 
 def _prompt_tokens(settings: pcp.PlanSettings) -> Callable[[sp.Prompt], int]:
     return lambda prompt: pcp.estimated_tokens(len(prompt.data), settings)
-
-
-def _compact_history_records(history: Sequence[Mapping[str, Any]], *, keep_recent: int) -> list[dict[str, Any]]:
-    items = [dict(entry) for entry in history]
-    if not items:
-        return []
-    keep = min(keep_recent, max(0, len(items) - 1))
-    older, tail = (items[:-keep], items[-keep:]) if keep > 0 else (items, [])
-    summary = f"Compacted {len(older)} prior messages."
-    if older and len(older) <= 4:
-        brief = "; ".join(f"{e.get('role', 'msg')}:{(e.get('content') or '')[:32]}" for e in older)[:100]
-        summary = f"{summary} ({brief})"
-    return [{"role": "assistant", "content": summary, "compacted_count": len(older)}, *tail]
-
-
-def _usage_event(raw_usage: Mapping[str, int], connection_id: str, model: str,
-                 profile: sp.Profile, *, span: str = "turn") -> tuple[dict, float | None]:
-    counts: dict[str, dict] = {}
-    for key in u.COUNTS:
-        val = u.whole(raw_usage.get(key))
-        if val is not None:
-            counts[key] = u.measure(val, "known" if val > 0 else "lower_bound", "observed")
-    payload = u.payload(connection_id, model, span, counts)
-    return u.event(f"{ENGINE}.usage", {span: payload}), sp.billed_reuse(profile, payload)
-
-
-def _accumulate_tool_deltas(deltas: Sequence[ToolCallDelta]) -> list[dict[str, Any]]:
-    by_index: dict[int, dict[str, Any]] = {}
-    for delta in deltas:
-        slot = by_index.setdefault(delta.index, {"id": f"call_{delta.index}", "name": "", "parts": []})
-        if delta.call_id:
-            slot["id"] = delta.call_id
-        if delta.name:
-            slot["name"] = delta.name
-        if delta.arguments_delta:
-            slot["parts"].append(delta.arguments_delta)
-    return [
-        {"index": idx, "id": by_index[idx]["id"], "name": by_index[idx]["name"],
-         "arguments": "".join(by_index[idx]["parts"])}
-        for idx in sorted(by_index)
-    ]
-
-
-def _openai_messages(system_prompt: str, pinned_rules: Sequence[str], facts: Mapping[str, Any],
-                     history: Sequence[Mapping[str, Any]], turn_prompt: str) -> list[dict[str, Any]]:
-    sys_parts = [system_prompt]
-    if pinned_rules:
-        sys_parts.append("RULES:\n" + "\n".join(pinned_rules))
-    if facts:
-        sys_parts.append("FACTS:\n" + json.dumps(dict(facts), sort_keys=True, separators=(",", ":")))
-    messages: list[dict[str, Any]] = [{"role": "system", "content": "\n\n".join(sys_parts)}]
-    for entry in history:
-        msg: dict[str, Any] = {"role": str(entry.get("role", "user"))}
-        for field in ("content", "tool_calls", "tool_call_id", "name"):
-            if field in entry and entry[field] is not None:
-                msg[field] = entry[field]
-        messages.append(msg)
-    if turn_prompt:
-        messages.append({"role": "user", "content": turn_prompt})
-    return messages
-
-
-def _openai_tools(tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {"type": "function", "function": {
-            "name": str(t["name"]),
-            "description": str(t.get("description", "")),
-            "parameters": dict(t.get("parameters", {"type": "object", "properties": {}})),
-        }}
-        for t in sorted(tools, key=lambda item: str(item.get("name", "")))
-    ]
 
 
 class DirectLoopSession:
@@ -275,7 +209,7 @@ class DirectLoopSession:
             best_hist: list[dict[str, Any]] | None = None
             best_prompt: sp.Prompt | None = None
             for keep in range(self._config.keep_recent_history, -1, -1):
-                trial_hist = _compact_history_records(self._history, keep_recent=keep)
+                trial_hist = compact_history_records(self._history, keep_recent=keep)
                 trial_blocks = self._build_blocks(trial_hist, turn_prompt,
                                                   turn_index=self._turn_counter, now_rfc3339=stamp)
                 trial_prompt = pcp.partition(trial_blocks, settings=self._plan_settings)
@@ -314,9 +248,17 @@ class DirectLoopSession:
         }))
         return plan, list(self._history)
 
-    def _run_tools(self, calls: Sequence[Mapping[str, Any]], cancel_event: threading.Event | None,
-                   deadline_at: float, events: list[dict]) -> list[dict[str, Any]]:
+    def _run_tools(
+        self,
+        calls: Sequence[Mapping[str, Any]],
+        cancel_event: Any,
+        deadline_at: float,
+        events: list[dict],
+        *,
+        on_worker: Callable[[threading.Thread], None] | None = None,
+    ) -> list[dict[str, Any]]:
         raw_results: list[tuple[int, dict[str, Any]]] = []
+        pending_events: list[dict] = []
         for idx, call in enumerate(calls):
             if cancel_event is not None and cancel_event.is_set():
                 raise StreamCancelled("cancelled before tool call")
@@ -335,13 +277,17 @@ class DirectLoopSession:
             elif self._tool_executor is None:
                 output = {"error": "tool_executor_unavailable"}
             else:
-                try:
-                    output = self._tool_executor(name, parsed)
-                except Exception as exc:  # noqa: BLE001
-                    output = {"error": type(exc).__name__}
+                output = run_tool_cancellable(
+                    self._tool_executor, name, parsed,
+                    cancel_event=cancel_event, deadline_at=deadline_at,
+                    clock=self._clock, on_worker=on_worker,
+                )
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("cancelled after tool call")
             text_out = output if isinstance(output, str) else json.dumps(output, sort_keys=True, separators=(",", ":"))
-            events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
+            pending_events.append(c.event("tool_call", f"{ENGINE}.tool", {"name": name, "call_id": call_id}))
             raw_results.append((idx, {"role": "tool", "tool_call_id": call_id, "name": name, "content": text_out}))
+        events.extend(pending_events)
         return sp.ordered_results(raw_results)
 
     def run_turn(
@@ -351,12 +297,13 @@ class DirectLoopSession:
         request_id: str = "direct-1",
         connection_id: str = "local:default",
         deadline_at: float | None = None,
-        cancel_event: threading.Event | None = None,
+        cancel_event: Any = None,
         auth_provider: AuthProvider | None = None,
         headers: Mapping[str, str] = (),
         proxy_env: Mapping[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         inter_turn_gap_s: int | None = None,
+        on_worker: Callable[[threading.Thread], None] | None = None,
     ) -> dict:
         """Execute one direct streaming turn (including bounded multi-turn tool calls)."""
         with self._lock:
@@ -388,11 +335,11 @@ class DirectLoopSession:
                 except cg.CompactionRefused as exc:
                     detail = "context_full" if "context full" in str(exc) else "compaction_refused"
                     return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts), events=events, detail=detail)
-                messages = _openai_messages(self._config.system_prompt, self._pinned_rules(),
-                                            self._config.facts or {}, snap_hist, turn_input)
+                messages = openai_messages(self._config.system_prompt, self._pinned_rules(),
+                                           self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
                 if self._config.tools:
-                    payload["tools"] = _openai_tools(self._config.tools)
+                    payload["tools"] = openai_tools(self._config.tools)
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
                 try:
@@ -411,7 +358,7 @@ class DirectLoopSession:
                             elif chunk.kind == "tool_call_delta" and chunk.tool_call is not None:
                                 tool_deltas.append(chunk.tool_call)
                             elif chunk.kind == "usage" and chunk.usage is not None:
-                                ev, reuse = _usage_event(chunk.usage, connection_id, self._model, self._profile)
+                                ev, reuse = usage_event(ENGINE, chunk.usage, connection_id, self._model, self._profile)
                                 if reuse is not None:
                                     ev["data"]["billed_reuse"] = reuse
                                 events.append(ev)
@@ -435,9 +382,10 @@ class DirectLoopSession:
                 except OSError as exc:
                     return c.result(request_id, c.ENGINE_ERROR, text="".join(text_parts),
                                     events=events, detail=f"engine io: {type(exc).__name__}")
-                if turn_input:
-                    self._history.append({"role": "user", "content": turn_input})
-                calls = _accumulate_tool_deltas(tool_deltas)
+                if cancel_event is not None and cancel_event.is_set():
+                    return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
+                                    events=events, detail="cancelled")
+                calls = accumulate_tool_deltas(tool_deltas)
                 assistant_text = "".join(round_text)
                 if calls:
                     wire_calls = [
@@ -445,18 +393,27 @@ class DirectLoopSession:
                          "function": {"name": item["name"], "arguments": item["arguments"]}}
                         for item in calls
                     ]
-                    self._history.append({"role": "assistant", "content": assistant_text, "tool_calls": wire_calls})
                     try:
-                        tool_msgs = self._run_tools(calls, cancel_event, eff_deadline, events)
+                        tool_msgs = self._run_tools(
+                            calls, cancel_event, eff_deadline, events, on_worker=on_worker,
+                        )
                     except StreamCancelled:
                         return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
                                         events=events, detail="cancelled")
                     except StreamTimeout:
                         return c.result(request_id, c.DEADLINE_EXCEEDED, text="".join(text_parts),
                                         events=events, detail="recursion deadline")
+                    if cancel_event is not None and cancel_event.is_set():
+                        return c.result(request_id, c.ENGINE_EXITED, text="".join(text_parts),
+                                        events=events, detail="cancelled")
+                    if turn_input:
+                        self._history.append({"role": "user", "content": turn_input})
+                    self._history.append({"role": "assistant", "content": assistant_text, "tool_calls": wire_calls})
                     self._history.extend(tool_msgs)
                     turn_input = ""
                     continue
+                if turn_input:
+                    self._history.append({"role": "user", "content": turn_input})
                 self._history.append({"role": "assistant", "content": assistant_text})
                 if not usage_seen:
                     events.append(u.unread(f"{ENGINE}.usage", connection_id, self._model, "turn", "no_report"))
@@ -489,7 +446,7 @@ def run_direct_turn(
     config: DirectLoopConfig | None = None,
     auth_provider: AuthProvider | None = None,
     tool_executor: ToolExecutor | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Any = None,
     deadline_s: float = 60.0,
     clock: Callable[[], float] = time.monotonic,
     wall_clock: Callable[[], float] = time.time,
@@ -576,7 +533,7 @@ class RecursionLoopAdapter(RouteAdapter):
         except c.RouteError as exc:
             return c.result(rid, exc.code, detail=exc.detail)
         handle = None
-        cancel_event: threading.Event | None = request.get("cancel_event")
+        caller_cancel = request.get("cancel_event")
         if getattr(self._launcher, "is_in_process", False):
             try:
                 handle = self._launcher([ENGINE, "--model", model], env={}, shell=False, run_id=rid)
@@ -584,8 +541,8 @@ class RecursionLoopAdapter(RouteAdapter):
                 return c.result(rid, exc.code, detail=exc.detail)
             except OSError as exc:
                 return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(exc).__name__}")
-            if cancel_event is None:
-                cancel_event = getattr(handle, "cancel_event", None)
+        cancel_event = combine_cancel(caller_cancel, getattr(handle, "cancel_event", None) if handle is not None else None)
+        entered = False
         try:
             cfg = DirectLoopConfig(
                 endpoint=endpoint,
@@ -605,24 +562,42 @@ class RecursionLoopAdapter(RouteAdapter):
             )
             headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
             on_delta = request.get("on_delta") if callable(request.get("on_delta")) else None
+            on_worker = getattr(handle, "track_worker", None) if handle is not None else None
+            enter_loop = getattr(handle, "enter_loop", None) if handle is not None else None
+            if callable(enter_loop):
+                enter_loop()
+                entered = True
             res = session.run_turn(
                 request["prompt"], request_id=rid, connection_id=c.connection_key(route),
                 deadline_at=deadline_at, cancel_event=cancel_event, auth_provider=auth_provider,
-                headers=headers, proxy_env=self._parent_env, on_delta=on_delta,
+                headers=headers, proxy_env=self._parent_env, on_delta=on_delta, on_worker=on_worker,
             )
-            if handle is not None and res["code"] is None:
+            if handle is not None:
                 mark_done = getattr(handle, "mark_completed", None)
                 if callable(mark_done):
-                    mark_done(0)
+                    if res["code"] is None:
+                        mark_done(0)
+                    elif res["code"] == c.ENGINE_EXITED and res.get("detail") == "cancelled":
+                        mark_done(-15)
+                    else:
+                        mark_done(1)
             return res
         except ValueError as exc:
+            if handle is not None:
+                mark_done = getattr(handle, "mark_completed", None)
+                if callable(mark_done):
+                    mark_done(1)
             return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
         finally:
             if handle is not None:
+                if entered:
+                    exit_loop = getattr(handle, "exit_loop", None)
+                    if callable(exit_loop):
+                        exit_loop()
                 handle.close()
                 release = getattr(self._launcher, "release", None)
                 if callable(release):
-                    release(rid)
+                    release(getattr(handle, "run_id", rid))
 
 
 def recursion_loop_factory(launcher, clock: Callable[[], float], credentials: Credentials,

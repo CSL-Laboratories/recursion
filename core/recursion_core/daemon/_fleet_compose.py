@@ -6,7 +6,8 @@ import math
 import os
 
 from recursion_core.child_env import profile_for as child_env_profile_for
-from recursion_core.daemon._fleet_launcher import InProcessLoopLauncher, is_in_process_engine
+from recursion_core.daemon._fleet_launcher import IN_PROCESS_ENGINES, InProcessLoopLauncher, is_in_process_engine
+from recursion_core.routes.driver_hooks import DIRECT_LOOP_FACTORIES
 
 
 def _entry_option(entry, *keys):
@@ -29,6 +30,8 @@ def parse_routes_data(data, *, wired_engines, default_wired, error_cls):
     if not isinstance(routes, dict):
         raise error_cls('routes file has no "routes" object')
     allowed = default_wired if wired_engines is None else tuple(wired_engines)
+    if wired_engines is not None and allowed != tuple(default_wired):
+        allowed = allowed + tuple(name for name in sorted(IN_PROCESS_ENGINES) if name not in allowed)
     out = {}
     for engine, entry in routes.items():
         if engine not in allowed or not isinstance(entry, dict):
@@ -64,12 +67,22 @@ def make_fleet_launcher(daemon, manager, state_dir, production_cls, guarded_cls)
     return factory
 
 
+def _in_process_options(entry):
+    options = {}
+    for key in ('endpoint', 'local_engine', 'serving_profile', 'max_turns'):
+        val = _entry_option(entry, key)
+        if val is not None:
+            options[key] = val
+    return options
+
+
 def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, environ):
     """Build one route adapter per registered factory in ``hooks.engines`` order.
 
     Seeded adapters keep their exact order when no extra engines are registered; any fleet engine
     registered via ``routes.driver_hooks`` (or another registrant) is constructed through its factory,
-    forwarding optional ``binary`` and JSON wrapper/Antigravity pin metadata when present.
+    forwarding optional ``binary`` and JSON wrapper/Antigravity pin metadata when present. Composed
+    daemons also wire configured in-process engines (``recursion_loop``) automatically from ``routes``.
     """
     adapters = {}
     for engine, factory in hooks.engines.items():
@@ -91,9 +104,13 @@ def build_engine_adapters(hooks, routes, launcher_factory, clock, credentials, e
             if raw_pin is not None:
                 options['pin'] = raw_pin
         elif engine == 'recursion_loop':
-            for key in ('endpoint', 'local_engine', 'serving_profile', 'max_turns'):
-                val = _entry_option(entry, key)
-                if val is not None:
-                    options[key] = val
+            options.update(_in_process_options(entry))
         adapters[engine] = factory(engine_launcher, clock, credentials, environ, **options)
+    if len(hooks.engines.names()) > 2 and isinstance(routes, dict):
+        for engine in sorted(IN_PROCESS_ENGINES):
+            if engine in routes and engine not in adapters and engine in DIRECT_LOOP_FACTORIES:
+                entry = routes.get(engine)
+                adapters[engine] = DIRECT_LOOP_FACTORIES[engine](
+                    launcher_factory(engine), clock, credentials, environ, **_in_process_options(entry),
+                )
     return adapters

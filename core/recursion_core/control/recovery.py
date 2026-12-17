@@ -2065,6 +2065,14 @@ CATALOGUE = {
             "K1",
         ),
     ),
+    "egress_refused": (
+        _O,
+        "The outbound egress policy refused the target endpoint or proxy setting; no connection was opened.",
+        (
+            "K18",
+            "K6",
+        ),
+    ),
     "gil_build_refused": (
         _O,
         "A route launch check refused an interpreter built with the GIL.",

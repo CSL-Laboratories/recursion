@@ -1,0 +1,288 @@
+"""Core immutable data models and constants for the workspace causal flight recorder.
+
+Python standard library only; pure 7-bit ASCII, zero external dependencies.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
+
+from recursion_core.vfs.overlay import Head, Mount, View
+
+__all__ = [
+    "AmbientBoundary",
+    "BUNDLE_SCHEMA",
+    "BoundarySnapshot",
+    "DEFAULT_MAX_DWPD",
+    "DEFAULT_MAX_RAM_BYTES",
+    "DEFAULT_MAX_SSD_BYTES_PER_DAY",
+    "DEFAULT_SSD_CAPACITY_BYTES",
+    "FlightBundle",
+    "MAX_ALLOWED_DWPD",
+    "PromotionPolicy",
+    "PromotionReceipt",
+    "RamBudgetExceeded",
+    "RecorderStats",
+    "ToolStep",
+    "canonical_json",
+]
+
+BUNDLE_SCHEMA = "causal_flight_bundle.v1"
+DEFAULT_MAX_RAM_BYTES = 32 * 1024 * 1024
+DEFAULT_SSD_CAPACITY_BYTES = 512 * 1024 * 1024 * 1024
+MAX_ALLOWED_DWPD = 0.01
+DEFAULT_MAX_DWPD = 0.005
+DEFAULT_MAX_SSD_BYTES_PER_DAY = 256 * 1024 * 1024  # 0.000488 DWPD on 512 GiB SSD
+_SECRET_KEY_TOKENS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH")
+
+
+class RamBudgetExceeded(RuntimeError):
+    """Raised when an active recording session exceeds ``max_ram_bytes``."""
+
+
+def canonical_json(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _is_secret_env_key(key: str) -> bool:
+    upper = key.upper()
+    return any(tok in upper for tok in _SECRET_KEY_TOKENS)
+
+
+@dataclass(frozen=True)
+class AmbientBoundary:
+    """Explicit non-filesystem boundary state at run start (permissions, flags, env, constraints)."""
+
+    permissions: tuple[str, ...] = ()
+    feature_flags: tuple[tuple[str, bool], ...] = ()
+    env_boundary: tuple[tuple[str, str], ...] = ()
+    target_constraints: tuple[tuple[str, str], ...] = ()
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        permissions=(),
+        feature_flags=None,
+        env_boundary=None,
+        target_constraints=None,
+    ) -> "AmbientBoundary":
+        return cls(
+            permissions=tuple(sorted({str(p) for p in permissions})),
+            feature_flags=tuple(sorted((str(k), bool(v)) for k, v in (feature_flags or {}).items())),
+            env_boundary=tuple(sorted((str(k), str(v)) for k, v in (env_boundary or {}).items())),
+            target_constraints=tuple(sorted((str(k), str(v)) for k, v in (target_constraints or {}).items())),
+        )
+
+    def flags_dict(self) -> dict[str, bool]:
+        return dict(self.feature_flags)
+
+    def env_dict(self) -> dict[str, str]:
+        return dict(self.env_boundary)
+
+    def constraints_dict(self) -> dict[str, str]:
+        return dict(self.target_constraints)
+
+    def with_updates(
+        self,
+        *,
+        permissions=None,
+        feature_flags=None,
+        env_boundary=None,
+        target_constraints=None,
+    ) -> "AmbientBoundary":
+        new_flags = {**self.flags_dict(), **{str(k): bool(v) for k, v in (feature_flags or {}).items()}}
+        new_env = {**self.env_dict(), **{str(k): str(v) for k, v in (env_boundary or {}).items()}}
+        new_cons = {**self.constraints_dict(), **{str(k): str(v) for k, v in (target_constraints or {}).items()}}
+        return AmbientBoundary.create(
+            permissions=self.permissions if permissions is None else permissions,
+            feature_flags=new_flags,
+            env_boundary=new_env,
+            target_constraints=new_cons,
+        )
+
+    def to_dict(self, *, redact_env_secrets: bool = False) -> dict:
+        env_map = {
+            k: ("<redacted>" if (redact_env_secrets and _is_secret_env_key(k)) else v)
+            for k, v in self.env_boundary
+        }
+        return {
+            "permissions": list(self.permissions),
+            "feature_flags": dict(self.feature_flags),
+            "env_boundary": env_map,
+            "target_constraints": dict(self.target_constraints),
+        }
+
+    def digest(self) -> str:
+        return hashlib.sha256(canonical_json(self.to_dict(redact_env_secrets=False)).encode("ascii")).hexdigest()
+
+
+class ToolStep(NamedTuple):
+    """One recorded tool or nested subagent step with zero truncation and full byte accounting."""
+
+    step_index: int
+    turn_id: str
+    tool: str
+    path: str | None
+    args: dict
+    output: str
+    exit_code: int = 0
+    span_id: str = "span-root"
+    parent_span_id: str | None = None
+    pre_blob_sha256: str | None = None
+    post_blob_sha256: str | None = None
+
+    def approx_bytes(self) -> int:
+        args_len = len(canonical_json(self.args).encode("utf-8"))
+        out_len = len(self.output.encode("utf-8"))
+        meta_len = (len(self.tool) + len(self.turn_id) + len(self.path or "")
+                    + len(self.span_id) + len(self.parent_span_id or ""))
+        return args_len + out_len + meta_len + 128
+
+    def to_turn_payload(self, run_id: str) -> dict:
+        """Strict TBW1 payload (keys match ``[a-z][a-z0-9_]{0,31}``; large strings become SHA-256 blobs)."""
+        return {
+            "run_id": run_id,
+            "step_index": self.step_index,
+            "tool": self.tool,
+            "path": self.path or "",
+            "args_json": canonical_json(self.args),
+            "output": self.output,
+            "exit_code": self.exit_code,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id or "",
+            "pre_sha256": self.pre_blob_sha256 or "",
+            "post_sha256": self.post_blob_sha256 or "",
+        }
+
+    def to_dict(self) -> dict:
+        out = self._asdict()
+        out["args"] = json.loads(canonical_json(self.args))
+        return out
+
+
+class BoundarySnapshot(NamedTuple):
+    """Lazy O(|ReadSet| + |WriteSet|) boundary state for one causal run."""
+
+    pre_state_hash: str
+    post_state_hash: str
+    boundary_pre_hash: str
+    boundary_post_hash: str
+    pre_generation: int
+    post_generation: int
+    total_workspace_files: int
+    read_set: tuple[str, ...]
+    write_set: tuple[str, ...]
+    read_pre_values: dict[str, str | None]
+    write_pre_values: dict[str, str | None]
+    write_post_values: dict[str, str | None]
+    content_blobs: dict[str, bytes]
+
+    @property
+    def touched_paths(self) -> tuple[str, ...]:
+        return tuple(sorted(set(self.read_set) | set(self.write_set)))
+
+    @property
+    def captured_blob_bytes(self) -> int:
+        return sum(len(data) for data in self.content_blobs.values())
+
+    def modified_paths(self) -> tuple[str, ...]:
+        return tuple(sorted(p for p in self.write_set if self.write_pre_values.get(p) != self.write_post_values.get(p)))
+
+
+@dataclass(frozen=True)
+class FlightBundle:
+    """Complete causal flight-recorder bundle for one run."""
+
+    schema: str
+    run_id: str
+    outcome: str
+    hard_task: bool
+    ambient_boundary: AmbientBoundary
+    boundary: BoundarySnapshot
+    steps: tuple[ToolStep, ...]
+    assistant_claim: str = ""
+    cot_trace: str = ""
+    t0_mount: Mount | None = field(default=None, repr=False, compare=False)
+    t0_head: Head | None = field(default=None, repr=False, compare=False)
+    post_head: Head | None = field(default=None, repr=False, compare=False)
+    persisted_turn_seqs: tuple[int, ...] = ()
+
+    def approx_ram_bytes(self) -> int:
+        b = self.boundary
+        steps_bytes = sum(s.approx_bytes() for s in self.steps)
+        prose_bytes = len(self.assistant_claim.encode("utf-8")) + len(self.cot_trace.encode("utf-8"))
+        amb_bytes = len(canonical_json(self.ambient_boundary.to_dict()).encode("utf-8"))
+        maps_bytes = (len(canonical_json(b.read_pre_values))
+                      + len(canonical_json(b.write_pre_values))
+                      + len(canonical_json(b.write_post_values)))
+        return max(b.captured_blob_bytes + prose_bytes + steps_bytes + amb_bytes + maps_bytes, 256)
+
+    def t0_view(self) -> View | None:
+        return None if (self.t0_mount is None or self.t0_head is None) else View(self.t0_mount.base, self.t0_head)
+
+    def post_view(self) -> View | None:
+        return None if (self.t0_mount is None or self.post_head is None) else View(self.t0_mount.base, self.post_head)
+
+    def with_persisted_seqs(self, seqs: tuple[int, ...]) -> "FlightBundle":
+        return replace(self, persisted_turn_seqs=tuple(seqs))
+
+
+@dataclass(frozen=True)
+class PromotionPolicy:
+    """Stratified promotion policy: 100% fails, 100% fail-to-recover, 5%-10% hard passes."""
+
+    promote_failed: bool = True
+    promote_fail_to_recover: bool = True
+    hard_pass_sample_rate: float = 0.08
+    salt: str = "recursion.causal_flight.v1"
+
+    def __post_init__(self) -> None:
+        r = self.hard_pass_sample_rate
+        if not isinstance(r, (int, float)) or isinstance(r, bool) or not 0.0 <= float(r) <= 1.0:
+            raise ValueError("hard_pass_sample_rate must be a float in [0.0, 1.0]")
+
+    def sample_bucket(self, run_id: str) -> float:
+        return int.from_bytes(hashlib.sha256(f"{self.salt}:{run_id}".encode("utf-8")).digest()[:8], "big") / float(1 << 64)
+
+    def decide(self, bundle: FlightBundle) -> tuple[bool, str]:
+        if bundle.outcome == "fail":
+            return (True, "failed_run_100pct") if self.promote_failed else (False, "failed_policy_off")
+        if bundle.outcome == "fail_to_recover":
+            return (True, "fail_to_recover_100pct") if self.promote_fail_to_recover else (False, "recover_policy_off")
+        if bundle.hard_task:
+            picked = self.sample_bucket(bundle.run_id) < float(self.hard_pass_sample_rate)
+            return (True, "hard_pass_sampled") if picked else (False, "hard_pass_not_sampled")
+        return False, "trivial_pass_dropped"
+
+
+class PromotionReceipt(NamedTuple):
+    """Result of submitting a completed run to ``CausalFlightRecorder``."""
+
+    run_id: str
+    outcome: str
+    promoted: bool
+    reason: str
+    ssd_bytes_written: int
+    turn_seqs: tuple[int, ...]
+    ram_evicted: int
+    zdr_local_only: bool = True
+
+
+class RecorderStats(NamedTuple):
+    """Snapshot of recorder RAM ring, promotion, and SSD write-budget telemetry."""
+
+    ram_entries: int
+    ram_bytes_used: int
+    max_ram_bytes: int
+    ram_evicted_count: int
+    trivial_dropped_count: int
+    promoted_count: int
+    ssd_bytes_written_today: int
+    max_ssd_bytes_per_day: int
+    ssd_budget_deferred_count: int
+    dwpd_ceiling: float
+    dwpd_used_today: float

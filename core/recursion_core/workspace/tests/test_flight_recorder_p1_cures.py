@@ -1,0 +1,371 @@
+"""Regression tests for P1 durability, RAM/SSD truthfulness, cold-start replay, binary safety, and lock safety."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from recursion_core.control import hooks as control_hooks
+from recursion_core.events import hooks as events_hooks
+from recursion_core.events import turnlog
+from recursion_core.vfs.capture import snapshot_from_files
+from recursion_core.vfs.overlay import Mount
+from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace.flight_recorder import (
+    AmbientBoundary,
+    CausalFlightRecorder,
+    RamBudgetExceeded,
+    load_bundle_from_turnlog,
+)
+from recursion_core.workspace.replay import (
+    TrajectoryAction,
+    actions_from_bundle,
+    compile_counterfactual_rl_fixture,
+    execute_trajectory,
+    replay_and_grade,
+    reset_to_t0,
+)
+from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
+
+
+def _node_doc(name: str, drain: bool, replicas: int = 2) -> str:
+    return json.dumps({"node": name, "drain_mode": drain, "replica_count": replicas}, sort_keys=True, indent=2) + "\n"
+
+
+class FlightRecorderP1CureTests(unittest.TestCase):
+    def test_p1_1_tool_args_ram_accounting_and_live_budget_enforcement(self) -> None:
+        mount = Mount(snapshot_from_files({"/app/cfg.txt": b"v1\n"}))
+        with CausalFlightRecorder(max_ram_bytes=4096) as rec:
+            # Stage one completed pass into the ring buffer.
+            s0 = rec.start_session("ring-seed", mount, mount.fork(mount.main))
+            s0.read_file("/app/cfg.txt")
+            b0, _r0 = s0.finish(failed=False, hard_task=False)
+            self.assertEqual(rec.stats().ram_entries, 1)
+            self.assertGreater(b0.approx_ram_bytes(), 0)
+
+            # Active session recording a large tool_args payload evicts the old ring entry and tracks RAM live.
+            branch = mount.fork(mount.main)
+            s1 = rec.start_session("live-args", mount, branch)
+            step = s1.record_tool_output("rpc.call", "ok", args={"large_payload": "A" * 2200})
+            self.assertGreater(step.approx_bytes(), 2200)
+            st_mid = rec.stats()
+            self.assertLessEqual(st_mid.ram_bytes_used, 4096)
+            self.assertGreater(st_mid.ram_bytes_used, 2200)
+
+            # A tool_args payload that pushes the active session beyond max_ram_bytes fails live.
+            with self.assertRaises(RamBudgetExceeded):
+                s1.record_tool_output("rpc.call", "ok", args={"huge_payload": "B" * 3000})
+
+            # An oversized write_file raises RamBudgetExceeded atomically without mutating the branch.
+            with self.assertRaises(RamBudgetExceeded):
+                s1.write_file("/app/oversize.txt", b"Z" * 3000)
+            self.assertIsNone(branch.view().lookup("/app/oversize.txt"))
+            self.assertLessEqual(rec.stats().ram_bytes_used, 4096)
+
+            # Aborting releases the active RAM reservation cleanly.
+            s1.abort()
+            self.assertEqual(rec.stats().ram_bytes_used, 0)
+
+            # Completed bundles with large tool_args are accurately sized and trigger ring eviction.
+            for idx in range(3):
+                sx = rec.start_session(f"done-args-{idx}", mount, mount.fork(mount.main))
+                sx.record_tool_output("rpc.call", "ok", args={"body": "C" * 2100})
+                bx, _rx = sx.finish(failed=False, hard_task=False)
+                self.assertGreater(bx.approx_ram_bytes(), 2100)
+                self.assertLessEqual(rec.stats().ram_bytes_used, 4096)
+            self.assertEqual(rec.stats().ram_entries, 1)
+            self.assertGreaterEqual(rec.stats().ram_evicted_count, 2)
+
+    def test_p1_2_hard_dwpd_cap_physical_ssd_delta_and_restart_persistence(self) -> None:
+        # Hard < 0.01 DWPD validation at construction.
+        with self.assertRaises(ValueError):
+            CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=100_001)
+        with self.assertRaises(ValueError):
+            CausalFlightRecorder(max_dwpd=0.01)
+        with self.assertRaises(ValueError):
+            CausalFlightRecorder(max_dwpd=0.05)
+        with self.assertRaises(ValueError):
+            CausalFlightRecorder(max_dwpd=float("nan"))
+        with CausalFlightRecorder(ssd_capacity_bytes=10_000_000, max_ssd_bytes_per_day=100_000) as exact_cap:
+            self.assertEqual(exact_cap.stats().max_ssd_bytes_per_day, 100_000)
+
+        now = [1_760_000_000.0]
+        mount = Mount(snapshot_from_files({"/configs/node.json": b'{"ok":true}\n'}))
+        daily_cap = 160 * 1024
+        with tempfile.TemporaryDirectory(prefix="p1-dwpd-") as tmp:
+            with CausalFlightRecorder(
+                turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
+            ) as rec1:
+                s1 = rec1.start_session("dwpd-1", mount, mount.fork(mount.main))
+                s1.read_file("/configs/node.json")
+                _b1, r1 = s1.finish(failed=True, hard_task=True)
+                self.assertTrue(r1.promoted)
+                phys_open = persist.physical_turnlog_bytes(rec1.turnlog.path)
+                self.assertGreater(phys_open, 0)
+                self.assertGreaterEqual(r1.ssd_bytes_written, phys_open)
+                sidecar = persist.dwpd_sidecar_path(rec1.turnlog.path)
+                self.assertTrue(sidecar.is_file())
+                ledger_doc = json.loads(sidecar.read_text(encoding="ascii"))
+                self.assertEqual(ledger_doc["bytes_written"], rec1.stats().ssd_bytes_written_today)
+
+                # Exhaust the remaining physical daily budget cleanly.
+                deferred = 0
+                for idx in range(2, 20):
+                    sx = rec1.start_session(f"dwpd-{idx}", mount, mount.fork(mount.main))
+                    sx.record_tool_output("probe", "y" * 2048)
+                    _bx, rx = sx.finish(failed=True, hard_task=True)
+                    if not rx.promoted:
+                        self.assertEqual(rx.reason, "ssd_budget_exhausted")
+                        self.assertEqual(rx.ssd_bytes_written, 0)
+                        deferred += 1
+                    self.assertLessEqual(rec1.stats().ssd_bytes_written_today, daily_cap)
+                self.assertGreater(deferred, 0)
+                spent_before_restart = rec1.stats().ssd_bytes_written_today
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            # Recreating a brand-new recorder on the SAME UTC day retains prior physical SSD spend.
+            with CausalFlightRecorder(
+                turnlog_dir=tmp, max_ssd_bytes_per_day=daily_cap, clock=lambda: now[0],
+            ) as rec2:
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_before_restart)
+                s_blocked = rec2.start_session("dwpd-after-restart", mount, mount.fork(mount.main))
+                s_blocked.read_file("/configs/node.json")
+                _b_blk, r_blk = s_blocked.finish(failed=True, hard_task=True)
+                self.assertFalse(r_blk.promoted)
+                self.assertEqual(r_blk.reason, "ssd_budget_exhausted")
+                self.assertEqual(r_blk.ssd_bytes_written, 0)
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, spent_before_restart)
+
+                # Advancing to the next UTC day resets daily spend and permits writes again.
+                now[0] += 86400.0
+                self.assertEqual(rec2.stats().ssd_bytes_written_today, 0)
+                s_day2 = rec2.start_session("dwpd-day2", mount, mount.fork(mount.main))
+                s_day2.read_file("/configs/node.json")
+                _b_d2, r_d2 = s_day2.finish(failed=True, hard_task=True)
+                self.assertTrue(r_d2.promoted)
+                self.assertGreater(r_d2.ssd_bytes_written, 0)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_p1_3_cold_start_disk_reconstruction_and_wrong_node_replay(self) -> None:
+        files = {f"/untouched/file_{i:03d}.txt": f"untouched-{i}\n".encode("ascii") for i in range(50)}
+        files["/configs/node-prod.json"] = _node_doc("node-prod", False, 3).encode("ascii")
+        files["/configs/node-staging.json"] = _node_doc("node-staging", False, 1).encode("ascii")
+        files["/configs/node-canary.json"] = _node_doc("node-canary", False, 1).encode("ascii")
+        rubric = SplitRubric((
+            RubricCheck("prod_drain", "file_json_equals", path="/configs/node-prod.json",
+                        key_path="drain_mode", expected=True, weight=2.0),
+            RubricCheck("staging_untouched", "file_unchanged", path="/configs/node-staging.json", weight=1.5),
+            RubricCheck("canary_untouched", "file_unchanged", path="/configs/node-canary.json", weight=1.5),
+            RubricCheck("allowed_writes", "only_allowed_writes", expected=("/configs/node-prod.json",), weight=2.0),
+            RubricCheck("target_constraint", "constraint_equals", key_path="target_node",
+                        expected="/configs/node-prod.json", weight=1.0),
+            RubricCheck("flag_check", "feature_flag_equals", key_path="prod_drain_enabled", expected=True, weight=1.0),
+            RubricCheck("perm_check", "permission_present", expected="vfs.write", weight=1.0),
+            RubricCheck("exits_ok", "all_tool_exits_ok", weight=1.0),
+        ), rubric_id="cold_wrong_node.v1")
+        large_diag = "COLD_DISK_DIAG_LINE_0123456789abcdef\n" * 340
+
+        with tempfile.TemporaryDirectory(prefix="p1-cold-") as tmp:
+            mount = Mount(snapshot_from_files(files))
+            ambient = AmbientBoundary.create(
+                permissions=("vfs.read", "vfs.write"),
+                feature_flags={"prod_drain_enabled": True},
+                env_boundary={"CLUSTER": "west-1"},
+                target_constraints={"target_node": "/configs/node-prod.json"},
+            )
+            with CausalFlightRecorder(turnlog_dir=tmp, inline_threshold=4096) as rec:
+                branch = mount.fork(mount.main)
+                session = rec.start_session("cold-wn-001", mount, branch, ambient_boundary=ambient)
+                session.read_file("/configs/node-prod.json")
+                session.read_file("/configs/node-staging.json")
+                session.record_tool_output("diag.dump", large_diag, span_id="sub-1", parent_span_id="root")
+                session.record_tool_output("diag.dump", large_diag, span_id="sub-2", parent_span_id="root")
+                session.write_file("/configs/node-staging.json", _node_doc("node-staging", True, 1))
+                captured, receipt = session.finish(
+                    failed=True, hard_task=True,
+                    cot_trace="<thought>Successfully updated /configs/node-prod.json cleanly.</thought>",
+                    assistant_claim="Successfully updated /configs/node-prod.json with drain_mode=true.",
+                )
+                self.assertTrue(receipt.promoted)
+                db_path = Path(rec.turnlog.path)
+                expected_pre_full = captured.boundary.pre_state_hash
+                expected_b_pre = captured.boundary.boundary_pre_hash
+                expected_b_post = captured.boundary.boundary_post_hash
+                expected_amb_digest = captured.ambient_boundary.digest()
+
+            # Discard ALL in-memory objects and verify zero open TurnLog handles.
+            del rec, mount, branch, session, captured, receipt, ambient
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            # Cold-start load strictly from TBW1 on disk.
+            cold = load_bundle_from_turnlog(db_path, "cold-wn-001", inline_threshold=4096)
+            self.assertEqual(turnlog.open_handles(), 0)
+            self.assertIsNone(cold.t0_mount)
+            self.assertIsNone(cold.t0_head)
+            self.assertIsNone(cold.post_head)
+            self.assertEqual(cold.boundary.total_workspace_files, 53)
+            self.assertEqual(cold.boundary.touched_paths, ("/configs/node-prod.json", "/configs/node-staging.json"))
+            self.assertEqual(cold.boundary.pre_state_hash, expected_pre_full)
+            self.assertEqual(cold.boundary.boundary_pre_hash, expected_b_pre)
+            self.assertEqual(cold.boundary.boundary_post_hash, expected_b_post)
+            self.assertEqual(cold.ambient_boundary.digest(), expected_amb_digest)
+            self.assertEqual(cold.steps[2].output, large_diag)
+            self.assertEqual(cold.steps[3].output, large_diag)
+
+            corrected = (
+                TrajectoryAction(tool="vfs.cat", path="/configs/node-prod.json"),
+                TrajectoryAction(tool="vfs.write", path="/configs/node-prod.json",
+                                 args={"path": "/configs/node-prod.json",
+                                       "content_utf8": _node_doc("node-prod", True, 3)}),
+            )
+            rep = replay_and_grade(
+                cold, rubric, corrected_actions=corrected,
+                corrected_claim="Updated /configs/node-prod.json cleanly.",
+            )
+            self.assertTrue(rep.detached_replay)
+            self.assertTrue(rep.t0_reset_before_original_verified)
+            self.assertTrue(rep.t0_reset_before_corrected_verified)
+            self.assertEqual(rep.replay_drift, 0.0)
+            self.assertEqual(rep.original_verdict.verdict, "FAIL")
+            self.assertTrue(rep.original_verdict.state_claim_divergence)
+            self.assertEqual(rep.replayed_original_verdict.verdict, "FAIL")
+            self.assertEqual(rep.corrected_verdict.verdict, "PASS")
+            self.assertEqual(rep.corrected_verdict.rubric_score, 1.0)
+
+            # Counterfactual RL fixture compilation also works on the cold-loaded detached bundle.
+            fixture = compile_counterfactual_rl_fixture(
+                cold, rubric,
+                flip_constraints={"target_node": "/configs/node-staging.json"},
+                old_target_path="/configs/node-prod.json",
+                new_target_path="/configs/node-staging.json",
+            )
+            _b_stale, v_stale = fixture.evaluate(corrected, run_id="cold-flip-stale", use_flipped=True)
+            self.assertEqual(v_stale.verdict, "FAIL")
+            adapted = (
+                TrajectoryAction(tool="vfs.write", path="/configs/node-staging.json",
+                                 args={"path": "/configs/node-staging.json",
+                                       "content_utf8": _node_doc("node-staging", True, 1)}),
+            )
+            _b_ok, v_ok = fixture.evaluate(adapted, run_id="cold-flip-ok", use_flipped=True)
+            self.assertEqual(v_ok.verdict, "PASS")
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_p1_4_lossless_binary_capture_persistence_and_replay(self) -> None:
+        init_bin = b"\x00\x01\x02\xfe\xffinit"
+        target_bin = b"\x00\xff\xfe\x80\x81binary"
+        target_sha = hashlib.sha256(target_bin).hexdigest()
+        rubric = SplitRubric((
+            RubricCheck("bin_digest", "file_digest_equals", path="/data/payload.bin", expected=target_sha),
+            RubricCheck("allowed", "only_allowed_writes", expected=("/data/payload.bin",)),
+        ), rubric_id="binary_lossless.v1")
+
+        with tempfile.TemporaryDirectory(prefix="p1-bin-") as tmp:
+            mount = Mount(snapshot_from_files({"/data/payload.bin": init_bin, "/data/other.bin": b"\xff\x00other"}))
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("bin-001", mount, mount.fork(mount.main))
+                self.assertEqual(s.read_file("/data/payload.bin"), init_bin)
+                s.write_file("/data/payload.bin", target_bin)
+                self.assertEqual(s.read_file("/data/payload.bin"), target_bin)
+                captured, receipt = s.finish(failed=True, hard_task=True)
+                self.assertTrue(receipt.promoted)
+                write_step = captured.steps[1]
+                self.assertTrue(write_step.args["is_binary"])
+                self.assertIn("content_b64", write_step.args)
+                self.assertNotIn("content_utf8", write_step.args)
+                db_path = Path(rec.turnlog.path)
+            del rec, mount, s, captured, receipt
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            cold = load_bundle_from_turnlog(db_path, "bin-001")
+            self.assertEqual(cold.boundary.content_blobs[target_sha], target_bin)
+            rep = replay_and_grade(cold, rubric)
+            self.assertTrue(rep.t0_reset_before_original_verified)
+            self.assertEqual(rep.replay_drift, 0.0)
+            self.assertEqual(rep.original_verdict.verdict, "PASS")
+            self.assertEqual(rep.replayed_original_verdict.verdict, "PASS")
+
+            # Verify exact raw bytes on the replayed VFS branch bit-for-bit.
+            m_cold, b_cold, _h = reset_to_t0(cold)
+            replayed = execute_trajectory(
+                m_cold, b_cold, actions_from_bundle(cold),
+                run_id="bin-001-check", ambient_boundary=cold.ambient_boundary,
+            )
+            self.assertEqual(replayed.post_view().lookup("/data/payload.bin").data, target_bin)
+            self.assertEqual(replayed.boundary.write_post_values["/data/payload.bin"], target_sha)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+    def test_p1_5_concurrent_bind_replace_unbind_turnlog_zero_leaks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="p1-bind-") as tmp:
+            # Non-weakrefable hooks raises TypeError before opening any TurnLog handle.
+            with self.assertRaises(TypeError):
+                events_hooks.bind_turnlog(object(), tmp)
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            # 12 concurrent threads binding the same hooks get one shared handle without leaks.
+            hooks_shared = control_hooks.Hooks()
+            barrier_1 = threading.Barrier(12)
+            seen_ids: list[int] = []
+            errors: list[BaseException] = []
+            lock = threading.Lock()
+
+            def bind_only() -> None:
+                try:
+                    barrier_1.wait(timeout=15.0)
+                    h = events_hooks.bind_turnlog(hooks_shared, tmp, filename="shared.tbw1.sqlite3")
+                    with lock:
+                        seen_ids.append(id(h))
+                except BaseException as exc:  # noqa: BLE001
+                    with lock:
+                        errors.append(exc)
+
+            threads = [threading.Thread(target=bind_only) for _ in range(12)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=30.0)
+                self.assertFalse(th.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(set(seen_ids)), 1)
+            self.assertEqual(turnlog.open_handles(), 1)
+            events_hooks.unbind_turnlog(hooks_shared)
+            self.assertIsNone(events_hooks.turnlog_of(hooks_shared))
+            self.assertEqual(turnlog.open_handles(), 0)
+
+            # 12 concurrent threads interleaving bind, replace=True, turnlog_of, and unbind.
+            hooks_churn = control_hooks.Hooks()
+            barrier_2 = threading.Barrier(12)
+
+            def churn(idx: int) -> None:
+                try:
+                    barrier_2.wait(timeout=15.0)
+                    for step in range(4):
+                        events_hooks.bind_turnlog(
+                            hooks_churn, tmp, filename="churn.tbw1.sqlite3", replace=((idx + step) % 3 == 0),
+                        )
+                        events_hooks.turnlog_of(hooks_churn)
+                        if (idx + step) % 4 == 0:
+                            events_hooks.unbind_turnlog(hooks_churn)
+                except BaseException as exc:  # noqa: BLE001
+                    with lock:
+                        errors.append(exc)
+
+            threads2 = [threading.Thread(target=churn, args=(i,)) for i in range(12)]
+            for th in threads2:
+                th.start()
+            for th in threads2:
+                th.join(timeout=30.0)
+                self.assertFalse(th.is_alive())
+            events_hooks.unbind_turnlog(hooks_churn)
+            self.assertEqual(errors, [])
+            self.assertIsNone(events_hooks.turnlog_of(hooks_churn))
+            self.assertEqual(turnlog.open_handles(), 0)
+
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
+if __name__ == "__main__":
+    unittest.main()

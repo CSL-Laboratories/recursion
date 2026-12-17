@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import weakref
 
 from recursion_core.events import db as events_db
@@ -54,6 +55,7 @@ __all__ = [
 STORE_FILE = 'events.sqlite3'
 TURNLOG_FILE = 'flight_turns.tbw1.sqlite3'
 _SAFE_TURNLOG_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
+_TURNLOG_LOCK = threading.Lock()
 _TURNLOGS: 'weakref.WeakKeyDictionary' = weakref.WeakKeyDictionary()
 
 
@@ -77,6 +79,18 @@ def open_store(state_dir) -> EventStore | None:
     return EventStore(os.path.join(folder, STORE_FILE))
 
 
+def _target_turnlog_path(state_dir, filename: str) -> str:
+    try:
+        folder = os.fspath(state_dir)
+    except TypeError:
+        raise TurnLogRefusal('state_dir_not_a_folder') from None
+    if not isinstance(folder, str) or not os.path.isdir(folder):
+        raise TurnLogRefusal('state_dir_not_a_folder')
+    if not isinstance(filename, str) or not _SAFE_TURNLOG_NAME.fullmatch(filename) or '..' in filename:
+        raise TurnLogRefusal('turnlog_name_invalid')
+    return os.path.join(folder, filename)
+
+
 def open_turnlog(
     state_dir,
     *,
@@ -88,16 +102,9 @@ def open_turnlog(
     clock=None,
 ) -> TurnLog:
     """Open a live TBW1 ``TurnLog`` inside ``state_dir`` with SHA-256 blob deduplication."""
-    try:
-        folder = os.fspath(state_dir)
-    except TypeError:
-        raise TurnLogRefusal('state_dir_not_a_folder') from None
-    if not isinstance(folder, str) or not os.path.isdir(folder):
-        raise TurnLogRefusal('state_dir_not_a_folder')
-    if not isinstance(filename, str) or not _SAFE_TURNLOG_NAME.fullmatch(filename) or '..' in filename:
-        raise TurnLogRefusal('turnlog_name_invalid')
+    target = _target_turnlog_path(state_dir, filename)
     return turnlog.TurnLog(
-        os.path.join(folder, filename),
+        target,
         k=k,
         inline_threshold=inline_threshold,
         codec=codec,
@@ -106,32 +113,52 @@ def open_turnlog(
     )
 
 
-def bind_turnlog(hooks, state_dir, **kwargs) -> TurnLog:
-    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` for zero-truncation turn capture."""
+def bind_turnlog(hooks, state_dir, *, replace: bool = False, **kwargs) -> TurnLog:
+    """Open and attach a live TBW1 ``TurnLog`` to ``hooks`` under a synchronization lock."""
     if hooks is None:
         raise TypeError('hooks')
-    existing = _TURNLOGS.get(hooks)
-    if existing is not None:
-        return existing
-    log_handle = open_turnlog(state_dir, **kwargs)
-    _TURNLOGS[hooks] = log_handle
-    return log_handle
+    # Verify hooks supports weak references before opening any TurnLog handle.
+    weakref.ref(hooks)
+    filename = kwargs.get('filename', TURNLOG_FILE)
+    _target_turnlog_path(state_dir, filename)
+    with _TURNLOG_LOCK:
+        existing = _TURNLOGS.get(hooks)
+        if existing is not None and not replace:
+            return existing
+        if existing is not None and replace:
+            _TURNLOGS.pop(hooks, None)
+            existing.close()
+        log_handle = open_turnlog(state_dir, **kwargs)
+        try:
+            _TURNLOGS[hooks] = log_handle
+        except BaseException:
+            log_handle.close()
+            raise
+        return log_handle
 
 
 def turnlog_of(hooks) -> TurnLog | None:
     """Return the TBW1 ``TurnLog`` bound to ``hooks``, or None."""
     if hooks is None:
         return None
-    return _TURNLOGS.get(hooks)
+    with _TURNLOG_LOCK:
+        try:
+            return _TURNLOGS.get(hooks)
+        except TypeError:
+            return None
 
 
 def unbind_turnlog(hooks) -> None:
-    """Detach and shut down any TBW1 ``TurnLog`` bound to ``hooks``."""
+    """Detach and shut down any TBW1 ``TurnLog`` bound to ``hooks`` without leaking handles."""
     if hooks is None:
         return
-    log_handle = _TURNLOGS.pop(hooks, None)
-    if log_handle is not None:
-        log_handle.close()
+    with _TURNLOG_LOCK:
+        try:
+            log_handle = _TURNLOGS.pop(hooks, None)
+        except TypeError:
+            return
+        if log_handle is not None:
+            log_handle.close()
 
 
 def append_flight_turn(

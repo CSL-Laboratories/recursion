@@ -175,8 +175,9 @@ class LazyBoundaryAndRecorderTests(unittest.TestCase):
             CausalFlightRecorder(max_dwpd=0.02)
         with tempfile.TemporaryDirectory(prefix="fr-budget-") as tmp:
             policy = PromotionPolicy(promote_failed=True, promote_fail_to_recover=True, hard_pass_sample_rate=0.08)
+            daily_cap = 160 * 1024
             with CausalFlightRecorder(
-                turnlog_dir=tmp, max_ram_bytes=4096, max_ssd_bytes_per_day=8000,
+                turnlog_dir=tmp, max_ram_bytes=4096, max_ssd_bytes_per_day=daily_cap,
                 policy=policy, clock=lambda: now[0],
             ) as rec:
                 self.assertLess(rec.stats().dwpd_ceiling, 0.01)
@@ -193,17 +194,20 @@ class LazyBoundaryAndRecorderTests(unittest.TestCase):
                 self.assertLessEqual(st.ram_bytes_used, st.max_ram_bytes)
                 self.assertGreater(st.ram_evicted_count, 0)
                 self.assertGreater(st.trivial_dropped_count, 0)
-                # Strict SSD ceiling enforcement: zero writes past max_ssd_bytes_per_day.
+                # Strict physical SSD ceiling enforcement: zero writes past daily_cap.
                 deferred = 0
+                promoted_runs = 0
                 for idx in range(25):
                     s = rec.start_session(f"fail-{idx}", mount, mount.fork(mount.main))
                     s.record_tool_output("tool.run", "x" * 1000)
                     _b, r = s.finish(failed=True, hard_task=True)
-                    if r.reason == "ssd_budget_exhausted":
+                    if r.promoted:
+                        promoted_runs += 1
+                    elif r.reason == "ssd_budget_exhausted":
                         deferred += 1
-                        self.assertFalse(r.promoted)
                         self.assertEqual(r.ssd_bytes_written, 0)
-                    self.assertLessEqual(rec.stats().ssd_bytes_written_today, 8000)
+                    self.assertLessEqual(rec.stats().ssd_bytes_written_today, daily_cap)
+                self.assertGreater(promoted_runs, 0)
                 self.assertGreater(deferred, 0)
                 # Next UTC day resets budget cleanly.
                 now[0] += 86400.0
@@ -347,7 +351,7 @@ class SplitRubricAndReplayTests(unittest.TestCase):
         self.assertTrue(report.replayed_original_verdict.state_claim_divergence)
         self.assertEqual(report.corrected_verdict.verdict, "PASS")
         self.assertEqual(report.corrected_verdict.rubric_score, 1.0)
-        # Verify t0 mismatch raises ReplayDriftError fail-closed.
+        # Verify t0 mismatch raises ReplayDriftError strictly.
         mutated_mount = Mount(snapshot_from_files({"/configs/node-prod.json": b"tampered\n"}))
         with self.assertRaises(ReplayDriftError):
             reset_to_t0(captured, mount=mutated_mount, head=mutated_mount.main.head)

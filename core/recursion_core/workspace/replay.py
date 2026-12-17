@@ -14,6 +14,7 @@ CLI entrypoint:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import json
@@ -35,6 +36,7 @@ from recursion_core.workspace.flight_recorder import (
     CausalFlightRecorder,
     FlightBundle,
     PromotionPolicy,
+    load_bundle_from_turnlog,
     load_persisted_steps,
 )
 from recursion_core.workspace.split_rubric import GradeVerdict, RubricCheck, SplitRubric
@@ -42,7 +44,8 @@ from recursion_core.workspace.split_rubric import GradeVerdict, RubricCheck, Spl
 __all__ = [
     "CounterfactualRLFixture", "RL_FIXTURE_SCHEMA", "ReplayDriftError", "ReplayReport",
     "TrajectoryAction", "actions_from_bundle", "compile_counterfactual_rl_fixture",
-    "execute_trajectory", "main", "replay_and_grade", "reset_to_t0", "run_wrong_node_demo",
+    "execute_trajectory", "load_bundle_from_turnlog", "main", "replay_and_grade",
+    "reset_to_t0", "run_wrong_node_demo",
 ]
 
 RL_FIXTURE_SCHEMA = "rl_fixture.v1"
@@ -80,10 +83,14 @@ class ReplayReport:
     original_verdict: GradeVerdict
     replayed_original_verdict: GradeVerdict
     corrected_verdict: GradeVerdict | None
+    t0_boundary_pre_hash: str = ""
+    detached_replay: bool = False
 
     def to_dict(self) -> dict:
         return {
             "t0_pre_state_hash": self.t0_pre_state_hash,
+            "t0_boundary_pre_hash": self.t0_boundary_pre_hash,
+            "detached_replay": self.detached_replay,
             "t0_reset_before_original_verified": self.t0_reset_before_original_verified,
             "t0_reset_before_corrected_verified": self.t0_reset_before_corrected_verified,
             "original_post_state_hash": self.original_post_state_hash,
@@ -107,17 +114,19 @@ def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
 
 
 def reset_to_t0(bundle: FlightBundle, *, mount: Mount | None = None, head: Head | None = None) -> tuple[Mount, Branch, str]:
-    """Restore exact t0 state via O(1) persistent AVL fork and verify ``pre_state_hash``."""
+    """Restore exact t0 state via O(1) persistent AVL fork (live) or O(|ReadSet|+|WriteSet|) boundary."""
     active_mount = mount if mount is not None else bundle.t0_mount
     active_head = head if head is not None else bundle.t0_head
     if active_mount is not None and active_head is not None:
         forked = active_mount.fork_head(active_mount.main, active_head)
+        expected_hash = bundle.boundary.pre_state_hash
     else:
         active_mount = _reconstruct_mount_from_boundary(bundle)
         forked = active_mount.fork(active_mount.main)
+        expected_hash = bundle.boundary.boundary_pre_hash
     restored_hash = forked.view().tree_digest()
-    if restored_hash != bundle.boundary.pre_state_hash:
-        raise ReplayDriftError(f"t0 hash mismatch: expected {bundle.boundary.pre_state_hash}, got {restored_hash}")
+    if restored_hash != expected_hash:
+        raise ReplayDriftError(f"t0 hash mismatch: expected {expected_hash}, got {restored_hash}")
     return active_mount, forked, restored_hash
 
 
@@ -150,7 +159,12 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
                 session.search_files(args["pattern"], prefix=args.get("prefix", act.path or "/"),
                                      span_id=act.span_id, parent_span_id=act.parent_span_id)
             elif act.tool == "vfs.write":
-                content = args["content_utf8"] if "content_utf8" in args else args.get("content", "")
+                if args.get("is_binary") or "content_b64" in args:
+                    content: bytes | str = base64.b64decode(str(args["content_b64"]).encode("ascii"))
+                elif "content_utf8" in args:
+                    content = args["content_utf8"]
+                else:
+                    content = args.get("content", "")
                 session.write_file(act.path or args["path"], content, span_id=act.span_id, parent_span_id=act.parent_span_id)
             elif act.tool == "vfs.delete":
                 session.delete_file(act.path or args["path"], span_id=act.span_id, parent_span_id=act.parent_span_id)
@@ -169,10 +183,19 @@ def execute_trajectory(mount: Mount, branch: Branch, actions, *, run_id: str, am
 
 
 def _compute_replay_drift(captured: FlightBundle, replayed: FlightBundle,
-                          orig_verdict: GradeVerdict, replay_verdict: GradeVerdict) -> float:
+                          orig_verdict: GradeVerdict, replay_verdict: GradeVerdict,
+                          *, detached: bool = False) -> float:
+    if detached:
+        pre_ok = captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash
+        post_ok = captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash
+    else:
+        pre_ok = (captured.boundary.pre_state_hash == replayed.boundary.pre_state_hash
+                  and captured.boundary.boundary_pre_hash == replayed.boundary.boundary_pre_hash)
+        post_ok = (captured.boundary.post_state_hash == replayed.boundary.post_state_hash
+                   and captured.boundary.boundary_post_hash == replayed.boundary.boundary_post_hash)
     checks = (
-        captured.boundary.pre_state_hash == replayed.boundary.pre_state_hash,
-        captured.boundary.post_state_hash == replayed.boundary.post_state_hash,
+        pre_ok,
+        post_ok,
         captured.boundary.write_post_values == replayed.boundary.write_post_values,
         orig_verdict.verdict == replay_verdict.verdict,
         orig_verdict.rubric_score == replay_verdict.rubric_score,
@@ -185,35 +208,44 @@ def replay_and_grade(bundle: FlightBundle, rubric: SplitRubric, *, corrected_act
                      corrected_claim: str = "", corrected_cot: str = "",
                      recorder: CausalFlightRecorder | None = None, mount: Mount | None = None) -> ReplayReport:
     """Reset to t0, replay failing trajectory (verify FAIL & drift 0.0), reset again, replay corrected."""
+    detached = mount is None and (bundle.t0_mount is None or bundle.t0_head is None)
+    expected_t0 = bundle.boundary.boundary_pre_hash if detached else bundle.boundary.pre_state_hash
     original_verdict = rubric.grade(bundle)
     active_mount, branch_orig, hash_orig = reset_to_t0(bundle, mount=mount)
-    t0_ok_1 = hash_orig == bundle.boundary.pre_state_hash
+    t0_ok_1 = hash_orig == expected_t0
     replayed_orig = execute_trajectory(
         active_mount, branch_orig, actions_from_bundle(bundle), run_id=f"{bundle.run_id}-replay-orig",
         ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=(bundle.outcome == "fail"),
         hard_task=bundle.hard_task, assistant_claim=bundle.assistant_claim, cot_trace=bundle.cot_trace,
     )
     replayed_orig_verdict = rubric.grade(replayed_orig)
-    drift = _compute_replay_drift(bundle, replayed_orig, original_verdict, replayed_orig_verdict)
+    drift = _compute_replay_drift(bundle, replayed_orig, original_verdict, replayed_orig_verdict, detached=detached)
     t0_ok_2, corrected_verdict, corrected_post_hash = False, None, None
     if corrected_actions is not None:
-        active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle, mount=active_mount)
-        t0_ok_2 = hash_corr == bundle.boundary.pre_state_hash
+        if detached:
+            active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle)
+        else:
+            active_mount_2, branch_corr, hash_corr = reset_to_t0(bundle, mount=active_mount)
+        t0_ok_2 = hash_corr == expected_t0
         replayed_corr = execute_trajectory(
             active_mount_2, branch_corr, corrected_actions, run_id=f"{bundle.run_id}-replay-corr",
             ambient_boundary=bundle.ambient_boundary, recorder=recorder, failed=False, hard_task=bundle.hard_task,
             assistant_claim=corrected_claim, cot_trace=corrected_cot,
         )
         corrected_verdict = rubric.grade(replayed_corr)
-        corrected_post_hash = replayed_corr.boundary.post_state_hash
+        corrected_post_hash = (replayed_corr.boundary.boundary_post_hash if detached
+                               else replayed_corr.boundary.post_state_hash)
     return ReplayReport(
         t0_pre_state_hash=bundle.boundary.pre_state_hash,
         t0_reset_before_original_verified=t0_ok_1, t0_reset_before_corrected_verified=t0_ok_2,
-        original_post_state_hash=bundle.boundary.post_state_hash,
-        replayed_original_post_state_hash=replayed_orig.boundary.post_state_hash,
+        original_post_state_hash=(bundle.boundary.boundary_post_hash if detached else bundle.boundary.post_state_hash),
+        replayed_original_post_state_hash=(replayed_orig.boundary.boundary_post_hash if detached
+                                           else replayed_orig.boundary.post_state_hash),
         corrected_post_state_hash=corrected_post_hash, replay_drift=drift,
         original_verdict=original_verdict, replayed_original_verdict=replayed_orig_verdict,
         corrected_verdict=corrected_verdict,
+        t0_boundary_pre_hash=bundle.boundary.boundary_pre_hash,
+        detached_replay=detached,
     )
 
 
@@ -266,11 +298,15 @@ def compile_counterfactual_rl_fixture(
     """Compile a caught failure into an executable ``rl_fixture.v1`` with a counterfactual flip."""
     active_mount = mount if mount is not None else bundle.t0_mount
     active_head = bundle.t0_head
-    if active_mount is None or active_head is None:
+    detached = active_mount is None or active_head is None
+    if detached:
         active_mount = _reconstruct_mount_from_boundary(bundle)
         active_head = active_mount.main.head
+        expected_hash = bundle.boundary.boundary_pre_hash
+    else:
+        expected_hash = bundle.boundary.pre_state_hash
     t0_hash = View(active_mount.base, active_head).tree_digest()
-    if t0_hash != bundle.boundary.pre_state_hash:
+    if t0_hash != expected_hash:
         raise ReplayDriftError("cannot compile fixture: t0 hash mismatch")
     flipped_ambient = bundle.ambient_boundary.with_updates(
         permissions=flip_permissions, feature_flags=flip_feature_flags, target_constraints=flip_constraints,
@@ -408,14 +444,35 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
                 and tbw1_restored[3]["payload"]["output"] == large_diag
             )
             stats = recorder.stats()
-        if db_path is not None:
-            with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-                blob_rows = conn.execute("SELECT count(*) FROM blobs").fetchone()[0]
         corrected_actions = (
             TrajectoryAction(tool="vfs.cat", path="/configs/node-prod.json"),
             TrajectoryAction(tool="vfs.write", path="/configs/node-prod.json",
                              args={"path": "/configs/node-prod.json", "content_utf8": _node_config_json("node-prod", 3, True)}),
         )
+        cold_disk_replay: dict | None = None
+        if db_path is not None:
+            with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                blob_rows = conn.execute("SELECT count(*) FROM blobs").fetchone()[0]
+            cold_bundle = load_bundle_from_turnlog(db_path, "wrong-node-001", inline_threshold=4096)
+            cold_rep = replay_and_grade(
+                cold_bundle, rubric, corrected_actions=corrected_actions,
+                corrected_claim="Updated /configs/node-prod.json with drain_mode=true.",
+            )
+            cold_disk_replay = {
+                "verified": (
+                    cold_rep.detached_replay
+                    and cold_rep.t0_reset_before_original_verified
+                    and cold_rep.t0_reset_before_corrected_verified
+                    and cold_rep.replay_drift == 0.0
+                    and cold_rep.replayed_original_verdict.verdict == "FAIL"
+                    and cold_rep.corrected_verdict is not None
+                    and cold_rep.corrected_verdict.verdict == "PASS"
+                ),
+                "t0_boundary_pre_hash": cold_rep.t0_boundary_pre_hash,
+                "replay_drift": cold_rep.replay_drift,
+                "original_verdict": cold_rep.replayed_original_verdict.verdict,
+                "corrected_verdict": cold_rep.corrected_verdict.verdict if cold_rep.corrected_verdict else None,
+            }
         report = replay_and_grade(
             captured_bundle, rubric, corrected_actions=corrected_actions,
             corrected_claim="Updated /configs/node-prod.json with drain_mode=true.",
@@ -441,6 +498,7 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
         )
         all_ok = (
             promo_receipt.promoted and diag_restored_ok and blob_rows == 1
+            and (cold_disk_replay is None or cold_disk_replay["verified"])
             and report.t0_reset_before_original_verified and report.t0_reset_before_corrected_verified
             and report.replay_drift == 0.0 and report.original_verdict.verdict == "FAIL"
             and report.original_verdict.state_claim_divergence and report.replayed_original_verdict.verdict == "FAIL"
@@ -460,6 +518,7 @@ def run_wrong_node_demo(*, work_dir: str | None = None) -> dict:
                 "tbw1_zero_truncation_verified": diag_restored_ok,
                 "dwpd_ceiling": stats.dwpd_ceiling, "dwpd_used_today": stats.dwpd_used_today,
             },
+            "cold_start_disk_replay": cold_disk_replay,
             "replay": report.to_dict(),
             "counterfactual_fixture": {
                 "schema": fixture.schema, "fixture_id": fixture.fixture_id,

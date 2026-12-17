@@ -257,6 +257,21 @@ class WorkspaceFlightService:
     ) -> replay.CounterfactualRLFixture:
         return replay.compile_counterfactual_rl_fixture(bundle, rubric, **kwargs)
 
+    def load_bundle_from_turnlog(
+        self,
+        source,
+        run_id: str,
+        *,
+        inline_threshold: int = 4096,
+        k: int = 9,
+    ) -> flight_recorder.FlightBundle:
+        return flight_recorder.load_bundle_from_turnlog(
+            source,
+            run_id,
+            inline_threshold=inline_threshold,
+            k=k,
+        )
+
 
 def install(hooks, service: WorkspaceFlightService) -> WorkspaceFlightService:
     """Register ``service`` on ``hooks`` and retain a weak composition binding."""

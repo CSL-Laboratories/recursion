@@ -69,7 +69,8 @@ class RecordedSession:
         self.t0_head = branch.head
         self._t0_view = View(mount.base, self.t0_head)
         self.pre_state_hash, self.pre_generation = self._t0_view.tree_digest(), self.t0_head.generation
-        self._total_workspace_files = sum(1 for _ in self._t0_view.items())
+        self._t0_files = frozenset(name for name, _ in self._t0_view.items())
+        self._total_workspace_files = len(self._t0_files)
         self._read_set, self._write_set = set(), set()
         self._read_pre, self._write_pre, self._write_post = {}, {}, {}
         self._dir_listings, self._content_blobs = {}, {}
@@ -169,7 +170,7 @@ class RecordedSession:
                 if canon != vfs_names.ROOT and self.branch.view().lookup(canon) is not None:
                     raise VfsError("not_a_directory", f"{canon} is a file")
                 t0_base = self._partial_dir_listings[canon]
-                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post)
+                entries = _overlay_partial_dir_listing(canon, self._partial_dir_listings, self._write_post, self._t0_files)
                 if not entries and canon != vfs_names.ROOT:
                     raise VfsError("not_found", f"{canon} is not in this view")
                 add_dl = None if canon in self._dir_listings else {canon: t0_base}
@@ -349,10 +350,12 @@ class RecordedSession:
             post_view = View(self.mount.base, post_head)
             write_post = {p: self._store_blob_locked(post_view.lookup(p)) for p in sorted(self._write_set)}
             dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
-            b_pre = persist.compute_touched_tree_digest({**self._read_pre, **self._write_pre},
-                                                        self._content_blobs, dl_tuple)
-            b_post = persist.compute_touched_tree_digest({**self._read_pre, **write_post},
-                                                         self._content_blobs, dl_tuple)
+            b_pre = persist.compute_touched_tree_digest(
+                {**self._read_pre, **self._write_pre}, self._content_blobs, dl_tuple, provenance=self._evidence_provenance,
+            )
+            b_post = persist.compute_touched_tree_digest(
+                {**self._read_pre, **write_post}, self._content_blobs, dl_tuple, provenance=self._evidence_provenance,
+            )
             boundary = BoundarySnapshot(
                 self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
                 self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),

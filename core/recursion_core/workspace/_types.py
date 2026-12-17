@@ -396,18 +396,21 @@ def _dir_is_nonempty(
     dir_path: str,
     all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
     write_post: dict[str, str | None],
+    known_files: frozenset[str] = frozenset(),
 ) -> bool:
     prefix = "/" if dir_path == "/" else f"{dir_path}/"
     if any(p.startswith(prefix) and sha is not None for p, sha in write_post.items()):
         return True
     if dir_path not in all_dir_listings:
+        if any(p.startswith(prefix) and sha is None for p, sha in write_post.items()):
+            return any(p.startswith(prefix) and write_post.get(p, "UNTOUCHED") is not None for p in known_files)
         return True
     for name, kind in all_dir_listings[dir_path]:
         child = f"/{name}" if dir_path == "/" else f"{dir_path}/{name}"
         if kind == "file":
             if write_post.get(child, "UNTOUCHED") is not None:
                 return True
-        elif kind == "dir" and _dir_is_nonempty(child, all_dir_listings, write_post):
+        elif kind == "dir" and _dir_is_nonempty(child, all_dir_listings, write_post, known_files):
             return True
     return False
 
@@ -416,6 +419,7 @@ def overlay_partial_dir_listing(
     canon: str,
     all_dir_listings: dict[str, tuple[tuple[str, str], ...]],
     write_post: dict[str, str | None],
+    known_files: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, str], ...]:
     """Overlay live session writes/deletes onto captured partial t0 listings, pruning emptied dirs."""
     merged = dict(all_dir_listings[canon])
@@ -435,6 +439,6 @@ def overlay_partial_dir_listing(
     for head, kind in list(merged.items()):
         if kind == "dir":
             sub_path = f"/{head}" if canon == "/" else f"{canon}/{head}"
-            if not _dir_is_nonempty(sub_path, all_dir_listings, write_post):
+            if not _dir_is_nonempty(sub_path, all_dir_listings, write_post, known_files):
                 merged.pop(head, None)
     return tuple(sorted(merged.items()))

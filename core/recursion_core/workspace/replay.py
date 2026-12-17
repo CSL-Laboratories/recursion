@@ -127,7 +127,9 @@ def provenance_from_bundle(bundle: FlightBundle) -> EvidenceProvenance:
 
 def _reconstruct_mount_from_boundary(bundle: FlightBundle) -> Mount:
     b = bundle.boundary
-    files = persist.materialize_boundary_files({**b.read_pre_values, **b.write_pre_values}, b.content_blobs)
+    files = persist.materialize_boundary_files(
+        {**b.read_pre_values, **b.write_pre_values}, b.content_blobs, provenance=bundle.evidence_provenance,
+    )
     return Mount(snapshot_from_files(files))
 
 

@@ -31,6 +31,7 @@ from recursion_core.workspace._dwpd import (
     DWPD_SIDECAR_SUFFIX,
     WalState,
     combined_physical_writes,
+    db_file_mtime_ns,
     dwpd_sidecar_path,
     load_dwpd_ledger,
     load_dwpd_state,
@@ -64,6 +65,7 @@ __all__ = [
     "canonical_json",
     "combined_physical_writes",
     "compute_touched_tree_digest",
+    "db_file_mtime_ns",
     "dwpd_sidecar_path",
     "encode_file_payload",
     "estimate_tbw1_bytes",
@@ -114,15 +116,32 @@ def materialize_boundary_files(
     path_sha_map: dict[str, str | None],
     content_blobs: dict[str, bytes],
     dir_listings=(),
+    *,
+    provenance: EvidenceProvenance | None = None,
 ) -> dict[str, bytes]:
     """Build VFS file map strictly for paths with real captured content bytes (zero fake placeholders)."""
     del dir_listings
     files: dict[str, bytes] = {}
+    prov_blobs = dict(provenance.known_blobs) if provenance is not None else {}
+    if provenance is not None:
+        absent_set = set(provenance.known_absent)
+        for name, sha in provenance.known_contents:
+            if name in absent_set:
+                continue
+            data = prov_blobs.get(sha)
+            if data is None:
+                data = content_blobs.get(sha)
+            if data is None:
+                raise ValueError(f"missing content blob for {name}: {sha}")
+            files[name] = data
     for name in sorted(path_sha_map):
         sha = path_sha_map[name]
         if sha is None:
+            files.pop(name, None)
             continue
         data = content_blobs.get(sha)
+        if data is None:
+            data = prov_blobs.get(sha)
         if data is None:
             raise ValueError(f"missing content blob for {name}: {sha}")
         files[name] = data
@@ -133,9 +152,11 @@ def compute_touched_tree_digest(
     path_sha_map: dict[str, str | None],
     content_blobs: dict[str, bytes],
     dir_listings=(),
+    *,
+    provenance: EvidenceProvenance | None = None,
 ) -> str:
-    """Canonical ``vfs.capture.tree_digest`` over captured ReadSet/WriteSet real content files."""
-    files = materialize_boundary_files(path_sha_map, content_blobs, dir_listings)
+    """Canonical ``vfs.capture.tree_digest`` over captured ReadSet/WriteSet + provenance content files."""
+    files = materialize_boundary_files(path_sha_map, content_blobs, dir_listings, provenance=provenance)
     return tree_digest([(name, make_blob(data)) for name, data in sorted(files.items())])
 
 
@@ -367,9 +388,9 @@ def reconstruct_bundle_from_turns(
         (str(d), tuple((str(n), str(k)) for n, k in ents))
         for d, ents in sorted(raw_dl.items())
     )
-    if compute_touched_tree_digest({**read_pre, **write_pre}, blobs) != boundary_payload["boundary_pre_hash"]:
+    if compute_touched_tree_digest({**read_pre, **write_pre}, blobs, provenance=prov_obj) != boundary_payload["boundary_pre_hash"]:
         raise ValueError("boundary_pre_hash_mismatch")
-    if compute_touched_tree_digest({**read_pre, **write_post}, blobs) != boundary_payload["boundary_post_hash"]:
+    if compute_touched_tree_digest({**read_pre, **write_post}, blobs, provenance=prov_obj) != boundary_payload["boundary_post_hash"]:
         raise ValueError("boundary_post_hash_mismatch")
     steps: list[ToolStep] = []
     for turn_id, p in sorted(raw_steps, key=lambda pair: int(pair[1]["step_index"])):

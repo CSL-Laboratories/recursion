@@ -22,11 +22,15 @@ import time
 from collections.abc import Callable, Mapping
 
 from recursion_core.routes import _fleet_drivers as fleet
+from recursion_core.routes import _fleet_pins as pins
 from recursion_core.routes import contract as c
 from recursion_core.routes.engines import opencode as oc
 from recursion_core.routes.profile_route import ProfileRouteAdapter
 from recursion_core.routes.wrapper_route import WrapperRouteAdapter
 from recursion_core.subscription_routes import WrapperInstall
+
+parse_wrapper_pin = pins.parse_wrapper_pin
+parse_antigravity_pin = pins.parse_antigravity_pin
 
 FLEET_ENGINES = ("opencode", "grok", "antigravity", "cursor", "gemini_cli", "pi", "hermes", "devin")
 OPENCODE_CHILD_ENV = oc.CHILD_ENV
@@ -111,27 +115,35 @@ def _make_profile_factory(engine: str):
         *,
         binary: str | None = None,
         operator_home: str | None = None,
-        wrapper: WrapperInstall | None = None,
+        wrapper=None,
         wall_clock: Callable[[], float] | None = None,
     ) -> ProfileRouteAdapter:
         checked_binary = fleet.validate_binary(binary, engine) if binary is not None else None
         wall = wall_clock if wall_clock is not None else time.time
+        parsed_wrapper: WrapperInstall | None = None
+        invalid_detail: str | None = None
+        if wrapper is not None:
+            try:
+                parsed_wrapper = parse_wrapper_pin(wrapper)
+            except ValueError:
+                invalid_detail = "wrapper_pin_malformed"
 
         def driver(process, request: dict, deadline_at: float, events: list[dict]) -> dict:
             return fleet.drive_jsonl_turn(engine, process, request, deadline_at, events,
                                           clock=clock, wall_clock=wall)
 
-        return ProfileRouteAdapter(
+        return pins.PinnedProfileRouteAdapter(
             engine,
             launcher,
             clock,
             credentials,
             environ,
-            argv=_profile_argv(engine, checked_binary, wrapper),
+            argv=_profile_argv(engine, checked_binary, parsed_wrapper),
             driver=driver,
             operator_home=operator_home,
-            wrapper=wrapper,
+            wrapper=parsed_wrapper,
             wall_clock=wall,
+            invalid_wrapper_detail=invalid_detail,
         )
 
     factory.__name__ = f"{engine}_factory"
@@ -163,20 +175,36 @@ def _make_wrapper_factory(engine: str):
                                           clock=clock, wall_clock=wall)
 
         if pin is not None:
+            try:
+                parsed_pin = parse_wrapper_pin(pin) if engine == "cursor" else parse_antigravity_pin(pin)
+            except ValueError:
+                return pins.PinnedWrapperProxy(
+                    engine,
+                    launcher,
+                    clock,
+                    credentials,
+                    environ,
+                    driver=driver,
+                    binary=checked_binary,
+                    operator_home=operator_home,
+                    pre_launch=pre_launch,
+                    wall_clock=wall,
+                    invalid_pin_detail="wrapper_pin_malformed",
+                )
             return WrapperRouteAdapter(
                 engine,
                 launcher,
                 clock,
                 credentials,
                 environ,
-                argv=fleet._wrapper_argv(engine, pin, checked_binary),
+                argv=pins.wrapper_argv(engine, parsed_pin, checked_binary),
                 driver=driver,
-                pin=pin,
+                pin=parsed_pin,
                 operator_home=operator_home,
                 pre_launch=pre_launch,
                 wall_clock=wall,
             )
-        return fleet.PinnedWrapperProxy(
+        return pins.PinnedWrapperProxy(
             engine,
             launcher,
             clock,

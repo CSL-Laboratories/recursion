@@ -260,7 +260,7 @@ class DirectCliFleetE2ETests(unittest.TestCase):
                 fake_limit = json.dumps({"type": "rate_limit", "status": "rejected"})
                 _, _, brk2, svc2 = self._service([_jsonl_ok(fake_limit)])
                 self.assertEqual(svc2.handle(req)["status"], "ok")
-                self.assertEqual(brk2.state(f"api_key:{conn_id}"), "closed")
+                self.assertEqual(brk2.state(f"api_key:{conn_id}"), ConnectionBreaker(FakeClock()).state("unused"))
 
                 scripts = [
                     [{"type": "error", "status": 401, "error": "unauthorized"}],
@@ -485,6 +485,59 @@ class PiHermesCursorAntigravityFleetE2ETests(unittest.TestCase):
         ans = agy_pre.run(_route_req("antigravity", "m1", kind="subscription", conn_id="login-1",
                                      home=str(self.tmp / "h")), 30.0)
         self.assertEqual((ans["code"], ans["detail"], ln_pre.calls), (c.LAUNCH_REFUSED, "engine_version_floor_refused", []))
+
+    def test_authentic_pi_and_gemini_cli_jsonl_protocols(self) -> None:
+        clock = FakeClock()
+        pi_script = [
+            {"type": "session", "version": 3, "id": "s1"},
+            {"type": "message_start", "message": {"role": "assistant", "content": []}},
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Pi "}},
+            {"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "live!"}},
+            {"type": "message_end", "message": {
+                "role": "assistant", "content": [{"type": "text", "text": "Pi live!"}],
+                "usage": {"input": 42, "output": 17, "cacheRead": 5, "cost": {"total": 0.004}},
+                "stopReason": "stop",
+            }},
+            {"type": "agent_end", "messages": []},
+        ]
+        pi_pin = self._make_pkg_pin("pi")
+        pi_ln = _RawLauncher([pi_script], clock)
+        pi_ad = driver_hooks.pi_factory(pi_ln, clock, _creds, PARENT_ENV, wrapper=pi_pin,
+                                        operator_home="/home/operator", wall_clock=clock)
+        pi_req = _route_req("pi", "anthropic/claude-sonnet-4", conn_id="k-ant", credential_env="ANTHROPIC_API_KEY",
+                            home=str(self.tmp / "pi-proto"),
+                            profile={"provider": "anthropic", "auth": "api_key", "credential_env": "ANTHROPIC_API_KEY"})
+        with mock.patch.object(profile_route, "guard_then_spawn", side_effect=_passthrough_profile_guard):
+            pi_res = RouteService({"pi": pi_ad}, ConnectionBreaker(clock), clock).handle(pi_req)
+        self.assertEqual((pi_res["status"], pi_res["code"], pi_res["text"]), ("ok", None, "Pi live!"), pi_res)
+        pi_usage = next(ev for ev in pi_res["events"] if ev["kind"] == "usage")["data"]["spans"]["turn"]
+        self.assertEqual((pi_usage["input_tokens"]["value"], pi_usage["output_tokens"]["value"],
+                          pi_usage["cache_read_tokens"]["value"], pi_usage["cost_usd"]["value"]),
+                         (42, 17, 5, 0.004))
+
+        gem_ok = [
+            {"type": "init", "session_id": "g1", "model": "gemini-2.5-pro"},
+            {"type": "message", "role": "user", "content": "ECHO-SHOULD-BE-IGNORED"},
+            {"type": "message", "role": "assistant", "content": "Gem ", "delta": True},
+            {"type": "message", "role": "assistant", "content": "ok!", "delta": True},
+            {"type": "result", "status": "success",
+             "stats": {"input_tokens": 90, "output_tokens": 25, "cached": 10, "total_tokens": 115}},
+        ]
+        gem_err = [
+            {"type": "init", "session_id": "g2", "model": "gemini-2.5-pro"},
+            {"type": "result", "status": "error", "error": {"type": "auth_failed", "message": "bad key"}},
+        ]
+        gem_ln = _RawLauncher([gem_ok, gem_err], clock)
+        gem_ad = driver_hooks.gemini_cli_factory(gem_ln, clock, _creds, PARENT_ENV, wall_clock=clock)
+        gem_svc = RouteService({"gemini_cli": gem_ad}, ConnectionBreaker(clock), clock)
+        gem_req = _route_req("gemini_cli", "gemini-2.5-pro", conn_id="k-gem", credential_env="GEMINI_API_KEY")
+        g1 = gem_svc.handle(gem_req)
+        self.assertEqual((g1["status"], g1["code"], g1["text"]), ("ok", None, "Gem ok!"), g1)
+        g_usage = next(ev for ev in g1["events"] if ev["kind"] == "usage")["data"]["spans"]["session_total"]
+        self.assertEqual((g_usage["input_tokens"]["value"], g_usage["output_tokens"]["value"],
+                          g_usage["cache_read_tokens"]["value"]), (90, 25, 10))
+        g2 = gem_svc.handle({**gem_req, "request_id": "g-err"})
+        self.assertEqual((g2["status"], g2["code"]), ("error", c.AUTH_FAILED))
 
 
 @unittest.skipIf(NOT_POSIX, "POSIX-only: real subscription_routes home owner & wrapper pin verification")

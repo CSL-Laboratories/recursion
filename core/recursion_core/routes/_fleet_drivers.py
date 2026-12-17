@@ -20,8 +20,6 @@ from recursion_core.routes import usage as u
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol, scalar
 from recursion_core.routes.engines import opencode as oc
 from recursion_core.routes.launch import ReadTimeout, child_env
-from recursion_core.routes.wrapper_route import WRAPPER_ENGINES, WrapperRouteAdapter
-from recursion_core.subscription_routes import AntigravityPin, WrapperInstall
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _SURROGATE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
@@ -81,27 +79,42 @@ def _cost_measure(value: object) -> dict:
     return u.measure(number, "known" if number > 0 else "lower_bound", "modelled")
 
 
+def _first_present(raw: Mapping, *keys: str) -> object:
+    for key in keys:
+        if key in raw and raw[key] is not None:
+            return raw[key]
+    return None
+
+
 def usage_event_from_dict(engine: str, raw: object, connection_id: str, model: str | None,
                           *, span: str = "turn") -> dict | None:
-    """Convert a typed usage object from a JSONL frame into a canonical ``routes.usage`` event."""
+    """Convert a typed usage/stats object from a JSONL frame into a canonical ``routes.usage`` event."""
     if not isinstance(raw, Mapping):
         return None
-    output_val = u.whole(raw.get("output_tokens"))
-    reasoning_val = u.whole(raw.get("reasoning_tokens"))
+    input_val = _first_present(raw, "input_tokens", "input")
+    output_val = u.whole(_first_present(raw, "output_tokens", "output"))
+    reasoning_val = u.whole(_first_present(raw, "reasoning_tokens", "thoughts", "reasoning"))
+    cache_read_val = _first_present(raw, "cache_read_tokens", "cacheRead", "cached")
+    cache_write_val = _first_present(raw, "cache_write_tokens", "cacheWrite")
     counts = {
-        "input_tokens": _count_measure(raw.get("input_tokens")),
+        "input_tokens": _count_measure(input_val),
         "reasoning_tokens": _count_measure(reasoning_val),
-        "cache_read_tokens": _count_measure(raw.get("cache_read_tokens")),
-        "cache_write_tokens": _count_measure(raw.get("cache_write_tokens")),
+        "cache_read_tokens": _count_measure(cache_read_val),
+        "cache_write_tokens": _count_measure(cache_write_val),
     }
     if output_val is not None and reasoning_val is not None and output_val + reasoning_val <= u.MAX_EXACT:
-        counts["output_tokens"] = u.measure(output_val + reasoning_val, "known" if output_val + reasoning_val > 0 else "lower_bound", "observed")
+        total_out = output_val + reasoning_val
+        counts["output_tokens"] = u.measure(total_out, "known" if total_out > 0 else "lower_bound", "observed")
     elif output_val is not None or reasoning_val is not None:
         chosen = max(v for v in (output_val, reasoning_val) if v is not None)
         counts["output_tokens"] = u.measure(chosen, "lower_bound", "observed")
     else:
         counts["output_tokens"] = u.unknown()
-    cost = _cost_measure(raw.get("cost_usd"))
+    raw_cost = raw.get("cost_usd")
+    if raw_cost is None:
+        alt_cost = raw.get("cost")
+        raw_cost = alt_cost.get("total") if isinstance(alt_cost, Mapping) else alt_cost
+    cost = _cost_measure(raw_cost)
     payload = u.payload(connection_id, model, span, counts, cost)
     if all(payload[name] == u.unknown() for name in (*u.COUNTS, "cost_usd")):
         return None
@@ -131,25 +144,40 @@ def _read_json_object(process, deadline_at: float, clock: Callable[[], float]) -
     return obj
 
 
+def _error_fields(msg: Mapping) -> tuple[str | None, object, str | None, Mapping]:
+    err = msg.get("error")
+    if isinstance(err, Mapping):
+        raw_tag = err.get("type") if isinstance(err.get("type"), str) else err.get("code")
+        status = err.get("status") if "status" in err else msg.get("status")
+        text = err.get("message") if isinstance(err.get("message"), str) else None
+        return (raw_tag if isinstance(raw_tag, str) else None), status, text, err
+    raw_tag = err if isinstance(err, str) else msg.get("code")
+    status = msg.get("status")
+    text = msg.get("message") if isinstance(msg.get("message"), str) else msg.get("result")
+    return (raw_tag if isinstance(raw_tag, str) else None), status, (text if isinstance(text, str) else None), msg
+
+
 def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
                           clock: Callable[[], float], wall: Callable[[], float]) -> dict | None:
-    status = msg.get("status")
-    err_tag = msg.get("error") if isinstance(msg.get("error"), str) else msg.get("code")
+    err_tag, status, _text, src = _error_fields(msg)
     if msg.get("type") in ("rate_limit", "limit"):
         if status not in (None, "rejected", 429):
             return None
     elif status != 429 and err_tag not in _LIMIT_ERROR_TAGS:
         return None
-    reset_epoch = msg.get("resets_at") if "resets_at" in msg else msg.get("resetsAt")
-    retry_after = msg.get("retry_after_s")
+    reset_epoch = _first_present(src, "resets_at", "resetsAt")
+    if reset_epoch is None and src is not msg:
+        reset_epoch = _first_present(msg, "resets_at", "resetsAt")
+    retry_after = src.get("retry_after_s") if "retry_after_s" in src else msg.get("retry_after_s")
     if reset_epoch is not None:
         reset_at = c.vendor_reset(reset_epoch, clock, wall)
     elif type(retry_after) in (int, float) and math.isfinite(retry_after) and retry_after > 0:
         reset_at = clock() + float(retry_after)
     else:
         reset_at = None
-    scope = msg.get("scope")
-    bucket_model = msg.get("model") if isinstance(msg.get("model"), str) and msg.get("model") else None
+    scope = src.get("scope") if "scope" in src else msg.get("scope")
+    raw_model = src.get("model") if "model" in src else msg.get("model")
+    bucket_model = raw_model if isinstance(raw_model, str) and raw_model else None
     if scope == "model" and bucket_model is not None:
         return c.limit_signal("model", source, model=bucket_model, reset_at=reset_at)
     return c.limit_signal("connection", source, reset_at=reset_at)
@@ -158,8 +186,7 @@ def _typed_limit_from_msg(engine: str, msg: Mapping, source: str,
 def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | None,
                           events: list[dict], model: str,
                           clock: Callable[[], float], wall: Callable[[], float]) -> dict:
-    err_tag = msg.get("error") if isinstance(msg.get("error"), str) else msg.get("code")
-    status = msg.get("status")
+    err_tag, status, message, _src = _error_fields(msg)
     frame_limit = _typed_limit_from_msg(engine, msg, f"{engine}.error", clock, wall)
     if frame_limit is not None and (limit is None or frame_limit["reset_at"] is not None):
         chosen_limit = frame_limit
@@ -170,11 +197,62 @@ def _classify_error_frame(engine: str, rid: str, msg: Mapping, limit: dict | Non
     if err_tag in _AUTH_ERROR_TAGS or status == 401:
         detail = err_tag if isinstance(err_tag, str) and err_tag in _AUTH_ERROR_TAGS else "401"
         return c.result(rid, c.AUTH_FAILED, events=events, detail=detail)
-    message = msg.get("message") if isinstance(msg.get("message"), str) else msg.get("result")
     if c.sounds_like_quota(message):
         return c.result(rid, c.SHORT_FAULT, events=events, detail=f"untyped quota-like text on {model}")
     detail = err_tag if isinstance(err_tag, str) and err_tag in _SAFE_ERROR_TAGS else "error"
     return c.result(rid, c.ENGINE_ERROR, events=events, detail=detail)
+
+
+def _extract_content_text(content: object) -> list[str]:
+    if isinstance(content, str):
+        return [content] if content else []
+    if isinstance(content, list):
+        out: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                out.append(block["text"])
+        return out
+    return []
+
+
+def _consume_pi_message(engine: str, message: object, conn_id: str, model: str, text_parts: list[str],
+                        events: list[dict], *, collect_text: bool, record_usage: bool) -> tuple[bool, dict | None]:
+    if not isinstance(message, Mapping) or message.get("role") != "assistant":
+        return False, None
+    if collect_text:
+        text_parts.extend(_extract_content_text(message.get("content")))
+    got_usage = False
+    if record_usage and isinstance(message.get("usage"), Mapping):
+        ev = usage_event_from_dict(engine, message["usage"], conn_id, model, span="turn")
+        if ev is not None:
+            events.append(ev)
+            got_usage = True
+    err_frame: dict | None = None
+    if message.get("stopReason") in ("error", "aborted"):
+        err_frame = {
+            "type": "error",
+            "error": message.get("error") if message.get("error") is not None else message.get("stopReason"),
+            "status": message.get("status"),
+            "message": message.get("errorMessage"),
+            "retry_after_s": message.get("retry_after_s"),
+            "resets_at": message.get("resets_at"),
+            "resetsAt": message.get("resetsAt"),
+            "scope": message.get("scope"),
+            "model": message.get("model"),
+        }
+    return got_usage, err_frame
+
+
+def _finish_turn(engine: str, rid: str, conn_id: str, model: str, text_parts: list[str], events: list[dict],
+                 usage_seen: bool, limit: dict | None, last_error: dict | None,
+                 clock: Callable[[], float], wall_clock: Callable[[], float]) -> dict:
+    if not usage_seen:
+        events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
+    if limit is not None:
+        return c.result(rid, c.PLAN_LIMIT, limit=limit, events=events, detail="typed limit")
+    if last_error is not None:
+        return _classify_error_frame(engine, rid, last_error, limit, events, model, clock, wall_clock)
+    return c.result(rid, None, text="".join(text_parts), events=events)
 
 
 def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, events: list[dict],
@@ -187,6 +265,8 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
     envelope = {"type": "user", "request_id": rid, "model": model, "prompt": request["prompt"]}
     process.send(json.dumps(envelope))
     usage_seen = False
+    msg_delta_seen = False
+    turn_completed = False
     text_parts: list[str] = []
     limit: dict | None = None
     last_error: dict | None = None
@@ -195,6 +275,9 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
         while True:
             msg = _read_json_object(process, deadline_at, clock)
             if msg is None:
+                if turn_completed and limit is None and last_error is None:
+                    return _finish_turn(engine, rid, conn_id, model, text_parts, events,
+                                        usage_seen, limit, last_error, clock, wall_clock)
                 if not usage_seen:
                     events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
                 if limit is not None:
@@ -207,6 +290,81 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 chunk = msg.get("text")
                 if isinstance(chunk, str):
                     text_parts.append(chunk)
+            elif kind == "message":
+                if msg.get("role") == "assistant":
+                    chunks = _extract_content_text(msg.get("content"))
+                    if msg.get("delta") is True:
+                        text_parts.extend(chunks)
+                    else:
+                        joined = "".join(chunks)
+                        if joined and "".join(text_parts) != joined:
+                            text_parts.append(joined)
+            elif kind == "item.completed":
+                item = msg.get("item")
+                if isinstance(item, Mapping) and item.get("type") in ("agent_message", "agentMessage", "message"):
+                    if isinstance(item.get("text"), str):
+                        text_parts.append(item["text"])
+                    else:
+                        text_parts.extend(_extract_content_text(item.get("content")))
+            elif kind == "message_start":
+                msg_delta_seen = False
+            elif kind == "message_update":
+                ev = msg.get("assistantMessageEvent")
+                if isinstance(ev, Mapping):
+                    if ev.get("type") == "text_delta" and isinstance(ev.get("delta"), str):
+                        text_parts.append(ev["delta"])
+                        msg_delta_seen = True
+                    elif ev.get("type") == "error":
+                        last_error = dict(ev)
+                        limit = _typed_limit_from_msg(engine, ev, f"{engine}.error", clock, wall_clock) or limit
+            elif kind == "message_end":
+                got_u, err_f = _consume_pi_message(
+                    engine, msg.get("message"), conn_id, model, text_parts, events,
+                    collect_text=not msg_delta_seen, record_usage=True,
+                )
+                msg_delta_seen = False
+                usage_seen = usage_seen or got_u
+                if err_f is not None:
+                    last_error = err_f
+                    limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
+            elif kind == "turn_end":
+                got_u, err_f = _consume_pi_message(
+                    engine, msg.get("message"), conn_id, model, text_parts, events,
+                    collect_text=not text_parts, record_usage=not usage_seen,
+                )
+                usage_seen = usage_seen or got_u
+                if err_f is not None:
+                    last_error = err_f
+                    limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
+                tool_results = msg.get("toolResults")
+                if isinstance(tool_results, list) and tool_results:
+                    turn_completed = True
+                    continue
+                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
+                                    usage_seen, limit, last_error, clock, wall_clock)
+            elif kind == "agent_end":
+                messages = msg.get("messages")
+                if isinstance(messages, list):
+                    for entry in messages:
+                        got_u, err_f = _consume_pi_message(
+                            engine, entry, conn_id, model, text_parts, events,
+                            collect_text=not text_parts, record_usage=not usage_seen,
+                        )
+                        usage_seen = usage_seen or got_u
+                        if err_f is not None:
+                            last_error = err_f
+                            limit = _typed_limit_from_msg(engine, err_f, f"{engine}.error", clock, wall_clock) or limit
+                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
+                                    usage_seen, limit, last_error, clock, wall_clock)
+            elif kind == "turn.completed":
+                raw_usage = msg.get("usage")
+                if isinstance(raw_usage, Mapping):
+                    ev = usage_event_from_dict(engine, raw_usage, conn_id, model, span="turn")
+                    if ev is not None:
+                        usage_seen = True
+                        events.append(ev)
+                return _finish_turn(engine, rid, conn_id, model, text_parts, events,
+                                    usage_seen, limit, last_error, clock, wall_clock)
             elif kind == "usage":
                 raw = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg
                 ev = usage_event_from_dict(engine, raw, conn_id, model, span="turn")
@@ -223,7 +381,7 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                 last_error = msg
                 limit = _typed_limit_from_msg(engine, msg, f"{engine}.error", clock, wall_clock) or limit
             elif kind == "result":
-                raw_usage = msg.get("usage")
+                raw_usage = msg.get("usage") if isinstance(msg.get("usage"), Mapping) else msg.get("stats")
                 if isinstance(raw_usage, Mapping):
                     ev = usage_event_from_dict(engine, raw_usage, conn_id, model, span="session_total")
                     if ev is not None:
@@ -231,8 +389,9 @@ def drive_jsonl_turn(engine: str, process, request: dict, deadline_at: float, ev
                         events.append(ev)
                 if not usage_seen:
                     events.append(u.unread(f"{engine}.usage", conn_id, model, "session_total", "no_report"))
-                is_err = msg.get("is_error") is True or msg.get("status") == "error"
-                if not is_err and msg.get("status") in (None, "ok") and msg.get("subtype") in (None, "success"):
+                status = msg.get("status")
+                is_err = msg.get("is_error") is True or status == "error" or isinstance(msg.get("error"), (str, Mapping))
+                if not is_err and status in (None, "ok", "success") and msg.get("subtype") in (None, "success"):
                     final_text = msg.get("text") if isinstance(msg.get("text"), str) else msg.get("result")
                     if isinstance(final_text, str) and not text_parts:
                         text_parts.append(final_text)
@@ -345,93 +504,3 @@ class DevinAdapter(_DirectCliAdapter):
     argv_prefix = ("run", "--output-format", "json")
     fallback_scrub = DEVIN_SCRUB
     fallback_key_names = DEVIN_API_KEY_ENV
-
-
-def _pin_valid(engine: str, pin: object) -> bool:
-    if engine == "cursor":
-        return isinstance(pin, WrapperInstall)
-    return (
-        isinstance(pin, tuple)
-        and len(pin) == 4
-        and all(isinstance(part, str) and bool(part) for part in pin[:3])
-        and isinstance(pin[3], AntigravityPin)
-    )
-
-
-def _wrapper_argv(engine: str, pin: object, binary: str | None) -> Callable[[dict], list[str]]:
-    def build(request: dict) -> list[str]:
-        model = validate_model(request["route"]["model"])
-        if binary is not None:
-            exe = binary
-        elif engine == "cursor":
-            assert isinstance(pin, WrapperInstall)
-            exe = pin.launcher_path
-        else:
-            assert isinstance(pin, tuple)
-            exe = pin[2]
-        if engine == "cursor":
-            return [exe, "agent", "--print", "--output-format", "stream-json", "--model", model]
-        return [exe, "run", "--format", "json", "--model", model]
-    return build
-
-
-class PinnedWrapperProxy(RouteAdapter):
-    """Deny-by-default proxy for Cursor and Antigravity when composed without a static wrapper pin.
-
-    When a request supplies a valid pin (``route['wrapper']`` for Cursor, ``route['pin']`` for
-    Antigravity), this delegates straight to ``WrapperRouteAdapter`` so ``guard_cursor_then_spawn``
-    or ``guard_antigravity_then_spawn`` runs on every launch. Without a pin it refuses
-    with ``subscription_route_refused`` before touching the launcher.
-    """
-
-    def __init__(
-        self,
-        engine: str,
-        launcher,
-        clock: Callable[[], float],
-        credentials,
-        parent_env: Mapping[str, str],
-        *,
-        driver: Callable[..., dict],
-        binary: str | None = None,
-        operator_home: str | None = None,
-        pre_launch: Callable[[], None] | None = None,
-        wall_clock: Callable[[], float] | None = None,
-    ) -> None:
-        if engine not in WRAPPER_ENGINES:
-            raise ValueError(engine)
-        if pre_launch is not None and not callable(pre_launch):
-            raise TypeError("pre_launch must be a 0-arg callable or None")
-        super().__init__(launcher, clock, credentials, parent_env, wall_clock=wall_clock)
-        self.engine = engine
-        self._driver = driver
-        self._binary = validate_binary(binary, "") if binary is not None else None
-        self._operator_home = operator_home
-        self._pre_launch = pre_launch
-
-    def run(self, request: dict, deadline_at: float) -> dict:
-        rid, route = request["request_id"], request["route"]
-        if self._pre_launch is not None:
-            try:
-                self._pre_launch()
-            except c.RouteError as err:
-                return c.result(rid, err.code, detail=err.detail)
-        pin = route.get("wrapper") if self.engine == "cursor" else route.get("pin")
-        if pin is None:
-            return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail="wrapper_pin_missing")
-        if not _pin_valid(self.engine, pin):
-            return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail="wrapper_pin_malformed")
-        adapter = WrapperRouteAdapter(
-            self.engine,
-            self._launcher,
-            self._clock,
-            self._credentials,
-            self._parent_env,
-            argv=_wrapper_argv(self.engine, pin, self._binary),
-            driver=self._driver,
-            pin=pin,
-            operator_home=self._operator_home,
-            pre_launch=None,
-            wall_clock=self._wall,
-        )
-        return adapter.run(request, deadline_at)

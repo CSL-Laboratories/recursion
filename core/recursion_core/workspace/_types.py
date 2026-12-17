@@ -16,30 +16,14 @@ from recursion_core.vfs.capture import BlobRef, make_blob
 from recursion_core.vfs.overlay import Head, Mount, VfsError, View, WHITEOUT, avl_items
 
 __all__ = [
-    "AmbientBoundary",
-    "BUNDLE_SCHEMA",
-    "BoundarySnapshot",
-    "DEFAULT_MAX_DWPD",
-    "DEFAULT_MAX_RAM_BYTES",
-    "DEFAULT_MAX_SSD_BYTES_PER_DAY",
-    "DEFAULT_SSD_CAPACITY_BYTES",
-    "EvidenceProvenance",
-    "FlightBundle",
-    "MAX_ALLOWED_DWPD",
-    "PromotionPolicy",
-    "PromotionReceipt",
-    "RamBudgetExceeded",
-    "RecorderStats",
-    "ToolStep",
-    "boundary_maps_ram_bytes",
-    "canonical_json",
-    "emptied_ancestor_dir_listings",
-    "failed_vfs_prerequisite_paths",
-    "has_uncaptured_search_scope",
-    "is_dir_listed_file",
-    "overlay_partial_dir_listing",
-    "preview_patch_files",
-    "scanned_search_paths",
+    "AmbientBoundary", "BUNDLE_SCHEMA", "BoundarySnapshot", "DEFAULT_MAX_DWPD",
+    "DEFAULT_MAX_RAM_BYTES", "DEFAULT_MAX_SSD_BYTES_PER_DAY", "DEFAULT_SSD_CAPACITY_BYTES",
+    "EvidenceProvenance", "FlightBundle", "MAX_ALLOWED_DWPD", "PromotionPolicy",
+    "PromotionReceipt", "RamBudgetExceeded", "RecorderStats", "ToolStep",
+    "boundary_maps_ram_bytes", "canonical_json", "check_partial_write_conflicts",
+    "emptied_ancestor_dir_listings", "failed_vfs_prerequisite_paths",
+    "has_uncaptured_search_scope", "is_dir_listed_file", "overlay_partial_dir_listing",
+    "preview_patch_files", "scanned_search_paths",
 ]
 
 BUNDLE_SCHEMA = "causal_flight_bundle.v1"
@@ -608,6 +592,28 @@ def _dir_is_nonempty(
         elif kind == "dir" and _dir_is_nonempty(child, all_dir_listings, write_post):
             return True
     return False
+
+
+def check_partial_write_conflicts(
+    paths,
+    partial_dir_listings: dict[str, tuple[tuple[str, str], ...]],
+    write_post: dict[str, str | None],
+    deleted_paths=(),
+) -> None:
+    """Reject writes onto captured non-empty dirs or beneath captured live files in partial replay."""
+    proj_wp = {**write_post, **{p: None for p in deleted_paths}} if deleted_paths else write_post
+    targets = (paths,) if isinstance(paths, str) else paths
+    for canon in targets:
+        parts = canon.lstrip("/").split("/")
+        parent = "/" if len(parts) <= 1 else "/" + "/".join(parts[:-1])
+        parent_entries = partial_dir_listings.get(parent)
+        is_listed_dir = parent_entries is not None and any(n == parts[-1] and k == "dir" for n, k in parent_entries)
+        if (is_listed_dir or canon in partial_dir_listings) and _dir_is_nonempty(canon, partial_dir_listings, proj_wp):
+            raise VfsError("is_a_directory", f"{canon} is a directory")
+        for depth in range(1, len(parts)):
+            anc = "/" + "/".join(parts[:depth])
+            if is_dir_listed_file(anc, partial_dir_listings) and proj_wp.get(anc, "UNTOUCHED") is not None:
+                raise VfsError("not_a_directory", f"{anc} is a file")
 
 
 def overlay_partial_dir_listing(

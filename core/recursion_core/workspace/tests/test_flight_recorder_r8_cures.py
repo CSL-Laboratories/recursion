@@ -557,6 +557,39 @@ class FlightRecorderRound8CureTests(unittest.TestCase):
                 s_chk.abort()
             self.assertEqual(turnlog.open_handles(), 0)
 
+    @_NEED_LOCK
+    def test_r14_partial_replay_enforces_captured_dir_and_file_ancestor_write_conflicts(self) -> None:
+        mount = Mount(snapshot_from_files({"/dir/hidden": b"h\n", "/seen": b"s\n", "/file_anc": b"f\n"}))
+        create_dir_patch = "--- /dev/null\n+++ b/dir\n@@ -0,0 +1,1 @@\n+replacement\n"
+        with tempfile.TemporaryDirectory(prefix="r14-partial-conflicts-") as tmp:
+            with CausalFlightRecorder(turnlog_dir=tmp) as rec:
+                s = rec.start_session("r14-conflicts", mount, mount.fork(mount.main))
+                s.list_dir("/")
+                s.read_file("/seen")
+                _b, rc = s.finish(failed=True, hard_task=True)
+                self.assertTrue(rc.promoted)
+                db_path = Path(rec.turnlog.path)
+
+            cold = load_bundle_from_turnlog(db_path, "r14-conflicts")
+            cm, cbr, _ = reset_to_t0(cold)
+            with CausalFlightRecorder() as rec_p:
+                sp = rec_p.start_session(
+                    "r14-replay", cm, cbr, partial_workspace=True,
+                    evidence_provenance=provenance_from_bundle(cold),
+                )
+                with self.assertRaises(VfsError) as ctx_dir:
+                    sp.write_file("/dir", b"replacement\n")
+                self.assertEqual(ctx_dir.exception.code, "is_a_directory")
+                with self.assertRaises(VfsError) as ctx_patch:
+                    sp.apply_patch(create_dir_patch)
+                self.assertEqual(ctx_patch.exception.code, "is_a_directory")
+                with self.assertRaises(VfsError) as ctx_anc:
+                    sp.write_file("/file_anc/child", b"nope\n")
+                self.assertEqual(ctx_anc.exception.code, "not_a_directory")
+                self.assertEqual(cbr.generation, 0)
+                sp.abort()
+            self.assertEqual(turnlog.open_handles(), 0)
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

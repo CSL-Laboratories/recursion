@@ -485,7 +485,7 @@ async function send(ev) {
   if (!runId) {
     const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
     const msg = d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused");
-    const kept = (localTurn && t && t.turns.find((x) => x.localId === localTurn.localId)) || turn;
+    const kept = (localTurn && t && t.turns.find((x) => x.localId === localTurn.localId)) || (turnId ? turn : null);
     if (kept && d.code !== "ok") kept.error = msg;
     if (stillViewing) { view.content.replaceChildren(); note(view.content, msg, d.code === "ok" ? "" : "err"); }
     else if (wasOnPending && (!session || !session.session_id)) showStartErr(msg);

@@ -6,6 +6,7 @@ Run from the repository root:
     python -X utf8 -B tools/ci_gate.py
     python -X utf8 -B tools/ci_gate.py --paths-only
     python -X utf8 -B tools/ci_gate.py --force
+    python -X utf8 -B tools/ci_gate.py --jobs 4
 
 This is the command the GitHub Actions `linux` job runs. It is not v3 release
 acceptance, live-provider qualification, or scientific admission.
@@ -38,6 +39,8 @@ before. Two settings, read from the environment:
                         red step, as the gate did before this mode.
     CI_GATE_MAX_RED     default 20. After this many red steps the gate stops
                         going on, prints the list and ends red.
+    RECURSION_CI_JOBS   parallel workers for independent tests (default
+                        min(4, cpu_count)); --jobs 1 runs strictly serially.
 
 Any other value of either setting ends the run red before the first step.
 These still stop the run at once, because without them the list of steps is
@@ -49,6 +52,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import importlib.util
 import json
 import os
 import subprocess
@@ -57,6 +61,23 @@ import tempfile
 import traceback
 from pathlib import Path
 from typing import NamedTuple
+
+
+def _load_parallel():
+    path = Path(__file__).resolve().with_name("_ci_parallel.py")
+    mod = sys.modules.get("_ci_parallel")
+    if mod is None or Path(getattr(mod, "__file__", "")).resolve() != path:
+        spec = importlib.util.spec_from_file_location("_ci_parallel", path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["_ci_parallel"] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+_PARALLEL = _load_parallel()
+JOBS_ENV, DEFAULT_MAX_WORKERS = _PARALLEL.JOBS_ENV, _PARALLEL.DEFAULT_MAX_WORKERS
+SERIAL_TESTS, resolve_jobs = _PARALLEL.SERIAL_TESTS, _PARALLEL.resolve_jobs
 
 ROOT = Path(__file__).resolve().parents[1]
 ZERO_SHA = "0" * 40
@@ -365,6 +386,9 @@ def run_program(args: list[str], timeout: int = RUN_TIMEOUT) -> None:
         raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
 
 
+_DEFAULT_RUN_PROGRAM = run_program
+
+
 def is_test_filename(name: str) -> bool:
     if name.startswith("test_") and name.endswith(".py"):
         return True
@@ -534,34 +558,22 @@ def run_test_file(
     raised, so under keep-going mode the STRICT area check still sees what a red file ran.
     """
     base = root or ROOT
-    path = base / rel
-    if has_script_entry(path) and not count:
-        cmd = [rel]
-        display = rel
-    else:
-        cmd = ["-c", UNITTEST_FILE_RUNNER, rel]
-        display = f"unittest {rel}"
-    env = None
-    if rel.startswith(CORE_ROOT + "/"):
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str((base / CORE_ROOT).resolve()), env.get("PYTHONPATH", "")) if part
-        )
+    cmd, display, header = _PARALLEL.test_command(
+        rel, base, count=count, has_script_entry=has_script_entry, unittest_runner=UNITTEST_FILE_RUNNER
+    )
+    env = _PARALLEL.core_pythonpath_env(rel, base, os.environ, core_root=CORE_ROOT)
     if not count:
-        print(f"RUN {display}", flush=True)
+        print(header, flush=True)
         result = _run_bounded(display, [sys.executable, "-X", "utf8", "-B", *cmd], base, timeout, env)
         if result.returncode:
-            raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
+            raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=False)
         return None
     with tempfile.TemporaryDirectory(prefix="ci-gate-counts-") as scratch:
         counts_path = Path(scratch) / "counts.json"
-        print(f"RUN {display} (counted: STRICT area)", flush=True)
+        print(header, flush=True)
         result = _run_bounded(
             display,
-            [
-                sys.executable, "-X", "utf8", "-B", *cmd,
-                str(counts_path), counted_module_name(rel, base),
-            ],
+            [sys.executable, "-X", "utf8", "-B", *cmd, str(counts_path), counted_module_name(rel, base)],
             base,
             timeout,
             env,
@@ -570,16 +582,11 @@ def run_test_file(
     if counts_out is not None:
         counts_out[rel] = counts
     if result.returncode:
-        if not counts.error and counts.collected == 0:
-            raise SystemExit(
-                f"gate failed: {rel} is a test file of a STRICT area and the gate could not "
-                f"count it: no unittest test was collected from it (exit {result.returncode}). "
-                "Every file of a STRICT area is counted through the unittest loader, a script "
-                "with its own entry point too: write its checks as unittest tests so the gate "
-                "can see that they ran."
-            )
-        raise SystemExit(f"gate failed: {display} (exit {result.returncode})")
+        raise _PARALLEL.test_exit_error(rel, display, result.returncode, count=True, counts=counts)
     return counts
+
+
+_DEFAULT_RUN_TEST_FILE = run_test_file
 
 
 def _run_bounded(
@@ -589,11 +596,7 @@ def _run_bounded(
     try:
         return subprocess.run(args, cwd=cwd, timeout=timeout, check=False, env=env)
     except subprocess.TimeoutExpired:
-        raise SystemExit(
-            f"gate failed: {display} did not end within {timeout} seconds and was stopped "
-            "(the limit is RUN_TIMEOUT in tools/ci_gate.py). Look for a test that waits for "
-            "something that never comes: a process, a socket, a lock or input."
-        ) from None
+        raise _PARALLEL.timeout_error(display, timeout) from None
 
 
 def counted_module_name(rel: str, root: Path | None = None) -> str:
@@ -988,34 +991,25 @@ def run_lightweight(gate: GateRun | None = None) -> None:
     step(run_program, ["tools/check_public_scope.py"])
 
 
-def run_suite() -> None:
+def run_suite(jobs: int | None = None) -> None:
     gate = GateRun.from_environment()
+    workers = _PARALLEL.resolve_jobs(jobs)
     try:
         run_lightweight(gate)
         gate.step(byte_compile)
-        # The test inventory and the M1 floor stop the run at once: without
-        # them the list of steps is not known.
+        # The test inventory and the M1 floor stop the run at once: without them the list of steps is not known.
         tests = suite_test_files()
         strict_files = {path for paths in strict_area_files(tests).values() for path in paths}
         counts: dict[str, FileCounts] = {}
-
-        def run_one(rel: str) -> None:
-            if rel in strict_files:
-                counted = run_test_file(rel, count=True, counts_out=counts)
-                if counted is not None:
-                    counts[rel] = counted
-            else:
-                # The one-argument call keeps the KeepGoingTests stand-ins of run_test_file working.
-                run_test_file(rel)
-
-        gate.step(run_one, "tools/test_ci_gate.py")
-        for program in contract_programs(tests):
-            if len(program) == 1:
-                gate.step(run_one, program[0])
-            else:
-                gate.step(run_program, list(program))
-        for program in extra_suite_programs(tests):
-            gate.step(run_one, program[0])
+        gate.step(_PARALLEL.run_one_test, "tools/test_ci_gate.py", strict_files, counts, run_test_file)
+        patched = run_test_file is not _DEFAULT_RUN_TEST_FILE or run_program is not _DEFAULT_RUN_PROGRAM
+        _PARALLEL.run_suite_steps(
+            contract=contract_programs(tests), extra=extra_suite_programs(tests), strict_files=strict_files,
+            jobs=1 if patched else workers, gate=gate, counts_out=counts, root=ROOT, timeout=RUN_TIMEOUT,
+            core_root=CORE_ROOT, unittest_runner=UNITTEST_FILE_RUNNER, has_script_entry=has_script_entry,
+            counted_module_name=counted_module_name, read_counts=read_counts,
+            run_test_file=run_test_file, run_program=run_program,
+        )
         gate.step(strict_area_check, tests, counts)
     except BaseException as exc:
         gate.stop_on(exc)
@@ -1028,7 +1022,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paths-only", action="store_true", help="emit run_full and exit")
     parser.add_argument("--force", action="store_true", help="run the suite (every diff does since CSL-376)")
+    parser.add_argument("--jobs", "-j", default=None, help="parallel workers (default: min(4, cpu_count), env: RECURSION_CI_JOBS)")
     args = parser.parse_args()
+    jobs = _PARALLEL.resolve_jobs(args.jobs) if args.jobs is not None else None
     if Path.cwd().resolve() != ROOT.resolve():
         raise SystemExit(f"run from the repository root ({ROOT})")
     run_full = decide_run_full(force=args.force)
@@ -1037,7 +1033,7 @@ def main() -> int:
         print(f"run_full={str(run_full).lower()}", flush=True)
         return 0
     if run_full:
-        run_suite()
+        run_suite() if jobs is None else run_suite(jobs=jobs)
     else:
         run_lightweight()
     return 0

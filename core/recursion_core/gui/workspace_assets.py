@@ -215,11 +215,13 @@ function paint(view, st) {
 function track(runId, view, t0, isMain) {
   if (!runId) return;
   const cached = S.views.get(runId);
-  if (cached) paint(view, cached);
+  if (cached && view) paint(view, cached);
   const existing = S.polls.get(runId);
   if (existing) {
-    existing.view = view;
-    existing.isMain = isMain;
+    if (view) {
+      existing.view = view;
+      existing.isMain = isMain;
+    }
     return;
   }
   const slot = { view, isMain };
@@ -230,8 +232,10 @@ function track(runId, view, t0, isMain) {
     const width = Math.max(320, Math.min(1600, Math.round($("stream").clientWidth - 120)));
     const r = await dispatch("run.status", { run_id: runId, viewport: { width, height: 1400, dpr_milli: Math.round((window.devicePixelRatio || 1) * 1000) } });
     if (!r.ok || !r.data || r.data.code !== "ok") {
-      slot.view.content.replaceChildren();
-      note(slot.view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
+      if (slot.view && slot.view.li.isConnected) {
+        slot.view.content.replaceChildren();
+        note(slot.view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
+      }
       S.polls.delete(runId);
       return;
     }
@@ -242,8 +246,10 @@ function track(runId, view, t0, isMain) {
     S.views.set(runId, st);
     const row = S.lineage.get(runId);
     if (row) row.state = st.state;
-    paint(slot.view, st);
-    if (slot.isMain && S.focusRun === runId) scrollDown();
+    if (slot.view && slot.view.li.isConnected) {
+      paint(slot.view, st);
+      if (slot.isMain && S.focusRun === runId) scrollDown();
+    }
     updateMetrics();
     renderLineage();
     syncComposer();
@@ -274,6 +280,7 @@ function spawnView(parentView, sub, t0) {
 }
 
 function openThread(id) {
+  disarmStop();
   S.current = id;
   const t = S.threads.get(id);
   $("messages").replaceChildren();
@@ -312,12 +319,18 @@ function liveRuns() {
     return !!(row && liveStates.has(row.state));
   });
 }
+function sameArmed(ids) {
+  if (!S.stopArmed || S.stopArmed.threadId !== S.current) return false;
+  if (S.stopArmed.runs.length !== ids.length) return false;
+  return S.stopArmed.runs.every((id, i) => id === ids[i]);
+}
 function syncComposer() {
   const text = $("composer-input").value.trim();
   $("send-btn").disabled = !text || !$("engine-picker").value;
-  const running = liveRuns().length > 0;
+  const ids = liveRuns();
+  const running = ids.length > 0;
   $("stop-btn").disabled = !running;
-  if (!running) disarmStop();
+  if (!running || (S.stopArmed && !sameArmed(ids))) disarmStop();
   $("subagent-wrap").hidden = !$("subagent-toggle").checked;
   updateMetrics();
 }
@@ -336,6 +349,9 @@ async function send(ev) {
   $("composer-input").value = "";
   grow();
   const thread = S.current ? S.threads.get(S.current) : null;
+  const startThreadId = thread ? thread.id : null;
+  const wantSub = $("subagent-toggle").checked;
+  const subEngine = $("subagent-picker").value;
   const t0 = performance.now();
   showEmpty(false);
   $("messages").append(userMsg(prompt));
@@ -351,10 +367,13 @@ async function send(ev) {
     r = await dispatch("session.start", params);
   }
   const d = r.data || {};
-  status("");
+  const stillViewing = S.current === startThreadId && view.li.isConnected;
+  if (stillViewing) status("");
   if (!r.ok) {
-    view.content.replaceChildren();
-    note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
+    if (stillViewing) {
+      view.content.replaceChildren();
+      note(view.content, "Not sent: " + (d.detail || d.code || (r.status ? "HTTP " + r.status : "the daemon did not answer")), "err");
+    }
     return;
   }
   const session = d.session || (d.answer && d.answer.session);
@@ -366,36 +385,43 @@ async function send(ev) {
     t.revision = fresh.revision || t.revision;
     if (!S.threads.has(t.id)) S.threads.set(t.id, t);
     if (d.mode === "bridged") t.turns = fresh.turns.map((x, i) => ({ ...x, subagents: (t.turns[i] || {}).subagents || [] }));
-    S.current = t.id;
+    if (stillViewing) S.current = t.id;
   }
   const turn = t ? t.turns[t.turns.length - 1] : null;
   if (!runId) {
-    view.content.replaceChildren();
-    const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
-    note(view.content, d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused"), d.code === "ok" ? "" : "err");
+    if (stillViewing) {
+      view.content.replaceChildren();
+      const why = d.detail || (d.answer && (d.answer.detail || d.answer.code)) || d.code;
+      note(view.content, d.mode === "live" && d.code === "ok" ? "Turn accepted by the live session." : "Not started: " + (why || "refused"), d.code === "ok" ? "" : "err");
+    }
     renderRail();
+    syncComposer();
     return;
   }
-  S.lineage.set(runId, { run_id: runId, engine, role: "turn", state: d.code, parent_run_id: null });
-  S.focusRun = runId;
-  if (turn && turn.context) note(view.foot, "Bridged turn: " + turn.context + " earlier turn(s) sent to the engine as context.");
-  track(runId, view, t0, true);
-  if ($("subagent-toggle").checked) {
-    const subEngine = $("subagent-picker").value;
+  S.lineage.set(runId, { run_id: runId, engine, role: "turn", state: d.code, parent_run_id: null, session_id: t ? t.id : null });
+  if (stillViewing) {
+    S.focusRun = runId;
+    if (turn && turn.context) note(view.foot, "Bridged turn: " + turn.context + " earlier turn(s) sent to the engine as context.");
+    track(runId, view, t0, true);
+  } else {
+    track(runId, null, t0, false);
+  }
+  if (wantSub) {
     const s = await dispatch("subagent.spawn", { prompt, engine: subEngine, parent_run_id: runId,
       session_id: t ? t.id : null, client_key: key() });
     const sd = s.data || {};
     const sub = { run_id: sd.run_id || null, engine: subEngine, code: sd.code, detail: sd.detail || (sd.answer && sd.answer.detail) };
     if (turn) turn.subagents = [...(turn.subagents || []), sub];
-    if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId });
-    spawnView(view, sub, t0);
+    if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId, session_id: t ? t.id : null });
+    if (view.li.isConnected && S.current === (t ? t.id : startThreadId)) spawnView(view, sub, t0);
+    else if (sub.run_id) track(sub.run_id, null, t0, false);
   }
   renderRail();
   syncComposer();
 }
 
 function disarmStop() {
-  if (S.stopArmed) clearTimeout(S.stopArmed);
+  if (S.stopArmed && S.stopArmed.timer) clearTimeout(S.stopArmed.timer);
   S.stopArmed = null;
   $("stop-btn").dataset.confirm = "false";
   $("stop-label").textContent = "Stop";
@@ -403,17 +429,22 @@ function disarmStop() {
 async function stop() {
   const ids = liveRuns();
   if (!ids.length) return;
-  if (!S.stopArmed) {
+  if (!sameArmed(ids)) {
+    disarmStop();
     $("stop-btn").dataset.confirm = "true";
     $("stop-label").textContent = "Confirm stop (" + ids.length + ")";
     status("Press again to stop " + ids.length + " run(s)");
-    S.stopArmed = setTimeout(() => { disarmStop(); status(""); }, 4000);
+    const runs = [...ids];
+    const threadId = S.current;
+    const timer = setTimeout(() => { disarmStop(); status(""); }, 4000);
+    S.stopArmed = { timer, threadId, runs };
     return;
   }
+  const targets = [...S.stopArmed.runs];
   disarmStop();
   status("Stop sent");
   const said = [];
-  for (const id of ids) {
+  for (const id of targets) {
     const r = await api("/api/workspace/stop", { run_id: id, confirm: "explicit" });
     const d = r.data || {};
     said.push(d.state && d.state !== "not reported" ? d.state : d.code === "unknown" ? "unknown (no answer)" : d.detail || d.code || "HTTP " + r.status);

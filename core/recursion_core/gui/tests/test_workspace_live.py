@@ -486,6 +486,11 @@ class Dispatch(Live):
         self.assertIn("polls: new Map()", APP_JS)
         self.assertIn("existing.view = view;", APP_JS)
         self.assertIn("paint(slot.view, st);", APP_JS)
+        # Verify Stop confirmation binds threadId + runs and send() preserves navigation if user switches threads
+        self.assertIn("function sameArmed(ids)", APP_JS)
+        self.assertIn("S.stopArmed = { timer, threadId, runs };", APP_JS)
+        self.assertIn("const stillViewing = S.current === startThreadId && view.li.isConnected;", APP_JS)
+        self.assertIn("if (stillViewing) S.current = t.id;", APP_JS)
 
     def test_codex_app_server_notifications_stream_text_tools_and_usage(self):
         from recursion_core.gui.workspace_stream import read_stream

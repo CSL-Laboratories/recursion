@@ -89,13 +89,17 @@ class _BoundedOutputWriter:
         try:
             if path.is_symlink():
                 return
-            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+                     | getattr(os, 'O_NONBLOCK', 0))
             fd = os.open(path, flags, 0o600)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     os.close(fd)
                     return
+                if os.name != 'nt' and hasattr(os, 'set_blocking'):
+                    os.set_blocking(fd, True)
                 if os.name != 'nt' and hasattr(os, 'fchmod') and (info.st_mode & 0o077):
                     os.fchmod(fd, 0o600)
                 self._written, self._fd = info.st_size, fd
@@ -447,6 +451,7 @@ class InProcessHandle:
 
     def request_release(self, on_drained):
         """End and drain immediately when no tool workers remain live, else defer until workers exit."""
+        self._close_output()
         with self._lock:
             self._release_requested = True
             self._on_drained = on_drained
@@ -579,22 +584,27 @@ class InProcessLoopLauncher:
             handle.close()
             raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED,
                                              f'daemon_registry_failed:{type(exc).__name__}') from None
-        run_dir = _ensure_in_process_run_dir(self._state, effective_id)
-        if run_dir is not None:
-            handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes)
-        if ctx is not None:
-            ctx.launches += 1
-            if not ctx.launched(inproc_cgroup, handle):
-                with self._lock:
+        try:
+            run_dir = _ensure_in_process_run_dir(self._state, effective_id)
+            if run_dir is not None:
+                handle._output_writer = _BoundedOutputWriter(run_dir, max_bytes=self._max_output_bytes)
+            if ctx is not None:
+                ctx.launches += 1
+                if not ctx.launched(inproc_cgroup, handle):
+                    handle.fence('start_abandoned')
+                    if registered:
+                        _mark_daemon_state(self._daemon, effective_id, 'terminated', 'start_abandoned')
+                    raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
+        except BaseException:
+            with self._lock:
+                if self._active.get(effective_id) is handle:
                     self._active.pop(effective_id, None)
-                handle.fence('start_abandoned')
-                handle.close()
-                if registered:
-                    _mark_daemon_state(self._daemon, effective_id, 'terminated', 'start_abandoned')
-                raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'start_abandoned')
+            handle.close()
+            raise
         return handle
 
     def _finalize_run(self, run_id, handle):
+        handle._close_output()
         with self._lock:
             if self._active.get(run_id) is handle:
                 self._active.pop(run_id, None)

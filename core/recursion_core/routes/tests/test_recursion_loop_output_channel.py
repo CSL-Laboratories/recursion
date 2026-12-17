@@ -20,7 +20,7 @@ from recursion_core.child_env import egress_broker as eb
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
 from recursion_core.control.registry import InMemoryRunRegistry
-from recursion_core.daemon import _fleet_launcher, control_adapter, launcher as daemon_launcher
+from recursion_core.daemon import _fleet_launcher, _in_process_launcher, control_adapter, launcher as daemon_launcher
 from recursion_core.gui.workspace_stream import read_stream
 from recursion_core.routes import ConnectionBreaker, RouteService
 from recursion_core.routes import contract as c
@@ -233,6 +233,75 @@ class NativeLoopControlOutputChannelTests(unittest.TestCase):
             )
             self.assertEqual((res_sym["status"], res_sym["text"]), ("ok", "part1 part2"))
             self.assertEqual(victim.read_text(encoding="ascii"), "KEEP")
+
+    def test_unentered_loop_config_failure_closes_output_writer_without_leaking_fds(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="gv5-unentered-fd-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", state_dir=tmp)
+        adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "", {})
+
+        created: list[_in_process_launcher._BoundedOutputWriter] = []
+        opened_fds: list[int] = []
+        real_writer = _in_process_launcher._BoundedOutputWriter
+
+        def _capture_writer(*args, **kwargs):
+            w = real_writer(*args, **kwargs)
+            created.append(w)
+            self.assertIsNotNone(w._fd)
+            opened_fds.append(w._fd)
+            return w
+
+        with mock.patch.object(_in_process_launcher, "_BoundedOutputWriter", side_effect=_capture_writer):
+            for idx in range(10):
+                req = _route_req("http://127.0.0.1:1/v1", rid=f"run-bad-cfg-{idx}", kind="subscription", conn_id="s")
+                if idx % 2 == 0:
+                    req["route"]["max_turns"] = 0
+                else:
+                    req["route"]["serving_profile"] = "unknown_serving_profile_xyz"
+                res = adapter.run(req, time.monotonic() + 5.0)
+                self.assertEqual((res["status"], res["code"]), ("error", c.LAUNCH_REFUSED), res)
+                self.assertEqual(ln.active_run_ids(), ())
+                self.assertIsNone(created[-1]._fd, "output writer fd must close immediately on unentered release")
+
+        self.assertEqual(len(created), 10)
+        self.assertLess(max(opened_fds) - min(opened_fds), 5, f"fd numbers grew across refused runs: {opened_fds}")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX only")
+    def test_posix_readerless_fifo_output_file_refused_without_blocking(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="gv5-fifo-out-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run_dir = tmp / "runs" / "run-fifo"
+        run_dir.mkdir(parents=True, mode=0o700)
+        os.mkfifo(run_dir / "stdout.jsonl", 0o600)
+
+        t0 = time.monotonic()
+        with self.assertLogs("recursion_core.daemon.launcher", "WARNING"):
+            writer = _in_process_launcher._BoundedOutputWriter(run_dir)
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertIsNone(writer._fd)
+        self.assertFalse(writer.write_delta("never-blocks"))
+        writer.close()
+
+        def ok_handler(conn, _req, _idx, _stop) -> None:
+            body = (
+                _sse_frame({"choices": [{"index": 0, "delta": {"content": "fifo-safe"}, "finish_reason": "stop"}]})
+                + b"data: [DONE]\n\n"
+            )
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + body)
+
+        srv = _MockStreamingServer(ok_handler)
+        self.addCleanup(srv.close)
+        ln = _fleet_launcher.InProcessLoopLauncher("recursion_loop", state_dir=tmp)
+        adapter = rl.RecursionLoopAdapter(ln, time.monotonic, lambda _c, _e: "", {})
+        t1 = time.monotonic()
+        with self.assertLogs("recursion_core.daemon.launcher", "WARNING"):
+            res = adapter.run(
+                _route_req(srv.endpoint, rid="run-fifo", kind="subscription", conn_id="s"),
+                time.monotonic() + 5.0,
+            )
+        self.assertLess(time.monotonic() - t1, 0.5)
+        self.assertEqual((res["status"], res["text"]), ("ok", "fifo-safe"))
+        self.assertEqual(ln.active_run_ids(), ())
 
 
 class BoundedDnsAndFinishReasonTests(unittest.TestCase):

@@ -45,6 +45,7 @@ def _count(value):
 class _Reader:
     def __init__(self):
         self.text, self.tools, self.by_id, self.usage, self.lines = [], [], {}, {}, 0
+        self.deltas, self.delta_order = {}, []
 
     def tool(self, ident, name, given):
         if len(self.tools) >= MAX_TOOLS:
@@ -88,27 +89,65 @@ class _Reader:
             if not self.text and type(line.get("result")) is str:
                 self.text.append(line["result"])
 
+    def _codex_item(self, completed: bool, item):
+        if type(item) is not dict:
+            return
+        sort = item.get("type")
+        ident = item.get("id") if type(item.get("id")) is str else ""
+        if sort in ("agent_message", "agentMessage"):
+            if completed and type(item.get("text")) is str:
+                if ident in self.deltas:
+                    self.deltas.pop(ident, None)
+                self.text.append(item["text"])
+        elif sort in ("command_execution", "commandExecution", "mcp_tool_call", "mcpToolCall",
+                      "file_change", "fileChange", "web_search", "webSearch"):
+            entry = self.by_id.get(ident) if ident else None
+            if entry is None:
+                given = (item.get("command") or item.get("arguments") or item.get("changes")
+                         or item.get("query") or item.get("args"))
+                entry = self.tool(ident, item.get("tool") or item.get("name") or sort, given)
+            if entry is not None and completed:
+                out = item.get("aggregated_output")
+                if out is None:
+                    out = item.get("aggregatedOutput")
+                if out is None:
+                    out = item.get("result")
+                entry["output"] = _clip(out if out is not None else "")
+                exit_code = item.get("exit_code") if "exit_code" in item else item.get("exitCode")
+                failed = item.get("status") == "failed" or (type(exit_code) is int and exit_code != 0)
+                entry["status"] = "error" if failed else "done"
+
     def codex(self, line):
         kind, item = line.get("type"), line.get("item")
         if type(item) is dict:
-            sort = item.get("type")
-            if sort == "agent_message" and kind == "item.completed" and type(item.get("text")) is str:
-                self.text.append(item["text"])
-            elif sort in ("command_execution", "mcp_tool_call", "file_change", "web_search"):
-                entry = self.by_id.get(item.get("id")) if type(item.get("id")) is str else None
-                if entry is None:
-                    given = item.get("command") or item.get("arguments") or item.get("changes") or item.get("query")
-                    entry = self.tool(item.get("id"), item.get("tool") or sort, given)
-                if entry is not None and kind == "item.completed":
-                    entry["output"] = _clip(item.get("aggregated_output") or item.get("result") or "")
-                    failed = item.get("status") == "failed" or (type(item.get("exit_code")) is int
-                                                                and item["exit_code"] != 0)
-                    entry["status"] = "error" if failed else "done"
+            self._codex_item(kind == "item.completed", item)
         elif kind == "turn.completed" and type(line.get("usage")) is dict:
             usage = line["usage"]
             self.usage.update({"input_tokens": _count(usage.get("input_tokens")),
                                "output_tokens": _count(usage.get("output_tokens")),
                                "cache_read_tokens": _count(usage.get("cached_input_tokens"))})
+
+    def codex_rpc(self, method: str, params):
+        if type(params) is not dict:
+            return
+        if method in ("item/started", "item/completed"):
+            self._codex_item(method == "item/completed", params.get("item"))
+        elif method == "item/agentMessage/delta" and type(params.get("delta")) is str:
+            key = params.get("itemId") if type(params.get("itemId")) is str else ""
+            if key not in self.deltas:
+                self.deltas[key] = []
+                self.delta_order.append(key)
+            self.deltas[key].append(params["delta"])
+        elif method == "thread/tokenUsage/updated":
+            token_usage = params.get("tokenUsage") if type(params.get("tokenUsage")) is dict else {}
+            span = token_usage.get("last") if type(token_usage.get("last")) is dict else token_usage.get("total")
+            if type(span) is dict:
+                self.usage.update({
+                    "input_tokens": _count(span.get("inputTokens")),
+                    "output_tokens": _count(span.get("outputTokens")),
+                    "cache_read_tokens": _count(span.get("cachedInputTokens")),
+                    "cache_write_tokens": _count(span.get("cacheWriteInputTokens")),
+                })
 
     def feed(self, raw):
         try:
@@ -119,12 +158,26 @@ class _Reader:
             return
         self.lines += 1
         kind = line.get("type")
+        method = line.get("method")
         if kind in ("assistant", "user", "result", "system"):
             self.claude(line)
         elif type(kind) is str and (kind.startswith("item.") or kind.startswith("turn.")):
             self.codex(line)
+        elif type(method) is str and (method.startswith("item/") or method.startswith("turn/")
+                                      or method == "thread/tokenUsage/updated"):
+            self.codex_rpc(method, line.get("params"))
         elif kind == "text" and type(line.get("text")) is str:
             self.text.append(line["text"])
+
+    def full_text(self) -> str:
+        parts = [t for t in self.text if t]
+        for key in self.delta_order:
+            chunks = self.deltas.get(key)
+            if chunks:
+                joined = "".join(chunks)
+                if joined:
+                    parts.append(joined)
+        return "\n\n".join(parts)
 
 
 def read_stream(output) -> dict:
@@ -134,7 +187,7 @@ def read_stream(output) -> dict:
     for raw in lines if type(lines) is list else ():
         if type(raw) is str:
             reader.feed(raw)
-    text = "\n\n".join(t for t in reader.text if t)
+    text = reader.full_text()
     if len(text) > MAX_TEXT:
         text = text[:MAX_TEXT] + "\n[... answer shortened by the workspace]"
     complete = type(output) is dict and output.get("complete") is True

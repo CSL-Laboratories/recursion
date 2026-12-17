@@ -487,6 +487,29 @@ class Dispatch(Live):
         self.assertIn("existing.view = view;", APP_JS)
         self.assertIn("paint(slot.view, st);", APP_JS)
 
+    def test_codex_app_server_notifications_stream_text_tools_and_usage(self):
+        from recursion_core.gui.workspace_stream import read_stream
+        lines = [
+            json.dumps({"method": "item/started", "params": {
+                "item": {"id": "cmd-1", "type": "commandExecution", "command": "pytest -q"}}}),
+            json.dumps({"method": "item/completed", "params": {
+                "item": {"id": "cmd-1", "type": "commandExecution", "aggregatedOutput": "12 passed", "exitCode": 0}}}),
+            json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m-1", "delta": "Checking "}}),
+            json.dumps({"method": "item/completed", "params": {
+                "item": {"id": "m-1", "type": "agentMessage", "text": "Checking done: 12 passed."}}}),
+            json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m-2", "delta": "Still streaming"}}),
+            json.dumps({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {
+                "last": {"inputTokens": 400, "outputTokens": 55, "cachedInputTokens": 300,
+                         "cacheWriteInputTokens": 20}}}}),
+        ]
+        got = read_stream({"lines": lines, "complete": False})
+        self.assertEqual(got["text"], "Checking done: 12 passed.\n\nStill streaming")
+        self.assertEqual(len(got["tools"]), 1)
+        self.assertEqual((got["tools"][0]["id"], got["tools"][0]["status"], got["tools"][0]["output"]),
+                         ("cmd-1", "done", "12 passed"))
+        self.assertEqual(got["usage"], {"input_tokens": 400, "output_tokens": 55,
+                                        "cache_read_tokens": 300, "cache_write_tokens": 20})
+
 
 class LiveSessions(Live):
     sessions = True

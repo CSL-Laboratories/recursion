@@ -489,7 +489,8 @@ class Dispatch(Live):
         # Verify Stop confirmation binds threadId + runs and send() preserves navigation if user switches threads
         self.assertIn("function sameArmed(ids)", APP_JS)
         self.assertIn("S.stopArmed = { timer, threadId, runs };", APP_JS)
-        self.assertIn("const stillViewing = S.current === startThreadId && view.li.isConnected;", APP_JS)
+        self.assertIn("const stillViewing = S.current === startThreadId && view.content.isConnected;", APP_JS)
+        self.assertIn("if (slot.view && slot.view.content.isConnected)", APP_JS)
         self.assertIn("if (stillViewing) S.current = t.id;", APP_JS)
 
     def test_codex_app_server_notifications_stream_text_tools_and_usage(self):

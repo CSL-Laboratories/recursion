@@ -232,7 +232,7 @@ function track(runId, view, t0, isMain) {
     const width = Math.max(320, Math.min(1600, Math.round($("stream").clientWidth - 120)));
     const r = await dispatch("run.status", { run_id: runId, viewport: { width, height: 1400, dpr_milli: Math.round((window.devicePixelRatio || 1) * 1000) } });
     if (!r.ok || !r.data || r.data.code !== "ok") {
-      if (slot.view && slot.view.li.isConnected) {
+      if (slot.view && slot.view.content.isConnected) {
         slot.view.content.replaceChildren();
         note(slot.view.content, "Run status unavailable: " + ((r.data && (r.data.detail || r.data.code)) || "HTTP " + r.status), "err");
       }
@@ -246,7 +246,7 @@ function track(runId, view, t0, isMain) {
     S.views.set(runId, st);
     const row = S.lineage.get(runId);
     if (row) row.state = st.state;
-    if (slot.view && slot.view.li.isConnected) {
+    if (slot.view && slot.view.content.isConnected) {
       paint(slot.view, st);
       if (slot.isMain && S.focusRun === runId) scrollDown();
     }
@@ -367,7 +367,7 @@ async function send(ev) {
     r = await dispatch("session.start", params);
   }
   const d = r.data || {};
-  const stillViewing = S.current === startThreadId && view.li.isConnected;
+  const stillViewing = S.current === startThreadId && view.content.isConnected;
   if (stillViewing) status("");
   if (!r.ok) {
     if (stillViewing) {
@@ -413,7 +413,7 @@ async function send(ev) {
     const sub = { run_id: sd.run_id || null, engine: subEngine, code: sd.code, detail: sd.detail || (sd.answer && sd.answer.detail) };
     if (turn) turn.subagents = [...(turn.subagents || []), sub];
     if (sub.run_id) S.lineage.set(sub.run_id, { run_id: sub.run_id, engine: subEngine, role: "subagent", state: sd.code, parent_run_id: runId, session_id: t ? t.id : null });
-    if (view.li.isConnected && S.current === (t ? t.id : startThreadId)) spawnView(view, sub, t0);
+    if (view.content.isConnected && S.current === (t ? t.id : startThreadId)) spawnView(view, sub, t0);
     else if (sub.run_id) track(sub.run_id, null, t0, false);
   }
   renderRail();

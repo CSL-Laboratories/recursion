@@ -104,6 +104,14 @@ def _run_tenant(run: Mapping[str, Any]) -> str:
     return tenant if type(tenant) is str and tenant else "default"
 
 
+def _extract_run_id(answer: Mapping[str, Any]) -> str | None:
+    run = answer.get("run")
+    if isinstance(run, Mapping) and type(run.get("run_id")) is str and run["run_id"]:
+        return run["run_id"]
+    rid = answer.get("run_id")
+    return rid if type(rid) is str and rid else None
+
+
 class DaemonSessionsBridge:
     """Thread-safe lifecycle bridge between DaemonControl and CrossFamilyOrchestrator."""
 
@@ -190,11 +198,18 @@ class DaemonSessionsBridge:
             self._tls.internal_start = depth
         result = answer if isinstance(answer, Mapping) else {"code": "start_failed", "detail": "invalid_answer"}
         run = result.get("run") if isinstance(result.get("run"), Mapping) else None
-        run_id = run.get("run_id") if run is not None and type(run.get("run_id")) is str else None
+        run_id = _extract_run_id(result)
+        code = result.get("code")
+        stop_info = result.get("stop") if isinstance(result.get("stop"), Mapping) else None
         with self._lock:
-            if run_id is not None and result.get("code") == "started":
+            if run_id is not None and code in ("started", "start_unconfirmed"):
                 self._managed_runs[run_id] = owner
-                self._run_states[run_id] = _raw_run_state(run)
+                if stop_info is not None and stop_info.get("code") == "stopped":
+                    self._run_states[run_id] = "stopped"
+                elif stop_info is not None and stop_info.get("code") == "pending":
+                    self._run_states[run_id] = "stop_pending"
+                else:
+                    self._run_states[run_id] = _raw_run_state(run) if run is not None else "starting"
                 if owner[0] == "session_turn":
                     runs = self._session_runs.setdefault(owner[1], [])
                     if run_id not in runs:
@@ -227,13 +242,25 @@ class DaemonSessionsBridge:
         )
         code = answer.get("code")
         run = answer.get("run") if isinstance(answer.get("run"), Mapping) else None
-        if code != "started" or run is None or type(run.get("run_id")) is not str:
+        child_run_id = _extract_run_id(answer)
+        if code not in ("started", "start_unconfirmed") or child_run_id is None:
             detail = code if type(code) is str and code else "unknown"
             return {"start_failed": True, "detail": f"daemon_start:{detail}"}
-        child_run_id = run["run_id"]
-        terminal, result, error = _subagent_outcome_for_run(run)
-        if terminal is not None:
-            return {"run_id": child_run_id, "status": terminal, "result": result, "error": error}
+        stop_info = answer.get("stop") if isinstance(answer.get("stop"), Mapping) else None
+        if stop_info is not None and stop_info.get("code") == "stopped":
+            return {"run_id": child_run_id, "status": "stopped"}
+        if run is not None:
+            terminal, result, error = _subagent_outcome_for_run(run)
+            if terminal is not None:
+                return {"run_id": child_run_id, "status": terminal, "result": result, "error": error}
+        if code == "start_unconfirmed":
+            detail = answer.get("detail")
+            return {
+                "run_id": child_run_id,
+                "status": "pending",
+                "unconfirmed": True,
+                "detail": detail if type(detail) is str and detail else "start_unconfirmed",
+            }
         return {"run_id": child_run_id, "status": "running"}
 
     def _release_pending_turn(self, session_id: str) -> None:
@@ -284,11 +311,11 @@ class DaemonSessionsBridge:
             raise
         code = answer.get("code")
         run = answer.get("run") if isinstance(answer.get("run"), Mapping) else None
-        if code != "started" or run is None or type(run.get("run_id")) is not str:
+        run_id = _extract_run_id(answer)
+        if code not in ("started", "start_unconfirmed") or run_id is None:
             self._release_pending_turn(session_id)
             detail = code if type(code) is str and code else "unknown"
             return {"code": "start_failed", "detail": f"daemon_start:{detail}"}
-        run_id = run["run_id"]
         done_flag = False
 
         def commit() -> None:
@@ -306,7 +333,18 @@ class DaemonSessionsBridge:
             done_flag = True
             self._abort_turn_run(session_id, run_id)
 
-        return {"code": "ok", "run_id": run_id, "run": dict(run), "commit": commit, "abort": abort}
+        out: dict[str, Any] = {
+            "code": "start_unconfirmed" if code == "start_unconfirmed" else "ok",
+            "run_id": run_id,
+            "run": dict(run) if run is not None else {"run_id": run_id, "state": "starting"},
+            "commit": commit,
+            "abort": abort,
+        }
+        if code == "start_unconfirmed":
+            out["unconfirmed"] = True
+            if type(answer.get("detail")) is str and answer["detail"]:
+                out["detail"] = answer["detail"]
+        return out
 
     def stop_subagent_run(self, sub: SubagentRecord) -> Mapping[str, Any]:
         if not sub.child_run_id:

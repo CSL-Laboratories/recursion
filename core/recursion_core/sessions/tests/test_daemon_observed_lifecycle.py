@@ -480,6 +480,90 @@ class DaemonObservedLifecycleTests(unittest.TestCase):
         listed = control.call("session.list", {})
         self.assertEqual([s["session_id"] for s in listed["sessions"]], [root_id])
 
+    def test_start_unconfirmed_subagent_retains_ownership_and_stops_on_cascade(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="running")
+
+        # Force ControlAPI._put_running to fail once for the child spawn -> returns start_unconfirmed with live _launched handle.
+        api = control.api
+        orig_put_running = api._put_running
+        failed_once = False
+
+        def fail_once(rec, cgroup):
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                return False
+            return orig_put_running(rec, cgroup)
+
+        api._put_running = fail_once
+        try:
+            child = orch.spawn_subagent({
+                "parent_run_id": root_id, "thread_id": root_id,
+                "target_engine": "codex", "role": "unconfirmed-child", "prompt": "run unconfirmed",
+            })
+        finally:
+            api._put_running = orig_put_running
+
+        self.assertEqual(child["code"], "start_unconfirmed", child)
+        child_rid = child["child_run_id"]
+        self.assertTrue(child_rid)
+        self.assertIn(child_rid, api._launched)
+        # Subagent remains non-terminal (pending/running) so cascading Stop reaches its live handle.
+        sub_rec = orch.store.get_subagent(child["subagent_id"])
+        self.assertEqual(sub_rec.status, "running")
+        self.assertEqual(sub_rec.child_run_id, child_rid)
+
+        stop_ans = orch.session_stop({"session_id": root_id})
+        self.assertEqual(stop_ans["code"], "stopped", stop_ans)
+        self.assertIn(child["subagent_id"], stop_ans["stopped_subagents"])
+        self.assertNotIn(child_rid, api._launched)
+        self.assertEqual(orch.store.get_subagent(child["subagent_id"]).status, "stopped")
+
+    def test_start_unconfirmed_turn_retains_ownership_and_stops_on_session_stop(self) -> None:
+        tmpdir, _state_dir, hooks, control, _reg, daemon_reg, _starter, context, store = _make_observed_daemon()
+        self.addCleanup(_teardown, tmpdir, hooks, context, store)
+        orch = session_hooks.orchestrator_of(hooks)
+
+        root_id = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})["run"]["run_id"]
+        daemon_reg.set_row(root_id, state="terminated", detail="exit 0")
+        ended = control.call("session.status", {"session_id": root_id})
+        self.assertEqual(ended["session"]["status"], "ended")
+
+        api = control.api
+        orig_put_running = api._put_running
+        failed_once = False
+
+        def fail_once(rec, cgroup):
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                return False
+            return orig_put_running(rec, cgroup)
+
+        api._put_running = fail_once
+        try:
+            turn_ans = orch.session_turn({
+                "session_id": root_id, "prompt": "unconfirmed turn",
+                "expected_revision": ended["session"]["revision"],
+            })
+        finally:
+            api._put_running = orig_put_running
+
+        self.assertEqual(turn_ans["code"], "start_unconfirmed", turn_ans)
+        turn_rid = turn_ans["run_id"]
+        self.assertTrue(turn_rid)
+        self.assertIn(turn_rid, api._launched)
+        self.assertEqual(turn_ans["session"]["status"], "active")
+
+        stop_ans = orch.session_stop({"session_id": root_id})
+        self.assertEqual(stop_ans["code"], "stopped", stop_ans)
+        self.assertNotIn(turn_rid, api._launched)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -194,10 +194,8 @@ class CrossFamilyOrchestrator:
             if self.store.get_session(session_id) is None:
                 return {"code": "session_unknown", "detail": session_id}
             with self._turn_lock(session_id):
-                run_id: str | None = None
-                ses_preview: SessionRecord | None = None
-                commit_fn: Callable[[], None] | None = None
-                abort_fn: Callable[[], None] | None = None
+                run_id, ses_preview, commit_fn, abort_fn = None, None, None, None
+                turn_unconfirmed, unconfirmed_detail = False, None
                 if self._turn_starter is not None:
                     ses_preview = self.store.preview_turn(session_id, prompt, expected_revision=expected_revision)
                     client_key = data.get("client_key") or data.get("client_request_id") or data.get("command_id")
@@ -209,13 +207,18 @@ class CrossFamilyOrchestrator:
                         })
                     except Exception as exc:  # noqa: BLE001 - report typed start_failed without leaking secrets
                         return {"code": "start_failed", "detail": type(exc).__name__}
-                    if not isinstance(launched, Mapping) or launched.get("code") != "ok":
+                    if not isinstance(launched, Mapping) or launched.get("code") not in ("ok", "start_unconfirmed"):
                         d = launched.get("detail") if isinstance(launched, Mapping) else None
                         return {"code": "start_failed", "detail": d if type(d) is str and d else "turn_start_failed"}
                     rid = launched.get("run_id")
                     if type(rid) is str and rid:
                         run_id = rid
                         meta["run_id"] = rid
+                    if launched.get("unconfirmed") or launched.get("code") == "start_unconfirmed":
+                        turn_unconfirmed = True
+                        ud = launched.get("detail")
+                        unconfirmed_detail = ud if type(ud) is str and ud else "start_unconfirmed"
+                        meta["unconfirmed"] = True
                     commit_fn = launched.get("commit") if callable(launched.get("commit")) else None
                     abort_fn = launched.get("abort") if callable(launched.get("abort")) else None
                 try:
@@ -230,9 +233,14 @@ class CrossFamilyOrchestrator:
                         commit_fn()
                     except Exception:  # noqa: BLE001 - post-commit hook stays non-throwing
                         pass
-            answer: dict[str, Any] = {"code": "ok", "session": rec.to_dict(), "turn": turn}
+            answer: dict[str, Any] = {
+                "code": "start_unconfirmed" if turn_unconfirmed else "ok",
+                "session": rec.to_dict(), "turn": turn,
+            }
             if run_id is not None:
                 answer["run_id"] = run_id
+            if turn_unconfirmed and unconfirmed_detail:
+                answer["detail"] = unconfirmed_detail
             return answer
         except SessionError as err:
             return err.answer()
@@ -431,21 +439,14 @@ class CrossFamilyOrchestrator:
                 depth=depth,
             )
             launch_payload = {
-                "subagent_id": rec.subagent_id,
-                "parent_run_id": rec.parent_run_id,
-                "parent_thread_id": rec.parent_thread_id,
-                "child_thread_id": rec.child_thread_id,
-                "root_thread_id": rec.root_thread_id,
-                "parent_engine": rec.parent_engine,
-                "parent_family": rec.parent_family,
-                "engine": rec.target_engine,
-                "target_engine": rec.target_engine,
-                "family": rec.target_family,
-                "target_family": rec.target_family,
-                "role": rec.role,
-                "prompt": rec.prompt,
-                "depth": rec.depth,
+                "subagent_id": rec.subagent_id, "parent_run_id": rec.parent_run_id,
+                "parent_thread_id": rec.parent_thread_id, "child_thread_id": rec.child_thread_id,
+                "root_thread_id": rec.root_thread_id, "parent_engine": rec.parent_engine,
+                "parent_family": rec.parent_family, "engine": rec.target_engine,
+                "target_engine": rec.target_engine, "family": rec.target_family,
+                "target_family": rec.target_family, "role": rec.role, "prompt": rec.prompt, "depth": rec.depth,
             }
+            spawn_unconfirmed, spawn_detail = False, None
             if self._starter is not None:
                 try:
                     launched = self._starter(launch_payload)
@@ -485,29 +486,28 @@ class CrossFamilyOrchestrator:
                                 rec.subagent_id, status=status,
                                 result=launched.get("result"), error=launched.get("error"),
                             )
+                        elif launched.get("unconfirmed"):
+                            spawn_unconfirmed = True
+                            sd = launched.get("detail")
+                            spawn_detail = sd if type(sd) is str and sd else "start_unconfirmed"
                         elif status is None and "result" in launched and not launched.get("async"):
                             rec = self.store.complete_subagent(
                                 rec.subagent_id, status="completed", result=launched.get("result"),
                             )
             handoff_ms = round((self._monotonic() - t0) * 1000.0, 3)
             rec = self.store.update_subagent_launch(rec.subagent_id, handoff_ms=handoff_ms)
-            return {
-                "code": "ok",
-                "subagent_id": rec.subagent_id,
-                "parent_run_id": rec.parent_run_id,
-                "parent_thread_id": rec.parent_thread_id,
-                "child_thread_id": rec.child_thread_id,
-                "root_thread_id": rec.root_thread_id,
-                "parent_engine": rec.parent_engine,
-                "parent_family": rec.parent_family,
-                "target_engine": rec.target_engine,
-                "target_family": rec.target_family,
-                "role": rec.role,
-                "depth": rec.depth,
-                "status": rec.status,
-                "child_run_id": rec.child_run_id,
-                "handoff_ms": handoff_ms,
+            ans: dict[str, Any] = {
+                "code": "start_unconfirmed" if spawn_unconfirmed else "ok",
+                "subagent_id": rec.subagent_id, "parent_run_id": rec.parent_run_id,
+                "parent_thread_id": rec.parent_thread_id, "child_thread_id": rec.child_thread_id,
+                "root_thread_id": rec.root_thread_id, "parent_engine": rec.parent_engine,
+                "parent_family": rec.parent_family, "target_engine": rec.target_engine,
+                "target_family": rec.target_family, "role": rec.role,
+                "depth": rec.depth, "status": rec.status, "child_run_id": rec.child_run_id, "handoff_ms": handoff_ms,
             }
+            if spawn_unconfirmed and spawn_detail:
+                ans["detail"] = spawn_detail
+            return ans
         except SessionError as err:
             return err.answer()
 

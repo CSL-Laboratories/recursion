@@ -90,8 +90,6 @@ wheel-exclude = [
     "recursion_core/control/operator_reads_socket.py",
     "recursion_core/daemon/engine_user.py",
     "recursion_core/daemon/host_units.py",
-    "recursion_core/events/turn_codec.py",
-    "recursion_core/events/turnlog.py",
     "recursion_core/plugin_host/ring_lease.py",
     "recursion_core/plugin_security/capability_diff.py",
     "recursion_core/plugin_security/confirm.py",
@@ -104,5 +102,4 @@ wheel-exclude = [
     "recursion_core/remote/hand_frames.py",
     "recursion_core/remote/ssh_transport.py",
     "recursion_core/routing/privacy_cost_router.py",
-    "recursion_core/vfs",
 ]

@@ -223,7 +223,9 @@ class View:
         return self.iter_files(names.ROOT)
 
     def tree_digest(self) -> str:
-        return tree_digest(self.items())
+        if self.head.root is None:
+            return self.base.tree_digest
+        return tree_digest(self.items(), already_sorted=True)
 
 
 # -- branches and the mount ------------------------------------------------------------------------------------

@@ -103,10 +103,11 @@ class BlobTable:
             return len(self._blobs)
 
 
-def tree_digest(items) -> str:
+def tree_digest(items, *, already_sorted: bool = False) -> str:
     """The SHA-256 of a tree given as ``(name, BlobRef)`` pairs, in name order."""
     digest = hashlib.sha256(_TREE_TAG)
-    for name, blob in sorted(items, key=lambda pair: pair[0]):
+    ordered = items if already_sorted else sorted(items, key=lambda pair: pair[0])
+    for name, blob in ordered:
         digest.update(b"%s\0%s\0%d\n" % (name.encode("ascii"), blob.sha256.encode("ascii"), blob.size))
     return digest.hexdigest()
 

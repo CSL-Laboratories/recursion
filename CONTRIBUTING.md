@@ -86,9 +86,9 @@ the short path from "I want to help" to "my work can be reviewed and merged".
 
 Read, in order:
 
-1. [`CONTROL_PLANE.md`](CONTROL_PLANE.md) — who decides.
-2. [`ANCHOR.md`](ANCHOR.md) — what is in scope.
-3. The Linear issue and the csl-research records it links — what to do and why.
+1. [`CONTROL_PLANE.md`](CONTROL_PLANE.md) -- who decides.
+2. [`ANCHOR.md`](ANCHOR.md) -- what is in scope.
+3. The Linear issue and the csl-research records it links -- what to do and why.
 
 The former v3 specifications, research and decision registers moved to csl-research
 under CSL-536, byte for byte, at
@@ -112,13 +112,13 @@ Linear issue; do not fall back to this repo.
 ## Pick up work
 
 Every task needs a **parent goal** and a **machine-checkable gate**. There is no gate, no
-work — if you cannot name the command that proves your change, stop and comment
+work -- if you cannot name the command that proves your change, stop and comment
 on the Linear issue. The Linear issue comment is the canonical escalation;
 [`state/INBOX.md`](state/INBOX.md) is optional.
 
 For a research or evidence task:
 
-1. Choose one question from `RESEARCH-AGENDA.md` (or a named open item in a spec).
+1. Choose one question the Linear issue names (or a named open item in a spec).
 2. Write a short SPEC + finite domain + a falsifier before writing code.
 3. Publish the research body to
    [CSL-Laboratories/csl-research](https://github.com/CSL-Laboratories/csl-research)
@@ -134,10 +134,10 @@ For a research or evidence task:
 ## Linear workflow
 
 Work starts in Linear (team **CSL**, project **recursion**), not as a GitHub issue. When you
-start, post a claim record ([AGENTS.md](AGENTS.md#bounded-issue-execution-and-shared-evidence));
+start, post a claim record ([docs/AGENT-GOVERNANCE.md](docs/AGENT-GOVERNANCE.md#bounded-issue-execution-and-shared-evidence));
 the owner stays the assignee. Move the issue to **In Progress** once your claim is
 confirmed. Title the PR `CSL-N: ...`. Include `Fixes CSL-N` in the body when the PR
-completes the issue's acceptance criteria — that links the PR, and merging moves the
+completes the issue's acceptance criteria -- that links the PR, and merging moves the
 issue to **Done** automatically. When scope or decisions remain, use `Related to CSL-N`
 instead, so the PR links without closing the issue. If the PR does not move the issue to **In Review**,
 move it yourself.
@@ -147,7 +147,7 @@ primary async channel, alongside Google Meet and Discord.
 
 ## When Claude can't fix a review thread
 
-See [AGENTS.md#when-claude-cant-fix-a-review-thread](AGENTS.md#when-claude-cant-fix-a-review-thread).
+See [docs/AGENT-GOVERNANCE.md#when-claude-cant-fix-a-review-thread](docs/AGENT-GOVERNANCE.md#when-claude-cant-fix-a-review-thread).
 
 ## Branch and review flow
 
@@ -164,7 +164,7 @@ See [AGENTS.md#when-claude-cant-fix-a-review-thread](AGENTS.md#when-claude-cant-
   Until rulesets enforce it, no founder merges their own PR without another founder's
   approval.
 - Keep changes inside your declared allowed paths. `CONTROL_PLANE.md`, `ANCHOR.md`,
-  `state/DECISIONS.md` and `.env` are protected paths — a change
+  `state/DECISIONS.md` and `.env` are protected paths -- a change
   there needs a separately recorded founder-approved authoring session under
   `CONTROL_PLANE.md`, not a product PR. Option B (D-042). The core rule is CSL-117
   ruling `e59021c7-3a77-445f-a04c-832cf1e5fe46`. Fixtures are from the CSL-117 brief
@@ -182,8 +182,8 @@ See [AGENTS.md#when-claude-cant-fix-a-review-thread](AGENTS.md#when-claude-cant-
 
 ## Review loop
 
-See [AGENTS.md#review-loop](AGENTS.md#review-loop). The stuck-thread author
-fallback lives in [When Claude can't fix a review thread](AGENTS.md#when-claude-cant-fix-a-review-thread).
+See [docs/AGENT-GOVERNANCE.md#review-loop](docs/AGENT-GOVERNANCE.md#review-loop). The stuck-thread author
+fallback lives in [When Claude can't fix a review thread](docs/AGENT-GOVERNANCE.md#when-claude-cant-fix-a-review-thread).
 
 ## Sign-off (Developer Certificate of Origin)
 
@@ -213,7 +213,7 @@ are not re-signed.
 
 ## Run a gate
 
-From the repository root, with Python 3.11+ and Git, run the gate named by your task. The
+From the repository root, with Python 3.12+ and Git, run the gate named by your task. The
 provider-free repository gate is `tools/ci_gate.py`, and a task may name a narrower
 check, for example:
 

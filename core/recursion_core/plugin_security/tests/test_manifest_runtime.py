@@ -276,5 +276,6 @@ class NotYetContained(unittest.TestCase):
                 self.assertEqual((loaded.trust, loaded.permissions), ("unsigned", ("read",)))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

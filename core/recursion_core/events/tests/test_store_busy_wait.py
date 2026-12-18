@@ -203,5 +203,8 @@ class StoreBusyWaitTests(unittest.TestCase):
         self.assertEqual(self.logged(path), list(range(1, written + 1)))
 
 
+
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+
 if __name__ == '__main__':
     unittest.main()

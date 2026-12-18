@@ -204,5 +204,6 @@ class _MovesAfterFirstCall:
         return self.first if self.calls == 1 else self.later
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

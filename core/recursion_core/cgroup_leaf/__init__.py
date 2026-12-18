@@ -226,6 +226,7 @@ class DelegatedRoot:
             if leaf.is_symlink() or os.lstat(leaf).st_uid != os.getuid():
                 raise PermissionError('Leaf is not an operator-owned directory')
             run = LeafRun(self.fs, leaf, kill_timeout)
+            run._pin_leaf()  # the handle holds its own leaf: a later leaf of the same name is never killed by it
         except BaseException as exc:
             # make_leaf can create the directory and then be interrupted, before spawn.
             # Drop only a directory this call created. An OSError from removal is noted on exc.
@@ -295,7 +296,12 @@ class DelegatedRoot:
             if leaf.name in keep:
                 continue
             if leaf.is_dir() and not leaf.is_symlink() and LEAF_NAME.fullmatch(leaf.name):
-                outcomes[leaf.name] = LeafRun(self.fs, leaf, kill_timeout).close()
+                run = LeafRun(self.fs, leaf, kill_timeout)
+                try:
+                    run._pin_leaf()
+                except PermissionError:
+                    pass  # gone or not ours since the listing: closed by name, as before
+                outcomes[leaf.name] = run.close()
         return outcomes
 
 
@@ -327,6 +333,26 @@ class LeafRun:
             raise PermissionError('Leaf is not an operator-owned directory')
         self._pin = fd
 
+    def _kill_own_child(self, errors):
+        """SIGKILL this handle's own unreaped child: through its pidfd, opened now if the spawn did not get
+        that far, or through Popen (an unreaped child's pid cannot be reused)."""
+        if self.proc is None or self.proc.returncode is not None:
+            return
+        if self.pidfd is None:
+            try:
+                self.pidfd = os.pidfd_open(self.proc.pid)
+            except OSError:
+                self.pidfd = None
+        try:
+            if self.pidfd is not None:
+                signal.pidfd_send_signal(self.pidfd, signal.SIGKILL)
+            else:
+                self.proc.kill()
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            errors.setdefault(f'pidfd_send_signal: {exc!r}' if self.pidfd is not None else f'kill: {exc!r}')
+
     def _unpin(self):
         fd, self._pin = self._pin, None  # detach first, so an interrupt leaks the number rather than closing it twice
         if fd is not None:
@@ -355,9 +381,17 @@ class LeafRun:
             self.pidfd = os.pidfd_open(self.proc.pid)
             message = self._read_status(read_end, start_timeout)
         finally:
-            for fd in (procs, read_end, write_end):
-                if fd >= 0:
-                    os.close(fd)
+            # Nested, so an interrupt inside one close still closes the others.
+            try:
+                if procs >= 0:
+                    os.close(procs)
+            finally:
+                try:
+                    if read_end >= 0:
+                        os.close(read_end)
+                finally:
+                    if write_end >= 0:
+                        os.close(write_end)
         if message:
             raise LaunchError(f'trampoline failed before exec: {message}')
         where = self.fs.member(self.proc.pid)
@@ -404,27 +438,26 @@ class LeafRun:
         errors = {}  # distinct messages, first-seen order; the loop retries
         deadline = time.monotonic() + self.kill_timeout
         populated = None
+        gone = False
         while True:
-            if self._pin is not None and not self._names_pinned_leaf():
-                # The leaf this handle adopted is gone and its name is another run's now: kill nothing (E02). The
-                # check and the kill are two steps; the window is the time between them, not the time since the adopt.
-                self.removed = True
-                self._unpin()
-                return Outcome('empty', None, False, False)
-            try:
-                self.fs.kill(self.leaf)
-            except OSError as exc:
-                errors.setdefault(f'cgroup.kill: {exc!r}')
-            if self.pidfd is not None and self.proc.returncode is None:
+            if not gone and self._pin is not None and not self._names_pinned_leaf():
+                if self.proc is None:
+                    # The leaf this handle adopted is gone and its name is another run's now: kill nothing (E02). The
+                    # check and the kill are two steps; the window is the time between them, not the time since the
+                    # adopt.
+                    self.removed = True
+                    self._unpin()
+                    return Outcome('empty', None, False, False)
+                gone = True  # a launched handle: never kill by the name again, still end its own child
+            if not gone:
                 try:
-                    signal.pidfd_send_signal(self.pidfd, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    self.fs.kill(self.leaf)
                 except OSError as exc:
-                    errors.setdefault(f'pidfd_send_signal: {exc!r}')
+                    errors.setdefault(f'cgroup.kill: {exc!r}')
+            self._kill_own_child(errors)
             if self.proc is not None:
                 self.proc.poll()
-            populated = self.fs.populated(self.leaf)
+            populated = False if gone else self.fs.populated(self.leaf)
             seen = self.proc is not None and self.proc.returncode is not None
             if populated is False and (seen or self.proc is None):
                 break
@@ -445,6 +478,11 @@ class LeafRun:
             state = 'running'
         else:
             state = 'unknown'  # includes populated 0 with the main exit unseen
+        if gone:  # the name is another leaf's now: nothing of it is read, killed or removed
+            if seen:
+                self.removed = True
+                self._unpin()
+            return Outcome(state, self.proc.returncode, False, seen, tuple(errors))
         if state in ('leaf_empty', 'empty'):
             # rmdir uses the name. A new leaf can take that name after the last
             # identity check in the loop, and only an empty new leaf would be removed.

@@ -37,7 +37,7 @@ import threading
 import time
 from typing import Callable
 
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .stores import open_store
 
 __all__ = ["ConnectionBreaker", "TYPED_LIMITS", "create_breaker_store"]
@@ -69,6 +69,7 @@ def _check_model(value: object) -> str:
 
 def create_breaker_store(path: str) -> None:
     """Installer step: create the breaker store. Refuses if it exists."""
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)
@@ -129,7 +130,12 @@ class ConnectionBreaker:
                     self._db.execute("INSERT INTO runs VALUES (?, ?, ?, ?, ?)", row)
                 self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                # Only while a transaction is open (a connection that cannot say is rolled back as before).
+                if getattr(self._db, "in_transaction", True):
+                    try:
+                        self._db.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass  # the error that ended the binding is the one raised
                 raise
         if bound is not None and tuple(bound) != row:
             raise Refused("run_connection_mismatch" if bound[1] != row[1] else "run_binding_mismatch")

@@ -126,15 +126,22 @@ class CommitFence:
             return self._trip_changes.get(connection, 0) > position
 
     def __enter__(self) -> "CommitFence":
-        if self._holder == threading.get_ident():
+        me = threading.get_ident()
+        if self._holder == me:
             raise RuntimeError("commit fence: this thread already holds a commit section")
         self._lock.acquire()
-        self._holder = threading.get_ident()
+        try:
+            self._holder = me
+        except BaseException:  # an interrupt at the holder write: the lock is not left held
+            self._lock.release()
+            raise
         return self
 
     def __exit__(self, *exc: object) -> None:
-        self._holder = None
-        self._lock.release()
+        try:
+            self._holder = None
+        finally:
+            self._lock.release()  # released whatever interrupts the holder write
 
     def drain(self) -> None:
         # Only the holder ever sets _holder to its own id, so this thread reads its own id here exactly

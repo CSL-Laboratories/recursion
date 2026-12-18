@@ -27,6 +27,7 @@ from .control_adapter import compose_control
 from .gui import LoopbackGUI
 from .launcher import EngineUnitManager
 from recursion_core.hostos import select
+from recursion_core.gui.hooks import bind_page
 
 log = logging.getLogger('recursion_core.daemon')
 
@@ -47,6 +48,8 @@ def state_dir(environ):
 def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep_seconds=5):
     """``plugins`` are plain registries an embedding caller already holds (tests); ``plugin_dirs``
     are installed plugin directories, which only the composed daemon loads, through the loader."""
+    from contextlib import ExitStack
+
     require_posix()  # Windows: typed PlatformUnsupported before any lock, state, socket or GUI
     require_free_threaded()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(process)d] %(levelname)s %(name)s: %(message)s')
@@ -55,9 +58,12 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
     runtime = Path(select().runtime_dir())
     state = state_dir(os.environ)
     stopped = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-    signal.signal(signal.SIGINT, lambda *_: stopped.set())
-    with UserLock(runtime):
+    with ExitStack() as stack:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(number, lambda *_: stopped.set())
+            if previous is not None:
+                stack.callback(signal.signal, number, previous)
+        stack.enter_context(UserLock(runtime))
         # Read at daemon start in this build; a later reload may call settings.load again. Nothing at this
         # head uses the values before the lock, so they are read and recorded only by the daemon that holds
         # it: a start refused with AlreadyRunning leaves no record of a file no running daemon holds.
@@ -67,6 +73,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
         for line in accept_risk.start_lines(loaded, os.environ):  # a locked or ignored policy, the line while on
             (log.warning if line.startswith(settings.WARNED) else log.info)('settings: %s', line)
+        for line in settings.tier_lines(loaded):  # who may change each row, after every `settings: ` line
+            log.info('%s', line)
         injected = client is not None or door is not None
         daemon = Daemon(Registry(state), SystemdUserManager() if injected else EngineUnitManager())
         gui = composed = None
@@ -76,6 +84,8 @@ def main(*, client=None, door=None, plugins=(), plugin_dirs=(), port=8765, sweep
                 # After the startup sweep: recovered runs are re-observed before any surface can ask.
                 composed = compose_control(daemon, state, plugin_dirs=tuple(plugin_dirs))
                 client, door = composed.client, composed.door
+                # The workspace's page methods (seam S11, gui.hooks): attached once, before the page is served.
+                bind_page(client, composed.control, composed.hooks)
                 plugins = (*plugins, *composed.plugins.registries)
                 composed.control.reconcile()
                 log.info('control API on %s', composed.server.path)

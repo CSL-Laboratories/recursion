@@ -239,5 +239,6 @@ class CallsInsideAStartTests(_Base):
         self.assertEqual(queue._workers, [])
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

@@ -82,7 +82,7 @@ RECORD_KEYS = {"comment": {"op", "body"}, "reply": {"op", "comment_id", "body"},
 # protected pre-emptively although none exist here (.git-credentials is covered by .git*).
 # Exact paths from the repository root.
 PROTECTED_FILES = frozenset({"tools/ci_gate.py", "tools/test_ci_gate.py", "tools/test_claude_pr_fixer.py",
-                             "control_plane.md", "anchor.md", "state/decisions.md"})
+                             "control_plane.md", "anchor.md", "state/decisions.md", "docs/agent-governance.md"})
 # Loop test suites under tools/: Claude, Codex, fixer, stuck-thread (prefix match).
 PROTECTED_TEST_PREFIXES = ("tools/test_claude_", "tools/test_codex_", "tools/test_fixer_", "tools/test_stuck_")
 # Basenames anywhere in the tree.

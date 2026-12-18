@@ -49,8 +49,10 @@ import threading
 import time
 import tomllib
 
+from recursion_core.setup import _observe_paths as _paths
 from recursion_core.setup import value_rule
 from recursion_core.setup.deny import denied_paths, is_denied
+from recursion_core.setup.deny import scope as deny_scope
 from recursion_core.setup.open_guard import GateRefused, inside_root, read_regular_file
 
 _MAX_BYTES = 1024 * 1024
@@ -135,7 +137,7 @@ def _require(home, project, state_home) -> None:
             "state_home_unknown",
             "XDG_STATE_HOME is not an absolute path, so no record was written",
         )
-    if any(part in {".", ".."} for part in state_home.split(os.sep)):
+    if _paths.has_dot_part(state_home, os):
         raise ObserveRefused(
             "state_home_unknown",
             "XDG_STATE_HOME holds a '.' or '..' part, so no record was written",
@@ -195,6 +197,14 @@ def _exit_code(runner, argv: list):
 
 
 def _inspect(path: str, kind: str, root: str, home: str, denied_ids: set) -> dict:
+    # One deny scope per file: the denied entries are read once for this file's checks (here and in
+    # read_regular_file) and never across files, so a login runner, which runs between one source's files and
+    # the next source's and may create or retarget a sign-in store, is never behind a kept answer.
+    with deny_scope():
+        return _inspect_file(path, kind, root, home, denied_ids)
+
+
+def _inspect_file(path: str, kind: str, root: str, home: str, denied_ids: set) -> dict:
     row = {
         "exists": False,
         "owner_only": None,
@@ -272,11 +282,7 @@ def _inspect(path: str, kind: str, root: str, home: str, denied_ids: set) -> dic
 
 
 def _text_under(path: str, root: str) -> bool:
-    if type(path) is not str or type(root) is not str or not root:
-        return False
-    path = os.path.normpath(path)
-    root = os.path.normpath(root)
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+    return _paths.text_under(path, root, os)
 
 
 def _path_blocked(path: str, root: str, home: str) -> bool:
@@ -652,7 +658,7 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
     parent = os.path.dirname(path)
     parent_at_or_above_base = (
         base is not None
-        and (os.path.normpath(parent) == os.path.normpath(base) or not _text_under(parent, base))
+        and (_paths.same_norm_path(parent, base, os) or not _text_under(parent, base))
     )
     parent_ok = os.path.isdir(parent) if parent_at_or_above_base else _real_dir(parent)
     if parent and parent != path and not parent_ok:
@@ -673,36 +679,15 @@ def _ensure_dir(path: str, *, home: str, tighten: bool, base: str | None = None)
     os.chmod(path, 0o700)
 
 
-def _refuse_unless_dir(path: str, info: os.stat_result, *, cause: BaseException | None = None) -> None:
-    if stat.S_ISLNK(info.st_mode):
-        raise OSError(errno.ELOOP, "link", path) from cause
-    if not stat.S_ISDIR(info.st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, "not a directory", path) from cause
+_refuse_unless_dir = _paths.refuse_unless_dir
 
 
 def _real_dir(path: str) -> bool:
-    return os.path.isdir(path) and not os.path.islink(path)
+    return _paths.real_dir(path, os)
 
 
 def _refuse_linked_component(path: str, *, base: str | None = None) -> None:
-    """Refuse when any existing component of ``path`` below ``base`` is a symlink."""
-
-    norm_path = os.path.abspath(path)
-    if base is not None and _text_under(norm_path, os.path.abspath(base)):
-        norm_base = os.path.abspath(base)
-        current = os.path.realpath(norm_base)
-        rel = os.path.relpath(norm_path, norm_base)
-        parts = [] if rel == "." else [part for part in rel.split(os.sep) if part]
-    else:
-        drive, rest = os.path.splitdrive(norm_path)
-        current = drive + os.sep
-        parts = [part for part in rest.split(os.sep) if part]
-    for part in parts:
-        current = os.path.join(current, part)
-        if os.path.islink(current):
-            raise OSError(errno.ELOOP, "link", current)
-        if not os.path.lexists(current):
-            return
+    _paths.refuse_linked_component(path, base=base, os_mod=os)
 
 
 def _is_link(target: str, *, dir_fd: int | None) -> bool:

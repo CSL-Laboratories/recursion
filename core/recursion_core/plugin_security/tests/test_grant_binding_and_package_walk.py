@@ -226,5 +226,6 @@ class PackageWalkFollowsNoLinkTests(unittest.TestCase):
         self.assertEqual(loader.load(raw, dev.sign(raw), PLUGIN_SOURCE, package_dir=self.real).trust, "signed")
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

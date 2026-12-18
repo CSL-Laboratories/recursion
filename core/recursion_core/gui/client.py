@@ -12,6 +12,10 @@ Routes the transport answers. In the running daemon the transport is in process
 * ``POST /v1/operator`` with an ``o7.operator.v0`` command -> an O7 response from the loaded
   operator plugin, or a non-200 ``{"error": "unavailable: <reason>"}`` when there is no source
 * ``POST /v1/runs/stop`` with ``{"run_id": ...}`` -> the Stop result as recorded
+* ``POST /v1/control`` with ``{"method": ..., "params": {...}}`` -> the method's own answer, for the
+  page methods only (seam S11, ``control.hooks`` ``page_methods``); any other method, or a daemon
+  whose transport has no such path, answers 404. ``gui.hooks.bind_page`` attaches it once, at
+  composition, before anything is served.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ import re
 import secrets
 from typing import Callable
 
-__all__ = ["ACTIONS", "COMMANDS", "READS", "ControlClient", "ControlError", "o7_command"]
+__all__ = ["ACTIONS", "COMMANDS", "PAGE_CONTROL", "READS", "ControlClient", "ControlError", "o7_command"]
 
 READS = tuple("operator." + name for name in (
     "evidence.inspect", "strategies.inspect", "positions.inspect", "decisions.inspect",
@@ -31,6 +35,8 @@ ACTIONS = ("operator.interventions.request_stop", "operator.interventions.reques
            "operator.interventions.request_revocation")
 COMMANDS = READS + ACTIONS
 _RUN_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_METHOD = re.compile(r"[a-z][a-z0-9_]{0,31}(?:\.[a-z][a-z0-9_]{0,31}){1,3}")
+PAGE_CONTROL = "/v1/control"
 
 Transport = Callable[[str, str, "bytes | None"], "tuple[int, bytes]"]
 
@@ -62,6 +68,20 @@ def o7_command(command: str, surface: str, confirmed: bool, request_id: str | No
 class ControlClient:
     def __init__(self, transport: Transport) -> None:
         self._transport = transport
+        self._attached = False
+
+    def attach(self, wrap: Callable[[Transport], Transport]) -> None:
+        """Compose the transport once, at composition and before serving: ``wrap(transport)``.
+
+        The composition root calls this (``gui.hooks.bind_page``) to add the page-method path. A
+        second call is refused, so nothing re-wraps the transport while requests are served.
+        """
+        if self._attached:
+            raise ControlError("transport_already_attached")
+        wrapped = wrap(self._transport)
+        if not callable(wrapped):
+            raise ControlError("transport_invalid")
+        self._transport, self._attached = wrapped, True
 
     def _call(self, method: str, path: str, payload: object = None) -> object:
         body = None if payload is None else json.dumps(payload, sort_keys=True).encode()
@@ -99,6 +119,17 @@ class ControlClient:
         if type(run_id) is not str or not _RUN_ID.fullmatch(run_id):
             raise ControlError("run_id_invalid")
         data = self._call("POST", "/v1/runs/stop", {"run_id": run_id})
+        if type(data) is not dict:
+            raise ControlError("control_api_response_invalid")
+        return data
+
+    def control(self, method: str, params: dict | None = None) -> dict:
+        """One page method (seam S11) through ``POST /v1/control``; its answer comes back unchanged."""
+        if type(method) is not str or not _METHOD.fullmatch(method):
+            raise ControlError("method_invalid")
+        if params is not None and type(params) is not dict:
+            raise ControlError("params_invalid")
+        data = self._call("POST", PAGE_CONTROL, {"method": method, "params": dict(params or {})})
         if type(data) is not dict:
             raise ControlError("control_api_response_invalid")
         return data

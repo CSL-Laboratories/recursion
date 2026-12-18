@@ -53,7 +53,6 @@ import errno
 import hmac
 import json
 import logging
-import math
 import os
 from pathlib import Path
 import re
@@ -65,6 +64,7 @@ import time
 import uuid
 
 from recursion_core.control.api import ControlAPI
+from recursion_core.control import hooks as control_hooks
 from recursion_core.control.client import socket_directory
 from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core import settings as settings_file
@@ -78,9 +78,14 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
+from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
+from ._frame_scalar import _SURROGATE
+from ._frame_scalar import _frame_scalar as _frame_scalar_impl
+from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
+                             _unit_bytes, observe_run_record)
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
-from .launcher import (EngineUnitManager, ProductionLauncher, RunContext, UnitKillTree, bound_run,
-                       private_dir, require_launcher_platform)
+from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
+                       bound_run, private_dir, require_launcher_platform)
 from .plugins import LEDGER_FILE, REVOCATION_FILE, PluginHost
 
 log = logging.getLogger(__name__)
@@ -122,6 +127,9 @@ RELAYED_FOR = 'relayed_for'
 _RELAYED_FOR_SHAPE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}')
 # What a request is counted under when it carries relayed_for but not a key id: a paired key, never this machine.
 RELAYED_FOR_UNREADABLE = UNNAMED_PEER
+# handle()'s principal for a request a relay forwards for a paired key (relayed_for present): it reaches no method
+# of the method table until the REMOTE lane gives each key a principal and a scope of its own (O34).
+RELAYED_PEER = object()
 # The most bytes a run.list answer may take: the socket's frame, less room for the reply envelope
 # ({"ok":true,"result":...} and next_after). The request's own "id" is counted per call (ADV1-5).
 LIST_ENVELOPE_BYTES = 4096
@@ -150,99 +158,7 @@ def _wire_size(value):
 
 
 def _frame_scalar(value):
-    """A value ``framing.encode_frame`` can send. ``value`` itself is not changed.
-
-    A lone surrogate code point becomes one U+FFFD. A non-finite float becomes None.
-    A list, a tuple or an object is walked. When nothing needs that, ``value`` is returned
-    as it stands, so a clean result stays the same object.
-
-    Two object keys can frame to one text (two keys that differ only in lone surrogates, or
-    a lone surrogate and a key that already holds U+FFFD). Every member stays on the answer: a key
-    that was not rewritten keeps its name, and a rewritten key that meets a name already
-    taken gets a counted mark, ``~2``, then ``~3``, until the name is free.
-
-    The walk is an explicit stack. A call per nesting level raised ``RecursionError``
-    out of ``run.list`` on a result the frame encoder can send.
-    """
-    def frame_text(text):
-        if any('\ud800' <= char <= '\udfff' for char in text):
-            return ''.join('\ufffd' if '\ud800' <= char <= '\udfff' else char for char in text)
-        return text
-
-    if isinstance(value, str):
-        return frame_text(value)
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if not isinstance(value, (dict, list, tuple)):
-        return value
-
-    # ``pending`` stops a cyclic object from walking forever. A repeated object is left as it is.
-    framed = {}
-    pending = set()
-    stack = [('visit', value)]
-    while stack:
-        kind, node = stack.pop()
-        if kind == 'visit':
-            if id(node) in framed:
-                continue
-            if isinstance(node, str):
-                framed[id(node)] = frame_text(node)
-            elif isinstance(node, float):
-                framed[id(node)] = node if math.isfinite(node) else None
-            elif isinstance(node, dict):
-                if id(node) in pending:
-                    framed[id(node)] = node
-                    continue
-                pending.add(id(node))
-                stack.append(('dict', node))
-                for key, item in node.items():
-                    stack.append(('visit', item))
-                    if isinstance(key, str):
-                        stack.append(('visit', key))
-            elif isinstance(node, (list, tuple)):
-                if id(node) in pending:
-                    framed[id(node)] = node
-                    continue
-                pending.add(id(node))
-                stack.append(('seq', node))
-                for item in node:
-                    stack.append(('visit', item))
-            else:
-                framed[id(node)] = node
-        elif kind == 'dict':
-            pending.discard(id(node))
-            changed = False
-            for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
-                new_item = framed[id(item)]
-                if new_key is not key or new_item is not item:
-                    changed = True
-                    break
-            if not changed:
-                framed[id(node)] = node
-                continue
-            out = {}
-            kept = {key for key in node if isinstance(key, str) and framed[id(key)] is key}
-            for key, item in node.items():
-                new_key = framed[id(key)] if isinstance(key, str) else key
-                if new_key is not key:
-                    base, count = new_key, 1
-                    while new_key in out or new_key in kept:
-                        count += 1
-                        new_key = f'{base}~{count}'
-                out[new_key] = framed[id(item)]
-            framed[id(node)] = out
-        else:
-            pending.discard(id(node))
-            changed = False
-            built = []
-            for item in node:
-                new_item = framed[id(item)]
-                if new_item is not item:
-                    changed = True
-                built.append(new_item)
-            framed[id(node)] = node if not changed else type(node)(built)
-    return framed[id(value)]
+    return _frame_scalar_impl(value, surrogate=_SURROGATE)
 
 
 def _fit_chars(short, key, *, force=False):
@@ -475,13 +391,14 @@ def _json_object(pairs):
     return obj
 
 
-def load_routes(path):
+def load_routes(path, *, wired_engines=None):
     """Read the operator's route file: ``{"routes": {"<engine>": {...}}}``, or {} when there is none.
 
     Each entry is the route part of a ``recursion.route/v0`` request (model, connection, and the
     engine's own fields) plus ``deadline_s`` and an optional absolute ``binary``. Nothing is
     defaulted: an engine with no entry cannot be started. A repeated key in any object is refused.
-    The file must be a regular file of ours that no one else can write.
+    The file must be a regular file of ours that no one else can write. ``wired_engines`` defaults
+    to ``WIRED_ENGINES``; ``compose_control`` passes ``hooks.engines.names()``.
     """
     require_launcher_platform()  # the owner check below needs a uid
     path = Path(path)
@@ -495,29 +412,7 @@ def load_routes(path):
         data = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_json_object)
     except (OSError, ValueError, RecursionError) as exc:
         raise RoutesUnreadable(f'routes file unreadable: {type(exc).__name__}') from None
-    routes = data.get('routes') if isinstance(data, dict) else None
-    if not isinstance(routes, dict):
-        raise RoutesUnreadable('routes file has no "routes" object')
-    out = {}
-    for engine, entry in routes.items():
-        if engine not in WIRED_ENGINES or not isinstance(entry, dict):
-            raise RoutesUnreadable(f'route {engine!r}: only claude_code and codex are wired')
-        deadline = entry.get('deadline_s')
-        if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or deadline <= 0:
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        try:
-            seconds = float(deadline)
-        except OverflowError:
-            raise RoutesUnreadable(f'route {engine}: deadline_s') from None
-        if not math.isfinite(seconds):  # json.loads reads NaN and Infinity; neither is a deadline
-            raise RoutesUnreadable(f'route {engine}: deadline_s')
-        binary = entry.get('binary')
-        if binary is not None and not (isinstance(binary, str) and os.path.isabs(binary)):
-            raise RoutesUnreadable(f'route {engine}: binary must be an absolute path')
-        route = {k: v for k, v in entry.items() if k not in ('deadline_s', 'binary')}
-        route['engine'] = engine
-        out[engine] = {'route': route, 'deadline_s': seconds, 'binary': binary}
-    return out
+    return parse_routes_data(data, wired_engines=wired_engines, default_wired=WIRED_ENGINES, error_cls=RoutesUnreadable)
 
 
 def route_connection(entry):
@@ -697,11 +592,19 @@ class RouteStarter:
             raise
         if ctx.wait_started(self._start_timeout_s):
             return {'cgroup': ctx.cgroup}
-        result = ctx.result
+        with ctx.changed:
+            cgroup, result = ctx.cgroup, ctx.result
+        if cgroup is not None:
+            return {'cgroup': cgroup}
         if result is None:
             if not ctx.abandon():
-                return {'cgroup': ctx.cgroup}  # published as the wait ran out: the run started
-            raise self._refuse(run_id, 'launch_timeout', '')
+                with ctx.changed:
+                    cgroup = ctx.cgroup
+                return {'cgroup': cgroup}  # published as the wait ran out: the run started
+            with ctx.changed:
+                result = ctx.result
+            if result is None:
+                raise self._refuse(run_id, 'launch_timeout', '')
         raise self._refuse(run_id, str(result.get('code') or 'engine_exited'), str(result.get('detail') or ''))
 
     def _refuse(self, run_id, code, detail):
@@ -852,7 +755,7 @@ class DaemonControl:
     """``call(method, params) -> dict`` for the socket, the CLI and the GUI."""
 
     def __init__(self, api, registry, daemon, starter, state_dir, *, routes=None, plugins=None, breaker=None,
-                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES):
+                 breaker_store='not composed', list_reply_bytes=LIST_REPLY_BYTES, hooks=None, wired_engines=None):
         self.api, self.registry, self.daemon, self.starter = api, registry, daemon, starter
         self._list_reply_bytes = list_reply_bytes
         self._state = Path(state_dir)
@@ -861,12 +764,19 @@ class DaemonControl:
         self._stop_retry = {}  # run_id -> (not before, wait) for a Stop reconcile() could not get sent
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
+        self._run_observers = RunObserverRegistry()
+        self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
+        self._wired_engines = wired_engines_for(wired_engines, self._routes, default_wired=WIRED_ENGINES)
+
+    def add_run_observer(self, observer): self._run_observers.add(observer)
+    def remove_run_observer(self, observer): self._run_observers.remove(observer)
+    def observe_run(self, record, *, full=True): return observe_run_record(self, record, full=full)
 
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
         return self._answer(method, params, 0)
 
-    def _answer(self, method, params, reserved_bytes):
+    def _answer(self, method, params, reserved_bytes, principal=None):
         if method == 'run.list':
             return self._list(params, reserved_bytes)
         if method == 'route.list':
@@ -880,6 +790,10 @@ class DaemonControl:
                 return {'code': 'unavailable', 'detail': 'no plugin host is composed'}
             body = params if isinstance(params, dict) else {}
             return self.plugins.status(body.get('plugin_id'))
+        if self._hooks is not None and (method == 'methods.list' or method in self._hooks.methods.registered()):
+            if principal is RELAYED_PEER:
+                return {'code': 'scope_refused', 'detail': 'relayed'}
+            return self._table(method, params, control_hooks.OWNER if principal is None else principal)
         if method != 'run.start':
             answer = self.api.call(method, dict(params or {}))
         else:
@@ -902,6 +816,8 @@ class DaemonControl:
             for run in answer['runs']:
                 if isinstance(run, dict):
                     self._observe(run, full=False)
+        if method in ('run.start', 'run.status', 'run.stop'):
+            self._run_observers.notify(method, params, answer)
         return answer
 
     def _list(self, params, reserved_bytes):
@@ -926,17 +842,61 @@ class DaemonControl:
             used += _wire_size(run) + (1 if i else 0)
             if used > budget and i:
                 kept = runs[:i]
-                return {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
+                paged = {**answer, 'runs': kept, 'next_after': kept[-1]['run_id']}
+                self._run_observers.notify('run.list', params, paged)
+                return paged
+        self._run_observers.notify('run.list', params, answer)
         return answer
 
-    def route_records(self):
+    def _is_table_method(self, method):
+        return self._hooks is not None and (method == 'methods.list' or method in self._hooks.methods.registered())
+
+    def _dispatch_table(self, method, params, principal):
+        return self._hooks.methods.dispatch(
+            method, {} if params is None else params, principal,
+            lambda inner, inner_params=None: self._nested(inner, inner_params, principal),
+        )
+
+    def _table(self, method, params, principal):
+        """A method of the method table (seam S1): admitted once, authorized before any receipt is read, the
+        admission held through the handler's commit and its after-commit callbacks, released in finally
+        (control/hooks.py:154-158)."""
+        hooks = self._hooks
+        if not hooks.gate.enter():
+            return {'code': 'unavailable', 'detail': 'daemon_closing'}
+        try:
+            refusal = hooks.authorize(principal, method, params)
+            if refusal is not None:
+                return dict(refusal)
+            return self._dispatch_table(method, params, principal)
+        finally:
+            hooks.gate.leave()
+
+    def _nested(self, method, params, principal):
+        """A table method's ctx.call: already admitted by the outer call, so it takes no admission; the same
+        principal is authorized again before the method is answered."""
+        refusal = self._hooks.authorize(principal, method, params)
+        if refusal is not None:
+            return dict(refusal)
+        if self._is_table_method(method):
+            if principal is RELAYED_PEER:
+                return {'code': 'scope_refused', 'detail': 'relayed'}
+            return self._dispatch_table(method, params, principal)
+        return self._answer(method, params, 0, principal)
+
+    def route_records(self, *, wired_engines=None):
         """The route inventory: what this daemon can launch, what it serves, and its plugins.
 
         Read from the routes the daemon loaded and the plugin host, at the time of the call.
         No bar is claimed: the daemon records no bar evidence, so every row is beta (O50).
         """
+        if wired_engines is not None:
+            engines = tuple(wired_engines)
+        else:
+            engines = tuple(engine for engine in self._wired_engines
+                            if engine in WIRED_ENGINES or engine in self._routes)
         records = []
-        for engine in WIRED_ENGINES:
+        for engine in engines:
             entry = self._routes.get(engine)
             record = {'id': f'engine:{engine}', 'class': 'engine', 'engine': engine, 'sign_in': '',
                       'configured': False, 'maturity': 'beta', 'beta': True, 'bars': {}}
@@ -1149,7 +1109,8 @@ class DaemonControl:
             return {'ok': False, 'error': {'code': 'scope_refused', 'detail': 'peer is inside a run unit'}}
         # The transport echoes the request's "id" in the reply frame; a run.list page leaves room for it.
         reserved = _wire_size(message['id']) + len(',"id":') if 'id' in message else 0
-        return {'ok': True, 'result': self._answer(method, params, reserved)}
+        principal = RELAYED_PEER if relayed_for(message) is not None else control_hooks.OWNER
+        return {'ok': True, 'result': self._answer(method, params, reserved, principal)}
 
     # -- GUI -----------------------------------------------------------------------------------
     def gui_transport(self, method, path, body):
@@ -1332,42 +1293,6 @@ class DeviceDoor:
             pass
 
 
-# The installer's unit is a short regular file. A larger file at that name is not treated as one.
-_UNIT_MARKER_MAX = 16384
-
-
-def _candidate_homes(environ):
-    """Deduplicated absolute home paths: the password-database account home (systemd %h) and HOME."""
-
-    env = os.environ if environ is None else environ
-    raw = []
-    if hasattr(os, 'geteuid'):
-        try:
-            import pwd
-            pw_dir = pwd.getpwuid(os.geteuid()).pw_dir
-            if pw_dir:
-                raw.append(pw_dir)
-        except (ImportError, KeyError, OSError):
-            pass
-    env_home = env.get('HOME')
-    if env_home:
-        raw.append(env_home)
-    elif not raw:
-        raw.append(str(Path.home()))
-    candidates = []
-    seen = set()
-    for entry in raw:
-        path = Path(entry)
-        if not path.is_absolute():
-            continue
-        real = os.path.realpath(str(path))
-        if real in seen:
-            continue
-        seen.add(real)
-        candidates.append(path)
-    return candidates
-
-
 def _installed_profile_store_refusal(state_dir, environ=None):
     """One line when an installed profile is missing the breaker store, the revocation store or the authority ledger.
 
@@ -1420,50 +1345,37 @@ def _installed_profile_store_refusal(state_dir, environ=None):
             f"An installed profile does not create them. {' and '.join(tails)}.")
 
 
-def _unit_bytes(path):
-    """The bytes of a regular file of at most ``_UNIT_MARKER_MAX`` bytes, opened with ``O_NOFOLLOW``; None
-    for anything else (a symlink, a larger file, an error)."""
-    nofollow = getattr(os, 'O_NOFOLLOW', None)
-    if nofollow is None:
-        return None
-    try:
-        fd = os.open(path, os.O_RDONLY | nofollow | os.O_NONBLOCK)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _UNIT_MARKER_MAX or info.st_size < 0:
-            return None
-        data = os.read(fd, _UNIT_MARKER_MAX + 1)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    return data if len(data) <= _UNIT_MARKER_MAX else None
-
-
 class Composition:
     """What ``compose_control`` built, and how to stop it. Closing never stops a run."""
 
-    def __init__(self, control, server, door, plugins=None, breaker=None):
+    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None):
         self.control, self.server, self.door = control, server, door
         self.plugins, self.breaker = plugins, breaker
+        self.hooks, self.context = hooks, context
         self.client = ControlClient(control.gui_transport)
 
     def close(self):
         try:
-            self.server.close()
+            if self.hooks is not None:
+                self.hooks.begin_close()  # no new table call is admitted, and every waiter is told
         finally:
             try:
-                self.door.close()
+                self.server.close()
             finally:
-                for item in (self.plugins, self.breaker):
-                    if item is not None:
-                        item.close()
+                try:
+                    if self.hooks is not None:
+                        self.hooks.finish_close(self.context)  # admitted calls leave, services stop, the store closes
+                finally:
+                    try:
+                        self.door.close()
+                    finally:
+                        for item in (self.plugins, self.breaker):
+                            if item is not None:
+                                item.close()
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
-                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None):
+                    confirm_timeout_s=5.0, plugin_dirs=(), plugin_options=None, loaded_settings=None, hooks=None):
     """Build the control API over ``daemon`` and serve it on the owner-only socket.
 
     ``daemon.manager`` must be an ``EngineUnitManager``. ``routes`` overrides the operator's
@@ -1482,6 +1394,10 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     arguments for tests (a simulated GIL probe on a GIL build, a missing verification backend).
     ``loaded_settings`` are the person's settings (``settings.load``); without them they are read from
     ``environ``, and the Stop connections the socket keeps are logged with the rows that set them.
+    ``hooks`` are the composition's ``control.hooks`` (tests); without them ``control.hooks.compose()`` loads every
+    installed registrant once, before any store is opened. The event store (``events.sqlite3`` in ``state_dir``)
+    is opened and the services are started before the socket serves; a store that cannot be opened is logged and
+    its methods answer ``store_absent``, while reads and Stop still work.
     """
     require_launcher_platform()  # Windows: typed PlatformUnsupported; no socket, token file or state is made
     environ = dict(os.environ if environ is None else environ)
@@ -1489,17 +1405,6 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     if not isinstance(manager, EngineUnitManager):
         raise TypeError('compose_control needs an EngineUnitManager')
     state_dir = Path(state_dir)
-    if routes is None:
-        config = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion' / ROUTES_FILE
-        try:
-            routes = load_routes(config)
-        except RoutesUnreadable as exc:
-            log.error('no route can start: %s', exc)
-            routes = {}
-    for engine, entry in sorted(routes.items()):
-        unsupported = route_unsupported(entry)
-        if unsupported is not None:
-            log.error('route %s cannot start (%s): %s', engine, route_contract.LAUNCH_REFUSED, unsupported)
     config_dir = Path(environ.get('XDG_CONFIG_HOME') or str(Path.home() / '.config')) / 'recursion'
     registry = DurableRunRegistry(daemon.registry, processes=pid_alive(manager))
     # Before any store is opened. SystemExit is not an Exception, so the open below does not catch it,
@@ -1507,6 +1412,20 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     refusal = _installed_profile_store_refusal(state_dir, environ)
     if refusal:
         raise SystemExit(refusal)
+    # Every installed lane's registrant registers once and the tables freeze, before any store is opened. A registrant
+    # that fails stops the start (HookError); nothing has been opened yet.
+    hooks = control_hooks.compose() if hooks is None else hooks
+    if routes is None:
+        config = config_dir / ROUTES_FILE
+        try:
+            routes = load_routes(config, wired_engines=hooks.engines.names())
+        except RoutesUnreadable as exc:
+            log.error('no route can start: %s', exc)
+            routes = {}
+    for engine, entry in sorted(routes.items()):
+        unsupported = route_unsupported(entry)
+        if unsupported is not None:
+            log.error('route %s cannot start (%s): %s', engine, route_contract.LAUNCH_REFUSED, unsupported)
     stored = breaker = breaker_unavailable = None
     route_breaker = ConnectionBreaker(clock)
     try:
@@ -1522,19 +1441,16 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
             log.warning('the breaker store was missing and was created empty while run records exist: '
                         'earlier trips, run bindings and faults are not known to this daemon')
     plugins = PluginHost(config_dir, state_dir, stored, plugin_dirs=plugin_dirs, **(plugin_options or {}))
-    adapters = {}
-    for engine, cls in (('claude_code', ClaudeCodeAdapter), ('codex', CodexAdapter)):
-        entry = routes.get(engine)
-        launcher = ProductionLauncher(engine, daemon, manager, state_dir)
-        options = {'binary': entry['binary']} if entry and entry.get('binary') else {}
-        adapters[engine] = cls(launcher, clock, no_custody, environ, **options)
+    launcher_factory = make_fleet_launcher(daemon, manager, state_dir, ProductionLauncher, GuardedProductionLauncher)
+    adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
                            breaker_unavailable=breaker_unavailable)
     api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)
     control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
                             breaker=breaker, breaker_store='durable' if breaker is not None
-                            else f'unavailable: {breaker_unavailable}')
+                            else f'unavailable: {breaker_unavailable}', hooks=hooks,
+                            wired_engines=hooks.engines.names())
     directory = socket_directory(environ)
     door = DeviceDoor(directory, publish=False)
     if loaded_settings is None:
@@ -1542,12 +1458,32 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     server = control_server(directory, with_ping_health(control.handle), loaded_settings)
     log.info('connections kept for Stop: %s', ', '.join(f'{name} = {loaded_settings[name]}'
                                                          for name in (*STOP_RESERVE_ROWS, STOP_SILENT_ROW)))
-    def release():
-        door.close()  # removes only a token file this door wrote
-        for item in (plugins, breaker):
-            if item is not None:
-                item.close()
+    context = control_hooks.ServiceContext(daemon=daemon, registry=daemon.registry, control_registry=registry,
+                                           control=control, store=None, state_dir=state_dir, clock=clock,
+                                           closing=hooks.closing)
 
+    def release():
+        try:
+            hooks.begin_close()
+            hooks.finish_close(context)  # drains admitted calls, stops the services in reverse, closes the event store
+        finally:
+            door.close()  # removes only a token file this door wrote
+            for item in (plugins, breaker):
+                if item is not None:
+                    item.close()
+
+    try:
+        try:
+            context.store = hooks.open_store(state_dir)
+        except control_hooks.HookError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - as the breaker store: the daemon starts, store methods refuse
+            log.error('event store cannot be opened (%s): approval methods answer store_absent; reads and Stop '
+                      'still work', type(exc).__name__)
+        hooks.start_services(context)
+    except BaseException:
+        release()
+        raise
     try:
         server.start()
     except BaseException:
@@ -1559,4 +1495,4 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
         server.close()
         release()
         raise
-    return Composition(control, server, door, plugins, breaker)
+    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context)

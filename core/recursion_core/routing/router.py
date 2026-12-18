@@ -65,7 +65,7 @@ def snapshot(detection: object) -> tuple[dict | None, str | None]:
     if not isinstance(engines, Mapping):
         return None, "detection_malformed"
     out: dict[str, dict] = {}
-    for eng, entry in engines.items():
+    for eng, entry in dict(engines).items():
         if not _entry_ok(eng, entry):
             return None, "detection_malformed"
         out[eng] = {"routable": entry["routable"], "reason": entry.get("reason")}
@@ -81,7 +81,7 @@ def _state(config: Config, entries: dict | None, err: str | None, engine: str) -
         return "not_detected"
     if not entry["routable"]:
         return entry["reason"]
-    if engine not in config.routes:
+    if config.routes.get(engine) is None:
         return "route_not_configured"
     return None
 
@@ -93,6 +93,8 @@ def _task(task: object) -> tuple[str | None, frozenset, dict | None]:
     if kind is not None and not (isinstance(kind, str) and kind):
         raise _Refuse("bad_task", "task_kind")
     tags = task.get("tags")
+    if isinstance(tags, list):
+        tags = tags.copy()
     if tags is not None and not (isinstance(tags, list) and all(isinstance(t, str) and t for t in tags)):
         raise _Refuse("bad_task", "tags")
     hand = task.get("hand_pick")

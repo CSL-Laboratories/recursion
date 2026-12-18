@@ -151,7 +151,9 @@ def _tell(fn, *args) -> bool:
     was given) and never reaches the code that committed. True when it took the call."""
     try:
         fn(*args)
-    except Exception as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as exc:  # noqa: BLE001 - a subscriber cannot undo or fail a committed change
         log.error("an approval subscriber failed: %s", type(exc).__name__)
         return False
     return True
@@ -190,6 +192,7 @@ class ApprovalQueue:
         self._store = None
         self._lock = threading.Lock()  # guards the fields below; never held across a store transaction
         self._done: dict = {}          # approval id -> Event set once its request is resolved
+        self._done_waiters: dict[int, int] = {}  # id(Event) -> active wait() registrations
         self._requested: list = []     # subscribers told after a request commits
         self._answered: list = []      # subscribers told after a request is resolved
         self._wake = threading.Event()
@@ -454,14 +457,10 @@ class ApprovalQueue:
                 raise ApprovalRefused("binding_mismatch")
         elif engine_request_id is not None:
             raise ApprovalRefused("binding_mismatch")  # a plugin's effect has no engine request to bind
-        with self._lock:
-            self._done.setdefault(approval_id, threading.Event())
         try:
             with self._store.transaction() as tx:
                 rows.insert(tx, record, binding)
         except BaseException as exc:
-            with self._lock:
-                self._done.pop(approval_id, None)
             if isinstance(exc, Exception) and not isinstance(exc, (ApprovalRefused, *_OUTCOME_UNKNOWN)):
                 raise ApprovalRefused("store_unavailable") from exc  # nothing was written
             raise  # an interruption, a refusal, or a COMMIT whose outcome is unknown, as it is
@@ -516,28 +515,37 @@ class ApprovalQueue:
             raise ApprovalRefused("timeout")  # compared, never converted: a huge int is refused, not overflowed
         with self._lock:
             done = self._done.setdefault(approval_id, threading.Event())
-        with self._store.transaction() as tx:
-            held = rows.load(tx, approval_id)
-        if held is None:
-            with self._lock:
-                if self._done.get(approval_id) is done and not done.is_set():
-                    self._done.pop(approval_id, None)
-            return None
-        if held["state"] != "pending":
-            # Already resolved: this registration will never be resolved again, so it goes now; a waiter
-            # sharing it is woken and reads the same resolved record.
-            with self._lock:
-                if self._done.get(approval_id) is done:
-                    del self._done[approval_id]
-            done.set()
-            return held
-        if not done.wait(timeout):
-            return None
+            token = id(done)
+            self._done_waiters[token] = self._done_waiters.get(token, 0) + 1
         try:
             with self._store.transaction() as tx:
-                return rows.load(tx, approval_id)
-        except ApprovalRefused:
-            return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
+                held = rows.load(tx, approval_id)
+            if held is None:
+                return None
+            if held["state"] != "pending":
+                # Already settled: this registration will never be signaled again, so it goes now; a waiter
+                # sharing it is woken and reads the same settled record.
+                with self._lock:
+                    if self._done.get(approval_id) is done:
+                        del self._done[approval_id]
+                done.set()
+                return held
+            if not done.wait(timeout):
+                return None
+            try:
+                with self._store.transaction() as tx:
+                    return rows.load(tx, approval_id)
+            except ApprovalRefused:
+                return None  # a row that cannot be read (set aside) is not an approval any more: nothing to wait for
+        finally:
+            with self._lock:
+                remaining = self._done_waiters.get(token, 0) - 1
+                if remaining > 0:
+                    self._done_waiters[token] = remaining
+                else:
+                    self._done_waiters.pop(token, None)
+                    if self._done.get(approval_id) is done and not done.is_set():
+                        self._done.pop(approval_id, None)
 
     def _resolved(self, record: dict, binding) -> None:
         """After the commit that resolved a request: wake its waiters (and those another queue on the same store
@@ -591,7 +599,7 @@ class ApprovalQueue:
                     log.error("approval %s could not be set aside (%s)", approval_id, type(exc).__name__)
                     failure = failure or exc
                     continue
-                self._wake_waiters([approval_id])  # set aside, it is never resolved: its waiters are told now
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             except Exception as exc:  # noqa: BLE001 - one row's failure holds back no other deadline
                 log.error("approval %s could not be expired (%s)", approval_id, type(exc).__name__)
@@ -621,7 +629,7 @@ class ApprovalQueue:
                 wait = None if deadline is None else max(0.0, deadline / 1000 - self._clock())
                 if failed:
                     wait = 0.0  # after a failure, sweep at once: only a sweep that succeeds restores ready
-                self._wake.wait(wait)
+                self._wake.wait(None if wait is None else min(wait, threading.TIMEOUT_MAX))
                 self._wake.clear()
                 if self._closing.is_set() or self._generation is not generation:
                     self._wake.set()  # passed on: the clear above may have taken another worker's wake
@@ -694,6 +702,7 @@ class ApprovalQueue:
                 log.error("approval %s cannot be read at start (%s); set aside", approval_id, refused.code)
                 with self._store.transaction() as tx:
                     rows.set_aside(tx, approval_id)
+                _wake_waiters_of(self._store, (approval_id,))
                 continue
             self._resolved(held, binding)
         expired = self.sweep()

@@ -32,6 +32,11 @@ Every refusal is ``Refused(code, detail)`` with ``code`` one of, for the store's
                   as ``malformed_public_key`` for an anchor that is not a public key)
     P_exists      create only: something is already at the path or at one of its side files
 
+and, for every store, after the file-system checks and before SQLite opens or a factory makes any file:
+
+    store_sqlite_wal_bug   this Python's SQLite has the WAL-reset bug (``errors.refuse_sqlite_wal_bug``);
+                           no setting accepts that risk in this build
+
 Not refusals: a magic that is not in ``KINDS`` is a programming error (``ValueError``); and a create
 function lets ``OSError`` through from the factory (a full disk, a folder the owner cannot write, a
 umask that takes the owner's write bit) and from its own cleanup and folder operations, and
@@ -53,9 +58,11 @@ root's or this user's (``_check_ancestors``). POSIX ACLs are not read. Code runn
 can still swap any of it (the B17 limit in ``authority.py``). The open uses SQLite's ``mode=rw``: a
 store deleted after the check is refused ``P_missing``, never created empty.
 Owners and mode bits are POSIX: on Windows there is no ``os.geteuid``, ``st_uid`` is always 0 and
-every file reports group and world write, so there only the link and type checks apply. Recursion's
+every file reports group and world write, so there only the link, reparse-point, and type checks
+apply. On Windows, ``_check_entry`` and ``_check_ancestors`` also refuse reparse-point entries and
+ancestor directories (including NTFS junctions and mount points) with ``P_untrusted``. Recursion's
 daemon and installer refuse to run off Linux (``platform_unsupported``); this core's own tests run
-on Windows too, and its stores open there as they did before this module.
+on Windows too, where non-reparse stores continue to open as before.
 """
 
 from __future__ import annotations
@@ -66,7 +73,7 @@ import sqlite3
 import stat
 from pathlib import Path
 
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 
 __all__ = ["BREAKER_MAGIC", "KINDS", "LEDGER_MAGIC", "REVOCATION_MAGIC", "check_store",
            "create_breaker_store", "create_ledger", "create_revocation_store", "open_store"]
@@ -113,6 +120,13 @@ def _absolute(path: object, prefix: str) -> str:
     return text
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    if not flag:
+        return False
+    return bool(getattr(info, "st_file_attributes", 0) & flag)
+
+
 def _check_entry(path: str, prefix: str, *, folder: bool, required: bool) -> bool:
     """lstat ``path`` and refuse it unless it is ours. False when it is absent and not required."""
     try:
@@ -126,6 +140,8 @@ def _check_entry(path: str, prefix: str, *, folder: bool, required: bool) -> boo
     name = os.path.basename(path) or path
     if stat.S_ISLNK(info.st_mode):
         raise Refused(f"{prefix}_untrusted", f"{name} is a symlink")
+    if _is_reparse(info):
+        raise Refused(f"{prefix}_untrusted", f"{name} is a reparse point")
     if folder and not stat.S_ISDIR(info.st_mode):
         raise Refused(f"{prefix}_untrusted", f"{name} is not a folder")
     if not folder and not stat.S_ISREG(info.st_mode):
@@ -153,8 +169,11 @@ def _check_ancestors(folder: str, prefix: str) -> None:
     world-writable, not a link).
     POSIX ACLs are not read.
     """
+    if os.name == "nt":
+        _check_nt_ancestors(folder, prefix)
+        return
     if os.name != "posix":
-        return  # no POSIX owners here (Windows): see the module's docstring
+        return  # no POSIX owners here: see the module's docstring
     trusted = (0, os.geteuid())
     names = [name for name in os.path.dirname(folder).split("/") if name]
     current, links = "/", 0
@@ -184,6 +203,33 @@ def _check_ancestors(folder: str, prefix: str) -> None:
             raise Refused(f"{prefix}_untrusted", f"{candidate} is not a folder")
         _trusted_folder(candidate, info, trusted, prefix)
         current = candidate
+
+
+def _check_nt_ancestors(folder: str, prefix: str) -> None:
+    """Refuse Windows junctions, symlinks, or non-folders above the store's folder.
+
+    Reads the Windows attributes ``os.lstat`` reports. An entry whose stat has no
+    ``st_file_attributes`` comes from a POSIX host's stat (``os.name`` set to ``"nt"`` over POSIX
+    paths, as the simulated-Windows tests run), where macOS's ``/var`` is a link to ``/private/var``;
+    it is not judged here. On Windows every stat has the attribute, and every symlink and junction
+    carries ``FILE_ATTRIBUTE_REPARSE_POINT``.
+    """
+    current = os.path.dirname(folder)
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        info = _lstat(current, prefix)
+        if not hasattr(info, "st_file_attributes"):
+            current = parent
+            continue
+        if _is_reparse(info):
+            raise Refused(f"{prefix}_untrusted", f"{current} is a reparse point")
+        if not stat.S_ISDIR(info.st_mode):
+            raise Refused(f"{prefix}_untrusted", f"{current} is not a folder")
+        current = parent
 
 
 def _lstat(path: str, prefix: str) -> os.stat_result:
@@ -230,6 +276,7 @@ def open_store(path, magic: str) -> sqlite3.Connection:
     prefix = _prefix(magic)
     check_store(path, magic)
     path = os.fspath(path)  # check_store accepted it, so it is an absolute str or names one
+    refuse_sqlite_wal_bug()  # before SQLite opens the file
     # mode=rw: a file removed after the check is an error here, not a new empty database.
     uri = Path(path).as_uri() + "?mode=rw"
     try:
@@ -300,6 +347,7 @@ def _create(path, magic: str, factory) -> None:
     for candidate in (path + suffix for suffix in _SIDE_FILES):
         if os.path.lexists(candidate):
             raise Refused(f"{prefix}_exists", os.path.basename(candidate))
+    refuse_sqlite_wal_bug()  # before the factory, so the code is kept and never read as P_invalid
     tmp = os.path.join(folder, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
     try:
         try:

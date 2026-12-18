@@ -311,5 +311,6 @@ class CompileOverflowTests(unittest.TestCase):
                 self.assertEqual(loader._active, {}, "a plugin that did not compile was made active")
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

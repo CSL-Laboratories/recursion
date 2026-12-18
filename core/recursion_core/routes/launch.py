@@ -8,6 +8,7 @@ whole tree. Nothing here uses ``PR_SET_PDEATHSIG`` or ``preexec_fn``. Tests use 
 
 from __future__ import annotations
 
+import errno
 import sys
 from collections.abc import Callable, Mapping
 from typing import Protocol
@@ -17,12 +18,22 @@ class ReadTimeout(Exception):
     """``EngineProcess.read_line`` waited ``timeout_s`` and got no line."""
 
 
+class OutputLimit(OSError):
+    """A stream of the run passed ``runs.max_output_bytes`` (D47). The launcher froze the run, recorded
+    ``output.limit.json`` and fenced it before ``read_line`` raised this; a route answers ``engine_error`` with the
+    detail ``output_limit (<stream>)`` and does not fence a second time."""
+
+    def __init__(self, stream: str, limit: int, size: int) -> None:
+        super().__init__(errno.EFBIG, f"output_limit ({stream})")
+        self.stream, self.limit, self.size = stream, limit, size
+
+
 class EngineProcess(Protocol):
     def send(self, line: str) -> None: ...  # write one JSONL line to the child's stdin
 
     def close_stdin(self) -> None: ...
 
-    def read_line(self, timeout_s: float) -> str | None: ...  # one stdout line, None at EOF, ReadTimeout
+    def read_line(self, timeout_s: float) -> str | None: ...  # one stdout line, None at EOF, ReadTimeout, OutputLimit
 
     def fence(self, reason: str) -> None: ...  # ask the cgroup+pidfd cleanup layer to end this run's tree
 

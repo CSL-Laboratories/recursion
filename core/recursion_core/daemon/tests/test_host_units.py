@@ -706,5 +706,6 @@ class HostUnitsInTheUserManagerTest(unittest.TestCase):
                 self.assertTrue(gone(host.group), host.group)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

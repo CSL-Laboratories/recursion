@@ -272,5 +272,6 @@ class VetoFinalProtocolTests(unittest.TestCase):
         self.assertEqual(out["result"]["charge"]["spent_minor"], 1_000)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

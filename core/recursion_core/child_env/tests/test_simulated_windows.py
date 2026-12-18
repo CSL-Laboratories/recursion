@@ -380,7 +380,8 @@ class _SimulatedChecks:
 
 
 def _sim_workers() -> int:
-    return min(4, os.cpu_count() or 1)
+    cap = 2 if sys.platform == "darwin" else 4
+    return min(cap, os.cpu_count() or 1)
 
 
 def _log_sim_diag(label: str, workers: int, suites: int, elapsed_s: float) -> None:

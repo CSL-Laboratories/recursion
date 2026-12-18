@@ -252,8 +252,11 @@ what = "Key custody, named by the hooks seam."
 
 [[package]]
 name = "workspace"
-section = "expected"
-what = "The workspace lane, named by the hooks seam."
+section = "core"
+what = "Causal flight recorder, CoW workspace checkpoints and diffs, CoT-stripped split-rubric grading, and deterministic t0 replay."
+placed_by = [
+  { kind = "decision", ref = "the owner, 2026-12-17" },
+]
 
 [[package]]
 name = "approvals"

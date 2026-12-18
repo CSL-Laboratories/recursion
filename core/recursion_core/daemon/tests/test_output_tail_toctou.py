@@ -1,9 +1,11 @@
-"""Regression tests for the DaemonControl._output fstat-before-read TOCTOU race.
+"""Regression tests for the DaemonControl._output one-snapshot EOF contract.
 
-When an active run appends bytes to ``stdout.jsonl`` between ``os.fstat`` and
-``handle.read(OUTPUT_TAIL_BYTES)``, ``DaemonControl._output`` must report a
-``bytes`` count at least as large as ``start + len(data)`` so non-empty
-``lines`` are never paired with a stale smaller (or zero) ``bytes`` count.
+``DaemonControl._output`` samples ``stdout.jsonl`` EOF once with ``os.fstat``,
+bounds its tail read strictly to that sampled EOF (``size - start``), and leaves
+bytes appended between ``fstat`` and ``read`` for the next poll. That guarantees
+``bytes`` is always the measured sampled file size, non-empty ``lines`` are never
+paired with a stale smaller (or zero) ``bytes`` count, and large concurrent
+appends never produce a synthetic lower bound or return head bytes as a tail.
 """
 
 from __future__ import annotations
@@ -80,54 +82,84 @@ class OutputTailToctouTests(unittest.TestCase):
         self.assertIsInstance(out, dict)
         return out
 
-    def test_empty_at_fstat_concurrent_write_reports_read_bytes(self) -> None:
+    def test_empty_at_fstat_concurrent_append_bounded_on_poll1_and_surfaced_on_poll2(self) -> None:
         payload = b"chunk-1\n"
         path = self._stdout("run-empty-live", b"")
-        out = self._output_with_fstat_race(
+        poll1 = self._output_with_fstat_race(
             "run-empty-live", path, live=True, on_fstat=_append_bytes(payload)
         )
-        self.assertEqual(out["lines"], ["chunk-1"])
-        self.assertIs(out["complete"], False)
-        self.assertGreater(out["bytes"], 0)
-        self.assertGreaterEqual(out["bytes"], len(payload))
-        self.assertEqual(out["bytes"], len(payload))
+        self.assertEqual(poll1, {"bytes": 0, "lines": [], "complete": False})
 
-    def test_empty_at_fstat_concurrent_write_complete_without_newline(self) -> None:
+        poll2 = self.control._output("run-empty-live", live=True)
+        self.assertEqual(poll2, {"bytes": len(payload), "lines": ["chunk-1"], "complete": False})
+
+    def test_empty_at_fstat_complete_run_bounded_on_poll1_and_surfaced_on_poll2(self) -> None:
         payload = b"final-chunk"
         path = self._stdout("run-empty-done", b"")
-        out = self._output_with_fstat_race(
+        poll1 = self._output_with_fstat_race(
             "run-empty-done", path, live=False, on_fstat=_append_bytes(payload)
         )
-        self.assertEqual(out["lines"], ["final-chunk"])
-        self.assertIs(out["complete"], True)
-        self.assertEqual(out["bytes"], len(payload))
+        self.assertEqual(poll1, {"bytes": 0, "lines": [], "complete": True})
 
-    def test_nonzero_initial_size_concurrent_append_reflects_total_bytes(self) -> None:
+        poll2 = self.control._output("run-empty-done", live=False)
+        self.assertEqual(poll2, {"bytes": len(payload), "lines": ["final-chunk"], "complete": True})
+
+    def test_nonzero_initial_size_concurrent_append_two_poll_snapshot(self) -> None:
         initial = b"line-1\n"
         added = b"line-2\n"
         total = len(initial) + len(added)
         path = self._stdout("run-grow", initial)
-        out = self._output_with_fstat_race(
+        poll1 = self._output_with_fstat_race(
             "run-grow", path, live=True, on_fstat=_append_bytes(added)
         )
-        self.assertEqual(out["lines"], ["line-1", "line-2"])
-        self.assertIs(out["complete"], False)
-        self.assertEqual(out["bytes"], total)
+        self.assertEqual(poll1, {"bytes": len(initial), "lines": ["line-1"], "complete": False})
 
-    def test_nonzero_initial_size_append_past_window_tracks_read_bytes(self) -> None:
+        poll2 = self.control._output("run-grow", live=True)
+        self.assertEqual(poll2, {"bytes": total, "lines": ["line-1", "line-2"], "complete": False})
+
+    def test_large_concurrent_append_past_window_never_reports_lower_bound_or_head(self) -> None:
         initial = b"first\n"
         added = b"second\nthird-line\n"
+        total = len(initial) + len(added)
         path = self._stdout("run-grow-window", initial)
         with mock.patch.object(adapter, "OUTPUT_TAIL_BYTES", 16):
-            out = self._output_with_fstat_race(
+            poll1 = self._output_with_fstat_race(
                 "run-grow-window", path, live=True, on_fstat=_append_bytes(added)
             )
-        self.assertEqual(out["lines"], ["first", "second"])
-        self.assertIs(out["complete"], False)
-        self.assertGreater(out["bytes"], len(initial))
-        self.assertEqual(out["bytes"], 16)
+            self.assertEqual(poll1, {"bytes": len(initial), "lines": ["first"], "complete": False})
 
-    def test_large_tail_window_static_and_concurrent_append(self) -> None:
+            poll2 = self.control._output("run-grow-window", live=True)
+            self.assertEqual(poll2, {"bytes": total, "lines": ["third-line"], "complete": False})
+
+        huge = b"head-old\nmid\ntail-new\n"
+        empty_path = self._stdout("run-empty-huge", b"")
+        with mock.patch.object(adapter, "OUTPUT_TAIL_BYTES", 16):
+            poll1_empty = self._output_with_fstat_race(
+                "run-empty-huge", empty_path, live=True, on_fstat=_append_bytes(huge)
+            )
+            self.assertEqual(poll1_empty, {"bytes": 0, "lines": [], "complete": False})
+
+            poll2_empty = self.control._output("run-empty-huge", live=True)
+            self.assertEqual(
+                poll2_empty, {"bytes": len(huge), "lines": ["mid", "tail-new"], "complete": False}
+            )
+
+    def test_partial_line_split_across_concurrent_append_both_polls(self) -> None:
+        initial = b"line-1\npart"
+        added = b"-rest\nline-2\n"
+        path = self._stdout("run-partial", initial)
+        poll1 = self._output_with_fstat_race(
+            "run-partial", path, live=True, on_fstat=_append_bytes(added)
+        )
+        self.assertEqual(poll1, {"bytes": len(initial), "lines": ["line-1"], "complete": False})
+
+        poll2 = self.control._output("run-partial", live=True)
+        self.assertEqual(
+            poll2,
+            {"bytes": len(initial) + len(added), "lines": ["line-1", "part-rest", "line-2"], "complete": False},
+        )
+
+    def test_large_tail_window_static_and_concurrent_append_both_polls(self) -> None:
         with mock.patch.object(adapter, "OUTPUT_TAIL_BYTES", 8):
             aligned_path = self._stdout("run-aligned-static", b"old\n1234567\n")
             aligned_out = self.control._output("run-aligned-static", live=True)
@@ -137,21 +169,19 @@ class OutputTailToctouTests(unittest.TestCase):
             midline_out = self.control._output("run-midline-static", live=True)
             self.assertEqual(midline_out, {"bytes": 11, "lines": ["ZZ"], "complete": False})
 
-            aligned_race = self._output_with_fstat_race(
+            aligned_poll1 = self._output_with_fstat_race(
                 "run-aligned-static", aligned_path, live=True, on_fstat=_append_bytes(b"extra\n")
             )
-            self.assertEqual(aligned_race["lines"], ["1234567"])
-            self.assertIs(aligned_race["complete"], False)
-            self.assertGreaterEqual(aligned_race["bytes"], 4 + 8)
-            self.assertEqual(aligned_race["bytes"], 12)
+            self.assertEqual(aligned_poll1, {"bytes": 12, "lines": ["1234567"], "complete": False})
+            aligned_poll2 = self.control._output("run-aligned-static", live=True)
+            self.assertEqual(aligned_poll2, {"bytes": 18, "lines": ["extra"], "complete": False})
 
-            midline_race = self._output_with_fstat_race(
+            midline_poll1 = self._output_with_fstat_race(
                 "run-midline-static", midline_path, live=True, on_fstat=_append_bytes(b"more\n")
             )
-            self.assertEqual(midline_race["lines"], ["ZZ"])
-            self.assertIs(midline_race["complete"], False)
-            self.assertGreaterEqual(midline_race["bytes"], 3 + 8)
-            self.assertEqual(midline_race["bytes"], 11)
+            self.assertEqual(midline_poll1, {"bytes": 11, "lines": ["ZZ"], "complete": False})
+            midline_poll2 = self.control._output("run-midline-static", live=True)
+            self.assertEqual(midline_poll2, {"bytes": 16, "lines": ["ZZ", "more"], "complete": False})
 
     def test_empty_and_truncated_reads_preserve_non_negative_size(self) -> None:
         self._stdout("run-truly-empty", b"")

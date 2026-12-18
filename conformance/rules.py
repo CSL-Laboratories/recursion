@@ -42,6 +42,7 @@ import datetime
 import hashlib
 import json
 import re
+import threading
 from pathlib import Path
 
 MAX_INT = 2**53 - 1          # the largest whole number every binary64 reader keeps exact
@@ -148,8 +149,10 @@ def check_value(value, depth: int = 0) -> None:
     if value is None or isinstance(value, bool):
         return
     if isinstance(value, str):
-        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
-            raise Refused("lone_surrogate")
+        try:
+            str.encode(value, "utf-8")              # one pass in C: UTF-8 refuses a lone surrogate and nothing else
+        except UnicodeEncodeError:
+            raise Refused("lone_surrogate") from None
     elif type(value) is int:
         if not -MAX_INT <= value <= MAX_INT:
             raise Refused("integer_out_of_range")
@@ -253,20 +256,23 @@ def _escape(point: int) -> str:
     return "\\u%04x" % point
 
 
+def _one_of(pairs) -> re.Pattern:
+    return re.compile("[" + "".join(re.escape(chr(first)) + "-" + re.escape(chr(last)) for first, last in pairs) + "]")
+
+
+_QUOTE_AND_BACKSLASH = ((0x22, 0x22), (0x5C, 0x5C))
+_ESCAPED = _one_of(((0x00, 0x1F),) + _QUOTE_AND_BACKSLASH)               # what RFC 8785 writes as an escape
+_ESCAPED_ON_A_SURFACE = _one_of(NOT_SHOWN_RAW + _QUOTE_AND_BACKSLASH)    # and, with display, each one not shown raw
+
+
+def _escape_found(found) -> str:
+    point = ord(found.group())
+    return _SHORT.get(point) or _escape(point)
+
+
 def _string_text(text: str, display: bool) -> str:
-    out = ['"']
-    for ch in text:
-        point = ord(ch)
-        if point in _SHORT:
-            out.append(_SHORT[point])
-        elif point < 0x20:
-            out.append("\\u%04x" % point)
-        elif display and not _raw_on_a_surface(point):
-            out.append(_escape(point))
-        else:
-            out.append(ch)
-    out.append('"')
-    return "".join(out)
+    # One pass in C; each character it finds is written as a walk of each character writes it.
+    return '"' + (_ESCAPED_ON_A_SURFACE if display else _ESCAPED).sub(_escape_found, text) + '"'
 
 
 def text_of(value, display: bool = False) -> str:
@@ -357,7 +363,8 @@ def canonical_v0(value) -> bytes:
     """The bytes of ``csl-cj/v0``, the restricted canonical JSON the product signs and digests today.
 
     Objects with ASCII keys sorted by code point, arrays, ASCII strings, true, false, null, and whole
-    numbers within the exact range. No fractions. Anything else is refused.
+    numbers within the exact range. No fractions. Anything else is refused. A string is written as
+    ``text_of`` writes it, U+007F (DEL) as itself, so these bytes are the ``rfc8785/v1`` bytes of the value.
     """
     def check(item, depth):
         if depth > CJ_MAX_DEPTH:
@@ -385,7 +392,7 @@ def canonical_v0(value) -> bytes:
         return item
 
     owned = check(value, 0)
-    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
+    return json.dumps(owned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("ascii")
 
 
 def effect_bytes(digest_form: str, effect) -> bytes:
@@ -523,8 +530,13 @@ def approval_problems(record: dict) -> list:
         problems.append("envelope")
     seen = []
     for opening in record.get("opened_by") or ():
-        who = (opening.get("principal"), opening.get("surface"), opening.get("revision"))
-        if who in seen or not isinstance(opening.get("revision"), int) or opening["revision"] > record.get("revision", 0):
+        # type, not isinstance: true is not the revision 1; and an opening that is not an object is a problem
+        if (not isinstance(opening, dict) or type(opening.get("revision")) is not int
+                or type(record.get("revision", 0)) is not int):
+            problems.append("opened_by")
+            break
+        who = (opening.get("principal"), opening.get("surface"), opening["revision"])
+        if who in seen or opening["revision"] > record.get("revision", 0):
             problems.append("opened_by")
             break
         seen.append(who)
@@ -535,6 +547,7 @@ def approval_problems(record: dict) -> list:
 PUBLISHED = Path(__file__).resolve().parent.parent / "schemas" / "control" / "v1"
 _READ: dict = {}
 _READ_LOCATIONS: dict = {}      # the published set's schema locations, found once, when the whole set has been checked
+_READING = threading.RLock()    # a reader of either waits for the whole of it, never takes a part
 _NOT_RULES = ("$schema", "$id", "$defs", "title", "description", "x-version", "then", "else")
 _DIALECT = "https://json-schema.org/draft/2020-12/schema"
 _DOCUMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -584,11 +597,14 @@ _RULE_VALUE = {
 def published() -> dict:
     """The schemas of the published folder beside this file, by file name. Read once, and checked once by the
     first ``fits`` that reads them: they are not changed in place afterwards."""
-    if not _READ:
-        for file in sorted(PUBLISHED.glob("*.json")):
-            schema = json.loads(file.read_text(encoding="utf-8"))
-            if isinstance(schema, dict) and "$schema" in schema:
-                _READ[file.name] = schema
+    with _READING:
+        if not _READ:
+            read = {}
+            for file in sorted(PUBLISHED.glob("*.json")):
+                schema = json.loads(file.read_text(encoding="utf-8"))
+                if isinstance(schema, dict) and "$schema" in schema:
+                    read[file.name] = schema
+            _READ.update(read)                  # whole: a file that cannot be read leaves nothing half read
     return _READ
 
 
@@ -714,8 +730,9 @@ def _locations(schemas: dict) -> dict:
 def _supported(schemas: dict) -> dict:
     """The schema locations of a checked set: the published set's are found once, any other set's every time."""
     if schemas is _READ and _READ:
-        if not _READ_LOCATIONS:
-            _READ_LOCATIONS.update(_locations(_READ))
+        with _READING:
+            if not _READ_LOCATIONS:
+                _READ_LOCATIONS.update(_locations(_READ))
         return _READ_LOCATIONS
     return _locations(schemas)
 
@@ -867,6 +884,9 @@ def fits(ref: str, value, schemas: dict | None = None) -> bool:
 
 # ------------------------------------------------------------------------------------ the transcript
 
+_INSTANT = re.compile("[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z")   # [0-9], no digit class
+
+
 def milliseconds(timestamp: str) -> int:
     """A timestamp of these records as milliseconds since the start of 1970, or refuse.
 
@@ -882,7 +902,7 @@ def milliseconds(timestamp: str) -> int:
     """
     try:
         # The exact spelling, digit for digit: the ten ASCII digits and no other character a language calls one.
-        if "".join("0" if ch in "0123456789" else ch for ch in timestamp) != "0000-00-00T00:00:00.000Z":
+        if _INSTANT.fullmatch(timestamp) is None:
             raise ValueError(timestamp)
         year, month, date = int(timestamp[0:4]), int(timestamp[5:7]), int(timestamp[8:10])
         hour, minute, second, milli = int(timestamp[11:13]), int(timestamp[14:16]), int(timestamp[17:19]), int(timestamp[20:23])
@@ -1448,6 +1468,8 @@ class ApprovalModel:
             raise Refused("not_approved")
         if approval_problems(record):               # and what must agree inside it, before it is carried out
             raise Refused("record_invalid")
+        if type(revision) is not int:               # True == 1 and 1.0 == 1 in Python; the core refuses both
+            raise Refused("approval_mismatch")
         if (revision, digest) != (record["revision"], record["digest"]):
             raise Refused("approval_mismatch")
         if record["source"] == "engine_tool":

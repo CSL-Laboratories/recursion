@@ -98,7 +98,7 @@ class DarwinHooks:
         try:
             result = call(['launchctl', 'print', service],
                           check=True, text=True, capture_output=True, timeout=15)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as exc:
             raise RuntimeError(_LAUNCH_AGENT_REFUSAL) from exc
         stdout = result.stdout if isinstance(getattr(result, 'stdout', ''), str) else ''
         if service not in stdout or 'state = running' not in stdout:
@@ -205,3 +205,41 @@ def _ensure_private_runtime(path):
     finally:
         os.close(fd)
     return path
+
+
+try:
+    from recursion_core.hostos.persistence import (  # noqa: E402 - wired after start-path hooks, keeping lazy subprocess invariant
+        DarwinPersistence,
+        HostPersistence,
+        InstanceLock,
+        LinuxPersistence,
+        PersistenceRefused,
+        ServicePlan,
+        StateRootCheck,
+        Win32Persistence,
+        describe_host,
+        normalize_platform,
+        persistence_for,
+    )
+except ModuleNotFoundError:
+    if __name__ == "recursion_core.hostos":
+        raise
+
+__all__ = [
+    "DarwinHooks",
+    "DarwinPersistence",
+    "HostPersistence",
+    "InstanceLock",
+    "LinuxHooks",
+    "LinuxPersistence",
+    "PersistenceRefused",
+    "RuntimeDirRefused",
+    "ServicePlan",
+    "StateRootCheck",
+    "Win32Hooks",
+    "Win32Persistence",
+    "describe_host",
+    "normalize_platform",
+    "persistence_for",
+    "select",
+]

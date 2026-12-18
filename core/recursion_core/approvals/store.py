@@ -260,7 +260,10 @@ def list_summaries(tx, *, session_id=None, state=None, limit: int = 100, after: 
     summaries = []
     for approval_id, text in rows[:limit]:
         try:
-            summaries.append(summary_of(json.loads(text)))
+            record = json.loads(text)
+            if shape_problem(record) is not None:
+                raise ValueError("record_invalid")
+            summaries.append(summary_of(record))
         except (ValueError, TypeError, KeyError):  # an unreadable row cannot be shown or answered
             log.error("approval %s cannot be read; left out of the list", approval_id)
     more = len(rows) > limit

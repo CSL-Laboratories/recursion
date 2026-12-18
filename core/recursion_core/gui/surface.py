@@ -25,6 +25,11 @@ browser operator (csl512 gap6 record). That plugin's operator screens are plugin
 not part of this module. Binding and remote pairing are the composition root's; nothing
 here opens a socket. Accessibility: landmarks, labels, a skip link, visible
 focus, text status, 24 px minimum targets. No WCAG conformance is claimed.
+
+The Classic-Chatbot workspace (``gui.workspace``: ``/workspace``, its two assets and
+``/api/workspace/*``) is answered by its own sub-application, and only after this same door has
+admitted the request. Its page has a CSP of its own (same-origin script only); every route above
+keeps the policy below.
 """
 
 from __future__ import annotations
@@ -40,6 +45,8 @@ from urllib.parse import parse_qs, quote
 from .client import ACTIONS, READS, ControlClient, ControlError
 from .inventory import BARS, SIGN_IN_REJECTED, assess, coverage_gaps, project
 from .panels import PAPER_BOOK, filter_venue_rows, panel_registry
+from .workspace import PATHS as WORKSPACE_PATHS
+from .workspace import Workspace
 
 __all__ = ["Application", "withhold_venue_data"]
 
@@ -177,8 +184,9 @@ def _withheld_note(venue: str) -> str:
 
 class Application:
     def __init__(self, client: ControlClient, door: Callable[[dict], bool], hosts: frozenset,
-                 origins: frozenset, required: dict | None = None, panels=()) -> None:
+                 origins: frozenset, required: dict | None = None, panels=(), workspace=None) -> None:
         self._client = client
+        self._workspace = workspace if workspace is not None else Workspace(client)
         self._required = required
         self._panels = panel_registry(panels)
         self._door = door
@@ -223,6 +231,8 @@ class Application:
         if refusal is not None:
             status = "401 Unauthorized" if refusal == "device_not_authenticated" else "403 Forbidden"
             return self._send(start_response, status, self._page("Refused", "<p>Refused: %s</p>" % escape(refusal)))
+        if path in WORKSPACE_PATHS:
+            return self._workspace.serve(env, method, path, start_response)
         routes = {("GET", "/"): self._home, ("GET", "/read"): self._read, ("GET", "/panel"): self._panel,
                   ("POST", "/action"): self._action, ("POST", "/stop"): self._stop}
         handler = routes.get((method, path))
@@ -335,10 +345,12 @@ class Application:
         return form
 
     def _form(self, env: dict, fields: set) -> dict:
-        try:
-            length = int(env.get("CONTENT_LENGTH") or "0")
-        except ValueError:
-            raise _BadRequest("length") from None
+        raw = env.get("CONTENT_LENGTH") or "0"
+        if type(raw) is not str or not raw.isascii() or not raw.isdigit():  # RFC 9110: 1*DIGIT, nothing else
+            raise _BadRequest("length")
+        if len(raw) > len(str(_MAX_BODY)):  # bound before int(): avoids Python's 4300-digit ValueError
+            raise _BadRequest("length")
+        length = int(raw)
         if not 0 < length <= _MAX_BODY:
             raise _BadRequest("length")
         if (env.get("CONTENT_TYPE") or "").split(";")[0].strip() != "application/x-www-form-urlencoded":
@@ -485,6 +497,11 @@ class Application:
         try:
             data = self._client.stop_run(form["run_id"])
         except ControlError as exc:
+            if exc.code == "run_id_invalid":
+                return "Stop not sent", '<p role="status">Stop not sent: %s</p>' % escape(exc.code)
+            if exc.refused is not None:
+                return "Stop refused", ('<p role="status">Stop refused by the control API (%s).</p>'
+                                        % escape(exc.refused))
             return "Stop not confirmed", ('<p role="status">Stop state: unknown. The control API did not '
                                           "answer (%s). Check the run before assuming it stopped.</p>"
                                           % escape(exc.code))

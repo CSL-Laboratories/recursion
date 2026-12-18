@@ -438,8 +438,17 @@ def still_holds(path: str, read: _Held) -> None:
     held descriptor from the start, one byte past the length read, so an append shows too."""
 
     data = read[0]
-    if os.pread(read.fd, len(data) + 1, 0) != data:
-        raise InstallRefused("unit_changed", f"{path} was rewritten while it was read; run the command again")
+    offset = 0
+    while True:
+        block = os.pread(read.fd, len(data) + 1 - offset, offset)
+        if not block:
+            if offset == len(data):
+                return
+            break
+        if block != data[offset:offset + len(block)]:
+            break
+        offset += len(block)
+    raise InstallRefused("unit_changed", f"{path} was rewritten while it was read; run the command again")
 
 
 def still_names(path: str, info: os.stat_result) -> None:
@@ -537,16 +546,17 @@ def _write_temp(path: str, data: bytes, mode: int) -> str:
     tmp = os.path.join(os.path.dirname(path), f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
-        os.fchmod(fd, mode)
-        view = memoryview(data)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
+        try:
+            os.fchmod(fd, mode)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
     except BaseException:
-        os.close(fd)
         os.unlink(tmp)
         raise
-    os.close(fd)
     return tmp
 
 

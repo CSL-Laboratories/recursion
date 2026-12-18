@@ -48,14 +48,17 @@ except ImportError:  # Windows, as above
 import threading
 import time
 
-from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env
+from recursion_core.child_env import ENGINE_PROFILES, ChildRoute, EnvRefused, build_child_env, profile_for
 from recursion_core.child_env import policy as _env_policy
 from recursion_core.child_env.launch import _resolve_executable
 from recursion_core.control.registry import EMPTY, POPULATED, REMOVED, TIMEOUT, UNKNOWN
 from recursion_core.routes import contract as c
-from recursion_core.routes.launch import ReadTimeout
+from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
+from ._fleet_launcher import (freeze_cgroup, guarded_environment as _guarded_environment, in_process_confirm,
+                             in_process_request_stop, read_unit_exit_code as _read_unit_exit_code,
+                             record_output_limit, validate_guarded_engine as _validate_guarded_engine)
 from .engine_exec import MAX_ENV_BYTES
 
 log = logging.getLogger(__name__)
@@ -67,6 +70,12 @@ MAX_LINE_BYTES = 16 * 1024 * 1024
 # How far a stdout read cursor may run into its buffer before the taken front is cut away.
 _COMPACT_BYTES = 64 * 1024
 SEND_TIMEOUT_S = 30.0
+# D47: how many bytes one run may write to each of stdout.jsonl and stderr.log, the default and the floor of the row
+# runs.max_output_bytes. The floor is four of the largest lines, so a line of the largest size always fits below it.
+MAX_OUTPUT_BYTES = 1024 * 1024 * 1024
+MIN_OUTPUT_BYTES = 4 * MAX_LINE_BYTES
+OUTPUT_LIMIT_FILE = 'output.limit.json'
+STDERR_CHECK_S = 0.25  # how often a reader looks at the size of stderr.log, which nothing else reads
 # systemd-run expands $VAR, ${VAR} and $$ in the command line unless told not to, and it can be
 # told only since v254 (--expand-environment=). An older systemd-run is refused, not worked around.
 VERBATIM_ARGV_MIN_SYSTEMD = 254
@@ -164,7 +173,9 @@ class bound_run:
 
 
 def private_dir(path):
-    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700."""
+    """Create ``path`` (and missing parents) at 0700, or check an existing one is ours and 0700. Each folder is
+    opened without following a link and tightened through that descriptor, so a link put in its place is
+    refused, never followed."""
     require_launcher_platform()
     path = Path(path)
     missing = []
@@ -173,17 +184,60 @@ def private_dir(path):
         missing.append(current)
         current = current.parent
     for item in reversed(missing):
+        created = False
         try:
             os.mkdir(item, 0o700)
+            created = True
         except FileExistsError:
             pass
-        os.chmod(item, 0o700)
-    info = os.lstat(path)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-        raise PermissionError(f'{path} must be an operator-owned directory')
-    if info.st_mode & 0o077:
-        os.chmod(path, 0o700)
+        _hold_private(item, created=created)
+    _hold_private(path)
     return path
+
+
+def _repair_created_dir(item):
+    """Restore 0700 on a directory ``private_dir`` just created when a restrictive umask cleared user-read bits,
+    verifying it is a same-uid directory without following a symlink."""
+    if hasattr(os, 'O_PATH'):
+        pfd = os.open(item, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(pfd)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+                raise PermissionError(f'{item} must be an operator-owned directory')
+            os.chmod(f'/proc/self/fd/{pfd}', 0o700)
+        finally:
+            os.close(pfd)
+        return
+    info = os.lstat(item)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise PermissionError(f'{item} must be an operator-owned directory')
+    if os.chmod not in os.supports_follow_symlinks:
+        raise PermissionError(f'{item} must be an operator-owned directory')
+    os.chmod(item, 0o700, follow_symlinks=False)
+
+
+def _hold_private(item, *, created: bool = False):
+    """Check ``item`` is our own directory, through a descriptor opened without following a link, and make it
+    0700 through that descriptor."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(item, flags)
+    except OSError as exc:
+        if not (created and exc.errno == errno.EACCES):
+            raise PermissionError(f'{item} must be an operator-owned directory') from exc
+        try:
+            _repair_created_dir(item)
+            fd = os.open(item, flags)
+        except OSError as repair_exc:
+            raise PermissionError(f'{item} must be an operator-owned directory') from repair_exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            raise PermissionError(f'{item} must be an operator-owned directory')
+        if (info.st_mode & 0o077) or (created and stat.S_IMODE(info.st_mode) != 0o700):
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
 
 
 def _unit_path_ok(path):
@@ -508,8 +562,15 @@ def _main_exit(code, status):
 class UnitEngineProcess:
     """``routes.launch.EngineProcess`` over one run unit: FIFO stdin, a tailed stdout file, a pidfd."""
 
-    def __init__(self, daemon, run_id, stdin_fd, stdout_path, pidfd, *, poll_s=0.05):
+    def __init__(self, daemon, run_id, stdin_fd, stdout_path, pidfd, *, poll_s=0.05, group=None, run_dir=None,
+                 cap=None, cgroup_root=None):
         require_launcher_platform()
+        # D47 runs.max_output_bytes: with ``cap``, stdout.jsonl and stderr.log may each hold ``cap`` bytes. Past it the
+        # run's cgroup ``group`` (under ``cgroup_root``) is frozen, ``run_dir``/output.limit.json is written and the run
+        # is fenced, once; read_line returns the whole lines below the cap, then raises OutputLimit, never None.
+        # ``cap=None``, as every caller but the launcher passes: no cap, as before.
+        if cap is not None and (type(cap) is not int or cap < 1):
+            raise ValueError('cap is a whole number of bytes, 1 or more')
         self._daemon, self.run_id = daemon, run_id
         self._stdin, self._pidfd, self._poll_s = stdin_fd, pidfd, poll_s
         self._out = os.open(stdout_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -521,6 +582,16 @@ class UnitEngineProcess:
         self._ended_seen = False
         self.fenced = []
         self._lock = threading.Lock()
+        self._cap, self._group, self._run_dir, self._cgroup_root = cap, group, run_dir, cgroup_root
+        self._read_total = 0               # stdout bytes read; never more than the cap
+        self._over = None                  # (stream, size when seen) once a stream passed the cap
+        self._err, self._err_checked = None, None
+        if cap is not None and run_dir is not None:
+            try:
+                self._err = os.open(Path(run_dir) / 'stderr.log', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except BaseException:
+                os.close(self._out)
+                raise
 
     def send(self, line):
         data = line.encode('utf-8') + b'\n'
@@ -586,12 +657,23 @@ class UnitEngineProcess:
                 return self._take(cut, cut + 1).decode('utf-8', 'replace')
             self._scan = len(self._buffer)
             if self._scan - self._cursor > MAX_LINE_BYTES:
+                if self._over is not None:
+                    raise OutputLimit(self._over[0], self._cap, self._over[1])
                 raise OSError(errno.EMSGSIZE, 'engine stdout line is too long')
+            if self._over is not None and self._read_total >= self._cap:
+                # Every byte below the cap was read and each whole line in it returned; no byte after the cap is read.
+                raise OutputLimit(self._over[0], self._cap, self._over[1])
             ended = self._ended()  # read liveness first, so output written before the exit is not missed
-            chunk = os.read(self._out, 65536)
+            chunk = os.read(self._out, 65536 if self._cap is None else min(65536, self._cap - self._read_total))
+            self._check_limits(force=ended and not chunk)  # at the exit, stderr is looked at now, not when due
             if chunk:
                 self._buffer += chunk
+                self._read_total += len(chunk)
                 continue
+            if self._over is not None:
+                # Nothing more below the cap can arrive once a stream is over (the run is frozen and fenced): the line
+                # that runs past the cap, or one cut short by the freeze, is never returned.
+                raise OutputLimit(self._over[0], self._cap, self._over[1])
             if ended:
                 if self._scan > self._cursor:
                     return self._take(self._scan, self._scan).decode('utf-8', 'replace')
@@ -601,6 +683,42 @@ class UnitEngineProcess:
                 raise ReadTimeout()
             time.sleep(min(self._poll_s, left))
 
+    def _check_limits(self, force=False):
+        """D47: one fstat of stdout per read, and of stderr once each STDERR_CHECK_S; past the cap, ``_limit`` at once,
+        even while this reader is still behind the cap, so the disk is bounded by when it is seen, not by delivery."""
+        if self._cap is None or self._over is not None:
+            return
+        size = os.fstat(self._out).st_size
+        if size > self._cap:
+            self._limit('stdout', size)
+            return
+        if self._err is not None:
+            now = time.monotonic()
+            if force or self._err_checked is None or now - self._err_checked >= STDERR_CHECK_S:
+                self._err_checked = now
+                size = os.fstat(self._err).st_size
+                if size > self._cap:
+                    self._limit('stderr', size)
+
+    def _limit(self, stream, size):
+        """A stream passed the cap: freeze the run (its writes stop at once), record output.limit.json, then fence,
+        which records the Stop intent durably and runs the #916 stop. A frozen task cannot run its SIGINT handler, so
+        that stop ends in SIGKILL after TimeoutStopSec=2s (D47 sub-choice S1). Once per process object."""
+        self._over = (stream, size)
+        frozen = freeze_cgroup(self._cgroup_root, self._group)
+        if self._run_dir is not None:
+            record_output_limit(self._run_dir, {'stream': stream, 'limit_bytes': self._cap, 'size_at_detect': size,
+                                                'detected_at': time.time(), 'frozen': frozen})
+        self.fence('output_limit:' + stream)
+
+    def output_limit(self):
+        """The OutputLimit of this run once a stream passed the cap, else None. Both streams are looked at first,
+        stderr without the STDERR_CHECK_S wait: a route that took its terminal line below the cap answers the limit,
+        not that line, as read_line would have raised it on the next call."""
+        if self._out is not None:
+            self._check_limits(force=True)
+        return None if self._over is None else OutputLimit(self._over[0], self._cap, self._over[1])
+
     def fence(self, reason):
         """End the run's whole tree: durable Stop intent, then the #916 stop of the unit's cgroup."""
         self.fenced.append(reason)
@@ -609,9 +727,14 @@ class UnitEngineProcess:
         except Exception:  # noqa: BLE001 - the Stop intent is replayed by the sweep when it was recorded
             log.exception('fence (%s) of %s did not finish', reason, self.run_id)
 
+    @property
+    def exit_code(self):
+        """Main process numeric exit status once ended (negative for signal), or None if unknown."""
+        return _read_unit_exit_code(self._daemon, self.run_id, self._run_dir) if self._ended() else None
+
     def close(self):
         self.close_stdin()
-        for name in ('_out', '_pidfd'):
+        for name in ('_out', '_pidfd', '_err'):
             fd = getattr(self, name)
             setattr(self, name, None)
             if fd is not None:
@@ -624,14 +747,16 @@ class UnitEngineProcess:
 class ProductionLauncher:
     """``launcher(argv, *, env, shell=False) -> EngineProcess`` for one engine's route adapter."""
 
-    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0):
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
         require_launcher_platform()
-        if engine not in ENGINE_PROFILES:
+        if profile_for(engine) is None:
             raise ValueError(engine)
         self.engine, self._daemon, self._manager = engine, daemon, manager
         self._state = Path(state_dir)
         self._python = python or sys.executable
         self._start_timeout_s = start_timeout_s
+        self._max_output_bytes = max_output_bytes  # D47; the row runs.max_output_bytes passes it (D47-PR2)
 
     # -- the pieces a test can check without systemd -------------------------------------------
     def child_environment(self, env):
@@ -643,7 +768,9 @@ class ProductionLauncher:
         A credential-like name the adapter selected and the policy would drop refuses the launch:
         the child would otherwise run on a different sign-in than the route names.
         """
-        profile = ENGINE_PROFILES[self.engine]
+        profile = profile_for(self.engine)
+        if profile is None:
+            raise ValueError(self.engine)
         parent = {str(k): v for k, v in dict(env).items()}
         key = parent.pop(profile.key_name, None) if profile.key_name else None
         switches = tuple(name for name in profile.provider_switches if name in parent)
@@ -674,9 +801,7 @@ class ProductionLauncher:
                 'StandardError=append:%s' % (run_dir / 'stderr.log'))
 
     # -- launch --------------------------------------------------------------------------------
-    def __call__(self, argv, *, env, shell=False, **options):
-        if shell is not False or options:
-            raise refused('launch_option_denied')
+    def _prepare_run_context(self, argv):
         if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and '\0' not in a for a in argv):
             raise refused('argv_malformed')
         ctx = getattr(_current, 'ctx', None)
@@ -702,16 +827,25 @@ class ProductionLauncher:
                 # The bind can wait on the store for longer than the start waits. The start has then
                 # given up and been answered: launch nothing for it.
                 raise refused('start_abandoned')
+        return ctx
+
+    def __call__(self, argv, *, env, shell=False, **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
         validated = self.child_environment(env)
         try:
             executable = _resolve_executable(argv[0], validated)
         except EnvRefused as exc:
             raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-        payload = json.dumps(validated.to_dict()).encode('utf-8')
+        home = self._state / 'homes' / self.engine
+        return self._spawn_unit(ctx, executable, argv, validated.to_dict(), home)
+
+    def _spawn_unit(self, ctx, executable, argv, env_dict, home):
+        payload = json.dumps(env_dict).encode('utf-8')
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
         run_dir = private_dir(self._state / 'runs' / ctx.run_id)
-        home = self._state / 'homes' / self.engine
         if not _unit_path_ok(run_dir) or not _unit_path_ok(home):
             raise refused('state_path_not_unit_safe')
         unit = f'recursion-run-{ctx.run_id}.service'
@@ -740,10 +874,14 @@ class ProductionLauncher:
             if not group:
                 raise OSError(errno.ESRCH, 'unit has no control group after start')
             pidfd = self._manager.open_main_pidfd(group, main_pid)
-            process = UnitEngineProcess(self._daemon, ctx.run_id, stdin_fd, run_dir / 'stdout.jsonl', pidfd)
+            process = UnitEngineProcess(self._daemon, ctx.run_id, stdin_fd, run_dir / 'stdout.jsonl', pidfd,
+                                        group=group, run_dir=run_dir, cap=self._max_output_bytes,
+                                        cgroup_root=getattr(self._manager, 'cgroup_root', None))
             stdin_fd = None
             os.write(env_fd, b'%d\n' % len(payload) + payload)
             self._wait_env_read(env_fd)
+            sent_fd, env_fd = env_fd, None
+            os.close(sent_fd)
             if ctx.cancelled:
                 raise OSError(errno.ECANCELED, 'start was abandoned while the unit launched')
         except BaseException:
@@ -797,6 +935,30 @@ class ProductionLauncher:
             log.exception('cleanup of failed launch %s did not finish', run_id)
 
 
+class GuardedProductionLauncher(ProductionLauncher):
+    """Unit launcher for fleet engines whose child env is validated by subscription_routes or fleet policy."""
+
+    def __init__(self, engine, daemon, manager, state_dir, *, python=None, start_timeout_s=10.0,
+                 max_output_bytes=MAX_OUTPUT_BYTES):
+        require_launcher_platform()
+        self.engine = _validate_guarded_engine(engine)
+        self._daemon, self._manager, self._state = daemon, manager, Path(state_dir)
+        self._python = python or sys.executable
+        self._start_timeout_s, self._max_output_bytes = start_timeout_s, max_output_bytes
+
+    def __call__(self, argv, *, env, shell=False, engine_config=(), model='', **options):
+        if shell is not False or options:
+            raise refused('launch_option_denied')
+        ctx = self._prepare_run_context(argv)
+        validated, launched, home = _guarded_environment(
+            self.engine, self._state, env, private_dir_fn=private_dir, refused_fn=refused)
+        try:
+            executable = _resolve_executable(argv[0], validated)
+        except EnvRefused as exc:
+            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+        return self._spawn_unit(ctx, executable, argv, launched, home)
+
+
 class UnitKillTree:
     """``control.registry.KillTree`` over the daemon: #916 stop of the unit, attested confirmation."""
 
@@ -815,8 +977,8 @@ class UnitKillTree:
         return unit[len('recursion-run-'):-len('.service')]
 
     def request_stop(self, cgroup):
-        # Durable Stop intent first, then systemctl stop (SIGINT, about 2 s, SIGKILL the rest). The
-        # path goes with it: a launch whose control record was never written has no other one to walk.
+        if in_process_request_stop(self._daemon, cgroup):
+            return
         self._daemon.stop(self.run_id_of(cgroup), cgroup=cgroup)
 
     def confirm(self, cgroup, timeout_s):
@@ -828,6 +990,9 @@ class UnitKillTree:
         control record, and a sweep or a fence can end it for a run whose record carries no cgroup
         without ever looking at this path. The receipt names this path, so this path is walked.
         """
+        inproc = in_process_confirm(self._daemon, cgroup, timeout_s)
+        if inproc is not None:
+            return inproc
         run_id = self.run_id_of(cgroup)
         deadline = self._clock() + timeout_s
         while True:

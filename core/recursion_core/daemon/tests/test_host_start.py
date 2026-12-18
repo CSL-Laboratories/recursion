@@ -1137,5 +1137,6 @@ class StartEntryEndsWithItsChannelTests(_Folder):
         self.assertEqual(order, ['main', ('exit', 0)])
         self.assertNotIn('_exit', inspect.getsource(plugin_host.main))
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

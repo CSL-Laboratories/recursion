@@ -45,7 +45,7 @@ Limit signal (the only thing that can trip a connection's breaker)::
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 
 CONTRACT_VERSION = "recursion.route/v0"
 
@@ -102,7 +102,7 @@ class RouteError(Exception):
         self.code, self.detail = code, detail
 
 
-def validate_request(request: object) -> dict:
+def validate_request(request: object, *, allowed_engines: Collection[str] | None = None) -> dict:
     """Return a normalised copy of ``request`` or raise ``RouteError(REQUEST_INVALID)``."""
 
     if not isinstance(request, Mapping):
@@ -119,7 +119,8 @@ def validate_request(request: object) -> dict:
     if not isinstance(route, Mapping):
         raise RouteError(REQUEST_INVALID, "route")
     engine = route.get("engine")
-    if engine not in ENGINES:
+    valid_engines = ENGINES if allowed_engines is None else allowed_engines
+    if not isinstance(engine, str) or engine not in valid_engines:
         raise RouteError(ENGINE_UNKNOWN, str(engine))
     if not isinstance(route.get("model"), str) or not route["model"]:
         raise RouteError(REQUEST_INVALID, "route.model")
@@ -141,7 +142,7 @@ def validate_request(request: object) -> dict:
     if "limits" in route:
         from recursion_core.routes.limits import validate_limits  # local: limits imports this module
 
-        validate_limits(route["limits"])
+        validate_limits(route["limits"], allowed_engines=allowed_engines)
     if engine in PROFILE_ENGINES and not isinstance(route.get("profile"), Mapping):
         raise RouteError(REQUEST_INVALID, "route.profile")
     out = dict(request)
@@ -179,7 +180,10 @@ def limit_signal(scope: str, source: str, *, model: str | None = None, reset_at:
 
     if scope not in ("connection", "model") or (scope == "model" and not model):
         raise ValueError(scope)
-    if reset_at is not None and (not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at)):
+    try:
+        if isinstance(reset_at, bool) or not isinstance(reset_at, (int, float)) or not math.isfinite(reset_at):
+            reset_at = None
+    except OverflowError:
         reset_at = None
     return {"scope": scope, "model": model if scope == "model" else None, "reset_at": reset_at, "source": source}
 

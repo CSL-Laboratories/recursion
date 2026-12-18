@@ -60,8 +60,9 @@ from typing import Callable, ContextManager
 from .approval import SCOPE_FIELDS
 from .breaker import ConnectionBreaker
 from .canonical import MAX_INT, canonical, parse
-from .errors import Refused
+from .errors import Refused, refuse_sqlite_wal_bug
 from .signing import key_id, parse_public_key, verify
+from .stores import open_store
 
 __all__ = ["PROFILE_SCHEMA", "Authority", "create_ledger"]
 
@@ -98,6 +99,7 @@ def _model_version_ok(value: object) -> bool:
 def create_ledger(path: str, anchor_public_key: str) -> None:
     """Installer step: create the ledger bound to one anchor. Refuses if it exists."""
     parse_public_key(anchor_public_key)
+    refuse_sqlite_wal_bug()  # before the file is made
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     db = sqlite3.connect(path, isolation_level=None)
@@ -123,15 +125,18 @@ class Authority:
             raise Refused("anchor_is_csl_key")
         self._anchor = anchor_public_key
         self._clock = clock
-        if not os.path.isfile(ledger_path):
-            raise Refused("ledger_missing")
         self._db = None
         try:
-            self._db = sqlite3.connect(ledger_path, isolation_level=None, check_same_thread=False,
-                                       timeout=30)
-            self._db.execute("PRAGMA synchronous=FULL")
+            # stores.open_store: the ledger, its folder, the folders above it and its side files are held to the
+            # store rules (no link, ours, not group- or world-writable), and a ledger removed after that check is
+            # never created by the open (mode=rw).
+            self._db = open_store(ledger_path, _LEDGER_MAGIC)
             self._db.execute("PRAGMA busy_timeout=30000")
             meta = dict(self._db.execute("SELECT k, v FROM meta").fetchall())
+        except Refused as refusal:
+            if refusal.code in ("ledger_missing", "ledger_invalid"):
+                raise Refused(refusal.code) from None  # the codes and empty detail this class always raised
+            raise
         except sqlite3.Error:
             if self._db is not None:
                 self._db.close()
@@ -315,7 +320,13 @@ class Authority:
                 self._db.execute("COMMIT")
             except BaseException as error:
                 failure = error
-                self._db.execute("ROLLBACK")
+                # Only while a transaction is open (a connection that cannot say is rolled back as before); a
+                # ROLLBACK that fails never replaces the error that ended the charge.
+                if getattr(self._db, "in_transaction", True):
+                    try:
+                        self._db.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass  # the error that ended the charge is the one raised
                 raise
         if failure is not None:  # only a guard whose exit swallowed it gets here: nothing was written
             raise failure

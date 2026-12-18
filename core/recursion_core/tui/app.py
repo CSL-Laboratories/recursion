@@ -19,7 +19,6 @@ Stop never waits behind an output flood or a slow read and never needs an input 
 from __future__ import annotations
 
 import collections
-import json
 import queue
 import threading
 import time
@@ -27,6 +26,7 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.tui import protocol as p
 from recursion_core.tui import sessions as s
+from recursion_core.tui.protocol import call_api
 from recursion_core.tui.events import LOG_CAP, Event, EventLog
 from recursion_core.tui.keymap import BY_ID, PLUGIN_PREFIX, Keymap, Pending, Unbound, show_sequence
 from recursion_core.tui.keys import Key, Paste
@@ -36,6 +36,10 @@ from recursion_core.tui.view import Row, color_enabled
 Dispatch = Callable[[str, dict, Callable[[str, dict, dict], None]], None]
 OUTPUT_LINES = 2000  # per run; older engine lines leave the view (the run's own record is elsewhere)
 DEFAULT_CLOSE_STOP_WAIT_MS = 2000  # matches settings.SETTINGS["tui.close_stop_wait_ms"] default
+# W1.2: 0 keeps every frame and paint as before; 120 opts in to the 120 Hz frame budget (frame_budget.py), the
+# output pane's row index (projection.py) and damage paints (damage.py). Those modules are imported only then.
+FRAME_HZ_DEFAULT = 0
+FRAME_HZ_ALLOWED = (0, 120)
 PARTIAL_CAP = 8192  # unfinished line with no newline; older cells are marked, not stored
 RUN_ROWS = 5
 HELP_ROWS = 3  # entries the open keys show at least; they take rows from the run list for them
@@ -43,6 +47,59 @@ CONDITION_ROWS = 4
 _TRUNCATED = "⟦truncated⟧"
 _CURSOR = "▏"  # where the command line's cursor is, drawn only when it is not at the end
 SESSION_LIST = object()  # ``TuiApp.pane`` when the output pane shows the session list (review 1 of #405, Sol R1)
+_ERRORS_KEPT = 1000  # error lines a session keeps; older ones leave the list, the numbering goes on
+_OUTPUTS_KEPT = 64   # runs whose output a session keeps; the oldest one not attached leaves first
+
+
+def _row_end(text: str, start: int, width: int) -> int:
+    """Where the first row ``wrap(text[start:], width)`` makes ends, read only as far as that row."""
+    used, end, n = 0, start, len(text)
+    while end < n:
+        cells = cell_width(text[end])
+        if used + cells > width and end > start:
+            break
+        used += cells
+        end += 1
+    return end
+
+
+def _clip_row(text: str, w: int) -> str:
+    if not text or _row_end(text, 0, w) == len(text):
+        return text
+    return text[:_row_end(text, 0, w - 1)] + "\u2026" if w > 1 else "\u2026"
+
+
+def _clip_inline_row(text: str, w: int) -> str:
+    if w <= 0:
+        return ""
+    if not text or _row_end(text, 0, w) == len(text):
+        return text
+    return (text[:_row_end(text, 0, w - 1)] if w > 1 else "") + "\u2026"
+
+
+def _flow_rows(text: str, w: int, style: str | None) -> list[tuple[str, str | None]]:
+    pad = "  " if w > 2 else ""
+    out: list[tuple[str, str | None]] = []
+    pos, n = 0, len(text)
+    while pos < n or not out:
+        lead = pad if out else ""
+        chunk = text[pos:_row_end(text, pos, w - len(lead))]
+        cuts = [i for i, ch in enumerate(chunk) if ch == " " and chunk[:i].strip()]
+        if pos + len(chunk) < n and cuts and (out or chunk.startswith(" ") or " " in chunk[:cuts[-1]]):
+            chunk = chunk[:cuts[-1] + 1]
+        out.append(((lead + chunk).rstrip(" ") or lead + chunk, style))
+        pos += len(chunk)
+        while pos < n and text[pos] == " ":
+            pos += 1
+    return out
+
+
+def check_frame_hz(value: object) -> int:
+    """``frame_hz`` as given, when it is one of ``FRAME_HZ_ALLOWED``; a ValueError otherwise."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value not in FRAME_HZ_ALLOWED:
+        raise ValueError(f"frame_hz must be one of {FRAME_HZ_ALLOWED}")
+    return value
 
 
 def _fmt(params: Mapping) -> str:
@@ -50,6 +107,10 @@ def _fmt(params: Mapping) -> str:
 
 
 class _Output:
+    # With frame_hz=120 the app gives an engine output a projection.RowIndex over its finished lines, changed
+    # beside them under the app's lock; ``tail`` then reads the visible rows from it. None keeps it as before.
+    index = None
+
     def __init__(self, cap: int, run_id: str) -> None:
         self.lines: collections.deque[str] = collections.deque(maxlen=cap)
         self.partial = ""
@@ -82,6 +143,11 @@ class _Output:
         if was_cut and done:
             done[0] = _TRUNCATED + done[0]
         keep = PARTIAL_CAP - len(_TRUNCATED)
+        for index, line in enumerate(done):  # a finished line is held to the cap the unfinished one is
+            text = line[len(_TRUNCATED):] if index == 0 and was_cut else line
+            if len(text) > keep:
+                self.dropped += len(text) - keep
+                done[index] = _TRUNCATED + text[-keep:]
         if len(partial) > keep:
             self.dropped += len(partial) - keep
             partial = _TRUNCATED + partial[-keep:]
@@ -94,10 +160,18 @@ class _Output:
         # beside as many new lines (round 3 of #404, Astra's required 1).
         width, self._width = self._width, -1
         self.lines.extend(done)
+        if self.index is not None:
+            self._index_lines(done)
         if width >= 0:  # the counts stay beside the lines: the same maxlen drops the same oldest ones
             self._rows.extend(len(wrap(line, width)) for line in done)
             self._width = width
         return chunk, done
+
+    def _index_lines(self, done: list[str]) -> None:
+        """The row index takes the lines just kept and drops the ones the deque dropped."""
+
+        self.index.extend(done)
+        self.index.keep_last(len(self.lines))
 
     def extend(self, rows: list[str]) -> None:
         """Rows that are display text already (a transcript's), kept as finished lines, counted as they are;
@@ -110,6 +184,8 @@ class _Output:
         # them (#404's round 3, Astra's required 1, for feed; the same order here).
         width, self._width = self._width, -1
         self.lines.extend(rows)
+        if self.index is not None:
+            self._index_lines(rows)
         if width >= 0:
             self._rows.extend(len(wrap(row, width)) for row in rows)
             self._width = width
@@ -127,6 +203,8 @@ class _Output:
 
         if not rows:
             return []
+        if self.index is not None:
+            return self._index_tail(rows, width, offset)
         if offset == 0 and rows > 0 and width == self._width and len(self._rows) == len(self.lines):
             # Following the stream needs only the visible suffix of a counted history.
             latest = wrap(self.partial, width) if self.partial else []
@@ -147,6 +225,21 @@ class _Output:
             if first <= start:
                 break
             top = first
+        return out
+
+    def _index_tail(self, rows: int, width: int, offset: int) -> list[str]:
+        """``tail`` read from the row index: the same rows, found by a tree descent (cold) or from the last
+        window (warm), never by wrapping or counting the whole history."""
+
+        self.index.set_width(width)  # nothing changes at the same width
+        kept = self.index.total_rows()
+        latest = wrap(self.partial, width) if self.partial else []
+        end = max(0, kept + len(latest) - offset)
+        start = max(0, end - rows)
+        out: list[str] = []
+        if start < kept:
+            out = self.index.project(start, min(end, kept) - start, width)[1]
+        out += latest[max(0, start - kept):max(0, end - kept)]
         return out
 
     def counts(self, width: int) -> list[int]:
@@ -173,9 +266,10 @@ class TuiApp:
                  width: int = 100, height: int = 30, stale_after_s: float = 10.0,
                  dispatch: Dispatch | None = None, output_lines: int = OUTPUT_LINES,
                  log_cap: int = LOG_CAP, keymap: Keymap | None = None,
-                 close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS) -> None:
+                 close_stop_wait_ms: int = DEFAULT_CLOSE_STOP_WAIT_MS, frame_hz: int = FRAME_HZ_DEFAULT) -> None:
         if isinstance(close_stop_wait_ms, bool) or not isinstance(close_stop_wait_ms, int) or close_stop_wait_ms < 0:
             raise ValueError("close_stop_wait_ms must be a non-negative integer")
+        self.frame_hz = check_frame_hz(frame_hz)
         self._api, self._clock = api, clock
         self.close_stop_wait_ms = close_stop_wait_ms
         self.keymap = (keymap or Keymap.default()).for_client()  # its own pending sequence (review 1 of #404)
@@ -201,6 +295,7 @@ class TuiApp:
         self.shown: dict[tuple[str, str], tuple[str, str]] = {}  # conditions as last logged
         self._uncertain: dict[str, str] = {}  # per run, until the API lists that run with no unconfirmed Stop
         self.errors: list[str] = []
+        self._errors_trimmed = 0
         self.last_error: Event | None = None  # kept here too, so a bounded log cannot drop it
         self.mode, self.line, self.stop_target = "keys", "", None
         self.cursor = 0  # the command line's insertion point, 0..len(line)
@@ -674,7 +769,18 @@ class TuiApp:
                 return
             out = self.outputs.get(run_id)
             if out is None:
+                if len(self.outputs) >= _OUTPUTS_KEPT:
+                    for old in self.outputs:
+                        if old != self.attached:
+                            del self.outputs[old]
+                            break
                 out = self.outputs[run_id] = _Output(self._output_lines, run_id)
+                if self.frame_hz:  # the row index and SWAR sanitizer are made only here, under the lock
+                    from recursion_core.tui.projection import RowIndex
+                    from recursion_core.tui.swar import SwarSanitizer
+
+                    out.index = RowIndex(self._pane_width())
+                    out.sanitizer = SwarSanitizer()
             before = out.partial
             chunk, done = out.feed(text)
             if self.scroll and self.pane is None and run_id == self.attached:
@@ -941,7 +1047,7 @@ class TuiApp:
         fold = pattern == pattern.lower()
         needle = pattern.lower() if fold else pattern
         n, w = len(src), self._pane_width()
-        counts = [len(wrap(line, w)) for line in src]
+        counts = out.counts(w)
         below = 0  # display rows under the pane's newest row
         shown = n - 1
         while shown > 0 and below + counts[shown] <= self.scroll:  # the line holding the pane's newest row
@@ -1088,7 +1194,8 @@ class TuiApp:
         return dict(sorted(found.items(), key=lambda kv: p.LABELS.index(kv[0][0])))
 
     def conditions(self) -> list[tuple[str, str]]:
-        return list(self._current().values())
+        with self._lock:
+            return list(self._current().values())
 
     def sync_conditions(self) -> None:
         """Log each condition that appeared, changed or cleared since the last sync; nothing else."""
@@ -1135,28 +1242,12 @@ class TuiApp:
         w, h = self.width, self.height
 
         def clip(text: str) -> str:  # a clipped row ends in "…"; the transcript has it all
-            parts = wrap(text, w) if text else [""]
-            if len(parts) == 1:
-                return parts[0]
-            return wrap(text, w - 1)[0] + "…" if w > 1 else "…"
+            return _clip_row(text, w)
 
         def flow(text: str, style: str | None) -> list[tuple[str, str | None]]:
             # all of ``text`` on as many rows as it needs, broken at a space when one fits (later rows
             # indented): a run id is never cut off at the width
-            pad = "  " if w > 2 else ""
-            out, rest = [], text
-            while rest or not out:
-                lead = pad if out else ""
-                chunk = wrap(rest, w - len(lead))[0]
-                # break only at a space after a word, never inside leading indentation (a name row's "  "
-                # would otherwise become a blank row that spends the condition budget; bot review 4511719145)
-                cuts = [i for i, ch in enumerate(chunk) if ch == " " and chunk[:i].strip()]
-                if len(chunk) < len(rest) and cuts and (out or chunk.startswith(" ") or " " in chunk[:cuts[-1]]):
-                    # (the first row never breaks right after its "LABEL:", so the label keeps its text)
-                    chunk = chunk[:cuts[-1] + 1]
-                out.append(((lead + chunk).rstrip(" ") or lead + chunk, style))
-                rest = rest[len(chunk):].lstrip(" ")
-            return out
+            return _flow_rows(text, w, style)
 
         def names(label: str, found: list[tuple[str, str]]) -> list[tuple[str, str | None, int]]:
             # each subject (a run id, or "api"/"answer"/"view") whole, packed on indented rows;
@@ -1321,7 +1412,9 @@ class TuiApp:
             omitted = n - count
             body = ", ".join(names[:count])
             candidate = f"{label}: {body}" if omitted == 0 else f"{label}: {body} ({omitted} more not named here)"
-            if sum(cell_width(c) for c in candidate) > width:
+            cells = (len(candidate) if candidate.isascii() and candidate.isprintable()
+                     else sum(cell_width(c) for c in candidate))
+            if cells > width:
                 break
             line = candidate
         return line
@@ -1354,12 +1447,7 @@ class TuiApp:
 
         def clip(text: str) -> str:
             # strictly fewer cells than the terminal, even at widths 1 and 2 (bot review 4511540618)
-            if w <= 0:
-                return ""
-            parts = wrap(text, w) if text else [""]
-            if len(parts) == 1:
-                return parts[0]
-            return (wrap(text, w - 1)[0] if w > 1 else "") + "…"
+            return _clip_inline_row(text, w)
 
         labels = ",".join(dict.fromkeys(label for label, _ in self.shown.values())) or "none"
         mode = "watch_only" if self.watch_only else "live"
@@ -1428,20 +1516,12 @@ class TuiApp:
 
     def _error(self, line: str) -> None:
         self.errors.append(line)
-        self.last_error = self._emit("error", "recursion", f"error {len(self.errors)}: {line}")
-
-
-def call_api(api, method: str, params: dict) -> dict:
-    """One control API call. A transport failure becomes a typed answer, not a crash."""
-
-    try:
-        # run.list follows next_after to the last page, as the CLI's list does (ADV1-5).
-        answer = p.list_all_runs(api.call, params) if method == "run.list" else api.call(method, dict(params))
-    except Exception as err:  # the API client's own failure is shown as unavailable, never as success
-        return {"code": p.UNAVAILABLE, "detail": type(err).__name__}
-    if not isinstance(answer, dict):
-        return {"code": p.UNAVAILABLE, "detail": "answer_not_object"}
-    return json.loads(json.dumps(answer, default=str))  # a private copy: the view never aliases API state
+        number = len(self.errors) + self._errors_trimmed  # the same number the unbounded list gave
+        if len(self.errors) > _ERRORS_KEPT:
+            gone = len(self.errors) - _ERRORS_KEPT
+            del self.errors[:gone]
+            self._errors_trimmed += gone
+        self.last_error = self._emit("error", "recursion", f"error {number}: {line}")
 
 
 class Loop:
@@ -1455,10 +1535,12 @@ class Loop:
     def __init__(self, app: TuiApp, api, *, sink: Callable[[list[Row]], None] | None = None,
                  tick_s: float = 1 / 60, drain_budget_s: float = 0.008, event_cap: int = 50_000,
                  render: Callable[[], list[Row]] | None = None,
-                 size: Callable[[], tuple[int, int]] | None = None) -> None:
+                 size: Callable[[], tuple[int, int]] | None = None,
+                 pace_slots: bool = False, clock: Callable[[], float] | None = None) -> None:
         self.app, self._api, self._sink, self._size = app, api, sink, size
         self._render = render or app.frame  # inline mode paints from the log and needs no frame
         self.tick_s, self.drain_budget_s, self.event_cap = tick_s, drain_budget_s, event_cap
+        self._pace_slots, self._clock = pace_slots, clock
         self._keys: queue.SimpleQueue = queue.SimpleQueue()
         self._answers: queue.SimpleQueue = queue.SimpleQueue()
         self._events: collections.deque = collections.deque()
@@ -1537,18 +1619,10 @@ class Loop:
                 break
             done(method, params, answer)
 
-    def run(self) -> None:
-        self.app.open()
-        while not self._halt.is_set() and not self.app.closed:
-            wait_s = self.tick_s
-            remaining = self.app.close_wait_remaining()
-            if remaining is not None:
-                wait_s = min(wait_s, remaining)
-            self._wake.wait(wait_s)
-            self._wake.clear()
-            self.tick()
+    def _now(self) -> float:
+        return time.monotonic() if self._clock is None else self._clock()
 
-    def tick(self) -> None:
+    def _drain_inputs(self) -> None:
         app = self.app
         self._drain_answers()  # 1. ready answers first: a same-tick Stop answer lands before quit
         while True:  # 2. keys before output: Stop never waits behind output
@@ -1562,14 +1636,57 @@ class Loop:
                 break
         self._drain_answers()
         app.finish_close_if_due()
-        deadline = time.monotonic() + self.drain_budget_s  # 3. engine output, time-sliced
-        while time.monotonic() < deadline:
+
+    def run(self) -> None:
+        self.app.open()
+        if not self._pace_slots:
+            while not self._halt.is_set() and not self.app.closed:
+                wait_s = self.tick_s
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                self._wake.wait(wait_s)
+                self._wake.clear()
+                self.tick()
+            return
+        slot_s = self.tick_s
+        next_slot = self._now()
+        while not self._halt.is_set() and not self.app.closed:
+            now = self._now()
+            if now < next_slot:
+                wait_s = next_slot - now
+                remaining = self.app.close_wait_remaining()
+                if remaining is not None:
+                    wait_s = min(wait_s, remaining)
+                if wait_s > 0:
+                    self._wake.wait(wait_s)
+                self._wake.clear()
+                if self._halt.is_set() or self.app.closed:
+                    break
+                now = self._now()
+                if now < next_slot:
+                    self._drain_inputs()
+                    continue
+            missed = int((now - next_slot) // slot_s) + 1
+            next_slot += missed * slot_s
+            self.tick(slot_deadline=next_slot)
+
+    def tick(self, *, slot_deadline: float | None = None) -> None:
+        app = self.app
+        self._drain_inputs()
+        now = self._now()
+        if slot_deadline is not None:
+            reserve = min(self.tick_s * 0.25, 0.002)
+            drain_s = min(self.drain_budget_s, max(0.0, slot_deadline - now - reserve))
+            deadline = now + drain_s
+        else:
+            deadline = now + self.drain_budget_s  # 3. engine output, time-sliced
+        while self._now() < deadline:
             with self._events_lock:
-                batch = [self._events.popleft() for _ in range(min(256, len(self._events)))]
-            if not batch:
+                event = self._events.popleft() if self._events else None
+            if event is None:
                 break
-            for event in batch:
-                app.on_event(event)
+            app.on_event(event)
             if not self._keys.empty():
                 break
         if self.dropped_events:

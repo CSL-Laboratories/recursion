@@ -40,12 +40,17 @@ class RealEntryTests(unittest.TestCase):
         config = tmp / 'config' / 'recursion'
         fx.write_install(config, grants=[fx.grant_for(fx.OPERATOR_SOURCE)])
         fx.write_plugin(config / 'plugins' / 'fixture')
+        fx.ensure_revocation_store(tmp / 'state' / 'recursion')
         runtime = tmp / 'runtime'
         runtime.mkdir(mode=0o700)
         env = {'PATH': str(bins), 'HOME': str(tmp), 'XDG_RUNTIME_DIR': str(runtime),
                'XDG_STATE_HOME': str(tmp / 'state'), 'XDG_CONFIG_HOME': str(tmp / 'config'),
                'PYTHONPATH': str(Path(__file__).resolve().parents[3]),
                'R4_SWEEPS': str(tmp / 'sweeps'), 'PYTHONDONTWRITEBYTECODE': '1'}
+        stub = tmp / 'sqlite_stub'   # the child daemon runs on a stubbed repaired SQLite, as this module does
+        stub.mkdir()
+        (stub / 'sitecustomize.py').write_text('import sqlite3\nsqlite3.sqlite_version = "3.53.1"\n')
+        env['PYTHONPATH'] = str(stub) + os.pathsep + env['PYTHONPATH']
         log_path = tmp / 'daemon.log'
         with log_path.open('w') as log:
             child = subprocess.Popen([sys.executable, '-X', 'gil=0', '-B', '-m', 'recursion_core.daemon',
@@ -79,5 +84,6 @@ class RealEntryTests(unittest.TestCase):
                 child.wait(timeout=15)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

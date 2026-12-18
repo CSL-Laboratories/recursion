@@ -27,6 +27,7 @@ SCRIPT = ROOT / ".github" / "scripts" / "linear_pr_sync.py"
 WORKFLOW = ROOT / ".github" / "workflows" / "linear-pr-sync.yml"
 AGENTS = ROOT / "AGENTS.md"
 CLAUDE = ROOT / "CLAUDE.md"
+GOVERNANCE = ROOT / "docs" / "AGENT-GOVERNANCE.md"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
 
 
@@ -672,11 +673,15 @@ class HttpGuardTests(unittest.TestCase):
 
 
 class WorkflowAndDocsTests(unittest.TestCase):
-    def test_agents_and_claude_are_identical(self) -> None:
-        self.assertEqual(AGENTS.read_text(encoding="utf-8"), CLAUDE.read_text(encoding="utf-8"))
+    def test_claude_points_to_agents_and_governance(self) -> None:
+        claude = CLAUDE.read_text(encoding="utf-8")
+        agents = AGENTS.read_text(encoding="utf-8")
+        self.assertIn("AGENTS.md", claude)
+        self.assertIn("docs/AGENT-GOVERNANCE.md", claude)
+        self.assertIn("docs/AGENT-GOVERNANCE.md", agents)
 
     def test_docs_require_grok_bots_to_read_pr_sync_comments(self) -> None:
-        text = AGENTS.read_text(encoding="utf-8")
+        text = GOVERNANCE.read_text(encoding="utf-8")
         self.assertIn("linear-pr-sync.yml", text)
         self.assertIn("Grok Bots", text)
         self.assertIn("pr-sync", text)

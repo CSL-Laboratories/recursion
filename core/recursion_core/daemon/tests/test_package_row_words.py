@@ -548,5 +548,6 @@ class ImportClassificationHardeningTests(RowWordsCase):
         encoded = findings[0]['detail'].encode('utf-8')
         self.assertIn(b'\\udce9', encoded)
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     unittest.main()

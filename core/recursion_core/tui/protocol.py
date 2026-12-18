@@ -18,6 +18,7 @@ states are readable without colour (the operator plugin's O7 ``o7.operator.v0`` 
 from __future__ import annotations
 
 import argparse
+import json
 import shlex
 from collections.abc import Callable, Mapping
 
@@ -88,7 +89,7 @@ def parse_command(line: str) -> tuple[str, dict]:
     if ns.command in ("status", "stop"):
         return METHODS[ns.command], {"run_id": ns.run_id}
     params = {"tenant": ns.tenant, "engine": ns.engine, "prompt": ns.prompt}
-    if ns.client_key:
+    if ns.client_key is not None:
         params["client_key"] = ns.client_key
     return METHODS["start"], params
 
@@ -197,3 +198,19 @@ def list_all_runs(call: Callable[[str, dict], dict], params: Mapping | None = No
             return {"code": LIST_INCOMPLETE, "detail": "answer_not_object", "pages": pages}
         if answer.get("code") != "ok":
             return answer
+
+
+def call_api(api, method: str, params: dict) -> dict:
+    """One control API call. A transport failure becomes a typed answer, not a crash."""
+
+    try:
+        # run.list follows next_after to the last page, as the CLI's list does (ADV1-5).
+        answer = list_all_runs(api.call, params) if method == "run.list" else api.call(method, dict(params))
+    except Exception as err:  # the API client's own failure is shown as unavailable, never as success
+        return {"code": UNAVAILABLE, "detail": type(err).__name__}
+    if not isinstance(answer, dict):
+        return {"code": UNAVAILABLE, "detail": "answer_not_object"}
+    try:
+        return json.loads(json.dumps(answer, default=str))  # keep the view independent of API state
+    except (TypeError, ValueError, OverflowError, RecursionError):
+        return {"code": UNAVAILABLE, "detail": "answer_not_serializable"}

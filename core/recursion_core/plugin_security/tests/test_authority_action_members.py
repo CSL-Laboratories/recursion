@@ -67,5 +67,6 @@ class ActionMemberTests(unittest.TestCase):
         self.assertEqual(self._charge(["order.submit"])["spent_minor"], 1)
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == "__main__":
     unittest.main()

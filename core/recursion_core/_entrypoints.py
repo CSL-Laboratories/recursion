@@ -2,7 +2,10 @@
 
     recursiond install | upgrade | uninstall    the per-user systemd unit (control/commands/setup.py)
     recursiond provision                        unit, stores and the route homes' custody root
-    recursiond doctor [--json]                  report this machine; no daemon is required
+    recursiond doctor [--json] [--show-remediation] [--show-native]
+                                                report this machine; no daemon is required
+    recursiond config-view [--preset personal|power|enterprise] [--operator]
+                                                print the redacted agent or operator flat config view
     recursiond observe [--json]                 local tool setup, owner-only record
     recursiond import --from codex|claude|cursor --dry-run
                                                 print a proposed config and write nothing
@@ -10,11 +13,15 @@
     recursiond serve [daemon options]           run the daemon in the foreground
     recursiond tui [TUI options]                the terminal UI against the running daemon (options go to it)
     recursiond --version                        print the installed csl-recursion version
+    recursiond explain CODE | -                 what a refusal code means and what to run next
+    recursiond --human COMMAND                  the same command, its answer printed for a person
 
 Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
 before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
 provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
-it prints one line per check. ``observe`` prints one JSON object with or without ``--json``;
+it prints one line per check. ``--show-remediation`` adds settings to copy for each adapter
+whose telemetry is not turned off (a ``remediation`` key with ``--json``); it writes no file.
+``observe`` prints one JSON object with or without ``--json``;
 secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints
 one JSON object. 0 is ok, 1 a refusal, a report that has a fail, or a socket that did not
 answer, 2 a usage error.
@@ -50,16 +57,55 @@ _DESCRIPTION = ("Recursion's per-user daemon and its installer. Linux only. "
 def _configure_doctor(parser) -> None:
     parser.add_argument("--json", action="store_true",
                         help="print one doctor report; without this, print one line per check")
+    parser.add_argument("--show-remediation", dest="show_remediation", action="store_true",
+                        help="also print settings that turn off each adapter's telemetry; "
+                             "Recursion writes no adapter config")
+    parser.add_argument("--show-native", dest="show_native", action="store_true",
+                        help="also report optional native accelerator probe status and ABI tag")
+
+
+def _native_status() -> dict:
+    import recursion_core._native as native_probe  # ast.Import: nested ImportFrom set stays unchanged
+
+    loaded = native_probe.probe() is not None
+    return {
+        "build_tag": native_probe.build_tag(),
+        "disabled": os.environ.get(native_probe.SWITCH) == "0",
+        "free_threaded_build": native_probe.free_threaded_build(),
+        "loaded": loaded,
+        "module": native_probe.MODULE,
+    }
 
 
 def _handle_doctor(args) -> int:
     import recursion_core.setup.doctor as doctor
 
     report = doctor.run(None)
+    # Printed from the report's rows: nothing is read again and no adapter file is written.
+    show = getattr(args, "show_remediation", False) is True
+    show_native = getattr(args, "show_native", False) is True
+    native = _native_status() if show_native else None
     if args.json:
-        print(json.dumps(report, sort_keys=True))
+        payload = dict(report)
+        if show:
+            import recursion_core.setup.adapter_posture as adapter_posture
+
+            payload["remediation"] = adapter_posture.remediation(report)
+        if native is not None:
+            payload["native"] = native
+        print(json.dumps(payload, sort_keys=True))
     else:
         sys.stdout.write(doctor.text(report))
+        if show:
+            import recursion_core.setup.adapter_posture as adapter_posture
+
+            sys.stdout.write(adapter_posture.remediation_text(report))
+        if native is not None:
+            state = "ok" if native["loaded"] else "fallback"
+            sys.stdout.write(
+                f"native.accelerator: {state}  module={native['module']} "
+                f"build_tag={native['build_tag']} disabled={str(native['disabled']).lower()}\n"
+            )
     return doctor.exit_code(report)
 
 
@@ -109,11 +155,44 @@ def _handle_up(_args) -> int:
     return up.command()
 
 
+def _configure_explain(parser) -> None:
+    parser.add_argument("code", help="a refusal code, or - to read one JSON answer from stdin")
+
+
+def _handle_explain(args) -> int:
+    import recursion_core.control.recovery as recovery  # an ast.Import: the nested ImportFrom set is unchanged
+
+    return recovery.explain_command(args.code, sys.stdin, sys.stdout, human=getattr(args, "human", False),
+                                    environ=os.environ)
+
+
+def _configure_config_view(parser) -> None:
+    parser.add_argument("--preset", default="personal", choices=("personal", "power", "enterprise"),
+                        help="preset to inspect: personal, power or enterprise")
+    parser.add_argument("--operator", action="store_true",
+                        help="print operator provenance view instead of the redacted agent view")
+
+
+def _handle_config_view(args) -> int:
+    import recursion_core.setup.config_introspect as config_introspect  # ast.Import: keeps ImportFrom set unchanged
+
+    eff = config_introspect.effective_config(args.preset)
+    out = config_introspect.explain_for_operator(eff) if getattr(args, "operator", False) else config_introspect.agent_json(eff)
+    sys.stdout.write(out)
+    return EXIT_OK
+
+
+# Commands that print for a person themselves under --human; every other command's output is held and rendered.
+_SELF_RENDERING = ("explain",)
+
+
 # Later cogs append a row: (name, help, configure, handle). configure adds that command's options.
 # This is the one SUBCOMMANDS table. Doctor owns it; a later draft appends its row here.
 SUBCOMMANDS = (
     ("doctor", "report what is ok, warn, fail or unknown on this machine",
      _configure_doctor, _handle_doctor),
+    ("config-view", "print the redacted agent or operator flat configuration view for a preset",
+     _configure_config_view, _handle_config_view),
     ("observe", "report local tool setup into an owner-only record; secret values stay out",
      _configure_observe, _handle_observe),
     ("import", "print a proposed Recursion config and write nothing",
@@ -122,6 +201,9 @@ SUBCOMMANDS = (
      _configure_plain, _handle_provision),
     ("up", "start the per-user unit and print the GUI address when the socket answers",
      _configure_plain, _handle_up),
+    ("explain", "say what a refusal code means and what to run next; put --human first to print any "
+                "command's answer for a person",
+     _configure_explain, _handle_explain),
 )
 
 
@@ -136,6 +218,12 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    human = argv[:1] == ["--human"]  # only as the first word, so no command's own value is ever read as it
+    if human:
+        argv = argv[1:]
+        if argv[:1] in (["serve"], ["tui"]):  # each hands the terminal or the process to another program
+            print(f"usage error: --human does not apply to {argv[0]}", file=sys.stderr)
+            return EXIT_USAGE
     if argv[:1] == ["serve"]:
         return serve(argv[1:])
     if argv[:1] == ["--version"]:  # like --help, answered on every system: it reads only the package metadata
@@ -143,6 +231,8 @@ def main(argv=None) -> int:
     if argv[:1] == ["tui"] and len(argv) == 2 and argv[1] in ("-h", "--help", "--version"):
         return _tui(argv[1:])
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
+        if human:
+            return _refuse_human("platform_unsupported", _platform_detail())
         return _refuse("platform_unsupported", _platform_detail())
     if argv[:1] == ["tui"]:  # like serve: everything after it is the TUI's own, untouched by this parser
         return _tui(argv[1:])
@@ -174,8 +264,14 @@ def main(argv=None) -> int:
         print("usage error: a command is required", file=sys.stderr)
         return EXIT_USAGE
     if args.command in handlers:
+        if human:
+            args.human = True
+            if args.command not in _SELF_RENDERING:
+                return _as_human(handlers[args.command], args)
         return handlers[args.command](args)
     args.out, args.err = sys.stdout, sys.stderr
+    if human:
+        return _as_human(lambda parsed: setup.dispatch(parsed, None), args)
     return setup.dispatch(args, None)
 
 
@@ -236,6 +332,32 @@ def _platform_detail() -> str:
 def _refuse(code: str, detail: str) -> int:
     print(json.dumps({"code": code, "detail": detail}, sort_keys=True), file=sys.stdout)
     return EXIT_REFUSED
+
+
+def _refuse_human(code: str, detail: str) -> int:
+    import recursion_core.control.recovery as recovery
+
+    sys.stdout.write(recovery.render_answer({"code": code, "detail": detail},
+                                            color=recovery.color_wanted(sys.stdout, os.environ)))
+    return EXIT_REFUSED
+
+
+def _as_human(handle, args) -> int:
+    """Run ``handle`` with stdout held, then print what it printed, for a person. The exit status is the
+    handler's own. Without a leading --human this is never called, so every JSON byte stays as it is."""
+    import io
+    import recursion_core.control.recovery as recovery
+
+    real, held = sys.stdout, io.StringIO()
+    sys.stdout = held
+    try:
+        if hasattr(args, "out"):
+            args.out = held
+        status = handle(args)
+    finally:
+        sys.stdout = real
+    real.write(recovery.render_output(held.getvalue(), color=recovery.color_wanted(real, os.environ)))
+    return status
 
 
 if __name__ == "__main__":

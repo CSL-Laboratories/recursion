@@ -1274,6 +1274,7 @@ class PluginWayRaceTests(unittest.TestCase):
                                                                   time.monotonic() - started))
 
 
+from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 if __name__ == '__main__':
     if sys.argv[1:2] == ['race']:
         builds = int(sys.argv[2]) if len(sys.argv) > 2 else PLUGIN_RACE_BUILDS

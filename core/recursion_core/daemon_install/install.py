@@ -610,8 +610,12 @@ def _lock_profile(paths: Owned, held: contextlib.ExitStack) -> str:
             if deadline is not None and time.monotonic() >= deadline:
                 os.close(fd)
                 raise InstallRefused("install_running", _RUNNING.format(home=_shown(paths.home))) from None
-            time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
-                                                                                deadline - time.monotonic())))
+            try:
+                time.sleep(INSTALL_LOCK_POLL if deadline is None else max(0.0, min(INSTALL_LOCK_POLL,
+                                                                                    deadline - time.monotonic())))
+            except BaseException:  # an interrupt while it waits (Ctrl+C) gives the folder back, as a refusal does
+                os.close(fd)
+                raise
             continue
         except OSError as exc:
             os.close(fd)
@@ -1659,10 +1663,12 @@ def upgrade(roots: Roots, exec_args: tuple[str, ...], *, anchor_public_key: str 
             if homes:
                 run.made_at(paths.homes)
             check_private_dir(paths.state_root, paths.homes, required=True)  # as made, or as another caller made it
-            if current:
-                still_holds(paths.unit, read)  # the bytes read, first: an in-place rewrite shows here
-                still_names(paths.unit, info)  # last: the path still names the file that was read
-            else:
+            # The unit read is checked again whether it is kept or replaced: the bytes read, first (an in-place
+            # rewrite shows here), then the path, last (it still names the file that was read). A unit edited
+            # after it was judged above (``state_elsewhere``) is refused, never written over.
+            still_holds(paths.unit, read)
+            still_names(paths.unit, info)
+            if not current:
                 replace_regular(paths.unit, unit, _UNIT_MODE, published=published.append)
         except BaseException as exc:
             if published:  # the new unit replaced the old: what it needs stays with it

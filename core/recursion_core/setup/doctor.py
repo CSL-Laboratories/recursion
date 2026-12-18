@@ -14,6 +14,20 @@ returns one check body, or a list of them (``engine.binary``, one per engine). A
 file) and ``engine.binary`` (``shutil.which`` and ``--version`` with a timeout, no model
 call, and an empty home so the command is not pointed at a sign-in file).
 
+Two checks report the event store's ground. ``store.sqlite`` is the SQLite library this
+interpreter loaded (``sqlite3.sqlite_version``): fail on a version with the WAL reset bug, as
+SQLite's own pages name it (3.51.2 and older, except 3.44.6 and later in 3.44 and 3.50.7 and
+later in 3.50, and the withdrawn 3.52.0), ok on every other. ``store.filesystem`` is
+the file-system type of the state folder (after ``XDG_STATE_HOME``), read through the
+installer's one reading of the disk, ``daemon_install.install.store_ground``: the folder is
+walked as the kernel resolves it to its nearest folder that is there, and the type is the one
+``recursiond install`` would judge for it, so the row and the install never give two answers
+for one folder. Fail on a kind the installer refuses (``REFUSED_FILESYSTEMS``: 9p, v9fs,
+drvfs, overlay, nfs, nfs4, cifs, smb3), or when the folder lies under the WSL automount root
+``/mnt/``; unknown when the disk cannot be told (the installer's own words name why) or the
+type cannot be read. They run on the live host, and under a probe map only when the map
+names them. They report; nothing is refused because of them.
+
 On the live host only, three more checks run. ``plugin.config`` is the plugin config
 folder. ``plugin.revocation`` is the revocation store (``check_store``, which does not
 open it). ``plugin.installed`` is one row per installed plugin: its id, version, trust,
@@ -28,6 +42,13 @@ revocation store that cannot be inspected (a denied or relative ``XDG_STATE_HOME
 directory that cannot be searched, an unexpected error while checking it) is not taken
 as empty: each installed plugin's trust is reported unknown. The report adds no key to
 ``install.json`` and no manifest field, and it does not change the daemon.
+
+On the live host only, ``adapter.telemetry`` is one row per engine CLI adapter
+(``claude``, ``codex``, ``gemini``, ``opencode``): its local telemetry posture, read by
+``adapter_posture`` from the documented opt-out environment variables and one settings
+file per adapter. No adapter runs, nothing is written and no sign-in path is opened.
+Besides those switches only ``PATH`` (to find the commands) and the home folder are read. Its state is ok (hardened), warn (partial or default_enabled) or
+unknown (not_detected or unparseable), never fail, so it never changes the exit code.
 
 Recursion installs no engine. A missing engine binary is unknown, not ok.
 """
@@ -44,6 +65,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import threading
 from pathlib import Path
 
 # None: today's account probes. A string: those probes read this directory and
@@ -61,7 +83,30 @@ _IDS = (
     "store.breaker",
     "engine.binary",
 )
+# The event store's ground. Live (first of ``_LIVE_ONLY_IDS``, so a live report keeps them right after
+# ``_IDS``), and under a probe map only when the map names them, so a map written for ``_IDS`` gives the
+# report it gave before and never invents them.
+_GROUND_IDS = ("store.sqlite", "store.filesystem")
 _STATES = ("ok", "warn", "fail", "unknown")
+# The WAL reset bug, as SQLite's own pages describe it: present from 3.7.0 to 3.51.2, repaired
+# in 3.51.3 and later and in the backports 3.44.6 and 3.50.7. Per line (major, minor): the first
+# patch release that carries the repair, or None when no release of that line is said to carry
+# it; a line newer than every row carries it, any other line has the bug. Append-only: a later
+# backport is a new row.
+_SQLITE_WAL_RESET_REPAIRED = {
+    (3, 44): 6,
+    (3, 50): 7,
+    (3, 51): 3,
+    # 3.52.0 was withdrawn; SQLite's pages do not say it carries the repair (3.53.0 lists it).
+    (3, 52): None,
+}
+# The first SQLite with WAL mode. An older one cannot have the WAL reset bug, and SQLite's pages
+# name none of them unaffected.
+_SQLITE_FIRST_WAL = (3, 7, 0)
+# The WSL automount root. The base has no WSL probe module to read it from.
+_WSL_AUTOMOUNT = "/mnt/"
+_GROUND_STEP = ("set XDG_STATE_HOME to a folder on a local Linux file system such as ext4 and run recursiond "
+                "install (or upgrade)")
 _UNIT_NAME = "recursion-daemon.service"
 _STORE_DIR = "plugin-security"
 _LEDGER_FILE = "ledger.sqlite3"
@@ -80,7 +125,9 @@ _COMMANDS = {
 _ENGINE_NEXT = "install the engine the operator configured; Recursion installs no engine"
 # Live host only. A probe map stands in for ``_IDS`` and does not invent plugin or backend rows.
 _PLUGIN_IDS = ("plugin.config", "plugin.revocation", "plugin.installed")
-_LIVE_ONLY_IDS = ("backend.cryptography",) + _PLUGIN_IDS
+# Live host only, after the plugin rows. Its rows are never fail.
+_POSTURE_IDS = ("adapter.telemetry",)
+_LIVE_ONLY_IDS = _GROUND_IDS + ("backend.cryptography",) + _PLUGIN_IDS + _POSTURE_IDS
 _TRUST_CODES = frozenset({
     "signature_valid_trusted_key",
     "signature_invalid",
@@ -120,14 +167,68 @@ def run(probes=None, *, root=None) -> dict:
         _ROOT.reset(token)
 
 
+# The live probes that wait on a child process (systemctl, loginctl and each engine's --version). They read
+# nothing another probe writes and import nothing another imports, so they run at once; rows keep _IDS order.
+_AT_ONCE = ("systemd.user_manager", "systemd.linger", "engine.binary")
+
+
 def _collect(probes) -> dict:
+    early = {}
+    if probes is None:  # injected probes run one after another, in _IDS order, as before
+        early = dict(zip(_AT_ONCE, _at_once([lambda check_id=check_id: _invoke(check_id, None)
+                                             for check_id in _AT_ONCE])))
     checks = []
     for check_id in _IDS:
-        checks.extend(_invoke(check_id, probes))
+        checks.extend(early[check_id] if check_id in early else _invoke(check_id, probes))
     if probes is None:
         for check_id in _LIVE_ONLY_IDS:
             checks.extend(_invoke(check_id, None))
+    else:  # a probe map gets a ground row only when it names it
+        for check_id in _GROUND_IDS:
+            if check_id in probes:
+                checks.extend(_invoke(check_id, probes))
     return {"generated_at": _now(), "checks": checks}
+
+
+def _at_once(calls) -> list:
+    """Each zero-argument call of ``calls`` on its own thread; their results in the order given.
+
+    Every call runs in its own copy of the caller's context, so the doctor root ``run`` set (``_ROOT``) is the
+    root each probe reads. A thread does not carry it by itself: a new thread starts with an empty context on
+    CPython 3.12 and 3.13 and with a copy only where threads inherit it (the free-threaded 3.14 default), so
+    without the copy a confined run would ask this account on one interpreter and not on the other. What a call
+    raises (any exception, an interrupt too) is raised here once the calls before it have finished, the first
+    in the given order, as running them in turn would raise it. The threads are daemon threads, so an interrupt
+    of the caller does not wait out a probe's child timeout. Where no thread can be started, the rest run here.
+    """
+    if len(calls) < 2:
+        return [call() for call in calls]
+    results = [None] * len(calls)
+    raised = [None] * len(calls)
+
+    def run_one(index, context, call):
+        try:
+            results[index] = context.run(call)
+        except BaseException as exc:  # noqa: BLE001 - raised again by the caller, in order
+            raised[index] = exc
+
+    threads = []
+    for index, call in enumerate(calls):
+        thread = threading.Thread(target=run_one, args=(index, contextvars.copy_context(), call),
+                                  name=f"recursion-doctor-{index}", daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:  # no thread to be had: this call and the rest run here, in turn
+            break
+        threads.append(thread)
+    for index, call in enumerate(calls):
+        if index < len(threads):
+            threads[index].join()
+        else:
+            run_one(index, contextvars.copy_context(), call)
+        if raised[index] is not None:
+            raise raised[index]
+    return results
 
 
 def _injected_home():
@@ -459,6 +560,86 @@ def _probe_ledger():
 def _probe_breaker():
     from recursion_core.plugin_security.stores import BREAKER_MAGIC
     return _probe_store(_BREAKER_FILE, BREAKER_MAGIC)
+
+
+def _probe_sqlite():
+    import sqlite3
+
+    found = sqlite3.sqlite_version
+    try:
+        version = tuple(int(part) for part in found.split("."))
+    except (AttributeError, TypeError, ValueError):
+        return _body("unknown", f"the SQLite version {found!r} could not be read")
+    line, patch = version[:2], (version + (0, 0))[2]
+    if line in _SQLITE_WAL_RESET_REPAIRED:
+        first = _SQLITE_WAL_RESET_REPAIRED[line]
+        repaired = first is not None and patch >= first
+    else:
+        repaired = line > max(_SQLITE_WAL_RESET_REPAIRED)
+    if repaired:
+        return _body("ok", f"SQLite {found} is loaded")
+    withdrawn = _SQLITE_WAL_RESET_REPAIRED.get(line, 0) is None
+    before_wal = line + (patch,) < _SQLITE_FIRST_WAL
+    if withdrawn or before_wal:
+        # Only versions that pass, named from the table: the lines newer than every row, then each
+        # line's first repaired release; no range that holds a version this row fails.
+        top = max(_SQLITE_WAL_RESET_REPAIRED)
+        passing = [f"{top[0]}.{top[1] + 1}.0 or later"] + [
+            f"{major}.{minor}.{first} or later in {major}.{minor}"
+            for (major, minor), first in sorted(_SQLITE_WAL_RESET_REPAIRED.items(), reverse=True)
+            if first is not None]
+        way_out = f"{', '.join(passing[:-1])}, or {passing[-1]}"
+        if withdrawn:
+            reason = "a withdrawn release that SQLite's pages do not say is repaired"
+        else:
+            reason = (f"older than the first SQLite with WAL ({'.'.join(map(str, _SQLITE_FIRST_WAL))}) and older "
+                      "than every version SQLite names as unaffected")
+        return _body("fail", f"SQLite {found} is loaded and is {reason}; the event store needs {way_out}",
+                     f"run recursiond on an interpreter built with SQLite {way_out}")
+    # Every repaired version, named from the table: the newest line first, then each backport.
+    rows = sorted((line + (first,) for line, first in _SQLITE_WAL_RESET_REPAIRED.items() if first is not None),
+                  reverse=True)
+    newest, backports = ".".join(map(str, rows[0])), [".".join(map(str, row)) for row in rows[1:]]
+    needs = [f"{newest} or later"] + [f"{name} or later in {name.rsplit('.', 1)[0]}" for name in backports]
+    return _body("fail",
+                 f"SQLite {found} is loaded and has the WAL reset bug; the event store needs "
+                 f"{', '.join(needs[:-1])}, or {needs[-1]}",
+                 f"run recursiond on an interpreter built with SQLite {newest} or later, or with "
+                 + " or ".join(backports))
+
+
+def _probe_filesystem():
+    store = _state_store_dir()
+    if store is None:
+        return _body("unknown", "XDG_STATE_HOME is not an absolute path")
+    folder = os.path.dirname(store)
+    if _denied(folder):
+        return _body("unknown", f"{folder} is a sign-in path this report does not open")
+    # The installer's one reading of the disk (store_ground): the folder walked as the kernel resolves it, links
+    # first, to its nearest folder that is there, and the type read for the name the kernel gives that folder.
+    # A ground the installer cannot tell is unknown here, in the installer's own words, and never ok.
+    from recursion_core.daemon_install import InstallRefused
+    from recursion_core.daemon_install.install import REFUSED_FILESYSTEMS, store_ground
+
+    try:
+        ground = store_ground(folder)
+    except InstallRefused as exc:
+        return _body("unknown", _one_line(exc.detail, 2000))
+    except OSError as exc:
+        return _body("unknown", f"the disk under {folder} could not be told: {type(exc).__name__}")
+    # The state folder as the walk reached it: the kernel's name of its nearest folder that is there, then the
+    # names below it that are not there yet.
+    reached = os.path.join(ground.where, *ground.below)
+    kind = ground.kind
+    shown = kind if kind else "a type that could not be read"
+    automount = _WSL_AUTOMOUNT.rstrip("/") + "/"
+    if reached.startswith(automount):
+        return _body("fail", f"{reached} lies under the WSL automount root {automount} ({shown})", _GROUND_STEP)
+    if kind is None:
+        return _body("unknown", f"the file-system type of {reached} could not be read")
+    if kind in REFUSED_FILESYSTEMS:
+        return _body("fail", f"{reached} is on {kind}", _GROUND_STEP)
+    return _body("ok", f"{reached} is on {kind}")
 
 
 def _denied(path) -> bool:
@@ -904,9 +1085,48 @@ def _probe_plugins():
         trust.close()
 
 
+def _windows_paths() -> bool:
+    """True when this host reads Windows paths: drives, ``PATHEXT`` and backslash separators.
+
+    ``os.name`` alone is not enough: the simulated-Windows tests set it to ``"nt"`` on a POSIX
+    host, whose paths stay POSIX (``/usr/bin`` has no drive there and is still absolute).
+    """
+    return os.name == "nt" and os.sep == "\\"
+
+
+def _is_trusted_path_entry(entry: str) -> bool:
+    if not entry or "\x00" in entry:
+        return False
+    if _windows_paths():
+        drive, _ = os.path.splitdrive(entry)
+        return bool(drive) and os.path.isabs(entry)
+    return os.path.isabs(entry)
+
+
 def _absolute_path(value: str) -> str:
-    """PATH without its empty and relative entries: for shutil.which and execvp those name the current folder."""
-    return os.pathsep.join(entry for entry in value.split(os.pathsep) if entry and os.path.isabs(entry))
+    """PATH without empty, relative, or drive-relative entries."""
+    return os.pathsep.join(entry for entry in value.split(os.pathsep) if _is_trusted_path_entry(entry))
+
+
+def _which_no_cwd(command: str, search: str) -> str | None:
+    """Locate ``command`` strictly inside ``search`` without searching the current folder."""
+    if not command or not search or os.path.dirname(command):
+        return None
+    if _windows_paths():
+        exts = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep) if ext]
+        lower_cmd = command.lower()
+        names = [command] if any(lower_cmd.endswith(ext.lower()) for ext in exts) else [command + ext for ext in exts]
+    else:
+        names = [command]
+    mode = os.F_OK | os.X_OK
+    for folder in search.split(os.pathsep):
+        if not _is_trusted_path_entry(folder):
+            continue
+        for name in names:
+            candidate = os.path.join(folder, name)
+            if os.path.isfile(candidate) and os.access(candidate, mode):
+                return candidate
+    return None
 
 
 def _probe_engines():
@@ -919,12 +1139,14 @@ def _probe_engines():
             rows.append(_body("unknown", "no command name is known for this engine", None, engine))
             continue
         search = _absolute_path(os.environ.get("PATH", os.defpath))
-        found = shutil.which(command, path=search) if search else None
-        if not found or not os.path.isabs(found):
+        found = _which_no_cwd(command, search) if search else None
+        if not found or not _is_trusted_path_entry(found):
             rows.append(_body("unknown", "binary not found on PATH", _ENGINE_NEXT, engine))
             continue
-        rows.append(_version(engine, found))
-    return rows
+        rows.append(lambda engine=engine, found=found: _version(engine, found))
+    # Every --version runs at once with the others (one child process each); rows keep ENGINES order.
+    versions = iter(_at_once([row for row in rows if callable(row)]))
+    return [next(versions) if callable(row) else row for row in rows]
 
 
 def _version(engine: str, binary: str):
@@ -937,11 +1159,16 @@ def _version(engine: str, binary: str):
             "LANG": "C.UTF-8",
             "LC_ALL": "C.UTF-8",
         }
+        if os.name == "nt":
+            env["NoDefaultCurrentDirectoryInExePath"] = "1"
+            pathext = os.environ.get("PATHEXT")
+            if pathext:
+                env["PATHEXT"] = pathext
         try:
             done = subprocess.run(
                 [binary, "--version"],
                 capture_output=True, text=True, timeout=_VERSION_TIMEOUT_S,
-                stdin=subprocess.DEVNULL, env=env, check=False,
+                stdin=subprocess.DEVNULL, cwd=scratch, env=env, check=False,
             )
         except subprocess.TimeoutExpired:
             return _body("unknown", f"{binary} --version timed out", _ENGINE_NEXT, engine)
@@ -956,6 +1183,29 @@ def _version(engine: str, binary: str):
     return _body("ok", shown or "no version text", None, engine)
 
 
+def _probe_adapter_telemetry():
+    """One row per engine CLI adapter: its local telemetry posture. Nothing runs or is written.
+
+    A doctor root is the home read, as for the account probes. ``shutil.which`` looks
+    only at the absolute ``PATH`` entries.
+    """
+
+    import recursion_core.setup.adapter_posture as adapter_posture
+
+    asked, home = _injected_home()
+    if not asked:
+        try:
+            home = str(Path.home())
+        except (OSError, RuntimeError):
+            home = None
+    search = _absolute_path(os.environ.get("PATH", os.defpath))
+
+    def which(command):
+        return shutil.which(command, path=search) if search else None
+
+    return adapter_posture.rows(adapter_posture.inspect(home, os.environ, which))
+
+
 _LIVE = {
     "platform.linux": _probe_linux,
     "interpreter.free_threaded": _probe_interpreter,
@@ -966,8 +1216,11 @@ _LIVE = {
     "store.ledger": _probe_ledger,
     "store.breaker": _probe_breaker,
     "engine.binary": _probe_engines,
+    "store.sqlite": _probe_sqlite,
+    "store.filesystem": _probe_filesystem,
     "backend.cryptography": _probe_crypto_backend,
     "plugin.config": _probe_plugin_config,
     "plugin.revocation": _probe_revocation,
     "plugin.installed": _probe_plugins,
+    "adapter.telemetry": _probe_adapter_telemetry,
 }

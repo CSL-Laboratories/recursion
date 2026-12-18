@@ -38,11 +38,8 @@ from recursion_core.control.mcp._ext_dispatch import (
     ExternalMcpBridge,
 )
 from recursion_core.control.mcp._ext_host_config import (
-    COMPUTER_USE_OBSERVE_ENV,
-    HOST_TOOLS_ENV,
-    ComputerUseConfig,
-    computer_use_env_opt_in,
-    parse_computer_use_config,
+    COMPUTER_USE_OBSERVE_ENV, HOST_TOOLS_ENV, ComputerUseConfig,
+    computer_use_env_opt_in, load_extensions_doc, parse_computer_use_config,
 )
 from recursion_core.control.mcp.client import McpClient
 from recursion_core.control.tests.fakes import FakeKillTree, make_api
@@ -350,6 +347,9 @@ class ProductionComputerUseWiringTest(unittest.TestCase):
             {"servers": [srv], "computer_use": {"enabled": True, "connection": "bad space"}},
             {"servers": [srv], "computer_use": {"enabled": True, "connection": "a" * 129}},
             {"servers": [srv], "computer_use": {"enabled": True, "connection": "bad\x00nul"}},
+            {"servers": [srv], "computer_use": {"enabled": True, "connection": "host:desktop#1"}},
+            {"servers": [srv], "computer_use": {"enabled": True, "connection": "host:desk?1"}},
+            {"servers": [srv], "computer_use": {"enabled": True, "connection": "host:desk[1]"}},
         ]
         runtime = ExtensionRuntime()
         self.addCleanup(runtime.close)
@@ -463,15 +463,31 @@ class ProductionComputerUseWiringTest(unittest.TestCase):
             self.assertFalse(svc_loose.runtime.computer_use.is_configured)
             self.assertFalse(svc_loose.runtime.host_tools_enabled)
 
-        # 4. configure(connection=...) validates strictly and preserves existing security guards when None.
+        # 4. Connection grammar matches durable ConnectionBreaker IDs across config, init, and configure().
+        valid_conn = "host:desktop/main@local_1.0-prod"
+        valid_cfg = _write_cfg(self.tmp_dir, "conn_ok.json", json.dumps({"computer_use": {"enabled": True, "connection": valid_conn}}).encode("utf-8"))
+        _entries, parsed_cu = load_extensions_doc(valid_cfg)
+        self.assertEqual(valid_conn, parsed_cu.connection)
+        self.assertEqual(valid_conn, parse_computer_use_config({"enabled": True, "connection": valid_conn}).connection)
+        self.stored_breaker.bind_run("run-conn-ok-1", valid_conn, COMPUTER_USE_PLUGIN_ID, "host", "desktop-1")
+
         b = ComputerUseBridge(health=self.health, gate=self.gate, breaker=self.stored_breaker)
-        b.configure(connection="host:custom_cu")
-        self.assertEqual("host:custom_cu", b.status()["connection"])
+        b.configure(connection=valid_conn)
+        self.assertEqual(valid_conn, b.status()["connection"])
         self.assertIs(self.health, b.health)
         self.assertTrue(b.status()["approval_gate_configured"])
         self.assertTrue(b.status()["breaker_configured"])
-        with self.assertRaises(ValueError):
-            b.configure(connection="bad conn")
+        for bad_conn in ("bad conn", "host:desktop#1", "host:desk?1", "host:desk[1]"):
+            with self.subTest(bad_conn=bad_conn):
+                bad_cfg = _write_cfg(self.tmp_dir, f"bad_conn_{abs(hash(bad_conn))}.json", json.dumps({"computer_use": {"enabled": True, "connection": bad_conn}}).encode("utf-8"))
+                with self.assertRaises(ValueError):
+                    load_extensions_doc(bad_cfg)
+                with self.assertRaises(ValueError):
+                    parse_computer_use_config({"enabled": True, "connection": bad_conn})
+                with self.assertRaises(ValueError):
+                    b.configure(connection=bad_conn)
+                with self.assertRaises(ValueError):
+                    ComputerUseBridge(connection=bad_conn)
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

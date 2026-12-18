@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -58,23 +59,17 @@ _MAX_STEPS_LIMIT = 10_000
 _MAX_ACTIONS_PER_MINUTE_LIMIT = 600
 _MIN_TIMEOUT_S = 0.2
 _MAX_TIMEOUT_S = 30.0
-_MAX_CONNECTION_LEN = 128
+_CONNECTION_RE = re.compile(r"[A-Za-z0-9_.:@/-]{1,128}", re.ASCII)
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
 
 
 def validate_connection_id(value: Any, *, prefix: str = "mcp_config_invalid") -> str:
-    """Validate a printable non-whitespace ASCII connection identifier (1..128 chars)."""
+    """Validate a connection identifier matching durable breaker grammar ``[A-Za-z0-9_.:@/-]{1,128}``."""
 
-    if (
-        type(value) is not str
-        or not (1 <= len(value) <= _MAX_CONNECTION_LEN)
-        or not all(0x21 <= ord(ch) <= 0x7E for ch in value)
-    ):
-        raise ValueError(
-            f"{prefix}: connection must be 1..{_MAX_CONNECTION_LEN} printable non-whitespace ASCII chars"
-        )
+    if type(value) is not str or not _CONNECTION_RE.fullmatch(value):
+        raise ValueError(f"{prefix}: connection must match [A-Za-z0-9_.:@/-]{{1,128}}")
     return value
 
 

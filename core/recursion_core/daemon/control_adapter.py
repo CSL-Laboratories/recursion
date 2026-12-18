@@ -1006,6 +1006,8 @@ class DaemonControl:
                     aligned = handle.read(1) == b'\n'
                 handle.seek(start)
                 data = handle.read(OUTPUT_TAIL_BYTES)
+                # The file can grow between fstat and read; never report fewer bytes than were read.
+                size = max(size, start + len(data))
         except FileNotFoundError:
             return None  # the run never reached a launch
         except OSError as exc:

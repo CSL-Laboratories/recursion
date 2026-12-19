@@ -61,6 +61,14 @@ class LoopbackTests(TestCase):
         with socket.socket() as connection:
             self.assertNotEqual(connection.connect_ex(address), 0)
 
+    def test_server_bind_skips_reverse_dns_getfqdn(self):
+        with mock.patch.object(socket, "getfqdn", side_effect=AssertionError("reverse DNS lookup forbidden")):
+            with LoopbackGUI(self.client, lambda _: True, port=0) as gui:
+                self.assertEqual(gui.server.server_name, "127.0.0.1")
+                self.assertEqual(gui.server.server_port, gui.address[1])
+                status, _, _ = self.request(gui)
+                self.assertEqual(status, 200)
+
     def test_missing_adapter_fails_closed_before_the_control_api(self):
         with LoopbackGUI(self.client, port=0) as gui:
             status, _, body = self.request(gui)

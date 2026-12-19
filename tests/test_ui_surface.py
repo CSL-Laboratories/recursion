@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import http.client
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -86,6 +87,13 @@ class _MiniGuiDaemon:
 def _door(env: dict) -> bool:
     offered = env.get("HTTP_AUTHORIZATION")
     return type(offered) is str and hmac.compare_digest(offered.encode("ascii"), f"Bearer {_SECRET}".encode("ascii"))
+
+
+def _percentile(sorted_vals: list[float], p: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = min(len(sorted_vals) - 1, max(0, math.ceil(p * len(sorted_vals)) - 1))
+    return sorted_vals[idx]
 
 
 class InteractiveSurfaceProbe(unittest.TestCase):
@@ -428,6 +436,31 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.assertEqual(compiled["code"], "ok", compiled)
             self.assertTrue(compiled["plan"]["fits_120hz_budget"])
 
+            # Verify HTTP/1.1 persistent keep-alive reuses a single socket across sequential POSTs and closes on 401.
+            ka = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                ka_hdrs = {"Host": host, "Authorization": f"Bearer {_SECRET}", "Origin": origin,
+                           "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json", "Connection": "keep-alive"}
+                first_sock = None
+                for step in (2, 3):
+                    body = json.dumps({"op": "surface.compile", "params": {"doc": _s1_widget_doc(step)}})
+                    ka.request("POST", "/api/workspace/dispatch", body=body, headers=ka_hdrs)
+                    r = ka.getresponse()
+                    self.assertEqual((r.status, r.version, (r.getheader("Connection") or "").lower()), (200, 11, "keep-alive"))
+                    self.assertEqual(json.loads(r.read().decode("utf-8"))["code"], "ok")
+                    if first_sock is None:
+                        first_sock = ka.sock
+                        self.assertIsNotNone(first_sock)
+                    else:
+                        self.assertIs(ka.sock, first_sock)
+                ka.request("GET", "/workspace", headers={"Host": host, "Connection": "keep-alive", "Sec-Fetch-Site": "none"})
+                r401 = ka.getresponse()
+                self.assertEqual((r401.status, (r401.getheader("Connection") or "").lower()), (401, "close"))
+                r401.read()
+                self.assertIsNone(ka.sock)
+            finally:
+                ka.close()
+
     def test_frame_budget_120hz_priority_coalescing_and_stop_fence(self) -> None:
         self.assertEqual(fb.SLOT_NS_120HZ, 8_333_333)
         self.assertEqual(fb.FRAME_HZ, 120)
@@ -485,38 +518,37 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         for _ in range(12):
             _run_one_frame()
         damage_counts.clear()
+        frame_count, rounds = 150, 1
+        frame_times_ms = [_run_one_frame() for _ in range(frame_count)]
+        self.assertEqual(len(damage_counts), frame_count)
+        frame_mean_ms = sum(frame_times_ms) / frame_count
+        fps = 1000.0 / max(frame_mean_ms, 1e-6)
+        sorted_ms = sorted(frame_times_ms)
+        frame_p50_ms = _percentile(sorted_ms, 0.50)
+        frame_p95_ms = _percentile(sorted_ms, 0.95)
+        frame_p99_ms = _percentile(sorted_ms, 0.99)
 
-        frame_count = 120
-        rounds = 3
-        round_stats: list[tuple[float, float]] = []
-        for _ in range(rounds):
-            damage_counts.clear()
-            t_start = time.perf_counter()
-            frame_times_ms = [_run_one_frame() for _ in range(frame_count)]
-            total_s = max(time.perf_counter() - t_start, 1e-9)
-            self.assertEqual(len(damage_counts), frame_count)
-            frame_times_ms.sort()
-            round_stats.append((
-                frame_count / total_s,
-                frame_times_ms[int(0.99 * (len(frame_times_ms) - 1))],
-            ))
-
-        fps, frame_p99_ms = max(round_stats, key=lambda item: item[0])
         limit_hz = 120.0
+        slot_ms = fb.SLOT_NS_120HZ / 1e6
         metrics = {
             "probe": "interactive_agent_human_surface",
             "metric": "fps",
             "value": round(fps, 2),
+            "frame_mean_ms": round(frame_mean_ms, 3),
+            "frame_p50_ms": round(frame_p50_ms, 3),
+            "frame_p95_ms": round(frame_p95_ms, 3),
             "frame_p99_ms": round(frame_p99_ms, 3),
             "limit": limit_hz,
             "unit": "hz",
+            "samples": frame_count,
             "frames": frame_count,
             "rounds": rounds,
-            "passed": fps >= limit_hz,
+            "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertGreaterEqual(fps, limit_hz, f"fps={fps:.2f}hz below {limit_hz}hz")
-        self.assertLessEqual(frame_p99_ms, fb.SLOT_NS_120HZ / 1e6, f"frame_p99_ms={frame_p99_ms:.3f}ms")
+        self.assertLessEqual(frame_p95_ms, slot_ms, f"frame_p95_ms={frame_p95_ms:.3f}ms")
+        self.assertLessEqual(frame_p99_ms, slot_ms, f"frame_p99_ms={frame_p99_ms:.3f}ms")
 
     def test_production_loopback_gui_incremental_diff_and_120hz_throughput(self) -> None:
         import socket
@@ -584,37 +616,30 @@ class InteractiveSurfaceProbe(unittest.TestCase):
                 self.assertEqual(warmed["render_patch"]["prev_digest"], prev_digest)
                 prev_digest = warmed["plan"]["digest"]
 
-            frame_count = 120
-            rounds = 3
-            round_stats: list[tuple[float, float]] = []
-            for r_idx in range(rounds):
-                frame_times_ms: list[float] = []
-                t_start = time.perf_counter()
-                for idx in range(frame_count):
-                    step = 100 + r_idx * 1000 + idx
-                    t0 = time.perf_counter()
-                    compiled = _compile_http(step, target="canvas2d")
-                    frame_times_ms.append((time.perf_counter() - t0) * 1000.0)
-                    self.assertEqual(compiled["code"], "ok")
-                    patch = compiled["render_patch"]
-                    budget = compiled["frame_budget"]
-                    self.assertFalse(patch["full"])
-                    self.assertEqual(patch["reason"], "damage")
-                    self.assertEqual(patch["prev_digest"], prev_digest)
-                    self.assertEqual(patch["curr_digest"], compiled["plan"]["digest"])
-                    self.assertGreaterEqual(patch["region_count"], 1)
-                    self.assertLessEqual(patch["region_count"], srp.MAX_SCISSOR_REGIONS)
-                    self.assertEqual(len(patch["regions"]), patch["region_count"])
-                    self.assertEqual(budget["slot_ns"], fb.SLOT_NS_120HZ)
-                    self.assertTrue(budget["fits_120hz_budget"])
-                    self.assertTrue(budget["scheduled"])
-                    prev_digest = compiled["plan"]["digest"]
-                total_s = max(time.perf_counter() - t_start, 1e-9)
-                frame_times_ms.sort()
-                round_stats.append((
-                    frame_count / total_s,
-                    frame_times_ms[int(0.99 * (len(frame_times_ms) - 1))],
-                ))
+            frame_count = 150
+            rounds = 1
+            frame_times_ms: list[float] = []
+            t_start = time.perf_counter()
+            for idx in range(frame_count):
+                step = 100 + idx
+                t0 = time.perf_counter()
+                compiled = _compile_http(step, target="canvas2d")
+                self.assertEqual(compiled["code"], "ok")
+                patch = compiled["render_patch"]
+                budget = compiled["frame_budget"]
+                self.assertFalse(patch["full"])
+                self.assertEqual(patch["reason"], "damage")
+                self.assertEqual(patch["prev_digest"], prev_digest)
+                self.assertEqual(patch["curr_digest"], compiled["plan"]["digest"])
+                self.assertGreaterEqual(patch["region_count"], 1)
+                self.assertLessEqual(patch["region_count"], srp.MAX_SCISSOR_REGIONS)
+                self.assertEqual(len(patch["regions"]), patch["region_count"])
+                self.assertEqual(budget["slot_ns"], fb.SLOT_NS_120HZ)
+                self.assertTrue(budget["fits_120hz_budget"])
+                self.assertTrue(budget["scheduled"])
+                prev_digest = compiled["plan"]["digest"]
+                frame_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            total_s = max(time.perf_counter() - t_start, 1e-9)
 
             # Verify optional webgpu target works end-to-end with target-switch full repaint then incremental diff.
             switched = _compile_http(5000, target="webgpu")
@@ -629,23 +654,139 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.assertEqual(next_webgpu["render_patch"]["reason"], "damage")
             self.assertEqual(next_webgpu["render_patch"]["prev_digest"], switched["plan"]["digest"])
 
-        round_stats.sort(key=lambda item: item[0])
-        fps, frame_p99_ms = round_stats[len(round_stats) // 2]
+        fps = frame_count / total_s
+        frame_mean_ms = (total_s * 1000.0) / frame_count
+        sorted_ms = sorted(frame_times_ms)
+        frame_p50_ms = _percentile(sorted_ms, 0.50)
+        frame_p95_ms = _percentile(sorted_ms, 0.95)
+        frame_p99_ms = _percentile(sorted_ms, 0.99)
         limit_hz = 120.0
+        slot_ms = fb.SLOT_NS_120HZ / 1e6
         metrics = {
             "probe": "interactive_agent_human_surface",
             "metric": "fps",
             "path": "loopback_http_surface_compile",
             "value": round(fps, 2),
+            "frame_mean_ms": round(frame_mean_ms, 3),
+            "frame_p50_ms": round(frame_p50_ms, 3),
+            "frame_p95_ms": round(frame_p95_ms, 3),
             "frame_p99_ms": round(frame_p99_ms, 3),
             "limit": limit_hz,
             "unit": "hz",
+            "samples": frame_count,
             "frames": frame_count,
             "rounds": rounds,
-            "passed": fps >= limit_hz,
+            "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertGreaterEqual(fps, limit_hz, f"loopback http fps={fps:.2f}hz below {limit_hz}hz")
+        self.assertLessEqual(frame_p95_ms, slot_ms, f"loopback http frame_p95_ms={frame_p95_ms:.3f}ms")
+
+    def test_live_surface_fps_probe_and_fallback_contract(self) -> None:
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node runtime unavailable")
+
+        measure_path = _REPO_ROOT / "desktop" / "tests" / "measure_surface_fps.mjs"
+        cdp_path = _REPO_ROOT / "desktop" / "tests" / "_cdp_driver.mjs"
+        srv_path = _REPO_ROOT / "desktop" / "tests" / "_live_gui_server.py"
+        has_git = (_REPO_ROOT / ".git").exists()
+        for rel, p in (("desktop/tests/measure_surface_fps.mjs", measure_path),
+                       ("desktop/tests/_cdp_driver.mjs", cdp_path), ("desktop/tests/_live_gui_server.py", srv_path)):
+            self.assertTrue(p.is_file(), f"missing {rel}")
+            raw = p.read_bytes()
+            self.assertTrue(raw.isascii(), f"{rel} must be 7-bit ASCII")
+            g = subprocess.run(["git", "-C", str(_REPO_ROOT), "show", f"HEAD:{rel}"], capture_output=True, timeout=15) if has_git else None
+            blob = g.stdout if (g is not None and g.returncode == 0) else None
+            if blob is not None:
+                self.assertNotIn(b"\r", blob, f"committed {rel} contains CR")
+            if os.name != "nt" or blob is None:
+                self.assertNotIn(b"\r", raw, f"{rel} contains CR")
+        for script in (measure_path, cdp_path):
+            chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        def _parse_json(stdout: str) -> dict:
+            for line in reversed(stdout.splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    return json.loads(s)
+            raise AssertionError(f"no JSON output:\n{stdout}")
+
+        def _assert_common(m: dict) -> None:
+            self.assertEqual((m["probe"], m["metric"], m["limit"], m["unit"], m["rounds"]),
+                             ("interactive_agent_human_surface", "fps", 120, "hz", 1))
+            self.assertTrue(m["live_server"] and m["live_http_verified"] and m["passed"])
+            self.assertGreaterEqual(m["samples"], 120)
+            self.assertEqual(m["samples"], m["frames"])
+            self.assertGreaterEqual(m["value"], 120.0)
+            min_http = 20.0 if m["surface_mode"] == "real_browser_cdp" else 120.0
+            max_http_p95 = 100.0 if m["surface_mode"] == "real_browser_cdp" else 8.333
+            self.assertGreaterEqual(m["server_fetch_fps"], min_http)
+            self.assertLessEqual(m["server_fetch_p95_ms"], max_http_p95)
+            self.assertGreaterEqual(m["end_to_end_fps"], min_http)
+            self.assertLessEqual(m["frame_p50_ms"], m["frame_p95_ms"])
+            self.assertLessEqual(m["frame_p95_ms"], m["frame_p99_ms"])
+            self.assertLessEqual(m["frame_p95_ms"], 8.333)
+
+        base_env = {**os.environ, "PYTHON": sys.executable}
+        for k in ("RECURSION_UI_NO_BROWSER", "RECURSION_UI_BROWSER", "CHROME_BIN"):
+            base_env.pop(k, None)
+        primary = subprocess.run([node, str(measure_path)], cwd=str(_REPO_ROOT), capture_output=True, text=True, env=base_env, timeout=90)
+        self.assertEqual(primary.returncode, 0, primary.stdout + primary.stderr)
+        m_primary = _parse_json(primary.stdout)
+        _assert_common(m_primary)
+        self.assertIn(m_primary["surface_mode"], ("real_browser_cdp", "live_loopback_http"))
+        self.assertEqual(m_primary["surface_mode"] == "real_browser_cdp", m_primary["browser_available"])
+        if m_primary["surface_mode"] == "real_browser_cdp":
+            self.assertEqual(m_primary["metric_scope"], "browser_render")
+            self.assertTrue(m_primary["live_dom_verified"] and m_primary["pixels_verified"] and m_primary["dirty_pixels_changed"])
+            self.assertGreater(m_primary["ink_pixels"], 100)
+            self.assertEqual(m_primary["cdp_errors"], 0)
+
+        fallback = subprocess.run([node, str(measure_path)], cwd=str(_REPO_ROOT), capture_output=True, text=True,
+                                  env={**base_env, "RECURSION_UI_NO_BROWSER": "1"}, timeout=90)
+        self.assertEqual(fallback.returncode, 0, fallback.stdout + fallback.stderr)
+        m_fb = _parse_json(fallback.stdout)
+        _assert_common(m_fb)
+        self.assertEqual((m_fb["surface_mode"], m_fb["metric_scope"]), ("live_loopback_http", "loopback_http_compile"))
+        self.assertFalse(m_fb["browser_available"] or m_fb["live_dom_verified"] or m_fb["pixels_verified"])
+
+        # Explicit missing RECURSION_UI_BROWSER must fail closed (never silently fall back).
+        bad_browser = subprocess.run([node, str(measure_path)], cwd=str(_REPO_ROOT), capture_output=True, text=True,
+                                     env={**base_env, "RECURSION_UI_BROWSER": "/nonexistent/recursion-missing-chrome"}, timeout=30)
+        self.assertNotEqual(bad_browser.returncode, 0, bad_browser.stdout + bad_browser.stderr)
+        self.assertFalse(_parse_json(bad_browser.stdout)["passed"])
+
+        # Verify run_test_ui.mjs validateFpsMetrics fails closed on live-contract violations.
+        run_ui_uri = (_REPO_ROOT / "desktop" / "tests" / "run_test_ui.mjs").as_uri()
+        check_js = "\n".join([
+            f"import {{ validateFpsMetrics }} from {json.dumps(run_ui_uri)};",
+            "const good = { probe: 'interactive_agent_human_surface', metric: 'fps', value: 240, fps: 240,",
+            "  frame_mean_ms: 4.167, frame_p50_ms: 4.0, frame_p95_ms: 5.0, frame_p99_ms: 6.0,",
+            "  server_fetch_fps: 180, server_fetch_p95_ms: 6.5, end_to_end_fps: 140,",
+            "  limit: 120, fps_limit: 120, unit: 'hz', fps_unit: 'hz',",
+            "  samples: 150, frames: 150, rounds: 1, surface_mode: 'real_browser_cdp', browser_available: true,",
+            "  live_server: true, live_http_verified: true, live_dom_verified: true, pixels_verified: true, cdp_errors: 0, passed: true };",
+            "const httpGood = { ...good, surface_mode: 'live_loopback_http', browser_available: false, live_dom_verified: false, pixels_verified: false };",
+            "const chk = (o) => validateFpsMetrics(o, { requireLiveContract: true });",
+            "process.stdout.write(JSON.stringify({ ok: chk(good), httpOk: chk(httpGood), badRounds: chk({ ...good, rounds: 3 }),",
+            "  noServer: chk({ ...good, live_server: false }), highP95: chk({ ...good, frame_p95_ms: 9.5, frame_p99_ms: 10.0 }),",
+            "  slowFetch: chk({ ...good, server_fetch_fps: 15 }), slowFetchP95: chk({ ...good, server_fetch_p95_ms: 120.0 }),",
+            "  slowE2e: chk({ ...good, end_to_end_fps: 15 }),",
+            "  noPixels: chk({ ...good, pixels_verified: false }), httpFakePixels: chk({ ...httpGood, pixels_verified: true }),",
+            "  httpFakeDom: chk({ ...httpGood, live_dom_verified: true }) }));",
+        ])
+        checked = subprocess.run([node, "--input-type=module", "-e", check_js], capture_output=True, text=True, timeout=30)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        res = json.loads(checked.stdout)
+        self.assertTrue(res["ok"]["ok"] and res["httpOk"]["ok"])
+        self.assertEqual(res["highP95"]["reason"], "frame_p95_above_budget")
+        self.assertEqual(res["slowFetch"]["reason"], "server_fetch_fps_below_budget")
+        self.assertEqual(res["slowFetchP95"]["reason"], "server_fetch_p95_above_budget")
+        self.assertEqual(res["slowE2e"]["reason"], "end_to_end_fps_below_budget")
+        for bad_key in ("badRounds", "noServer", "highP95", "slowFetch", "slowFetchP95", "slowE2e", "noPixels", "httpFakePixels", "httpFakeDom"):
+            self.assertFalse(res[bad_key]["ok"], bad_key)
 
 
 if __name__ == "__main__":

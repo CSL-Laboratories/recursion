@@ -7,12 +7,28 @@ nested-effect checks uniformly for registered S13 service methods (such as ``fli
 
 from __future__ import annotations
 
+import json
 import logging
+import os
+import re
+import stat
 import threading
+import uuid
+from collections import OrderedDict
+from collections.abc import Mapping
+from pathlib import Path
 
 from recursion_core.control import hooks as control_hooks
 
 log = logging.getLogger(__name__)
+_START_CTX = threading.local()
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_UNIT_PATH_SAFE = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-+@,')
+_DAEMON_INTERNAL_SUBDIRS = ('flight', 'runs', 'homes', 'plugins', 'breaker')
+_MAX_START_KEY_WORKSPACES = 1024
+_WORKSPACE_BINDING_FILE = 'workspace_binding.json'
+_MAX_BINDING_BYTES = 8192
+_RUN_ID_SAFE = re.compile(r'[a-zA-Z0-9_-]{1,64}')
 
 RESERVED_CONTROL_METHODS = frozenset({
     'run.start',
@@ -50,6 +66,412 @@ class ResultObserverRegistry:
                 observer(run_id, result)
             except Exception:  # noqa: BLE001 - a result observer never disrupts route settlement
                 log.debug('run result observer failed for %s', run_id, exc_info=True)
+
+
+class PreStartObserverRegistry:
+    """Thread-safe registry of fail-safe pre-start/cleanup observers for ``run.start``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._observers: list = []
+
+    def add(self, observer) -> None:
+        with self._lock:
+            if observer not in self._observers:
+                self._observers.append(observer)
+
+    def remove(self, observer) -> None:
+        with self._lock:
+            self._observers = [item for item in self._observers if item != observer]
+
+    def notify(self, stage: str, token: str, params) -> None:
+        with self._lock:
+            observers = tuple(self._observers)
+        for observer in observers:
+            try:
+                observer(stage, token, params)
+            except Exception:  # noqa: BLE001 - a pre-start observer never disrupts daemon control
+                log.debug('pre-start flight observer failed on %s', stage, exc_info=True)
+
+
+def current_start_workspace() -> str | None:
+    """Return the active thread's validated ``run.start`` workspace path hint, if any."""
+    return getattr(_START_CTX, 'workspace', None)
+
+
+def _is_link_or_reparse_path(path: Path | str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, 'st_file_attributes', 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+        or bool(getattr(info, 'st_reparse_tag', 0))
+    )
+
+
+def _same_or_under(candidate: str, ancestor: str) -> bool:
+    c_norm = os.path.normcase(os.path.normpath(candidate))
+    a_norm = os.path.normcase(os.path.normpath(ancestor))
+    try:
+        return os.path.commonpath([c_norm, a_norm]) == a_norm
+    except ValueError:
+        return False
+
+
+def resolve_launch_workspace(
+    raw_ws: str,
+    *,
+    state_dir: Path | None = None,
+    require_unit_safe: bool = False,
+) -> Path | None:
+    """Validate and canonicalize a ``run.start`` workspace directory for production launch."""
+    if not _valid_workspace_hint(raw_ws) or not os.path.isabs(raw_ws):
+        return None
+    if _is_link_or_reparse_path(raw_ws):
+        return None
+    try:
+        real = os.path.realpath(os.path.abspath(raw_ws), strict=True)
+        info = os.lstat(real)
+    except OSError:
+        return None
+    if _is_link_or_reparse_path(real) or not stat.S_ISDIR(info.st_mode):
+        return None
+    if require_unit_safe:
+        if not os.path.isabs(real) or not all(ch in _UNIT_PATH_SAFE for ch in real) or '..' in Path(real).parts:
+            return None
+    if state_dir is not None:
+        try:
+            state_real = os.path.realpath(os.path.abspath(os.fspath(state_dir)))
+        except OSError:
+            return None
+        if os.path.normcase(real) == os.path.normcase(state_real):
+            return None
+        for sub in _DAEMON_INTERNAL_SUBDIRS:
+            if _same_or_under(real, os.path.join(state_real, sub)):
+                return None
+    return Path(real)
+
+
+def _valid_workspace_hint(value) -> bool:
+    if type(value) is not str or not value or '\x00' in value:
+        return False
+    try:
+        raw = value.encode('utf-8')
+    except UnicodeEncodeError:
+        return False
+    return len(raw) <= 4096
+
+
+def _extract_start_api_params(params):
+    """Strip validated ``workspace_dir``/``cwd`` hints for workspace-capable starters."""
+    if params is None:
+        return {}, None, None
+    if not isinstance(params, Mapping):
+        return params, None, None
+    ws_val = params.get('workspace_dir')
+    cwd_val = params.get('cwd')
+    if ws_val is not None and not _valid_workspace_hint(ws_val):
+        return None, None, {'code': 'request_invalid', 'detail': 'workspace_dir'}
+    if cwd_val is not None and not _valid_workspace_hint(cwd_val):
+        return None, None, {'code': 'request_invalid', 'detail': 'cwd'}
+    if ws_val is not None and cwd_val is not None and ws_val != cwd_val:
+        return None, None, {'code': 'request_invalid', 'detail': 'workspace_dir_and_cwd_conflict'}
+    ws_hint = ws_val if ws_val is not None else cwd_val
+    api_params = {k: v for k, v in params.items() if k not in ('workspace_dir', 'cwd')}
+    return api_params, ws_hint, None
+
+
+def _normalize_workspace_binding(ws_hint: str | None) -> str | None:
+    return None if ws_hint is None else os.path.normcase(os.path.normpath(ws_hint))
+
+
+def _find_retained_start(control, tenant: str, client_key: str) -> dict | None:
+    reg = getattr(control, 'registry', None)
+    finder = getattr(reg, 'find_start', None)
+    if not callable(finder):
+        return None
+    try:
+        found = finder(tenant, client_key)
+    except Exception:  # noqa: BLE001 - let ControlAPI report registry_unavailable
+        return None
+    return found if isinstance(found, Mapping) and isinstance(found.get('run_id'), str) else None
+
+
+def _registry_has_run(control, run_id: str) -> bool:
+    reg = getattr(control, 'registry', None)
+    getter = getattr(reg, 'get', None)
+    if not callable(getter):
+        return False
+    try:
+        return getter(run_id) is not None
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _read_persisted_workspace_binding(state_dir: Path | None, run_id: str) -> tuple[bool, str | None]:
+    """Read durable ``runs/<run_id>/workspace_binding.json``; raises ValueError if symlink/corrupt."""
+    if state_dir is None or not _RUN_ID_SAFE.fullmatch(run_id):
+        return False, None
+    runs_dir = state_dir / 'runs'
+    run_dir = runs_dir / run_id
+    path = run_dir / _WORKSPACE_BINDING_FILE
+    if not os.path.lexists(path):
+        return False, None
+    if _is_link_or_reparse_path(state_dir) or _is_link_or_reparse_path(runs_dir) or _is_link_or_reparse_path(run_dir) or _is_link_or_reparse_path(path):
+        raise ValueError('workspace_binding_symlink')
+    flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return False, None
+    except OSError as exc:
+        raise ValueError(f'workspace_binding_unreadable:{type(exc).__name__}') from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BINDING_BYTES:
+            raise ValueError('workspace_binding_invalid_file')
+        raw = os.read(fd, _MAX_BINDING_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_BINDING_BYTES:
+        raise ValueError('workspace_binding_too_large')
+    try:
+        doc = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError('workspace_binding_corrupt') from None
+    if not isinstance(doc, dict) or doc.get('run_id') != run_id:
+        raise ValueError('workspace_binding_mismatch')
+    ws_val = doc.get('workspace_dir')
+    if ws_val is not None and type(ws_val) is not str:
+        raise ValueError('workspace_binding_value_invalid')
+    return True, ws_val
+
+
+def _ensure_private_subdir(parent: Path, name: str) -> Path | None:
+    if _is_link_or_reparse_path(parent) or not parent.is_dir():
+        return None
+    target = parent / name
+    if not os.path.lexists(target):
+        try:
+            os.mkdir(target, 0o700)
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+    if _is_link_or_reparse_path(target):
+        return None
+    try:
+        info = os.lstat(target)
+        if not stat.S_ISDIR(info.st_mode):
+            return None
+        if os.name != 'nt' and (info.st_mode & 0o077):
+            os.chmod(target, 0o700)
+    except OSError:
+        return None
+    return target
+
+
+def _write_persisted_workspace_binding(state_dir: Path | None, run_id: str, norm_ws: str | None) -> bool:
+    """Persist ``runs/<run_id>/workspace_binding.json`` atomically so retries survive restarts/eviction."""
+    if norm_ws is None:
+        return True  # absence of file encodes unbound (None) without creating extra files
+    if state_dir is None or not _RUN_ID_SAFE.fullmatch(run_id):
+        return False
+    runs_dir = _ensure_private_subdir(state_dir, 'runs')
+    if runs_dir is None:
+        return False
+    run_dir = _ensure_private_subdir(runs_dir, run_id)
+    if run_dir is None:
+        return False
+    path = run_dir / _WORKSPACE_BINDING_FILE
+    if _is_link_or_reparse_path(path):
+        return False
+    tmp = run_dir / f'.{_WORKSPACE_BINDING_FILE}.tmp-{os.getpid()}-{threading.get_ident()}-{uuid.uuid4().hex[:8]}'
+    payload = (json.dumps({'run_id': run_id, 'workspace_dir': norm_ws}, sort_keys=True) + '\n').encode('utf-8')
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            view = memoryview(payload)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        if hasattr(os, 'O_DIRECTORY'):
+            dfd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _workspace_tables(control) -> tuple[dict, OrderedDict]:
+    inflight = getattr(control, '_start_key_inflight', None)
+    if not isinstance(inflight, dict):
+        inflight = {}
+        control._start_key_inflight = inflight
+    cache = getattr(control, '_start_key_workspaces', None)
+    if not isinstance(cache, OrderedDict):
+        cache = OrderedDict()
+        control._start_key_workspaces = cache
+    return inflight, cache
+
+
+def _lookup_run_workspace_locked(control, cache: OrderedDict, run_id: str) -> tuple[bool, str | None]:
+    """Return ``(ok, bound_ws)`` for a retained ``run_id``; ``ok=False`` on corrupt binding."""
+    if run_id in cache:
+        cache.move_to_end(run_id)
+        return True, cache[run_id][0]
+    state_dir = getattr(control, '_state', None)
+    try:
+        found, bound_ws = _read_persisted_workspace_binding(state_dir, run_id)
+    except ValueError:
+        return False, None
+    cache[run_id] = (bound_ws if found else None, True)
+    _trim_workspace_cache_locked(control, cache)
+    return True, bound_ws if found else None
+
+
+def _trim_workspace_cache_locked(control, cache: OrderedDict) -> None:
+    while len(cache) > _MAX_START_KEY_WORKSPACES:
+        evict_id = next((rid for rid, (_ws, persisted) in cache.items() if persisted), None)
+        if evict_id is None:
+            evict_id = next((rid for rid in cache if not _registry_has_run(control, rid)), None)
+        if evict_id is None:
+            break
+        cache.pop(evict_id, None)
+
+
+def _reserve_start_key_workspace(
+    control, params, ws_hint: str | None,
+) -> tuple[tuple[str, str] | None, str | None, dict | None]:
+    """Check retained/in-flight keyed start workspace bindings and reserve this start atomically."""
+    if not isinstance(params, Mapping):
+        return None, None, None
+    if not set(params).issubset({'tenant', 'engine', 'prompt', 'client_key'}):
+        return None, None, None
+    if not all(type(params.get(k)) is str and params.get(k) for k in ('tenant', 'engine', 'prompt')):
+        return None, None, None
+    tenant, client_key = params['tenant'], params.get('client_key')
+    if type(client_key) is not str:
+        return None, None, None
+    norm_ws = _normalize_workspace_binding(ws_hint)
+    key = (tenant, client_key)
+    with control._starts_lock:
+        inflight, cache = _workspace_tables(control)
+        active = inflight.get(key)
+        if active is not None:
+            active_ws, count = active
+            if active_ws != norm_ws:
+                return None, None, {'code': 'request_invalid', 'detail': 'client_key_reused'}
+            inflight[key] = (active_ws, count + 1)
+            return key, norm_ws, None
+        prior = _find_retained_start(control, tenant, client_key)
+        if prior is not None:
+            ok, bound_ws = _lookup_run_workspace_locked(control, cache, prior['run_id'])
+            if not ok or bound_ws != norm_ws:
+                return None, None, {'code': 'request_invalid', 'detail': 'client_key_reused'}
+        inflight[key] = (norm_ws, 1)
+        return key, norm_ws, None
+
+
+def _finalize_start_key_workspace(control, key: tuple[str, str] | None, norm_ws: str | None) -> None:
+    """Persist binding whenever ControlAPI retained a start record (including ``start_failed``)."""
+    if key is None:
+        return
+    tenant, client_key = key
+    with control._starts_lock:
+        inflight, cache = _workspace_tables(control)
+        try:
+            retained = _find_retained_start(control, tenant, client_key)
+            if retained is not None:
+                rid = retained['run_id']
+                if rid not in cache:
+                    persisted = _write_persisted_workspace_binding(getattr(control, '_state', None), rid, norm_ws)
+                    cache[rid] = (norm_ws, persisted)
+                    _trim_workspace_cache_locked(control, cache)
+        finally:
+            active = inflight.get(key)
+            if active is not None:
+                active_ws, count = active
+                if count <= 1:
+                    inflight.pop(key, None)
+                else:
+                    inflight[key] = (active_ws, count - 1)
+
+
+def dispatch_run_api(control, method: str, params) -> dict:
+    """Execute ``control.api.call`` with pre-start workspace hooks, observation, and flight notifications."""
+    if method != 'run.start':
+        call_params = dict(params) if isinstance(params, Mapping) else ({} if params is None else params)
+        answer = control.api.call(method, call_params)
+        if isinstance(answer.get('run'), dict):
+            control._observe(answer['run'], full=True)
+        if isinstance(answer.get('runs'), list):
+            for run in answer['runs']:
+                if isinstance(run, dict):
+                    control._observe(run, full=False)
+        if method in ('run.status', 'run.stop'):
+            control._run_observers.notify(method, params, answer)
+            control._flight_observers.notify(method, params, answer)
+        return answer
+
+    has_ws_key = isinstance(params, Mapping) and ('workspace_dir' in params or 'cwd' in params)
+    supports_ws = bool(getattr(control.starter, 'supports_workspace_dir', False))
+    if has_ws_key and not supports_ws:
+        # Preserve strict ControlAPI contract when no workspace-capable starter is wired.
+        api_params, ws_hint = dict(params), None
+    else:
+        api_params, ws_hint, err = _extract_start_api_params(params)
+        if err is not None:
+            return err
+    reserved_key, reserved_ws, key_err = _reserve_start_key_workspace(control, api_params, ws_hint)
+    if key_err is not None:
+        return key_err
+    token = f'st-{uuid.uuid4().hex}'
+    prev_ws = getattr(_START_CTX, 'workspace', None)
+    _START_CTX.workspace = ws_hint
+    try:
+        if ws_hint is not None:
+            control._flight_pre_start_observers.notify('before', token, params)
+        # The API writes the launch intent before the starter knows the run. reconcile() must not
+        # read that gap as a start that never reached a unit (ADV1-8).
+        with control._starts_lock:
+            control._starts_in_flight += 1
+        try:
+            answer = control.api.call(method, api_params)
+        finally:
+            with control._starts_lock:
+                control._starts_in_flight -= 1
+        if answer.get('code') == 'start_failed':
+            failure = control.starter.failures.get(answer.get('run_id'))
+            if failure is not None:
+                answer['start_error'] = dict(failure)
+        if isinstance(answer.get('run'), dict):
+            control._observe(answer['run'], full=True)
+        if isinstance(answer.get('runs'), list):
+            for run in answer['runs']:
+                if isinstance(run, dict):
+                    control._observe(run, full=False)
+        control._run_observers.notify(method, params, answer)
+        control._flight_observers.notify(method, params, answer)
+        return answer
+    finally:
+        _finalize_start_key_workspace(control, reserved_key, reserved_ws)
+        if ws_hint is not None:
+            control._flight_pre_start_observers.notify('after', token, params)
+        _START_CTX.workspace = prev_ws
 
 
 class ServiceControlRegistry:

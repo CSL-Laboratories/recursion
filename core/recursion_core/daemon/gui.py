@@ -26,7 +26,7 @@ the page (``gui.surface``), so a Stop cut short this way names no run at all.
 from collections.abc import Mapping
 import io
 import socket
-from socketserver import ThreadingMixIn
+from socketserver import TCPServer, ThreadingMixIn
 from threading import Lock, Thread
 import time
 from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
@@ -354,6 +354,12 @@ class _Server(ThreadingMixIn, WSGIServer):
         self._evicted = set()   # connections shut to make room: never drained
         self._shutting_down = False
         super().__init__(*args)
+
+    def server_bind(self):
+        """Bind loopback directly without HTTPServer's blocking socket.getfqdn() reverse-DNS lookup."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+        self.setup_environ()
 
     def process_request(self, request, client_address):
         evicted = None

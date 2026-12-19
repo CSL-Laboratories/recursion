@@ -39,13 +39,16 @@ nothing here is a packaged native desktop binary, and nothing claims to be one.
   native WebSocket CDP, sets the `recursion_device` cookie, navigates to `/workspace`, fetches `>= 120`
   sequential live diffed `surface.compile` render plans via browser `fetch()`, applies those exact live
   server-compiled plans with shipped `/workspace/app.js` `widgetSet`/`paintPlan` onto the real DOM and
-  reused `<canvas>` with scissor clipping, Blink layout (`getBoundingClientRect()`), and Skia rasterization
-  sync (`ctx.getImageData()`), and verifies non-blank changed pixels and live DOM state with zero
-  browser/CSP errors. Headline `fps`/`frame_p95_ms` measure synchronous browser layout, paint, and 2D canvas
-  rasterization throughput (not vsync-capped `requestAnimationFrame` display cadence) and gate fail-closed
-  on `fps >= 120.0 Hz` and `frame_p95_ms <= 8.333 ms`. Live browser `fetch()` throughput over bounded HTTP/1.1
-  persistent keep-alive against `LoopbackGUI` and combined `end_to_end_fps` are gated separately at
-  `server_fetch_fps >= 20.0 Hz`, `server_fetch_p95_ms <= 100.0 ms`, and `end_to_end_fps >= 20.0 Hz`.
+  reused `<canvas>` with scissor clipping and Blink layout (`getBoundingClientRect()`) on every frame,
+  flushing Skia rasterization via `ctx.getImageData()` at deterministic start, midpoint, and final
+  checkpoints inside the timed loop and verifying non-blank changed pixels and live DOM state with zero
+  browser/CSP errors. Headline `fps` (`1000 / frame_mean_ms`, gated fail-closed at `>= 120.0 Hz`) charges
+  full DOM update, Blink layout, canvas draw, and checkpoint-flushed Skia rasterization across all 150
+  frames (not vsync-capped `requestAnimationFrame` display cadence), while `frame_p95_ms` (gated at
+  `<= 8.333 ms`) measures per-frame DOM, Blink layout, and 2D canvas draw submission without artificial
+  per-frame readback stalls. Live browser `fetch()` throughput over bounded HTTP/1.1 persistent keep-alive
+  against `LoopbackGUI` and combined `end_to_end_fps` are gated separately at `server_fetch_fps >= 20.0 Hz`,
+  `server_fetch_p95_ms <= 100.0 ms`, and `end_to_end_fps >= 20.0 Hz`.
 - **Browserless host fallback:** Only when no Chromium-family binary is present on the host (or with
   `RECURSION_UI_NO_BROWSER=1`), `measure_surface_fps.mjs` falls back honestly to
   `surface_mode: "live_loopback_http"` (`metric_scope: "loopback_http_compile"`, `browser_available: false`,

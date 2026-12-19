@@ -1,0 +1,759 @@
+"""Opt-in, fail-closed Recursion MCP server auto-injection for launched engines.
+
+When a launch context supplies a live Recursion control socket (via ``mcp_socket`` /
+``control_socket``, ``RECURSION_CONTROL_SOCKET``, or ``inject_mcp=True``), this module:
+
+1. Builds a secret-free ``McpServerSpec`` targeting ``python -m recursion_core.control.mcp --socket <path>``.
+2. Writes an owner-only per-run ephemeral MCP config JSON file via ``routes._mcp_fs`` and
+   guarantees deterministic cleanup on exit.
+3. Injects engine-appropriate carriers according to each engine's supported transport:
+   - ``claude_code`` (``argv_config_file``): appends ``--mcp-config <path>`` (survives
+     both direct adapters and ``daemon/launcher.py`` B1 child_env filtering) plus
+     structured ``RECURSION_*`` env vars for direct launchers.
+   - ``codex`` (``argv_toml_override``): inserts ``-c mcp_servers.recursion.*`` TOML
+     overrides before the final ``app-server`` subcommand (survives ``daemon/launcher.py``
+     B1 child_env filtering) plus structured ``RECURSION_*`` env vars.
+   - ``opencode`` (``native_config_env``): writes OpenCode's native ``mcp.recursion``
+     local server JSON and sets ``OPENCODE_CONFIG=<path>`` plus ``RECURSION_*`` env vars
+     post-guard (preserved through ``daemon/_fleet_launcher.guarded_environment``).
+   - ``recursion_loop`` (``inprocess_tool_bridge``): native in-process
+     ``DirectLoopMcpBridge`` registering the live Recursion MCP tool table and dispatcher
+     directly onto ``DirectLoopSession``.
+   - ``antigravity``, ``cursor``, ``pi``, ``hermes``, ``grok``, ``grok_build``,
+     ``gemini_cli``, ``devin`` (``structured_env``): writes the owner-only MCP JSON config
+     and sets ``RECURSION_CONTROL_SOCKET``, ``RECURSION_MCP_CONFIG``,
+     ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS`` (applied post-guard for
+     ``subscription_routes`` wrappers and preserved by ``guarded_environment`` for
+     guarded fleet engines).
+
+When no control socket or ``inject_mcp`` flag is present, every helper is a strict no-op,
+leaving argv, env, and disk completely untouched.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+import json
+import re
+import sys
+import tempfile
+import threading
+from types import MappingProxyType
+from typing import Any
+import weakref
+
+from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_fs import (
+    cleanup_ephemeral_paths, read_verified_ephemeral_file, write_ephemeral_config,
+)
+
+__all__ = [
+    "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_MCP_COMMAND", "ENV_MCP_CONFIG",
+    "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG", "EphemeralMcpConfig", "MAX_ENV_VALUE_LEN",
+    "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS", "MCP_MODULE", "MCP_SERVER_NAME", "McpInjectionError",
+    "McpLaunchRequest", "McpServerSpec", "SUPPORTED_ENGINES", "apply_claude_mcp_argv",
+    "apply_codex_mcp_argv", "build_direct_loop_mcp_bridge", "build_mcp_server_spec",
+    "injection_mode_for", "prepare_engine_mcp", "resolve_direct_loop_mcp", "resolve_mcp_request",
+    "sanitize_mcp_env", "validate_ephemeral_opencode_config", "validate_guarded_mcp_env",
+    "validate_python_executable", "validate_socket_path",
+]
+
+ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
+ENV_MCP_CONFIG = "RECURSION_MCP_CONFIG"
+ENV_MCP_COMMAND = "RECURSION_MCP_COMMAND"
+ENV_MCP_EXTENSIONS = "RECURSION_MCP_EXTENSIONS"
+ENV_OPENCODE_CONFIG = "OPENCODE_CONFIG"
+MCP_ENV_KEYS = (ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS)
+
+MCP_SERVER_NAME = "recursion"
+MCP_MODULE = "recursion_core.control.mcp"
+MAX_SOCKET_PATH_LEN = 4096
+MAX_ENV_VALUE_LEN = 4096
+
+SUPPORTED_ENGINES = frozenset({
+    "claude_code", "codex", "opencode", "antigravity", "cursor", "pi",
+    "hermes", "grok", "grok_build", "gemini_cli", "devin", "recursion_loop",
+})
+_ENGINE_INJECTION_MODES = MappingProxyType({
+    "claude_code": "argv_config_file", "codex": "argv_toml_override",
+    "opencode": "native_config_env", "recursion_loop": "inprocess_tool_bridge",
+    "antigravity": "structured_env", "cursor": "structured_env", "pi": "structured_env",
+    "hermes": "structured_env", "grok": "structured_env", "grok_build": "structured_env",
+    "gemini_cli": "structured_env", "devin": "structured_env",
+})
+
+_CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f" + chr(0xD800) + "-" + chr(0xDFFF) + r"]")
+_SAFE_ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_SAFE_ENGINE_TOKEN = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+_EPHEMERAL_DIR_NAME = re.compile(r"^recursion-mcp-[0-9a-f]{24}$")
+_WIN_PIPE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
+_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTH|CREDENTIAL|COOKIE|"
+    r"BEARER|PRIVATE|SIGNING|CERT|SESSION|PAT|APIKEY|OAUTH)(?:$|_)",
+    re.IGNORECASE,
+)
+_BLOCKED_LOADER_PREFIXES = ("PYTHON", "LD_", "DYLD_", "NODE_", "SSL_", "CURL_", "HTTP_", "HTTPS_")
+_BLOCKED_EXACT_KEYS = frozenset({"PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "PS4", "CDPATH"})
+_RESERVED_MCP_ENV_KEYS = frozenset({
+    ENV_CONTROL_SOCKET,
+    ENV_MCP_CONFIG,
+    ENV_MCP_COMMAND,
+    ENV_MCP_EXTENSIONS,
+    ENV_OPENCODE_CONFIG,
+    "RECURSION_MCP_HOST_TOOLS",
+    "RECURSION_MCP_EXTENSIONS_CONFIG",
+})
+_ALLOWED_STATIC_ENV_KEYS = frozenset({
+    "RECURSION_RUN_ID",
+    "RECURSION_TENANT",
+    "RECURSION_ENGINE",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "NO_COLOR",
+})
+
+
+def injection_mode_for(engine: str) -> str:
+    """Return the active MCP carrier mode for ``engine``."""
+    return _ENGINE_INJECTION_MODES.get(engine, "structured_env")
+
+
+class McpInjectionError(c.RouteError):
+    """Typed fail-closed refusal raised during MCP config preparation or validation."""
+
+    def __init__(self, detail: str, *, code: str = c.LAUNCH_REFUSED) -> None:
+        super().__init__(code, detail)
+
+
+@dataclass(frozen=True, slots=True)
+class McpLaunchRequest:
+    """Validated MCP injection parameters resolved from a route request and parent env."""
+
+    socket_path: str
+    config_dir: str | None = None
+    python_executable: str | None = None
+    extensions_enabled: bool = True
+    extra_env: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class McpServerSpec:
+    """Immutable launch specification for the Recursion Control MCP stdio server."""
+
+    name: str
+    command: str
+    args: tuple[str, ...]
+    env: Mapping[str, str]
+    socket_path: str
+
+    def to_claude_config(self) -> dict[str, Any]:
+        return {
+            "mcpServers": {
+                self.name: {
+                    "command": self.command,
+                    "args": list(self.args),
+                    "env": dict(self.env),
+                }
+            }
+        }
+
+    def to_opencode_config(self) -> dict[str, Any]:
+        return {
+            "mcp": {
+                self.name: {
+                    "type": "local",
+                    "command": [self.command, *self.args],
+                    "environment": dict(self.env),
+                    "enabled": True,
+                }
+            }
+        }
+
+    def to_generic_config(self) -> dict[str, Any]:
+        return self.to_claude_config()
+
+    def config_for_engine(self, engine: str) -> dict[str, Any]:
+        if engine == "opencode":
+            return self.to_opencode_config()
+        if engine == "claude_code":
+            return self.to_claude_config()
+        return self.to_generic_config()
+
+    def command_json(self) -> str:
+        return json.dumps(
+            {"command": self.command, "args": list(self.args)},
+            separators=(",", ":"),
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+
+
+def _has_bad_chars(value: str) -> bool:
+    return _CONTROL_OR_SURROGATE.search(value) is not None
+
+
+def validate_socket_path(socket_path: object) -> str:
+    """Validate a control socket path; refuse control bytes, surrogates, relative paths, and traversal."""
+    if type(socket_path) is not str or not socket_path:
+        raise McpInjectionError("mcp_socket_invalid")
+    if len(socket_path) > MAX_SOCKET_PATH_LEN:
+        raise McpInjectionError("mcp_socket_too_long")
+    if _has_bad_chars(socket_path) or socket_path.startswith("-"):
+        raise McpInjectionError("mcp_socket_invalid")
+    if socket_path.startswith("/"):
+        if socket_path.endswith("/") or "\\" in socket_path:
+            raise McpInjectionError("mcp_socket_invalid")
+        parts = [part for part in socket_path.split("/") if part]
+        if not parts or any(part == ".." for part in parts):
+            raise McpInjectionError("mcp_socket_traversal")
+        return socket_path
+    if socket_path.startswith("\\\\.\\pipe\\"):
+        pipe = socket_path[len("\\\\.\\pipe\\"):]
+        if not _WIN_PIPE_NAME.fullmatch(pipe):
+            raise McpInjectionError("mcp_socket_invalid")
+        return socket_path
+    body = socket_path[4:] if socket_path.startswith("\\\\?\\") else socket_path
+    if (
+        len(body) >= 3
+        and body[0].isascii()
+        and body[0].isalpha()
+        and body[1] == ":"
+        and body[2] in ("\\", "/")
+    ):
+        if body.endswith(("\\", "/")):
+            raise McpInjectionError("mcp_socket_invalid")
+        rest = body[3:].replace("/", "\\")
+        parts = [part for part in rest.split("\\") if part]
+        if not parts:
+            raise McpInjectionError("mcp_socket_invalid")
+        for part in parts:
+            if part == ".." or part.endswith((" ", ".")) or any(ch in part for ch in '<>:"|?*'):
+                raise McpInjectionError("mcp_socket_invalid")
+        return socket_path
+    raise McpInjectionError("mcp_socket_not_absolute")
+
+
+def validate_python_executable(executable: object) -> str:
+    """Validate an absolute Python interpreter path used to launch ``recursion_core.control.mcp``."""
+    if type(executable) is not str or not executable:
+        raise McpInjectionError("mcp_python_invalid")
+    if len(executable) > MAX_SOCKET_PATH_LEN or _has_bad_chars(executable) or executable.startswith("-"):
+        raise McpInjectionError("mcp_python_invalid")
+    if executable.startswith("/"):
+        parts = [p for p in executable.split("/") if p]
+        if not parts or executable.endswith("/") or "\\" in executable or any(p == ".." for p in parts):
+            raise McpInjectionError("mcp_python_invalid")
+        return executable
+    body = executable[4:] if executable.startswith("\\\\?\\") else executable
+    if (
+        len(body) >= 3
+        and body[0].isascii()
+        and body[0].isalpha()
+        and body[1] == ":"
+        and body[2] in ("\\", "/")
+    ):
+        if body.endswith(("\\", "/")):
+            raise McpInjectionError("mcp_python_invalid")
+        parts = [p for p in body[3:].replace("/", "\\").split("\\") if p]
+        if not parts or any(p == ".." or p.endswith((" ", ".")) or any(ch in p for ch in '<>:"|?*') for p in parts):
+            raise McpInjectionError("mcp_python_invalid")
+        return executable
+    raise McpInjectionError("mcp_python_not_absolute")
+
+
+def _validate_env_value(value: object, *, label: str) -> str:
+    if type(value) is not str or len(value) > MAX_ENV_VALUE_LEN or _has_bad_chars(value):
+        raise McpInjectionError(label)
+    return value
+
+
+def _is_allowed_mcp_env_key(key: str) -> bool:
+    if not _SAFE_ENV_KEY.fullmatch(key):
+        return False
+    if key in _BLOCKED_EXACT_KEYS or key.startswith(_BLOCKED_LOADER_PREFIXES):
+        return False
+    if _SECRET_KEY_RE.search(key):
+        return False
+    return key in _ALLOWED_STATIC_ENV_KEYS
+
+
+def sanitize_mcp_env(env: Mapping[str, Any] | None) -> dict[str, str]:
+    """Return a secret-free, closed-allowlist subset of ``env`` safe for MCP config files.
+
+    Reserved MCP control variables (e.g. ``RECURSION_MCP_HOST_TOOLS``, ``RECURSION_MCP_CONFIG``,
+    ``RECURSION_MCP_COMMAND``, ``RECURSION_CONTROL_SOCKET``, ``OPENCODE_CONFIG``) are refused
+    fail-closed so a request cannot smuggle privilege or config overrides into the MCP server.
+    """
+    if env is None:
+        return {}
+    if not isinstance(env, Mapping):
+        raise McpInjectionError("mcp_env_invalid")
+    clean: dict[str, str] = {}
+    for raw_key, raw_val in env.items():
+        if type(raw_key) is not str:
+            raise McpInjectionError("mcp_env_key_invalid")
+        if raw_key in _RESERVED_MCP_ENV_KEYS:
+            raise McpInjectionError("mcp_env_reserved_key")
+        if not _is_allowed_mcp_env_key(raw_key):
+            continue
+        val = _validate_env_value(raw_val, label="mcp_env_value_invalid")
+        clean[raw_key] = val
+    return clean
+
+
+def validate_ephemeral_opencode_config(
+    config_path: object, *, expected_socket: str | None = None,
+) -> str:
+    """Strictly validate an ephemeral ``OPENCODE_CONFIG`` file for the daemon's second-check guard.
+
+    Refuses any arbitrary config path (preserving Q12's ban on provider-bearing ``OPENCODE_CONFIG``):
+    1. Path must match ``<abs-base>/recursion-mcp-<24hex>/opencode-mcp.json``.
+    2. Directory and file must be owner-only, non-symlink/non-reparse, single-link regular file.
+    3. JSON payload must contain ONLY ``{"mcp": {"recursion": {...}}}`` with a local
+       ``recursion_core.control.mcp --socket <sock>`` command and secret-free environment.
+    """
+    checked = validate_socket_path(config_path)
+    norm_slash = checked.replace("\\", "/")
+    parts = [p for p in norm_slash.split("/") if p]
+    if len(parts) < 2 or parts[-1] != "opencode-mcp.json" or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
+        raise McpInjectionError("mcp_opencode_config_untrusted_path")
+    raw = read_verified_ephemeral_file(checked)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise McpInjectionError("mcp_opencode_config_invalid_json") from None
+    if not isinstance(parsed, dict) or set(parsed) != {"mcp"}:
+        raise McpInjectionError("mcp_opencode_config_disallowed_keys")
+    mcp_block = parsed["mcp"]
+    if not isinstance(mcp_block, dict) or set(mcp_block) != {MCP_SERVER_NAME}:
+        raise McpInjectionError("mcp_opencode_config_disallowed_keys")
+    rec = mcp_block[MCP_SERVER_NAME]
+    if not isinstance(rec, dict) or set(rec) != {"type", "command", "environment", "enabled"}:
+        raise McpInjectionError("mcp_opencode_config_disallowed_keys")
+    if rec["type"] != "local" or rec["enabled"] is not True:
+        raise McpInjectionError("mcp_opencode_config_invalid_entry")
+    cmd = rec["command"]
+    if not isinstance(cmd, list) or len(cmd) != 5 or cmd[1] != "-m" or cmd[2] != MCP_MODULE or cmd[3] != "--socket":
+        raise McpInjectionError("mcp_opencode_config_invalid_command")
+    validate_python_executable(cmd[0])
+    sock = validate_socket_path(cmd[4])
+    if expected_socket is not None and sock != expected_socket:
+        raise McpInjectionError("mcp_opencode_config_socket_mismatch")
+    env = rec["environment"]
+    if not isinstance(env, dict) or env.get(ENV_CONTROL_SOCKET) != sock:
+        raise McpInjectionError("mcp_opencode_config_invalid_env")
+    allowed_keys = _ALLOWED_STATIC_ENV_KEYS | {ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS}
+    for k, v in env.items():
+        if type(k) is not str or k not in allowed_keys:
+            raise McpInjectionError("mcp_opencode_config_invalid_env")
+        _validate_env_value(v, label="mcp_opencode_config_invalid_env")
+        if k == ENV_MCP_EXTENSIONS and v not in ("0", "1"):
+            raise McpInjectionError("mcp_opencode_config_invalid_env")
+    return checked
+
+
+def validate_guarded_mcp_env(name: str, value: object) -> str:
+    """Validate one reserved MCP env variable before preserving it past a guarded launcher."""
+    if name == ENV_CONTROL_SOCKET:
+        return validate_socket_path(value)
+    if name == ENV_MCP_CONFIG:
+        checked = validate_socket_path(value)
+        if not checked.endswith(".json"):
+            raise McpInjectionError("mcp_config_path_invalid")
+        return checked
+    if name == ENV_OPENCODE_CONFIG:
+        return validate_ephemeral_opencode_config(value)
+    if name == ENV_MCP_COMMAND:
+        raw = _validate_env_value(value, label="mcp_command_invalid")
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise McpInjectionError("mcp_command_invalid") from None
+        if not isinstance(parsed, dict) or set(parsed) != {"command", "args"}:
+            raise McpInjectionError("mcp_command_invalid")
+        validate_python_executable(parsed["command"])
+        args = parsed["args"]
+        if not isinstance(args, list) or not args or not all(
+            type(item) is str and len(item) <= MAX_ENV_VALUE_LEN and not _has_bad_chars(item)
+            for item in args
+        ):
+            raise McpInjectionError("mcp_command_invalid")
+        return raw
+    if name == ENV_MCP_EXTENSIONS:
+        if type(value) is not str or value not in ("0", "1"):
+            raise McpInjectionError("mcp_extensions_invalid")
+        return value
+    raise McpInjectionError("mcp_env_key_invalid")
+
+
+def build_mcp_server_spec(
+    socket_path: str,
+    *,
+    python_executable: str | None = None,
+    extensions_enabled: bool = True,
+    extra_env: Mapping[str, Any] | None = None,
+) -> McpServerSpec:
+    """Construct an immutable, secret-free ``McpServerSpec`` for the live Recursion daemon socket."""
+    checked_socket = validate_socket_path(socket_path)
+    exe = validate_python_executable(sys.executable if python_executable is None else python_executable)
+    if type(extensions_enabled) is not bool:
+        raise McpInjectionError("mcp_extensions_invalid")
+    env = sanitize_mcp_env(extra_env)
+    env[ENV_CONTROL_SOCKET] = checked_socket
+    if extensions_enabled:
+        env[ENV_MCP_EXTENSIONS] = "1"
+    else:
+        env.pop(ENV_MCP_EXTENSIONS, None)
+    args = ("-m", MCP_MODULE, "--socket", checked_socket)
+    return McpServerSpec(
+        name=MCP_SERVER_NAME,
+        command=exe,
+        args=args,
+        env=MappingProxyType(env),
+        socket_path=checked_socket,
+    )
+
+
+def _lookup_opt(route: Mapping[str, Any], request: Mapping[str, Any], *keys: str) -> tuple[bool, Any]:
+    for key in keys:
+        if key in route:
+            return True, route[key]
+    for key in keys:
+        if key in request:
+            return True, request[key]
+    return False, None
+
+
+def resolve_mcp_request(
+    request: Mapping[str, Any] | None,
+    parent_env: Mapping[str, str] | None = None,
+) -> McpLaunchRequest | None:
+    """Resolve opt-in MCP launch settings from ``request`` / ``route`` and ``parent_env``."""
+    req = request if isinstance(request, Mapping) else {}
+    raw_route = req.get("route")
+    route = raw_route if isinstance(raw_route, Mapping) else {}
+    env = parent_env if isinstance(parent_env, Mapping) else {}
+
+    has_flag, flag_val = _lookup_opt(route, req, "inject_mcp")
+    if has_flag and flag_val is not None:
+        if type(flag_val) is not bool:
+            raise McpInjectionError("mcp_inject_flag_invalid")
+        if flag_val is False:
+            return None
+
+    has_sock, sock_val = _lookup_opt(route, req, "mcp_socket", "control_socket")
+    raw_socket: object = None
+    if has_sock and sock_val is not None:
+        raw_socket = sock_val
+    elif ENV_CONTROL_SOCKET in env and env[ENV_CONTROL_SOCKET] != "":
+        raw_socket = env[ENV_CONTROL_SOCKET]
+
+    if raw_socket is None:
+        if flag_val is True:
+            raise McpInjectionError("mcp_socket_missing")
+        return None
+
+    socket_path = validate_socket_path(raw_socket)
+    _, raw_dir = _lookup_opt(route, req, "mcp_config_dir")
+    if raw_dir is not None and (type(raw_dir) is not str or not raw_dir):
+        raise McpInjectionError("mcp_config_dir_invalid")
+    _, raw_py = _lookup_opt(route, req, "mcp_python")
+    if raw_py is not None:
+        validate_python_executable(raw_py)
+    has_ext, raw_ext = _lookup_opt(route, req, "mcp_extensions")
+    extensions_enabled = True if (not has_ext or raw_ext is None) else raw_ext
+    if type(extensions_enabled) is not bool:
+        raise McpInjectionError("mcp_extensions_invalid")
+    _, raw_extra = _lookup_opt(route, req, "mcp_env")
+    extra_env = sanitize_mcp_env(raw_extra)
+    return McpLaunchRequest(
+        socket_path=socket_path,
+        config_dir=raw_dir,
+        python_executable=raw_py,
+        extensions_enabled=extensions_enabled,
+        extra_env=extra_env,
+    )
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=True)
+
+
+def _toml_str_list(values: Sequence[str]) -> str:
+    return json.dumps(list(values), separators=(",", ":"), ensure_ascii=True)
+
+
+def apply_claude_mcp_argv(argv: Sequence[str], config_path: str) -> list[str]:
+    """Append ``--mcp-config <config_path>`` to a Claude Code argv without mutating ``argv``."""
+    checked = validate_guarded_mcp_env(ENV_MCP_CONFIG, config_path)
+    return [*argv, "--mcp-config", checked]
+
+
+def apply_codex_mcp_argv(argv: Sequence[str], spec: McpServerSpec) -> list[str]:
+    """Insert ``-c mcp_servers.recursion.*`` TOML overrides before the final ``app-server`` token."""
+    out = list(argv)
+    overrides = [
+        "-c", f"mcp_servers.{spec.name}.command={_toml_str(spec.command)}",
+        "-c", f"mcp_servers.{spec.name}.args={_toml_str_list(spec.args)}",
+    ]
+    for key in sorted(spec.env):
+        overrides.extend(("-c", f"mcp_servers.{spec.name}.env.{key}={_toml_str(spec.env[key])}"))
+    idx = len(out)
+    for pos in range(len(out) - 1, -1, -1):
+        if out[pos] == "app-server":
+            idx = pos
+            break
+    return [*out[:idx], *overrides, *out[idx:]]
+
+
+class EphemeralMcpConfig:
+    """Context-managed per-run MCP injection binding with deterministic cleanup."""
+
+    def __init__(
+        self,
+        *,
+        engine: str,
+        active: bool,
+        spec: McpServerSpec | None = None,
+        run_dir: str | None = None,
+        config_path: str | None = None,
+    ) -> None:
+        self.engine = engine
+        self.active = active
+        self.spec = spec
+        self.run_dir = run_dir
+        self.config_path = config_path
+        self._cleaned = not active
+        self._lock = threading.Lock()
+        self._finalizer = (
+            weakref.finalize(self, cleanup_ephemeral_paths, run_dir, config_path)
+            if active and (run_dir or config_path)
+            else None
+        )
+
+    @property
+    def cleaned(self) -> bool:
+        with self._lock:
+            return self._cleaned
+
+    def apply_argv(self, argv: Sequence[str]) -> list[str]:
+        if not self.active or self.spec is None or self.config_path is None:
+            return list(argv)
+        if self.engine == "claude_code":
+            return apply_claude_mcp_argv(argv, self.config_path)
+        if self.engine == "codex":
+            return apply_codex_mcp_argv(argv, self.spec)
+        return list(argv)
+
+    def child_env_additions(self) -> dict[str, str]:
+        if not self.active or self.spec is None or self.config_path is None:
+            return {}
+        out = {
+            ENV_CONTROL_SOCKET: self.spec.socket_path,
+            ENV_MCP_CONFIG: self.config_path,
+            ENV_MCP_COMMAND: self.spec.command_json(),
+        }
+        if self.engine == "opencode":
+            out[ENV_OPENCODE_CONFIG] = self.config_path
+        ext = self.spec.env.get(ENV_MCP_EXTENSIONS)
+        if ext in ("0", "1"):
+            out[ENV_MCP_EXTENSIONS] = ext
+        return out
+
+    def apply_env(self, env: Mapping[str, str]) -> dict[str, str]:
+        merged = dict(env)
+        if self.active:
+            merged.update(self.child_env_additions())
+        return merged
+
+    def wrap_post_guard_launcher(self, launcher: Callable[..., Any]) -> Callable[..., Any]:
+        """Inject MCP argv/env after ``subscription_routes`` guards validate the base child env."""
+        if not self.active:
+            return launcher
+
+        def wrapped(argv, *, env, **kwargs):
+            return launcher(self.apply_argv(argv), env=self.apply_env(env), **kwargs)
+
+        return wrapped
+
+    def cleanup(self) -> None:
+        with self._lock:
+            if self._cleaned:
+                return
+            self._cleaned = True
+            fin = self._finalizer
+            self._finalizer = None
+        if fin is not None:
+            fin()
+        else:
+            cleanup_ephemeral_paths(self.run_dir, self.config_path)
+
+    def __enter__(self) -> EphemeralMcpConfig:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.cleanup()
+
+
+def prepare_engine_mcp(
+    engine: str,
+    request: Mapping[str, Any] | None,
+    parent_env: Mapping[str, str] | None = None,
+) -> EphemeralMcpConfig:
+    """Prepare an opt-in ephemeral owner-only MCP config for ``engine`` (or a no-op binding)."""
+    if type(engine) is not str or not _SAFE_ENGINE_TOKEN.fullmatch(engine):
+        raise McpInjectionError("mcp_engine_invalid")
+    resolved = resolve_mcp_request(request, parent_env)
+    if resolved is None:
+        return EphemeralMcpConfig(engine=engine, active=False)
+    spec = build_mcp_server_spec(
+        resolved.socket_path,
+        python_executable=resolved.python_executable,
+        extensions_enabled=resolved.extensions_enabled,
+        extra_env=resolved.extra_env,
+    )
+    payload = (json.dumps(spec.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode(
+        "ascii"
+    )
+    base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
+    run_dir, config_path = write_ephemeral_config(base_dir, f"{engine}-mcp.json", payload)
+    return EphemeralMcpConfig(
+        engine=engine,
+        active=True,
+        spec=spec,
+        run_dir=run_dir,
+        config_path=config_path,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DirectLoopMcpBridge:
+    """Native Recursion MCP tool-provider binding for ``recursion_loop.DirectLoopSession``."""
+
+    tools: tuple[dict[str, Any], ...]
+    tool_names: frozenset[str]
+    tool_executor: Callable[..., Any]
+    socket_path: str | None = None
+
+
+def build_direct_loop_mcp_bridge(
+    *,
+    api: Any = None,
+    socket_path: str | None = None,
+    fallback_executor: Callable[..., Any] | None = None,
+    environ: Mapping[str, str] | None = None,
+    extensions_enabled: bool = True,
+) -> DirectLoopMcpBridge:
+    """Build a live Recursion MCP tool-provider bridge for ``DirectLoopSession``."""
+    from recursion_core.control.mcp import extension_tools, socket_check
+    from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
+
+    if type(extensions_enabled) is not bool:
+        raise McpInjectionError("mcp_extensions_invalid")
+    checked_socket: str | None = None
+    if api is None:
+        if socket_path is None:
+            raise McpInjectionError("mcp_socket_missing")
+        checked_socket = validate_socket_path(socket_path)
+        env = dict(environ or {})
+        env[ENV_CONTROL_SOCKET] = checked_socket
+        try:
+            api = socket_check.check(env)
+        except socket_check.SocketCheckFailed as exc:
+            raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
+    elif socket_path is not None:
+        checked_socket = validate_socket_path(socket_path)
+    if not callable(getattr(api, "call", None)):
+        raise McpInjectionError("mcp_api_invalid")
+
+    is_socket = isinstance(api, socket_check.CheckedSocketAPI)
+    if extensions_enabled:
+        raw_tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket, environ=environ)
+    else:
+        from recursion_core.control.mcp import tools as core_tools
+
+        raw_tools = core_tools.tool_table()
+    dispatch = extension_tools.make_dispatcher(api, tools=raw_tools, forward_to_api=True)
+    openai_defs = tuple(
+        {
+            "name": str(tool.name),
+            "description": str(tool.descriptor.get("description", "")),
+            "parameters": dict(tool.input_schema),
+        }
+        for tool in raw_tools
+    )
+    tool_names = frozenset(item["name"] for item in openai_defs)
+    fallback_cancel = accepts_cancel_event(fallback_executor) if fallback_executor is not None else False
+
+    def execute(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
+        if name in tool_names:
+            outcome = dispatch(api, name, dict(args or {}))
+            if isinstance(outcome, Mapping):
+                structured = outcome.get("structuredContent")
+                if isinstance(structured, Mapping):
+                    if outcome.get("isError") is True and "isError" not in structured:
+                        return {"isError": True, **dict(structured)}
+                    return dict(structured)
+            return outcome
+        if fallback_executor is not None:
+            if fallback_cancel:
+                return fallback_executor(name, args, cancel_event=cancel_event)
+            return fallback_executor(name, args)
+        return {"error": f"unknown_tool:{name}"}
+
+    return DirectLoopMcpBridge(
+        tools=openai_defs,
+        tool_names=tool_names,
+        tool_executor=execute,
+        socket_path=checked_socket,
+    )
+
+
+def resolve_direct_loop_mcp(
+    request: Mapping[str, Any] | None,
+    parent_env: Mapping[str, str] | None = None,
+    *,
+    default_api: Any = None,
+    default_socket: str | None = None,
+    fallback_executor: Callable[..., Any] | None = None,
+) -> DirectLoopMcpBridge | None:
+    """Resolve optional in-process Recursion MCP tool wiring for ``RecursionLoopAdapter``."""
+    req = request if isinstance(request, Mapping) else {}
+    raw_route = req.get("route")
+    route = raw_route if isinstance(raw_route, Mapping) else {}
+    env = parent_env if isinstance(parent_env, Mapping) else {}
+
+    has_flag, flag_val = _lookup_opt(route, req, "inject_mcp")
+    if has_flag and flag_val is not None:
+        if type(flag_val) is not bool:
+            raise McpInjectionError("mcp_inject_flag_invalid")
+        if flag_val is False:
+            return None
+
+    has_api, req_api = _lookup_opt(route, req, "mcp_api")
+    api = req_api if (has_api and req_api is not None) else default_api
+    has_sock, req_sock = _lookup_opt(route, req, "mcp_socket", "control_socket")
+    sock: object = None
+    if has_sock and req_sock is not None:
+        sock = req_sock
+    elif default_socket is not None:
+        sock = default_socket
+    elif ENV_CONTROL_SOCKET in env and env[ENV_CONTROL_SOCKET] != "":
+        sock = env[ENV_CONTROL_SOCKET]
+
+    if api is None and sock is None:
+        if flag_val is True:
+            raise McpInjectionError("mcp_socket_missing")
+        return None
+    has_ext, raw_ext = _lookup_opt(route, req, "mcp_extensions")
+    ext_enabled = True if (not has_ext or raw_ext is None) else raw_ext
+    return build_direct_loop_mcp_bridge(
+        api=api,
+        socket_path=sock if sock is not None else None,
+        fallback_executor=fallback_executor,
+        environ=env,
+        extensions_enabled=ext_enabled,
+    )

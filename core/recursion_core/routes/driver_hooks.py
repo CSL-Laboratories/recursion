@@ -23,6 +23,7 @@ from collections.abc import Callable, Mapping
 
 from recursion_core.routes import _fleet_drivers as fleet
 from recursion_core.routes import _fleet_pins as pins
+from recursion_core.routes import _mcp_inject as mcp_inject
 from recursion_core.routes import contract as c
 from recursion_core.routes.engines import opencode as oc
 from recursion_core.routes.engines.recursion_loop import recursion_loop_factory
@@ -32,6 +33,13 @@ from recursion_core.subscription_routes import WrapperInstall
 
 parse_wrapper_pin = pins.parse_wrapper_pin
 parse_antigravity_pin = pins.parse_antigravity_pin
+prepare_engine_mcp = mcp_inject.prepare_engine_mcp
+build_mcp_server_spec = mcp_inject.build_mcp_server_spec
+build_direct_loop_mcp_bridge = mcp_inject.build_direct_loop_mcp_bridge
+EphemeralMcpConfig = mcp_inject.EphemeralMcpConfig
+McpServerSpec = mcp_inject.McpServerSpec
+DirectLoopMcpBridge = mcp_inject.DirectLoopMcpBridge
+McpInjectionError = mcp_inject.McpInjectionError
 
 FLEET_ENGINES = ("opencode", "grok", "antigravity", "cursor", "gemini_cli", "pi", "hermes", "devin")
 DIRECT_LOOP_ENGINES = ("recursion_loop",)

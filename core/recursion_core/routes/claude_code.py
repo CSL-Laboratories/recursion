@@ -55,6 +55,7 @@ import math
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
+from recursion_core.routes._mcp_inject import EphemeralMcpConfig, apply_claude_mcp_argv
 from recursion_core.routes.base import RouteAdapter, scalar
 from recursion_core.routes.launch import child_env
 
@@ -172,6 +173,11 @@ class ClaudeCodeAdapter(RouteAdapter):
         # --verbose: stream-json output in print mode is documented to need it (unverified on this box).
         return [self._binary, *(["--bare"] if bare else []), "-p", "--input-format", "stream-json",
                 "--output-format", "stream-json", "--verbose", "--model", route["model"]]
+
+    def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
+        if not mcp_inj.active or mcp_inj.config_path is None:
+            return list(argv)
+        return apply_claude_mcp_argv(argv, mcp_inj.config_path)
 
     def env(self, request: dict) -> dict[str, str]:
         conn = request["route"]["connection"]

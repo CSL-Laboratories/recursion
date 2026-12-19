@@ -158,9 +158,40 @@ def validate_guarded_engine(engine):
     return engine
 
 
+def _extract_mcp_env(engine, parent, *, refused_fn):
+    from recursion_core.routes._mcp_inject import (
+        ENV_CONTROL_SOCKET,
+        ENV_OPENCODE_CONFIG,
+        MCP_ENV_KEYS,
+        McpInjectionError,
+        validate_ephemeral_opencode_config,
+        validate_guarded_mcp_env,
+    )
+
+    preserved = {}
+    for name in MCP_ENV_KEYS:
+        if name not in parent:
+            continue
+        raw = parent.pop(name)
+        try:
+            preserved[name] = validate_guarded_mcp_env(name, raw)
+        except McpInjectionError as exc:
+            raise refused_fn(f'child_env:{name}:{exc.detail}') from None
+    if engine == 'opencode' and ENV_OPENCODE_CONFIG in parent:
+        raw_oc = parent.pop(ENV_OPENCODE_CONFIG)
+        try:
+            preserved[ENV_OPENCODE_CONFIG] = validate_ephemeral_opencode_config(
+                raw_oc, expected_socket=preserved.get(ENV_CONTROL_SOCKET),
+            )
+        except McpInjectionError as exc:
+            raise refused_fn(f'child_env:{ENV_OPENCODE_CONFIG}:{exc.detail}') from None
+    return preserved
+
+
 def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
     """Validate and assemble child environment for guarded fleet engines (opencode/pi/hermes/cursor/agy/devin)."""
     parent = {str(k): v for k, v in dict(env).items()}
+    mcp_env = _extract_mcp_env(engine, parent, refused_fn=refused_fn)
     if engine == 'devin':
         devin_key = parent.pop('DEVIN_API_KEY', None)
         if devin_key is not None and (not isinstance(devin_key, str) or not devin_key or '\0' in devin_key):
@@ -177,6 +208,7 @@ def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
         launched = validated.to_dict()
         if devin_key is not None:
             launched['DEVIN_API_KEY'] = devin_key
+        launched.update(mcp_env)
         return validated, launched, home
     from recursion_core.subscription_routes.validated_launch import launch_env
 
@@ -196,6 +228,7 @@ def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
         raise refused_fn(f'child_env:{exc.name or "-"}:{exc.cause}') from None
     if opencode_no_update is not None:
         launched['OPENCODE_DISABLE_AUTOUPDATE'] = opencode_no_update
+    launched.update(mcp_env)
     return validated, launched, Path(route_home)
 
 

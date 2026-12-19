@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 
 from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_inject import EphemeralMcpConfig, prepare_engine_mcp
 from recursion_core.routes.launch import EngineProcess, Launcher, OutputLimit, ReadTimeout
 
 # credentials(connection_id, env_name) -> secret value. Owned by the core's custody layer (A3), injected.
@@ -37,47 +38,60 @@ class RouteAdapter:
     def run(self, request: dict, deadline_at: float) -> dict:
         rid = request["request_id"]
         try:
-            argv, env = self.argv(request), self.env(request)
+            base_argv, base_env = self.argv(request), self.env(request)
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail)
         try:
-            process = self._launcher(argv, env=env, shell=False)
+            mcp_ctx = prepare_engine_mcp(self.engine, request, self._parent_env)
         except c.RouteError as err:
-            # The launcher's own typed refusal (for example the child-environment policy refusing a
-            # value). Nothing was started, so this is a refusal before launch, not an engine fault.
             return c.result(rid, err.code, detail=err.detail)
-        except OSError as err:
-            return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
-        events: list[dict] = []
-        try:
-            result = self.drive(process, request, deadline_at, events)
-            over = output_limit(process)
-            if over is not None:
-                if isinstance(result, dict) and isinstance(result.get("events"), list):
-                    events = result["events"]  # what the drive reported, its usage event included, stays
-                raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
-            return result
-        except Deadline:
-            process.fence("deadline")  # fenced for this request only; the breaker never hears of it
-            return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
-        except _Protocol as err:
-            process.fence("protocol_error")
-            return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
-        except OutputLimit as err:
-            # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
-            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
-        except OSError as err:
-            # A child that exits before the request is written raises BrokenPipeError. That stays a
-            # typed result, and the process is fenced, instead of escaping the route boundary.
-            process.fence("io_error")
-            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
-        except BaseException:
-            process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
-            raise
+        with mcp_ctx as mcp_inj:
+            try:
+                argv = self.apply_mcp_argv(base_argv, mcp_inj)
+                env = mcp_inj.apply_env(base_env)
+            except c.RouteError as err:
+                return c.result(rid, err.code, detail=err.detail)
+            try:
+                process = self._launcher(argv, env=env, shell=False)
+            except c.RouteError as err:
+                # The launcher's own typed refusal (for example the child-environment policy refusing a
+                # value). Nothing was started, so this is a refusal before launch, not an engine fault.
+                return c.result(rid, err.code, detail=err.detail)
+            except OSError as err:
+                return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
+            events: list[dict] = []
+            try:
+                result = self.drive(process, request, deadline_at, events)
+                over = output_limit(process)
+                if over is not None:
+                    if isinstance(result, dict) and isinstance(result.get("events"), list):
+                        events = result["events"]  # what the drive reported, its usage event included, stays
+                    raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
+                return result
+            except Deadline:
+                process.fence("deadline")  # fenced for this request only; the breaker never hears of it
+                return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
+            except _Protocol as err:
+                process.fence("protocol_error")
+                return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+            except OutputLimit as err:
+                # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
+                return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
+            except OSError as err:
+                # A child that exits before the request is written raises BrokenPipeError. That stays a
+                # typed result, and the process is fenced, instead of escaping the route boundary.
+                process.fence("io_error")
+                return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+            except BaseException:
+                process.fence("unexpected_error")  # whatever ended the drive, the child is never left unfenced
+                raise
 
     # -- subclass hooks -----------------------------------------------------------------------
     def argv(self, request: dict) -> list[str]:
         raise NotImplementedError
+
+    def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
+        return mcp_inj.apply_argv(argv)
 
     def env(self, request: dict) -> dict[str, str]:
         raise NotImplementedError

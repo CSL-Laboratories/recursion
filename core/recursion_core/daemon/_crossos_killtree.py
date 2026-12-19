@@ -659,6 +659,8 @@ class CrossOSKillTree:
                         _reap_own_posix_zombie(entry)
                     group_alive = _posix_pgroup_alive(entry.pgid)
                     if group_alive is False:
+                        if entry.stop_verified_group:
+                            _reap_own_posix_zombie(entry)
                         finalize = True
                     elif group_alive is None:
                         return UNKNOWN

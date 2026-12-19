@@ -15,17 +15,11 @@ from pathlib import Path
 from unittest import mock
 
 from recursion_core import _entrypoints as entry
-from recursion_core.daemon import _crossos_killtree as kt_mod
-from recursion_core.daemon import _crossos_proc as proc_mod
-from recursion_core.daemon import _crossos_registry as reg_mod
-from recursion_core.daemon import _local_endpoint as ep_mod
-from recursion_core.daemon import crossos_runtime as rt_mod
+from recursion_core.daemon import _crossos_darwin as darwin_mod, _crossos_killtree as kt_mod
+from recursion_core.daemon import _crossos_linux as linux_mod, _crossos_proc as proc_mod
+from recursion_core.daemon import _crossos_registry as reg_mod, _local_endpoint as ep_mod, crossos_runtime as rt_mod
 from recursion_core.daemon._local_transport import CheckedLocalControlAPI
-from recursion_core.daemon.crossos_runtime import (
-    DOCTOR_SCHEMA,
-    compose_local_runtime,
-    spawn_isolated_process,
-)
+from recursion_core.daemon.crossos_runtime import DOCTOR_SCHEMA, compose_local_runtime, spawn_isolated_process
 from recursion_core.events import db as events_db
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.workspace import hooks as workspace_hooks
@@ -78,9 +72,15 @@ def _pid_is_dead(pid: int) -> bool:
             k32.CloseHandle(h)
     try:
         os.kill(pid, 0)
-        return False
     except ProcessLookupError:
         return True
+    if sys.platform.startswith("linux"):
+        st = linux_mod._linux_proc_stat(pid)
+        return st is not None and st[0] in ("Z", "X", "x")
+    if sys.platform == "darwin":
+        bsd = darwin_mod.darwin_proc_bsdinfo(pid)
+        return bsd is not None and int(bsd.pbi_status) == darwin_mod._SZOMB
+    return False
 
 
 def _wait_until(predicate, timeout_s: float = 5.0, interval_s: float = 0.03):

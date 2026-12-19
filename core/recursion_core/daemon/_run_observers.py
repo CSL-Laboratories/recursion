@@ -112,3 +112,57 @@ def _unit_bytes(path):
     finally:
         os.close(fd)
     return data if len(data) <= _UNIT_MARKER_MAX else None
+
+
+def _installed_profile_store_refusal(state_dir, environ=None):
+    """One line when an installed profile is missing the breaker store, the revocation store or the authority ledger.
+
+    Installed means a user unit ``<home>/.config/systemd/user/recursion-daemon.service`` under
+    either the password-database account home (systemd ``%h``) or ``HOME`` is a regular file whose
+    first line is the installer's marker, and ``daemon_install.unit.state_elsewhere`` confirms that
+    unit names ``state_dir`` (uniformly for both default and chosen state folders). This prevents a
+    drop-in overriding ``HOME`` from bypassing missing-store refusal and keeps a custom-state unit
+    from marking the default folder as installed. The unit is opened with ``O_NOFOLLOW``. A symlink,
+    an unreadable file, a file larger than ``_UNIT_MARKER_MAX`` or any other first line is not an
+    installed profile, and the caller creates a missing breaker store as it always has. A store that
+    is present, including as a symlink, is not missing.
+    """
+
+    from recursion_core.daemon.breaker import store_path
+    from recursion_core.daemon.plugins import LEDGER_FILE, REVOCATION_FILE
+    from recursion_core.daemon_install.layout import STATE_FOLDER
+    from recursion_core.daemon_install.unit import MARKER, UNIT_NAME, state_elsewhere
+
+    state = Path(state_dir)
+    if state.name != STATE_FOLDER:
+        return None
+    marker_bytes = MARKER.encode()
+    installed = False
+    for candidate_home in _candidate_homes(environ):
+        unit = candidate_home / '.config' / 'systemd' / 'user' / UNIT_NAME
+        data = _unit_bytes(unit)
+        if (data is not None
+                and data.split(b'\n', 1)[0] == marker_bytes
+                and state_elsewhere(data, str(candidate_home), str(state.parent)) is None):
+            installed = True
+            break
+    if not installed:
+        return None
+    breaker = store_path(state)
+    ledger = breaker.parent / LEDGER_FILE
+    revocation = breaker.parent / REVOCATION_FILE
+    missing = []
+    tails = []
+    if not os.path.lexists(breaker):
+        missing.append(f'the breaker store is missing ({breaker})')
+        tails.append('`recursiond install` creates the breaker store')
+    if not os.path.lexists(revocation):
+        missing.append(f'the revocation store is missing ({revocation})')
+        tails.append('`recursiond install` creates the revocation store')
+    if not os.path.lexists(ledger):
+        missing.append(f'the authority ledger is missing ({ledger})')
+        tails.append('the ledger needs the anchor key, which recursiond install makes')
+    if not missing:
+        return None
+    return (f"recursion daemon refused to start: {' and '.join(missing)}. "
+            f"An installed profile does not create them. {' and '.join(tails)}.")

@@ -771,7 +771,11 @@ class ProductionLauncher:
         the child would otherwise run on a different sign-in than the route names.
         """
         return _production_child_environment(
-            self.engine, self._state, env, private_dir_fn=private_dir, refused_fn=refused,
+            self.engine,
+            self._state,
+            env,
+            make_home=lambda: private_dir(self._state / 'homes' / self.engine),
+            refused_fn=refused,
         )
 
     def unit_argv(self, executable, argv, env_fifo):

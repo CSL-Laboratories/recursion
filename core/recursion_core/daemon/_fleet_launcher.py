@@ -265,7 +265,9 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
     return preserved
 
 
-def production_child_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
+def production_child_environment(
+    engine, state_dir, env, *, private_dir_fn=None, make_home=None, refused_fn
+):
     """Validate and assemble child environment for B1 ``ProductionLauncher`` engines with MCP preservation."""
     profile = profile_for(engine)
     if profile is None:
@@ -279,7 +281,12 @@ def production_child_environment(engine, state_dir, env, *, private_dir_fn, refu
     if key is not None and switches:
         raise refused_fn('child_env:route:key_and_cloud_provider')
     mode = 'api_key' if key is not None else 'cloud_provider' if switches else 'subscription'
-    home = private_dir_fn(Path(state_dir) / 'homes' / engine)
+    if make_home is not None:
+        home = make_home()
+    elif private_dir_fn is not None:
+        home = private_dir_fn(Path(state_dir) / 'homes' / engine)
+    else:
+        raise TypeError('production_child_environment requires make_home or private_dir_fn')
     try:
         validated = build_child_env(
             engine,

@@ -80,7 +80,8 @@ from recursion_core.settings import owner_only_file
 from . import RUN_ID, TERMINAL
 from ._compose_lifecycle import control_host_persistence_status, start_composition_locks, teardown_composition
 from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
-from ._flight_bridge import ResultObserverRegistry, ServiceControlRegistry
+from ._flight_bridge import (PreStartObserverRegistry, ResultObserverRegistry, ServiceControlRegistry,
+                             current_start_workspace, dispatch_run_api, resolve_launch_workspace)
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
@@ -530,6 +531,8 @@ class RouteStarter:
     is abandoned: the launcher refuses or ends the unit if it gets there later.
     """
 
+    supports_workspace_dir = True
+
     def __init__(self, service, routes, daemon, state_dir, *, start_timeout_s=20.0, exit_grace_s=5.0,
                  breaker=None, breaker_unavailable=None):
         self._service, self._routes, self._daemon = service, dict(routes), daemon
@@ -568,10 +571,18 @@ class RouteStarter:
         if unbindable is not None:
             # No run on this route could be bound in the breaker store: refuse before the route service is asked.
             raise self._refuse(run_id, *unbindable)
+        raw_ws = current_start_workspace()
+        ws_dir = None
+        if raw_ws is not None:
+            ws_dir = resolve_launch_workspace(raw_ws, state_dir=self._state, require_unit_safe=(os.name != 'nt'))
+            if ws_dir is None:
+                raise self._refuse(run_id, route_contract.LAUNCH_REFUSED, 'workspace_dir_invalid')
         request = {'contract': route_contract.CONTRACT_VERSION, 'request_id': run_id,
                    'tenant': params['tenant'], 'prompt': params['prompt'],
                    'deadline_s': entry['deadline_s'], 'route': json.loads(json.dumps(entry['route']))}
-        ctx = RunContext(run_id, breaker=self._breaker)
+        if ws_dir is not None:
+            request['workspace_dir'] = str(ws_dir)
+        ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
         with self._lock:
             in_flight = run_id in self._active
             if not in_flight:
@@ -718,18 +729,19 @@ class RouteStarter:
             # succeeds; otherwise it is kept in memory. A temp this write opened is removed on that
             # failure when it is a regular file or a symlink. A directory at that name is left.
             _clear_result_temp(tmp)
-            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_NOFOLLOW', 0), 0o600)
             opened = True
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 json.dump(result, handle, sort_keys=True)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, path)
-            folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            try:
-                os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
-            finally:
-                os.close(folder)
+            if hasattr(os, 'O_DIRECTORY'):
+                folder = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
+                try:
+                    os.fsync(folder)  # the rename is durable only once its folder is; else kept in memory below
+                finally:
+                    os.close(folder)
         except (OSError, TypeError, ValueError) as exc:
             log.error('route result for %s was not written (%s)', run_id, type(exc).__name__)
             if opened:
@@ -776,6 +788,7 @@ class DaemonControl:
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
         self._run_observers = RunObserverRegistry()
         self._flight_observers = RunObserverRegistry()
+        self._flight_pre_start_observers = PreStartObserverRegistry()
         self._service_methods = ServiceControlRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
         self._wired_engines = wired_engines_for(wired_engines, self._routes, default_wired=WIRED_ENGINES)
@@ -784,6 +797,8 @@ class DaemonControl:
     def remove_run_observer(self, observer): self._run_observers.remove(observer)
     def add_flight_observer(self, observer): self._flight_observers.add(observer)
     def remove_flight_observer(self, observer): self._flight_observers.remove(observer)
+    def add_flight_pre_start_observer(self, observer): self._flight_pre_start_observers.add(observer)
+    def remove_flight_pre_start_observer(self, observer): self._flight_pre_start_observers.remove(observer)
     def observe_run(self, record, *, full=True): return observe_run_record(self, record, full=full)
     def register_control_method(self, method, handler, *, mutating=False): self._service_methods.register(method, handler, mutating=mutating)
     def unregister_control_method(self, method, handler=None): self._service_methods.unregister(method, handler)
@@ -818,32 +833,7 @@ class DaemonControl:
         )
         if svc_answer is not None:
             return svc_answer
-        if method != 'run.start':
-            answer = self.api.call(method, dict(params or {}))
-        else:
-            # The API writes the launch intent before the starter knows the run. reconcile() must not
-            # read that gap as a start that never reached a unit (ADV1-8).
-            with self._starts_lock:
-                self._starts_in_flight += 1
-            try:
-                answer = self.api.call(method, dict(params or {}))
-            finally:
-                with self._starts_lock:
-                    self._starts_in_flight -= 1
-        if method == 'run.start' and answer.get('code') == 'start_failed':
-            failure = self.starter.failures.get(answer.get('run_id'))
-            if failure is not None:
-                answer['start_error'] = dict(failure)
-        if isinstance(answer.get('run'), dict):
-            self._observe(answer['run'], full=True)
-        if isinstance(answer.get('runs'), list):
-            for run in answer['runs']:
-                if isinstance(run, dict):
-                    self._observe(run, full=False)
-        if method in ('run.start', 'run.status', 'run.stop'):
-            self._run_observers.notify(method, params, answer)
-            self._flight_observers.notify(method, params, answer)
-        return answer
+        return dispatch_run_api(self, method, params)
 
     def _list(self, params, reserved_bytes):
         """``run.list``, cut to what one control frame can carry (ADV1-5).

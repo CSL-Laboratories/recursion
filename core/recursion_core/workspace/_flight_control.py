@@ -26,70 +26,31 @@ from typing import Any
 from recursion_core.events import db as events_db
 from recursion_core.events import hooks as events_hooks
 from recursion_core.events import turnlog
-from recursion_core.vfs import capture as vfs_capture
-from recursion_core.vfs.overlay import Mount
 from recursion_core.workspace import _flight_handlers as flight_handlers
+from recursion_core.workspace import _flight_workspace_capture as ws_capture
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace import flight_recorder
 from recursion_core.workspace._flight_schema import (
-    BUNDLES_SUBDIR,
-    DEFAULT_FLIGHT_BUDGET_BYTES,
-    DEFAULT_LIST_LIMIT,
-    DEFAULT_MAX_CACHE_RAM_BYTES,
-    FLIGHT_ENVELOPE_SCHEMA,
-    FLIGHT_METHODS,
-    FLIGHT_SUBDIR,
-    HMAC_KEY_FILENAME,
-    MAX_BUNDLE_FILE_BYTES,
-    MAX_FLIGHT_BUDGET_BYTES,
-    MAX_IN_MEMORY_BUNDLES,
-    MAX_LIST_LIMIT,
-    MAX_TRACKED_RUNS,
-    MIN_FLIGHT_BUDGET_BYTES,
-    MIN_TBW1_DISK_BUDGET_BYTES,
-    MUTATING_FLIGHT_METHODS,
-    WORKSPACES_SUBDIR,
-    _bundle_cache_ram_bytes,
-    _extract_run_id,
-    _is_link_or_reparse,
-    _redact_ambient,
-    _run_terminal_state,
-    validate_bundle_id,
-    validate_contained_workspace_dir,
+    BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, DEFAULT_LIST_LIMIT, DEFAULT_MAX_CACHE_RAM_BYTES,
+    FLIGHT_ENVELOPE_SCHEMA, FLIGHT_METHODS, FLIGHT_SUBDIR, HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES,
+    MAX_FLIGHT_BUDGET_BYTES, MAX_IN_MEMORY_BUNDLES, MAX_LIST_LIMIT, MAX_PROSE_BYTES, MAX_TRACKED_RUNS,
+    MIN_FLIGHT_BUDGET_BYTES, MIN_TBW1_DISK_BUDGET_BYTES, MUTATING_FLIGHT_METHODS, WORKSPACES_SUBDIR,
+    _bundle_cache_ram_bytes, _extract_run_id, _is_link_or_reparse, _redact_ambient, _run_terminal_state,
+    validate_bundle_id, validate_contained_workspace_dir,
 )
-from recursion_core.workspace._flight_store import (
-    FlightBundleStore,
-    _serialize_bundle_envelope,
-)
+from recursion_core.workspace._flight_store import FlightBundleStore, _serialize_bundle_envelope
 from recursion_core.workspace._types import (
-    DEFAULT_MAX_RAM_BYTES,
-    DEFAULT_MAX_SSD_BYTES_PER_DAY,
-    AmbientBoundary,
-    FlightBundle,
-    canonical_json,
+    DEFAULT_MAX_RAM_BYTES, DEFAULT_MAX_SSD_BYTES_PER_DAY, AmbientBoundary, FlightBundle, canonical_json,
 )
 
 log = logging.getLogger(__name__)
 
 __all__ = [
-    "BUNDLES_SUBDIR",
-    "DEFAULT_FLIGHT_BUDGET_BYTES",
-    "DEFAULT_LIST_LIMIT",
-    "DEFAULT_MAX_CACHE_RAM_BYTES",
-    "FLIGHT_ENVELOPE_SCHEMA",
-    "FLIGHT_METHODS",
-    "FLIGHT_SUBDIR",
-    "HMAC_KEY_FILENAME",
-    "MAX_BUNDLE_FILE_BYTES",
-    "MAX_FLIGHT_BUDGET_BYTES",
-    "MAX_LIST_LIMIT",
-    "MAX_TRACKED_RUNS",
-    "MUTATING_FLIGHT_METHODS",
-    "WORKSPACES_SUBDIR",
-    "DaemonFlightController",
-    "FlightBundleStore",
-    "validate_bundle_id",
-    "validate_contained_workspace_dir",
+    "BUNDLES_SUBDIR", "DEFAULT_FLIGHT_BUDGET_BYTES", "DEFAULT_LIST_LIMIT", "DEFAULT_MAX_CACHE_RAM_BYTES",
+    "FLIGHT_ENVELOPE_SCHEMA", "FLIGHT_METHODS", "FLIGHT_SUBDIR", "HMAC_KEY_FILENAME",
+    "MAX_BUNDLE_FILE_BYTES", "MAX_FLIGHT_BUDGET_BYTES", "MAX_LIST_LIMIT", "MAX_TRACKED_RUNS",
+    "MUTATING_FLIGHT_METHODS", "WORKSPACES_SUBDIR", "DaemonFlightController", "FlightBundleStore",
+    "validate_bundle_id", "validate_contained_workspace_dir",
 ]
 
 
@@ -134,9 +95,13 @@ class DaemonFlightController:
         # bundle_id -> (bundle, rubric_dict, meta, cache_ram_bytes)
         self._bundles: collections.OrderedDict[str, tuple[FlightBundle, dict[str, Any] | None, dict[str, Any], int]] = collections.OrderedDict()
         self._cache_ram_bytes = 0
+        self._live_snapshot_ram_bytes = 0
+        self._max_live_snapshot_ram_bytes = resolved_cache_ram
         self._live_runs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
         self._early_results: collections.OrderedDict[str, Any] = collections.OrderedDict()
         self._finalized_runs: collections.OrderedDict[str, None] = collections.OrderedDict()
+        self._pre_start_snapshots: collections.OrderedDict[str, tuple[Path | None, ws_capture.WorkspaceTreeSnapshot | None, str | None, int]] = collections.OrderedDict()
+        self._pre_start_local = threading.local()
         self._in_memory_evicted = 0
         self._tbw1_rotations = 0
 
@@ -173,9 +138,11 @@ class DaemonFlightController:
             self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
             self._bundles.clear()
             self._cache_ram_bytes = 0
+            self._live_snapshot_ram_bytes = 0
             self._live_runs.clear()
             self._early_results.clear()
             self._finalized_runs.clear()
+            self._pre_start_snapshots.clear()
 
     def attach(self, context: Any) -> None:
         control = getattr(context, "control", None) if context is not None else None
@@ -191,6 +158,9 @@ class DaemonFlightController:
             adder = getattr(control, "add_flight_observer", None)
             if callable(adder):
                 adder(self.on_run_event)
+            pre_adder = getattr(control, "add_flight_pre_start_observer", None)
+            if callable(pre_adder):
+                pre_adder(self.on_run_pre_start)
         if starter is not None:
             add_res = getattr(starter, "add_result_observer", None)
             if callable(add_res):
@@ -207,8 +177,10 @@ class DaemonFlightController:
             starter, self._starter = self._starter, None
             self._bundles.clear()
             self._cache_ram_bytes = 0
+            self._live_snapshot_ram_bytes = 0
             self._live_runs.clear()
             self._early_results.clear()
+            self._pre_start_snapshots.clear()
         if starter is not None:
             rem_res = getattr(starter, "remove_result_observer", None)
             if callable(rem_res):
@@ -217,6 +189,12 @@ class DaemonFlightController:
                 except Exception:  # noqa: BLE001
                     log.debug("failed to detach flight result observer", exc_info=True)
         if control is not None:
+            pre_rem = getattr(control, "remove_flight_pre_start_observer", None)
+            if callable(pre_rem):
+                try:
+                    pre_rem(self.on_run_pre_start)
+                except Exception:  # noqa: BLE001
+                    log.debug("failed to detach flight pre-start observer", exc_info=True)
             remover = getattr(control, "remove_flight_observer", None)
             if callable(remover):
                 try:
@@ -472,6 +450,88 @@ class DaemonFlightController:
 
     # -- Automatic live DaemonControl run-lifecycle observation ----------------------------------
 
+    def _workspace_capture_cap_bytes(self) -> int:
+        return ws_capture.effective_capture_max_bytes(
+            budget_bytes=self._budget_bytes, max_cache_ram_bytes=self._max_cache_ram_bytes,
+            max_bundle_file_bytes=MAX_BUNDLE_FILE_BYTES,
+        )
+
+    def _capture_t0_for_hint(self, raw_ws: str) -> tuple[Path | None, ws_capture.WorkspaceTreeSnapshot | None, str | None]:
+        return ws_capture.capture_contained_t0(
+            raw_ws, self.allowed_workspace_roots(), state_dir=getattr(self._service, "_state_dir", None),
+            flight_dir=self.flight_dir, max_total_bytes=self._workspace_capture_cap_bytes(),
+        )
+
+    def _attach_t1_diff(self, record: dict[str, Any]) -> None:
+        ws_dir, t0_snap = record.get("workspace_dir"), record.get("t0_snapshot")
+        if ws_dir is None or t0_snap is None:
+            return
+        ws_diff, err = ws_capture.capture_contained_t1_diff(
+            ws_dir, t0_snap, self.allowed_workspace_roots(), state_dir=getattr(self._service, "_state_dir", None),
+            flight_dir=self.flight_dir, max_total_bytes=self._workspace_capture_cap_bytes(),
+        )
+        if ws_diff is not None:
+            record["workspace_diff"] = ws_diff
+        elif err is not None:
+            record["workspace_t1_error"] = err
+
+    def on_run_pre_start(self, stage: str, token: str, params: Any) -> None:
+        """Fail-safe pre-start observer capturing ``t0`` workspace state strictly before engine launch."""
+        tokens = getattr(self._pre_start_local, "tokens", None)
+        if stage == "after":
+            if isinstance(tokens, list) and token in tokens:
+                tokens.remove(token)
+            with self._lock:
+                leftover = self._pre_start_snapshots.pop(token, None)
+                if leftover is not None:
+                    self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - leftover[3])
+            return
+        if stage != "before" or not isinstance(params, Mapping):
+            return
+        if not set(params).issubset({"tenant", "engine", "prompt", "client_key", "workspace_dir", "cwd"}):
+            return
+        if "client_key" in params and type(params["client_key"]) is not str:
+            return
+        if not all(type(params.get(k)) is str and params.get(k) for k in ("tenant", "engine", "prompt")):
+            return
+        raw_ws = ws_capture.extract_workspace_dir_from_run(params)
+        if raw_ws is None or not self._service.enter_flight_op():
+            return
+        try:
+            try:
+                ws_dir, t0_snap, ws_err = self._capture_t0_for_hint(raw_ws)
+            except Exception:  # noqa: BLE001 - fail-safe; record explicit refusal, never late post-launch t0
+                log.debug("daemon flight pre-start workspace capture failed", exc_info=True)
+                ws_dir, t0_snap, ws_err = None, None, "pre_start_capture_failed"
+            snap_ram = ws_capture.snapshot_ram_bytes(t0_snap)
+            with self._lock:
+                if t0_snap is not None and (self._live_snapshot_ram_bytes + snap_ram) > self._max_live_snapshot_ram_bytes:
+                    ws_dir, t0_snap, ws_err, snap_ram = None, None, "live_snapshot_ram_budget_exceeded", 0
+                self._pre_start_snapshots[token] = (ws_dir, t0_snap, ws_err, snap_ram)
+                self._live_snapshot_ram_bytes += snap_ram
+                while len(self._pre_start_snapshots) > MAX_TRACKED_RUNS:
+                    _tok, evicted = self._pre_start_snapshots.popitem(last=False)
+                    self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted[3])
+            if not isinstance(tokens, list):
+                tokens = []
+                self._pre_start_local.tokens = tokens
+            tokens.append(token)
+        finally:
+            self._service.leave_flight_op()
+
+    def _consume_pre_start(self) -> tuple[bool, Path | None, ws_capture.WorkspaceTreeSnapshot | None, str | None, int]:
+        tokens = getattr(self._pre_start_local, "tokens", None)
+        if not isinstance(tokens, list) or not tokens:
+            return False, None, None, None, 0
+        token = tokens.pop()
+        with self._lock:
+            entry = self._pre_start_snapshots.pop(token, None)
+            if entry is not None:
+                self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - entry[3])
+        if entry is None:
+            return False, None, None, None, 0
+        return True, entry[0], entry[1], entry[2], entry[3]
+
     def _build_run_bundle(
         self,
         run_id: str,
@@ -480,67 +540,68 @@ class DaemonFlightController:
         failed: bool = False,
         skip_if_finalized: bool = False,
     ) -> None:
-        manifest_bytes = (canonical_json(state_record["manifest"]) + "\n").encode("ascii")
-        mount = Mount(vfs_capture.snapshot_from_files({"/run/manifest.json": manifest_bytes}))
+        mount, t0_prov, est_reserve = ws_capture.prepare_run_mount_and_provenance(state_record)
         ambient = _redact_ambient(AmbientBoundary.create(
             permissions=("daemon.run", "vfs.read", "vfs.write"),
-            feature_flags={"auto_flight_record": True},
+            feature_flags={"auto_flight_record": True, "workspace_capture": state_record.get("t0_snapshot") is not None},
             env_boundary={"DAEMON_ENGINE": state_record["engine"], "DAEMON_TENANT": state_record["tenant"]},
             target_constraints={"run_id": run_id},
         ))
         may_promote = failed or any(ev.get("exit_code", 0) != 0 for ev in state_record["events"])
         with self._tbw1_lock:
-            rec = self._daemon_recorder(ensure_disk=may_promote, reserve_bytes=65536)
-            session = rec.start_session(run_id, mount, mount.fork(mount.main), ambient_boundary=ambient)
+            rec = self._daemon_recorder(ensure_disk=may_promote, reserve_bytes=est_reserve)
+            session = rec.start_session(
+                run_id, mount, mount.fork(mount.main), ambient_boundary=ambient, evidence_provenance=t0_prov,
+            )
             try:
                 session.read_file("/run/manifest.json")
-                lifecycle_doc = {
-                    "run_id": run_id,
-                    "tenant": state_record["tenant"],
-                    "engine": state_record["engine"],
-                    "state": state_record["state"],
-                    "events": list(state_record["events"]),
+                ws_capture.apply_workspace_diff_to_session(
+                    session, state_record.get("t0_snapshot"), state_record.get("workspace_diff"),
+                )
+                lifecycle_doc: dict[str, Any] = {
+                    "run_id": run_id, "tenant": state_record["tenant"], "engine": state_record["engine"],
+                    "state": state_record["state"], "events": list(state_record["events"]),
                 }
+                if state_record.get("workspace_t1_error"):
+                    lifecycle_doc["workspace_t1_error"] = state_record["workspace_t1_error"]
                 session.write_file("/run/lifecycle.json", canonical_json(lifecycle_doc) + "\n")
                 if state_record.get("result") is not None:
                     session.write_file("/run/result.json", canonical_json(state_record["result"]) + "\n")
                 for ev in state_record["events"]:
                     session.record_tool_output(
-                        ev["tool"],
-                        ev["output"],
-                        path=ev["path"],
-                        args=ev["args"],
-                        exit_code=ev["exit_code"],
+                        ev["tool"], ev["output"], path=ev["path"], args=ev["args"], exit_code=ev["exit_code"],
                     )
                 bundle, receipt = session.finish(
-                    failed=failed,
-                    hard_task=failed,
-                    assistant_claim=state_record.get("claim", ""),
-                    retain_mount_in_ring=False,
+                    failed=failed, hard_task=failed, assistant_claim=state_record.get("claim", ""),
+                    cot_trace=state_record.get("cot_trace", ""), retain_mount_in_ring=False,
                 )
                 if receipt.promoted and receipt.ssd_bytes_written > 0:
                     self._rotate_tbw1_if_needed(reserve_bytes=0)
             except BaseException:
                 session.abort()
                 raise
-        self._commit_bundle(
-            run_id,
-            bundle,
-            receipt,
-            source="daemon_run",
-            skip_if_finalized=skip_if_finalized,
+        ok, reason, _meta = self._commit_bundle(
+            run_id, bundle, receipt, source="daemon_run", skip_if_finalized=skip_if_finalized,
         )
+        if not ok and reason.startswith("bundle_exceeds_") and state_record.get("t0_snapshot") is not None:
+            log.warning("workspace flight bundle %s exceeded %s; committing metadata digest summary", run_id, reason)
+            fb_manifest = dict(state_record["manifest"])
+            ws_meta = dict(fb_manifest["workspace"]) if isinstance(fb_manifest.get("workspace"), Mapping) else {}
+            ws_meta["payload_omitted"] = reason
+            if state_record.get("workspace_diff") is not None:
+                ws_meta["t1_tree_sha256"] = state_record["workspace_diff"].t1_tree_sha256
+            fb_manifest["workspace"] = ws_meta
+            slim = {**state_record, "manifest": fb_manifest, "t0_snapshot": None, "workspace_diff": None}
+            self._build_run_bundle(run_id, slim, failed=failed, skip_if_finalized=skip_if_finalized)
 
     def _apply_result_to_record(self, valid_id: str, record: dict[str, Any], result: Any) -> bool:
-        failed = isinstance(result, Mapping) and (result.get("status") == "error" or result.get("code") is not None)
-        safe_result = None
-        if isinstance(result, Mapping):
-            safe_result = {
-                "status": str(result.get("status", "")),
-                "code": str(result.get("code", "")) if result.get("code") is not None else None,
-            }
+        failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(result, max_prose_bytes=MAX_PROSE_BYTES)
         record["state"] = "failed" if failed else "ended"
         record["result"] = safe_result
+        if claim:
+            record["claim"] = claim
+        if cot:
+            record["cot_trace"] = cot
         record["events"].append({
             "tool": "daemon.run.finish",
             "path": "/run/result.json",
@@ -574,26 +635,27 @@ class DaemonFlightController:
                 prompt_sha = hashlib.sha256(prompt_raw.encode("utf-8", "replace")).hexdigest()
                 run_state = "start_failed" if code == "start_failed" else str(run.get("state") or "running")
                 failed = code == "start_failed"
+                had_pre, ws_dir, t0_snap, ws_refused, snap_ram = self._consume_pre_start()
+                if not had_pre and ws_capture.extract_workspace_dir_from_run(params) is not None:
+                    ws_refused = "pre_start_capture_missing"
+                manifest_doc: dict[str, Any] = {
+                    "run_id": valid_id, "tenant": tenant, "engine": engine, "prompt_sha256": prompt_sha,
+                }
+                if t0_snap is not None:
+                    manifest_doc["workspace"] = t0_snap.summary_dict()
+                elif ws_refused is not None:
+                    manifest_doc["workspace"] = {"status": "refused", "reason": ws_refused}
                 record: dict[str, Any] = {
-                    "run_id": valid_id,
-                    "tenant": tenant,
-                    "engine": engine,
-                    "state": run_state,
-                    "manifest": {
-                        "run_id": valid_id,
-                        "tenant": tenant,
-                        "engine": engine,
-                        "prompt_sha256": prompt_sha,
-                    },
+                    "run_id": valid_id, "tenant": tenant, "engine": engine, "state": run_state,
+                    "manifest": manifest_doc, "workspace_dir": ws_dir, "t0_snapshot": t0_snap,
+                    "workspace_diff": None, "snapshot_ram_bytes": 0,
                     "events": [{
-                        "tool": "daemon.run.start",
-                        "path": "/run/lifecycle.json",
+                        "tool": "daemon.run.start", "path": "/run/lifecycle.json",
                         "args": {"engine": engine, "tenant": tenant, "code": str(code)},
                         "output": canonical_json({"code": str(code), "run_id": valid_id, "state": run_state}),
                         "exit_code": 1 if failed else 0,
                     }],
-                    "result": None,
-                    "claim": "",
+                    "result": None, "claim": "", "cot_trace": "",
                 }
                 with self._lock:
                     early_result = self._early_results.pop(valid_id, None)
@@ -605,16 +667,23 @@ class DaemonFlightController:
                         self._mark_finalized_locked(valid_id)
                         finalized_now = True
                     else:
+                        if snap_ram > 0:
+                            if (self._live_snapshot_ram_bytes + snap_ram) <= self._max_live_snapshot_ram_bytes:
+                                record["snapshot_ram_bytes"] = snap_ram
+                                self._live_snapshot_ram_bytes += snap_ram
+                            else:
+                                record["workspace_dir"], record["t0_snapshot"] = None, None
+                                record["manifest"]["workspace"] = {"status": "refused", "reason": "live_snapshot_ram_budget_exceeded"}
                         self._live_runs[valid_id] = record
                         while len(self._live_runs) > MAX_TRACKED_RUNS:
-                            self._live_runs.popitem(last=False)
+                            _rid, evicted_rec = self._live_runs.popitem(last=False)
+                            self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted_rec.get("snapshot_ram_bytes", 0))
                         finalized_now = False
                     snapshot = {**record, "manifest": dict(record["manifest"]), "events": list(record["events"])}
+                if finalized_now and code != "start_failed":
+                    self._attach_t1_diff(snapshot)
                 self._build_run_bundle(
-                    valid_id,
-                    snapshot,
-                    failed=failed,
-                    skip_if_finalized=(not finalized_now),
+                    valid_id, snapshot, failed=failed, skip_if_finalized=(not finalized_now),
                 )
                 return
 
@@ -628,17 +697,19 @@ class DaemonFlightController:
                     record = self._live_runs.pop(valid_id, None)
                     if record is None:
                         return
+                    self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
                     self._mark_finalized_locked(valid_id)
                 run = answer.get("run") if isinstance(answer.get("run"), Mapping) else {}
-                res = run.get("result")
-                safe_result = None
-                if isinstance(res, Mapping):
-                    safe_result = {
-                        "status": str(res.get("status", "")),
-                        "code": str(res.get("code", "")) if res.get("code") is not None else None,
-                    }
+                res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(
+                    run.get("result"), max_prose_bytes=MAX_PROSE_BYTES,
+                )
+                failed = failed or res_failed
                 record["state"] = term_state
                 record["result"] = safe_result
+                if claim:
+                    record["claim"] = claim
+                if cot:
+                    record["cot_trace"] = cot
                 record["events"].append({
                     "tool": "daemon.run.stop" if method == "run.stop" else "daemon.run.finish",
                     "path": "/run/lifecycle.json",
@@ -646,6 +717,7 @@ class DaemonFlightController:
                     "output": canonical_json({"run_id": valid_id, "state": term_state, "failed": failed}),
                     "exit_code": 1 if failed else 0,
                 })
+                self._attach_t1_diff(record)
                 self._build_run_bundle(valid_id, record, failed=failed)
         except Exception:  # noqa: BLE001 - fail-safe: recorder errors never disrupt daemon control
             log.debug("daemon flight auto-record skipped after error on %s", method, exc_info=True)
@@ -671,8 +743,10 @@ class DaemonFlightController:
                     while len(self._early_results) > MAX_TRACKED_RUNS:
                         self._early_results.popitem(last=False)
                     return
+                self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
                 self._mark_finalized_locked(valid_id)
             failed = self._apply_result_to_record(valid_id, record, result)
+            self._attach_t1_diff(record)
             self._build_run_bundle(valid_id, record, failed=failed)
         except Exception:  # noqa: BLE001 - fail-safe
             log.debug("daemon flight result observer skipped for %s", run_id, exc_info=True)

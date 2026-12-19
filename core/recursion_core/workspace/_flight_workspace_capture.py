@@ -16,11 +16,7 @@ Python standard library only; pure 7-bit ASCII, zero external network calls, 3.1
 
 from __future__ import annotations
 
-import base64
-import errno
-import hashlib
-import os
-import stat
+import base64, errno, hashlib, os, stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -192,10 +188,7 @@ def is_excluded_dir_name(name: str) -> bool:
 
 def is_secret_filename(name: str) -> bool:
     low = name.lower()
-    return (
-        low == ".env" or low.startswith(".env.") or low in _SECRET_EXACT_NAMES
-        or any(low.endswith(ext) for ext in _SECRET_EXTENSIONS)
-    )
+    return low == ".env" or low.startswith(".env.") or low in _SECRET_EXACT_NAMES or any(low.endswith(ext) for ext in _SECRET_EXTENSIONS)
 
 
 def _safe_ascii_rel(rel_path: str) -> str:
@@ -211,11 +204,7 @@ def _try_vpath(vdir: str, entry: str) -> str | None:
 
 
 def _is_link_stat(info: os.stat_result) -> bool:
-    return (
-        stat.S_ISLNK(info.st_mode)
-        or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
-        or bool(getattr(info, "st_reparse_tag", 0))
-    )
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT) or bool(getattr(info, "st_reparse_tag", 0))
 
 
 def _same_identity(a: os.stat_result, b: os.stat_result) -> bool:
@@ -224,11 +213,8 @@ def _same_identity(a: os.stat_result, b: os.stat_result) -> bool:
 
 def _by_fd_supported() -> bool:
     return (
-        os.name != "nt"
-        and all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
-        and os.open in os.supports_dir_fd
-        and os.stat in os.supports_dir_fd
-        and os.listdir in os.supports_fd
+        os.name != "nt" and all(hasattr(os, f) for f in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK"))
+        and os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.scandir in os.supports_fd
     )
 
 
@@ -242,26 +228,19 @@ def _compute_ws_tree_sha256(entries: Mapping[str, WorkspaceFileEntry]) -> str:
 class _ScanState:
     """Mutable bounded accumulator used during a single workspace scan."""
 
-    def __init__(self, max_files: int, max_file_bytes: int, max_total_bytes: int, max_dir_depth: int = MAX_DIR_DEPTH) -> None:
+    def __init__(
+        self, max_files: int, max_file_bytes: int, max_total_bytes: int,
+        max_dir_depth: int = MAX_DIR_DEPTH, max_scan_entries: int = MAX_SCAN_ENTRIES,
+    ) -> None:
         self.max_files, self.max_file_bytes, self.max_total_bytes = max_files, max_file_bytes, max_total_bytes
-        self.max_dir_depth = max_dir_depth
+        self.max_dir_depth, self.max_scan_entries = max_dir_depth, max_scan_entries
         self.files: dict[str, WorkspaceFileEntry] = {}
-        self.total_bytes = self.skipped_count = self.entries_seen = 0
+        self.total_bytes = self.skipped_count = self.entries_enumerated = 0
         self.truncated = self.scan_stopped_early = False
         self.truncation_reason: str | None = None
         self.skipped_files: list[dict[str, Any]] = []
         self.skipped_paths: set[str] = set()
         self.seen_lower: dict[str, str] = {}
-
-    def tick_entry(self, rel_posix: str) -> bool:
-        self.entries_seen += 1
-        if self.entries_seen > MAX_SCAN_ENTRIES:
-            self.scan_stopped_early = True
-            self.record_skip(
-                rel_posix, "max_scan_entries_exceeded", mark_truncated=True, trunc_reason="max_scan_entries_exceeded",
-            )
-            return False
-        return True
 
     def record_skip(
         self, rel_path: str, reason: str, *, vpath: str | None = None,
@@ -303,6 +282,9 @@ class _ScanState:
         if depth >= self.max_dir_depth:
             self.scan_stopped_early = True
             self.record_skip(rel_posix, "max_dir_depth_exceeded", vpath=vname, mark_truncated=True, trunc_reason="max_dir_depth_exceeded")
+            return None
+        if self.scan_stopped_early and self.entries_enumerated >= self.max_scan_entries:
+            self.record_skip(rel_posix, "max_scan_entries_exceeded", vpath=vname, mark_truncated=True, trunc_reason="max_scan_entries_exceeded")
             return None
         return vname
 
@@ -376,6 +358,22 @@ def _admit_regular_file(
     return True
 
 
+def _bounded_dir_names(source: int | str, state: _ScanState, rel_dir: str, vdir: str) -> list[str]:
+    """Stream at most remaining scan budget from ``os.scandir`` before closing and sorting."""
+    remaining, names = state.max_scan_entries - state.entries_enumerated, []
+    with os.scandir(source) as it:
+        for dent in it:
+            if len(names) >= remaining:
+                state.scan_stopped_early = True
+                rel_over = f"{rel_dir}/{dent.name}" if rel_dir else dent.name
+                state.record_skip(rel_over, "max_scan_entries_exceeded", vpath=vdir if rel_dir else None, mark_truncated=True, trunc_reason="max_scan_entries_exceeded")
+                break
+            names.append(dent.name)
+    state.entries_enumerated += len(names)
+    names.sort(reverse=True)
+    return names
+
+
 def _walk_by_fd(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
     cloexec = getattr(os, "O_CLOEXEC", 0)
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec
@@ -386,21 +384,19 @@ def _walk_by_fd(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
     if not stat.S_ISDIR(looked.st_mode):
         raise WorkspaceCaptureRefused("not_directory", "workspace root is not a directory")
     root_fd = os.open(root_real, dir_flags)
-    stack: list[tuple[int, str, str, Any]] = [(root_fd, vfs_prefix, "", None)]
+    stack: list[tuple[int, str, str, list[str]]] = [(root_fd, vfs_prefix, "", [])]
     try:
         if not _same_identity(os.fstat(root_fd), looked):
             raise WorkspaceCaptureRefused("changed_root", "workspace root changed while opened")
-        stack[0] = (root_fd, vfs_prefix, "", iter(sorted(os.listdir(root_fd))))
+        stack[0] = (root_fd, vfs_prefix, "", _bounded_dir_names(root_fd, state, "", vfs_prefix))
         while stack:
             dir_fd, vdir, rel_dir, entries = stack[-1]
-            entry = next(entries, None)
-            if entry is None:
+            if not entries:
                 stack.pop()
                 os.close(dir_fd)
                 continue
+            entry = entries.pop()
             rel_posix = f"{rel_dir}/{entry}" if rel_dir else entry
-            if not state.tick_entry(rel_posix):
-                break
             try:
                 info = os.stat(entry, dir_fd=dir_fd, follow_symlinks=False)
             except OSError as exc:
@@ -423,12 +419,15 @@ def _walk_by_fd(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
                         os.close(child_fd)
                         state.record_skip(rel_posix, "changed_during_capture", vpath=vname)
                         continue
-                    child_iter = iter(sorted(os.listdir(child_fd)))
+                    child_names = _bounded_dir_names(child_fd, state, rel_posix, vname)
                 except OSError:
                     os.close(child_fd)
                     state.record_skip(rel_posix, "unreadable", vpath=vname)
                     continue
-                stack.append((child_fd, vname, rel_posix, child_iter))
+                if child_names:
+                    stack.append((child_fd, vname, rel_posix, child_names))
+                else:
+                    os.close(child_fd)
                 continue
             if not stat.S_ISREG(info.st_mode):
                 state.record_skip(rel_posix, "special_file")
@@ -454,18 +453,16 @@ def _walk_by_path(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
         | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     )
     with vfs_guard.PathGuard(root_real) as guard:
-        stack: list[tuple[str, str, str, os.stat_result, Any]] = [
-            (root_real, vfs_prefix, "", looked, iter(sorted(os.listdir(root_real))))
+        stack: list[tuple[str, str, str, os.stat_result, list[str]]] = [
+            (root_real, vfs_prefix, "", looked, _bounded_dir_names(root_real, state, "", vfs_prefix))
         ]
         while stack:
             cur_path, vdir, rel_dir, seen_stat, entries = stack[-1]
-            entry = next(entries, None)
-            if entry is None:
+            if not entries:
                 stack.pop()
                 continue
+            entry = entries.pop()
             rel_posix = f"{rel_dir}/{entry}" if rel_dir else entry
-            if not state.tick_entry(rel_posix):
-                break
             child = os.path.join(cur_path, entry)
             try:
                 again = os.lstat(cur_path)
@@ -494,11 +491,12 @@ def _walk_by_path(root_real: str, vfs_prefix: str, state: _ScanState) -> None:
                     continue
                 try:
                     guard.pin(child)
-                    child_iter = iter(sorted(os.listdir(child)))
+                    child_names = _bounded_dir_names(child, state, rel_posix, vname)
                 except OSError:
                     state.record_skip(rel_posix, "unreadable", vpath=vname)
                     continue
-                stack.append((child, vname, rel_posix, info, child_iter))
+                if child_names:
+                    stack.append((child, vname, rel_posix, info, child_names))
                 continue
             if not stat.S_ISREG(info.st_mode):
                 state.record_skip(rel_posix, "special_file")
@@ -514,7 +512,7 @@ def capture_workspace_snapshot(
     root_dir: str | Path, *, vfs_prefix: str = WORKSPACE_VFS_PREFIX,
     max_files: int = DEFAULT_MAX_FILES, max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES, max_dir_depth: int = MAX_DIR_DEPTH,
-    by_fd: bool | None = None,
+    max_scan_entries: int = MAX_SCAN_ENTRIES, by_fd: bool | None = None,
 ) -> WorkspaceTreeSnapshot:
     """Capture a bounded, symlink-safe snapshot of ``root_dir`` under ``vfs_prefix``."""
     for name, val in (("max_files", max_files), ("max_file_bytes", max_file_bytes), ("max_total_bytes", max_total_bytes)):
@@ -522,6 +520,8 @@ def capture_workspace_snapshot(
             raise ValueError(f"{name} must be a non-negative int")
     if type(max_dir_depth) is not int or max_dir_depth < 1:
         raise ValueError("max_dir_depth must be a positive int")
+    if type(max_scan_entries) is not int or max_scan_entries < 1:
+        raise ValueError("max_scan_entries must be a positive int")
     try:
         canon_prefix = vfs_names.canonical(vfs_prefix)
     except ValueError:
@@ -537,7 +537,7 @@ def capture_workspace_snapshot(
         raise WorkspaceCaptureRefused("unreadable_root", "workspace root does not exist or is unreadable") from None
     if _is_link_or_reparse(root_real):
         raise WorkspaceCaptureRefused("symlink_root", "resolved workspace root is a symlink or reparse point")
-    state = _ScanState(max_files, max_file_bytes, max_total_bytes, max_dir_depth)
+    state = _ScanState(max_files, max_file_bytes, max_total_bytes, max_dir_depth, max_scan_entries)
     walk_by_fd = _by_fd_supported() if by_fd is None else bool(by_fd)
     try:
         (_walk_by_fd if walk_by_fd else _walk_by_path)(root_real, canon_prefix, state)

@@ -282,43 +282,105 @@ function widgetView(node) {
   return card;
 }
 
-export function paintPlan(plan, canvas) {
-  const vp = plan.viewport || {};
-  const scale = (vp.dpr_milli || 1000) / 1000;
-  let maxY = 0;
-  for (const c of plan.commands || []) if (c.layer !== "chrome" && Array.isArray(c.rect)) maxY = Math.max(maxY, c.rect[1] + c.rect[3]);
-  canvas.width = Math.max(1, vp.width | 0);
-  canvas.height = Math.max(24, Math.min(vp.height | 0, Math.ceil(maxY + 8 * scale)));
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  for (const c of plan.commands || []) {
-    const col = HEX.test(c.color) ? c.color : "#808080";
-    const [x, y, w, hh] = c.rect;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]);
-    ctx.clip();
-    ctx.fillStyle = col;
-    ctx.strokeStyle = col;
-    if (c.kind === "fill_rect") ctx.fillRect(x, y, w, hh);
-    else if (c.kind === "stroke_rect") { ctx.lineWidth = c.line || 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, hh - 1); }
-    else if (c.kind === "text_run") {
-      ctx.font = (c.size | 0) + "px ui-monospace, Menlo, Consolas, monospace";
-      ctx.textBaseline = "middle";
-      ctx.fillText(String(c.text), x, y + hh / 2, w);
-    } else if (c.kind === "bar_series") for (const b of c.bars || []) ctx.fillRect(b[0], b[1], b[2], b[3]);
-    else if (c.kind === "diff_row") {
-      ctx.fillRect(x, y, c.added_w, hh);
-      ctx.fillStyle = HEX.test(c.alt_color) ? c.alt_color : col;
-      ctx.fillRect(x + c.added_w, y, w - c.added_w, hh);
-    }
-    ctx.restore();
-  }
+function validRegion(r) {
+  return Array.isArray(r) && r.length === 4 && r.every(Number.isFinite) && r[2] > 0 && r[3] > 0;
 }
 
-export function widgetSet(compiled) {
+function rectOverlaps(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === 4 && b.length === 4 &&
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+}
+
+function drawCommand(ctx, c) {
+  const col = HEX.test(c.color) ? c.color : "#808080";
+  const [x, y, w, hh] = c.rect;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(c.scissor[0], c.scissor[1], c.scissor[2], c.scissor[3]);
+  ctx.clip();
+  ctx.fillStyle = col;
+  ctx.strokeStyle = col;
+  if (c.kind === "fill_rect") ctx.fillRect(x, y, w, hh);
+  else if (c.kind === "stroke_rect") { ctx.lineWidth = c.line || 1; ctx.strokeRect(x + 0.5, y + 0.5, w - 1, hh - 1); }
+  else if (c.kind === "text_run") {
+    ctx.font = (c.size | 0) + "px ui-monospace, Menlo, Consolas, monospace";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(c.text), x, y + hh / 2, w);
+  } else if (c.kind === "bar_series") for (const b of c.bars || []) ctx.fillRect(b[0], b[1], b[2], b[3]);
+  else if (c.kind === "diff_row") {
+    ctx.fillRect(x, y, c.added_w, hh);
+    ctx.fillStyle = HEX.test(c.alt_color) ? c.alt_color : col;
+    ctx.fillRect(x + c.added_w, y, w - c.added_w, hh);
+  }
+  ctx.restore();
+}
+
+export function paintPlan(plan, canvas, patch) {
+  const vp = plan.viewport || {};
+  const scale = (vp.dpr_milli || 1000) / 1000;
+  const cmds = Array.isArray(plan.commands) ? plan.commands : [];
+  let maxY = 0;
+  for (const c of cmds) if (c.layer !== "chrome" && Array.isArray(c.rect)) maxY = Math.max(maxY, c.rect[1] + c.rect[3]);
+  const targetW = Math.max(1, vp.width | 0);
+  const targetH = Math.max(24, Math.min(vp.height | 0, Math.ceil(maxY + 8 * scale)));
+  const canPatch = Boolean(
+    patch && patch.full === false && Array.isArray(patch.regions) && patch.regions.every(validRegion) &&
+    typeof plan.digest === "string" && patch.curr_digest === plan.digest &&
+    typeof patch.prev_digest === "string" && patch.prev_digest.length > 0 &&
+    canvas.dataset && canvas.dataset.planDigest === patch.prev_digest &&
+    canvas.width === targetW && canvas.height === targetH
+  );
+  if (!canPatch) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return { mode: "none", drawn: 0 };
+  let drawn = 0;
+  if (canPatch) {
+    for (const r of patch.regions) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(r[0], r[1], r[2], r[3]);
+      ctx.clip();
+      for (const c of cmds) {
+        if (!rectOverlaps(c.rect, r)) continue;
+        drawCommand(ctx, c);
+        drawn++;
+      }
+      ctx.restore();
+    }
+    const mode = patch.regions.length ? "patch" : "noop";
+    if (canvas.dataset) {
+      if (typeof plan.digest === "string") canvas.dataset.planDigest = plan.digest;
+      canvas.dataset.paintMode = mode;
+    }
+    return { mode, drawn, regions: patch.regions.length };
+  }
+  for (const c of cmds) {
+    drawCommand(ctx, c);
+    drawn++;
+  }
+  if (canvas.dataset) {
+    if (typeof plan.digest === "string") canvas.dataset.planDigest = plan.digest;
+    canvas.dataset.paintMode = "full";
+  }
+  return { mode: "full", drawn, regions: 1 };
+}
+
+export function widgetSet(compiled, prevSet) {
   const set = h("div", { class: "widget-set" });
-  for (const doc of compiled || []) {
+  const prevPlans = new Map();
+  if (prevSet && typeof prevSet.querySelectorAll === "function") {
+    for (const det of prevSet.querySelectorAll("details.plan[data-widget-slot]")) {
+      const slot = det.getAttribute("data-widget-slot");
+      const cv = typeof det.querySelector === "function" ? det.querySelector("canvas") : null;
+      if (slot !== null && cv) prevPlans.set(slot, { canvas: cv, open: Boolean(det.open) });
+    }
+  }
+  const docs = compiled || [];
+  for (let idx = 0; idx < docs.length; idx++) {
+    const doc = docs[idx];
     if (doc.code !== "ok") {
       set.append(h("div", { class: "widget refused", role: "note" },
         h("h4", { class: "widget-title" }, "S1 widget refused"),
@@ -328,17 +390,28 @@ export function widgetSet(compiled) {
     }
     for (const node of doc.nodes || []) if (node.tag === "section") set.append(widgetView(node));
     const plan = doc.plan || {};
-    const canvas = h("canvas", { role: "img", "aria-label": "Render plan preview of " + (doc.widgets || []).length + " S1 widgets" });
-    const details = h("details", { class: "card plan" },
+    const patch = doc.render_patch || null;
+    const slotKey = String(idx);
+    const prev = prevPlans.get(slotKey) || null;
+    const label = "Render plan preview of " + (doc.widgets || []).length + " S1 widgets";
+    const canvas = prev ? prev.canvas : h("canvas", { role: "img", "aria-label": label });
+    canvas.setAttribute("aria-label", label);
+    const isOpen = Boolean(prev && prev.open);
+    const details = h("details", { class: "card plan", "data-widget-slot": slotKey, open: isOpen },
       h("summary", null, h("span", { class: "card-title" }, "Render plan"),
         h("span", { class: "mono" }, (plan.counts ? plan.counts.commands : 0) + " cmds - " + plan.estimated_ops + " ops - " +
           (plan.fits_120hz_budget ? "fits 120 Hz" : "over 120 Hz budget"))),
       h("div", { class: "card-body" }, canvas));
     let painted = false;
-    details.addEventListener("toggle", () => { if (details.open && !painted) { painted = true; paintPlan(plan, canvas); } });
+    if (isOpen) {
+      painted = true;
+      paintPlan(plan, canvas, patch);
+    }
+    details.addEventListener("toggle", () => { if (details.open && !painted) { painted = true; paintPlan(plan, canvas, patch); } });
+    const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
     set.append(details, h("div", { class: "widget-foot" }, h("span", null, "S1 " + doc.version),
       h("span", null, "doc " + String(doc.digest || "").slice(0, 12)), h("span", null, "plan " + String(plan.digest || "").slice(0, 12)),
-      h("span", null, plan.target || "")));
+      h("span", null, plan.target || ""), patchLabel ? h("span", null, patchLabel) : null));
   }
   return set;
 }

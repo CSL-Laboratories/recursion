@@ -195,6 +195,8 @@ class _CrossOSStarter:
             if pid is not None:
                 self.track_active_pid(pid)
             cgroup = launched.get("cgroup") if isinstance(launched.get("cgroup"), str) and launched.get("cgroup") else f"local-run:{run_id}"
+            if self._kill_tree is not None and self._kill_tree.is_retired_cgroup(cgroup, run_id):
+                cgroup = f"{cgroup}#{run_id}"
             if self._kill_tree is not None:
                 if isinstance(iso, IsolatedProcess) or proc is not None:
                     owned_job: int | None = None

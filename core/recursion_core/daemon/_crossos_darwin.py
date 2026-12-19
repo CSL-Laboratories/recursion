@@ -229,7 +229,7 @@ def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) ->
 
 
 def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = None) -> bool:
-    """True ONLY when XNU proves ``pgid`` has zero live non-zombie members (all remaining are same-UID SZOMB)."""
+    """True ONLY when XNU proves ``pgid`` has same-UID ``SZOMB`` member(s) and zero live members."""
     if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
         return False
     lib = _darwin_lib()
@@ -237,9 +237,10 @@ def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = N
         return False
     buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
     ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
-    if ret < 0 or ret >= ctypes.sizeof(buf):
+    if ret <= 0 or ret >= ctypes.sizeof(buf):
         return False
     count = ret // ctypes.sizeof(ctypes.c_int32)
+    saw_zombie = False
     for i in range(count):
         pid = int(buf[i])
         if pid <= 0:
@@ -259,7 +260,8 @@ def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = N
             return False
         if int(bsd.pbi_status) != _SZOMB:
             return False
-    return True
+        saw_zombie = True
+    return saw_zombie
 
 
 __all__ = [

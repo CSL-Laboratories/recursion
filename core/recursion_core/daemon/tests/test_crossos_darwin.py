@@ -19,6 +19,7 @@ from unittest import mock
 
 from recursion_core.daemon import _crossos_darwin as darwin_mod
 from recursion_core.daemon import _crossos_killtree as kt_mod
+from recursion_core.daemon import _crossos_linux as linux_mod
 from recursion_core.daemon import _crossos_proc as proc_mod
 from recursion_core.daemon import _crossos_registry as reg_mod
 from recursion_core.daemon import _local_endpoint as ep_mod
@@ -229,7 +230,18 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
             self.assertFalse(darwin_mod.darwin_pgroup_has_no_live_members(602, expected_uid=501))
             self.assertFalse(kt_mod._posix_killpg(602, 9))
 
-        # 4. End-to-end mocked macOS _confirm_posix + _try_prune_posix when killpg(SIGKILL) raises EPERM on zombie-only!
+            # 4. Empty proc_listpids (ret == 0) on EPERM -> fail closed (False, protects SIP/sandbox & fake PIDs)!
+            table.clear()
+            self.assertFalse(darwin_mod.darwin_pgroup_has_no_live_members(603, expected_uid=501))
+            self.assertFalse(kt_mod._posix_killpg(603, 9))
+
+            # 5. _posix_pgroup_alive on Darwin returns False for zombie-only group (both killpg==0 and EPERM)!
+            table[604] = darwin_mod._DarwinProcBsdInfo(pbi_status=darwin_mod._SZOMB, pbi_pid=604, pbi_uid=501, pbi_pgid=604)
+            self.assertIs(kt_mod._posix_pgroup_alive(604), False)
+            with mock.patch.object(kt_mod.os, "killpg", return_value=None, create=True):
+                self.assertIs(kt_mod._posix_pgroup_alive(604), False)
+
+        # 6. End-to-end mocked macOS _confirm_posix + _try_prune_posix when killpg(SIGKILL) raises EPERM on zombie-only!
         for mode in ("confirm", "prune"):
             state = {"reaped": False}
 
@@ -264,6 +276,84 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
                     self.assertTrue(kt._try_prune_posix(entry))
                 self.assertTrue(entry.confirmed_empty)
                 self.assertTrue(state["reaped"])
+
+    def test_posix_pgroup_alive_distinguishes_zombie_only_from_live_and_unreadable_proc(self) -> None:
+        mountinfo_ok = b"25 1 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
+        mountinfo_hide = b"25 1 0:23 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2\n"
+        self_stat = b"100 (python) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 50 0 0\n"
+        # Include spaces + nested parens in comm to verify rfind(b")") parsing!
+        z_stat = b"400 (a (b) c) Z 1 400 400 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 60 0 0\n"
+        live_stat = b"401 (worker) S 1 400 400 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 61 0 0\n"
+
+        def _make_proc(files: dict[str, bytes | Exception], *, mountinfo: bytes = mountinfo_ok):
+            class _Entry:
+                def __init__(self, name: str) -> None:
+                    self.name = name
+
+            class _ScanCtx:
+                def __enter__(self):
+                    return [_Entry(k) for k in files if k != "self"]
+
+                def __exit__(self, *_a):
+                    return False
+
+            def _fake_open(path: str, mode: str = "r", *args, **kwargs):
+                import io
+                if path == "/proc/self/mountinfo":
+                    return io.BytesIO(mountinfo)
+                key = path.removeprefix("/proc/").removesuffix("/stat")
+                if key not in files:
+                    raise FileNotFoundError(path)
+                val = files[key]
+                if isinstance(val, Exception):
+                    raise val
+                return io.BytesIO(val)
+
+            return _ScanCtx, _fake_open
+
+        with (
+            mock.patch.object(linux_mod.sys, "platform", "linux"),
+            mock.patch.object(kt_mod.sys, "platform", "linux"),
+            mock.patch.object(kt_mod.os, "killpg", return_value=None, create=True),
+        ):
+            # 1. Linux zombie-only pgroup -> False even when os.killpg(400, 0) succeeds!
+            sc, fo = _make_proc({"self": self_stat, "400": z_stat})
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc()), mock.patch("builtins.open", side_effect=fo):
+                self.assertIs(linux_mod.linux_pgroup_has_live_members(400), False)
+                self.assertIs(kt_mod._posix_pgroup_alive(400), False)
+
+            # 2. Linux live non-zombie member in pgroup -> True!
+            sc2, fo2 = _make_proc({"self": self_stat, "400": z_stat, "401": live_stat})
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc2()), mock.patch("builtins.open", side_effect=fo2):
+                self.assertIs(linux_mod.linux_pgroup_has_live_members(400), True)
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+
+            # 3. Linux /proc unavailable -> None -> _posix_pgroup_alive fails closed as True!
+            with mock.patch("builtins.open", side_effect=OSError("no proc")):
+                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+
+            # 4. Linux /proc mounted with hidepid=2 -> None -> fail closed True even if zombie visible!
+            sc4, fo4 = _make_proc({"self": self_stat, "400": z_stat}, mountinfo=mountinfo_hide)
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc4()), mock.patch("builtins.open", side_effect=fo4):
+                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+
+            # 5. PermissionError or unparseable /proc/<pid>/stat -> None -> fail closed True!
+            sc5, fo5 = _make_proc({"self": self_stat, "400": z_stat, "402": PermissionError("eacces")})
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc5()), mock.patch("builtins.open", side_effect=fo5):
+                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+            sc6, fo6 = _make_proc({"self": self_stat, "400": z_stat, "403": b"corrupt"})
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc6()), mock.patch("builtins.open", side_effect=fo6):
+                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+
+            # 6. Zero entries in /proc while killpg(0) still succeeds -> None -> fail closed True!
+            sc7, fo7 = _make_proc({"self": self_stat})
+            with mock.patch.object(linux_mod.os, "scandir", return_value=sc7()), mock.patch("builtins.open", side_effect=fo7):
+                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
 
 
 class TestAsyncPendingStopConfirmation(unittest.TestCase):
@@ -548,6 +638,85 @@ class TestAsyncPendingStopConfirmation(unittest.TestCase):
                 self.assertEqual(resp.status, 200)
         assert token_path is not None
         self.assertFalse(os.path.exists(token_path), "gui-device-token must be unlinked on close")
+
+    @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
+    def test_sequential_shared_cgroup_reuse_cannot_redirect_stop_to_new_run(self) -> None:
+        # Codex P1 (PRRT_kwDOTuH3ps7Ge34D): Run 1 & Run 2 both return cgroup='shared';
+        # Run 1 exits naturally, Run 2 is live -> stopping Run 1 MUST NOT kill Run 2!
+        spawned: list[subprocess.Popen] = []
+
+        def launch_shared(params: dict) -> dict:
+            script = "import sys; sys.exit(0)" if params.get("prompt") == "fast" else "import time; time.sleep(60)"
+            iso = spawn_isolated_process(
+                [sys.executable, "-c", script],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            spawned.append(iso.process)
+            return {"cgroup": "shared", "isolated": iso}
+
+        routes = {"shared_eng": {"starter": launch_shared}}
+        try:
+            with compose_local_runtime(
+                self.state_dir, self.runtime_dir, routes=routes, confirm_timeout_s=2.0,
+            ) as rt:
+                api = rt.checked_api()
+                r1_res = api.call("run.start", {"tenant": "t1", "engine": "shared_eng", "prompt": "fast"})
+                self.assertEqual(r1_res["code"], "started", r1_res)
+                r1_id = r1_res["run"]["run_id"]
+
+                def _r1_ended() -> bool:
+                    st = api.call("run.status", {"run_id": r1_id})
+                    return st.get("code") == "ok" and st["run"].get("state") == "ended"
+
+                self.assertTrue(_wait_until(_r1_ended, timeout_s=5.0))
+
+                # Start Run 2 returning the same cgroup='shared' after Run 1 exited!
+                r2_res = api.call("run.start", {"tenant": "t1", "engine": "shared_eng", "prompt": "slow"})
+                self.assertEqual(r2_res["code"], "started", r2_res)
+                r2_id = r2_res["run"]["run_id"]
+                self.assertNotEqual(r2_res["run"]["cgroup"], "shared")
+                self.assertIn(r2_id, r2_res["run"]["cgroup"])
+                proc2 = spawned[1]
+                self.assertIsNone(proc2.poll())
+
+                # Stopping already-ended Run 1 MUST NOT terminate live Run 2!
+                st1 = api.call("run.stop", {"run_id": r1_id})
+                self.assertEqual(st1["code"], "stopped", st1)
+                time.sleep(0.1)
+                self.assertIsNone(proc2.poll(), "run.stop on ended Run 1 MUST NOT kill live Run 2")
+                r2_st = api.call("run.status", {"run_id": r2_id})
+                self.assertEqual(r2_st["run"]["state"], "running")
+
+                # Stopping Run 2 terminates Run 2 cleanly.
+                st2 = api.call("run.stop", {"run_id": r2_id})
+                self.assertEqual(st2["code"], "stopped", st2)
+                self.assertTrue(_wait_until(lambda: proc2.poll() is not None, timeout_s=3.0))
+
+            # Across daemon restart, Run 1's historical cgroup='shared' stays reserved -> Run 3 still gets unique cgroup!
+            with compose_local_runtime(
+                self.state_dir, self.runtime_dir, routes=routes, confirm_timeout_s=2.0,
+            ) as rt2:
+                api2 = rt2.checked_api()
+                r3_res = api2.call("run.start", {"tenant": "t1", "engine": "shared_eng", "prompt": "slow"})
+                self.assertEqual(r3_res["code"], "started", r3_res)
+                self.assertNotEqual(r3_res["run"]["cgroup"], "shared")
+                self.assertEqual(api2.call("run.stop", {"run_id": r3_res["run"]["run_id"]})["code"], "stopped")
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                    with contextlib.suppress(OSError):
+                        proc.wait(timeout=3.0)
+
+        # Direct CrossOSKillTree.register refuses cgroup reuse by a different run_id even when confirmed_empty!
+        kt = kt_mod.CrossOSKillTree()
+        kt.register(kt_mod.TrackedRun(run_id="r1", cgroup="shared", confirmed_empty=True))
+        with self.assertRaises(ValueError):
+            kt.register(kt_mod.TrackedRun(run_id="r2", cgroup="shared"))
+        # Unregistering failed launch releases ownership cleanly.
+        kt.unregister("shared", run_id="r1")
+        kt.register(kt_mod.TrackedRun(run_id="r2", cgroup="shared"))
 
 
 if __name__ == "__main__":

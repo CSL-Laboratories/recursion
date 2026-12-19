@@ -38,25 +38,14 @@ from recursion_core.hostos.persistence import is_native_win32
 
 log = logging.getLogger(__name__)
 RUNS_DB_FILE = "crossos_runs.sqlite3"
-_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS crossos_runs (
-    run_id TEXT PRIMARY KEY NOT NULL,
-    record_json TEXT NOT NULL,
-    updated_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS crossos_run_meta (
-    run_id TEXT PRIMARY KEY NOT NULL,
-    pid INTEGER,
-    process_create_time TEXT,
-    pgid INTEGER,
-    cgroup TEXT,
-    observed_json TEXT,
-    result_json TEXT,
-    exit_code INTEGER,
-    member_pids_json TEXT,
-    updated_at REAL NOT NULL
-);
-"""
+_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS crossos_runs ("
+    "run_id TEXT PRIMARY KEY NOT NULL, record_json TEXT NOT NULL, updated_at REAL NOT NULL);"
+    "CREATE TABLE IF NOT EXISTS crossos_run_meta ("
+    "run_id TEXT PRIMARY KEY NOT NULL, pid INTEGER, process_create_time TEXT, pgid INTEGER, "
+    "cgroup TEXT, observed_json TEXT, result_json TEXT, exit_code INTEGER, member_pids_json TEXT, "
+    "updated_at REAL NOT NULL);"
+)
 
 
 @dataclass(frozen=True)
@@ -531,10 +520,28 @@ class CrossOSExitReconciler:
     def adopt_on_startup(self) -> int:
         """Re-adopt surviving verified processes (including crash-during-start), mark vanished runs."""
         adopted_count = 0
-        for run_id, meta in self._registry.all_meta().items():
+        all_meta = self._registry.all_meta()
+        all_recs = self._registry.list()
+        for run_id, meta in all_meta.items():
             if isinstance(meta.get("result"), dict):
                 self._starter.restore_persisted_result(run_id, meta["result"])
-        for rec in self._registry.list():
+        # Reserve live non-terminated runs first so a legacy duplicate row never blocks live adoption.
+        for active_pass in (True, False):
+            for rec in all_recs:
+                rmeta = all_meta.get(rec["run_id"]) or {}
+                robs = rmeta.get("observed")
+                is_live = rec.get("state") in ("starting", "running", "stop_pending") and not (
+                    isinstance(robs, dict) and robs.get("state") in ("terminated", "lost_reboot")
+                )
+                if is_live != active_pass:
+                    continue
+                cg_all = rec.get("cgroup") or rmeta.get("cgroup")
+                if isinstance(cg_all, str) and cg_all:
+                    self._kill_tree.reserve_cgroup_owner(cg_all, rec["run_id"])
+        for run_id, meta in all_meta.items():
+            if isinstance(meta.get("cgroup"), str) and meta["cgroup"]:
+                self._kill_tree.reserve_cgroup_owner(meta["cgroup"], run_id)
+        for rec in all_recs:
             run_id, state = rec["run_id"], rec.get("state")
             if state not in ("starting", "running", "stop_pending"):
                 continue
@@ -571,7 +578,14 @@ class CrossOSExitReconciler:
                         entry.stop_escalate_at = time.monotonic()
                     with contextlib.suppress(events_db.StoreError):
                         self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
-                    self._kill_tree.register(entry)
+                    try:
+                        self._kill_tree.register(entry)
+                    except (ValueError, RuntimeError):
+                        close_win32_job(entry.job_handle)
+                        for h in entry.adopted_win32_handles:
+                            close_win32_job(h)
+                        log.warning("skipping duplicate adopted cgroup %s for %s", cg, run_id)
+                        continue
                     self._starter.track_active_pid(pid)
                     adopted_count += 1
                 else:

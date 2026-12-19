@@ -729,6 +729,8 @@ class TestCrossOSDaemonRuntimeLive(unittest.TestCase):
         kt_ep.register(ep_entry)
         with (
             mock.patch.object(kt_mod.os, "killpg", side_effect=PermissionError("eperm"), create=True),
+            mock.patch.object(kt_mod, "darwin_pgroup_has_no_live_members", return_value=False),
+            mock.patch.object(kt_mod, "linux_pgroup_has_live_members", return_value=None),
             mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=True),
             mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
         ):

@@ -28,6 +28,13 @@ from recursion_core.daemon._crossos_darwin import (
     darwin_read_create_time,
     darwin_waitid_exited_nowait,
 )
+from recursion_core.daemon._crossos_linux import (
+    _linux_proc_stat,
+    linux_boot_id,
+    linux_pgroup_has_live_members,
+    linux_pgroup_has_verified_descendant,
+    parse_linux_create_time,
+)
 from recursion_core.daemon._local_endpoint import win32_allowed_owners
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -53,8 +60,6 @@ _WAITID_ECHILD = "echild"
 
 _K32_LOCK = threading.Lock()
 _K32_CACHE: tuple[Any, ...] | None = None
-_BOOT_ID_LOCK = threading.Lock()
-_LINUX_BOOT_ID: str | None = None
 
 
 def _win32_apis():
@@ -440,79 +445,6 @@ def win32_open_verified_tree_handles(seeds: list[tuple[int, str]]) -> tuple[list
         raise
 
 
-def linux_boot_id() -> str | None:
-    """Return Linux ``/proc/sys/kernel/random/boot_id`` cached for this kernel boot."""
-    global _LINUX_BOOT_ID
-    if not sys.platform.startswith("linux"):
-        return None
-    cached = _LINUX_BOOT_ID
-    if cached is not None:
-        return cached
-    with _BOOT_ID_LOCK:
-        if _LINUX_BOOT_ID is not None:
-            return _LINUX_BOOT_ID
-        try:
-            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as fh:
-                val = fh.read().strip()
-            if val:
-                _LINUX_BOOT_ID = val
-                return val
-        except OSError:
-            return None
-    return None
-
-
-def _linux_proc_stat(pid: int) -> tuple[str, int, int] | None:
-    """Return ``(state, pgrp, starttime)`` from ``/proc/<pid>/stat``, or None."""
-    try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as fh:
-            text = fh.read()
-        fields = text[text.rindex(")") + 2:].split()
-        if len(fields) > 19:
-            return fields[0], int(fields[2]), int(fields[19])
-    except (OSError, ValueError):
-        return None
-    return None
-
-
-def parse_linux_create_time(create_time: str | None) -> tuple[str, int] | None:
-    """Parse ``linux:<boot_id>:<starttime>`` into ``(boot_id, starttime)``, or None."""
-    if not isinstance(create_time, str) or not create_time.startswith("linux:"):
-        return None
-    parts = create_time.split(":")
-    if len(parts) != 3 or not parts[1]:
-        return None
-    try:
-        return parts[1], int(parts[2])
-    except ValueError:
-        return None
-
-
-def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> bool:
-    """On Linux, verify same ``boot_id`` and at least one live ``/proc/<p>/stat`` member with ``pgrp == pgid``."""
-    parsed = parse_linux_create_time(create_time)
-    if parsed is None:
-        return False
-    stored_boot, leader_start = parsed
-    cur_boot = linux_boot_id()
-    if cur_boot is None or cur_boot != stored_boot:
-        return False
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return False
-    for name in entries:
-        if not name.isdigit():
-            continue
-        info = _linux_proc_stat(int(name))
-        if info is None:
-            continue
-        st, pgrp, stime = info
-        if pgrp == pgid and st not in ("Z", "X") and stime >= leader_start:
-            return True
-    return False
-
-
 def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
     if sys.platform.startswith("linux"):
         info = _linux_proc_stat(pid)
@@ -762,6 +694,7 @@ __all__ = [
     "darwin_pgroup_has_no_live_members",
     "darwin_pgroup_has_verified_descendant",
     "linux_boot_id",
+    "linux_pgroup_has_live_members",
     "linux_pgroup_has_verified_descendant",
     "open_win32_job",
     "parse_linux_create_time",

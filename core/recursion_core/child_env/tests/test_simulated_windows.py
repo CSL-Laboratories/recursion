@@ -49,6 +49,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -378,6 +379,22 @@ class _SimulatedChecks:
         self.assertEqual([], bad, summary)
 
 
+def _sim_workers() -> int:
+    cap = 2 if sys.platform == "darwin" else 4
+    return min(cap, os.cpu_count() or 1)
+
+
+def _log_sim_diag(label: str, workers: int, suites: int, elapsed_s: float) -> None:
+    gil = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+    sys.stderr.write(
+        f"SIMWIN_DIAG label={label} platform={sys.platform} "
+        f"py={sys.version.split()[0]} gil={gil} "
+        f"cpu_count={os.cpu_count()} inner_workers={workers} "
+        f"suites={suites} elapsed_s={elapsed_s:.2f}\n"
+    )
+    sys.stderr.flush()
+
+
 def share_case(share_file: str) -> type:
     """The test case of one share file; its number comes from the file's name."""
 
@@ -390,9 +407,12 @@ def share_case(share_file: str) -> type:
 
         def test_the_other_core_suites_have_no_error_or_failure_on_simulated_windows(self) -> None:
             # The gate gives each file 180 s. Each child costs about 0.9 s of interpreter start, so the children
-            # run four at a time; each has its own scratch folder, and each is still checked in its own subTest below.
-            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            # run in a bounded pool; each has its own scratch folder, and each is still checked in its own subTest below.
+            workers = _sim_workers()
+            t0 = time.monotonic()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
                 futures = {path: pool.submit(simulate, str(path)) for path in self.SUITES}
+            _log_sim_diag(f"share_{index}", workers, len(self.SUITES), time.monotonic() - t0)
             for path in self.SUITES:
                 suite = path.relative_to(CORE).as_posix()
                 with self.subTest(suite=suite):
@@ -428,8 +448,11 @@ class SimulatedWindowsTests(_SimulatedChecks, unittest.TestCase):
 
     def test_windows_refusal_tests_pass_and_skip_nothing_on_simulated_windows(self) -> None:
         paths = _windows_refusal_files(CORE)
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        workers = _sim_workers()
+        t0 = time.monotonic()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {path: pool.submit(simulate, str(path)) for path in paths if path.is_file()}
+        _log_sim_diag("windows_refusal", workers, len(futures), time.monotonic() - t0)
         for path in paths:
             area = path.parents[1].relative_to(CORE / "recursion_core").as_posix()
             with self.subTest(area=area):

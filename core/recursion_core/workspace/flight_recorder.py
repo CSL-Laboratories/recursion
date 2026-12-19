@@ -14,6 +14,7 @@ Python standard library only; zero external network calls (local ZDR boundary).
 from __future__ import annotations
 
 import collections
+from dataclasses import replace
 import json
 import os
 import threading
@@ -359,7 +360,8 @@ class RecordedSession:
             self._recorder._release_active_ram(self._session_key)
 
     def finish(self, *, failed: bool = False, recovered: bool = False, hard_task: bool = False,
-               assistant_claim: str = "", cot_trace: str = "") -> tuple[FlightBundle, PromotionReceipt]:
+               assistant_claim: str = "", cot_trace: str = "",
+               retain_mount_in_ring: bool = True) -> tuple[FlightBundle, PromotionReceipt]:
         """Freeze O(|ReadSet|+|WriteSet|) boundary snapshot and commit to recorder."""
         with self._lock:
             if self._finished:
@@ -390,7 +392,9 @@ class RecordedSession:
                 tuple(self._steps), claim, cot, self.mount, self.t0_head, post_head,
                 partial_workspace=self._partial_workspace, evidence_provenance=self._evidence_provenance,
             )
-        return self._recorder.submit(bundle, _session_key=self._session_key)
+        return self._recorder.submit(
+            bundle, _session_key=self._session_key, retain_mount_in_ring=retain_mount_in_ring,
+        )
 
 
 class _RamSlot(NamedTuple):
@@ -550,7 +554,13 @@ class CausalFlightRecorder:
         self._save_clean_ledger_locked(log_handle.path, after_sizes, after_wal)
         return turn_seqs, charged
 
-    def submit(self, bundle: FlightBundle, *, _session_key: int | None = None) -> tuple[FlightBundle, PromotionReceipt]:
+    def submit(
+        self,
+        bundle: FlightBundle,
+        *,
+        _session_key: int | None = None,
+        retain_mount_in_ring: bool = True,
+    ) -> tuple[FlightBundle, PromotionReceipt]:
         """Stage bundle in bounded RAM ring and persist promoted runs under the crash-atomic DWPD cap."""
         if bundle.outcome not in _OUTCOMES:
             raise ValueError(f"unknown outcome: {bundle.outcome!r}")
@@ -575,11 +585,16 @@ class CausalFlightRecorder:
                     ssd_written, promoted = charged, True
                     self._promoted_count += 1
             final_bundle = bundle.with_persisted_seqs(turn_seqs)
-            approx = final_bundle.approx_ram_bytes()
+            ring_bundle = (
+                final_bundle
+                if retain_mount_in_ring
+                else replace(final_bundle, t0_mount=None, t0_head=None, post_head=None, partial_workspace=True)
+            )
+            approx = ring_bundle.approx_ram_bytes()
             active_total = sum(self._active_ram_bytes.values())
             evicted = self._evict_ram_for_locked(approx + active_total)
             if approx + active_total <= self._max_ram_bytes:
-                self._ring.append(_RamSlot(final_bundle, approx, promoted))
+                self._ring.append(_RamSlot(ring_bundle, approx, promoted))
                 self._ram_bytes_used += approx
             elif not promoted:
                 self._ram_evicted_count += 1

@@ -80,10 +80,11 @@ from recursion_core.settings import owner_only_file
 from . import RUN_ID, TERMINAL
 from ._compose_lifecycle import control_host_persistence_status, start_composition_locks, teardown_composition
 from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
+from ._flight_bridge import ResultObserverRegistry, ServiceControlRegistry
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
 from ._run_observers import (RunObserverRegistry, _UNIT_MARKER_MAX, _candidate_homes,
-                             _unit_bytes, observe_run_record)
+                             _installed_profile_store_refusal, _unit_bytes, observe_run_record)
 from .breaker import DurableRouteBreaker, open_breaker_store, store_path, store_probe_lease_s
 from .launcher import (EngineUnitManager, GuardedProductionLauncher, ProductionLauncher, RunContext, UnitKillTree,
                        bound_run, private_dir, require_launcher_platform)
@@ -539,8 +540,13 @@ class RouteStarter:
         self._start_timeout_s, self._exit_grace_s = start_timeout_s, exit_grace_s
         self._lock = threading.Lock()
         self._active = {}
+        self._result_observers = ResultObserverRegistry()
         self.failures = {}   # run_id -> {"code", "detail"} of a start that did not launch
         self.results = {}    # run_id -> route result, when it could not be written to the run directory
+
+    def add_result_observer(self, observer): self._result_observers.add(observer)
+    def remove_result_observer(self, observer): self._result_observers.remove(observer)
+    def _notify_result(self, run_id, result): self._result_observers.notify(run_id, result)
 
     def active(self, run_id):
         with self._lock:
@@ -657,12 +663,15 @@ class RouteStarter:
             if self._breaker is not None and result.get('code') is not None:
                 self._breaker.fault_run(ctx.run_id)  # an effect citing this run is refused (4.2)
         ctx.finished(result)
+        if ctx.process is not None and not closing and interrupt is None:
+            self._notify_result(ctx.run_id, result)
         if ctx.process is None:
             return
         if closing:
             ctx.process.close()
         elif interrupt is not None:
             self._settle(ctx, grace_s=0.0, reason='route_interrupted')
+            self._notify_result(ctx.run_id, result)
         else:
             self._settle(ctx)
 
@@ -766,12 +775,19 @@ class DaemonControl:
         self._starts_lock = threading.Lock()
         self._starts_in_flight = 0  # run.start calls of this process that have not answered yet
         self._run_observers = RunObserverRegistry()
+        self._flight_observers = RunObserverRegistry()
+        self._service_methods = ServiceControlRegistry()
         self._hooks = hooks  # the composition's control.hooks (seams S1, S5, S13), or None: no table method, as before
         self._wired_engines = wired_engines_for(wired_engines, self._routes, default_wired=WIRED_ENGINES)
 
     def add_run_observer(self, observer): self._run_observers.add(observer)
     def remove_run_observer(self, observer): self._run_observers.remove(observer)
+    def add_flight_observer(self, observer): self._flight_observers.add(observer)
+    def remove_flight_observer(self, observer): self._flight_observers.remove(observer)
     def observe_run(self, record, *, full=True): return observe_run_record(self, record, full=full)
+    def register_control_method(self, method, handler, *, mutating=False): self._service_methods.register(method, handler, mutating=mutating)
+    def unregister_control_method(self, method, handler=None): self._service_methods.unregister(method, handler)
+    def registered_control_methods(self): return self._service_methods.names()
 
     def host_persistence_status(self): return control_host_persistence_status(self)
 
@@ -797,6 +813,11 @@ class DaemonControl:
             if principal is RELAYED_PEER:
                 return {'code': 'scope_refused', 'detail': 'relayed'}
             return self._table(method, params, control_hooks.OWNER if principal is None else principal)
+        svc_answer = self._service_methods.dispatch(
+            self._hooks, method, params, principal, enter_gate=True, authorize=True, relayed_peer=RELAYED_PEER,
+        )
+        if svc_answer is not None:
+            return svc_answer
         if method != 'run.start':
             answer = self.api.call(method, dict(params or {}))
         else:
@@ -821,6 +842,7 @@ class DaemonControl:
                     self._observe(run, full=False)
         if method in ('run.start', 'run.status', 'run.stop'):
             self._run_observers.notify(method, params, answer)
+            self._flight_observers.notify(method, params, answer)
         return answer
 
     def _list(self, params, reserved_bytes):
@@ -885,6 +907,11 @@ class DaemonControl:
             if principal is RELAYED_PEER:
                 return {'code': 'scope_refused', 'detail': 'relayed'}
             return self._dispatch_table(method, params, principal)
+        svc_answer = self._service_methods.dispatch(
+            self._hooks, method, params, principal, enter_gate=False, authorize=False, relayed_peer=RELAYED_PEER,
+        )
+        if svc_answer is not None:
+            return svc_answer
         return self._answer(method, params, 0, principal)
 
     def route_records(self, *, wired_engines=None):
@@ -1297,58 +1324,6 @@ class DeviceDoor:
                 os.unlink(self.path)
         except OSError:
             pass
-
-
-def _installed_profile_store_refusal(state_dir, environ=None):
-    """One line when an installed profile is missing the breaker store, the revocation store or the authority ledger.
-
-    Installed means a user unit ``<home>/.config/systemd/user/recursion-daemon.service`` under
-    either the password-database account home (systemd ``%h``) or ``HOME`` is a regular file whose
-    first line is the installer's marker, and ``daemon_install.unit.state_elsewhere`` confirms that
-    unit names ``state_dir`` (uniformly for both default and chosen state folders). This prevents a
-    drop-in overriding ``HOME`` from bypassing missing-store refusal and keeps a custom-state unit
-    from marking the default folder as installed. The unit is opened with ``O_NOFOLLOW``. A symlink,
-    an unreadable file, a file larger than ``_UNIT_MARKER_MAX`` or any other first line is not an
-    installed profile, and the caller creates a missing breaker store as it always has. A store that
-    is present, including as a symlink, is not missing.
-    """
-
-    from recursion_core.daemon_install.layout import STATE_FOLDER
-    from recursion_core.daemon_install.unit import MARKER, UNIT_NAME, state_elsewhere
-
-    state = Path(state_dir)
-    if state.name != STATE_FOLDER:
-        return None
-    marker_bytes = MARKER.encode()
-    installed = False
-    for candidate_home in _candidate_homes(environ):
-        unit = candidate_home / '.config' / 'systemd' / 'user' / UNIT_NAME
-        data = _unit_bytes(unit)
-        if (data is not None
-                and data.split(b'\n', 1)[0] == marker_bytes
-                and state_elsewhere(data, str(candidate_home), str(state.parent)) is None):
-            installed = True
-            break
-    if not installed:
-        return None
-    breaker = store_path(state)
-    ledger = breaker.parent / LEDGER_FILE
-    revocation = breaker.parent / REVOCATION_FILE
-    missing = []
-    tails = []
-    if not os.path.lexists(breaker):
-        missing.append(f'the breaker store is missing ({breaker})')
-        tails.append('`recursiond install` creates the breaker store')
-    if not os.path.lexists(revocation):
-        missing.append(f'the revocation store is missing ({revocation})')
-        tails.append('`recursiond install` creates the revocation store')
-    if not os.path.lexists(ledger):
-        missing.append(f'the authority ledger is missing ({ledger})')
-        tails.append('the ledger needs the anchor key, which recursiond install makes')
-    if not missing:
-        return None
-    return (f"recursion daemon refused to start: {' and '.join(missing)}. "
-            f"An installed profile does not create them. {' and '.join(tails)}.")
 
 
 class Composition:

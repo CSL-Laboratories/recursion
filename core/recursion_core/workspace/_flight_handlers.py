@@ -281,9 +281,10 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         len(a.output.encode("utf-8")) + len(canonical_json(a.args or {}).encode("utf-8"))
         for a in actions
     )
+    may_promote = failed or recovered or hard_task or any(a.exit_code != 0 for a in actions)
     with ctrl._tbw1_lock:
         rec = ctrl._daemon_recorder(
-            ensure_disk=(failed or recovered or hard_task),
+            ensure_disk=may_promote,
             reserve_bytes=est_reserve,
         )
         branch = mount.fork(mount.main)
@@ -311,6 +312,8 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
                 cot_trace=cot,
                 retain_mount_in_ring=False,
             )
+            if receipt.promoted and receipt.ssd_bytes_written > 0:
+                ctrl._rotate_tbw1_if_needed(reserve_bytes=0)
         except (VfsError, ValueError, KeyError) as exc:
             session.abort()
             return {"code": "request_invalid", "detail": f"step_failed:{type(exc).__name__}"}

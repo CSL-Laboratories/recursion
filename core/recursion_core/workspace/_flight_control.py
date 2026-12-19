@@ -488,8 +488,9 @@ class DaemonFlightController:
             env_boundary={"DAEMON_ENGINE": state_record["engine"], "DAEMON_TENANT": state_record["tenant"]},
             target_constraints={"run_id": run_id},
         ))
+        may_promote = failed or any(ev.get("exit_code", 0) != 0 for ev in state_record["events"])
         with self._tbw1_lock:
-            rec = self._daemon_recorder(ensure_disk=failed, reserve_bytes=65536)
+            rec = self._daemon_recorder(ensure_disk=may_promote, reserve_bytes=65536)
             session = rec.start_session(run_id, mount, mount.fork(mount.main), ambient_boundary=ambient)
             try:
                 session.read_file("/run/manifest.json")
@@ -517,6 +518,8 @@ class DaemonFlightController:
                     assistant_claim=state_record.get("claim", ""),
                     retain_mount_in_ring=False,
                 )
+                if receipt.promoted and receipt.ssd_bytes_written > 0:
+                    self._rotate_tbw1_if_needed(reserve_bytes=0)
             except BaseException:
                 session.abort()
                 raise

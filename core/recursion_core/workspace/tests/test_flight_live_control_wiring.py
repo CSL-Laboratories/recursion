@@ -652,6 +652,56 @@ class FlightLiveControlWiringTests(unittest.TestCase):
         hooks.stop_services(context)
         self.assertEqual(turnlog.open_handles(), 0)
 
+    def test_codex_p2_implicit_fail_to_recover_rotates_tbw1_under_600kb_budget(self) -> None:
+        import hashlib
+
+        budget = 600_000  # tbw1_budget_bytes = 150_000
+        tmpdir, _state_dir, hooks, control, _reg, _starter, context, store = _make_composed_daemon(
+            flight_budget_bytes=budget,
+        )
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+
+        svc = workspace_hooks.service_of(hooks)
+        ctrl = svc._flight
+        for idx in range(8):
+            # Incompressible ~16 KiB output with nonzero exit_code and NO explicit failed/recovered flags.
+            incomp = "".join(hashlib.sha256(f"imprec-{idx}-{j}".encode("ascii")).hexdigest() for j in range(256))
+            ans = control.call(
+                "flight.record",
+                {
+                    "bundle_id": f"imp-rec-{idx:02d}",
+                    "base_files": {"/note.txt": f"run-{idx}\n"},
+                    "steps": [
+                        {"tool": "vfs.cat", "path": "/note.txt"},
+                        {"tool": "diag.check", "output": incomp, "exit_code": 1},
+                    ],
+                },
+            )
+            self.assertEqual(ans["code"], "ok", ans)
+            self.assertEqual(ans["outcome"], "fail_to_recover")
+            if idx == 0:
+                self.assertTrue(ans["promoted"], ans)
+            st = control.call("flight.status", {})
+            self.assertLessEqual(st["used_bytes"], budget, st)
+            with ctrl._lock:
+                self.assertLess(ctrl._tbw1_disk_bytes_locked(), st["tbw1_budget_bytes"])
+
+        st_end = control.call("flight.status", {})
+        self.assertEqual(st_end["tbw1_budget_bytes"], 150_000)
+        self.assertLessEqual(st_end["used_bytes"], budget)
+        if _HAS_TURNLOG_LOCK:
+            self.assertEqual(st_end["tbw1_backend"], "sqlite_turnlog")
+            self.assertGreaterEqual(st_end["tbw1_rotations"], 1)
+        else:
+            self.assertEqual(st_end["tbw1_backend"], "memory_only")
+            self.assertEqual(st_end["tbw1_rotations"], 0)
+        # Newest implicitly-recovered bundle still replays deterministically with zero drift.
+        rep = control.call("flight.replay", {"bundle_id": "imp-rec-07", "cold_reload": True})
+        self.assertEqual(rep["code"], "ok", rep)
+        self.assertEqual(rep["drift"], 0.0)
+        hooks.stop_services(context)
+        self.assertEqual(turnlog.open_handles(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

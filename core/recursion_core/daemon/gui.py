@@ -183,7 +183,7 @@ class _AnswerWriter(io.BufferedIOBase):
 
 
 class _WsgiHandler(ServerHandler):
-    """WSGI handler that coalesces headers+body and negotiates opt-in HTTP/1.1 keep-alive."""
+    """WSGI handler that coalesces headers+body and negotiates RFC 9112 HTTP/1.1 keep-alive."""
 
     def __init__(self, stdin, stdout, stderr, environ, *, want_keepalive=False, body_input=None, can_keepalive=None):
         super().__init__(stdin, stdout, stderr, environ, multithread=False)
@@ -248,8 +248,7 @@ class _Handler(WSGIRequestHandler):
     def _want_keepalive(self):
         if self.request_version != "HTTP/1.1" or self.command not in ("GET", "POST"):
             return False
-        tokens = _connection_tokens(self.headers)
-        return "keep-alive" in tokens and "close" not in tokens
+        return "close" not in _connection_tokens(self.headers)
 
     def handle(self):
         self.wfile = self._answer = _AnswerWriter(self.connection)

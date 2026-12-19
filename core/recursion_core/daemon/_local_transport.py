@@ -16,10 +16,13 @@ import hmac
 import json
 import os
 import secrets
+import select
 import selectors
 import socket
+import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -39,14 +42,59 @@ from recursion_core.control_transport.handlers import Connection, Handler, Messa
 from recursion_core.control_transport.peercred import PeerCred
 from recursion_core.control_transport.unix import (
     BUSY_FRAME, DEFAULT_SOCKET_NAME, IDLE_TIMEOUT_S, NOT_ADMITTED_FRAME, UnixControlClient,
-    UnixControlServer, _close_quietly, _handler_reply, _seconds, _send_nowait, _send_quietly,
-    _transport_refusal,
+    UnixControlServer, _close_quietly, _handler_reply, _pending_refusal, _seconds, _send_nowait,
+    _send_quietly, _transport_refusal,
 )
 
 AUTH_OP, UNAVAILABLE = "auth", "control_api_unavailable"
 AUTH_MAX_BYTES, AUTH_TIMEOUT_S = 512, 2.0
 DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_AUTH_PENDING, _ACCEPT_POLL_S = 32, 64, 0.02
+DEFAULT_CHECKED_MAX_IDLE, DEFAULT_CHECKED_IDLE_TTL_S = 4, 20.0
 _WAKE = object()
+
+
+class _StaleBeforeSendError(ConnectionError):
+    """Idle keep-alive socket closed by peer before a single request byte was sent."""
+
+
+def _is_socket_idle_healthy(sock: socket.socket | None) -> bool:
+    """True iff an idle request-response socket is open with zero pending EOF/error/bytes."""
+    if sock is None: return False
+    try:
+        fd = sock.fileno()
+        if fd < 0: return False
+        if sys.platform == "win32":
+            rlist, _, xlist = select.select([sock], [], [sock], 0.0)
+            return not rlist and not xlist
+        poll_fn = getattr(select, "poll", None)
+        if poll_fn is not None:
+            poller = poll_fn()
+            poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP | select.POLLNVAL)
+            return not poller.poll(0)
+        with selectors.DefaultSelector() as sel:
+            sel.register(sock, selectors.EVENT_READ)
+            return not sel.select(0.0)
+    except (OSError, ValueError):
+        return False
+
+
+def _endpoint_fingerprint(info: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (
+        info.get("transport"), info.get("path"), info.get("host"), info.get("port"),
+        info.get("token"), info.get("pid"), info.get("started_ns"), info.get("endpoint_identity"),
+    )
+
+
+def _close_clients(clients: list[LocalControlClient]) -> None:
+    for client in clients:
+        with contextlib.suppress(OSError): client.close()
+
+
+def _close_idle_bucket(idle: list[tuple[Any, ...]], lock: threading.Lock) -> None:
+    with lock:
+        clients = [entry[1] for entry in idle]
+        idle.clear()
+    _close_clients(clients)
 
 
 def _unavail(detail: str, delivered: bool | str = False) -> dict[str, Any]:
@@ -560,81 +608,180 @@ class LocalControlClient:
             raise
         self._sock = sock
 
-    def request(self, message: Message) -> Message:
+    def is_idle_healthy(self) -> bool:
+        """True iff this idle keep-alive client's socket has no pending EOF, error, or unread bytes."""
         if self._unix is not None:
-            return self._unix.request(message)
+            with self._unix._lock:
+                return _is_socket_idle_healthy(self._unix._sock)
         with self._lock:
-            sock = self._sock
-            if sock is None:
-                raise ConnectionError("client closed")
+            return _is_socket_idle_healthy(self._sock)
+
+    def _send_encoded(self, sock: socket.socket, frame: bytes, *, track_first: bool) -> None:
+        view, sent = memoryview(frame), 0
+        while sent < len(view):
+            try: written = sock.send(view[sent:])
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                if sent == 0 and track_first: raise _StaleBeforeSendError("peer closed idle socket before send") from None
+                raise
+            if written == 0:
+                if sent == 0 and track_first: raise _StaleBeforeSendError("peer closed idle socket before send")
+                raise ConnectionError("socket connection broken")
+            sent += written
+
+    def _request_encoded(self, message: Message, encoded: bytes, *, track_first: bool = False) -> Message:
+        unix = self._unix
+        with (unix._lock if unix is not None else self._lock):
+            sock = unix._sock if unix is not None else self._sock
+            if sock is None: raise ConnectionError("client closed")
             try:
                 deadline = time.monotonic() + self._timeout_s
                 sock.settimeout(self._timeout_s)
-                write_frame(sock, message, max_bytes=self._max_frame_bytes)
+                try:
+                    self._send_encoded(sock, encoded, track_first=track_first)
+                except OSError:
+                    if unix is not None:
+                        refusal = _pending_refusal(sock)
+                        if refusal is not None: raise refusal from None
+                    raise
                 expected_id = (True, message["id"]) if "id" in message else (False, None)
-                return _read_and_check_reply(
-                    sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id,
-                )
+                return _read_and_check_reply(sock, max_bytes=self._max_frame_bytes, deadline=deadline, expected_id=expected_id)
             except BaseException:
-                self._sock = None
-                sock.close()
-                raise
+                if unix is not None: unix._sock = None
+                else: self._sock = None
+                sock.close(); raise
+
+    def request(self, message: Message) -> Message:
+        if self._unix is not None: return self._unix.request(message)
+        return self._request_encoded(message, encode_frame(message, max_bytes=self._max_frame_bytes), track_first=False)
 
     def close(self) -> None:
-        if self._unix is not None:
-            self._unix.close()
-            return
-        with self._lock:
-            sock, self._sock = self._sock, None
-        if sock is not None:
-            sock.close()
+        if self._unix is not None: self._unix.close(); return
+        with self._lock: sock, self._sock = self._sock, None
+        if sock is not None: sock.close()
 
     def __enter__(self) -> LocalControlClient: return self
     def __exit__(self, *exc: object) -> None: self.close()
 
 
 class CheckedLocalControlAPI:
-    """Control API client over ``LocalControlClient`` with per-call ACL and frame pre-validation."""
+    """Thread-safe keep-alive control API client with mandatory per-call ACL and frame pre-validation."""
 
     def __init__(
         self, path: str | os.PathLike[str], *, timeout_s: float = 60.0,
         max_frame_bytes: int = MAX_FRAME_BYTES, win32_api: object | None = None,
+        max_idle: int = DEFAULT_CHECKED_MAX_IDLE, idle_ttl_s: float = DEFAULT_CHECKED_IDLE_TTL_S,
     ) -> None:
+        if isinstance(max_idle, bool) or not isinstance(max_idle, int) or max_idle < 0:
+            raise ValueError("max_idle must be a non-negative int")
         self.path, self._timeout_s = os.fspath(path), _seconds("timeout_s", timeout_s)
         self._max_frame_bytes, self._win32_api = max_frame_bytes, win32_api
+        self._max_idle, self._idle_ttl_s = max_idle, _seconds("idle_ttl_s", idle_ttl_s)
+        self._lock, self._idle, self._epoch, self._closed = threading.Lock(), [], 0, False
+        self._last_fp: tuple[Any, ...] | None = None
+        self._finalizer = weakref.finalize(self, _close_idle_bucket, self._idle, self._lock)
+
+    def _drop_idle(self, *, mark_closed: bool = False) -> None:
+        with self._lock:
+            if mark_closed: self._closed = True
+            self._epoch += 1; self._last_fp = None
+            clients = [entry[1] for entry in self._idle]
+            self._idle.clear()
+        _close_clients(clients)
+
+    def _sync_epoch_locked(self, fp: tuple[Any, ...], stale: list[LocalControlClient]) -> int:
+        if self._last_fp is not None and self._last_fp != fp:
+            self._epoch += 1
+            stale.extend(entry[1] for entry in self._idle)
+            self._idle.clear()
+        self._last_fp = fp
+        return self._epoch
+
+    def _checkout(self, fp: tuple[Any, ...]) -> tuple[LocalControlClient | None, int]:
+        stale, chosen, now = [], None, time.monotonic()
+        with self._lock:
+            epoch = self._sync_epoch_locked(fp, stale)
+            while self._idle:
+                _efp, cand, stored_at = self._idle.pop()
+                if now - stored_at < self._idle_ttl_s and cand.is_idle_healthy():
+                    chosen = cand; break
+                stale.append(cand)
+        _close_clients(stale)
+        return chosen, epoch
+
+    def _sync_epoch(self, fp: tuple[Any, ...]) -> int:
+        stale: list[LocalControlClient] = []
+        with self._lock: epoch = self._sync_epoch_locked(fp, stale)
+        _close_clients(stale)
+        return epoch
+
+    def _checkin(self, fp: tuple[Any, ...], client: LocalControlClient, checkout_epoch: int) -> None:
+        if self._max_idle <= 0 or not client.is_idle_healthy():
+            client.close(); return
+        with self._lock:
+            if not self._closed and self._epoch == checkout_epoch and self._last_fp == fp and len(self._idle) < self._max_idle:
+                self._idle.append((fp, client, time.monotonic())); return
+        client.close()
+
+    def _check_endpoint(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        try:
+            return check_local_endpoint(self.path, api=self._win32_api), None
+        except PlatformNotSupported:
+            self._drop_idle(); return None, _unavail("platform_unsupported")
+        except (TransportRefused, OSError) as exc:
+            self._drop_idle(); return None, _unavail(f"endpoint_check:{exc}")
+
+    def _open_verified(self, info: dict[str, Any]) -> LocalControlClient:
+        return LocalControlClient(
+            self.path, timeout_s=self._timeout_s, max_frame_bytes=self._max_frame_bytes,
+            win32_api=self._win32_api, _verified=info,
+        )
+
+    def close(self) -> None: self._drop_idle(mark_closed=True)
+    def __enter__(self) -> CheckedLocalControlAPI: return self
+    def __exit__(self, *exc: object) -> None: self.close()
 
     def call(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        try:
-            info = check_local_endpoint(self.path, api=self._win32_api)
-        except PlatformNotSupported:
-            return _unavail("platform_unsupported")
-        except (TransportRefused, OSError) as exc:
-            return _unavail(f"endpoint_check:{exc}")
+        info, err_reply = self._check_endpoint()
+        if err_reply is not None or info is None:
+            return err_reply or _unavail("endpoint_check:unknown")
         if params is not None and not isinstance(params, Mapping):
             return _unavail("request:params_not_an_object")
         message: Message = {"op": "control", "method": method, "params": dict(params or {})}
         try:
-            encode_frame(message, max_bytes=self._max_frame_bytes)
+            encoded = encode_frame(message, max_bytes=self._max_frame_bytes)
         except FrameError as exc:
             return _unavail(f"request:{exc}")
         except (ValueError, TypeError) as exc:
             return _unavail(f"request:frame_unencodable:{type(exc).__name__}")
+        fp = _endpoint_fingerprint(info)
+        client, checkout_epoch = self._checkout(fp)
+        reused = client is not None
+        if client is None:
+            try: client = self._open_verified(info)
+            except (PlatformNotSupported, TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
+                return _map_call_err(err, "connect")
         try:
-            client = LocalControlClient(
-                self.path, timeout_s=self._timeout_s, max_frame_bytes=self._max_frame_bytes,
-                win32_api=self._win32_api, _verified=info,
-            )
-        except (PlatformNotSupported, TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
-            return _map_call_err(err, "connect")
-        try:
-            reply = client.request(message)
-        except (TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
-            return _map_call_err(err, "request", delivered="unknown")
-        finally:
+            reply = client._request_encoded(message, encoded, track_first=reused)
+        except _StaleBeforeSendError:
             client.close()
+            info, err_reply = self._check_endpoint()
+            if err_reply is not None or info is None:
+                return err_reply or _unavail("endpoint_check:unknown")
+            fp = _endpoint_fingerprint(info)
+            checkout_epoch = self._sync_epoch(fp)
+            try: client = self._open_verified(info)
+            except (PlatformNotSupported, TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
+                return _map_call_err(err, "connect")
+            try: reply = client._request_encoded(message, encoded, track_first=False)
+            except (TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
+                client.close(); return _map_call_err(err, "request", delivered="unknown")
+        except (TransportBusy, PeerNotAdmitted, OSError, TransportRefused) as err:
+            client.close(); return _map_call_err(err, "request", delivered="unknown")
         result = reply.get("result") if reply.get("ok") is True else None
         if isinstance(result, dict) and isinstance(result.get("code"), str):
+            self._checkin(fp, client, checkout_epoch)
             return result
+        client.close()
         error = reply.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         return _unavail(f"daemon:{code if isinstance(code, str) else 'invalid_reply'}", delivered=True)

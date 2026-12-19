@@ -145,7 +145,8 @@ class DirectLoopSession:
         self._config, self._endpoint, self._model = cfg, endpoint, model
         self._profile = _select_serving_profile(cfg.serving_profile, cfg.local_engine, endpoint)
         self._plan_settings = pcp.check_settings(cfg.plan_settings)
-        self._broker = EgressBroker(cfg.egress_policy)
+        self._owns_broker = client is None
+        self._broker = EgressBroker(cfg.egress_policy) if client is None else client.broker
         self._client = client if client is not None else LocalUdsClient(
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
@@ -231,6 +232,18 @@ class DirectLoopSession:
     def history(self) -> tuple[dict[str, Any], ...]:
         with self._lock:
             return tuple(dict(item) for item in self._history)
+
+    def close(self) -> None:
+        if self._owns_broker:
+            close_fn = getattr(self._broker, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    def __enter__(self) -> DirectLoopSession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def _pinned_rules(self) -> tuple[str, ...]:
         pinned = list(self._config.constraint_ledger.render_pinned_block()) if self._config.constraint_ledger else []
@@ -527,14 +540,14 @@ def run_direct_turn(
     on_delta: Callable[[str], None] | None = None,
 ) -> dict:
     """One-shot direct streaming turn helper backed by ``DirectLoopSession``."""
-    session = DirectLoopSession(
+    with DirectLoopSession(
         endpoint=endpoint, model=model, config=config,
         tool_executor=tool_executor, clock=clock, wall_clock=wall_clock,
-    )
-    return session.run_turn(
-        prompt, deadline_at=clock() + deadline_s, cancel_event=cancel_event,
-        auth_provider=auth_provider, on_delta=on_delta,
-    )
+    ) as session:
+        return session.run_turn(
+            prompt, deadline_at=clock() + deadline_s, cancel_event=cancel_event,
+            auth_provider=auth_provider, on_delta=on_delta,
+        )
 
 
 class RecursionLoopAdapter(RouteAdapter):
@@ -627,6 +640,7 @@ class RecursionLoopAdapter(RouteAdapter):
                 return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(exc).__name__}")
         cancel_event = combine_cancel(caller_cancel, getattr(handle, "cancel_event", None) if handle is not None else None)
         entered = False
+        session: DirectLoopSession | None = None
         try:
             cfg = DirectLoopConfig(
                 endpoint=endpoint,
@@ -685,6 +699,8 @@ class RecursionLoopAdapter(RouteAdapter):
                     mark_done(1)
             return c.result(rid, c.LAUNCH_REFUSED, detail=str(exc))
         finally:
+            if session is not None:
+                session.close()
             if handle is not None:
                 if entered:
                     exit_loop = getattr(handle, "exit_loop", None)

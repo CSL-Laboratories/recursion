@@ -16,10 +16,11 @@
     recursiond explain CODE | -                 what a refusal code means and what to run next
     recursiond --human COMMAND                  the same command, its answer printed for a person
 
-Linux only: on any other system every command refuses with ``platform_unsupported`` (exit 1)
-before anything else is imported; ``--help`` and ``--version`` still print. install, upgrade, uninstall and
-provision each print one JSON object. ``doctor --json`` prints one report; without ``--json``
-it prints one line per check. ``--show-remediation`` adds settings to copy for each adapter
+On Windows and macOS, ``doctor``, ``serve``, ``local-doctor``, ``local-serve``, ``--help``,
+and ``--version`` run natively via the cross-OS local runtime, while the Linux systemd
+installer commands refuse with ``platform_unsupported`` (exit 1) before anything else is
+imported. ``install``, ``upgrade``, ``uninstall``, and ``provision`` each print one JSON
+object. ``doctor --json`` prints one report; without ``--json`` it prints one line per check. ``--show-remediation`` adds settings to copy for each adapter
 whose telemetry is not turned off (a ``remediation`` key with ``--json``); it writes no file.
 ``observe`` prints one JSON object with or without ``--json``;
 secret values stay out. ``import`` prints one JSON object and writes nothing. ``up`` prints

@@ -22,6 +22,11 @@ import sys
 import threading
 from typing import Any
 
+from recursion_core.daemon._crossos_darwin import (
+    darwin_pgroup_has_verified_descendant,
+    darwin_read_create_time,
+    darwin_waitid_exited_nowait,
+)
 from recursion_core.daemon._local_endpoint import win32_allowed_owners
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -516,21 +521,7 @@ def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
         ok = info[0] == "Z" if zombie else info[0] not in ("Z", "X")
         return f"linux:{bid}:{info[2]}" if ok else None
     if sys.platform == "darwin":
-        try:
-            env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
-            done = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "state=,lstart="],
-                capture_output=True, text=True, timeout=2.0, env=env,
-            )
-            if done.returncode != 0 or not done.stdout.strip():
-                return None
-            parts = done.stdout.strip().split(None, 1)
-            if len(parts) != 2:
-                return None
-            is_z = parts[0].startswith("Z")
-            return f"darwin:{parts[1].strip()}" if (is_z if zombie else not is_z) else None
-        except (OSError, subprocess.SubprocessError):
-            return None
+        return darwin_read_create_time(pid, zombie=zombie)
     return None
 
 
@@ -578,7 +569,7 @@ def verify_posix_process_group(proc: Any) -> int:
 
 
 def posix_leader_exited_nowait(proc: Any) -> bool | str:
-    """Optional non-reaping zombie probe via ``os.waitid(WNOWAIT)`` (or Darwin ``ps`` fallback)."""
+    """Optional non-reaping zombie probe via ``os.waitid(WNOWAIT)`` (or Darwin ``libSystem`` ``waitid``)."""
     waitid = getattr(os, "waitid", None)
     p_pid = getattr(os, "P_PID", None)
     wexited = getattr(os, "WEXITED", None)
@@ -596,16 +587,7 @@ def posix_leader_exited_nowait(proc: Any) -> bool | str:
             return _WAITID_UNAVAILABLE
         return info is not None
     if sys.platform == "darwin":
-        try:
-            done = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "state="],
-                capture_output=True, text=True, timeout=1.0, env={**os.environ, "LC_ALL": "C"},
-            )
-            if done.returncode != 0 or not done.stdout.strip():
-                return _WAITID_UNAVAILABLE
-            return done.stdout.strip().startswith("Z")
-        except (OSError, subprocess.SubprocessError):
-            return _WAITID_UNAVAILABLE
+        return darwin_waitid_exited_nowait(pid)
     return _WAITID_UNAVAILABLE
 
 
@@ -776,6 +758,7 @@ __all__ = [
     "_win32_apis",
     "close_proc_pipes",
     "close_win32_job",
+    "darwin_pgroup_has_verified_descendant",
     "linux_boot_id",
     "linux_pgroup_has_verified_descendant",
     "open_win32_job",

@@ -22,12 +22,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
+from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_proc import (
-    close_win32_job, linux_boot_id, linux_pgroup_has_verified_descendant, open_win32_job,
-    parse_linux_create_time, read_process_create_time, read_process_zombie_create_time,
-    win32_job_active_processes, win32_open_verified_job_leader, win32_open_verified_tree_handles,
+    close_win32_job, darwin_pgroup_has_verified_descendant, linux_boot_id,
+    linux_pgroup_has_verified_descendant, open_win32_job, parse_linux_create_time,
+    read_process_create_time, read_process_zombie_create_time, win32_job_active_processes,
+    win32_open_verified_job_leader, win32_open_verified_tree_handles,
 )
 from recursion_core.daemon._crossos_store import (
     _win32_check_existing_file, _win32_harden_file_dacl, _win32_open_verified_folder,
@@ -262,7 +263,10 @@ def adopt_persisted_process(
                 return None, False
         # Leader gone (or exited between create_time and getpgid): check verified descendants or zombie leader.
         if (actual_ct is None or actual_ct == create_time) and (pgid is None or pgid == pid):
-            if linux_pgroup_has_verified_descendant(pid, create_time):
+            if (
+                linux_pgroup_has_verified_descendant(pid, create_time)
+                or darwin_pgroup_has_verified_descendant(pid, create_time)
+            ):
                 return TrackedRun(
                     run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
                     adopted_posix=True, on_exit=on_exit,
@@ -471,6 +475,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._db_lock:
             return {k: copy.deepcopy(v) for k, v in self._meta.items()}
 
+    def has_stop_pending(self) -> bool:
+        with self._lock:
+            return any(rec.get("state") == "stop_pending" for rec in self._runs.values())
+
     def close(self) -> None:
         with self._db_lock:
             conn, self._conn = self._conn, None
@@ -491,8 +499,13 @@ class CrossOSExitReconciler:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._on_stop_settled: Callable[[str], None] | None = None
         self._kill_tree.set_natural_exit_callback(self._record_natural_exit)
         self._kill_tree.set_unverified_exit_callback(self._record_unverified_exit)
+
+    def set_stop_settled_callback(self, cb: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._on_stop_settled = cb
 
     def record_launch(
         self, run_id: str, *, pid: int | None, create_time: str | None, pgid: int | None, cgroup: str,
@@ -553,6 +566,8 @@ class CrossOSExitReconciler:
                     with contextlib.suppress(StaleGeneration, events_db.StoreError):
                         rec = self._registry.put({**rec, "state": "running", "cgroup": cg})
                 if entry is not None:
+                    if state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested"):
+                        entry.stop_requested = True
                     with contextlib.suppress(events_db.StoreError):
                         self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                     self._kill_tree.register(entry)
@@ -570,8 +585,13 @@ class CrossOSExitReconciler:
                     self._registry.save_observation(run_id, observed=lost_obs, result=lost_res)
                     self._starter.restore_persisted_result(run_id, lost_res)
                     if verified_gone:
+                        stop_req = bool(
+                            state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested")
+                        )
                         with contextlib.suppress(ValueError, RuntimeError):
-                            self._kill_tree.register(TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True))
+                            self._kill_tree.register(
+                                TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True, stop_requested=stop_req)
+                            )
             elif isinstance(cg, str) and cg:
                 # In-process callback handles cannot survive daemon restart: report unknown honestly.
                 self._registry.save_observation(
@@ -626,7 +646,70 @@ class CrossOSExitReconciler:
         if result_to_notify is not None:
             self._starter.record_result_and_notify(run_id, result_to_notify)
 
+    def _settle_pending_stop(self, run_id: str, cgroup: str, exit_code: int | None) -> bool:
+        settled = False
+        cb: Callable[[str], None] | None = None
+        with self._lock:
+            for _ in range(3):
+                rec = self._registry.get(run_id)
+                if rec is None or rec.get("state") != "stop_pending":
+                    return False
+                if rec.get("cgroup") != cgroup or "generation" not in rec:
+                    return False
+                stop_info = rec.get("stop")
+                if not isinstance(stop_info, dict) or not stop_info.get("requested"):
+                    return False
+                if (stop_info.get("cgroup"), stop_info.get("cgroup_marker")) != (rec.get("cgroup"), rec.get("cgroup_marker")):
+                    return False
+                new_stop = dict(stop_info)
+                new_stop["checks"] = int(new_stop.get("checks", 0)) + 1
+                new_stop["reason"] = None
+                members = rec.get("members") or []
+                proof = {
+                    "proof": "empty",
+                    "cgroup": rec.get("cgroup"),
+                    "cgroup_marker": rec.get("cgroup_marker"),
+                    "member_ids": sorted(m["member_id"] for m in members),
+                    "generation": rec["generation"],
+                }
+                updated = {**rec, "state": "stopped", "stop": new_stop, "stop_attestation": proof}
+                try:
+                    self._registry.put(updated)
+                except StaleGeneration:
+                    continue
+                except (StopUnattested, events_db.StoreError):
+                    return False
+                if exit_code is not None:
+                    obs = {
+                        "state": "terminated", "detail": "stopped", "unit": cgroup,
+                        "stop_requested": True, "exit_code": exit_code,
+                    }
+                    with contextlib.suppress(events_db.StoreError):
+                        self._registry.save_observation(run_id, observed=obs, exit_code=exit_code)
+                settled = True
+                cb = self._on_stop_settled
+                break
+        if settled and cb is not None:
+            with contextlib.suppress(Exception):
+                cb(run_id)
+        return settled
+
+    def _reconcile_pending_record(self, rec: dict[str, Any] | None) -> bool:
+        if not isinstance(rec, dict) or rec.get("state") != "stop_pending":
+            return False
+        stop_info = rec.get("stop")
+        cgroup = rec.get("cgroup")
+        if not isinstance(stop_info, dict) or not stop_info.get("requested") or not isinstance(cgroup, str) or not cgroup:
+            return False
+        settled, rc = self._kill_tree.poll_pending_stop(cgroup)
+        if settled:
+            return self._settle_pending_stop(rec["run_id"], cgroup, rc)
+        return False
+
     def reconcile_run(self, run_id: str) -> None:
+        rec = self._registry.get(run_id)
+        if self._reconcile_pending_record(rec):
+            return
         meta = self._registry.get_meta(run_id)
         if meta is None:
             return
@@ -636,6 +719,9 @@ class CrossOSExitReconciler:
 
     def reconcile_all(self) -> None:
         self._kill_tree.poll_all_natural_exits()
+        for rec in self._registry.list():
+            if rec.get("state") == "stop_pending":
+                self._reconcile_pending_record(rec)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -645,7 +731,7 @@ class CrossOSExitReconciler:
         def _loop() -> None:
             tick = 0
             while not self._stop_event.wait(0.05):
-                if self._kill_tree.has_active_os_runs():
+                if self._kill_tree.has_active_os_runs() or self._registry.has_stop_pending():
                     with contextlib.suppress(Exception):
                         self.reconcile_all()
                     tick += 1
@@ -665,6 +751,8 @@ class CrossOSExitReconciler:
             t.join(timeout=2.0)
         self._kill_tree.set_natural_exit_callback(None)
         self._kill_tree.set_unverified_exit_callback(None)
+        with self._lock:
+            self._on_stop_settled = None
 
 
 class CrossOSObservationRegistry:

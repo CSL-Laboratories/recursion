@@ -43,30 +43,15 @@ from recursion_core.control_transport.errors import TransportRefused
 from recursion_core.control_transport.handlers import TRANSPORT_VERSION
 from recursion_core.daemon._compose_lifecycle import start_composition_locks, teardown_composition
 from recursion_core.daemon._crossos_cli import (
-    check_row as _check_row,
-    cli_main,
-    doctor_python as _doctor_python,
-    doctor_sqlite as _doctor_sqlite,
-    doctor_transport as _doctor_transport_impl,
-    format_doctor_text,
-    run_local_doctor_cli,
-    run_local_serve_cli,
+    check_row as _check_row, cli_main, doctor_python as _doctor_python, doctor_sqlite as _doctor_sqlite,
+    doctor_transport as _doctor_transport_impl, format_doctor_text, run_local_doctor_cli, run_local_serve_cli,
 )
 from recursion_core.daemon._crossos_killtree import (
-    CrossOSKillTree,
-    IsolatedProcess,
-    TrackedRun,
-    close_win32_job,
-    read_process_create_time,
-    spawn_isolated_process,
-    terminate_win32_job,
-    verify_posix_process_group,
+    CrossOSKillTree, IsolatedProcess, TrackedRun, close_win32_job, read_process_create_time,
+    spawn_isolated_process, terminate_win32_job, verify_posix_process_group,
 )
 from recursion_core.daemon._crossos_registry import (
-    CrossOSExitReconciler,
-    CrossOSObservationRegistry,
-    DurableLocalRunRegistry,
-    adopt_persisted_process,
+    CrossOSExitReconciler, CrossOSObservationRegistry, DurableLocalRunRegistry, adopt_persisted_process,
 )
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
@@ -77,7 +62,7 @@ from recursion_core.daemon._local_transport import (
 )
 from recursion_core.daemon.control_adapter import (
     DEVICE_COOKIE, DEVICE_TOKEN_FILE, RELAYED_FOR_UNREADABLE, RELAYED_PEER, DaemonControl,
-    StartRefused, _wire_size, admit_peer, relayed_for,
+    StartRefused, _wire_size, admit_peer, peer_is_engine, relayed_for,
 )
 from recursion_core.daemon.gui import LoopbackGUI
 from recursion_core.events import db as events_db
@@ -396,7 +381,9 @@ def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
     return _crossos_admit
 
 
-def _make_control_handler(control: DaemonControl, transport_kind: str):
+def _make_control_handler(
+    control: DaemonControl, transport_kind: str, reconciler: CrossOSExitReconciler | None = None,
+):
     """Cross-OS transport handler forwarding ``ping``/``health``/``control`` frames to ``DaemonControl``.
 
     On Linux, EVERY ``control`` frame goes unconditionally through ``control.handle(message, conn)``
@@ -405,6 +392,16 @@ def _make_control_handler(control: DaemonControl, transport_kind: str):
     dispatched under the distinct ``CROSSOS_LOCAL_PRINCIPAL`` (or ``RELAYED_PEER`` when relayed).
     """
 
+    def _pre_reconcile(method: Any, params: Any) -> None:
+        if reconciler is None:
+            return
+        if method == "run.status" and isinstance(params, Mapping) and isinstance(params.get("run_id"), str):
+            with contextlib.suppress(Exception):
+                reconciler.reconcile_run(params["run_id"])
+        elif method == "run.list":
+            with contextlib.suppress(Exception):
+                reconciler.reconcile_all()
+
     def handle(message: dict[str, Any], conn: Any) -> dict[str, Any]:
         op = message.get("op")
         if op == "ping":
@@ -412,6 +409,12 @@ def _make_control_handler(control: DaemonControl, transport_kind: str):
         if op == "health":
             return {"ok": True, "op": "health", "transport": transport_kind, "version": TRANSPORT_VERSION}
         if sys.platform.startswith("linux"):
+            if (
+                op == "control"
+                and relayed_for(message) != RELAYED_FOR_UNREADABLE
+                and not peer_is_engine(getattr(getattr(conn, "peer", None), "pid", None))
+            ):
+                _pre_reconcile(message.get("method"), message.get("params"))
             return control.handle(message, conn)
         if op != "control":
             return {"ok": False, "error": {"code": "unknown_op", "op": op}}
@@ -420,6 +423,7 @@ def _make_control_handler(control: DaemonControl, transport_kind: str):
             return {"ok": False, "error": {"code": "request_invalid"}}
         if relayed_for(message) == RELAYED_FOR_UNREADABLE:
             return {"ok": False, "error": {"code": "request_invalid", "detail": "relayed_for must be a valid paired key id"}}
+        _pre_reconcile(method, params)
         reserved = _wire_size(message["id"]) + len(',"id":') if "id" in message else 0
         principal = RELAYED_PEER if relayed_for(message) is not None else CROSSOS_LOCAL_PRINCIPAL
         return {"ok": True, "result": control._answer(method, params, reserved, principal)}
@@ -614,7 +618,14 @@ def compose_local_runtime(
             api, registry, daemon, starter, effective_state,
             routes=dict(routes or {}), hooks=hooks, wired_engines=hooks.engines.names(),
         )
-        active_handler[0] = _make_control_handler(control, selected_kind)
+
+        def _on_stop_settled(run_id: str) -> None:
+            ans = {"code": "stopped", "run_id": run_id, "state": "stopped", "repeat": True}
+            control._flight_observers.notify("run.stop", {"run_id": run_id}, ans)
+            control._run_observers.notify("run.stop", {"run_id": run_id}, ans)
+
+        reconciler.set_stop_settled_callback(_on_stop_settled)
+        active_handler[0] = _make_control_handler(control, selected_kind, reconciler=reconciler)
         context.state_dir = effective_state
         context.registry = daemon.registry
         context.control_registry = registry
@@ -765,21 +776,11 @@ def run_crossos_doctor(
 
 
 __all__ = [
-    "CROSSOS_LOCAL_PRINCIPAL",
-    "CrossOSDaemonRuntime",
-    "CrossOSEventStore",
-    "DOCTOR_SCHEMA",
-    "DurableLocalRunRegistry",
-    "IsolatedProcess",
-    "adopt_persisted_process",
-    "cli_main",
-    "compose_local_runtime",
-    "format_doctor_text",
-    "open_crossos_event_store",
-    "run_crossos_doctor",
-    "run_local_doctor_cli",
-    "run_local_serve_cli",
-    "spawn_isolated_process",
+    "CROSSOS_LOCAL_PRINCIPAL", "CrossOSDaemonRuntime", "CrossOSEventStore",
+    "DOCTOR_SCHEMA", "DurableLocalRunRegistry", "IsolatedProcess",
+    "adopt_persisted_process", "cli_main", "compose_local_runtime",
+    "format_doctor_text", "open_crossos_event_store", "run_crossos_doctor",
+    "run_local_doctor_cli", "run_local_serve_cli", "spawn_isolated_process",
 ]
 
 

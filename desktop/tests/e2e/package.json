@@ -6,7 +6,8 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "check": "node --check run_ui_e2e.mjs && node --check check_e2e_gui.mjs && node --check check_e2e_desktop.mjs && node --check check_e2e_a11y.mjs"
+    "check": "node --check run_ui_e2e.mjs && node --check check_e2e_gui.mjs && node --check check_e2e_desktop.mjs && node --check check_e2e_a11y.mjs",
+    "test:ui": "node ../run_test_ui.mjs"
   },
   "devDependencies": {
     "axe-core": "4.14.1",

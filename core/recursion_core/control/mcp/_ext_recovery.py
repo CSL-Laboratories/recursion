@@ -93,6 +93,10 @@ _ENTRIES: dict[str, tuple[str, str]] = {
         "Desktop observation (screenshot or accessibility tree) is disabled by default on this bridge.",
         "Enable allow_observe explicitly on the ComputerUseBridge policy before requesting observation.",
     ),
+    "computer_use_disabled": (
+        "Computer-use actions are disabled by default on this daemon until explicitly enabled.",
+        "Opt in via computer_use.enabled in owner-only mcp-extensions.json or RECURSION_MCP_HOST_TOOLS=1.",
+    ),
     "approval_required": (
         "This mutating action requires an operator approval_id and bound effect, and none was supplied.",
         "Request operator approval for the exact canonical effect and pass approval_id and effect together.",

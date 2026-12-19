@@ -1,6 +1,6 @@
 // Entrypoint for desktop/tests/e2e/package.json "test:ui".
 // Offline/CI mode (no --python): syntax-checks the 4 E2E scripts, runs all desktop/tests/js suites,
-// and executes the live Node.js surface-render & incremental-patch FPS measurement (>= 120 Hz).
+// and executes the live LoopbackGUI + headless browser CDP surface FPS measurement (>= 120 Hz, p95 <= 8.333 ms).
 // Browser mode (--python present): normalizes CLI flags, runs desktop/tests/e2e/run_ui_e2e.mjs, reads only
 // records appended by this run, and exits nonzero unless the runner exited 0, every expected check for every
 // requested browser reported PASS (or a UI_PLATFORM_CAPS-pinned NOT_APPLICABLE with matching reason for this
@@ -21,6 +21,10 @@ export const E2E_DIR = join(HERE, "e2e");
 export const JS_DIR = join(HERE, "js");
 export const MEASURE_FPS_SCRIPT = join(HERE, "measure_surface_fps.mjs");
 export const MIN_SURFACE_FPS = 120;
+export const MAX_SURFACE_FRAME_P95_MS = 8.333;
+export const MIN_BROWSER_HTTP_FPS = 60;
+export const MAX_BROWSER_HTTP_P95_MS = 16.667;
+const VALID_SURFACE_MODES = new Set(["real_browser_cdp", "live_loopback_http"]);
 export const E2E_SCRIPTS = Object.freeze([
   "run_ui_e2e.mjs",
   "check_e2e_gui.mjs",
@@ -392,12 +396,25 @@ function failedFpsMetrics(reason) {
     metric: "fps",
     value: 0,
     fps: 0,
+    frame_mean_ms: 0,
+    frame_p50_ms: 0,
+    frame_p95_ms: 0,
     frame_p99_ms: 0,
+    server_fetch_fps: 0,
+    end_to_end_fps: 0,
     limit: MIN_SURFACE_FPS,
     fps_limit: MIN_SURFACE_FPS,
     unit: "hz",
     fps_unit: "hz",
+    samples: 0,
     frames: 0,
+    rounds: 1,
+    surface_mode: "error",
+    browser_available: false,
+    live_server: false,
+    live_http_verified: false,
+    live_dom_verified: false,
+    pixels_verified: false,
     passed: false,
     reason,
   };
@@ -418,11 +435,12 @@ function parseLastJsonLine(text) {
   return null;
 }
 
-export function validateFpsMetrics(raw) {
+export function validateFpsMetrics(raw, options = {}) {
+  const requireLiveContract = options.requireLiveContract === true;
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
   }
-  const shapeOk = raw.probe === "interactive_agent_human_surface"
+  const baseShapeOk = raw.probe === "interactive_agent_human_surface"
     && raw.metric === "fps"
     && typeof raw.fps === "number" && Number.isFinite(raw.fps) && raw.fps >= 0
     && typeof raw.value === "number" && Number.isFinite(raw.value) && raw.value === raw.fps
@@ -431,13 +449,55 @@ export function validateFpsMetrics(raw) {
     && raw.limit === MIN_SURFACE_FPS && raw.fps_limit === MIN_SURFACE_FPS
     && raw.unit === "hz" && raw.fps_unit === "hz"
     && typeof raw.passed === "boolean";
-  if (!shapeOk) {
-    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+  if (!baseShapeOk) {
+    const reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_metrics_invalid";
+    return { ok: false, reason, metrics: failedFpsMetrics(reason) };
   }
+  const hasLiveFields = requireLiveContract || Object.hasOwn(raw, "surface_mode") || Object.hasOwn(raw, "live_server");
+  if (hasLiveFields) {
+    const liveShapeOk = raw.rounds === 1
+      && raw.live_server === true
+      && raw.live_http_verified === true
+      && typeof raw.surface_mode === "string" && VALID_SURFACE_MODES.has(raw.surface_mode)
+      && typeof raw.browser_available === "boolean"
+      && ((raw.surface_mode === "real_browser_cdp") === raw.browser_available)
+      && Number.isInteger(raw.samples) && raw.samples === raw.frames
+      && typeof raw.frame_p50_ms === "number" && Number.isFinite(raw.frame_p50_ms) && raw.frame_p50_ms >= 0
+      && typeof raw.frame_p95_ms === "number" && Number.isFinite(raw.frame_p95_ms)
+      && raw.frame_p95_ms >= raw.frame_p50_ms && raw.frame_p99_ms >= raw.frame_p95_ms
+      && typeof raw.server_fetch_fps === "number" && Number.isFinite(raw.server_fetch_fps) && raw.server_fetch_fps >= 0
+      && typeof raw.server_fetch_p95_ms === "number" && Number.isFinite(raw.server_fetch_p95_ms) && raw.server_fetch_p95_ms >= 0
+      && typeof raw.end_to_end_fps === "number" && Number.isFinite(raw.end_to_end_fps) && raw.end_to_end_fps >= 0;
+    if (!liveShapeOk) {
+      const reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_metrics_invalid";
+      return { ok: false, reason, metrics: { ...raw, passed: false, reason } };
+    }
+  }
+  const minFetchFps = raw.surface_mode === "real_browser_cdp" ? MIN_BROWSER_HTTP_FPS : MIN_SURFACE_FPS;
+  const maxFetchP95 = raw.surface_mode === "real_browser_cdp" ? MAX_BROWSER_HTTP_P95_MS : MAX_SURFACE_FRAME_P95_MS;
+  const minE2eFps = raw.surface_mode === "real_browser_cdp" ? MIN_BROWSER_HTTP_FPS : MIN_SURFACE_FPS;
   const meetsFps = raw.fps >= MIN_SURFACE_FPS;
-  const passed = meetsFps && raw.passed === true;
+  const meetsServerFetchFps = !hasLiveFields || raw.server_fetch_fps >= minFetchFps;
+  const meetsServerFetchP95 = !hasLiveFields || raw.server_fetch_p95_ms <= maxFetchP95;
+  const meetsEndToEndFps = !hasLiveFields || raw.end_to_end_fps >= minE2eFps;
+  const meetsP95 = !Object.hasOwn(raw, "frame_p95_ms")
+    || (typeof raw.frame_p95_ms === "number" && raw.frame_p95_ms <= MAX_SURFACE_FRAME_P95_MS);
+  const meetsModeGates = !hasLiveFields || (raw.surface_mode === "real_browser_cdp"
+    ? (raw.pixels_verified === true && raw.live_dom_verified === true && raw.cdp_errors === 0)
+    : (raw.pixels_verified === false && raw.live_dom_verified === false && raw.browser_available === false));
+  const passed = meetsFps && meetsServerFetchFps && meetsServerFetchP95 && meetsEndToEndFps
+    && meetsP95 && meetsModeGates && raw.passed === true;
   const normalized = passed ? raw : { ...raw, passed: false };
-  const reason = passed ? "ok" : (meetsFps ? "fps_probe_failed" : "fps_below_budget");
+  let reason = "ok";
+  if (!passed) {
+    if (!meetsFps) reason = "fps_below_budget";
+    else if (!meetsServerFetchFps) reason = "server_fetch_fps_below_budget";
+    else if (!meetsServerFetchP95) reason = "server_fetch_p95_above_budget";
+    else if (!meetsEndToEndFps) reason = "end_to_end_fps_below_budget";
+    else if (!meetsP95) reason = "frame_p95_above_budget";
+    else if (!meetsModeGates) reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "surface_mode_invariant_failed";
+    else reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_probe_failed";
+  }
   return {
     ok: passed,
     reason,
@@ -453,23 +513,31 @@ export function runSurfaceFpsCheck(options = {}) {
   if (!fpsScript || !existsSync(fpsScript)) {
     return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
   }
-  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 60_000;
-  const run = spawnSync(process.execPath, [fpsScript], { encoding: "utf8", timeout: timeoutMs });
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 90_000;
+  const run = spawnSync(process.execPath, [fpsScript], {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    env: options.env ?? process.env,
+  });
   if (run.error) {
     const reason = run.error.code === "ETIMEDOUT" ? "fps_probe_timeout" : "fps_probe_spawn_error";
     return { ok: false, reason, metrics: failedFpsMetrics(reason) };
   }
   const parsed = parseLastJsonLine(run.stdout);
   if (parsed === null) {
+    if (run.stderr && !options.quiet) process.stderr.write(run.stderr);
     return { ok: false, reason: "fps_probe_malformed_json", metrics: failedFpsMetrics("fps_probe_malformed_json") };
   }
-  const checked = validateFpsMetrics(parsed);
+  const checked = validateFpsMetrics(parsed, { requireLiveContract: true });
   if (run.status !== 0 && checked.ok) {
     return {
       ok: false,
       reason: "fps_probe_nonzero_exit",
       metrics: { ...checked.metrics, passed: false, reason: "fps_probe_nonzero_exit" },
     };
+  }
+  if (!checked.ok && run.stderr && !options.quiet) {
+    process.stderr.write(run.stderr);
   }
   return checked;
 }

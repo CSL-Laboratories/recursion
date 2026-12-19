@@ -568,6 +568,7 @@ class CrossOSExitReconciler:
                 if entry is not None:
                     if state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested"):
                         entry.stop_requested = True
+                        entry.stop_escalate_at = time.monotonic()
                     with contextlib.suppress(events_db.StoreError):
                         self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                     self._kill_tree.register(entry)

@@ -271,6 +271,8 @@ def run_local_serve_cli(
                 status_doc["gui_url"] = shown_address(
                     f"http://127.0.0.1:{int(rt.gui.server.server_port)}", schemes=("http",),
                 )
+                if rt.gui_token_path is not None:
+                    status_doc["gui_token_path"] = rt.gui_token_path
             out.write(json.dumps(status_doc, sort_keys=True) + "\n")
             out.flush()
             if args.once:

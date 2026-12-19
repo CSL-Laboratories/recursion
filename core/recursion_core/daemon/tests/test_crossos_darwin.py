@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -180,6 +182,88 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
             self.assertIs(proc_mod.posix_leader_exited_nowait(mock.Mock(pid=77)), True)
         self.assertEqual(rct.call_count, 2)
         wid.assert_called_once_with(77)
+
+    def test_darwin_killpg_eperm_zombie_only_vs_live_and_foreign_uid(self) -> None:
+        from recursion_core.control.registry import EMPTY
+
+        table: dict[int, darwin_mod._DarwinProcBsdInfo] = {}
+
+        class _FakeLib:
+            def proc_pidinfo(self, pid: int, flavor: int, arg: int, bufp: ctypes.c_void_p, size: int) -> int:
+                assert flavor == darwin_mod._PROC_PIDTBSDINFO and arg == 1 and size == 136
+                row = table.get(pid)
+                if row is None:
+                    return 0
+                ctypes.memmove(bufp, ctypes.byref(row), 136)
+                return 136
+
+            def proc_listpids(self, kind: int, pgid: int, bufp: ctypes.c_void_p, size: int) -> int:
+                assert kind == darwin_mod._PROC_PGRP_ONLY
+                pids = [p for p, r in table.items() if int(r.pbi_pgid) == pgid]
+                arr = (ctypes.c_int32 * len(pids))(*pids)
+                nbytes = min(size, ctypes.sizeof(arr))
+                ctypes.memmove(bufp, ctypes.byref(arr), nbytes)
+                return nbytes
+
+        with (
+            mock.patch.object(darwin_mod, "_darwin_lib", return_value=_FakeLib()),
+            mock.patch.object(darwin_mod.sys, "platform", "darwin"),
+            mock.patch.object(kt_mod.sys, "platform", "darwin"),
+            mock.patch.object(kt_mod.os, "geteuid", return_value=501, create=True),
+            mock.patch.object(kt_mod.os, "killpg", side_effect=PermissionError(errno.EPERM, "eperm"), create=True),
+        ):
+            # 1. Zombie-only same-UID pgroup -> EPERM treated as delivered (True)!
+            table.clear()
+            table[600] = darwin_mod._DarwinProcBsdInfo(pbi_status=darwin_mod._SZOMB, pbi_pid=600, pbi_uid=501, pbi_pgid=600)
+            self.assertTrue(darwin_mod.darwin_pgroup_has_no_live_members(600, expected_uid=501))
+            self.assertTrue(kt_mod._posix_killpg(600, 9))
+
+            # 2. Live non-zombie member remains -> fail closed (False)!
+            table[601] = darwin_mod._DarwinProcBsdInfo(pbi_status=2, pbi_pid=601, pbi_uid=501, pbi_pgid=600)
+            self.assertFalse(darwin_mod.darwin_pgroup_has_no_live_members(600, expected_uid=501))
+            self.assertFalse(kt_mod._posix_killpg(600, 9))
+
+            # 3. Foreign-UID member -> fail closed (False)!
+            table.clear()
+            table[602] = darwin_mod._DarwinProcBsdInfo(pbi_status=darwin_mod._SZOMB, pbi_pid=602, pbi_uid=0, pbi_pgid=602)
+            self.assertFalse(darwin_mod.darwin_pgroup_has_no_live_members(602, expected_uid=501))
+            self.assertFalse(kt_mod._posix_killpg(602, 9))
+
+        # 4. End-to-end mocked macOS _confirm_posix + _try_prune_posix when killpg(SIGKILL) raises EPERM on zombie-only!
+        for mode in ("confirm", "prune"):
+            state = {"reaped": False}
+
+            class _FakeProc:
+                pid = 700
+                returncode: int | None = None
+
+                def poll(self):
+                    state["reaped"] = True
+                    self.returncode = 0
+                    return 0
+
+            def fake_killpg(pgid: int, sig: int) -> None:
+                if state["reaped"]:
+                    raise ProcessLookupError()
+                raise PermissionError(errno.EPERM, "darwin zombie-only eperm")
+
+            kt = kt_mod.CrossOSKillTree()
+            entry = kt_mod.TrackedRun(run_id=f"r-{mode}", cgroup=f"cg-{mode}", process=_FakeProc(), pgid=700)
+            kt.register(entry)
+            with (
+                mock.patch.object(kt_mod.sys, "platform", "darwin"),
+                mock.patch.object(kt_mod.os, "geteuid", return_value=501, create=True),
+                mock.patch.object(kt_mod.os, "killpg", side_effect=fake_killpg, create=True),
+                mock.patch.object(kt_mod, "darwin_pgroup_has_no_live_members", return_value=True),
+                mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=True),
+            ):
+                if mode == "confirm":
+                    entry.stop_requested = True
+                    self.assertEqual(kt.confirm(f"cg-{mode}", 0.5), EMPTY)
+                else:
+                    self.assertTrue(kt._try_prune_posix(entry))
+                self.assertTrue(entry.confirmed_empty)
+                self.assertTrue(state["reaped"])
 
 
 class TestAsyncPendingStopConfirmation(unittest.TestCase):
@@ -355,6 +439,115 @@ class TestAsyncPendingStopConfirmation(unittest.TestCase):
             count = reg_mod.CrossOSExitReconciler(fake_reg, kt, mock.Mock()).adopt_on_startup()
         self.assertEqual(count, 1)
         self.assertTrue(adopted.stop_requested)
+        self.assertIsNotNone(adopted.stop_escalate_at)
+
+    def test_pending_stop_async_escalates_live_owned_and_adopted_posix_leaders(self) -> None:
+        sigkill = getattr(kt_mod.signal, "SIGKILL", 9)
+        # 1. Owned live POSIX leader past stop_escalate_at receives SIGKILL!
+        sent_owned: list[tuple[int, int]] = []
+        kt = kt_mod.CrossOSKillTree()
+        proc = mock.Mock(pid=810, returncode=None)
+        proc.poll.return_value = None
+        e_own = kt_mod.TrackedRun(
+            run_id="r-own", cgroup="cg-own", process=proc, pgid=810,
+            stop_requested=True, stop_escalate_at=time.monotonic() - 1.0,
+        )
+        kt.register(e_own)
+        with (
+            mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=False),
+            mock.patch.object(kt_mod.os, "killpg", side_effect=lambda p, s: sent_owned.append((p, s)), create=True),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            kt.poll_pending_stop("cg-own")
+        self.assertTrue(e_own.escalated)
+        self.assertIn((810, sigkill), sent_owned)
+
+        # 2. Adopted live POSIX leader past stop_escalate_at receives SIGKILL!
+        sent_ad: list[tuple[int, int]] = []
+        e_ad = kt_mod.TrackedRun(
+            run_id="r-ad", cgroup="cg-ad", pgid=811, create_time="linux:b:1",
+            adopted_posix=True, stop_requested=True, stop_escalate_at=time.monotonic() - 1.0,
+        )
+        kt.register(e_ad)
+        with (
+            mock.patch.object(kt_mod, "read_process_create_time", return_value="linux:b:1"),
+            mock.patch.object(kt_mod.os, "getpgid", return_value=811, create=True),
+            mock.patch.object(kt_mod.os, "killpg", side_effect=lambda p, s: sent_ad.append((p, s)), create=True),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            kt.poll_pending_stop("cg-ad")
+        self.assertTrue(e_ad.escalated)
+        self.assertIn((811, sigkill), sent_ad)
+
+    @unittest.skipUnless(_POSIX_HOST, "live POSIX SIGTERM-ignoring subprocess escalation test")
+    def test_live_posix_sigterm_ignoring_pending_stop_escalates_sigkill_automatically(self) -> None:
+        ready_flag = os.path.join(self._tmp.name, "sigign_ready.flag")
+        script = (
+            "import pathlib, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "pathlib.Path(sys.argv[1]).write_text('ok', encoding='ascii'); "
+            "time.sleep(60)"
+        )
+        spawned: list[subprocess.Popen] = []
+        routes = {"sigign": {"starter": lambda _p: {"isolated": (
+            iso := spawn_isolated_process([sys.executable, "-c", script, ready_flag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            spawned.append(iso.process),
+        )[0]}}}
+        try:
+            with compose_local_runtime(
+                self.state_dir, self.runtime_dir, routes=routes, confirm_timeout_s=0.0,
+            ) as rt:
+                api = rt.checked_api()
+                started = api.call("run.start", {"tenant": "t1", "engine": "sigign", "prompt": "ign"})
+                self.assertEqual(started["code"], "started", started)
+                run_id = started["run"]["run_id"]
+                self.assertTrue(_wait_until(lambda: os.path.exists(ready_flag), timeout_s=5.0))
+                stop_res = api.call("run.stop", {"run_id": run_id})
+                self.assertEqual(stop_res["code"], "pending", stop_res)
+
+                # Without any second run.stop, background reconciliation MUST escalate SIGKILL and settle to stopped!
+                def _is_stopped() -> dict | None:
+                    st = api.call("run.status", {"run_id": run_id})
+                    return st["run"] if st.get("code") == "ok" and st["run"].get("state") == "stopped" else None
+
+                settled = _wait_until(_is_stopped, timeout_s=5.0)
+                self.assertIsNotNone(settled, "SIGTERM-ignoring pending stop must escalate SIGKILL and settle to stopped")
+                self.assertIsNotNone(spawned[0].poll())
+        finally:
+            for proc in spawned:
+                if proc.poll() is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                    with contextlib.suppress(OSError):
+                        proc.wait(timeout=3.0)
+
+    @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
+    def test_loopback_auth_gui_publishes_owner_only_token_authenticates_and_unlinks(self) -> None:
+        token_path: str | None = None
+        with compose_local_runtime(
+            self.state_dir, self.runtime_dir, transport="loopback_auth", with_gui=True, gui_port=0,
+        ) as rt:
+            self.assertIsNotNone(rt.gui_address)
+            token_path = rt.gui_token_path
+            self.assertIsNotNone(token_path)
+            assert token_path is not None and rt.gui_address is not None
+            self.assertTrue(os.path.isfile(token_path))
+            token = Path(token_path).read_text(encoding="ascii").strip()
+            self.assertEqual(token, rt.gui_token)
+            if not _NATIVE_WIN32:
+                self.assertEqual(os.lstat(token_path).st_mode & 0o077, 0)
+            url = f"http://{rt.gui_address[0]}:{rt.gui_address[1]}/"
+            # Unauthenticated request MUST be refused (401/403).
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(url, timeout=3.0)
+            self.assertIn(ctx.exception.code, (401, 403))
+            ctx.exception.close()
+            # Request authenticated with token read from owner-only file MUST succeed (200)!
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                self.assertEqual(resp.status, 200)
+        assert token_path is not None
+        self.assertFalse(os.path.exists(token_path), "gui-device-token must be unlinked on close")
 
 
 if __name__ == "__main__":

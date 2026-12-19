@@ -51,28 +51,17 @@ class _DarwinProcBsdInfo(ctypes.Structure):
     """Exact XNU ``struct proc_bsdinfo`` (136 bytes on 64-bit Darwin arm64 & x86_64)."""
 
     _fields_ = [
-        ("pbi_flags", ctypes.c_uint32),
-        ("pbi_status", ctypes.c_uint32),
-        ("pbi_xstatus", ctypes.c_uint32),
-        ("pbi_pid", ctypes.c_uint32),
-        ("pbi_ppid", ctypes.c_uint32),
-        ("pbi_uid", ctypes.c_uint32),
-        ("pbi_gid", ctypes.c_uint32),
-        ("pbi_ruid", ctypes.c_uint32),
-        ("pbi_rgid", ctypes.c_uint32),
-        ("pbi_svuid", ctypes.c_uint32),
-        ("pbi_svgid", ctypes.c_uint32),
-        ("rfu_1", ctypes.c_uint32),
-        ("pbi_comm", ctypes.c_char * 16),
-        ("pbi_name", ctypes.c_char * 32),
-        ("pbi_nfiles", ctypes.c_uint32),
-        ("pbi_pgid", ctypes.c_uint32),
-        ("pbi_pjobc", ctypes.c_uint32),
-        ("e_tdev", ctypes.c_uint32),
-        ("e_tpgid", ctypes.c_uint32),
-        ("pbi_nice", ctypes.c_int32),
-        ("pbi_start_tvsec", ctypes.c_uint64),
-        ("pbi_start_tvusec", ctypes.c_uint64),
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
     ]
 
 
@@ -239,9 +228,44 @@ def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) ->
     return False
 
 
+def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = None) -> bool:
+    """True ONLY when XNU proves ``pgid`` has zero live non-zombie members (all remaining are same-UID SZOMB)."""
+    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+        return False
+    lib = _darwin_lib()
+    if lib is None:
+        return False
+    buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
+    ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
+    if ret < 0 or ret >= ctypes.sizeof(buf):
+        return False
+    count = ret // ctypes.sizeof(ctypes.c_int32)
+    for i in range(count):
+        pid = int(buf[i])
+        if pid <= 0:
+            continue
+        bsd = darwin_proc_bsdinfo(pid)
+        if bsd is None:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                return False
+            return False
+        if int(bsd.pbi_pgid) != pgid:
+            continue
+        if expected_uid is not None and int(bsd.pbi_uid) != expected_uid:
+            return False
+        if int(bsd.pbi_status) != _SZOMB:
+            return False
+    return True
+
+
 __all__ = [
     "_DarwinProcBsdInfo", "_DarwinSigInfo", "_PROC_BSDINFO_SIZE",
     "_PROC_PGRP_ONLY", "_PROC_PIDTBSDINFO", "_PROC_PIDTBSDINFO_FINDZOMB", "_SZOMB",
-    "darwin_pgroup_has_verified_descendant", "darwin_proc_bsdinfo",
-    "darwin_read_create_time", "darwin_waitid_exited_nowait", "parse_darwin_create_time",
+    "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "darwin_proc_bsdinfo", "darwin_read_create_time", "darwin_waitid_exited_nowait",
+    "parse_darwin_create_time",
 ]

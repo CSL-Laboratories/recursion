@@ -23,6 +23,7 @@ import threading
 from typing import Any
 
 from recursion_core.daemon._crossos_darwin import (
+    darwin_pgroup_has_no_live_members,
     darwin_pgroup_has_verified_descendant,
     darwin_read_create_time,
     darwin_waitid_exited_nowait,
@@ -758,6 +759,7 @@ __all__ = [
     "_win32_apis",
     "close_proc_pipes",
     "close_win32_job",
+    "darwin_pgroup_has_no_live_members",
     "darwin_pgroup_has_verified_descendant",
     "linux_boot_id",
     "linux_pgroup_has_verified_descendant",

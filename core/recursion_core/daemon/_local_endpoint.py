@@ -22,7 +22,9 @@ import threading
 from typing import Any
 
 from recursion_core.control._integrity import loads as _strict_loads
-from recursion_core.control_transport.errors import InsecureSocketPath, PlatformNotSupported, RemoteBindRefused
+from recursion_core.control_transport.errors import (
+    InsecureSocketPath, PlatformNotSupported, RemoteBindRefused, TransportRefused,
+)
 from recursion_core.control_transport.unix import DEFAULT_SOCKET_NAME, _check_socket_ancestors, _is_bare_ipv6, _is_host
 
 try:
@@ -490,6 +492,71 @@ def win32_write_endpoint(
                 os.unlink(tmp_path)
         raise
     finally:
+        real.release_handle(dir_h)
+
+
+def win32_unlink_owned_file(
+    directory: str,
+    leaf: str,
+    expected_ident: tuple[int, int],
+    *,
+    expected_payload: bytes | None = None,
+    api: object | None = None,
+) -> bool:
+    """Remove ``directory/leaf`` on native Win32 ONLY when owner, DACL, inode, and payload match."""
+    leaf = validate_single_name(leaf)
+    try:
+        real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
+    except TransportRefused:
+        return False
+    if not is_native:
+        real.release_handle(dir_h)
+        return False
+    import msvcrt
+    from recursion_core.win32 import _api as wapi
+    from recursion_core.win32 import paths as wpaths
+
+    allowed_owners = win32_allowed_owners(real, sid, is_native=True)
+    file_h: object | None = None
+    try:
+        _status, fh = wapi._nt_open(
+            dir_h, leaf,
+            wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.GENERIC_READ | wapi.SYNCHRONIZE,
+            wapi.FILE_OPEN,
+            wapi.FILE_NON_DIRECTORY_FILE | wapi.FILE_SYNCHRONOUS_IO_NONALERT | wapi.FILE_OPEN_REPARSE_POINT,
+            share=wapi.FILE_SHARE_ALL,
+        )
+        if fh is None:
+            return False
+        file_h = fh
+        seen = real.describe(file_h)
+        if (
+            seen.is_reparse
+            or seen.is_dir
+            or (seen.owner or "").upper() not in allowed_owners
+            or real.links(file_h) != 1
+            or not real.local_volume(file_h)
+            or not wpaths.user_only_dacl(seen.dacl, sid)
+        ):
+            return False
+        fd = msvcrt.open_osfhandle(file_h, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        file_h = None
+        try:
+            st = os.fstat(fd)
+            raw = _read_bounded_fd(fd)
+        finally:
+            os.close(fd)
+        if (st.st_dev, st.st_ino) != expected_ident:
+            return False
+        if expected_payload is not None and not hmac.compare_digest(raw, expected_payload):
+            return False
+        os.unlink(os.path.join(directory, leaf))
+        return True
+    except (wpaths.Win32Refused, OSError):
+        return False
+    finally:
+        if file_h is not None:
+            real.release_handle(file_h)
         real.release_handle(dir_h)
 
 

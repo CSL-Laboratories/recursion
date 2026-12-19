@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -26,6 +27,7 @@ from recursion_core.daemon._crossos_proc import (
     _WAITID_UNAVAILABLE,
     _win32_apis,
     close_win32_job,
+    darwin_pgroup_has_no_live_members,
     darwin_pgroup_has_verified_descendant,
     linux_pgroup_has_verified_descendant,
     posix_leader_exited_nowait as _posix_leader_exited_nowait,
@@ -40,6 +42,7 @@ from recursion_core.daemon._crossos_proc import (
 )
 
 _MAX_TRACKED_RUNS = 4096
+_ASYNC_STOP_ESCALATE_S = 0.25
 
 
 @dataclass
@@ -58,6 +61,7 @@ class TrackedRun:
     adopted_posix: bool = False
     stop_verified_group: bool = False
     stop_requested: bool = False
+    stop_escalate_at: float | None = None
     terminate_fn: Callable[[], None] | None = None
     is_alive_fn: Callable[[], bool] | None = None
     on_exit: Callable[[], None] | None = None
@@ -82,12 +86,17 @@ def _posix_pgroup_alive(pgid: int) -> bool | None:
 
 
 def _posix_killpg(pgid: int, sig: int) -> bool:
-    """Deliver ``sig`` to ``pgid``; returns True if delivered or group gone, False on EPERM/OSError."""
+    """Deliver ``sig`` to ``pgid``; returns True if delivered, group gone, or Darwin zombie-only."""
     try:
         os.killpg(pgid, sig)
         return True
     except ProcessLookupError:
         return True
+    except PermissionError:
+        if sys.platform == "darwin":
+            uid = os.geteuid() if hasattr(os, "geteuid") else None
+            return darwin_pgroup_has_no_live_members(pgid, expected_uid=uid)
+        return False
     except OSError:
         return False
 
@@ -406,14 +415,16 @@ class CrossOSKillTree:
         return len(self.poll_all_natural_exits())
 
     def poll_pending_stop_entry(self, entry: TrackedRun) -> tuple[bool, int | None]:
-        """Non-blocking single-step confirmation for a pending stop (never collides with active confirm())."""
+        """Non-blocking single-step confirmation for a pending stop (escalating live leaders past deadline)."""
         with self._lock:
             if not entry.stop_requested or entry.confirm_in_flight > 0:
                 return False, None
             if entry.confirmed_empty:
                 return True, entry.exit_code
+            escalate_at = entry.stop_escalate_at
         if entry.crash_unverified_tree:
             return False, None
+        due_escalate = (not entry.escalated) and escalate_at is not None and time.monotonic() >= escalate_at
         if entry.is_alive_fn is not None:
             try:
                 alive = bool(entry.is_alive_fn())
@@ -424,6 +435,12 @@ class CrossOSKillTree:
                 return True, None
             return False, None
         if entry.job_handle is not None or entry.adopted_win32_handles:
+            if due_escalate:
+                try:
+                    _terminate_tree(entry, force=True)
+                    entry.escalated = True
+                except (LookupError, OSError):
+                    pass
             if _win32_or_cb_alive(entry) is False:
                 with entry.io_lock:
                     rc = entry.exit_code
@@ -438,7 +455,11 @@ class CrossOSKillTree:
                     return True, entry.exit_code
                 if entry.adopted_posix:
                     matches, gone = _adopted_posix_matches(entry)
-                    if not matches and gone:
+                    if matches:
+                        entry.stop_verified_group = True
+                        if due_escalate and not entry.escalated and _posix_killpg(entry.pgid, sigkill):
+                            entry.escalated = True
+                    elif gone:
                         group_alive = _posix_pgroup_alive(entry.pgid)
                         if group_alive is False:
                             finalize = True
@@ -456,16 +477,18 @@ class CrossOSKillTree:
                         finalize = True
                 elif entry.process is not None and entry.process.returncode is None:
                     exited = _posix_leader_exited_nowait(entry.process)
-                    if exited is True:
-                        if not entry.escalated and _posix_killpg(entry.pgid, sigkill):
+                    if exited == _WAITID_ECHILD:
+                        return False, None
+                    if not entry.escalated and (exited is True or due_escalate):
+                        if _posix_killpg(entry.pgid, sigkill):
                             entry.escalated = True
-                        if entry.escalated:
-                            rc = entry.process.poll()
-                            if rc is not None:
-                                entry.exit_code = int(rc)
-                                entry.leader_reaped = True
-                                if _posix_pgroup_alive(entry.pgid) is False:
-                                    finalize = True
+                    if entry.escalated:
+                        rc = entry.process.poll()
+                        if rc is not None:
+                            entry.exit_code = int(rc)
+                            entry.leader_reaped = True
+                            if _posix_pgroup_alive(entry.pgid) is False:
+                                finalize = True
                 rc_out = entry.exit_code
             if finalize:
                 self._finalize_empty(entry, skip_if_stop_requested=False)
@@ -562,6 +585,8 @@ class CrossOSKillTree:
             if entry.confirmed_empty:
                 return
             entry.stop_requested = True
+            if entry.stop_escalate_at is None:
+                entry.stop_escalate_at = time.monotonic() + _ASYNC_STOP_ESCALATE_S
         with entry.io_lock:
             entry.stop_requested = True
         _terminate_tree(entry, force=False)
@@ -659,6 +684,11 @@ class CrossOSKillTree:
                 time.sleep(step)
 
     def confirm(self, cgroup: str, timeout_s: float) -> str:
+        window = max(0.0, float(timeout_s))
+        now = time.monotonic()
+        deadline = now + window
+        escalate_at = now + (0.05 if window <= 0.0 else min(window * 0.4, 1.0))
+        async_deadline = now + _ASYNC_STOP_ESCALATE_S if window <= 0.0 else escalate_at
         with self._lock:
             entry = self._runs.get(cgroup)
             if entry is None:
@@ -666,11 +696,10 @@ class CrossOSKillTree:
             if entry.confirmed_empty:
                 return EMPTY
             entry.confirm_in_flight += 1
+            entry.stop_escalate_at = (
+                async_deadline if entry.stop_escalate_at is None else min(entry.stop_escalate_at, async_deadline)
+            )
         try:
-            window = max(0.0, float(timeout_s))
-            now = time.monotonic()
-            deadline = now + window
-            escalate_at = now + (0.05 if window <= 0.0 else min(window * 0.4, 1.0))
             if entry.pgid is not None and entry.is_alive_fn is None:
                 return self._confirm_posix(entry, deadline, escalate_at)
             while True:

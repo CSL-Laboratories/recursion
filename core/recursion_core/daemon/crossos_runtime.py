@@ -55,7 +55,9 @@ from recursion_core.daemon._crossos_registry import (
 )
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
-from recursion_core.daemon._local_endpoint import posix_open_verified_dir, posix_write_endpoint
+from recursion_core.daemon._local_endpoint import (
+    posix_open_verified_dir, posix_write_endpoint, win32_unlink_owned_file, win32_write_endpoint,
+)
 from recursion_core.daemon._local_transport import (
     CheckedLocalControlAPI, LocalControlClient, LocalControlServer, TRANSPORT_LOOPBACK_AUTH,
     TRANSPORT_UNIX, check_local_endpoint, local_endpoint_path, select_transport_kind,
@@ -290,24 +292,39 @@ class _CrossOSStarter:
 
 
 class _LocalDeviceDoor:
-    """Per-runtime CSPRNG token door (publishes 0600 ``gui-device-token`` on POSIX AF_UNIX)."""
+    """Per-runtime CSPRNG token door (publishes owner-only ``gui-device-token`` on POSIX and Windows)."""
 
     def __init__(self, runtime_dir: Path | None = None) -> None:
         self._runtime_dir = runtime_dir
         self._token = secrets.token_urlsafe(32)
         self._token_bytes = self._token.encode("ascii")
         self._published: tuple[int, int] | None = None
+        self._published_win32 = False
 
     @property
     def token(self) -> str:
         return self._token
 
+    @property
+    def token_path(self) -> str | None:
+        if self._published is None or self._runtime_dir is None:
+            return None
+        return str(self._runtime_dir / DEVICE_TOKEN_FILE)
+
     def publish(self) -> None:
-        if self._runtime_dir is None or not hasattr(os, "geteuid"):
+        if self._runtime_dir is None:
             return
-        self._published = posix_write_endpoint(
-            os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
-        )
+        if hasattr(os, "geteuid"):
+            self._published = posix_write_endpoint(
+                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
+            )
+            self._published_win32 = False
+            return
+        if is_native_win32():
+            self._published = win32_write_endpoint(
+                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, self._token_bytes + b"\n",
+            )
+            self._published_win32 = True
 
     def __call__(self, env: Mapping[str, Any]) -> bool:
         offered: list[str] = []
@@ -324,7 +341,13 @@ class _LocalDeviceDoor:
 
     def close(self) -> None:
         published, self._published = self._published, None
+        was_win32, self._published_win32 = self._published_win32, False
         if published is None or self._runtime_dir is None:
+            return
+        if was_win32:
+            win32_unlink_owned_file(
+                os.fspath(self._runtime_dir), DEVICE_TOKEN_FILE, published, expected_payload=self._token_bytes + b"\n",
+            )
             return
         try:
             dir_fd = posix_open_verified_dir(os.fspath(self._runtime_dir), create=False)
@@ -435,23 +458,12 @@ class CrossOSDaemonRuntime:
     """Live local Recursion daemon runtime composed natively for Windows, macOS, and Linux."""
 
     def __init__(
-        self,
-        *,
-        state_dir: Path,
-        runtime_dir: Path,
-        hooks: control_hooks.Hooks,
-        context: control_hooks.ServiceContext,
-        control: DaemonControl,
-        daemon: _CrossOSDaemonStub,
-        server: LocalControlServer,
-        hostos_svc: Any,
-        store: events_db.EventStore | None,
-        gui: LoopbackGUI | None = None,
-        door: _LocalDeviceDoor | None = None,
-        kill_tree: CrossOSKillTree | None = None,
-        run_registry: DurableLocalRunRegistry | None = None,
-        reconciler: CrossOSExitReconciler | None = None,
-        host_persistence_handler: Callable[..., Any] | None = None,
+        self, *, state_dir: Path, runtime_dir: Path, hooks: control_hooks.Hooks,
+        context: control_hooks.ServiceContext, control: DaemonControl, daemon: _CrossOSDaemonStub,
+        server: LocalControlServer, hostos_svc: Any, store: events_db.EventStore | None,
+        gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
+        kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
+        reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
     ) -> None:
         self.state_dir, self.runtime_dir = state_dir, runtime_dir
         self.hooks, self.context, self.control = hooks, context, control
@@ -463,20 +475,15 @@ class CrossOSDaemonRuntime:
         self._closed = False
 
     @property
-    def endpoint_path(self) -> str:
-        return self.server.endpoint_path
-
+    def endpoint_path(self) -> str: return self.server.endpoint_path
     @property
-    def transport_kind(self) -> str:
-        return self.server.transport_kind
-
+    def transport_kind(self) -> str: return self.server.transport_kind
     @property
-    def gui_address(self) -> tuple[str, int] | None:
-        return None if self.gui is None else self.gui.address
-
+    def gui_address(self) -> tuple[str, int] | None: return None if self.gui is None else self.gui.address
     @property
-    def gui_token(self) -> str | None:
-        return None if self.gui is None or self._door is None else self._door.token
+    def gui_token(self) -> str | None: return None if self.gui is None or self._door is None else self._door.token
+    @property
+    def gui_token_path(self) -> str | None: return None if self.gui is None or self._door is None else self._door.token_path
 
     @property
     def closed(self) -> bool:
@@ -645,7 +652,7 @@ def compose_local_runtime(
         control.register_control_method("host.persistence", hp_handler, mutating=False)
         door = _LocalDeviceDoor(runtime_path)
         server.start()
-        if selected_kind == TRANSPORT_UNIX:
+        if selected_kind == TRANSPORT_UNIX or with_gui:
             door.publish()
         if with_gui:
             gui_client = ControlClient(control.gui_transport)

@@ -346,9 +346,10 @@ def in_process_confirm(daemon, cgroup, timeout_s):
 class InProcessHandle:
     """Cancellable run handle for an in-process ``recursion_loop`` execution with truthful Stop."""
 
-    def __init__(self, run_id, engine, *, on_fence=None, output_writer=None):
+    def __init__(self, run_id, engine, *, on_fence=None, output_writer=None, working_directory=None):
         self.run_id = run_id
         self.engine = engine
+        self.working_directory = working_directory
         self._cancel = threading.Event()
         self._finished = threading.Event()
         self._lock = threading.Lock()
@@ -570,7 +571,8 @@ class InProcessLoopLauncher:
             inproc_cgroup = f'{IN_PROCESS_CGROUP_PREFIX}{unit}'
         else:
             effective_id = run_id if isinstance(run_id, str) and run_id else f'inproc-{uuid.uuid4().hex[:12]}'
-        handle = InProcessHandle(effective_id, self.engine, on_fence=on_fence)
+        work_dir = getattr(ctx, 'working_directory', None) if ctx is not None else None
+        handle = InProcessHandle(effective_id, self.engine, on_fence=on_fence, working_directory=work_dir)
         with self._lock:
             if effective_id in self._active:
                 raise _route_contract.RouteError(_route_contract.LAUNCH_REFUSED, 'run_already_launched')

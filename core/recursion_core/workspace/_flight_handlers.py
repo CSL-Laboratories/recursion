@@ -14,6 +14,7 @@ from typing import Any
 from recursion_core.events import turnlog
 from recursion_core.vfs import capture as vfs_capture
 from recursion_core.vfs.overlay import Mount, VfsError
+from recursion_core.workspace import _flight_workspace_capture as ws_capture
 from recursion_core.workspace import flight_recorder, replay
 from recursion_core.workspace._flight_schema import (
     DEFAULT_LIST_LIMIT,
@@ -73,6 +74,7 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         backend = "sqlite_turnlog" if ctrl._disk_tbw1_eligible_locked() else "memory_only"
         tbw1_rotations = ctrl._tbw1_rotations
         cache_ram_bytes = ctrl._cache_ram_bytes
+        live_snapshot_ram_bytes = getattr(ctrl, "_live_snapshot_ram_bytes", 0)
     return {
         "code": "ok",
         "enabled": bool(ctrl._service.ready),
@@ -83,6 +85,7 @@ def handle_status(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         "used_bytes": used_bytes,
         "cache_ram_bytes": cache_ram_bytes,
         "max_cache_ram_bytes": ctrl._max_cache_ram_bytes,
+        "live_snapshot_ram_bytes": live_snapshot_ram_bytes,
         "bundle_count": bundle_count,
         "active_sessions": active_sessions,
         "evicted_count": evicted,
@@ -207,7 +210,10 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
             bundle_id = run_id
     assert bundle_id is not None and run_id is not None
 
-    if clean.get("workspace_dir") is not None and clean.get("base_files") is not None:
+    if clean.get("workspace_dir") is not None and clean.get("cwd") is not None:
+        return {"code": "request_invalid", "detail": "workspace_dir_and_cwd_mutually_exclusive"}
+    raw_ws = clean.get("workspace_dir") if clean.get("workspace_dir") is not None else clean.get("cwd")
+    if raw_ws is not None and clean.get("base_files") is not None:
         return {"code": "request_invalid", "detail": "workspace_dir_and_base_files_mutually_exclusive"}
 
     for flag_name in ("failed", "recovered", "hard_task"):
@@ -248,9 +254,10 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
     if act_err is not None or actions is None:
         return act_err or {"code": "request_invalid", "detail": "steps"}
 
-    if clean.get("workspace_dir") is not None:
+    ws_summary: dict[str, Any] | None = None
+    if raw_ws is not None:
         ws_dir, ws_err = validate_contained_workspace_dir(
-            clean["workspace_dir"],
+            raw_ws,
             ctrl.allowed_workspace_roots(),
             state_dir=getattr(ctrl._service, "_state_dir", None),
             flight_dir=ctrl.flight_dir,
@@ -258,14 +265,17 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         if ws_err is not None or ws_dir is None:
             return ws_err or {"code": "scope_refused", "detail": "workspace_path_outside_root"}
         try:
-            base = vfs_capture.capture_tree(
+            ws_snap = ws_capture.capture_workspace_snapshot(
                 os.fspath(ws_dir),
-                max_files=MAX_WORKSPACE_CAPTURE_FILES,
-                max_file_bytes=MAX_BASE_FILE_BYTES,
+                vfs_prefix="/",
+                max_files=min(MAX_WORKSPACE_CAPTURE_FILES, ws_capture.DEFAULT_MAX_FILES),
+                max_file_bytes=min(MAX_BASE_FILE_BYTES, ws_capture.DEFAULT_MAX_FILE_BYTES),
                 max_total_bytes=min(MAX_BASE_TOTAL_BYTES, ctrl._budget_bytes),
             )
-        except vfs_capture.CaptureRefused as exc:
+            base = vfs_capture.snapshot_from_files(ws_snap.to_base_file_map(), root=os.fspath(ws_dir))
+        except (ws_capture.WorkspaceCaptureRefused, vfs_capture.CaptureRefused) as exc:
             return {"code": "scope_refused", "detail": f"workspace_capture:{exc.code}"}
+        ws_summary = ws_snap.summary_dict()
         mount = Mount(base)
     elif clean.get("base_files") is not None:
         files_map, files_err = _parse_base_files(clean["base_files"], ctrl._budget_bytes)
@@ -342,7 +352,7 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         err_code = "unavailable" if reason == "bundle_target_refused" else "budget_exceeded"
         return {"code": err_code, "detail": reason, "bundle_id": bundle_id}
     b = bundle.boundary
-    return {
+    resp: dict[str, Any] = {
         "code": "ok",
         "bundle_id": bundle_id,
         "run_id": bundle.run_id,
@@ -358,6 +368,9 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
         "size_bytes": meta["size_bytes"],
         "zdr_local_only": True,
     }
+    if ws_summary is not None:
+        resp["workspace_capture"] = ws_summary
+    return resp
 
 
 def _isolated_replay_bundle(bundle: FlightBundle) -> FlightBundle:

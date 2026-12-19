@@ -229,8 +229,8 @@ HOST_EXTENSION_TOOLS: tuple[dict[str, Any], ...] = (
         "method": "ext.host.persistence",
         "title": "Describe or plan cross-OS host persistence",
         "description": (
-            "Read-only host persistence capability descriptor ('describe') and pure in-memory "
-            "non-executing systemd/launchd/win32 service plan renderer ('plan_service')."
+            "Read-only host persistence capability descriptor ('describe'), live lock status ('status'), "
+            "and pure in-memory non-executing systemd/launchd/win32 service plan renderer ('plan_service')."
         ),
         "inputSchema": _HOST_PERSISTENCE_SCHEMA,
         "annotations": mcp_tools.READ,

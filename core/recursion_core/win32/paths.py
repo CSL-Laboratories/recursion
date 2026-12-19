@@ -243,20 +243,25 @@ def backend(api: object | None = None) -> object:
     return _api.Api()
 
 
-def check_owned(real: object, handle: object, sid: str, sddl: str) -> None:
+def check_owned(real: object, handle: object, sid: str, sddl: str, *, seen: Probe | None = None) -> None:
     """Hold an opened object to the user: not a reparse point, owned by ``sid``, and a user-only DACL.
 
     A DACL that is not user-only is replaced through ``handle`` (the DACL only,
     never the owner) and read back. ``owner_mismatch`` writes nothing.
     """
 
-    seen = real.describe(handle)
+    _check_owned_checked(real, handle, sid, sddl, seen=seen)
+
+
+def _check_owned_checked(real: object, handle: object, sid: str, sddl: str, *, seen: Probe | None = None) -> bool:
+    if seen is None:
+        seen = real.describe(handle)
     if seen.is_reparse:
         raise Win32Refused("reparse_point")
     if _sid_key(seen.owner) != _sid_key(sid):
         raise Win32Refused("owner_mismatch")
     if user_only_dacl(seen.dacl, sid):
-        return
+        return False
     real.apply_handle(handle, sddl)
     seen = real.describe(handle)
     if seen.is_reparse:
@@ -265,28 +270,20 @@ def check_owned(real: object, handle: object, sid: str, sddl: str) -> None:
         raise Win32Refused("owner_mismatch")
     if not user_only_dacl(seen.dacl, sid):
         raise Win32Refused("dacl_refused")
+    return True
 
 
 def _folder(real: object, handle: object) -> None:
-    seen = real.describe(handle)
+    probe = getattr(real, "probe_attributes", None)
+    seen = probe(handle) if callable(probe) else real.describe(handle)
     if seen.is_reparse:
         raise Win32Refused("reparse_point")
     if not seen.is_dir:
         raise Win32Refused("path_refused")
 
 
-def open_state_dir(api: object | None = None) -> tuple[str, object]:
-    """``(path, handle)`` of the user-only state directory, creating it when it is missing.
-
-    The caller owns the handle and gives it back with ``release_handle``. Refuses
-    ``localappdata_missing`` when a folder above the state directory is absent,
-    ``reparse_point`` when any component is a reparse point, ``path_refused``
-    when one is not a folder, ``owner_mismatch`` when the state directory's
-    owner SID is not the current user (and does not rewrite it), and
-    ``dacl_refused`` when a directory we own still does not read back as a
-    protected user-only DACL after the write. Every handle opened here and not
-    returned is released, on a refusal too.
-    """
+def open_state_dir_checked(api: object | None = None) -> tuple[str, object, str, bool]:
+    """``(path, handle, owner_sid, repaired)`` of the user-only state directory, creating it when missing."""
 
     real = backend(api)
     sid = real.current_user_sid()
@@ -318,13 +315,34 @@ def open_state_dir(api: object | None = None) -> tuple[str, object]:
                     raise Win32Refused("path_refused")
         finally:
             real.release_handle(parent)
-        _folder(real, handle)
-        check_owned(real, handle, sid, sddl)
+        seen = real.describe(handle)
+        if seen.is_reparse:
+            raise Win32Refused("reparse_point")
+        if not seen.is_dir:
+            raise Win32Refused("path_refused")
+        repaired = _check_owned_checked(real, handle, sid, sddl, seen=seen)
         held, handle = handle, None
-        return state, held
+        return state, held, sid, repaired
     finally:
         if handle is not None:
             real.release_handle(handle)
+
+
+def open_state_dir(api: object | None = None) -> tuple[str, object]:
+    """``(path, handle)`` of the user-only state directory, creating it when it is missing.
+
+    The caller owns the handle and gives it back with ``release_handle``. Refuses
+    ``localappdata_missing`` when a folder above the state directory is absent,
+    ``reparse_point`` when any component is a reparse point, ``path_refused``
+    when one is not a folder, ``owner_mismatch`` when the state directory's
+    owner SID is not the current user (and does not rewrite it), and
+    ``dacl_refused`` when a directory we own still does not read back as a
+    protected user-only DACL after the write. Every handle opened here and not
+    returned is released, on a refusal too.
+    """
+
+    state, held, _sid, _repaired = open_state_dir_checked(api)
+    return state, held
 
 
 def ensure_state_dir(api: object | None = None) -> str:

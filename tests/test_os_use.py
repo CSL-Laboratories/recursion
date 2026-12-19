@@ -473,6 +473,57 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p95_ms, limit_ms, f"resume_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
+    def test_composed_daemon_lifecycle_acquires_and_releases_persistence_lock_automatically(self) -> None:
+        if not (NATIVE_WIN32 or POSIX_HOST):
+            self.skipTest("requires native Win32 or POSIX OS lock backend")
+        tmp = tempfile.mkdtemp(prefix="gv8c-osuse-autolock-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        if os.name != "nt":
+            os.chmod(tmp, 0o700)
+        state_dir = Path(tmp)
+        db_path = state_dir / "control_runs.sqlite3"
+
+        store1, composed1, control1, ctx1 = _boot_durable_daemon(state_dir, db_path)
+        closed1 = False
+        try:
+            snap = control1.host_persistence_status()
+            self.assertTrue(snap["lock_held"], snap)
+            self.assertTrue(snap["state_root_verified"], snap)
+            self.assertEqual("service", snap["lock_owner"], snap)
+
+            mcp_stat = control1.call("ext.host.persistence", {"action": "status"})
+            self.assertEqual("ok", mcp_stat["code"], mcp_stat)
+            self.assertTrue(mcp_stat["host"]["lock_held"], mcp_stat)
+            self.assertTrue(mcp_stat["host"]["state_root_verified"], mcp_stat)
+            for redacted in ("state_root_owner", "state_dir", "lock_path"):
+                self.assertNotIn(redacted, mcp_stat["host"])
+
+            with self.assertRaises(PersistenceRefused) as dup_boot:
+                _boot_durable_daemon(state_dir, db_path)
+            self.assertEqual(("scope_refused", "already_running"), (dup_boot.exception.code, dup_boot.exception.reason))
+
+            with self.assertRaises(PersistenceRefused) as direct_dup:
+                persistence_for(sys.platform).acquire_instance_lock(str(state_dir))
+            self.assertEqual(
+                ("scope_refused", "already_running"),
+                (direct_dup.exception.code, direct_dup.exception.reason),
+            )
+
+            _stop_durable_daemon(store1, composed1, ctx1)
+            closed1 = True
+            self.assertFalse(control1.host_persistence_status()["lock_held"])
+        finally:
+            if not closed1:
+                _stop_durable_daemon(store1, composed1, ctx1)
+
+        store2, composed2, control2, ctx2 = _boot_durable_daemon(state_dir, db_path)
+        try:
+            snap2 = control2.host_persistence_status()
+            self.assertTrue(snap2["lock_held"])
+            self.assertTrue(snap2["state_root_verified"])
+        finally:
+            _stop_durable_daemon(store2, composed2, ctx2)
+
 
 if __name__ == "__main__":
     unittest.main()

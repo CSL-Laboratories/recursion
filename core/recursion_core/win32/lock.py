@@ -30,7 +30,7 @@ from recursion_core.win32.paths import (
     _sid_key,
     backend,
     check_owned,
-    open_state_dir,
+    open_state_dir_checked,
     protected_sddl,
 )
 
@@ -43,12 +43,24 @@ class UserLock:
         self._real: object | None = None   # the backend that took the lock; release gives it back there
         self._handle: object | None = None
         self.path: str | None = None
+        self.state_path: str | None = None
+        self.owner: str | None = None
+        self.state_repaired: bool = False
 
     def acquire(self) -> UserLock:
         if self._handle is not None:
             raise Win32Refused("already_running")
         real = backend(self._api)
-        state, folder = open_state_dir(real)
+        state, folder, _dir_sid, state_repaired = open_state_dir_checked(real)
+        return self.acquire_in_state_dir(real, state, folder, state_repaired=state_repaired)
+
+    def acquire_in_state_dir(
+        self, real: object, state: str, folder: object, *, state_repaired: bool = False,
+    ) -> UserLock:
+        """Take the lock inside an already-verified ``folder`` handle (always releases ``folder``)."""
+        if self._handle is not None:
+            real.release_handle(folder)
+            raise Win32Refused("already_running")
         opened: object | None = None
         held: object | None = None
         try:
@@ -69,7 +81,7 @@ class UserLock:
                 raise Win32Refused("lock_hard_linked")
             if not real.local_volume(opened):
                 raise Win32Refused("volume_not_local")
-            check_owned(real, opened, sid, sddl)  # before the lock: taking it needs read, which a narrowed DACL denies
+            check_owned(real, opened, sid, sddl, seen=seen)  # before the lock: taking it needs read, which a narrowed DACL denies
             try:
                 held = real.lock(opened)
             except SharingViolation:
@@ -78,6 +90,9 @@ class UserLock:
             temporary, opened = opened, None
             real.release_handle(temporary)
             self.path = path
+            self.state_path = state
+            self.owner = sid
+            self.state_repaired = state_repaired
             self._handle, self._real, held = held, real, None
             return self
         finally:
@@ -85,6 +100,25 @@ class UserLock:
                 real.release_handle(held)
             if opened is not None:
                 real.release_handle(opened)
+
+    def verify_held(self) -> None:
+        """Re-verify owner, link count, local volume, and protected DACL on the live held handle."""
+        handle, real, sid = self._handle, self._real, self.owner
+        if handle is None or real is None or not sid:
+            raise Win32Refused("already_running")
+        sddl = protected_sddl(sid)
+        seen = real.describe(handle)
+        if seen.is_reparse:
+            raise Win32Refused("reparse_point")
+        if seen.is_dir:
+            raise Win32Refused("path_refused")
+        if _sid_key(seen.owner) != _sid_key(sid):
+            raise Win32Refused("owner_mismatch")
+        if real.links(handle) != 1:
+            raise Win32Refused("lock_hard_linked")
+        if not real.local_volume(handle):
+            raise Win32Refused("volume_not_local")
+        check_owned(real, handle, sid, sddl, seen=seen)
 
     def release(self) -> None:
         handle, real = self._handle, self._real

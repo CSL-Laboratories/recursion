@@ -24,7 +24,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, BinaryIO
 
-from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge, dispatch_host_persistence
+from recursion_core.control.mcp._ext_computer_use import (
+    ComputerUseBridge, dispatch_host_persistence, mcp_host_status_snapshot,
+)
 from recursion_core.control.mcp._ext_host_config import (
     CONFIG_TOP_KEYS, MAX_CONFIG_BYTES, MCP_EXTENSIONS_FILE, MCP_EXTENSIONS_SCHEMA,
     ComputerUseConfig, computer_use_env_opt_in, load_extensions_doc, read_trusted_config_bytes,
@@ -33,7 +35,6 @@ from recursion_core.control.mcp._ext_plugins import (
     PluginToolRegistry, RegisteredPluginTool, parse_capabilities,
 )
 from recursion_core.control.mcp._ext_recovery import ext_errors
-from recursion_core.hostos.persistence import describe_host
 from recursion_core.control.mcp.client import (
     CALL_DEADLINE_S, McpClient, McpClientError, McpServerError, McpSessionEnded,
 )
@@ -606,6 +607,11 @@ class ExtensionRuntime:
         self.mcp_client = ExternalMcpBridge() if mcp_bridge is None else mcp_bridge
         self.computer_use = ComputerUseBridge() if computer_use is None else computer_use
         self._advertise_host_tools = (computer_use is not None) if advertise_host_tools is None else bool(advertise_host_tools)
+        self._host_persistence_status: Callable[[], dict[str, Any]] | None = None
+
+    def bind_host_persistence(self, status_provider: Callable[[], dict[str, Any]] | None) -> None:
+        self._host_persistence_status = status_provider if callable(status_provider) else None
+        self.computer_use.bind_host_persistence(self._host_persistence_status)
 
     @property
     def host_tools_enabled(self) -> bool: return self._advertise_host_tools or self.computer_use.is_configured
@@ -638,6 +644,10 @@ class ExtensionRuntime:
             return
         self.plugins.bind_plugin_host(getattr(control, "plugins", None))
         self.computer_use.bind_control(control)
+        if self._host_persistence_status is None:
+            ctrl_hp = getattr(control, "host_persistence_status", None)
+            if callable(ctrl_hp):
+                self.bind_host_persistence(ctrl_hp)
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload: Mapping[str, Any] = {} if params is None else params
@@ -650,12 +660,13 @@ class ExtensionRuntime:
         if method == "ext.computer_use":
             return self.computer_use.call(payload)
         if method == "ext.host.persistence":
-            return dispatch_host_persistence(payload)
+            return dispatch_host_persistence(payload, status_provider=self._host_persistence_status)
         if method == "ext.tools.list":
             host_tools = ["recursion_ext_computer_use", "recursion_ext_host_persistence"] if self.host_tools_enabled else []
+            hp = mcp_host_status_snapshot(None, self._host_persistence_status)
             return {
                 "code": "ok", "plugin_tools": self.plugins.export_descriptor_dicts(),
-                "external_servers": self.mcp_client.list_servers(), "host_persistence": describe_host(),
+                "external_servers": self.mcp_client.list_servers(), "host_persistence": hp,
                 "computer_use": self.computer_use.status(), "host_tools": host_tools,
             }
         return {"code": "method_unknown", "method": str(method)}

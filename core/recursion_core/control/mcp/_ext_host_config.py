@@ -15,7 +15,7 @@ import os
 import re
 import stat
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from recursion_core.hostos.computer_use import MAX_SCREEN_DIM
@@ -112,6 +112,7 @@ class ComputerUseConfig:
     width: int = 1920
     height: int = 1080
     connection: str = COMPUTER_USE_CONNECTION
+    explicit_bounds: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         _check_bool(self.enabled, "enabled")
@@ -122,6 +123,9 @@ class ComputerUseConfig:
         _check_int(self.width, "width", 1, MAX_SCREEN_DIM)
         _check_int(self.height, "height", 1, MAX_SCREEN_DIM)
         validate_connection_id(self.connection)
+        _check_bool(self.explicit_bounds, "explicit_bounds")
+        if not self.explicit_bounds and (self.width, self.height) != (1920, 1080):
+            object.__setattr__(self, "explicit_bounds", True)
 
 
 def parse_computer_use_config(raw: Any) -> ComputerUseConfig:
@@ -150,6 +154,7 @@ def parse_computer_use_config(raw: Any) -> ComputerUseConfig:
         connection=(
             validate_connection_id(raw["connection"]) if "connection" in raw else COMPUTER_USE_CONNECTION
         ),
+        explicit_bounds=("width" in raw or "height" in raw),
     )
 
 

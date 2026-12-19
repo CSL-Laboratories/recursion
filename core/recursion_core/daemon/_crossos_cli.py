@@ -254,6 +254,8 @@ def run_local_serve_cli(
     runtime_dir = os.path.abspath(args.runtime_dir or def_rt)
 
     try:
+        if sys.platform.startswith("linux") and select_transport_kind(args.transport) == TRANSPORT_LOOPBACK_AUTH:
+            raise TransportRefused("linux_requires_unix_peercred_transport")
         _ensure_parent_exists(state_dir)
         _ensure_parent_exists(runtime_dir)
         with compose_local_runtime(
@@ -314,7 +316,12 @@ def run_local_serve_cli(
             return EXIT_OK
     except (PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
         code = _refusal_code_for(exc)
-        detail = getattr(exc, "reason", None) or getattr(exc, "detail", None) or type(exc).__name__
+        detail = getattr(exc, "reason", None) or getattr(exc, "detail", None)
+        if not detail and isinstance(exc, TransportRefused):
+            msg = str(exc).strip()
+            if msg and "/" not in msg and "\\" not in msg and ":" not in msg:
+                detail = msg
+        detail = detail or type(exc).__name__
         out.write(json.dumps({"code": code, "detail": str(detail)}, sort_keys=True) + "\n")
         out.flush()
         return EXIT_REFUSED

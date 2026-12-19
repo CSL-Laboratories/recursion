@@ -98,27 +98,24 @@ def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> 
 
 
 def _linux_proc_mount_hides_pids() -> bool | None:
-    """Return False ONLY when ``/proc/self/mountinfo`` proves ``/proc`` has no ``hidepid`` or ``subset=pid``."""
+    """Return False ONLY when ``/proc/self/mounts`` proves ``/proc`` has no ``hidepid`` or ``subset=pid``."""
     try:
-        with open("/proc/self/mountinfo", "rb") as fh:
+        with open("/proc/self/mounts", "rb") as fh:
             raw = fh.read()
     except OSError:
         return None
     found_proc = False
-    for line in raw.splitlines():
-        pre, sep, post = line.partition(b" - ")
-        if not sep:
+    for line in raw.split(b"\n"):
+        if not line:
             continue
-        pre_fields = pre.split()
-        post_fields = post.split()
-        if len(pre_fields) < 6 or len(post_fields) < 3:
+        fields = line.split(b" ")
+        if len(fields) < 4 or fields[1] != b"/proc":
             continue
-        if pre_fields[4] != b"/proc" or post_fields[0] != b"proc":
-            continue
+        if fields[2] != b"proc":
+            return None
         found_proc = True
-        opts = pre_fields[5].split(b",") + post_fields[2].split(b",")
-        for opt in opts:
-            if opt == b"subset=pid":
+        for opt in fields[3].split(b","):
+            if opt == b"subset=pid" or opt == b"hidepid":
                 return True
             if opt.startswith(b"hidepid=") and opt[8:] not in (b"0", b"off"):
                 return True
@@ -129,7 +126,7 @@ def linux_pgroup_has_live_members(pgid: int) -> bool | None:
     """Inspect ``/proc`` on Linux to distinguish zombie-only process groups from live trees.
 
     Returns ``True`` if any non-zombie member exists in ``pgid``, ``False`` ONLY when
-    ``/proc/self/mountinfo`` proves ``/proc`` does not hide PIDs, ``/proc/self/stat`` is valid,
+    ``/proc/self/mounts`` proves ``/proc`` does not hide PIDs, ``/proc/self/stat`` is valid,
     every scanned ``/proc/<pid>/stat`` was readable and parsed cleanly (except processes that
     vanished with ENOENT/ESRCH), at least one zombie/dead member was positively observed in
     ``pgid``, and zero live members remain; otherwise returns ``None`` (fail closed).

@@ -278,14 +278,16 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
                 self.assertTrue(state["reaped"])
 
     def test_posix_pgroup_alive_distinguishes_zombie_only_from_live_and_unreadable_proc(self) -> None:
-        mountinfo_ok = b"25 1 0:23 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
-        mountinfo_hide = b"25 1 0:23 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw,hidepid=2\n"
+        mounts_ok = b"proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+        mounts_hide = b"proc /proc proc rw,nosuid,nodev,noexec,relatime,hidepid=2 0 0\n"
+        mounts_subset = b"proc /proc proc rw,relatime,subset=pid 0 0\n"
+        mounts_non_proc = b"tmpfs /proc tmpfs rw 0 0\n"
         self_stat = b"100 (python) S 1 100 100 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 50 0 0\n"
         # Include spaces + nested parens in comm to verify rfind(b")") parsing!
         z_stat = b"400 (a (b) c) Z 1 400 400 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 60 0 0\n"
         live_stat = b"401 (worker) S 1 400 400 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 61 0 0\n"
 
-        def _make_proc(files: dict[str, bytes | Exception], *, mountinfo: bytes = mountinfo_ok):
+        def _make_proc(files: dict[str, bytes | Exception], *, mounts: bytes = mounts_ok):
             class _Entry:
                 def __init__(self, name: str) -> None:
                     self.name = name
@@ -299,8 +301,8 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
 
             def _fake_open(path: str, mode: str = "r", *args, **kwargs):
                 import io
-                if path == "/proc/self/mountinfo":
-                    return io.BytesIO(mountinfo)
+                if path == "/proc/self/mounts":
+                    return io.BytesIO(mounts)
                 key = path.removeprefix("/proc/").removesuffix("/stat")
                 if key not in files:
                     raise FileNotFoundError(path)
@@ -333,11 +335,12 @@ class TestDarwinXNUProcessInspection(unittest.TestCase):
                 self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
                 self.assertIs(kt_mod._posix_pgroup_alive(400), True)
 
-            # 4. Linux /proc mounted with hidepid=2 -> None -> fail closed True even if zombie visible!
-            sc4, fo4 = _make_proc({"self": self_stat, "400": z_stat}, mountinfo=mountinfo_hide)
-            with mock.patch.object(linux_mod.os, "scandir", return_value=sc4()), mock.patch("builtins.open", side_effect=fo4):
-                self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
-                self.assertIs(kt_mod._posix_pgroup_alive(400), True)
+            # 4. Linux /proc mounted with hidepid=2, subset=pid, or non-proc fstype -> None -> fail closed True!
+            for hidden in (mounts_hide, mounts_subset, mounts_non_proc):
+                sc4, fo4 = _make_proc({"self": self_stat, "400": z_stat}, mounts=hidden)
+                with mock.patch.object(linux_mod.os, "scandir", return_value=sc4()), mock.patch("builtins.open", side_effect=fo4):
+                    self.assertIsNone(linux_mod.linux_pgroup_has_live_members(400))
+                    self.assertIs(kt_mod._posix_pgroup_alive(400), True)
 
             # 5. PermissionError or unparseable /proc/<pid>/stat -> None -> fail closed True!
             sc5, fo5 = _make_proc({"self": self_stat, "400": z_stat, "402": PermissionError("eacces")})
@@ -614,30 +617,62 @@ class TestAsyncPendingStopConfirmation(unittest.TestCase):
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
     def test_loopback_auth_gui_publishes_owner_only_token_authenticates_and_unlinks(self) -> None:
         token_path: str | None = None
-        with compose_local_runtime(
-            self.state_dir, self.runtime_dir, transport="loopback_auth", with_gui=True, gui_port=0,
-        ) as rt:
-            self.assertIsNotNone(rt.gui_address)
-            token_path = rt.gui_token_path
-            self.assertIsNotNone(token_path)
-            assert token_path is not None and rt.gui_address is not None
-            self.assertTrue(os.path.isfile(token_path))
-            token = Path(token_path).read_text(encoding="ascii").strip()
-            self.assertEqual(token, rt.gui_token)
-            if not _NATIVE_WIN32:
-                self.assertEqual(os.lstat(token_path).st_mode & 0o077, 0)
-            url = f"http://{rt.gui_address[0]}:{rt.gui_address[1]}/"
-            # Unauthenticated request MUST be refused (401/403).
-            with self.assertRaises(urllib.error.HTTPError) as ctx:
-                urllib.request.urlopen(url, timeout=3.0)
-            self.assertIn(ctx.exception.code, (401, 403))
-            ctx.exception.close()
-            # Request authenticated with token read from owner-only file MUST succeed (200)!
-            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
-                self.assertEqual(resp.status, 200)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        plat_ctx = mock.patch.object(sys, "platform", "darwin") if sys.platform.startswith("linux") else contextlib.nullcontext()
+        with plat_ctx:
+            with compose_local_runtime(
+                self.state_dir, self.runtime_dir, transport="loopback_auth", with_gui=True, gui_port=0,
+            ) as rt:
+                self.assertIsNotNone(rt.gui_address)
+                token_path = rt.gui_token_path
+                self.assertIsNotNone(token_path)
+                assert token_path is not None and rt.gui_address is not None
+                self.assertTrue(os.path.isfile(token_path))
+                token = Path(token_path).read_text(encoding="ascii").strip()
+                self.assertEqual(token, rt.gui_token)
+                if not _NATIVE_WIN32:
+                    self.assertEqual(os.lstat(token_path).st_mode & 0o077, 0)
+                url = f"http://{rt.gui_address[0]}:{rt.gui_address[1]}/"
+                # Unauthenticated request MUST be refused (401/403).
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    opener.open(url, timeout=3.0)
+                self.assertIn(ctx.exception.code, (401, 403))
+                ctx.exception.close()
+                # Request authenticated with token read from owner-only file MUST succeed (200)!
+                req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+                with opener.open(req, timeout=3.0) as resp:
+                    self.assertEqual(resp.status, 200)
         assert token_path is not None
         self.assertFalse(os.path.exists(token_path), "gui-device-token must be unlinked on close")
+
+    def test_linux_refuses_loopback_auth_runtime_at_startup(self) -> None:
+        import io
+        from recursion_core.control_transport.errors import TransportRefused
+        from recursion_core.daemon import crossos_runtime as rt_mod
+
+        with mock.patch.object(sys, "platform", "linux"):
+            with self.assertRaises(TransportRefused) as ctx:
+                compose_local_runtime(self.state_dir, self.runtime_dir, transport="loopback_auth")
+            self.assertIn("linux_requires_unix_peercred_transport", str(ctx.exception))
+            self.assertFalse(os.path.exists(self.runtime_dir))
+
+            buf = io.StringIO()
+            rc = rt_mod.run_local_serve_cli(
+                ["--state-dir", self.state_dir, "--runtime-dir", self.runtime_dir, "--transport", "loopback_auth", "--once"],
+                stdout=buf,
+            )
+            self.assertEqual(rc, 1)
+            doc = json.loads(buf.getvalue().strip())
+            self.assertEqual(doc["code"], "control_api_unavailable")
+            self.assertEqual(doc["detail"], "linux_requires_unix_peercred_transport")
+            self.assertFalse(os.path.exists(self.runtime_dir))
+
+            with self.assertRaises(TransportRefused):
+                rt_mod.CrossOSDaemonRuntime(
+                    state_dir=Path(self.state_dir), runtime_dir=Path(self.runtime_dir),
+                    hooks=mock.Mock(), context=mock.Mock(), control=mock.Mock(), daemon=mock.Mock(),
+                    server=mock.Mock(transport_kind="loopback_auth"), hostos_svc=mock.Mock(), store=None,
+                )
 
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
     def test_sequential_shared_cgroup_reuse_cannot_redirect_stop_to_new_run(self) -> None:

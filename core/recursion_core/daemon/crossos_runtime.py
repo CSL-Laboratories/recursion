@@ -85,9 +85,7 @@ DOCTOR_SCHEMA = "recursion.crossos_doctor.v1"
 # and admit_peer (/proc/<pid>/cgroup) are ALWAYS enforced unconditionally.
 CROSSOS_LOCAL_PRINCIPAL = control_hooks.Principal("owner", "crossos_local")
 _STRIPPED_CHILD_ENV_KEYS = frozenset({
-    "RECURSION_LOCAL_ENDPOINT",
-    "RECURSION_CONTROL_SOCKET",
-    "RECURSION_MCP_HOST_TOOLS",
+    "RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS",
 })
 
 
@@ -467,6 +465,8 @@ class CrossOSDaemonRuntime:
         kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
         reconciler: CrossOSExitReconciler | None = None, host_persistence_handler: Callable[..., Any] | None = None,
     ) -> None:
+        if sys.platform.startswith("linux") and server.transport_kind == TRANSPORT_LOOPBACK_AUTH:
+            raise TransportRefused("linux_requires_unix_peercred_transport")
         self.state_dir, self.runtime_dir = state_dir, runtime_dir
         self.hooks, self.context, self.control = hooks, context, control
         self._daemon, self.server, self.hostos_service = daemon, server, hostos_svc
@@ -562,13 +562,15 @@ def compose_local_runtime(
 ) -> CrossOSDaemonRuntime:
     """Boot a live cross-OS Recursion local daemon runtime on Windows, macOS, or Linux."""
     del environ
+    selected_kind = select_transport_kind(transport)
+    if sys.platform.startswith("linux") and selected_kind == TRANSPORT_LOOPBACK_AUTH:
+        raise TransportRefused("linux_requires_unix_peercred_transport")
     state_path = Path(os.path.abspath(os.fspath(state_dir)))
     runtime_path = Path(os.path.abspath(os.fspath(runtime_dir)))
     hooks = _compose_crossos_hooks(workspace_roots=workspace_roots)
     kill_tree = CrossOSKillTree()
     daemon = _CrossOSDaemonStub()
     starter = _CrossOSStarter(routes=routes, kill_tree=kill_tree)
-    selected_kind = select_transport_kind(transport)
     active_handler: list[Callable[[dict[str, Any], Any], dict[str, Any]] | None] = [None]
 
     def _dispatch_frame(message: dict[str, Any], conn: Any) -> dict[str, Any]:

@@ -708,24 +708,17 @@ class Hooks:
     """Every hook of one composition, with its default. Made by ``compose()``; see the module's text."""
 
     def __init__(self) -> None:
-        self.methods = MethodTable()
-        self.commands = CommandTable()
-        self._engines = None
-        self._engines_lock = threading.Lock()
+        self.methods, self.commands = MethodTable(), CommandTable()
+        self._engines, self._engines_lock = None, threading.Lock()
         self._single: dict[str, Callable] = {}
         self._start: dict[str, tuple] = {}       # lane name -> (fields, keys, normalize, chooses_engine)
-        self._services: list = []
-        self._started: list = []
-        self._frozen = False
+        self._services, self._started, self._first_service = [], [], None
+        self._frozen = self._store_decided = self._closed = self._start_failed = False
         self.changes: ChangeMarker | None = None
-        self.closing = self.methods.closing
-        self.gate = Admission()
-        self.store = None
-        self._store_decided = False
-        self._store_dir = None
+        self.closing, self.gate = self.methods.closing, Admission()
+        self.store = self._store_dir = None
         # The lifecycle has one owner at a time: starting, stopping and closing are serialised by this lock.
         self._lifecycle = threading.RLock()   # re-entrant only so that its owner can be told: see own_teardown
-        self._closed = False
         self.stop_retry_s = 1.0      # between two tries of a service's stop that raised
 
     # -- registration -----------------------------------------------------------------------------
@@ -797,8 +790,8 @@ class Hooks:
             raise HookError(f'start registrant {name!r}: another already chooses the engine')
         self._start[name] = (fields, keys, normalize, bool(chooses_engine))
 
-    def service(self, service) -> None:
-        """Register a service (S13). Services start in registration order and stop in reverse."""
+    def service(self, service, *, first: bool = False) -> None:
+        """Register a service (S13). Services start in order (or first when ``first=True``) and stop in reverse."""
         self._open('service')
         name = getattr(service, 'name', None)
         if not isinstance(name, str) or not name:
@@ -810,7 +803,13 @@ class Hooks:
                 raise HookError(f'service {name!r} has no {part}(context)')
         if not hasattr(service, 'ready'):
             raise HookError(f'service {name!r} has no ready')
-        self._services.append(service)
+        if first:
+            if self._first_service is not None:
+                raise HookError(f'first service {self._first_service.name!r} is already registered')
+            self._first_service = service
+            self._services.insert(0, service)
+        else:
+            self._services.append(service)
 
     def enable_changes(self) -> ChangeMarker:
         """Turn the change marker on (S12) and return it. For the one lane that consumes it."""
@@ -1082,12 +1081,15 @@ class Hooks:
             if self.closing.is_set() or self._closed:
                 raise HookError('closing has begun: no service is started')
             if self._started:
+                if self._start_failed:
+                    raise HookError('previous start_services failed while store remained open; call finish_close')
                 return
             for service in self._services:
                 if self.closing.is_set() or self._closed:
                     log.error('closing began while services were starting; stopping the ones that did')
                     errors: list = [HookError('closing has begun: no service is started')]
-                    self._stop_all(context, errors)
+                    self._start_failed = True
+                    self._stop_all(context, errors, keep_first=(self.store is not None))
                     raise_kept(errors)
                 self._started.append(service)
                 try:
@@ -1095,7 +1097,8 @@ class Hooks:
                 except BaseException as exc:
                     log.exception('service %s did not start; stopping it and the ones that did', service.name)
                     errors = [exc]
-                    self._stop_all(context, errors)
+                    self._start_failed = True
+                    self._stop_all(context, errors, keep_first=(self.store is not None and service is not self._first_service))
                     raise_kept(errors)
 
     def stop_services(self, context: ServiceContext) -> None:
@@ -1120,24 +1123,20 @@ class Hooks:
                 errors.append(exc)
         raise_kept(errors)
 
-    def _stop_all(self, context, errors: list) -> None:
-        """Stop every tracked service and return only when none is left. An interruption, wherever in the
-        stopping it lands (inside a service's ``stop``, in the wait before it is tried again, or between two
-        steps), is kept and the stopping goes on at once with the services still tracked. This is the one place
-        that keeps it, so none is lost behind an ordinary failure."""
-        while self._started:
+    def _stop_all(self, context, errors: list, *, keep_first: bool = False) -> None:
+        """Stop tracked services; keep interruptions until done and optionally retain ``_first_service`` for store close."""
+        floor = 1 if (keep_first and self._first_service is not None and self._started and self._started[0] is self._first_service) else 0
+        while len(self._started) > floor:
             try:
-                self._stop_started(context, errors)
+                self._stop_started(context, errors, floor=floor)
             except BaseException as exc:  # noqa: BLE001 - services are still tracked: the teardown is not over
                 errors.append(exc)
+        if not self._started:
+            self._start_failed = False
 
-    def _stop_started(self, context, errors: list) -> None:
-        """Stop the tracked services, newest first. A service leaves the list only when its ``stop`` has
-        RETURNED, which is what says its workers have joined. A ``stop`` that raises is kept as an error (the
-        first one of a service) and tried again after ``stop_retry_s``, for as long as it takes: nothing the
-        service may use is torn down on the strength of a failure. An interruption is not caught here: it goes
-        to ``_stop_all``, which keeps it and comes back. The caller holds the lifecycle lock."""
-        while self._started:
+    def _stop_started(self, context, errors: list, *, floor: int = 0) -> None:
+        """Stop tracked services newest-first down to ``floor``; a service leaves ``_started`` only when ``stop`` returns."""
+        while len(self._started) > floor:
             service = self._started[-1]
             failed = False
             while True:
@@ -1203,7 +1202,7 @@ class Hooks:
             try:
                 self.begin_close()
                 self.gate.drain()               # returns only when every admitted call has left
-                self._stop_all(context, errors)
+                self._stop_all(context, errors, keep_first=(self.store is not None))
                 store = self.store
                 close = getattr(store, 'close', None)
                 if callable(close):
@@ -1214,6 +1213,7 @@ class Hooks:
                         errors.append(exc)
                 self.store = None
                 self.methods.store = None
+                self._stop_all(context, errors)
                 self._closed = True
             except BaseException as exc:  # noqa: BLE001 - proves no quiescence: the owned teardown goes on
                 errors.append(exc)

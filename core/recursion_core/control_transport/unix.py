@@ -47,6 +47,7 @@ except ImportError:  # pragma: no cover - Windows has no fcntl; it is the F40 st
 from .errors import (FrameError, InsecureSocketPath, PeerNotAdmitted, PeerRefused, PlatformNotSupported,
                      RemoteBindRefused, TransportBusy)
 from .framing import HEADER, MAX_FRAME_BYTES, _recv_exact, decode_body, encode_frame, read_frame, write_frame
+from ._unix_server_lifecycle import acquire_server_lock, close_server, release_server_lock
 from .handlers import Connection, Handler, Message
 from .peercred import PeerCred, get_peer_cred
 
@@ -441,6 +442,8 @@ class UnixControlServer:
     never the oldest that waits there.
     """
 
+    SUPPORTS_DEFERRED_LOCK_RELEASE = True
+
     def __init__(
         self,
         directory: object,
@@ -543,6 +546,14 @@ class UnixControlServer:
         with self._lock:
             return dict(self._peer_held)
 
+    def acquire_lock(self) -> None:
+        """Acquire and hold the exclusive socket lock before binding or serving."""
+        acquire_server_lock(self, ensure_private_dir, _acquire_lock)
+
+    def release_lock(self) -> None:
+        """Release the exclusive socket lock if still held (idempotent)."""
+        release_server_lock(self)
+
     def start(self) -> None:
         with self._lock:
             if self._sock is not None:
@@ -551,8 +562,11 @@ class UnixControlServer:
                 raise RuntimeError("server already closed")
             ensure_private_dir(self.directory)
             dir_fd = _open_private_dir(self.directory)
+            prelocked = self._lock_fd is not None
+            lock_fd = self._lock_fd
             try:
-                lock_fd = _acquire_lock(self._path + ".lock")
+                if lock_fd is None:
+                    lock_fd = _acquire_lock(self._path + ".lock")
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 bound = False
                 try:
@@ -581,7 +595,8 @@ class UnixControlServer:
                             os.unlink(self._name, dir_fd=dir_fd)
                         except FileNotFoundError:
                             pass
-                    os.close(lock_fd)
+                    if not prelocked:
+                        os.close(lock_fd)
                     raise
             finally:
                 os.close(dir_fd)
@@ -591,45 +606,8 @@ class UnixControlServer:
             self._thread = threading.Thread(target=self._accept_loop, name="control-transport-accept", daemon=True)
             self._thread.start()
 
-    def close(self) -> None:
-        self._stop.set()
-        thread = self._thread
-        if thread is not None:
-            thread.join(timeout=5.0)
-        with self._lock:
-            workers = list(self._workers)
-            conns = list(self._conns)
-        for conn in conns:
-            try:
-                conn.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        for worker in workers:
-            # A worker the accept loop has added but not yet started cannot be joined (nor can this thread, if a
-            # handler shuts the server down): joining raised, and the listener and its lock were never released
-            # (the round-2 read of #407 by DeepSeek, F2; the same on master). Its connection was shut above.
-            if worker.ident is None or worker is threading.current_thread():
-                continue
-            worker.join(timeout=self._idle_timeout_s + 1.0)
-        with self._lock:
-            sock, self._sock = self._sock, None
-            lock_fd, self._lock_fd = self._lock_fd, None
-            bound, self._bound = self._bound, None
-        if sock is not None:
-            sock.close()
-            # Unlink only the inode we bound: if an operator removed our socket and a
-            # successor bound the path, closing us must not take its socket away.
-            try:
-                st = os.lstat(self._path)
-            except FileNotFoundError:
-                st = None
-            if st is not None and bound == (st.st_dev, st.st_ino):
-                try:
-                    os.unlink(self._path)
-                except FileNotFoundError:
-                    pass
-        if lock_fd is not None:
-            os.close(lock_fd)
+    def close(self, *, release_lock: bool = True) -> None:
+        close_server(self, release_lock=release_lock)
 
     def __enter__(self) -> UnixControlServer:
         self.start()

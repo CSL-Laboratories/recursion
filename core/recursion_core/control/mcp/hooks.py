@@ -40,6 +40,7 @@ from recursion_core.control.mcp._ext_host_config import ComputerUseConfig
 from recursion_core.control.mcp.tools import Tool, check_arguments, tool_table
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.control_transport import PlatformNotSupported
+from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_MESSAGE_BYTES
 from recursion_core.sessions.subagents import MAX_TIMEOUT_MS, CrossFamilyOrchestrator
@@ -369,6 +370,17 @@ class MCPOrchestrationService:
         self._detach_control()
         self._load_extensions_configs(context)
         control = getattr(context, "control", None) if context is not None else None
+        status_fn: Callable[[], dict[str, Any]] | None = None
+        if self._hooks is not None:
+            try:
+                status_fn = hostos_hooks.service_of(self._hooks).status
+            except KeyError:
+                status_fn = None
+        if status_fn is None and control is not None:
+            ctrl_hp = getattr(control, "host_persistence_status", None)
+            if callable(ctrl_hp):
+                status_fn = ctrl_hp
+        self.runtime.bind_host_persistence(status_fn)
         if control is not None:
             self._attach_control(control)
         with self._lock:
@@ -376,6 +388,7 @@ class MCPOrchestrationService:
 
     def stop(self, context=None) -> None:
         self._detach_control()
+        self.runtime.bind_host_persistence(None)
         self.runtime.close()
         with self._lock:
             self._ready = False
@@ -517,6 +530,7 @@ def install(
             orchestrator = session_hooks.orchestrator_of(hooks)
         except KeyError:
             orchestrator = CrossFamilyOrchestrator()
+    hostos_hooks.install(hooks)
     provider = MCPOrchestrationService(
         orchestrator, runtime=runtime, hooks=hooks, extensions_config=extensions_config
     )

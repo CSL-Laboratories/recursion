@@ -1,9 +1,20 @@
 """Default-deny OS-native desktop backend for ``recursion_core.hostos.computer_use``.
 
-Resolves native desktop binaries strictly from trusted absolute directories (never ``$PATH``),
-maps canonical key names to explicit X11/xdotool keysyms, and streams subprocess stdout
-boundedly with hard deadline enforcement and child reaping. Importing this module starts no
-process and imports no ``subprocess``.
+Supports cross-OS native desktop observation and guarded input across:
+* Linux (X11/Wayland): resolves ``grim``/``xdotool`` strictly from trusted absolute
+  directories (never ``$PATH``), maps canonical keys to explicit keysyms, and streams
+  subprocess stdout boundedly with hard deadline enforcement and child reaping.
+* Windows (native Win32): detects interactive desktop station (failing closed in
+  Session-0/headless), queries screen metrics, captures bounded PNG screenshots via
+  ``gdi32``/``user32`` ``BitBlt`` + stdlib ``zlib``, and dispatches input via
+  ``SetCursorPos``/``SendInput`` (Unicode keyboard + mouse/wheel).
+* macOS (Darwin): detects non-hanging CoreGraphics displays + pinned ``screencapture``,
+  captures bounded PNG screenshots via ``screencapture -x -t png`` with guaranteed temp
+  cleanup, and dispatches guarded input via CoreGraphics/argv-only ``osascript`` after
+  verifying Accessibility permission.
+
+Importing this module starts no process, imports neither ``subprocess`` nor ``ctypes``,
+and loads no OS dynamic libraries.
 """
 
 from __future__ import annotations
@@ -74,28 +85,105 @@ XDOTOOL_KEYSYMS = _XDOTOOL_KEYSYMS
 
 
 class HostDesktopBackend:
-    """Default-deny OS-native desktop probe and non-shell command adapter."""
+    """Default-deny cross-OS native desktop probe, capture, and input adapter."""
 
     backend_name = "host_desktop"
 
     def __init__(
         self,
         *,
-        width: int = 1920,
-        height: int = 1080,
+        width: int | None = None,
+        height: int | None = None,
         timeout_s: float = 5.0,
         trusted_bin_dirs: tuple[str, ...] | None = None,
+        native_desktop: bool | None = None,
+        platform: str | None = None,
+        native_api: object | None = None,
     ) -> None:
         from recursion_core.hostos.computer_use import MAX_SCREEN_DIM
 
-        self._width = min(max(1, int(width)), MAX_SCREEN_DIM)
-        self._height = min(max(1, int(height)), MAX_SCREEN_DIM)
+        self._bounds_explicit = (width is not None or height is not None)
+        self._bounds_synced = False
+        self._width = min(max(1, int(1920 if width is None else width)), MAX_SCREEN_DIM)
+        self._height = min(max(1, int(1080 if height is None else height)), MAX_SCREEN_DIM)
         self._timeout_s = max(0.2, min(float(timeout_s), 30.0))
         self._trusted_bin_dirs = TRUSTED_POSIX_BIN_DIRS if trusted_bin_dirs is None else tuple(trusted_bin_dirs)
+        self._native_desktop = native_desktop
+        self._platform_override = platform
+        self._native_api = native_api
+        self._cached_native_api: object | None = None
+        self._cached_native_plat: str | None = None
+        self._api_lock = threading.Lock()
         self._bounds_lock = threading.Lock()
         self._exec_lock = threading.Lock()
 
+    def _get_native_api(self, plat: str) -> object | None:
+        if self._native_api is not None:
+            return self._native_api
+        with self._api_lock:
+            if self._cached_native_plat == plat:
+                return self._cached_native_api
+            from recursion_core.hostos import _desktop_native
+
+            api = _desktop_native.create_win32_api() if plat == "win32" else (
+                _desktop_native.create_darwin_api() if plat == "darwin" else None
+            )
+            self._cached_native_api = api
+            self._cached_native_plat = plat
+            return api
+
+    def _effective_platform(self) -> str:
+        raw = sys.platform if self._platform_override is None else self._platform_override
+        return raw.strip().lower() if type(raw) is str and raw.strip() else sys.platform
+
+    def _native_desktop_enabled(self) -> bool:
+        if self._native_desktop is not None:
+            return bool(self._native_desktop)
+        if self._native_api is not None:
+            return True
+        return self._effective_platform().startswith("linux")
+
+    def _desktop_backend_name(self) -> str:
+        plat = self._effective_platform()
+        if plat == "win32":
+            return "win32_gdi_user32"
+        if plat == "darwin":
+            return "darwin_screencapture_coregraphics"
+        if plat.startswith("linux"):
+            return "linux_x11_wayland"
+        return "unsupported"
+
     def screen_bounds(self) -> tuple[int, int]:
+        if not self._bounds_explicit and not self._bounds_synced and self._native_desktop_enabled():
+            plat = self._effective_platform()
+            if plat in ("win32", "darwin"):
+                from recursion_core.hostos.computer_use import ComputerUseError
+
+                with contextlib.suppress(ComputerUseError):
+                    return self.query_screen_size()
+        with self._bounds_lock:
+            return self._width, self._height
+
+    def query_screen_size(self) -> tuple[int, int]:
+        """Query live OS screen dimensions on Windows/macOS and update cached input bounds."""
+
+        plat = self._effective_platform()
+        if plat == "win32":
+            from recursion_core.hostos import _desktop_native
+
+            w, h = _desktop_native.win32_screen_size(self._get_native_api("win32"))
+            with self._bounds_lock:
+                self._width, self._height = w, h
+                self._bounds_synced = True
+            return w, h
+        if plat == "darwin":
+            from recursion_core.hostos import _desktop_native
+
+            w, h = _desktop_native.darwin_screen_size(self._get_native_api("darwin"))
+            with self._bounds_lock:
+                self._width, self._height = w, h
+                self._bounds_synced = True
+            return w, h
         with self._bounds_lock:
             return self._width, self._height
 
@@ -133,15 +221,50 @@ class HostDesktopBackend:
         return None
 
     def _display_available(self) -> bool:
-        return bool(sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")))
+        plat = self._effective_platform()
+        if plat.startswith("linux"):
+            return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        if not self._native_desktop_enabled():
+            return False
+        if plat == "win32":
+            from recursion_core.hostos import _desktop_native
+
+            return _desktop_native.win32_display_available(self._get_native_api("win32"))
+        if plat == "darwin":
+            from recursion_core.hostos import _desktop_native
+
+            return _desktop_native.darwin_display_available(self._resolve_binary, self._get_native_api("darwin"))
+        return False
 
     def capabilities(self) -> dict[str, Any]:
-        tools = {name: bool(self._resolve_binary(name)) for name in ("xdotool", "scrot", "grim", "screencapture")}
+        plat = self._effective_platform()
+        native_on = self._native_desktop_enabled()
+        disp = self._display_available()
+        tools: dict[str, bool] = {
+            name: bool(self._resolve_binary(name))
+            for name in ("xdotool", "scrot", "grim", "screencapture", "osascript")
+        }
+        if plat == "win32":
+            tools["win32_gdi"] = disp
+            tools["win32_user32"] = disp
+        elif plat == "darwin":
+            tools["darwin_coregraphics"] = disp
+            if native_on:
+                from recursion_core.hostos import _desktop_native
+
+                api = self._get_native_api("darwin")
+                tools["darwin_accessibility"] = _desktop_native.darwin_accessibility_trusted(api)
+                tools["darwin_screen_recording"] = _desktop_native.darwin_screen_capture_access(api)
+            else:
+                tools["darwin_accessibility"] = False
+                tools["darwin_screen_recording"] = False
         width, height = self.screen_bounds()
         return {
             "backend": self.backend_name,
-            "platform": sys.platform,
-            "display_available": self._display_available(),
+            "platform": plat,
+            "desktop_backend": self._desktop_backend_name(),
+            "display_available": disp,
+            "native_desktop_enabled": native_on,
             "width": width,
             "height": height,
             "tools_detected": tools,
@@ -152,17 +275,56 @@ class HostDesktopBackend:
 
         if action not in ALL_ACTIONS:
             raise ComputerUseError("request_invalid", "unknown_action", str(action))
+        plat = self._effective_platform()
+        if not self._native_desktop_enabled():
+            raise ComputerUseError(
+                "unavailable",
+                "host_desktop_unavailable",
+                f"desktop_unavailable: native desktop backend on {plat} requires explicit opt-in",
+            )
         if not self._display_available():
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"no active desktop display on {sys.platform}")
+            raise ComputerUseError(
+                "unavailable",
+                "host_desktop_unavailable",
+                f"desktop_unavailable: no active desktop display on {plat}",
+            )
+        if plat == "win32":
+            if action == "screenshot" or action in MUTATING_ACTIONS:
+                return
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
+        if plat == "darwin":
+            if action == "screenshot":
+                from recursion_core.hostos import _desktop_native
+
+                if not self._resolve_binary("screencapture"):
+                    raise ComputerUseError("unavailable", "host_desktop_unavailable", "native screenshot backend unavailable on darwin")
+                if not _desktop_native.darwin_screen_capture_access(self._get_native_api("darwin")):
+                    raise ComputerUseError(
+                        "unavailable",
+                        "host_desktop_unavailable",
+                        "desktop_unavailable: macOS Screen Recording permission not granted",
+                    )
+                return
+            if action in MUTATING_ACTIONS:
+                from recursion_core.hostos import _desktop_native
+
+                if _desktop_native.darwin_accessibility_trusted(self._get_native_api("darwin")):
+                    return
+                raise ComputerUseError(
+                    "unavailable",
+                    "host_desktop_unavailable",
+                    "desktop_unavailable: macOS Accessibility permission not granted",
+                )
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
         if action == "screenshot":
             if self._resolve_binary("grim") and os.environ.get("WAYLAND_DISPLAY"):
                 return
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {sys.platform}")
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {plat}")
         if action in MUTATING_ACTIONS:
             if self._resolve_binary("xdotool") and os.environ.get("DISPLAY"):
                 return
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
-        raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {sys.platform}")
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {plat}")
+        raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
 
     def _run_pinned(self, argv: list[str], *, max_bytes: int | None = None) -> bytes:
         import subprocess
@@ -272,20 +434,47 @@ class HostDesktopBackend:
         from recursion_core.hostos.computer_use import MAX_SCREEN_DIM, MAX_SCREENSHOT_BYTES, ComputerUseError
 
         self.check_available(action)
-        grim = self._resolve_binary("grim")
-        if grim is None:
-            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {sys.platform}")
-        raw = self._run_pinned([grim, "-t", "png", "-"], max_bytes=MAX_SCREENSHOT_BYTES)
+        plat = self._effective_platform()
+        if action != "screenshot":
+            raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native backend for {action} unavailable on {plat}")
+        screen_dims: tuple[int, int] | None = None
+        if plat == "win32" and self._native_desktop_enabled():
+            from recursion_core.hostos import _desktop_native
+
+            raw, screen_dims = _desktop_native.win32_capture_screenshot_with_size(
+                max_bytes=MAX_SCREENSHOT_BYTES, max_dim=MAX_SCREEN_DIM, api=self._get_native_api("win32"),
+            )
+        elif plat == "darwin" and self._native_desktop_enabled():
+            from recursion_core.hostos import _desktop_native
+
+            raw, screen_dims = _desktop_native.darwin_capture_screenshot_with_size(
+                self._resolve_binary,
+                self._run_pinned,
+                max_bytes=MAX_SCREENSHOT_BYTES,
+                max_dim=MAX_SCREEN_DIM,
+                api=self._get_native_api("darwin"),
+            )
+        else:
+            grim = self._resolve_binary("grim")
+            if grim is None:
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native screenshot backend unavailable on {plat}")
+            raw = self._run_pinned([grim, "-t", "png", "-"], max_bytes=MAX_SCREENSHOT_BYTES)
         dims = _parse_png_dimensions(raw, max_dim=MAX_SCREEN_DIM)
         if dims is None:
             raise ComputerUseError("engine_error", "invalid_screenshot_png", "captured screenshot is not a valid bounded PNG")
         width, height = dims
+        scr_w, scr_h = dims if screen_dims is None else screen_dims
         with self._bounds_lock:
-            self._width, self._height = width, height
+            self._width, self._height = scr_w, scr_h
+            self._bounds_synced = True
         return {
             "mime_type": "image/png",
             "width": width,
             "height": height,
+            "screen_width": scr_w,
+            "screen_height": scr_h,
+            "scale_x": round(width / scr_w, 6),
+            "scale_y": round(height / scr_h, 6),
             "bytes_len": len(raw),
             "sha256": hashlib.sha256(raw).hexdigest(),
             "data_base64": base64.b64encode(raw).decode("ascii"),
@@ -296,8 +485,23 @@ class HostDesktopBackend:
 
         with self._exec_lock:
             self.check_available(action)
+            plat = self._effective_platform()
+            if plat == "win32" and self._native_desktop_enabled():
+                from recursion_core.hostos import _desktop_native
+
+                return _desktop_native.win32_execute_input(action, arguments, api=self._get_native_api("win32"))
+            if plat == "darwin" and self._native_desktop_enabled():
+                from recursion_core.hostos import _desktop_native
+
+                return _desktop_native.darwin_execute_input(
+                    action,
+                    arguments,
+                    resolve_binary=self._resolve_binary,
+                    run_pinned=self._run_pinned,
+                    api=self._get_native_api("darwin"),
+                )
             xdotool = self._resolve_binary("xdotool")
             if xdotool is None:
-                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {sys.platform}")
+                raise ComputerUseError("unavailable", "host_desktop_unavailable", f"native input tool unavailable on {plat}")
             self._run_pinned(self._build_xdotool_argv(xdotool, action, arguments), max_bytes=_MAX_INPUT_OUTPUT_BYTES)
             return {"executed": True, "action": action}

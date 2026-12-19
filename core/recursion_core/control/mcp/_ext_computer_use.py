@@ -11,9 +11,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -28,7 +30,9 @@ from recursion_core.hostos.computer_use import (
     ALL_ACTIONS, MUTATING_ACTIONS, OBSERVE_ACTIONS, ActionBudget, ComputerUseBackend,
     ComputerUseDriver, ComputerUseError, HostDesktopBackend,
 )
-from recursion_core.hostos.persistence import PersistenceRefused, describe_host, persistence_for
+from recursion_core.hostos.persistence import (
+    PersistenceRefused, normalize_platform, persistence_for,
+)
 from recursion_core.plugin_security import (
     EFFECT_SCHEMA, ApprovalGate, ConnectionBreaker, CoreHealth,
     Refused as SecurityRefused, canonical as security_canonical,
@@ -37,7 +41,7 @@ from recursion_core.plugin_security import (
 __all__ = [
     "COMPUTER_USE_CONNECTION", "COMPUTER_USE_DEFAULT_SCOPE", "COMPUTER_USE_EFFECT_KIND",
     "COMPUTER_USE_PLUGIN_ID", "ComputerUseBridge", "build_computer_use_effect",
-    "computer_use_arguments_digest", "dispatch_host_persistence",
+    "computer_use_arguments_digest", "dispatch_host_persistence", "mcp_host_status_snapshot",
 ]
 
 COMPUTER_USE_PLUGIN_ID = "recursion.computer_use"
@@ -112,11 +116,16 @@ class ComputerUseBridge:
         self._connection = validate_connection_id(connection)
         self._explicit_backend = backend is not None
         self._configured = backend is not None or gate is not None or bool(allow_observe)
+        self._host_persistence_status: Callable[[], dict[str, Any]] | None = None
         self._driver = ComputerUseDriver(
             HostDesktopBackend() if backend is None else backend,
             allow_observe=bool(allow_observe),
             budget=ActionBudget(max_steps=max_steps, max_actions_per_minute=max_actions_per_minute, clock=clock),
         )
+
+    def bind_host_persistence(self, status_provider: Callable[[], dict[str, Any]] | None) -> None:
+        with self._lock:
+            self._host_persistence_status = status_provider if callable(status_provider) else None
 
     @property
     def is_configured(self) -> bool:
@@ -161,14 +170,32 @@ class ComputerUseBridge:
     def apply_production_config(self, cfg: ComputerUseConfig) -> bool:
         if not isinstance(cfg, ComputerUseConfig):
             raise TypeError("cfg must be a ComputerUseConfig")
+        candidate_backend: HostDesktopBackend | None = None
+        if cfg.enabled:
+            with self._lock:
+                needs_default_backend = not self._explicit_backend
+            if needs_default_backend:
+                if cfg.explicit_bounds:
+                    candidate_backend = HostDesktopBackend(
+                        width=cfg.width, height=cfg.height, timeout_s=cfg.timeout_s, native_desktop=True,
+                    )
+                else:
+                    candidate_backend = HostDesktopBackend(timeout_s=cfg.timeout_s, native_desktop=True)
+                    with contextlib.suppress(ComputerUseError):
+                        candidate_backend.query_screen_size()
         with self._action_lock, self._lock:
             if not cfg.enabled:
                 self._driver = ComputerUseDriver(self._driver.backend, allow_observe=False, budget=self._driver.budget)
                 self._configured = False
                 return False
-            backend = self._driver.backend if self._explicit_backend else HostDesktopBackend(
-                width=cfg.width, height=cfg.height, timeout_s=cfg.timeout_s,
-            )
+            if self._explicit_backend:
+                backend = self._driver.backend
+            elif candidate_backend is not None:
+                backend = candidate_backend
+            else:
+                backend = HostDesktopBackend(
+                    width=cfg.width, height=cfg.height, timeout_s=cfg.timeout_s, native_desktop=True,
+                )
             budget = ActionBudget(max_steps=cfg.max_steps, max_actions_per_minute=cfg.max_actions_per_minute, clock=self._clock)
             self._connection = cfg.connection
             self._driver = ComputerUseDriver(backend, allow_observe=cfg.allow_observe, budget=budget)
@@ -207,16 +234,22 @@ class ComputerUseBridge:
             ctrl_gate = getattr(control, "gate", None)
             if self._gate is None and isinstance(ctrl_gate, ApprovalGate):
                 self._gate = ctrl_gate
+            if self._host_persistence_status is None:
+                ctrl_hp = getattr(control, "host_persistence_status", None)
+                if callable(ctrl_hp):
+                    self._host_persistence_status = ctrl_hp
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             driver, healthy, configured = self._driver, (self._health.poisoned is None), self._configured
             gate_ready, breaker_ready, conn = (self._gate is not None), (self._breaker is not None), self._connection
+            hp_provider = self._host_persistence_status
+        host_info = mcp_host_status_snapshot(None, hp_provider)
         return {
             "enabled": configured, "connection": conn, "backend": driver.backend.capabilities(),
             "allow_observe": driver.allow_observe, "approval_gate_configured": gate_ready,
             "breaker_configured": breaker_ready, "healthy": healthy,
-            "budget": driver.budget.snapshot(), "host_persistence": describe_host(),
+            "budget": driver.budget.snapshot(), "host_persistence": host_info,
         }
 
     def _check_breaker(self, params: Mapping[str, Any], effect: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -411,7 +444,51 @@ class ComputerUseBridge:
             return _scope_deny("computer_use_fatal_exit", f"{type(exc).__name__}: {exc}")
 
 
-def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any]:
+_MCP_SAFE_LIVE_STATUS_KEYS = (
+    "lock_held",
+    "lock_owner",
+    "lock_lost",
+    "state_root_verified",
+    "state_root_repaired",
+    "unavailable_reason",
+)
+
+
+def mcp_host_status_snapshot(
+    platform: str | None,
+    status_provider: Callable[[], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Project live host persistence state for MCP readers without leaking SIDs/UIDs or host paths."""
+    backend = persistence_for(platform)
+    out = backend.describe_host()
+    defaults: dict[str, Any] = {
+        "lock_held": False,
+        "lock_owner": None,
+        "lock_lost": False,
+        "state_root_verified": False,
+        "state_root_repaired": False,
+        "unavailable_reason": None,
+    }
+    current_plat = normalize_platform(sys.platform)
+    if status_provider is not None and (platform is None or platform == current_plat):
+        try:
+            live = status_provider()
+        except Exception:  # noqa: BLE001 - status readers must never crash MCP discovery/status
+            defaults["unavailable_reason"] = "status_provider_error"
+        else:
+            if isinstance(live, dict) and live.get("platform") == out["platform"]:
+                for key in _MCP_SAFE_LIVE_STATUS_KEYS:
+                    if key in live:
+                        defaults[key] = live[key]
+    out.update(defaults)
+    return out
+
+
+def dispatch_host_persistence(
+    params: Mapping[str, Any] | None,
+    *,
+    status_provider: Callable[[], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Dispatch one strictly read-only ``ext.host.persistence`` request; never touches disk or raises."""
 
     try:
@@ -419,14 +496,20 @@ def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any
         if not isinstance(payload, Mapping):
             return _invalid_answer("invalid_argument", "params must be an object", kind="host_persistence_refused")
         action = payload.get("action", "describe")
-        if type(action) is not str or action not in ("describe", "plan_service"):
-            return _invalid_answer("unknown_action", "action must be 'describe' or 'plan_service'", kind="host_persistence_refused")
+        if type(action) is not str or action not in ("describe", "status", "plan_service"):
+            return _invalid_answer(
+                "unknown_action",
+                "action must be 'describe', 'status', or 'plan_service'",
+                kind="host_persistence_refused",
+            )
         platform = payload.get("platform")
         if platform is not None and (type(platform) is not str or platform not in _ALLOWED_PLATFORMS):
             return _invalid_answer("platform_invalid", "platform must be 'linux', 'darwin', or 'win32'", kind="host_persistence_refused")
-        backend = persistence_for(platform)
         if action == "describe":
-            return {"code": "ok", "action": "describe", "host": backend.describe_host()}
+            return {"code": "ok", "action": "describe", "host": persistence_for(platform).describe_host()}
+        if action == "status":
+            return {"code": "ok", "action": "status", "host": mcp_host_status_snapshot(platform, status_provider)}
+        backend = persistence_for(platform)
         svc_action = payload.get("service_action", "install")
         if type(svc_action) is not str:
             return _invalid_answer("action", "service_action must be a string", kind="host_persistence_refused")

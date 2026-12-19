@@ -78,6 +78,7 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
+from ._compose_lifecycle import control_host_persistence_status, start_composition_locks, teardown_composition
 from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
 from ._frame_scalar import _SURROGATE
 from ._frame_scalar import _frame_scalar as _frame_scalar_impl
@@ -772,6 +773,8 @@ class DaemonControl:
     def remove_run_observer(self, observer): self._run_observers.remove(observer)
     def observe_run(self, record, *, full=True): return observe_run_record(self, record, full=full)
 
+    def host_persistence_status(self): return control_host_persistence_status(self)
+
     # -- calls ---------------------------------------------------------------------------------
     def call(self, method, params=None):
         return self._answer(method, params, 0)
@@ -1351,30 +1354,15 @@ def _installed_profile_store_refusal(state_dir, environ=None):
 class Composition:
     """What ``compose_control`` built, and how to stop it. Closing never stops a run."""
 
-    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None):
+    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None, hostos_svc=None):
         self.control, self.server, self.door = control, server, door
-        self.plugins, self.breaker = plugins, breaker
-        self.hooks, self.context = hooks, context
+        self.plugins, self.breaker, self.hooks, self.context = plugins, breaker, hooks, context
+        self._hostos_svc = hostos_svc
         self.client = ControlClient(control.gui_transport)
 
     def close(self):
-        try:
-            if self.hooks is not None:
-                self.hooks.begin_close()  # no new table call is admitted, and every waiter is told
-        finally:
-            try:
-                self.server.close()
-            finally:
-                try:
-                    if self.hooks is not None:
-                        self.hooks.finish_close(self.context)  # admitted calls leave, services stop, the store closes
-                finally:
-                    try:
-                        self.door.close()
-                    finally:
-                        for item in (self.plugins, self.breaker):
-                            if item is not None:
-                                item.close()
+        teardown_composition(hooks=self.hooks, context=self.context, server=self.server, door=self.door,
+                             plugins=self.plugins, breaker=self.breaker, hostos_svc=self._hostos_svc)
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
@@ -1465,17 +1453,15 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
                                            control=control, store=None, state_dir=state_dir, clock=clock,
                                            closing=hooks.closing)
 
+    hostos_svc = None
+
     def release():
-        try:
-            hooks.begin_close()
-            hooks.finish_close(context)  # drains admitted calls, stops the services in reverse, closes the event store
-        finally:
-            door.close()  # removes only a token file this door wrote
-            for item in (plugins, breaker):
-                if item is not None:
-                    item.close()
+        teardown_composition(hooks=hooks, context=context, server=server, door=door,
+                             plugins=plugins, breaker=breaker, hostos_svc=hostos_svc)
 
     try:
+        hostos_svc = start_composition_locks(server=server, hooks=hooks, context=context,
+                                             runtime_dir=directory, state_dir=state_dir)
         try:
             context.store = hooks.open_store(state_dir)
         except control_hooks.HookError:
@@ -1495,7 +1481,6 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     try:
         door.publish()  # only now: the socket lock is ours, so no live daemon's token file is replaced
     except BaseException:
-        server.close()
         release()
         raise
-    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context)
+    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context, hostos_svc=hostos_svc)

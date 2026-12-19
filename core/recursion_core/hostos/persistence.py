@@ -17,6 +17,7 @@ import plistlib
 import stat
 import sys
 import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -36,7 +37,8 @@ __all__ = [
     "DEFAULT_POSIX_EXEC", "POSIX_LOCK_NAME", "WIN32_LOCK_NAME", "WIN32_STATE_NAME",
     "DarwinPersistence", "HostPersistence", "InstanceLock", "LinuxPersistence",
     "PersistenceRefused", "ServicePlan", "StateRootCheck", "Win32Persistence",
-    "describe_host", "normalize_platform", "persistence_for",
+    "canonical_lock_key", "describe_host", "is_native_win32", "normalize_platform",
+    "persistence_for", "process_held_lock",
 ]
 
 POSIX_LOCK_NAME = "recursion-daemon.lock"
@@ -93,18 +95,110 @@ class StateRootCheck:
         return asdict(self)
 
 
+_PROCESS_LOCKS_LOCK = threading.Lock()
+_PROCESS_HELD_LOCKS: dict[str, weakref.WeakSet[InstanceLock]] = {}
+
+
+def is_native_win32() -> bool:
+    """True only on real native Windows CPython (never simulated-Windows on POSIX)."""
+    return (
+        sys.platform == "win32"
+        and os.name == "nt"
+        and os.path.__name__ == "ntpath"
+        and hasattr(sys, "getwindowsversion")
+    )
+
+
+def canonical_lock_key(path: str) -> str:
+    """Normalize a lock path into a stable process-wide key across POSIX, Win32, and UNC forms."""
+    if not path:
+        return ""
+    raw = str(path).strip()
+    if not raw:
+        return ""
+    if raw.startswith("\\\\?\\UNC\\") or raw.startswith("\\\\?\\unc\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if raw.startswith("\\\\") or (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        cleaned = raw.replace("/", "\\")
+        prefix = "\\\\" if cleaned.startswith("\\\\") else ""
+        tail = cleaned[2:] if prefix else cleaned
+        while "\\\\" in tail:
+            tail = tail.replace("\\\\", "\\")
+        cleaned = prefix + tail
+        if len(cleaned) > 3 and cleaned.endswith("\\"):
+            cleaned = cleaned.rstrip("\\")
+        return cleaned.casefold()
+    return os.path.normpath(raw)
+
+
+def process_held_lock(path: str) -> InstanceLock | None:
+    """Return an active non-service ``InstanceLock`` held by this process for ``path``, if any."""
+    key = canonical_lock_key(path)
+    if not key:
+        return None
+    with _PROCESS_LOCKS_LOCK:
+        bucket = _PROCESS_HELD_LOCKS.get(key)
+        candidates = tuple(bucket) if bucket else ()
+    for item in candidates:
+        if not item._service_owned and item.held:
+            return item
+    return None
+
+
 class InstanceLock:
     """Held cross-OS single-instance daemon persistence lock."""
 
-    def __init__(self, path: str, backend: str, releaser: Callable[[], None]) -> None:
+    def __init__(self, path: str, backend: str, releaser: Callable[[], None], *, service_owned: bool = False) -> None:
         self.path, self.backend = path, backend
         self._releaser: Callable[[], None] | None = releaser
         self._lock, self._held = threading.Lock(), True
+        self._service_owned = bool(service_owned)
+        self._release_listeners: list[Callable[[InstanceLock | None], None]] = []
+        self._handoff_listener: Callable[[InstanceLock | None], None] | None = None
+        self._lock_key = canonical_lock_key(path)
+        if self._lock_key:
+            with _PROCESS_LOCKS_LOCK:
+                bucket = _PROCESS_HELD_LOCKS.get(self._lock_key)
+                if bucket is None:
+                    bucket = weakref.WeakSet()
+                    _PROCESS_HELD_LOCKS[self._lock_key] = bucket
+                bucket.add(self)
+
+    def mark_service_owned(self) -> None:
+        """Mark this lock as owned by a composition service rather than an outer supervisor."""
+        with self._lock:
+            self._service_owned = True
 
     @property
     def held(self) -> bool:
         with self._lock:
             return self._held
+
+    def add_release_listener(self, callback: Callable[[InstanceLock | None], None], *, take_ownership: bool = False) -> bool:
+        """Register ``callback`` to run if this lock is released.
+
+        When ``take_ownership=True`` (at most one active handoff consumer), premature ``release()``
+        transfers the underlying OS lock releaser atomically to a fresh service-owned ``InstanceLock``
+        passed to ``callback`` without ever dropping the OS lock in between.
+        """
+        with self._lock:
+            if not self._held:
+                return False
+            if take_ownership:
+                if self._handoff_listener is not None:
+                    return False
+                self._handoff_listener = callback
+            else:
+                self._release_listeners.append(callback)
+            return True
+
+    def remove_release_listener(self, callback: Callable[[InstanceLock | None], None]) -> None:
+        with self._lock:
+            if self._handoff_listener is callback:
+                self._handoff_listener = None
+            self._release_listeners = [cb for cb in self._release_listeners if cb is not callback]
 
     def release(self) -> None:
         with self._lock:
@@ -112,8 +206,32 @@ class InstanceLock:
                 return
             self._held = False
             releaser, self._releaser = self._releaser, None
-        if releaser is not None:
-            releaser()
+            handoff_cb, self._handoff_listener = self._handoff_listener, None
+            listeners, self._release_listeners = self._release_listeners, []
+        if self._lock_key:
+            with _PROCESS_LOCKS_LOCK:
+                bucket = _PROCESS_HELD_LOCKS.get(self._lock_key)
+                if bucket is not None:
+                    bucket.discard(self)
+                    if not bucket:
+                        _PROCESS_HELD_LOCKS.pop(self._lock_key, None)
+        handed_off: InstanceLock | None = None
+        if handoff_cb is not None and releaser is not None:
+            handed_off = InstanceLock(path=self.path, backend=self.backend, releaser=releaser, service_owned=True)
+            releaser = None
+        try:
+            if releaser is not None:
+                releaser()
+        finally:
+            if handoff_cb is not None:
+                try:
+                    handoff_cb(handed_off)
+                except Exception:  # noqa: BLE001 - never orphan a transferred OS lock handle
+                    if handed_off is not None:
+                        handed_off.release()
+            for callback in listeners:
+                with contextlib.suppress(Exception):
+                    callback(None)
 
     def __enter__(self) -> InstanceLock: return self
 
@@ -184,6 +302,10 @@ class HostPersistence:
             "native_host": normalize_platform(sys.platform) == self.platform,
         }
 
+    def expected_lock_path(self, state_dir: str, *, api: object | None = None) -> str:
+        """Return the canonical single-instance lock file path for ``state_dir`` without disk I/O."""
+        return os.path.join(os.path.normpath(state_dir), self.lock_filename)
+
     def plan_service(self, action: str = "install", **kwargs: Any) -> ServicePlan: raise NotImplementedError
     def verify_state_root(self, path: str | None = None, **kwargs: Any) -> StateRootCheck: raise NotImplementedError
     def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock: raise NotImplementedError
@@ -248,7 +370,7 @@ class _PosixPersistence(HostPersistence):
         return checked
 
     def acquire_instance_lock(
-        self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME, create: bool = True,
+        self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME, create: bool = True, service_owned: bool = False,
     ) -> InstanceLock:
         name = _validate_lock_name(lock_name)
         try:
@@ -292,7 +414,7 @@ class _PosixPersistence(HostPersistence):
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
-        return InstanceLock(path=lock_path, backend=self.lock_backend, releaser=_release)
+        return InstanceLock(path=lock_path, backend=self.lock_backend, releaser=_release, service_owned=service_owned)
 
 
 def _check_posix_plan_path(value: object, kind: str, what: str) -> str:
@@ -380,6 +502,12 @@ class Win32Persistence(HostPersistence):
             parent = root + "\\".join(names[:-1]) if len(names) > 1 else root
             return parent, normalized
         return normalized, _win32_join(normalized, WIN32_STATE_NAME)
+
+    def expected_lock_path(self, state_dir: str, *, api: object | None = None) -> str:
+        """Return the Windows single-instance lock path for ``state_dir`` (or injected ``api``)."""
+        raw = api.local_appdata() if api is not None else state_dir  # type: ignore[attr-defined]
+        _, expected_state = self._split_local_parent(raw)
+        return _win32_join(expected_state, self.lock_filename)
 
     def _bind_api(self, path: str | None, api: object | None) -> tuple[object, str | None]:
         try:
@@ -477,7 +605,9 @@ class Win32Persistence(HostPersistence):
             if handle is not None:
                 real.release_handle(handle)
 
-    def acquire_instance_lock(self, state_dir: str | None = None, *, api: object | None = None, **_: Any) -> InstanceLock:
+    def acquire_instance_lock(
+        self, state_dir: str | None = None, *, api: object | None = None, service_owned: bool = False, **_: Any,
+    ) -> InstanceLock:
         real, _ = self._bind_api(state_dir, api)
         try:
             lock = UserLock(real).acquire()
@@ -485,7 +615,7 @@ class Win32Persistence(HostPersistence):
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
-        return InstanceLock(path=lock.path or "", backend=self.lock_backend, releaser=lock.release)
+        return InstanceLock(path=lock.path or "", backend=self.lock_backend, releaser=lock.release, service_owned=service_owned)
 
 
 def persistence_for(platform: str | None = None) -> HostPersistence:

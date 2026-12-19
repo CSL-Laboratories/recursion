@@ -29,7 +29,7 @@ import sys
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from . import extension_tools, server, socket_check
+from . import _local_client, extension_tools, server, socket_check
 from .stdio import FdReader, FdWriter
 from recursion_core.control.mcp.std_fds import occupy_standard_fds
 
@@ -90,8 +90,13 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
 
 
 def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line: Callable[[dict], None]) -> int:
+    active_check = (
+        _local_client.check_local
+        if check is socket_check.check and _local_client.local_endpoint_from_env(environ) is not None
+        else check
+    )
     try:
-        api = check(environ)
+        api = active_check(environ)
     except socket_check.SocketCheckFailed as exc:
         line({"code": "socket_check_failed", "reason": exc.reason, "detail": exc.detail})
         return EXIT_REFUSED
@@ -100,7 +105,7 @@ def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line
     line({"event": "serving", "protocol": server.LEGACY_PROTOCOL})
     try:
         if extension_tools.extensions_enabled(api, environ):
-            is_socket = isinstance(api, socket_check.CheckedSocketAPI)
+            is_socket = isinstance(api, (socket_check.CheckedSocketAPI, _local_client.CheckedLocalControlAPI))
             tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket, environ=environ)
             call_tool = extension_tools.make_dispatcher(api, tools=tools, forward_to_api=True)
             return server.serve(api, instream, outstream, tools=tools, call_tool=call_tool, log=line)

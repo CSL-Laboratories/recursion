@@ -77,6 +77,12 @@ def _native_status() -> dict:
     }
 
 
+def _crossos_doctor(state_dir=None, runtime_dir=None, *, environ=None) -> dict:
+    import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: nested ImportFrom set stays unchanged
+
+    return crossos_runtime.run_crossos_doctor(state_dir=state_dir, runtime_dir=runtime_dir, environ=environ)
+
+
 def _handle_doctor(args) -> int:
     import recursion_core.setup.doctor as doctor
 

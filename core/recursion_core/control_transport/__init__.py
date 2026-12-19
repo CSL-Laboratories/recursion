@@ -25,6 +25,25 @@ from .peercred import PeerCred, get_peer_cred
 from .unix import TransportClient, TransportServer, UnixControlClient, UnixControlServer, refuse_remote_bind
 from .windows import WindowsControlClient, WindowsControlServer
 
+_LOCAL_EXPORTS = frozenset({
+    "CheckedLocalControlAPI",
+    "LocalControlClient",
+    "LocalControlServer",
+    "check_local_endpoint",
+    "local_endpoint_path",
+    "select_transport_kind",
+})
+
+
+def __getattr__(name: str):
+    if name in _LOCAL_EXPORTS:
+        from . import local as _local
+
+        value = getattr(_local, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 def _is_windows(platform: str) -> bool:
     return platform.startswith("win") or platform == "cygwin"
@@ -45,9 +64,12 @@ def create_client(path: object, *, platform: str | None = None, **kwargs: Any) -
 
 
 __all__ = [
+    "CheckedLocalControlAPI",
     "Connection",
     "FrameError",
     "InsecureSocketPath",
+    "LocalControlClient",
+    "LocalControlServer",
     "PeerCred",
     "PeerNotAdmitted",
     "PeerRefused",
@@ -61,9 +83,12 @@ __all__ = [
     "UnixControlServer",
     "WindowsControlClient",
     "WindowsControlServer",
+    "check_local_endpoint",
     "create_client",
     "create_server",
     "get_peer_cred",
+    "local_endpoint_path",
     "refuse_remote_bind",
+    "select_transport_kind",
     "with_ping_health",
 ]

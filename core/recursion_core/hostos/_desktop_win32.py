@@ -345,6 +345,12 @@ class _Win32NativeApi:
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: SelectObject failed")
                 if not self._g32.BitBlt(hdc_mem, 0, 0, width, height, hdc_screen, 0, 0, self.SRCCOPY | self.CAPTUREBLT):
                     raise ComputerUseError("unavailable", "host_desktop_unavailable", "desktop_unavailable: BitBlt failed")
+                # Microsoft's GetDIBits contract requires that hbm not be selected into any DC.
+                prev_obj, old_obj = old_obj, None
+                if not self._g32.SelectObject(hdc_mem, prev_obj):
+                    raise ComputerUseError(
+                        "unavailable", "host_desktop_unavailable", "desktop_unavailable: SelectObject restore failed",
+                    )
                 bmi = self._BITMAPINFO()
                 bmi.bmiHeader.biSize = self._ctypes.sizeof(self._BITMAPINFOHEADER)
                 bmi.bmiHeader.biWidth = width

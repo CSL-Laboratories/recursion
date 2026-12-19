@@ -691,6 +691,86 @@ class CrossOsHostDesktopBackendTests(unittest.TestCase):
                 self.assertNotIn("ctypes", added)
                 self.assertNotIn("recursion_core.win32._api", added)
 
+    def test_win32_capture_bgra_deselects_bitmap_before_getdibits_and_cleans_up(self) -> None:
+        import contextlib
+        import ctypes as real_ctypes
+
+        from recursion_core.hostos._desktop_win32 import _Win32NativeApi
+
+        class _FakeHeader(real_ctypes.Structure):
+            _fields_ = [
+                ("biSize", real_ctypes.c_uint32), ("biWidth", real_ctypes.c_int32),
+                ("biHeight", real_ctypes.c_int32), ("biPlanes", real_ctypes.c_uint16),
+                ("biBitCount", real_ctypes.c_uint16), ("biCompression", real_ctypes.c_uint32),
+            ]
+
+        class _FakeBMI(real_ctypes.Structure):
+            _fields_ = [("bmiHeader", _FakeHeader)]
+
+        def _make_api(*, bitblt_ok: int = 1, restore_ok: int = 1, getdibits_lines: int | None = None):
+            calls: list[tuple] = []
+            selected = [0x9001]
+
+            class _FakeU32:
+                def GetDC(self, hwnd): calls.append(("GetDC", hwnd)); return 0x1001
+                def ReleaseDC(self, hwnd, hdc): calls.append(("ReleaseDC", hwnd, hdc)); return 1
+
+            class _FakeG32:
+                def CreateCompatibleDC(self, hdc): calls.append(("CreateCompatibleDC", hdc)); return 0x2001
+                def CreateCompatibleBitmap(self, hdc, w, h): calls.append(("CreateCompatibleBitmap", hdc, w, h)); return 0x3001
+                def DeleteObject(self, obj): calls.append(("DeleteObject", obj)); return 1
+                def DeleteDC(self, hdc): calls.append(("DeleteDC", hdc)); return 1
+                def BitBlt(self, dst, dx, dy, w, h, src, sx, sy, rop):
+                    calls.append(("BitBlt", dst, src, w, h, rop))
+                    return bitblt_ok
+                def SelectObject(self, hdc, obj):
+                    calls.append(("SelectObject", hdc, obj))
+                    prev = selected[0]
+                    if obj == 0x9001 and not restore_ok:
+                        return 0
+                    selected[0] = obj
+                    return prev
+                def GetDIBits(self, hdc, hbm, start, lines, buf, bmi, usage):
+                    calls.append(("GetDIBits", hdc, hbm, selected[0]))
+                    if getdibits_lines is not None:
+                        return getdibits_lines
+                    buf.raw = b"\x11\x22\x33\xff" * (2 * lines)
+                    return lines
+
+            api = object.__new__(_Win32NativeApi)
+            api._u32, api._g32, api._ctypes = _FakeU32(), _FakeG32(), real_ctypes
+            api._BITMAPINFO, api._BITMAPINFOHEADER = _FakeBMI, _FakeHeader
+            api._dpi_aware = contextlib.nullcontext
+            return api, calls
+
+        cleanup = [("DeleteObject", 0x3001), ("DeleteDC", 0x2001), ("ReleaseDC", None, 0x1001)]
+        # 1. Happy path: restore old_obj after BitBlt and strictly before GetDIBits, called once.
+        api, calls = _make_api()
+        self.assertEqual(b"\x11\x22\x33\xff" * 4, bytes(api.capture_bgra(2, 2)))
+        restore_idx = [i for i, c in enumerate(calls) if c == ("SelectObject", 0x2001, 0x9001)]
+        dibits_idx = next(i for i, c in enumerate(calls) if c[0] == "GetDIBits")
+        self.assertEqual(1, len(restore_idx), calls)
+        self.assertGreater(restore_idx[0], next(i for i, c in enumerate(calls) if c[0] == "BitBlt"))
+        self.assertLess(restore_idx[0], dibits_idx)
+        self.assertEqual(0x9001, calls[dibits_idx][3])
+        self.assertEqual(cleanup, calls[-3:])
+
+        # 2. Failure paths: BitBlt, GetDIBits, and SelectObject restore all clean up without double-select.
+        for label, kw, expect_dibits in (
+            ("bitblt", {"bitblt_ok": 0}, False),
+            ("getdibits", {"getdibits_lines": 0}, True),
+            ("restore", {"restore_ok": 0}, False),
+        ):
+            with self.subTest(case=label):
+                f_api, f_calls = _make_api(**kw)
+                with self.assertRaises(ComputerUseError) as err:
+                    f_api.capture_bgra(2, 2)
+                self.assertEqual("host_desktop_unavailable", err.exception.reason)
+                self.assertEqual(expect_dibits, any(c[0] == "GetDIBits" for c in f_calls))
+                self.assertEqual(1, f_calls.count(("SelectObject", 0x2001, 0x9001)))
+                self.assertLess(f_calls.index(("SelectObject", 0x2001, 0x9001)), f_calls.index(("DeleteObject", 0x3001)))
+                self.assertEqual(cleanup, f_calls[-3:])
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

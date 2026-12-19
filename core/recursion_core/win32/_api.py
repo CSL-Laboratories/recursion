@@ -35,9 +35,10 @@ Imported only when ``os.name == 'nt'`` and a caller asks for the real backend.
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import os
 import re
+import threading
+from ctypes import wintypes
 
 from recursion_core.win32.paths import Probe, SharingViolation, Win32Refused
 
@@ -48,6 +49,10 @@ _ntdll = ctypes.WinDLL("ntdll")
 _INVALID = ctypes.c_void_p(-1).value
 # One ACE with no parenthesis inside it; a conditional ACE (which has one) is left as it is.
 _ACE_TEXT = re.compile(r"\(([^()]*)\)")
+_CACHE_LOCK = threading.Lock()
+_PROCESS_USER_SID: str | None = None
+_ALIAS_SID_CACHE: dict[str, str] = {}
+_ALIAS_SID_CACHE_MAX = 64
 
 TOKEN_QUERY = 0x0008
 TokenUser = 1
@@ -280,13 +285,21 @@ def _sid_string(psid: object) -> str:
 def _alias_sid(alias: str) -> str | None:
     """The numeric SID of an SDDL alias such as ``LA`` or ``WD``, or None when Windows cannot convert it."""
 
+    with _CACHE_LOCK:
+        cached = _ALIAS_SID_CACHE.get(alias)
+    if cached is not None:
+        return cached
     psid = ctypes.c_void_p()
     if not _advapi32.ConvertStringSidToSidW(alias, ctypes.byref(psid)):
         return None
     try:
-        return _sid_string(psid)
+        numeric = _sid_string(psid)
     finally:
         _kernel32.LocalFree(psid)
+    with _CACHE_LOCK:
+        if len(_ALIAS_SID_CACHE) < _ALIAS_SID_CACHE_MAX:
+            _ALIAS_SID_CACHE[alias] = numeric
+    return numeric
 
 
 def _expand_ace(match: re.Match) -> str:
@@ -387,6 +400,10 @@ class Api:
         self._locked: set[int] = set()
 
     def current_user_sid(self) -> str:
+        global _PROCESS_USER_SID
+        with _CACHE_LOCK:
+            if _PROCESS_USER_SID is not None:
+                return _PROCESS_USER_SID
         token = wintypes.HANDLE()
         if not _advapi32.OpenProcessToken(_kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
             raise _last_error("OpenProcessToken")
@@ -399,9 +416,12 @@ class Api:
             if not _advapi32.GetTokenInformation(token, TokenUser, buf, needed.value, ctypes.byref(needed)):
                 raise _last_error("GetTokenInformation")
             user = _TOKEN_USER.from_buffer(buf)
-            return _sid_string(user.User.Sid)
+            sid = _sid_string(user.User.Sid)
         finally:
             _release(token)
+        with _CACHE_LOCK:
+            _PROCESS_USER_SID = sid
+        return sid
 
     def local_appdata(self) -> str:
         value = os.environ.get("LOCALAPPDATA", "")
@@ -459,6 +479,10 @@ class Api:
         if status == STATUS_FILE_IS_A_DIRECTORY:
             raise Win32Refused("path_refused")
         raise _status_error(status, "NtCreateFile (open lock file)")
+
+    def probe_attributes(self, handle: object) -> Probe:
+        """Read directory and reparse-point attributes without reading the security descriptor."""
+        return self._attributes(handle)
 
     def describe(self, handle: object) -> Probe:
         attrs = self._attributes(handle)

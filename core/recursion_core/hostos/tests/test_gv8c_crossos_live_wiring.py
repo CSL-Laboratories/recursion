@@ -765,6 +765,32 @@ class LivePersistenceLifecycleTests(unittest.TestCase):
         srv2.start()
         srv2.close()
 
+    def test_win32_probe_attributes_and_single_walk_verify_and_acquire_lock(self) -> None:
+        from recursion_core.win32.paths import Probe
+
+        class _FastFake(RecordingFake):
+            def probe_attributes(self, handle: int) -> Probe:
+                obj, path = self._handles[handle]
+                self.calls.append(("probe_attributes", path))
+                return Probe(obj.is_dir, obj.is_reparse, None, None)
+
+        local = "D:\\FastWalk\\Local"
+        win32 = persistence_for("win32")
+        fake = _FastFake(user_sid=_TEST_SID, local_appdata=local)
+        checked, lock = win32.verify_and_acquire_lock(api=fake, service_owned=True)
+        self.addCleanup(lock.release)
+        self.assertTrue(checked.verified and lock.held)
+        self.assertEqual(f"{local}\\Recursion", checked.path)
+        described = [call[1] for call in fake.calls if call[0] == "describe"]
+        # Ancestor dirs use probe_attributes (no GetSecurityInfo); state dir and lock file are described once each.
+        self.assertEqual([f"{local}\\Recursion", f"{local}\\Recursion\\recursion-daemon.lock"], described)
+        self.assertGreaterEqual(sum(1 for call in fake.calls if call[0] == "probe_attributes"), 3)
+        with self.assertRaises(PersistenceRefused) as dup:
+            win32.verify_and_acquire_lock(api=_FastFake(user_sid=_TEST_SID, local_appdata=local, tree=fake.tree))
+        self.assertEqual(("scope_refused", "already_running"), (dup.exception.code, dup.exception.reason))
+        lock.release()
+        self.assertFalse(lock.held)
+
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 

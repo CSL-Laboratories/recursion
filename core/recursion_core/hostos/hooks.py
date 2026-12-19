@@ -308,57 +308,115 @@ class HostPersistenceService:
             lock_owner: str | None = None
             outer_listener: Callable[[InstanceLock | None], None] | None = None
             try:
-                if norm == "win32":
-                    if injected_api is not None:
-                        checked = backend.verify_state_root(create=True, repair=True, api=injected_api)
-                    else:
-                        # Create the parent folder only when state_abs is a local_appdata parent
-                        # (not the Recursion state root itself); verify_state_root creates or
-                        # tightens the protected owner-only DACL state root inside it.
-                        base_name = os.path.basename(state_abs.rstrip("\\/"))
-                        if base_name.casefold() != WIN32_STATE_NAME.casefold() and not os.path.lexists(state_abs):
-                            try:
-                                os.mkdir(state_abs)
-                            except FileExistsError:
-                                pass
-                            except OSError as exc:
-                                raise PersistenceRefused(
-                                    "scope_refused",
-                                    "state_dir_unavailable",
-                                    f"{type(exc).__name__}: {exc}",
-                                ) from None
-                        checked = backend.verify_state_root(state_abs, create=True, repair=True)
-                    expected_lock_path = backend.expected_lock_path(checked.path)
-                else:
+                if norm == "win32" and injected_api is None:
+                    # Create the parent folder only when state_abs is a local_appdata parent
+                    # (not the Recursion state root itself); verify_state_root / verify_and_acquire_lock
+                    # creates or tightens the protected owner-only DACL state root inside it.
+                    base_name = os.path.basename(state_abs.rstrip("\\/"))
+                    if base_name.casefold() != WIN32_STATE_NAME.casefold() and not os.path.lexists(state_abs):
+                        try:
+                            os.mkdir(state_abs)
+                        except FileExistsError:
+                            pass
+                        except OSError as exc:
+                            raise PersistenceRefused(
+                                "scope_refused",
+                                "state_dir_unavailable",
+                                f"{type(exc).__name__}: {exc}",
+                            ) from None
+
+                # On native Windows, a held LockFileEx handle (FILE_SHARE_NO_DELETE) kernel-pins
+                # the lock file and its directory chain against rename or unlink. When an outer
+                # supervisor lock in this exact process already holds that canonical path with a
+                # live handle verifier, verify the live state-root DACL AND re-verify the held
+                # lock handle's owner/links/volume/DACL directly without a redundant walk.
+                adopted_outer = (
+                    process_held_lock(expected_lock_path)
+                    if (norm == "win32" and injected_api is None)
+                    else None
+                )
+                if adopted_outer is not None and (
+                    adopted_outer.backend != backend.lock_backend or not adopted_outer.has_verifier
+                ):
+                    adopted_outer = None
+                if adopted_outer is not None:
                     checked = backend.verify_state_root(state_abs, create=True, repair=True)
                     expected_lock_path = backend.expected_lock_path(checked.path)
-                resolved_key = canonical_lock_key(expected_lock_path)
-                if resolved_key and resolved_key != lock_key:
-                    self._claim_key_or_refuse(resolved_key, expected_lock_path)
-                    self._unclaim_key(lock_key)
-                    lock_key = resolved_key
-
-                try:
-                    if norm == "win32":
-                        if injected_api is not None:
-                            acquired = backend.acquire_instance_lock(api=injected_api, service_owned=True)
-                        else:
+                    resolved_key = canonical_lock_key(expected_lock_path)
+                    if resolved_key and resolved_key != lock_key:
+                        self._claim_key_or_refuse(resolved_key, expected_lock_path)
+                        self._unclaim_key(lock_key)
+                        lock_key = resolved_key
+                        adopted_outer = process_held_lock(expected_lock_path)
+                        if adopted_outer is not None and (
+                            adopted_outer.backend != backend.lock_backend or not adopted_outer.has_verifier
+                        ):
+                            adopted_outer = None
+                    if adopted_outer is not None and adopted_outer.verify_held():
+                        listener = self._on_outer_lock_released
+                        if adopted_outer.add_release_listener(listener, take_ownership=True):
+                            acquired = adopted_outer
+                            lock_owner = "process"
+                            outer_listener = listener
+                    if acquired is None:
+                        try:
                             acquired = backend.acquire_instance_lock(state_abs, service_owned=True)
+                            lock_owner = "service"
+                        except PersistenceRefused as exc:
+                            if exc.reason != "already_running":
+                                raise
+                            outer = process_held_lock(expected_lock_path)
+                            if outer is None:
+                                raise
+                            listener = self._on_outer_lock_released
+                            if not outer.add_release_listener(listener, take_ownership=True):
+                                raise
+                            acquired = outer
+                            lock_owner = "process"
+                            outer_listener = listener
+                else:
+                    try:
+                        if norm == "win32" and injected_api is not None:
+                            checked, acquired = backend.verify_and_acquire_lock(
+                                create=True, repair=True, api=injected_api, service_owned=True,
+                            )
+                        else:
+                            checked, acquired = backend.verify_and_acquire_lock(
+                                state_abs, create=True, repair=True, service_owned=True,
+                            )
+                        lock_owner = "service"
+                    except PersistenceRefused as exc:
+                        if exc.reason != "already_running":
+                            raise
+                        outer = process_held_lock(expected_lock_path)
+                        if outer is None:
+                            raise
+                        if norm == "win32" and injected_api is not None:
+                            checked = backend.verify_state_root(create=True, repair=True, api=injected_api)
+                        else:
+                            checked = backend.verify_state_root(state_abs, create=True, repair=True)
+                        expected_lock_path = backend.expected_lock_path(checked.path)
+                        resolved_key = canonical_lock_key(expected_lock_path)
+                        if resolved_key and resolved_key != lock_key:
+                            self._claim_key_or_refuse(resolved_key, expected_lock_path)
+                            self._unclaim_key(lock_key)
+                            lock_key = resolved_key
+                            outer = process_held_lock(expected_lock_path)
+                            if outer is None:
+                                raise
+                        listener = self._on_outer_lock_released
+                        if not outer.add_release_listener(listener, take_ownership=True):
+                            raise
+                        acquired = outer
+                        lock_owner = "process"
+                        outer_listener = listener
                     else:
-                        acquired = backend.acquire_instance_lock(checked.path, create=False, service_owned=True)
-                    lock_owner = "service"
-                except PersistenceRefused as exc:
-                    if exc.reason != "already_running":
-                        raise
-                    outer = process_held_lock(expected_lock_path)
-                    if outer is None:
-                        raise
-                    listener = self._on_outer_lock_released
-                    if not outer.add_release_listener(listener, take_ownership=True):
-                        raise
-                    acquired = outer
-                    lock_owner = "process"
-                    outer_listener = listener
+                        expected_lock_path = backend.expected_lock_path(checked.path)
+                        resolved_key = canonical_lock_key(expected_lock_path)
+                        if resolved_key and resolved_key != lock_key:
+                            self._claim_key_or_refuse(resolved_key, expected_lock_path)
+                            self._unclaim_key(lock_key)
+                            lock_key = resolved_key
             except BaseException:
                 if acquired is not None:
                     if lock_owner == "process" and outer_listener is not None:

@@ -30,7 +30,8 @@ from recursion_core.win32 import UserLock, Win32Refused
 from recursion_core.win32.lock import LOCK_NAME as WIN32_LOCK_NAME
 from recursion_core.win32.paths import (
     STATE_NAME as WIN32_STATE_NAME, backend as win32_backend, check_owned as win32_check_owned,
-    normalize_windows_path, protected_sddl, split_root as win32_split_root, user_only_dacl,
+    normalize_windows_path, open_state_dir_checked as win32_open_state_dir_checked,
+    protected_sddl, split_root as win32_split_root, user_only_dacl,
 )
 
 __all__ = [
@@ -150,9 +151,18 @@ def process_held_lock(path: str) -> InstanceLock | None:
 class InstanceLock:
     """Held cross-OS single-instance daemon persistence lock."""
 
-    def __init__(self, path: str, backend: str, releaser: Callable[[], None], *, service_owned: bool = False) -> None:
+    def __init__(
+        self,
+        path: str,
+        backend: str,
+        releaser: Callable[[], None],
+        *,
+        service_owned: bool = False,
+        verifier: Callable[[], None] | None = None,
+    ) -> None:
         self.path, self.backend = path, backend
         self._releaser: Callable[[], None] | None = releaser
+        self._verifier: Callable[[], None] | None = verifier
         self._lock, self._held = threading.Lock(), True
         self._service_owned = bool(service_owned)
         self._release_listeners: list[Callable[[InstanceLock | None], None]] = []
@@ -175,6 +185,24 @@ class InstanceLock:
     def held(self) -> bool:
         with self._lock:
             return self._held
+
+    @property
+    def has_verifier(self) -> bool:
+        with self._lock:
+            return self._held and self._verifier is not None
+
+    def verify_held(self) -> bool:
+        """Re-verify (and repair same-user DACL on) the live held lock handle under ``self._lock``.
+
+        Holding ``self._lock`` serializes handle inspection against ``release()`` so the OS
+        handle can never be closed underneath the verifier; returns ``False`` once released.
+        """
+        with self._lock:
+            if not self._held:
+                return False
+            if self._verifier is not None:
+                self._verifier()
+            return True
 
     def add_release_listener(self, callback: Callable[[InstanceLock | None], None], *, take_ownership: bool = False) -> bool:
         """Register ``callback`` to run if this lock is released.
@@ -206,6 +234,7 @@ class InstanceLock:
                 return
             self._held = False
             releaser, self._releaser = self._releaser, None
+            verifier, self._verifier = self._verifier, None
             handoff_cb, self._handoff_listener = self._handoff_listener, None
             listeners, self._release_listeners = self._release_listeners, []
         if self._lock_key:
@@ -217,7 +246,9 @@ class InstanceLock:
                         _PROCESS_HELD_LOCKS.pop(self._lock_key, None)
         handed_off: InstanceLock | None = None
         if handoff_cb is not None and releaser is not None:
-            handed_off = InstanceLock(path=self.path, backend=self.backend, releaser=releaser, service_owned=True)
+            handed_off = InstanceLock(
+                path=self.path, backend=self.backend, releaser=releaser, service_owned=True, verifier=verifier,
+            )
             releaser = None
         try:
             if releaser is not None:
@@ -310,6 +341,20 @@ class HostPersistence:
     def verify_state_root(self, path: str | None = None, **kwargs: Any) -> StateRootCheck: raise NotImplementedError
     def acquire_instance_lock(self, state_dir: str | None = None, **kwargs: Any) -> InstanceLock: raise NotImplementedError
 
+    def verify_and_acquire_lock(
+        self,
+        state_dir: str | None = None,
+        *,
+        create: bool = True,
+        repair: bool = True,
+        service_owned: bool = False,
+        **kwargs: Any,
+    ) -> tuple[StateRootCheck, InstanceLock]:
+        """Verify the state root and acquire the single-instance lock in one operation."""
+        checked = self.verify_state_root(state_dir, create=create, repair=repair, **kwargs)
+        lock = self.acquire_instance_lock(checked.path, service_owned=service_owned, **kwargs)
+        return checked, lock
+
 
 class _PosixPersistence(HostPersistence):
     """Shared POSIX 0700 state root verification and dir_fd + flock instance locking."""
@@ -369,15 +414,21 @@ class _PosixPersistence(HostPersistence):
         os.close(dir_fd)
         return checked
 
-    def acquire_instance_lock(
-        self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME, create: bool = True, service_owned: bool = False,
-    ) -> InstanceLock:
+    def _acquire_with_check(
+        self,
+        state_dir: str | None = None,
+        *,
+        lock_name: str = POSIX_LOCK_NAME,
+        create: bool = True,
+        repair: bool = False,
+        service_owned: bool = False,
+    ) -> tuple[StateRootCheck, InstanceLock]:
         name = _validate_lock_name(lock_name)
         try:
             import fcntl
         except ImportError:
             raise PersistenceRefused("unavailable", "flock_unavailable", "fcntl.flock is unavailable on this host") from None
-        dir_fd, checked = self._open_verified_dir_fd(state_dir, create=create, repair=False)
+        dir_fd, checked = self._open_verified_dir_fd(state_dir, create=create, repair=repair)
         lock_path = os.path.join(checked.path, name)
         flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
         try:
@@ -414,7 +465,30 @@ class _PosixPersistence(HostPersistence):
                 with contextlib.suppress(OSError):
                     os.close(fd)
 
-        return InstanceLock(path=lock_path, backend=self.lock_backend, releaser=_release, service_owned=service_owned)
+        lock = InstanceLock(path=lock_path, backend=self.lock_backend, releaser=_release, service_owned=service_owned)
+        return checked, lock
+
+    def acquire_instance_lock(
+        self, state_dir: str | None = None, *, lock_name: str = POSIX_LOCK_NAME, create: bool = True, service_owned: bool = False,
+    ) -> InstanceLock:
+        _, lock = self._acquire_with_check(
+            state_dir, lock_name=lock_name, create=create, repair=False, service_owned=service_owned,
+        )
+        return lock
+
+    def verify_and_acquire_lock(
+        self,
+        state_dir: str | None = None,
+        *,
+        create: bool = True,
+        repair: bool = True,
+        lock_name: str = POSIX_LOCK_NAME,
+        service_owned: bool = False,
+        **_: Any,
+    ) -> tuple[StateRootCheck, InstanceLock]:
+        return self._acquire_with_check(
+            state_dir, lock_name=lock_name, create=create, repair=repair, service_owned=service_owned,
+        )
 
 
 def _check_posix_plan_path(value: object, kind: str, what: str) -> str:
@@ -565,17 +639,19 @@ class Win32Persistence(HostPersistence):
         state = _win32_join(normalize_windows_path(raw_root), WIN32_STATE_NAME)
         if expected_state is not None and state.casefold() != expected_state.casefold():
             raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
+        probe_attrs = getattr(real, "probe_attributes", None)
+        folder_probe = probe_attrs if callable(probe_attrs) else real.describe
         root, names = win32_split_root(state)
         handle = real.open_root(root)
         try:
-            self._require_dir_probe(real.describe(handle))
+            self._require_dir_probe(folder_probe(handle))
             for name in names[:-1]:
                 child = real.open_dir(handle, name)
                 real.release_handle(handle)
                 handle = child
                 if handle is None:
                     raise Win32Refused("localappdata_missing")
-                self._require_dir_probe(real.describe(handle))
+                self._require_dir_probe(folder_probe(handle))
             parent, handle = handle, None
             try:
                 handle = real.open_dir(parent, names[-1])
@@ -598,12 +674,24 @@ class Win32Persistence(HostPersistence):
             if not user_only_dacl(seen.dacl, sid):
                 if not repair:
                     raise Win32Refused("dacl_refused")
-                win32_check_owned(real, handle, sid, sddl)
+                win32_check_owned(real, handle, sid, sddl, seen=seen)
                 repaired = True
             return StateRootCheck(self.platform, state, self.acl_backend, True, repaired, sid)
         finally:
             if handle is not None:
                 real.release_handle(handle)
+
+    @staticmethod
+    def _make_verifier(lock: UserLock) -> Callable[[], None]:
+        def _verify() -> None:
+            try:
+                lock.verify_held()
+            except Win32Refused as exc:
+                raise _map_win32_refusal(exc) from None
+            except OSError as exc:
+                raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
+
+        return _verify
 
     def acquire_instance_lock(
         self, state_dir: str | None = None, *, api: object | None = None, service_owned: bool = False, **_: Any,
@@ -615,7 +703,53 @@ class Win32Persistence(HostPersistence):
             raise _map_win32_refusal(exc) from None
         except OSError as exc:
             raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
-        return InstanceLock(path=lock.path or "", backend=self.lock_backend, releaser=lock.release, service_owned=service_owned)
+        return InstanceLock(
+            path=lock.path or "", backend=self.lock_backend, releaser=lock.release,
+            service_owned=service_owned, verifier=self._make_verifier(lock),
+        )
+
+    def verify_and_acquire_lock(
+        self,
+        state_dir: str | None = None,
+        *,
+        create: bool = True,
+        repair: bool = True,
+        api: object | None = None,
+        service_owned: bool = False,
+        **_: Any,
+    ) -> tuple[StateRootCheck, InstanceLock]:
+        if not (create and repair):
+            checked = self.verify_state_root(state_dir, create=create, repair=repair, api=api)
+            lock = self.acquire_instance_lock(state_dir, api=api, service_owned=service_owned)
+            return checked, lock
+        real, expected_state = self._bind_api(state_dir, api)
+        try:
+            if api is not None and expected_state is not None:
+                raw_root = real.local_appdata()  # type: ignore[attr-defined]
+                if type(raw_root) is not str or not raw_root:
+                    raise Win32Refused("localappdata_missing")
+                state = _win32_join(normalize_windows_path(raw_root), WIN32_STATE_NAME)
+                if state.casefold() != expected_state.casefold():
+                    raise PersistenceRefused("request_invalid", "path_mismatch", f"expected {expected_state}, got {state}")
+            state_path, folder, _dir_sid, state_repaired = win32_open_state_dir_checked(real)
+        except Win32Refused as exc:
+            raise _map_win32_refusal(exc) from None
+        except OSError as exc:
+            raise PersistenceRefused("unavailable", "state_dir_unavailable", f"{type(exc).__name__}: {exc}") from None
+        try:
+            lock = UserLock(real).acquire_in_state_dir(real, state_path, folder, state_repaired=state_repaired)
+        except Win32Refused as exc:
+            raise _map_win32_refusal(exc) from None
+        except OSError as exc:
+            raise PersistenceRefused("unavailable", "lock_failed", f"{type(exc).__name__}: {exc}") from None
+        checked = StateRootCheck(
+            self.platform, lock.state_path or "", self.acl_backend, True, bool(lock.state_repaired), lock.owner or "",
+        )
+        held = InstanceLock(
+            path=lock.path or "", backend=self.lock_backend, releaser=lock.release,
+            service_owned=service_owned, verifier=self._make_verifier(lock),
+        )
+        return checked, held
 
 
 def persistence_for(platform: str | None = None) -> HostPersistence:

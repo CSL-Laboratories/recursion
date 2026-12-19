@@ -398,6 +398,29 @@ class ProductionLauncherMcpEnvTest(unittest.TestCase):
                 self.assertNotIn("LD_PRELOAD", env_dict)
                 self.assertFalse(os.path.exists(env_dict[ENV_MCP_CONFIG]))
 
+    def test_codex_toml_override_encodes_non_bmp_unicode_scalars(self) -> None:
+        import tomllib
+
+        from recursion_core.routes._mcp_inject import apply_codex_mcp_argv, build_mcp_server_spec
+
+        astral = "\U0001f680"
+        sock = f"/run/user/1000/rec-{astral}/control.sock"
+        py_exe = f"/opt/py-{astral}/python3"
+        spec = build_mcp_server_spec(
+            sock,
+            python_executable=py_exe,
+            extensions_enabled=True,
+            extra_env={"RECURSION_TENANT": f"run-{astral}"},
+        )
+        argv = apply_codex_mcp_argv(["codex", "app-server"], spec)
+        overrides = [argv[i + 1] for i in range(len(argv)) if argv[i] == "-c"]
+        parsed = tomllib.loads("\n".join(overrides))
+        rec = parsed["mcp_servers"]["recursion"]
+        self.assertEqual(py_exe, rec["command"])
+        self.assertEqual(["-m", MCP_MODULE, "--socket", sock], rec["args"])
+        self.assertEqual(sock, rec["env"][ENV_CONTROL_SOCKET])
+        self.assertEqual(f"run-{astral}", rec["env"]["RECURSION_TENANT"])
+
 
 if __name__ == "__main__":
     unittest.main()

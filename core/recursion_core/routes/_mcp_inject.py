@@ -491,11 +491,15 @@ def resolve_mcp_request(
 
 
 def _toml_str(value: str) -> str:
-    return json.dumps(value, ensure_ascii=True)
+    from recursion_core.control.codex_config import toml_string
+
+    return toml_string(value)
 
 
 def _toml_str_list(values: Sequence[str]) -> str:
-    return json.dumps(list(values), separators=(",", ":"), ensure_ascii=True)
+    from recursion_core.control.codex_config import toml_string
+
+    return "[" + ",".join(toml_string(v) for v in values) + "]"
 
 
 def apply_claude_mcp_argv(argv: Sequence[str], config_path: str) -> list[str]:

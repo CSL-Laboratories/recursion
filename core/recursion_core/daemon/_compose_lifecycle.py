@@ -20,6 +20,7 @@ import os
 from typing import Any
 
 from recursion_core.control import hooks as control_hooks
+from recursion_core.control_transport import UnixControlServer
 from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.hostos.persistence import (
     POSIX_LOCK_NAME,
@@ -164,12 +165,15 @@ def start_composition_runtime(
         raise
     try:
         lineage = RunLineageStore(state_dir=state_dir)
-        mcp_server = build_engine_mcp_server(runtime_dir, control, lineage=lineage)
-        mcp_server.start()
+        engine_mcp_socket = None
+        if isinstance(server, UnixControlServer):
+            mcp_server = build_engine_mcp_server(runtime_dir, control, lineage=lineage)
+            mcp_server.start()
+            engine_mcp_socket = mcp_server.path
         configure = getattr(starter, "configure_mcp", None)
         if callable(configure):
             configure(
-                engine_mcp_socket=mcp_server.path,
+                engine_mcp_socket=engine_mcp_socket,
                 control_socket=getattr(server, "path", None),
                 lineage=lineage,
             )

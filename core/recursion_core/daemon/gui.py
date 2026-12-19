@@ -26,10 +26,10 @@ the page (``gui.surface``), so a Stop cut short this way names no run at all.
 from collections.abc import Mapping
 import io
 import socket
-from socketserver import ThreadingMixIn
+from socketserver import TCPServer, ThreadingMixIn
 from threading import Lock, Thread
 import time
-from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+from wsgiref.simple_server import ServerHandler, WSGIRequestHandler, WSGIServer
 from urllib.parse import unquote
 
 from recursion_core.gui import compose
@@ -72,6 +72,9 @@ MAX_LIVE_THREADS = 64     # connection threads alive at once, those of connectio
 DRAIN_CAP_BYTES = 1 << 20  # unread request bytes read and dropped after the answer, at most
 DRAIN_DEADLINE_S = 1.0     # and for at most this long, from the end of the answer
 MAX_DRAIN_THREADS = 8      # connections drained at once; past this a connection is not drained
+KEEPALIVE_IDLE_S = 2.0     # max idle wait between requests on a persistent HTTP/1.1 connection
+MAX_KEEPALIVE_REQUESTS = 256  # max requests served on one persistent HTTP/1.1 connection
+LISTEN_BACKLOG = 64        # TCP listen queue size (avoids burst SYN resets on busy runners)
 
 
 class _DeadlineReader(io.RawIOBase):
@@ -119,23 +122,122 @@ def _drain_after_answer(sock, deadline, cap=DRAIN_CAP_BYTES):
         cap -= got
 
 
+class _BoundedInput:
+    """WSGI input wrapper that never reads past ``Content-Length`` and records exact consumption."""
+
+    def __init__(self, rfile, length):
+        self._rfile = rfile
+        self.remaining = length  # int >= 0 when Content-Length is exact, else None
+
+    def read(self, size=-1):
+        if self.remaining is None:
+            return self._rfile.read(size)
+        if self.remaining <= 0 or size == 0:
+            return b""
+        want = self.remaining if (size is None or size < 0) else min(size, self.remaining)
+        data = self._rfile.read(want)
+        self.remaining -= len(data)
+        return data
+
+    def readline(self, size=-1):
+        if self.remaining is None:
+            return self._rfile.readline(size)
+        if self.remaining <= 0 or size == 0:
+            return b""
+        want = self.remaining if (size is None or size < 0) else min(size, self.remaining)
+        data = self._rfile.readline(want)
+        self.remaining -= len(data)
+        return data
+
+
 class _AnswerWriter(io.BufferedIOBase):
     """The connection's writes, as ``socketserver`` makes them, noting whether any answer byte went out."""
 
     def __init__(self, sock):
         self._sock, self.sent = sock, False
+        self._buf = bytearray()
+        self._buffering = False
 
     def writable(self):
         return True
 
     def write(self, data):
+        with memoryview(data) as view:
+            n = view.nbytes
+            if self._buffering:
+                self._buf += view
+        if self._buffering:
+            if len(self._buf) >= 65536:
+                self.flush()
+            return n
         self._sock.sendall(data)
         self.sent = True
-        with memoryview(data) as view:
-            return view.nbytes
+        return n
+
+    def flush(self):
+        if self._buf:
+            payload = bytes(self._buf)
+            self._buf.clear()
+            self._sock.sendall(payload)
+            self.sent = True
+
+
+class _WsgiHandler(ServerHandler):
+    """WSGI handler that coalesces headers+body and negotiates opt-in HTTP/1.1 keep-alive."""
+
+    def __init__(self, stdin, stdout, stderr, environ, *, want_keepalive=False, body_input=None, can_keepalive=None):
+        super().__init__(stdin, stdout, stderr, environ, multithread=False)
+        self.http_version = "1.1" if want_keepalive else "1.0"
+        self._want_keepalive = want_keepalive
+        self._body_input = body_input
+        self._can_keepalive = can_keepalive
+        self.keep_alive = False
+
+    def cleanup_headers(self):
+        super().cleanup_headers()
+        if not self._want_keepalive:
+            return
+        try:
+            code = int(self.status.split(" ", 1)[0])
+        except (AttributeError, ValueError, IndexError):
+            code = 500
+        body_done = self._body_input is not None and self._body_input.remaining == 0
+        allowed = (
+            200 <= code < 400 and code not in (204, 304)
+            and "Content-Length" in self.headers
+            and body_done
+            and (self._can_keepalive is None or self._can_keepalive())
+        )
+        if allowed:
+            self.headers["Connection"] = "keep-alive"
+            self.keep_alive = True
+        else:
+            self.headers["Connection"] = "close"
+            self.keep_alive = False
+
+
+def _connection_tokens(headers):
+    tokens = set()
+    for raw in headers.get_all("Connection", ()):
+        for item in raw.split(","):
+            tok = item.strip().lower()
+            if tok:
+                tokens.add(tok)
+    return tokens
+
+
+def _declared_body_length(headers):
+    raw = headers.get("Content-Length")
+    if raw is None:
+        return 0
+    if type(raw) is str and raw.isascii() and raw.isdigit() and len(raw) <= 12:
+        return int(raw)
+    return None
 
 
 class _Handler(WSGIRequestHandler):
+    disable_nagle_algorithm = True
+
     def setup(self):
         super().setup()
         self.connection.settimeout(RECV_TIMEOUT_S)
@@ -143,10 +245,56 @@ class _Handler(WSGIRequestHandler):
         self._reader = _DeadlineReader(self.connection, time.monotonic() + HEADER_DEADLINE_S)
         self.rfile = io.BufferedReader(self._reader)
 
+    def _want_keepalive(self):
+        if self.request_version != "HTTP/1.1" or self.command not in ("GET", "POST"):
+            return False
+        tokens = _connection_tokens(self.headers)
+        return "keep-alive" in tokens and "close" not in tokens
+
     def handle(self):
         self.wfile = self._answer = _AnswerWriter(self.connection)
+        served = 0
         try:
-            super().handle()
+            while served < MAX_KEEPALIVE_REQUESTS:
+                self._answer.sent = False
+                self._answer._buffering = False
+                self._answer._buf.clear()
+                self.raw_requestline = self.rfile.readline(65537)
+                if not self.raw_requestline:
+                    return
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(414)
+                    return
+                if served > 0:
+                    self._reader.deadline = time.monotonic() + HEADER_DEADLINE_S
+                if not self.parse_request():
+                    return
+                want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and self._want_keepalive()
+                body_len = _declared_body_length(self.headers) if want_ka else None
+                body_input = _BoundedInput(self.rfile, body_len) if want_ka else None
+                wsgi_in = body_input if body_input is not None else self.rfile
+                handler = _WsgiHandler(
+                    wsgi_in, self.wfile, self.get_stderr(), self.get_environ(),
+                    want_keepalive=want_ka,
+                    body_input=body_input,
+                    can_keepalive=lambda: self.server.can_keepalive(self.connection),
+                )
+                handler.request_handler = self
+                self._answer._buffering = True
+                try:
+                    handler.run(self.server.get_app())
+                    self.wfile.flush()
+                finally:
+                    self._answer._buffering = False
+                served += 1
+                if not handler.keep_alive:
+                    return
+                if not self.server.park_keepalive(self.connection):
+                    return
+                self._reader.deadline = time.monotonic() + KEEPALIVE_IDLE_S
         except OSError:
             pass  # a slow or vanished client: its deadline, its timeout or the server closed the read
 
@@ -195,6 +343,7 @@ class _Server(ThreadingMixIn, WSGIServer):
     client gone) or was evicted to make room is not drained at all.
     """
     daemon_threads = True
+    request_queue_size = LISTEN_BACKLOG
 
     def __init__(self, *args):
         self._gate = Lock()
@@ -203,7 +352,14 @@ class _Server(ThreadingMixIn, WSGIServer):
         self._working = {}    # connections whose request is being answered -> is it a Stop
         self._draining = set()  # answered connections whose unread request bytes are being dropped
         self._evicted = set()   # connections shut to make room: never drained
+        self._shutting_down = False
         super().__init__(*args)
+
+    def server_bind(self):
+        """Bind loopback directly without HTTPServer's blocking socket.getfqdn() reverse-DNS lookup."""
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+        self.setup_environ()
 
     def process_request(self, request, client_address):
         evicted = None
@@ -277,10 +433,44 @@ class _Server(ThreadingMixIn, WSGIServer):
         with self._gate:
             self._reading.pop(request, None)
             self._working.pop(request, None)
-            if request in self._evicted or len(self._draining) >= MAX_DRAIN_THREADS:
+            if self._shutting_down or request in self._evicted or len(self._draining) >= MAX_DRAIN_THREADS:
                 return False
             self._draining.add(request)
             return True
+
+    def can_keepalive(self, request):
+        """True if ``request`` may stay open for a subsequent HTTP/1.1 request."""
+        with self._gate:
+            if self._shutting_down or request in self._evicted:
+                return False
+            # Never hold a keep-alive slot for Stop or encroach on Stop's reserved reader slots.
+            if self._working.get(request):
+                return False
+            return len(self._reading) + max(0, len(self._working) - 1) < MAX_REQUEST_THREADS
+
+    def park_keepalive(self, request):
+        """Release the working slot and return an HTTP/1.1 connection to the evictable reader pool."""
+        with self._gate:
+            self._working.pop(request, None)
+            if self._shutting_down or request in self._evicted:
+                return False
+            if len(self._reading) + len(self._working) >= MAX_REQUEST_THREADS:
+                return False
+            self._reading[request] = None
+            return True
+
+    def close_idle_connections(self):
+        """Shut down idle reader/keep-alive sockets so server shutdown never waits on idle clients."""
+        with self._gate:
+            self._shutting_down = True
+            idle = list(self._reading)
+            self._reading.clear()
+            self._evicted.update(idle)
+        for sock in idle:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _forget(self, request):
         """Once for each connection given a thread: when that thread ends, or when it could not be started."""
@@ -323,6 +513,7 @@ class LoopbackGUI:
         return self.server.server_address
 
     def __exit__(self, *_):
+        self.server.close_idle_connections()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()

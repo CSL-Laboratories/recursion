@@ -222,64 +222,193 @@ function unquote(s) {
 }
 const kidsOf = (node, tag) => (node.children || []).filter((k) => k.tag === tag);
 
-function tableView(node) {
-  const [head, ...rows] = kidsOf(node, "tr");
-  const cell = (k) => {
-    const raw = k.text || "";
-    const num = /^-?\d/.test(raw);
-    return h("td", { class: num ? "num" : null }, num ? raw : unquote(raw));
-  };
-  return h("table", null,
-    head ? h("thead", null, h("tr", null, kidsOf(head, "th").map((k) => h("th", { scope: "col" }, k.text)))) : null,
-    h("tbody", null, rows.map((r) => h("tr", null, kidsOf(r, "td").map(cell)))));
+const CARD_STATE = new WeakMap();
+const SLOT_STATE = new WeakMap();
+function setTextIfChanged(el, txt) {
+  const s = String(txt);
+  if (el.textContent !== s) el.textContent = s;
 }
 
-function chartView(points) {
-  const parsed = points.map((p) => {
+function parseTableData(node) {
+  const [head, ...rows] = kidsOf(node, "tr");
+  const heads = head ? kidsOf(head, "th").map((k) => String(k.text || "")) : null;
+  const body = rows.map((r) => kidsOf(r, "td").map((k) => {
+    const raw = k.text || "";
+    const num = /^-?\d/.test(raw);
+    return { num, text: num ? raw : unquote(raw) };
+  }));
+  return { heads, body };
+}
+
+function tableView(node) {
+  const { heads, body } = parseTableData(node);
+  const headCells = heads ? heads.map((t) => h("th", { scope: "col" }, t)) : null;
+  const bodyRows = body.map((row) => row.map((c) => h("td", { class: c.num ? "num" : null }, c.text)));
+  const el = h("table", null,
+    headCells ? h("thead", null, h("tr", null, headCells)) : null,
+    h("tbody", null, bodyRows.map((cells) => h("tr", null, cells))));
+  CARD_STATE.set(el, { headCells, bodyRows });
+  return el;
+}
+
+function canPatchTable(tableEl, data) {
+  const st = CARD_STATE.get(tableEl);
+  if (!st || Boolean(data.heads) !== Boolean(st.headCells)) return false;
+  if (data.heads && data.heads.length !== st.headCells.length) return false;
+  if (data.body.length !== st.bodyRows.length) return false;
+  for (let r = 0; r < data.body.length; r++) {
+    if (data.body[r].length !== st.bodyRows[r].length) return false;
+  }
+  return true;
+}
+
+function patchTable(tableEl, data) {
+  const st = CARD_STATE.get(tableEl);
+  if (data.heads) for (let i = 0; i < data.heads.length; i++) setTextIfChanged(st.headCells[i], data.heads[i]);
+  for (let r = 0; r < data.body.length; r++) {
+    for (let c = 0; c < data.body[r].length; c++) {
+      const td = st.bodyRows[r][c], cell = data.body[r][c];
+      const cls = cell.num ? "num" : "";
+      if (td.className !== cls) td.className = cls;
+      setTextIfChanged(td, cell.text);
+    }
+  }
+}
+
+function parsePoints(points) {
+  return points.map((p) => {
     const m = /^(.*): (\S+) (.*)$/.exec(p.text || "") || [];
     return { label: m[1] || p.text, value: m[2] || "", unit: m[3] || "", bar: Number(p.attrs["data-bar"]) };
   });
+}
+
+function chartView(points) {
+  const parsed = parsePoints(points);
   if (parsed.length <= 4) {
-    return h("div", { class: "metric-cards" }, parsed.map((p) =>
-      h("div", { class: "metric-card" }, h("b", null, p.value === "null" ? "Unknown" : p.value), h("span", null, p.label + " - " + p.unit))));
+    const items = parsed.map((p) => {
+      const valEl = h("b", null, p.value === "null" ? "Unknown" : p.value);
+      const lblEl = h("span", null, p.label + " - " + p.unit);
+      return { el: h("div", { class: "metric-card" }, valEl, lblEl), valEl, lblEl };
+    });
+    return { el: h("div", { class: "metric-cards" }, items.map((x) => x.el)), mode: "cards", count: parsed.length, items };
   }
-  return h("ul", { class: "chart" }, parsed.map((p) => {
-    const fill = h("i");
-    if (Number.isFinite(p.bar)) fill.style.width = Math.max(0, Math.min(100, p.bar * 5)) + "%";
-    return h("li", null, h("span", null, p.label + ": " + p.value + " " + p.unit), h("span", { class: "bar" }, fill));
-  }));
+  const items = parsed.map((p) => {
+    const fillEl = h("i");
+    if (Number.isFinite(p.bar)) fillEl.style.width = Math.max(0, Math.min(100, p.bar * 5)) + "%";
+    const textEl = h("span", null, p.label + ": " + p.value + " " + p.unit);
+    return { el: h("li", null, textEl, h("span", { class: "bar" }, fillEl)), textEl, fillEl };
+  });
+  return { el: h("ul", { class: "chart" }, items.map((x) => x.el)), mode: "bars", count: parsed.length, items };
 }
 
 function inertAction(label, note) {
-  return h("button", { type: "button", class: "btn", "aria-describedby": null, on: { click: () => {
-    note.textContent = "\"" + label + "\" is an effectful S1 action: only the host's approval sheet (S0) can run it. Nothing was dispatched.";
-  } } }, label);
+  const btn = h("button", { type: "button", class: "btn", "aria-describedby": null }, label);
+  btn.addEventListener("click", () => {
+    note.textContent = "\"" + btn.textContent + "\" is an effectful S1 action: only the host's approval sheet (S0) can run it. Nothing was dispatched.";
+  });
+  return btn;
+}
+
+function splitWidgetNode(node) {
+  const type = (node.attrs && node.attrs["data-type"]) || "";
+  const seq = [], points = [], controls = [], actions = [];
+  for (const k of node.children || []) {
+    if (k.tag === "h2") seq.push({ kind: "h2", text: k.text || "" });
+    else if (k.tag === "table") seq.push({ kind: "table", node: k, data: parseTableData(k) });
+    else if (k.tag === "li") points.push(k);
+    else if (k.tag === "p") seq.push({ kind: "p", text: unquote(k.text) });
+    else if (k.tag === "blockquote") seq.push({ kind: "blockquote", text: unquote(k.text) });
+    else if (k.tag === "figure") seq.push({ kind: "figure", node: k });
+    else if (k.tag === "output") controls.push({ label: (k.aria && k.aria.label) || "", text: unquote(k.text) });
+    else if (k.tag === "button" && type === "CitationCard") seq.push({ kind: "cite", text: "Source: " + k.text });
+    else if (k.tag === "button") actions.push(k.text);
+  }
+  return { type, seq, points, controls, actions };
 }
 
 function widgetView(node) {
-  const type = node.attrs["data-type"] || "";
+  const { type, seq, points, controls, actions } = splitWidgetNode(node);
   const card = h("article", { class: "widget", "data-type": type, "aria-label": "S1 widget " + type });
   const note = h("p", { class: "note", role: "status" });
-  const points = [], controls = [], actions = [];
-  for (const k of node.children || []) {
-    if (k.tag === "h2") card.append(h("h4", { class: "widget-title" }, k.text));
-    else if (k.tag === "table") card.append(tableView(k));
-    else if (k.tag === "li") points.push(k);
-    else if (k.tag === "p") card.append(h("p", null, unquote(k.text)));
-    else if (k.tag === "blockquote") card.append(h("blockquote", null, unquote(k.text)));
-    else if (k.tag === "figure") card.append(h("figure", { "aria-label": k.aria.label || "media preview" },
-      h("span", null, "Media preview: " + (k.aria.label || "")),
-      kidsOf(k, "figcaption").map((c) => h("figcaption", null, unquote(c.text)))));
-    else if (k.tag === "output") controls.push(h("div", { class: "control" }, h("span", null, k.aria.label || ""),
-      h("output", null, unquote(k.text))));
-    else if (k.tag === "button" && type === "CitationCard") card.append(h("p", { class: "mono" }, "Source: " + k.text));
-    else if (k.tag === "button") actions.push(k.text);
+  const parts = [];
+  for (const item of seq) {
+    let el = null;
+    if (item.kind === "h2") el = h("h4", { class: "widget-title" }, item.text);
+    else if (item.kind === "table") el = tableView(item.node);
+    else if (item.kind === "p") el = h("p", null, item.text);
+    else if (item.kind === "blockquote") el = h("blockquote", null, item.text);
+    else if (item.kind === "cite") el = h("p", { class: "mono" }, item.text);
+    else if (item.kind === "figure") {
+      const k = item.node;
+      el = h("figure", { "aria-label": k.aria.label || "media preview" },
+        h("span", null, "Media preview: " + (k.aria.label || "")),
+        kidsOf(k, "figcaption").map((c) => h("figcaption", null, unquote(c.text))));
+    }
+    if (el) { card.append(el); parts.push({ kind: item.kind, el }); }
   }
-  if (points.length) card.append(chartView(points));
-  if (controls.length) card.append(h("div", { class: "controls" }, controls));
-  if (actions.length) card.append(h("div", { class: "widget-actions" }, actions.map((a) => inertAction(a, note))));
+  let pointState = { mode: "none", count: 0, items: [] };
+  if (points.length) {
+    pointState = chartView(points);
+    card.append(pointState.el);
+  }
+  const controlEls = controls.map((c) => {
+    const lblEl = h("span", null, c.label);
+    const outEl = h("output", null, c.text);
+    return { el: h("div", { class: "control" }, lblEl, outEl), lblEl, outEl };
+  });
+  if (controlEls.length) card.append(h("div", { class: "controls" }, controlEls.map((c) => c.el)));
+  const actionBtns = actions.map((a) => inertAction(a, note));
+  if (actionBtns.length) card.append(h("div", { class: "widget-actions" }, actionBtns));
   card.append(note);
+  CARD_STATE.set(card, { type, parts, pointState, controlEls, actionBtns });
   return card;
+}
+
+function canPatchWidgetCard(card, node) {
+  const st = CARD_STATE.get(card);
+  if (!st) return false;
+  const sp = splitWidgetNode(node);
+  if (sp.type !== st.type || sp.seq.length !== st.parts.length) return false;
+  if (sp.controls.length !== st.controlEls.length || sp.actions.length !== st.actionBtns.length) return false;
+  const ptMode = sp.points.length === 0 ? "none" : (sp.points.length <= 4 ? "cards" : "bars");
+  if (sp.points.length !== st.pointState.count || ptMode !== st.pointState.mode) return false;
+  for (let i = 0; i < sp.seq.length; i++) {
+    const kind = sp.seq[i].kind;
+    if (kind !== st.parts[i].kind || kind === "figure") return false;
+    if (kind === "table" && !canPatchTable(st.parts[i].el, sp.seq[i].data)) return false;
+  }
+  return sp;
+}
+
+function patchWidgetCard(card, sp) {
+  const st = CARD_STATE.get(card);
+  for (let i = 0; i < sp.seq.length; i++) {
+    const item = sp.seq[i], part = st.parts[i];
+    if (item.kind === "table") patchTable(part.el, item.data);
+    else setTextIfChanged(part.el, item.text);
+  }
+  if (sp.points.length) {
+    const parsed = parsePoints(sp.points);
+    if (st.pointState.mode === "cards") {
+      for (let i = 0; i < parsed.length; i++) {
+        const p = parsed[i], it = st.pointState.items[i];
+        setTextIfChanged(it.valEl, p.value === "null" ? "Unknown" : p.value);
+        setTextIfChanged(it.lblEl, p.label + " - " + p.unit);
+      }
+    } else {
+      for (let i = 0; i < parsed.length; i++) {
+        const p = parsed[i], it = st.pointState.items[i];
+        setTextIfChanged(it.textEl, p.label + ": " + p.value + " " + p.unit);
+        const w = Number.isFinite(p.bar) ? Math.max(0, Math.min(100, p.bar * 5)) + "%" : "";
+        if (it.fillEl.style && it.fillEl.style.width !== w) it.fillEl.style.width = w;
+      }
+    }
+  }
+  for (let i = 0; i < sp.controls.length; i++) {
+    setTextIfChanged(st.controlEls[i].lblEl, sp.controls[i].label);
+    setTextIfChanged(st.controlEls[i].outEl, sp.controls[i].text);
+  }
+  for (let i = 0; i < sp.actions.length; i++) setTextIfChanged(st.actionBtns[i], sp.actions[i]);
 }
 
 function validRegion(r) {
@@ -368,7 +497,91 @@ export function paintPlan(plan, canvas, patch) {
   return { mode: "full", drawn, regions: 1 };
 }
 
+function planSummaryText(plan) {
+  return (plan.counts ? plan.counts.commands : 0) + " cmds - " + plan.estimated_ops + " ops - " +
+    (plan.fits_120hz_budget ? "fits 120 Hz" : "over 120 Hz budget");
+}
+
+function buildFoot(doc, plan, patch) {
+  const sVer = h("span", null, "S1 " + doc.version);
+  const sDoc = h("span", null, "doc " + String(doc.digest || "").slice(0, 12));
+  const sPlan = h("span", null, "plan " + String(plan.digest || "").slice(0, 12));
+  const sTarget = h("span", null, plan.target || "");
+  const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
+  const sPatch = h("span", { hidden: !patchLabel }, patchLabel);
+  sPatch.hidden = !patchLabel;
+  const el = h("div", { class: "widget-foot" }, sVer, sDoc, sPlan, sTarget, sPatch);
+  return { el, sVer, sDoc, sPlan, sTarget, sPatch };
+}
+
+function patchFoot(foot, doc, plan, patch) {
+  setTextIfChanged(foot.sVer, "S1 " + doc.version);
+  setTextIfChanged(foot.sDoc, "doc " + String(doc.digest || "").slice(0, 12));
+  setTextIfChanged(foot.sPlan, "plan " + String(plan.digest || "").slice(0, 12));
+  setTextIfChanged(foot.sTarget, plan.target || "");
+  const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
+  setTextIfChanged(foot.sPatch, patchLabel);
+  const hide = !patchLabel;
+  if (foot.sPatch.hidden !== hide) {
+    if (hide) foot.sPatch.setAttribute("hidden", "");
+    else if (typeof foot.sPatch.removeAttribute === "function") foot.sPatch.removeAttribute("hidden");
+    foot.sPatch.hidden = hide;
+  }
+}
+
+function tryUpdateWidgetSetInPlace(prevSet, docs) {
+  const prevSlots = prevSet ? SLOT_STATE.get(prevSet) : null;
+  if (!prevSet || !prevSlots || prevSet.isConnected === false || docs.length === 0 || docs.length !== prevSlots.length) {
+    return false;
+  }
+  for (let i = 0; i < docs.length; i++) if (!docs[i] || docs[i].code !== "ok") return false;
+  const canDomMutate = typeof prevSet.insertBefore === "function" && typeof prevSet.removeChild === "function";
+  const slotPlans = new Array(docs.length);
+  for (let idx = 0; idx < docs.length; idx++) {
+    const slot = prevSlots[idx];
+    if (canDomMutate && (slot.details.parentNode !== prevSet || !slot.canvas.parentNode)) return false;
+    const sections = (docs[idx].nodes || []).filter((n) => n && n.tag === "section");
+    let matched = sections.length === slot.cards.length ? new Array(sections.length) : null;
+    if (matched) {
+      for (let i = 0; i < sections.length; i++) {
+        const sp = canPatchWidgetCard(slot.cards[i], sections[i]);
+        if (!sp) { matched = null; break; }
+        matched[i] = sp;
+      }
+    }
+    if (!matched && !canDomMutate) return false;
+    slotPlans[idx] = { sections, matched };
+  }
+  for (let idx = 0; idx < docs.length; idx++) {
+    const doc = docs[idx], slot = prevSlots[idx], spPlan = slotPlans[idx];
+    if (spPlan.matched) {
+      for (let i = 0; i < spPlan.matched.length; i++) patchWidgetCard(slot.cards[i], spPlan.matched[i]);
+    } else {
+      for (const oldCard of slot.cards) if (oldCard.parentNode === prevSet) prevSet.removeChild(oldCard);
+      const nextCards = spPlan.sections.map((n) => widgetView(n));
+      for (const card of nextCards) prevSet.insertBefore(card, slot.details);
+      slot.cards = nextCards;
+    }
+    const plan = doc.plan || {}, patch = doc.render_patch || null;
+    const label = "Render plan preview of " + (doc.widgets || []).length + " S1 widgets";
+    if (slot.canvas.getAttribute("aria-label") !== label) slot.canvas.setAttribute("aria-label", label);
+    setTextIfChanged(slot.summaryStats, planSummaryText(plan));
+    slot.state.plan = plan;
+    slot.state.patch = patch;
+    if (slot.details.open) {
+      slot.state.painted = true;
+      paintPlan(plan, slot.canvas, patch);
+    } else {
+      slot.state.painted = false;
+    }
+    patchFoot(slot.foot, doc, plan, patch);
+  }
+  return true;
+}
+
 export function widgetSet(compiled, prevSet) {
+  const docs = compiled || [];
+  if (tryUpdateWidgetSetInPlace(prevSet, docs)) return prevSet;
   const set = h("div", { class: "widget-set" });
   const prevPlans = new Map();
   if (prevSet && typeof prevSet.querySelectorAll === "function") {
@@ -378,17 +591,24 @@ export function widgetSet(compiled, prevSet) {
       if (slot !== null && cv) prevPlans.set(slot, { canvas: cv, open: Boolean(det.open) });
     }
   }
-  const docs = compiled || [];
+  const slots = [];
+  let allOk = docs.length > 0;
   for (let idx = 0; idx < docs.length; idx++) {
     const doc = docs[idx];
-    if (doc.code !== "ok") {
+    if (!doc || doc.code !== "ok") {
+      allOk = false;
       set.append(h("div", { class: "widget refused", role: "note" },
         h("h4", { class: "widget-title" }, "S1 widget refused"),
-        h("p", { class: "mono" }, (doc.stage || "admission") + ": " + (doc.detail || "refused")),
+        h("p", { class: "mono" }, ((doc && doc.stage) || "admission") + ": " + ((doc && doc.detail) || "refused")),
         h("p", { class: "note" }, "Nothing from this document was drawn.")));
       continue;
     }
-    for (const node of doc.nodes || []) if (node.tag === "section") set.append(widgetView(node));
+    const cards = [];
+    for (const node of doc.nodes || []) if (node && node.tag === "section") {
+      const card = widgetView(node);
+      cards.push(card);
+      set.append(card);
+    }
     const plan = doc.plan || {};
     const patch = doc.render_patch || null;
     const slotKey = String(idx);
@@ -397,22 +617,26 @@ export function widgetSet(compiled, prevSet) {
     const canvas = prev ? prev.canvas : h("canvas", { role: "img", "aria-label": label });
     canvas.setAttribute("aria-label", label);
     const isOpen = Boolean(prev && prev.open);
+    const summaryStats = h("span", { class: "mono" }, planSummaryText(plan));
     const details = h("details", { class: "card plan", "data-widget-slot": slotKey, open: isOpen },
-      h("summary", null, h("span", { class: "card-title" }, "Render plan"),
-        h("span", { class: "mono" }, (plan.counts ? plan.counts.commands : 0) + " cmds - " + plan.estimated_ops + " ops - " +
-          (plan.fits_120hz_budget ? "fits 120 Hz" : "over 120 Hz budget"))),
+      h("summary", null, h("span", { class: "card-title" }, "Render plan"), summaryStats),
       h("div", { class: "card-body" }, canvas));
-    let painted = false;
+    const state = { plan, patch, painted: false };
     if (isOpen) {
-      painted = true;
+      state.painted = true;
       paintPlan(plan, canvas, patch);
     }
-    details.addEventListener("toggle", () => { if (details.open && !painted) { painted = true; paintPlan(plan, canvas, patch); } });
-    const patchLabel = patch ? (patch.full ? "patch full" : "patch " + (patch.region_count | 0) + " dirty") : "";
-    set.append(details, h("div", { class: "widget-foot" }, h("span", null, "S1 " + doc.version),
-      h("span", null, "doc " + String(doc.digest || "").slice(0, 12)), h("span", null, "plan " + String(plan.digest || "").slice(0, 12)),
-      h("span", null, plan.target || ""), patchLabel ? h("span", null, patchLabel) : null));
+    details.addEventListener("toggle", () => {
+      if (details.open && !state.painted) {
+        state.painted = true;
+        paintPlan(state.plan, canvas, state.patch);
+      }
+    });
+    const foot = buildFoot(doc, plan, patch);
+    set.append(details, foot.el);
+    slots.push({ cards, details, summaryStats, canvas, foot, state });
   }
+  if (allOk) SLOT_STATE.set(set, slots);
   return set;
 }
 

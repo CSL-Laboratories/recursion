@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from recursion_core.routes import contract as c
+from recursion_core.routes._mcp_inject import prepare_engine_mcp
 from recursion_core.routes.base import Deadline, RouteAdapter, _Protocol, output_limit
 from recursion_core.routes.launch import OutputLimit
 from recursion_core.subscription_routes import (
@@ -81,57 +82,63 @@ class WrapperRouteAdapter(RouteAdapter):
         env["HOME"] = home
         try:
             argv = self._argv(request)
-            if self.engine == "cursor":
-                _decision, process = guard_cursor_then_spawn(
-                    self._launcher,
-                    argv,
-                    env,
-                    route_home=home,
-                    wrapper=self._pin,
-                    parent_env=self._parent_env,
-                    operator_home=self._operator_home,
-                )
-            else:
-                version, binary_path, launcher_path, agy_pin = self._pin
-                _decision, process = guard_antigravity_then_spawn(
-                    self._launcher,
-                    argv,
-                    env,
-                    version=version,
-                    binary_path=binary_path,
-                    launcher_path=launcher_path,
-                    pin=agy_pin,
-                    route_home=home,
-                    parent_env=self._parent_env,
-                    operator_home=self._operator_home,
-                )
+            mcp_ctx = prepare_engine_mcp(self.engine, request, self._parent_env)
         except c.RouteError as err:
             return c.result(rid, err.code, detail=err.detail)
-        except SubscriptionRouteRefused as err:
-            return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail=err.cause)
-        except OSError as err:
-            return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
-        events: list[dict] = []
-        try:
-            result = self._driver(process, request, deadline_at, events)
-            over = output_limit(process)
-            if over is not None:
-                if isinstance(result, dict) and isinstance(result.get("events"), list):
-                    events = result["events"]  # what the drive reported, its usage event included, stays
-                raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
-            return result
-        except Deadline:
-            process.fence("deadline")
-            return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
-        except _Protocol as err:
-            process.fence("protocol_error")
-            return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
-        except OutputLimit as err:
-            # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
-            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
-        except OSError as err:
-            process.fence("io_error")
-            return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
-        except BaseException:
-            process.fence("unexpected_error")
-            raise
+        with mcp_ctx as mcp_inj:
+            guarded_launcher = mcp_inj.wrap_post_guard_launcher(self._launcher)
+            try:
+                if self.engine == "cursor":
+                    _decision, process = guard_cursor_then_spawn(
+                        guarded_launcher,
+                        argv,
+                        env,
+                        route_home=home,
+                        wrapper=self._pin,
+                        parent_env=self._parent_env,
+                        operator_home=self._operator_home,
+                    )
+                else:
+                    version, binary_path, launcher_path, agy_pin = self._pin
+                    _decision, process = guard_antigravity_then_spawn(
+                        guarded_launcher,
+                        argv,
+                        env,
+                        version=version,
+                        binary_path=binary_path,
+                        launcher_path=launcher_path,
+                        pin=agy_pin,
+                        route_home=home,
+                        parent_env=self._parent_env,
+                        operator_home=self._operator_home,
+                    )
+            except c.RouteError as err:
+                return c.result(rid, err.code, detail=err.detail)
+            except SubscriptionRouteRefused as err:
+                return c.result(rid, c.SUBSCRIPTION_ROUTE_REFUSED, detail=err.cause)
+            except OSError as err:
+                return c.result(rid, c.ENGINE_ERROR, detail=f"launch failed: {type(err).__name__}")
+            events: list[dict] = []
+            try:
+                result = self._driver(process, request, deadline_at, events)
+                over = output_limit(process)
+                if over is not None:
+                    if isinstance(result, dict) and isinstance(result.get("events"), list):
+                        events = result["events"]  # what the drive reported, its usage event included, stays
+                    raise over  # the run passed the cap before its terminal line was taken: the limit is the answer
+                return result
+            except Deadline:
+                process.fence("deadline")
+                return c.result(rid, c.DEADLINE_EXCEEDED, events=events, detail="recursion deadline")
+            except _Protocol as err:
+                process.fence("protocol_error")
+                return c.result(rid, c.PROTOCOL_ERROR, events=events, detail=str(err))
+            except OutputLimit as err:
+                # The launcher froze and fenced the run already (fence reason output_limit:<stream>): no second fence.
+                return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"output_limit ({err.stream})")
+            except OSError as err:
+                process.fence("io_error")
+                return c.result(rid, c.ENGINE_ERROR, events=events, detail=f"engine io: {type(err).__name__}")
+            except BaseException:
+                process.fence("unexpected_error")
+                raise

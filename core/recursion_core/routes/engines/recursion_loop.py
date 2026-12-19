@@ -36,10 +36,13 @@ from recursion_core.routes import contract as c
 from recursion_core.routes import prompt_cache_plan as pcp
 from recursion_core.routes import serving_profile as sp
 from recursion_core.routes import usage as u
+from recursion_core.routes._mcp_inject import (
+    DirectLoopMcpBridge, build_direct_loop_mcp_bridge, resolve_direct_loop_mcp,
+)
 from recursion_core.routes.base import Credentials, RouteAdapter
 from recursion_core.routes.engines._loop_helpers import (
-    CombinedCancel, TurnUsageAccumulator, accumulate_tool_deltas, combine_cancel,
-    compact_history_records, openai_messages, openai_tools, run_tool_cancellable,
+    CombinedCancel, TurnUsageAccumulator, accepts_cancel_event, accumulate_tool_deltas,
+    combine_cancel, compact_history_records, openai_messages, openai_tools, run_tool_cancellable,
 )
 from recursion_core.routes.engines.local_uds import (
     DEFAULT_LIMITS, LocalUdsClient, StreamCancelled, StreamHttpError,
@@ -129,6 +132,10 @@ class DirectLoopSession:
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
         stream_id: str = "direct-main",
+        mcp_api: Any = None,
+        mcp_socket: str | None = None,
+        mcp_environ: Mapping[str, str] | None = None,
+        mcp_bridge: DirectLoopMcpBridge | None = None,
     ) -> None:
         cfg = config if config is not None else DirectLoopConfig(endpoint=endpoint)
         if not isinstance(endpoint, str) or not endpoint:
@@ -142,7 +149,9 @@ class DirectLoopSession:
         self._client = client if client is not None else LocalUdsClient(
             broker=self._broker, limits=cfg.stream_limits, clock=clock,
         )
+        self._tools: tuple[dict[str, Any], ...] = tuple(dict(tool) for tool in cfg.tools)
         self._tool_executor, self._clock, self._wall = tool_executor, clock, wall_clock
+        self._mcp_bridge: DirectLoopMcpBridge | None = None
         self._ledger = pcp.CacheLedger(self._profile, self._plan_settings)
         self._compactor = cg.CompactionController(self._profile, cfg.watermarks, capacity_tokens=cfg.capacity_tokens)
         self._display = cg.DisplaySyncState(stream_id)
@@ -152,6 +161,55 @@ class DirectLoopSession:
         self._turn_counter = 0
         self._display_rev = 0
         self._lock = threading.RLock()
+        if mcp_bridge is not None or mcp_api is not None or mcp_socket is not None:
+            bridge = mcp_bridge if mcp_bridge is not None else build_direct_loop_mcp_bridge(
+                api=mcp_api, socket_path=mcp_socket, fallback_executor=tool_executor, environ=mcp_environ,
+            )
+            self._attach_mcp_bridge(bridge)
+
+    def _attach_mcp_bridge(self, bridge: DirectLoopMcpBridge) -> None:
+        self._mcp_bridge = bridge
+        self.register_tool_provider(bridge.tools, bridge.tool_executor)
+
+    def register_tool_provider(
+        self, tools: Sequence[Mapping[str, Any]], executor: ToolExecutor,
+    ) -> tuple[str, ...]:
+        """Register additional tool definitions and chain ``executor`` for those tool names."""
+        with self._lock:
+            merged: dict[str, dict[str, Any]] = {str(t.get("name", "")): dict(t) for t in self._tools if t.get("name")}
+            provider_names: set[str] = set()
+            for item in tools:
+                entry = dict(item)
+                name = str(entry.get("name", ""))
+                if not name:
+                    continue
+                provider_names.add(name)
+                merged[name] = entry
+            if provider_names:
+                self._tools = tuple(merged.values())
+            prev = self._tool_executor
+            owned = frozenset(provider_names)
+            exec_cancel = accepts_cancel_event(executor)
+            prev_cancel = accepts_cancel_event(prev) if prev is not None else False
+
+            def chained(name: str, args: Mapping[str, Any], *, cancel_event: Any = None) -> Any:
+                if name in owned:
+                    return executor(name, args, cancel_event=cancel_event) if exec_cancel else executor(name, args)
+                if prev is not None:
+                    return prev(name, args, cancel_event=cancel_event) if prev_cancel else prev(name, args)
+                return {"error": f"unknown_tool:{name}"}
+
+            self._tool_executor = chained
+            return tuple(sorted(owned))
+
+    @property
+    def tools(self) -> tuple[dict[str, Any], ...]:
+        with self._lock:
+            return tuple(dict(item) for item in self._tools)
+
+    @property
+    def mcp_bridge(self) -> DirectLoopMcpBridge | None:
+        return self._mcp_bridge
 
     @property
     def profile(self) -> sp.Profile:
@@ -182,7 +240,7 @@ class DirectLoopSession:
     def _build_blocks(self, history: Sequence[Mapping[str, Any]], turn_prompt: str,
                       *, turn_index: int, now_rfc3339: str) -> list[tuple[str, Any]]:
         blocks: list[tuple[str, Any]] = [("system", self._config.system_prompt)]
-        blocks.extend(("tool", dict(tool)) for tool in self._config.tools)
+        blocks.extend(("tool", dict(tool)) for tool in self._tools)
         blocks.extend(("policy", rule) for rule in self._pinned_rules())
         blocks.extend(("fact", (k, v)) for k, v in sorted((self._config.facts or {}).items()))
         blocks.extend(("history", dict(entry)) for entry in history)
@@ -347,8 +405,8 @@ class DirectLoopSession:
                 messages = openai_messages(self._config.system_prompt, self._pinned_rules(),
                                            self._config.facts or {}, snap_hist, turn_input)
                 payload: dict[str, Any] = {"model": self._model, "messages": messages, "stream": True}
-                if self._config.tools:
-                    payload["tools"] = openai_tools(self._config.tools)
+                if self._tools:
+                    payload["tools"] = openai_tools(self._tools)
                 round_text: list[str] = []
                 tool_deltas: list[ToolCallDelta] = []
                 round_finish_reason: str | None = None
@@ -506,6 +564,8 @@ class RecursionLoopAdapter(RouteAdapter):
         max_turns: int = 8,
         binary: str | None = None,
         wall_clock: Callable[[], float] | None = None,
+        mcp_api: Any = None,
+        mcp_socket: str | None = None,
     ) -> None:
         super().__init__(launcher, clock, credentials, parent_env, wall_clock=wall_clock)
         self._endpoint, self._local_engine, self._serving_profile = endpoint, local_engine, serving_profile
@@ -515,6 +575,7 @@ class RecursionLoopAdapter(RouteAdapter):
         self._system_prompt, self._rules = system_prompt, tuple(rules)
         self._facts = dict(facts) if facts is not None else None
         self._max_turns, self._binary = max_turns, binary
+        self._mcp_api, self._mcp_socket = mcp_api, mcp_socket
 
     def _auth_provider_for(self, request: Mapping[str, Any]) -> AuthProvider | None:
         conn = request["route"]["connection"]
@@ -546,6 +607,13 @@ class RecursionLoopAdapter(RouteAdapter):
             return c.result(rid, c.LAUNCH_REFUSED, detail="endpoint_missing")
         try:
             auth_provider = self._auth_provider_for(request)
+            mcp_bridge = resolve_direct_loop_mcp(
+                request,
+                self._parent_env,
+                default_api=self._mcp_api,
+                default_socket=self._mcp_socket,
+                fallback_executor=self._tool_executor,
+            )
         except c.RouteError as exc:
             return c.result(rid, exc.code, detail=exc.detail)
         handle = None
@@ -574,7 +642,7 @@ class RecursionLoopAdapter(RouteAdapter):
             )
             session = DirectLoopSession(
                 endpoint=endpoint, model=model, config=cfg, tool_executor=self._tool_executor,
-                clock=self._clock, wall_clock=self._wall, stream_id=rid,
+                clock=self._clock, wall_clock=self._wall, stream_id=rid, mcp_bridge=mcp_bridge,
             )
             headers = route.get("headers") if isinstance(route.get("headers"), Mapping) else {}
             caller_delta = request.get("on_delta") if callable(request.get("on_delta")) else None

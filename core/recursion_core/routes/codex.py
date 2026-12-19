@@ -74,6 +74,7 @@ import math
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
+from recursion_core.routes._mcp_inject import EphemeralMcpConfig, apply_codex_mcp_argv
 from recursion_core.routes.base import RouteAdapter, _Protocol, scalar
 from recursion_core.routes.launch import child_env
 
@@ -137,6 +138,11 @@ class CodexAdapter(RouteAdapter):
 
     def argv(self, request: dict) -> list[str]:
         return [self._binary, *NO_UPDATE_OVERRIDE, "app-server"]
+
+    def apply_mcp_argv(self, argv: list[str], mcp_inj: EphemeralMcpConfig) -> list[str]:
+        if not mcp_inj.active or mcp_inj.spec is None:
+            return list(argv)
+        return apply_codex_mcp_argv(argv, mcp_inj.spec)
 
     def env(self, request: dict) -> dict[str, str]:
         cred = self.credential(request, CODEX_API_KEY_ENV)

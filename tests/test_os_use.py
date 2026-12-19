@@ -6,11 +6,11 @@ import base64
 import hashlib
 import io
 import json
+import math
 import ntpath
 import os
 import plistlib
 import shutil
-import sqlite3
 import sys
 import tempfile
 import threading
@@ -35,7 +35,10 @@ from recursion_core.control.mcp._ext_computer_use import (
 from recursion_core.control.mcp.client import McpClient, McpServerError
 from recursion_core.control.tests.fakes import FakeKillTree, make_api
 from recursion_core.daemon.control_adapter import DaemonControl, DurableRunRegistry
+from recursion_core.events import db as events_db
+from recursion_core.events.db import EventStore, StoreError
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
+from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.hostos.computer_use import MAX_SCREENSHOT_BYTES, HeadlessDesktopBackend
 from recursion_core.hostos.persistence import (
     DarwinPersistence,
@@ -62,27 +65,80 @@ _TEST_SID = "S-1-5-21-101-202-303-1001"
 _TEST_LOCAL = "D:\\StateRoot\\Local"
 
 
-class _DurableControlStore:
-    """Minimal durable SQLite store implementing control_put and control_all."""
+class _Win32EventStore(EventStore):
+    """Production ``EventStore`` on disk with Windows ``msvcrt`` exclusive file lock."""
 
-    def __init__(self, db_path: str) -> None:
-        self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
-        self._conn.execute("CREATE TABLE IF NOT EXISTS control_runs (run_id TEXT PRIMARY KEY, record TEXT NOT NULL)")
-        self._conn.commit()
+    def __init__(self, path, *, clock=None) -> None:
+        import msvcrt
+
+        events_db._refuse_sqlite_wal_bug()
+        self._setup(os.fspath(path), clock)
+        lock_path = self._path + ".lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise StoreError("store_in_use") from None
+            self._lock_fd = fd
+            if not os.path.exists(self._path):
+                db_fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(db_fd)
+            self._reader_path = os.path.realpath(self._path)
+            self._open()
+        except BaseException:
+            self._release_file_lock()
+            raise
+
+    def _release_file_lock(self) -> None:
+        if self._lock_fd is not None:
+            import msvcrt
+
+            fd = self._lock_fd
+            self._lock_fd = None
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _open_real_event_store(db_path: Path) -> EventStore:
+    if events_db.fcntl is not None:
+        return EventStore(str(db_path))
+    return _Win32EventStore(str(db_path))
+
+
+class _EventStoreControlBridge:
+    """``DurableRunRegistry`` backing adapter over the real production ``EventStore``."""
+
+    _CONTROL_DDL = "CREATE TABLE control_runs (run_id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+
+    def __init__(self, store: EventStore) -> None:
+        self.store = store
+        self.store.register_tables("control", 1, self._CONTROL_DDL)
 
     def control_put(self, run_id: str, document: str) -> None:
-        with self._lock:
-            self._conn.execute("INSERT OR REPLACE INTO control_runs VALUES (?, ?)", (run_id, document))
-            self._conn.commit()
+        with self.store.transaction() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO control_runs (run_id, record) VALUES (?, ?)",
+                (run_id, document),
+            )
 
     def control_all(self) -> list[tuple[str, str]]:
-        with self._lock:
-            return self._conn.execute("SELECT run_id, record FROM control_runs ORDER BY run_id").fetchall()
+        return [
+            (str(row[0]), str(row[1]))
+            for row in self.store.read("SELECT run_id, record FROM control_runs ORDER BY run_id")
+        ]
 
-    def shutdown(self) -> None:
-        with self._lock:
-            self._conn.close()
+
+def _percentile(sorted_samples: list[float], q: float) -> float:
+    idx = max(0, min(len(sorted_samples) - 1, math.ceil(q * len(sorted_samples)) - 1))
+    return sorted_samples[idx]
 
 
 class _StubDaemonRegistry:
@@ -111,31 +167,48 @@ class _StubStarter:
 
 
 def _boot_durable_daemon(state_dir: Path, db_path: Path):
-    store = _DurableControlStore(str(db_path))
+    composed = control_hooks.compose()
+    hostos_svc = hostos_hooks.find_service(composed)
+    pre_ctx = control_hooks.ServiceContext(
+        daemon=None, registry=None, control_registry=None, control=None,
+        store=None, state_dir=state_dir, clock=time.monotonic, closing=composed.closing,
+    )
+    if hostos_svc is not None:
+        hostos_svc.acquire_for_composition(pre_ctx)
+    store: EventStore | None = None
     try:
-        registry = DurableRunRegistry(store)
+        store = _open_real_event_store(db_path)
+        bridge = _EventStoreControlBridge(store)
+        registry = DurableRunRegistry(bridge)
         starter = _StubStarter()
         api = ControlAPI(registry, FakeKillTree(), starter, clock=time.time)
         daemon = _StubDaemon()
-        composed = control_hooks.compose()
         control = DaemonControl(api, registry, daemon, starter, state_dir, hooks=composed)
         ctx = control_hooks.ServiceContext(
             daemon=daemon, registry=daemon.registry, control_registry=registry, control=control,
-            store=None, state_dir=state_dir, clock=time.monotonic, closing=composed.closing,
+            store=store, state_dir=state_dir, clock=time.monotonic, closing=composed.closing,
         )
         composed.start_services(ctx)
         return store, composed, control, ctx
     except BaseException:
-        store.shutdown()
+        if store is not None:
+            store.close()
+        if hostos_svc is not None:
+            hostos_svc.release_for_composition()
         raise
 
 
-def _stop_durable_daemon(store: _DurableControlStore, composed, ctx) -> None:
+def _stop_durable_daemon(store: EventStore, composed, ctx) -> None:
+    hostos_svc = hostos_hooks.find_service(composed)
     try:
         composed.begin_close()
         composed.finish_close(ctx)
     finally:
-        store.shutdown()
+        try:
+            store.close()
+        finally:
+            if hostos_svc is not None:
+                hostos_svc.release_for_composition()
 
 
 def _select_resume_host(tmp_root: str):
@@ -410,11 +483,14 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         _mode, state_dir, acquire_lock = _select_resume_host(tmp)
 
-        db_path = state_dir / "control_runs.sqlite3"
+        db_path = state_dir / "events.sqlite3"
         lock0 = acquire_lock()
         try:
             store0, composed0, control0, ctx0 = _boot_durable_daemon(state_dir, db_path)
             try:
+                self.assertIsInstance(store0, EventStore)
+                seed_epoch = store0.epoch
+                self.assertGreaterEqual(seed_epoch, 1)
                 started = control0.call(
                     "run.start",
                     {"tenant": "t1", "engine": "codex", "prompt": "persist across restart", "client_key": "k-gv7-seed"},
@@ -429,6 +505,8 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         finally:
             lock0.release()
 
+        prev_epoch = [seed_epoch]
+
         def _one_cold_resume(idx: int) -> float:
             t0 = time.perf_counter()
             lock = acquire_lock()
@@ -439,6 +517,8 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                     status = svc.dispatch("session.status", {"session_id": session_id})
                     turn = svc.dispatch("session.turn", {"session_id": session_id, "prompt": f"resume-{idx}"})
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertGreater(store.epoch, prev_epoch[0])
+                    prev_epoch[0] = store.epoch
                     self.assertEqual((status["code"], status["session"]["session_id"]), ("ok", session_id))
                     self.assertEqual(turn["code"], "ok")
                     return elapsed_ms
@@ -450,13 +530,11 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         for warm_i in range(2):
             _one_cold_resume(warm_i)
 
-        sample_count = 8
-        rounds = 3
-        round_stats: list[tuple[float, float]] = []
-        for round_i in range(rounds):
-            samples_ms = sorted(_one_cold_resume(round_i * sample_count + i) for i in range(sample_count))
-            round_stats.append((samples_ms[int(0.95 * (len(samples_ms) - 1))], samples_ms[len(samples_ms) // 2]))
-        p95_ms, median_ms = min(round_stats, key=lambda item: item[0])
+        sample_count = 20
+        rounds = 1
+        samples_ms = sorted(_one_cold_resume(i) for i in range(sample_count))
+        p95_ms = _percentile(samples_ms, 0.95)
+        median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 250.0
         metrics = {
             "probe": "cross_os_persistent_and_computer_use",
@@ -467,6 +545,7 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
             "limit": limit_ms,
             "unit": "ms",
             "samples": sample_count,
+            "warmups": 2,
             "rounds": rounds,
             "passed": p95_ms <= limit_ms,
         }

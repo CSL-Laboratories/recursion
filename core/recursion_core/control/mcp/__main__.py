@@ -73,18 +73,45 @@ def _line_writer(stderr: Any) -> Callable[[dict], None]:
     return lambda event: _stderr_line(stderr, event)
 
 
+_USAGE_DETAIL = "usage: python -m recursion_core.control.mcp [--socket <path>]"
+_MAX_SOCKET_ARG_LEN = 4096
+
+
+def _parse_argv(argv: list[str]) -> tuple[str | None, bool]:
+    """Parse optional ``--socket <path>``; return ``(socket_override, ok)``."""
+    if not argv:
+        return None, True
+    if len(argv) == 2 and argv[0] == "--socket":
+        target = argv[1]
+        if (
+            isinstance(target, str)
+            and target
+            and len(target) <= _MAX_SOCKET_ARG_LEN
+            and not target.startswith("-")
+            and not any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in target)
+        ):
+            return target, True
+    return None, False
+
+
 def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = None, stdin: Any = None,
          stdout: Any = None, stderr: Any = None, check=socket_check.check) -> int:
     argv = sys.argv[1:] if argv is None else argv
     line = _line_writer(stderr)
     occupy_standard_fds()  # before any socket: a hole at fd 0, 1 or 2 would be taken by the next open
-    if argv:
-        line({"code": "usage", "detail": "python -m recursion_core.control.mcp takes no arguments"})
+    socket_override, argv_ok = _parse_argv(list(argv))
+    if not argv_ok:
+        line({"code": "usage", "detail": _USAGE_DETAIL})
         return EXIT_USAGE
     if _process_entry:  # a further interrupt is ignored, so the process can end at 130
         signal.signal(signal.SIGINT, _hold_further_sigint)
+    effective_env: Mapping[str, str] | None = environ
+    if socket_override is not None:
+        merged = dict(os.environ if environ is None else environ)
+        merged[socket_check.ENV_CONTROL_SOCKET] = socket_override
+        effective_env = merged
     try:  # an interrupt anywhere after the usage check, the socket check's read included, is status 130
-        return _run(environ, stdin, stdout, check, line)
+        return _run(effective_env, stdin, stdout, check, line)
     except KeyboardInterrupt:  # the client interrupted us: calls already sent to the daemon go on there
         return EXIT_INTERRUPTED
 

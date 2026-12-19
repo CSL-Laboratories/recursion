@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import json
+import math
 import selectors
 import socket
 import sys
@@ -386,16 +387,20 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         srv = _LoopbackSseServer(_fast_handler)
         self.addCleanup(srv.shutdown)
 
-        warmup_count = 4
-        sample_count = 60
-        rounds = 3
-        broker = _PreDialedLoopbackBroker(srv.endpoint, warmup_count + sample_count)
+        sessions_count = 5
+        turns_per_session = 20
+        warmup_per_session = 2
+        sample_count = sessions_count * turns_per_session
+        rounds = 1
+        batch_sockets = warmup_per_session + turns_per_session
+        broker = _PreDialedLoopbackBroker(srv.endpoint, batch_sockets)
         self.addCleanup(broker.drain)
         client = local_uds.LocalUdsClient(broker=broker)
 
-        round_stats: list[tuple[float, float, float]] = []
-        for round_i in range(rounds):
-            broker.refill(srv.endpoint, warmup_count + sample_count)
+        samples_ms: list[float] = []
+        total_hits = 0
+        for sess_i in range(sessions_count):
+            broker.refill(srv.endpoint, batch_sockets)
             session = rl.DirectLoopSession(
                 endpoint=srv.endpoint,
                 model="local-vllm",
@@ -406,28 +411,24 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
                 ),
                 client=client,
             )
-            for warm_i in range(warmup_count):
-                warm = session.run_turn(f"warm-{round_i}-{warm_i}", request_id=f"warm-{round_i}-{warm_i}")
+            for warm_i in range(warmup_per_session):
+                warm = session.run_turn(f"warm-{sess_i}-{warm_i}", request_id=f"warm-{sess_i}-{warm_i}")
                 self.assertEqual(warm["status"], "ok")
 
-            samples_ms: list[float] = []
-            for idx in range(sample_count):
+            for idx in range(turns_per_session):
                 t0 = time.perf_counter()
-                res = session.run_turn(f"ping-{round_i}-{idx}", request_id=f"p99-{round_i}-{idx}")
+                res = session.run_turn(f"ping-{sess_i}-{idx}", request_id=f"p99-{sess_i}-{idx}")
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 self.assertEqual(res["status"], "ok")
                 self.assertEqual(res["text"], "ok")
                 samples_ms.append(elapsed_ms)
+            total_hits += session.cache_ledger.report()["hits"]
 
-            self.assertGreaterEqual(session.cache_ledger.report()["hits"], sample_count)
-            samples_ms.sort()
-            round_stats.append((
-                samples_ms[int(0.99 * (len(samples_ms) - 1))],
-                samples_ms[int(0.95 * (len(samples_ms) - 1))],
-                samples_ms[len(samples_ms) // 2],
-            ))
-
-        p99_ms, p95_ms, median_ms = min(round_stats, key=lambda item: item[0])
+        self.assertGreaterEqual(total_hits, sample_count)
+        samples_ms.sort()
+        p99_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.99 * len(samples_ms)) - 1))]
+        p95_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.95 * len(samples_ms)) - 1))]
+        median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 10.0
         metrics = {
             "probe": "multi_cli_and_direct_loop",
@@ -438,6 +439,7 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
             "limit": limit_ms,
             "unit": "ms",
             "samples": sample_count,
+            "warmups": sessions_count * warmup_per_session,
             "rounds": rounds,
             "passed": p99_ms <= limit_ms,
         }

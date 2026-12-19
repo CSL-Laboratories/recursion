@@ -1,8 +1,9 @@
 """The check the server must pass before it serves: the daemon's owner-only control socket, as it is today.
 
 The server is a client of the socket ``control/client.py`` names (``$XDG_RUNTIME_DIR/recursion/control.sock``,
-or ``/run/user/<uid>/recursion/control.sock`` when the variable is unset). It does not start unless all
-of these hold, checked in this order, each with its own refusal reason:
+or ``/run/user/<uid>/recursion/control.sock`` when the variable is unset), or an explicit absolute path
+supplied via ``RECURSION_CONTROL_SOCKET`` (also set by ``python -m recursion_core.control.mcp --socket <path>``).
+Every path (default or overridden) must pass all five checks in this order, each with its own refusal reason:
 
 1. the platform has the Unix transport (``platform_unsupported``; Windows today);
 2. the socket path is absolute (``socket_path_not_absolute``);
@@ -48,6 +49,8 @@ from recursion_core.control_transport.errors import FrameError
 from recursion_core.control_transport.framing import encode_frame
 
 PROBE = ("run.list", {"limit": 1})
+ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
+_MAX_SOCKET_PATH_LEN = 4096
 
 
 class SocketCheckFailed(Exception):
@@ -56,9 +59,30 @@ class SocketCheckFailed(Exception):
         self.reason, self.detail = reason, detail
 
 
+def _validate_socket_override(raw: object) -> str:
+    if os.name == "nt" or not hasattr(os, "getuid") or not hasattr(os, "geteuid"):
+        raise SocketCheckFailed(
+            "platform_unsupported",
+            "the daemon's control socket needs POSIX (AF_UNIX under the user's runtime directory)",
+        )
+    if not isinstance(raw, str) or not raw or len(raw) > _MAX_SOCKET_PATH_LEN:
+        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
+    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
+    if not os.path.isabs(raw):
+        raise SocketCheckFailed("socket_path_not_absolute", raw)
+    if raw.endswith("/") or ".." in raw.split("/"):
+        raise SocketCheckFailed("socket_path_invalid", ENV_CONTROL_SOCKET)
+    return raw
+
+
 def locate(environ: Mapping[str, str] | None = None) -> str:
     """The control socket's path, or a refusal (``platform_unsupported``, ``socket_path_not_absolute``)."""
 
+    env = os.environ if environ is None else environ
+    override = env.get(ENV_CONTROL_SOCKET)
+    if override is not None and override != "":
+        return _validate_socket_override(override)
     try:
         path = socket_path(environ)
     except PlatformNotSupported as exc:

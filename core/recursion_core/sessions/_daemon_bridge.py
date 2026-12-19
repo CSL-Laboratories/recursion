@@ -462,7 +462,7 @@ class DaemonSessionsBridge:
                 if ses is not None:
                     with self._lock:
                         extra_ids.extend(self._session_runs.get(ses.session_id, ()))
-                    for desc in self.orchestrator.store.descendant_subagents(ses.thread_id):
+                    for desc in self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
                         if desc.child_run_id:
                             extra_ids.append(desc.child_run_id)
                 seen = {hint}

@@ -78,7 +78,9 @@ from recursion_core.routes import contract as route_contract
 from recursion_core.settings import owner_only_file
 
 from . import RUN_ID, TERMINAL
-from ._compose_lifecycle import control_host_persistence_status, start_composition_locks, teardown_composition
+from ._compose_lifecycle import (control_host_persistence_status, start_composition_locks,
+                                 start_composition_runtime, teardown_composition)
+from ._mcp_endpoint import prepare_route_mcp_request
 from ._fleet_compose import build_engine_adapters, make_fleet_launcher, parse_routes_data, wired_engines_for
 from ._flight_bridge import (PreStartObserverRegistry, ResultObserverRegistry, ServiceControlRegistry,
                              current_start_workspace, dispatch_run_api, resolve_launch_workspace)
@@ -534,18 +536,24 @@ class RouteStarter:
     supports_workspace_dir = True
 
     def __init__(self, service, routes, daemon, state_dir, *, start_timeout_s=20.0, exit_grace_s=5.0,
-                 breaker=None, breaker_unavailable=None):
+                 breaker=None, breaker_unavailable=None, engine_mcp_socket=None, control_socket=None,
+                 lineage=None, environ=None):
         self._service, self._routes, self._daemon = service, dict(routes), daemon
         # ``breaker`` is the DurableRouteBreaker (None in a test that composes without one);
         # ``breaker_unavailable`` is why its store could not be opened, and refuses every start.
         self._breaker, self._breaker_unavailable = breaker, breaker_unavailable
         self._state = Path(state_dir)
         self._start_timeout_s, self._exit_grace_s = start_timeout_s, exit_grace_s
+        self._engine_mcp_socket, self._control_socket = engine_mcp_socket, control_socket
+        self._lineage, self._environ = lineage, (dict(environ) if environ is not None else None)
         self._lock = threading.Lock()
         self._active = {}
         self._result_observers = ResultObserverRegistry()
         self.failures = {}   # run_id -> {"code", "detail"} of a start that did not launch
         self.results = {}    # run_id -> route result, when it could not be written to the run directory
+
+    def configure_mcp(self, *, engine_mcp_socket=None, control_socket=None, lineage=None):
+        self._engine_mcp_socket, self._control_socket, self._lineage = engine_mcp_socket, control_socket, lineage
 
     def add_result_observer(self, observer): self._result_observers.add(observer)
     def remove_result_observer(self, observer): self._result_observers.remove(observer)
@@ -582,6 +590,11 @@ class RouteStarter:
                    'deadline_s': entry['deadline_s'], 'route': json.loads(json.dumps(entry['route']))}
         if ws_dir is not None:
             request['workspace_dir'] = str(ws_dir)
+        mcp_err = prepare_route_mcp_request(
+            request, run_id=run_id, engine_mcp_socket=self._engine_mcp_socket,
+            control_socket=self._control_socket, environ=self._environ, lineage=self._lineage)
+        if mcp_err is not None:
+            raise self._refuse(run_id, *mcp_err)
         ctx = RunContext(run_id, breaker=self._breaker, working_directory=ws_dir)
         with self._lock:
             in_flight = run_id in self._active
@@ -1319,15 +1332,17 @@ class DeviceDoor:
 class Composition:
     """What ``compose_control`` built, and how to stop it. Closing never stops a run."""
 
-    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None, hostos_svc=None):
+    def __init__(self, control, server, door, plugins=None, breaker=None, hooks=None, context=None, hostos_svc=None,
+                 mcp_server=None):
         self.control, self.server, self.door = control, server, door
         self.plugins, self.breaker, self.hooks, self.context = plugins, breaker, hooks, context
-        self._hostos_svc = hostos_svc
+        self._hostos_svc, self.mcp_server = hostos_svc, mcp_server
+        self.engine_mcp_socket = getattr(mcp_server, 'path', None)
         self.client = ControlClient(control.gui_transport)
 
     def close(self):
-        teardown_composition(hooks=self.hooks, context=self.context, server=self.server, door=self.door,
-                             plugins=self.plugins, breaker=self.breaker, hostos_svc=self._hostos_svc)
+        teardown_composition(hooks=self.hooks, context=self.context, server=self.server, mcp_server=self.mcp_server,
+                             door=self.door, plugins=self.plugins, breaker=self.breaker, hostos_svc=self._hostos_svc)
 
 
 def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.monotonic,
@@ -1401,7 +1416,7 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
     adapters = build_engine_adapters(hooks, routes, launcher_factory, clock, no_custody, environ)
     service = RouteService(adapters, breaker if breaker is not None else route_breaker, clock)
     starter = RouteStarter(service, routes, daemon, state_dir, breaker=breaker,
-                           breaker_unavailable=breaker_unavailable)
+                           breaker_unavailable=breaker_unavailable, environ=environ)
     api = ControlAPI(registry, UnitKillTree(daemon), starter, time.time, confirm_timeout_s=confirm_timeout_s)
     control = DaemonControl(api, registry, daemon, starter, state_dir, routes=routes, plugins=plugins,
                             breaker=breaker, breaker_store='durable' if breaker is not None
@@ -1418,34 +1433,8 @@ def compose_control(daemon, state_dir, *, environ=None, routes=None, clock=time.
                                            control=control, store=None, state_dir=state_dir, clock=clock,
                                            closing=hooks.closing)
 
-    hostos_svc = None
-
-    def release():
-        teardown_composition(hooks=hooks, context=context, server=server, door=door,
-                             plugins=plugins, breaker=breaker, hostos_svc=hostos_svc)
-
-    try:
-        hostos_svc = start_composition_locks(server=server, hooks=hooks, context=context,
-                                             runtime_dir=directory, state_dir=state_dir)
-        try:
-            context.store = hooks.open_store(state_dir)
-        except control_hooks.HookError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - as the breaker store: the daemon starts, store methods refuse
-            log.error('event store cannot be opened (%s): approval methods answer store_absent; reads and Stop '
-                      'still work', type(exc).__name__)
-        hooks.start_services(context)
-    except BaseException:
-        release()
-        raise
-    try:
-        server.start()
-    except BaseException:
-        release()
-        raise
-    try:
-        door.publish()  # only now: the socket lock is ours, so no live daemon's token file is replaced
-    except BaseException:
-        release()
-        raise
-    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context, hostos_svc=hostos_svc)
+    hostos_svc, mcp_server = start_composition_runtime(
+        hooks=hooks, context=context, server=server, door=door, plugins=plugins, breaker=breaker,
+        control=control, starter=starter, runtime_dir=directory, state_dir=state_dir, log=log)
+    return Composition(control, server, door, plugins, breaker, hooks=hooks, context=context,
+                       hostos_svc=hostos_svc, mcp_server=mcp_server)

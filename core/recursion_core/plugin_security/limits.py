@@ -12,3 +12,4 @@ from __future__ import annotations
 
 ARTIFACT = "plugin.py"                  # the one package file the daemon reads beside the manifest
 MAX_MANIFEST_BYTES, MAX_ARTIFACT_BYTES = 64 * 1024, 8 * 1024 * 1024
+MAX_PQSIG_BYTES = 16 * 1024             # D37A PQ-1 reservation ceiling for detached manifest.pqsig

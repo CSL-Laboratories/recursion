@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import pathlib
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control.api import ControlAPI
@@ -29,6 +31,8 @@ from recursion_core.events import turnlog
 from recursion_core.events.tests import sqlite_wal_stub
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.workspace import hooks as workspace_hooks
+
+_HAS_TURNLOG_LOCK = turnlog.fcntl is not None or turnlog.msvcrt is not None
 
 
 class _FakeDaemonRegistry:
@@ -409,9 +413,13 @@ class FlightLiveControlWiringTests(unittest.TestCase):
 
         hooks.stop_services(context)
         self.assertEqual(turnlog.open_handles(), 0)
-        # Re-verify every file on disk (including checkpointed TBW1 SQLite DB) contains zero raw secret bytes.
+        # Re-verify every file on disk (including checkpointed TBW1 SQLite DB when locking exists)
+        # contains zero raw secret bytes.
         post_stop_files = [p for p in flight_root.rglob("*") if p.is_file() and not p.name.endswith(".lock")]
-        self.assertTrue(any(p.name.endswith(".sqlite3") for p in post_stop_files))
+        if _HAS_TURNLOG_LOCK:
+            self.assertTrue(any(p.name.endswith(".sqlite3") for p in post_stop_files))
+        else:
+            self.assertFalse(any(p.name.endswith(".sqlite3") for p in post_stop_files))
         for child in post_stop_files:
             self.assertNotIn(secret.encode("utf-8"), child.read_bytes(), f"secret leaked after stop in {child.name}")
 
@@ -600,6 +608,49 @@ class FlightLiveControlWiringTests(unittest.TestCase):
                     "observer:run-order-2:engine_error",
                 ],
             )
+
+    def test_simulated_windows_without_file_locks_falls_back_cleanly(self) -> None:
+        tmpdir, state_dir, hooks, control, _reg, _starter, context, store = _make_composed_daemon()
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+
+        ws = state_dir / "workspaces" / "simwin-ws"
+        ws.mkdir(parents=True)
+        (ws / "cfg.txt").write_text("before\n", encoding="ascii")
+        secret = "simwin-secret-token-7777"
+        with (
+            mock.patch.object(turnlog, "fcntl", None),
+            mock.patch.object(turnlog, "msvcrt", None),
+            mock.patch.object(sys, "platform", "win32"),
+        ):
+            st0 = control.call("flight.status", {})
+            self.assertEqual(st0["code"], "ok")
+            self.assertEqual(st0["tbw1_backend"], "memory_only")
+            rec = control.call(
+                "flight.record",
+                {
+                    "bundle_id": "simwin-001",
+                    "failed": True,
+                    "workspace_dir": str(ws),
+                    "steps": [{"tool": "vfs.cat", "path": "/cfg.txt"}],
+                    "ambient": {"env_boundary": {"API_TOKEN": secret}},
+                },
+            )
+            self.assertEqual(rec["code"], "ok", rec)
+            listed = control.call("flight.list", {})
+            self.assertEqual([b["bundle_id"] for b in listed["bundles"]], ["simwin-001"])
+            rep = control.call("flight.replay", {"bundle_id": "simwin-001", "cold_reload": True})
+            self.assertEqual(rep["code"], "ok", rep)
+            self.assertEqual(rep["drift"], 0.0)
+            grd = control.call("flight.grade", {"bundle_id": "simwin-001", "cold_reload": True})
+            self.assertEqual(grd["code"], "ok", grd)
+            self.assertEqual(grd["drift"], 0.0)
+
+        self.assertEqual(list(state_dir.rglob("*.sqlite3*")), [])
+        for child in (state_dir / "flight").rglob("*"):
+            if child.is_file():
+                self.assertNotIn(secret.encode("utf-8"), child.read_bytes())
+        hooks.stop_services(context)
+        self.assertEqual(turnlog.open_handles(), 0)
 
 
 if __name__ == "__main__":

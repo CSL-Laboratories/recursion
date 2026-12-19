@@ -6,6 +6,7 @@ Complements ``test_flight_live_control_wiring.py`` using the same real composed
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import pathlib
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import weakref
 from unittest import mock
 
 from recursion_core.control import hooks as control_hooks
@@ -22,11 +24,14 @@ from recursion_core.events import turnlog
 from recursion_core.events.tests import sqlite_wal_stub
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.workspace import _flight_control as flight_control
+from recursion_core.workspace import _flight_schema as flight_schema
 from recursion_core.workspace import hooks as workspace_hooks
 from recursion_core.workspace.tests.test_flight_live_control_wiring import (
     _make_composed_daemon,
     _shutdown_harness,
 )
+
+_HAS_TURNLOG_LOCK = turnlog.fcntl is not None or turnlog.msvcrt is not None
 
 
 class FlightControlSecurityAndRegressionTests(unittest.TestCase):
@@ -281,7 +286,12 @@ class FlightControlSecurityAndRegressionTests(unittest.TestCase):
             self.assertGreaterEqual(st["recorder_stats"]["ssd_bytes_written_today"], prev_dwpd_spent)
             prev_dwpd_spent = st["recorder_stats"]["ssd_bytes_written_today"]
         st2 = control2.call("flight.status", {})
-        self.assertGreaterEqual(st2["tbw1_rotations"], 1)
+        if _HAS_TURNLOG_LOCK:
+            self.assertEqual(st2["tbw1_backend"], "sqlite_turnlog")
+            self.assertGreaterEqual(st2["tbw1_rotations"], 1)
+        else:
+            self.assertEqual(st2["tbw1_backend"], "memory_only")
+            self.assertEqual(st2["tbw1_rotations"], 0)
         self.assertEqual(st2["bundle_count"], 6)
         self.assertLessEqual(st2["used_bytes"], rot_budget)
         self.assertLess(st2["recorder_stats"]["dwpd_used_today"], 0.01)
@@ -674,6 +684,72 @@ class FlightControlSecurityAndRegressionTests(unittest.TestCase):
                 blob = child.read_bytes()
                 for sec in secrets_list:
                     self.assertNotIn(sec.encode("utf-8"), blob, f"{sec} leaked in {child.name}")
+
+    def test_codex_p2_recorder_ring_releases_t0_mounts_under_tight_cache_cap(self) -> None:
+        cache_cap = 20_000
+        tmpdir, state_dir, hooks, control, _reg, _starter, context, store = _make_composed_daemon(
+            flight_budget_bytes=500_000,
+            max_cache_ram_bytes=cache_cap,
+        )
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+
+        svc = workspace_hooks.service_of(hooks)
+        ctrl = svc._flight
+        ws_root = state_dir / "workspaces"
+        evicted_mount_ref = None
+        for idx in range(5):
+            ws = ws_root / f"codex-{idx}"
+            ws.mkdir(parents=True)
+            (ws / "untouched.bin").write_text(f"u-{idx}-" + ("X" * 10_000), encoding="ascii")
+            (ws / "touched.txt").write_text(f"t-{idx}\n", encoding="ascii")
+            ans = control.call(
+                "flight.record",
+                {
+                    "bundle_id": f"codex-ring-{idx:02d}",
+                    "workspace_dir": str(ws),
+                    "steps": [{"tool": "vfs.cat", "path": "/touched.txt"}],
+                },
+            )
+            self.assertEqual(ans["code"], "ok", ans)
+            if idx == 0:
+                with ctrl._lock:
+                    first_entry = ctrl._bundles.get("codex-ring-00")
+                self.assertIsNotNone(first_entry)
+                self.assertIsNotNone(first_entry[0].t0_mount)
+                evicted_mount_ref = weakref.ref(first_entry[0].t0_mount)
+                del first_entry
+
+        gc.collect()
+        # Evicted workspace's Mount must be garbage-collected (not pinned in recorder._ring).
+        self.assertIsNotNone(evicted_mount_ref)
+        self.assertIsNone(evicted_mount_ref())
+
+        with ctrl._tbw1_lock:
+            rec = ctrl._daemon_recorder(ensure_disk=False)
+            ring_bundles = rec.recent_bundles()
+            ring_stats = rec.stats()
+        self.assertEqual(len(ring_bundles), 5)
+        for rb in ring_bundles:
+            self.assertIsNone(rb.t0_mount)
+            self.assertIsNone(rb.t0_head)
+            self.assertIsNone(rb.post_head)
+            self.assertTrue(rb.partial_workspace)
+            # Zero unaccounted pinned base bytes: full cache-RAM cost equals approx_ram_bytes.
+            self.assertEqual(flight_schema._bundle_cache_ram_bytes(rb), rb.approx_ram_bytes())
+
+        st = control.call("flight.status", {})
+        self.assertLessEqual(st["cache_ram_bytes"], cache_cap)
+        self.assertLessEqual(
+            sum(flight_schema._bundle_cache_ram_bytes(rb) for rb in ring_bundles),
+            ring_stats.ram_bytes_used,
+        )
+        # Evicted bundle still replays cleanly from disk with zero drift.
+        rep = control.call("flight.replay", {"bundle_id": "codex-ring-00"})
+        self.assertEqual(rep["code"], "ok", rep)
+        self.assertEqual(rep["drift"], 0.0)
+        self.assertTrue(rep["detached_replay"])
+        hooks.stop_services(context)
+        self.assertEqual(turnlog.open_handles(), 0)
 
 
 if __name__ == "__main__":

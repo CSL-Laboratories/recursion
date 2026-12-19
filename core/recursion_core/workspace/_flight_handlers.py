@@ -309,6 +309,7 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
                 hard_task=hard_task,
                 assistant_claim=claim,
                 cot_trace=cot,
+                retain_mount_in_ring=False,
             )
         except (VfsError, ValueError, KeyError) as exc:
             session.abort()

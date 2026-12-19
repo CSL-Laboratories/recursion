@@ -515,6 +515,7 @@ class DaemonFlightController:
                     failed=failed,
                     hard_task=failed,
                     assistant_claim=state_record.get("claim", ""),
+                    retain_mount_in_ring=False,
                 )
             except BaseException:
                 session.abort()

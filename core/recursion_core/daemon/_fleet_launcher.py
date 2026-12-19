@@ -213,6 +213,7 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
     from recursion_core.routes._mcp_inject import (
         ENV_CONTROL_SOCKET,
         ENV_GEMINI_SETTINGS,
+        ENV_GROK_HOME,
         ENV_MCP_COMMAND,
         ENV_MCP_CONFIG,
         ENV_MCP_EXTENSIONS,
@@ -220,6 +221,7 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
         MCP_ENV_KEYS,
         McpInjectionError,
         validate_ephemeral_gemini_settings,
+        validate_ephemeral_grok_home,
         validate_ephemeral_mcp_config_path,
         validate_ephemeral_opencode_config,
         validate_guarded_mcp_env,
@@ -231,6 +233,8 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             folded_mcp[ENV_OPENCODE_CONFIG.lower()] = ENV_OPENCODE_CONFIG
         elif engine == 'gemini_cli':
             folded_mcp[ENV_GEMINI_SETTINGS.lower()] = ENV_GEMINI_SETTINGS
+        elif engine in ('grok', 'grok_build'):
+            folded_mcp[ENV_GROK_HOME.lower()] = ENV_GROK_HOME
         seen_folded = {}
         for k in list(parent):
             low = k.lower()
@@ -280,6 +284,19 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             raise refused_fn(f'child_env:{ENV_GEMINI_SETTINGS}:{exc.detail}') from None
         if ENV_MCP_CONFIG in preserved and preserved[ENV_MCP_CONFIG] != preserved[ENV_GEMINI_SETTINGS]:
             raise refused_fn(f'child_env:{ENV_GEMINI_SETTINGS}:mcp_gemini_settings_path_mismatch')
+    if engine in ('grok', 'grok_build') and ENV_GROK_HOME in parent:
+        raw_grok = parent.pop(ENV_GROK_HOME)
+        try:
+            preserved[ENV_GROK_HOME] = validate_ephemeral_grok_home(
+                raw_grok, expected_socket=expected_sock, expected_extensions=expected_ext,
+            )
+        except McpInjectionError as exc:
+            raise refused_fn(f'child_env:{ENV_GROK_HOME}:{exc.detail}') from None
+        if ENV_MCP_CONFIG in preserved and (
+            os.path.dirname(preserved[ENV_MCP_CONFIG]) != preserved[ENV_GROK_HOME]
+            or os.path.basename(preserved[ENV_MCP_CONFIG]) != 'config.toml'
+        ):
+            raise refused_fn(f'child_env:{ENV_GROK_HOME}:mcp_grok_home_path_mismatch')
     return preserved
 
 
@@ -305,6 +322,15 @@ def production_child_environment(
         home = private_dir_fn(Path(state_dir) / 'homes' / engine)
     else:
         raise TypeError('production_child_environment requires make_home or private_dir_fn')
+    if engine == 'grok' and mode == 'subscription' and 'GROK_HOME' in mcp_env:
+        try:
+            os.lstat(Path(home) / '.grok')
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            raise refused_fn('child_env:GROK_HOME:mcp_grok_subscription_home_present') from None
+        else:
+            raise refused_fn('child_env:GROK_HOME:mcp_grok_subscription_home_present')
     try:
         validated = build_child_env(
             engine,

@@ -27,9 +27,10 @@ from recursion_core.routes import contract as c
 from recursion_core.routes import driver_hooks, profile_route, wrapper_route
 from recursion_core.routes._mcp_fs import _check_posix_base_stat
 from recursion_core.routes._mcp_inject import (
-    ENV_CONTROL_SOCKET, ENV_MCP_COMMAND, ENV_MCP_CONFIG, ENV_MCP_EXTENSIONS, ENV_OPENCODE_CONFIG,
-    MCP_MODULE, MCP_SERVER_NAME, McpInjectionError, build_direct_loop_mcp_bridge, build_mcp_server_spec,
-    injection_mode_for, prepare_engine_mcp, sanitize_mcp_env, validate_ephemeral_opencode_config,
+    ENV_CONTROL_SOCKET, ENV_GROK_HOME, ENV_MCP_COMMAND, ENV_MCP_CONFIG, ENV_MCP_EXTENSIONS,
+    ENV_OPENCODE_CONFIG, MCP_MODULE, MCP_SERVER_NAME, McpInjectionError,
+    build_direct_loop_mcp_bridge, build_mcp_server_spec, injection_mode_for, prepare_engine_mcp,
+    sanitize_mcp_env, validate_ephemeral_grok_home, validate_ephemeral_opencode_config,
     validate_guarded_mcp_env, validate_python_executable, validate_socket_path,
 )
 from recursion_core.routes.base import Deadline
@@ -467,7 +468,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
             def _make_script(argv, env):
                 cfg_path = env[ENV_MCP_CONFIG]
                 with open(cfg_path, encoding="ascii") as fh:
-                    seen_cfg[engine] = json.loads(fh.read())
+                    seen_cfg[engine] = tomllib.loads(fh.read()) if engine == "grok" else json.loads(fh.read())
                 return [{"type": "result", "status": "ok", "text": f"{engine}-done"}]
 
             launcher = FakeLauncher(_make_script, self.clock)
@@ -477,7 +478,12 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
             req["route"]["mcp_config_dir"] = self.base
             res = adapter.run(req, deadline_at=self.clock() + 60.0)
             self.assertEqual(("ok", f"{engine}-done"), (res["status"], res["text"]))
-            self.assertIn("recursion", seen_cfg[engine]["mcpServers"])
+            if engine == "grok":
+                self.assertIn("recursion", seen_cfg[engine]["mcp_servers"])
+                self.assertEqual(os.path.dirname(launcher.calls[0]["env"][ENV_MCP_CONFIG]),
+                                 launcher.calls[0]["env"][ENV_GROK_HOME])
+            else:
+                self.assertIn("recursion", seen_cfg[engine]["mcpServers"])
             self.assertEqual(_sock_path(), launcher.calls[0]["env"][ENV_CONTROL_SOCKET])
             self.assertEqual([], os.listdir(self.base))
 
@@ -485,13 +491,15 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertEqual("argv_config_file", injection_mode_for("claude_code"))
         self.assertEqual("argv_toml_override", injection_mode_for("codex"))
         self.assertEqual("native_config_env", injection_mode_for("opencode"))
+        self.assertEqual("native_config_env", injection_mode_for("grok"))
+        self.assertEqual("native_config_env", injection_mode_for("grok_build"))
         self.assertEqual("inprocess_tool_bridge", injection_mode_for("recursion_loop"))
         for engine in ("opencode", "antigravity", "grok_build", "cursor", "pi", "hermes"):
             req = {"route": {"mcp_socket": _sock_path(), "mcp_config_dir": self.base}}
             with prepare_engine_mcp(engine, req, {}) as inj:
                 assert inj.config_path is not None
                 with open(inj.config_path, encoding="ascii") as fh:
-                    data = json.loads(fh.read())
+                    data = tomllib.loads(fh.read()) if engine == "grok_build" else json.loads(fh.read())
                 if engine == "opencode":
                     self.assertEqual({"mcp"}, set(data))
                     self.assertNotIn("mcpServers", data)
@@ -500,6 +508,11 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
                                      data["mcp"]["recursion"]["command"])
                     self.assertEqual(inj.config_path, inj.child_env_additions()[ENV_OPENCODE_CONFIG])
                     self.assertEqual(inj.config_path, validate_ephemeral_opencode_config(inj.config_path, expected_socket=_sock_path()))
+                elif engine == "grok_build":
+                    self.assertEqual({"mcp_servers"}, set(data))
+                    self.assertIn("recursion", data["mcp_servers"])
+                    self.assertEqual(inj.run_dir, inj.child_env_additions()[ENV_GROK_HOME])
+                    self.assertEqual(inj.run_dir, validate_ephemeral_grok_home(inj.run_dir, expected_socket=_sock_path()))
                 else:
                     self.assertIn("recursion", data["mcpServers"])
                     self.assertNotIn(ENV_OPENCODE_CONFIG, inj.child_env_additions())

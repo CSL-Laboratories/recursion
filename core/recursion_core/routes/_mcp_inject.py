@@ -13,17 +13,17 @@ When a launch context supplies a live Recursion control socket (via ``mcp_socket
    - ``codex`` (``argv_toml_override``): inserts ``-c mcp_servers.recursion.*`` TOML
      overrides before the final ``app-server`` subcommand (survives ``daemon/launcher.py``
      B1 child_env filtering) plus structured ``RECURSION_*`` env vars.
-   - ``opencode`` / ``gemini_cli`` (``native_config_env``): writes native MCP JSON
-     config and sets ``OPENCODE_CONFIG=<path>`` (OpenCode ``mcp.recursion``) or
-     ``GEMINI_CLI_SYSTEM_SETTINGS_PATH=<path>`` (Gemini CLI ``mcpServers.recursion``)
+   - ``opencode`` / ``gemini_cli`` / ``grok`` / ``grok_build`` (``native_config_env``):
+     writes native MCP config and sets ``OPENCODE_CONFIG=<path>`` (OpenCode ``mcp.recursion``),
+     ``GEMINI_CLI_SYSTEM_SETTINGS_PATH=<path>`` (Gemini CLI ``mcpServers.recursion``), or
+     ``GROK_HOME=<run_dir>`` (Grok ``config.toml`` ``[mcp_servers.recursion]``)
      plus ``RECURSION_*`` env vars (validated and preserved by ``daemon/_fleet_launcher``).
    - ``recursion_loop`` (``inprocess_tool_bridge``): native in-process
      ``DirectLoopMcpBridge`` registering the live Recursion MCP tool table and dispatcher
      directly onto ``DirectLoopSession``.
-   - ``antigravity``, ``cursor``, ``pi``, ``hermes``, ``grok``, ``grok_build``,
-     ``devin`` (``structured_env``): writes the owner-only MCP JSON config
-     and sets ``RECURSION_CONTROL_SOCKET``, ``RECURSION_MCP_CONFIG``,
-     ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS``.
+   - ``antigravity``, ``cursor``, ``pi``, ``hermes``, ``devin`` (``structured_env``):
+     writes the owner-only MCP JSON config and sets ``RECURSION_CONTROL_SOCKET``,
+     ``RECURSION_MCP_CONFIG``, ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS``.
 
 When no control socket or ``inject_mcp`` flag is present, every helper is a strict no-op,
 leaving argv, env, and disk completely untouched.
@@ -44,21 +44,22 @@ import weakref
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_fs import (
-    check_gemini_system_settings_absent, cleanup_ephemeral_paths,
-    read_verified_ephemeral_file, write_ephemeral_config,
+    check_gemini_system_settings_absent, check_grok_home_absent, cleanup_ephemeral_paths,
+    read_verified_ephemeral_json, render_grok_mcp_toml, validate_ephemeral_grok_home,
+    write_ephemeral_config,
 )
 
 __all__ = [
-    "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_GEMINI_SETTINGS", "ENV_MCP_COMMAND",
-    "ENV_MCP_CONFIG", "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG", "EphemeralMcpConfig",
-    "MAX_ENV_VALUE_LEN", "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS", "MCP_MODULE", "MCP_SERVER_NAME",
-    "McpInjectionError", "McpLaunchRequest", "McpServerSpec", "SUPPORTED_ENGINES",
-    "apply_claude_mcp_argv", "apply_codex_mcp_argv", "build_direct_loop_mcp_bridge",
-    "build_mcp_server_spec", "injection_mode_for", "prepare_engine_mcp",
-    "resolve_direct_loop_mcp", "resolve_mcp_request", "sanitize_mcp_env",
-    "validate_ephemeral_gemini_settings", "validate_ephemeral_mcp_config_path",
-    "validate_ephemeral_opencode_config", "validate_guarded_mcp_env",
-    "validate_python_executable", "validate_socket_path",
+    "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_GEMINI_SETTINGS", "ENV_GROK_HOME",
+    "ENV_MCP_COMMAND", "ENV_MCP_CONFIG", "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG",
+    "EphemeralMcpConfig", "MAX_ENV_VALUE_LEN", "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS",
+    "MCP_MODULE", "MCP_SERVER_NAME", "McpInjectionError", "McpLaunchRequest", "McpServerSpec",
+    "SUPPORTED_ENGINES", "apply_claude_mcp_argv", "apply_codex_mcp_argv",
+    "build_direct_loop_mcp_bridge", "build_mcp_server_spec", "injection_mode_for",
+    "prepare_engine_mcp", "resolve_direct_loop_mcp", "resolve_mcp_request", "sanitize_mcp_env",
+    "validate_ephemeral_gemini_settings", "validate_ephemeral_grok_home",
+    "validate_ephemeral_mcp_config_path", "validate_ephemeral_opencode_config",
+    "validate_guarded_mcp_env", "validate_python_executable", "validate_socket_path",
 ]
 
 ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
@@ -67,6 +68,8 @@ ENV_MCP_COMMAND = "RECURSION_MCP_COMMAND"
 ENV_MCP_EXTENSIONS = "RECURSION_MCP_EXTENSIONS"
 ENV_OPENCODE_CONFIG = "OPENCODE_CONFIG"
 ENV_GEMINI_SETTINGS = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+ENV_GROK_HOME = "GROK_HOME"
+_GROK_ENGINES = frozenset({"grok", "grok_build"})
 MCP_ENV_KEYS = (ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS)
 
 MCP_SERVER_NAME = "recursion"
@@ -81,10 +84,10 @@ SUPPORTED_ENGINES = frozenset({
 _ENGINE_INJECTION_MODES = MappingProxyType({
     "claude_code": "argv_config_file", "codex": "argv_toml_override",
     "opencode": "native_config_env", "gemini_cli": "native_config_env",
+    "grok": "native_config_env", "grok_build": "native_config_env",
     "recursion_loop": "inprocess_tool_bridge",
     "antigravity": "structured_env", "cursor": "structured_env", "pi": "structured_env",
-    "hermes": "structured_env", "grok": "structured_env", "grok_build": "structured_env",
-    "devin": "structured_env",
+    "hermes": "structured_env", "devin": "structured_env",
 })
 
 _CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f" + chr(0xD800) + "-" + chr(0xDFFF) + r"]")
@@ -101,8 +104,8 @@ _BLOCKED_LOADER_PREFIXES = ("PYTHON", "LD_", "DYLD_", "NODE_", "SSL_", "CURL_", 
 _BLOCKED_EXACT_KEYS = frozenset({"PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "PS4", "CDPATH"})
 _RESERVED_MCP_ENV_KEYS = frozenset({
     ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS,
-    ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, "RECURSION_MCP_HOST_TOOLS",
-    "RECURSION_MCP_EXTENSIONS_CONFIG",
+    ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, ENV_GROK_HOME, "GROK_CONFIG",
+    "GROK_CONFIG_PATH", "RECURSION_MCP_HOST_TOOLS", "RECURSION_MCP_EXTENSIONS_CONFIG",
 })
 _ALLOWED_STATIC_ENV_KEYS = frozenset({
     "RECURSION_RUN_ID", "RECURSION_TENANT", "RECURSION_ENGINE",
@@ -289,7 +292,8 @@ def validate_ephemeral_mcp_config_path(config_path: object, *, engine: str) -> s
         raise McpInjectionError("mcp_engine_invalid")
     checked = validate_socket_path(config_path)
     parts = [p for p in checked.replace("\\", "/").split("/") if p]
-    if len(parts) < 2 or parts[-1] != f"{engine}-mcp.json" or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
+    allowed_names = ("config.toml", f"{engine}-mcp.json") if engine in _GROK_ENGINES else (f"{engine}-mcp.json",)
+    if len(parts) < 2 or parts[-1] not in allowed_names or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
         raise McpInjectionError("mcp_config_untrusted_path")
     return checked
 
@@ -310,26 +314,11 @@ def _validate_ephemeral_server_env(
             raise McpInjectionError(label)
 
 
-def _read_verified_ephemeral_json(config_path: object, *, filename: str, prefix: str) -> tuple[str, dict[str, Any]]:
-    checked = validate_socket_path(config_path)
-    parts = [p for p in checked.replace("\\", "/").split("/") if p]
-    if len(parts) < 2 or parts[-1] != filename or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
-        raise McpInjectionError(f"{prefix}_untrusted_path")
-    raw = read_verified_ephemeral_file(checked)
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        raise McpInjectionError(f"{prefix}_invalid_json") from None
-    if not isinstance(parsed, dict):
-        raise McpInjectionError(f"{prefix}_disallowed_keys")
-    return checked, parsed
-
-
 def validate_ephemeral_opencode_config(
     config_path: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
 ) -> str:
     """Strictly validate an ephemeral ``OPENCODE_CONFIG`` file for the daemon's second-check guard."""
-    checked, parsed = _read_verified_ephemeral_json(
+    checked, parsed = read_verified_ephemeral_json(
         config_path, filename="opencode-mcp.json", prefix="mcp_opencode_config",
     )
     if set(parsed) != {"mcp"} or not isinstance(parsed["mcp"], dict) or set(parsed["mcp"]) != {MCP_SERVER_NAME}:
@@ -357,7 +346,7 @@ def validate_ephemeral_gemini_settings(
 ) -> str:
     """Strictly validate an ephemeral ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` file for ``ProductionLauncher``."""
     check_gemini_system_settings_absent()
-    checked, parsed = _read_verified_ephemeral_json(
+    checked, parsed = read_verified_ephemeral_json(
         config_path, filename="gemini_cli-mcp.json", prefix="mcp_gemini_settings",
     )
     if set(parsed) != {"mcpServers"} or not isinstance(parsed["mcpServers"], dict) or set(parsed["mcpServers"]) != {MCP_SERVER_NAME}:
@@ -384,13 +373,15 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
         return validate_socket_path(value)
     if name == ENV_MCP_CONFIG:
         checked = validate_socket_path(value)
-        if not checked.endswith(".json"):
+        if not checked.endswith((".json", ".toml")):
             raise McpInjectionError("mcp_config_path_invalid")
         return checked
     if name == ENV_OPENCODE_CONFIG:
         return validate_ephemeral_opencode_config(value)
     if name == ENV_GEMINI_SETTINGS:
         return validate_ephemeral_gemini_settings(value)
+    if name == ENV_GROK_HOME:
+        return validate_ephemeral_grok_home(value)
     if name == ENV_MCP_COMMAND:
         raw = _validate_env_value(value, label="mcp_command_invalid")
         try:
@@ -590,6 +581,8 @@ class EphemeralMcpConfig:
             out[ENV_OPENCODE_CONFIG] = self.config_path
         elif self.engine == "gemini_cli":
             out[ENV_GEMINI_SETTINGS] = self.config_path
+        elif self.engine in _GROK_ENGINES and self.run_dir is not None:
+            out[ENV_GROK_HOME] = self.run_dir
         ext = self.spec.env.get(ENV_MCP_EXTENSIONS)
         if ext in ("0", "1"):
             out[ENV_MCP_EXTENSIONS] = ext
@@ -643,17 +636,23 @@ def prepare_engine_mcp(
         return EphemeralMcpConfig(engine=engine, active=False)
     if engine == "gemini_cli":
         check_gemini_system_settings_absent(parent_env)
+    elif engine in _GROK_ENGINES:
+        check_grok_home_absent(parent_env)
     spec = build_mcp_server_spec(
         resolved.socket_path,
         python_executable=resolved.python_executable,
         extensions_enabled=resolved.extensions_enabled,
         extra_env=resolved.extra_env,
     )
-    payload = (json.dumps(spec.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode(
-        "ascii"
-    )
+    if engine in _GROK_ENGINES:
+        filename, payload = "config.toml", render_grok_mcp_toml(spec)
+    else:
+        filename = f"{engine}-mcp.json"
+        payload = (json.dumps(spec.config_for_engine(engine), sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode(
+            "ascii"
+        )
     base_dir = resolved.config_dir if resolved.config_dir is not None else tempfile.gettempdir()
-    run_dir, config_path = write_ephemeral_config(base_dir, f"{engine}-mcp.json", payload)
+    run_dir, config_path = write_ephemeral_config(base_dir, filename, payload)
     return EphemeralMcpConfig(
         engine=engine,
         active=True,

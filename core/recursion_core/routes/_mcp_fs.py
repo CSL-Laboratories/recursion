@@ -13,24 +13,31 @@ ownership, protected DACL, and single hard-link count before returning.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import json
 import os
 import secrets
 import stat
 import sys
+import tomllib
 from typing import Any
 
 from recursion_core.routes import contract as c
 
 __all__ = [
     "check_gemini_system_settings_absent",
+    "check_grok_home_absent",
     "cleanup_ephemeral_paths",
     "read_verified_ephemeral_file",
+    "read_verified_ephemeral_json",
+    "render_grok_mcp_toml",
+    "validate_ephemeral_grok_home",
     "write_ephemeral_config",
 ]
 
 _MAX_PATH_LEN = 4096
 _MAX_CREATE_ATTEMPTS = 4
 _MAX_VERIFY_BYTES = 65536
+_MAX_CLEANUP_DEPTH = 32
 
 
 def _err(detail: str) -> c.RouteError:
@@ -386,28 +393,128 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
         os.close(dir_fd)
 
 
+def _is_ephemeral_dir_path(run_dir: str) -> bool:
+    from recursion_core.routes._mcp_inject import _EPHEMERAL_DIR_NAME
+
+    name = os.path.basename(run_dir.rstrip("/\\"))
+    return bool(name and _EPHEMERAL_DIR_NAME.fullmatch(name))
+
+
+def _rmtree_posix_fd(dir_fd: int, *, uid: int, depth: int = 0) -> None:
+    if os.listdir not in os.supports_fd:
+        return
+    open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return
+    for name in names:
+        try:
+            est = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(est.st_mode):
+            if est.st_uid != uid or depth >= _MAX_CLEANUP_DEPTH:
+                continue
+            try:
+                child_fd = os.open(name, open_dir_flags, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                cst = os.fstat(child_fd)
+                if stat.S_ISDIR(cst.st_mode) and cst.st_uid == uid:
+                    if (cst.st_mode & 0o700) != 0o700:
+                        try:
+                            os.fchmod(child_fd, cst.st_mode | 0o700)
+                        except OSError:
+                            pass
+                    _rmtree_posix_fd(child_fd, uid=uid, depth=depth + 1)
+            finally:
+                os.close(child_fd)
+            try:
+                os.rmdir(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        else:
+            try:
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                pass
+
+
+def _rmtree_nt(dir_path: str, *, depth: int = 0) -> None:
+    if _is_reparse_nt(dir_path):
+        return
+    try:
+        st = os.lstat(dir_path)
+    except OSError:
+        return
+    if not stat.S_ISDIR(st.st_mode):
+        return
+    try:
+        with os.scandir(dir_path) as it:
+            entries = list(it)
+    except OSError:
+        return
+    for entry in entries:
+        epath = entry.path
+        if _is_reparse_nt(epath):
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    os.rmdir(epath)
+                else:
+                    os.unlink(epath)
+            except OSError:
+                pass
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            continue
+        if is_dir:
+            if depth < _MAX_CLEANUP_DEPTH:
+                _rmtree_nt(epath, depth=depth + 1)
+            try:
+                os.rmdir(epath)
+            except OSError:
+                pass
+        else:
+            try:
+                os.unlink(epath)
+            except PermissionError:
+                try:
+                    os.chmod(epath, stat.S_IWRITE)
+                    os.unlink(epath)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+
+
 def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> None:
-    """Best-effort deterministic removal of an ephemeral MCP config file and its per-run directory."""
+    """Best-effort deterministic, symlink-safe removal of an ephemeral MCP run directory."""
     if not run_dir and not config_path:
         return
     if _is_native_posix():
-        if run_dir and config_path:
-            file_name = os.path.basename(config_path)
+        if run_dir:
             open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             try:
                 dir_fd = os.open(run_dir, open_dir_flags)
             except OSError:
                 return
             try:
+                uid = os.geteuid()
                 st = os.fstat(dir_fd)
-                if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
-                    try:
-                        os.unlink(file_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
+                if stat.S_ISDIR(st.st_mode) and st.st_uid == uid:
+                    if _is_ephemeral_dir_path(run_dir):
+                        _rmtree_posix_fd(dir_fd, uid=uid)
+                    elif config_path:
+                        try:
+                            os.unlink(os.path.basename(config_path), dir_fd=dir_fd)
+                        except OSError:
+                            pass
             finally:
                 os.close(dir_fd)
-        if run_dir:
             try:
                 os.rmdir(run_dir)
             except OSError:
@@ -416,6 +523,14 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
     if not _is_native_win32():
         return
     if run_dir and _is_reparse_nt(run_dir):
+        return
+    if run_dir and _is_ephemeral_dir_path(run_dir):
+        _rmtree_nt(run_dir)
+        try:
+            if not _is_reparse_nt(run_dir):
+                os.rmdir(run_dir)
+        except OSError:
+            pass
         return
     if config_path:
         try:
@@ -474,3 +589,94 @@ def check_gemini_system_settings_absent(parent_env: Any = None) -> None:
         except OSError:
             raise _err("mcp_gemini_system_settings_present") from None
         raise _err("mcp_gemini_system_settings_present")
+
+
+def check_grok_home_absent(parent_env: Any = None) -> None:
+    """Refuse fail-closed if ``GROK_HOME`` is already set in ``parent_env``."""
+    if not isinstance(parent_env, Mapping):
+        return
+    for key, val in parent_env.items():
+        if not isinstance(key, str):
+            continue
+        matched = key.lower() == "grok_home" if _is_native_win32() else key == "GROK_HOME"
+        if matched and val not in (None, ""):
+            raise _err("mcp_grok_home_already_set")
+
+
+def render_grok_mcp_toml(spec: Any) -> bytes:
+    """Render pure-ASCII ``$GROK_HOME/config.toml`` declaring ``[mcp_servers.<name>]``."""
+    from recursion_core.control.codex_config import toml_string
+
+    lines = [
+        f"[mcp_servers.{spec.name}]",
+        f"command = {toml_string(spec.command)}",
+        f"args = [{', '.join(toml_string(a) for a in spec.args)}]",
+        "",
+        f"[mcp_servers.{spec.name}.env]",
+    ]
+    for key in sorted(spec.env):
+        lines.append(f"{key} = {toml_string(spec.env[key])}")
+    lines.append("")
+    return "\n".join(lines).encode("ascii")
+
+
+def read_verified_ephemeral_json(config_path: object, *, filename: str, prefix: str) -> tuple[str, dict[str, Any]]:
+    """Verify path shape, owner-only permissions, and JSON object payload for an ephemeral config."""
+    from recursion_core.routes._mcp_inject import _EPHEMERAL_DIR_NAME, validate_socket_path
+
+    checked = validate_socket_path(config_path)
+    parts = [p for p in checked.replace("\\", "/").split("/") if p]
+    if (
+        checked.startswith("\\\\.\\pipe\\")
+        or len(parts) < 2
+        or parts[-1] != filename
+        or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2])
+    ):
+        raise _err(f"{prefix}_untrusted_path")
+    raw = read_verified_ephemeral_file(checked)
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise _err(f"{prefix}_invalid_json") from None
+    if not isinstance(parsed, dict):
+        raise _err(f"{prefix}_disallowed_keys")
+    return checked, parsed
+
+
+def validate_ephemeral_grok_home(
+    grok_home: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
+) -> str:
+    """Strictly validate an ephemeral ``GROK_HOME`` directory and its ``config.toml``."""
+    from recursion_core.routes._mcp_inject import (
+        MCP_MODULE, MCP_SERVER_NAME, _EPHEMERAL_DIR_NAME, _validate_ephemeral_server_env,
+        validate_python_executable, validate_socket_path,
+    )
+
+    checked_dir = validate_socket_path(grok_home)
+    parts = [p for p in checked_dir.replace("\\", "/").split("/") if p]
+    if checked_dir.startswith("\\\\.\\pipe\\") or not parts or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-1]):
+        raise _err("mcp_grok_home_untrusted_path")
+    raw = read_verified_ephemeral_file(os.path.join(checked_dir, "config.toml"))
+    try:
+        parsed = tomllib.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError, ValueError):
+        raise _err("mcp_grok_home_invalid_toml") from None
+    if not isinstance(parsed, dict) or set(parsed) != {"mcp_servers"}:
+        raise _err("mcp_grok_home_disallowed_keys")
+    servers = parsed["mcp_servers"]
+    if not isinstance(servers, dict) or set(servers) != {MCP_SERVER_NAME}:
+        raise _err("mcp_grok_home_disallowed_keys")
+    rec = servers[MCP_SERVER_NAME]
+    if not isinstance(rec, dict) or set(rec) != {"command", "args", "env"}:
+        raise _err("mcp_grok_home_disallowed_keys")
+    validate_python_executable(rec["command"])
+    args = rec["args"]
+    if not isinstance(args, list) or len(args) != 4 or args[0] != "-m" or args[1] != MCP_MODULE or args[2] != "--socket":
+        raise _err("mcp_grok_home_invalid_command")
+    sock = validate_socket_path(args[3])
+    if expected_socket is not None and sock != expected_socket:
+        raise _err("mcp_grok_home_socket_mismatch")
+    _validate_ephemeral_server_env(
+        rec["env"], sock, label="mcp_grok_home_invalid_env", expected_extensions=expected_extensions,
+    )
+    return checked_dir

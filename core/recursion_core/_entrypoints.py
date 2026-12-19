@@ -62,6 +62,8 @@ def _configure_doctor(parser) -> None:
                              "Recursion writes no adapter config")
     parser.add_argument("--show-native", dest="show_native", action="store_true",
                         help="also report optional native accelerator probe status and ABI tag")
+    parser.add_argument("--show-local", dest="show_local", action="store_true",
+                        help="also report cross-OS local runtime readiness checks")
 
 
 def _native_status() -> dict:
@@ -77,10 +79,60 @@ def _native_status() -> dict:
     }
 
 
-def _crossos_doctor(state_dir=None, runtime_dir=None, *, environ=None) -> dict:
-    import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: nested ImportFrom set stays unchanged
+def _configure_local_doctor(parser) -> None:
+    parser.add_argument("--json", action="store_true", help="print one JSON doctor report")
+    parser.add_argument("--state-dir", dest="state_dir", default=None, help="optional state directory to inspect")
+    parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="optional runtime directory to inspect")
 
-    return crossos_runtime.run_crossos_doctor(state_dir=state_dir, runtime_dir=runtime_dir, environ=environ)
+
+def _local_doctor(argv) -> int:
+    import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
+
+    return crossos_runtime.run_local_doctor_cli(argv, prog=f"{PROG} local-doctor")
+
+
+def _handle_local_doctor(args) -> int:
+    argv = []
+    if getattr(args, "json", False):
+        argv.append("--json")
+    if getattr(args, "state_dir", None):
+        argv.extend(["--state-dir", args.state_dir])
+    if getattr(args, "runtime_dir", None):
+        argv.extend(["--runtime-dir", args.runtime_dir])
+    return _local_doctor(argv)
+
+
+def _configure_local_serve(parser) -> None:
+    parser.add_argument("--state-dir", dest="state_dir", default=None, help="durable state directory path")
+    parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="owner-only runtime directory path")
+    parser.add_argument("--transport", default="auto", choices=("auto", "unix", "loopback_auth"),
+                        help="local control transport mode (default: auto)")
+    parser.add_argument("--with-gui", dest="with_gui", action="store_true", help="also serve the loopback GUI")
+    parser.add_argument("--gui-port", dest="gui_port", type=int, default=0, help="loopback GUI port (default: 0)")
+    parser.add_argument("--once", action="store_true", help="boot, print JSON status line, shut down, and exit 0")
+
+
+def _local_serve(argv) -> int:
+    import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
+
+    return crossos_runtime.run_local_serve_cli(argv, prog=f"{PROG} local-serve")
+
+
+def _handle_local_serve(args) -> int:
+    argv = []
+    if getattr(args, "state_dir", None):
+        argv.extend(["--state-dir", args.state_dir])
+    if getattr(args, "runtime_dir", None):
+        argv.extend(["--runtime-dir", args.runtime_dir])
+    if getattr(args, "transport", None):
+        argv.extend(["--transport", args.transport])
+    if getattr(args, "with_gui", False):
+        argv.append("--with-gui")
+    if getattr(args, "gui_port", 0):
+        argv.extend(["--gui-port", str(args.gui_port)])
+    if getattr(args, "once", False):
+        argv.append("--once")
+    return _local_serve(argv)
 
 
 def _handle_doctor(args) -> int:
@@ -90,7 +142,13 @@ def _handle_doctor(args) -> int:
     # Printed from the report's rows: nothing is read again and no adapter file is written.
     show = getattr(args, "show_remediation", False) is True
     show_native = getattr(args, "show_native", False) is True
+    show_local = getattr(args, "show_local", False) is True
     native = _native_status() if show_native else None
+    local_report = None
+    if show_local:
+        import recursion_core.daemon.crossos_runtime as crossos_runtime
+
+        local_report = crossos_runtime.run_crossos_doctor()
     if args.json:
         payload = dict(report)
         if show:
@@ -99,6 +157,8 @@ def _handle_doctor(args) -> int:
             payload["remediation"] = adapter_posture.remediation(report)
         if native is not None:
             payload["native"] = native
+        if local_report is not None:
+            payload["local"] = local_report
         print(json.dumps(payload, sort_keys=True))
     else:
         sys.stdout.write(doctor.text(report))
@@ -112,6 +172,10 @@ def _handle_doctor(args) -> int:
                 f"native.accelerator: {state}  module={native['module']} "
                 f"build_tag={native['build_tag']} disabled={str(native['disabled']).lower()}\n"
             )
+        if local_report is not None:
+            import recursion_core.daemon.crossos_runtime as crossos_runtime
+
+            sys.stdout.write(crossos_runtime.format_doctor_text(local_report, prefix="local."))
     return doctor.exit_code(report)
 
 
@@ -210,6 +274,10 @@ SUBCOMMANDS = (
     ("explain", "say what a refusal code means and what to run next; put --human first to print any "
                 "command's answer for a person",
      _configure_explain, _handle_explain),
+    ("local-doctor", "report cross-OS local runtime readiness on Windows, macOS, or Linux",
+     _configure_local_doctor, _handle_local_doctor),
+    ("local-serve", "run the cross-OS local daemon runtime in the foreground on Windows, macOS, or Linux",
+     _configure_local_serve, _handle_local_serve),
 )
 
 
@@ -227,7 +295,7 @@ def main(argv=None) -> int:
     human = argv[:1] == ["--human"]  # only as the first word, so no command's own value is ever read as it
     if human:
         argv = argv[1:]
-        if argv[:1] in (["serve"], ["tui"]):  # each hands the terminal or the process to another program
+        if argv[:1] in (["serve"], ["tui"], ["local-serve"]):  # each hands the terminal or the process to another program
             print(f"usage error: --human does not apply to {argv[0]}", file=sys.stderr)
             return EXIT_USAGE
     if argv[:1] == ["serve"]:
@@ -236,6 +304,12 @@ def main(argv=None) -> int:
         return _print_version()
     if argv[:1] == ["tui"] and len(argv) == 2 and argv[1] in ("-h", "--help", "--version"):
         return _tui(argv[1:])
+    if argv[:1] == ["local-doctor"]:
+        if human:
+            return _as_human(_local_doctor, argv[1:])
+        return _local_doctor(argv[1:])
+    if argv[:1] == ["local-serve"]:
+        return _local_serve(argv[1:])
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
         if human:
             return _refuse_human("platform_unsupported", _platform_detail())

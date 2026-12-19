@@ -519,8 +519,12 @@ class TestCrossOSDaemonRuntimeLive(unittest.TestCase):
             self.assertEqual(via_env_by_id["transport.local_control"]["state"], "ok")
             self.assertTrue(via_env_by_id["transport.local_control"]["data"]["endpoint_verified"])
 
-        # Lazy _entrypoints._crossos_doctor helper matches schema.
-        ep_doc = _entrypoints._crossos_doctor()
+        # Real _entrypoints CLI local-doctor --json matches schema.
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdout", buf):
+            rc = _entrypoints.main(["local-doctor", "--json"])
+        self.assertEqual(rc, 0)
+        ep_doc = json.loads(buf.getvalue())
         self.assertEqual(ep_doc["schema"], DOCTOR_SCHEMA)
         self.assertEqual({c["id"] for c in ep_doc["checks"]}, expected_ids)
 

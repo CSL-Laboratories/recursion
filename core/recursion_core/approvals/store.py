@@ -43,9 +43,10 @@ from recursion_core.approvals.record import milliseconds, shape_problem, summary
 
 log = logging.getLogger(__name__)
 
-__all__ = ["DDL", "LANE", "VERSION", "answered_event", "binding_of", "consume_in", "declare_end", "due", "end_of",
-           "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline", "past_deadline", "pending",
-           "requested_event", "retire_binding", "save", "set_aside", "unresolved_engine", "unshown", "vetoed"]
+__all__ = ["DDL", "DIGEST_EXPR", "INDEXES", "LANE", "VERSION", "answered_event", "binding_of", "consume_in", "declare",
+           "declare_end", "due", "end_of", "insert", "list_summaries", "load", "log_of", "mark_shown", "next_deadline",
+           "past_deadline", "pending", "requested_event", "retire_binding", "save", "set_aside", "unresolved_engine",
+           "unshown", "vetoed"]
 
 LANE = "approvals"
 VERSION = 1
@@ -53,6 +54,38 @@ DDL = ("CREATE TABLE approvals_records (approval_id TEXT PRIMARY KEY, state TEXT
        "expires_ms INTEGER NOT NULL, log_id TEXT NOT NULL, source TEXT NOT NULL, shown INTEGER NOT NULL, "
        "record TEXT NOT NULL); "
        "CREATE TABLE approvals_bindings (approval_id TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+# Indexes on those tables (D46), declared beside them through ``register_indexes``; the lane's VERSION and DDL above
+# do not change. An index only makes a query faster: every query below is right on a store without them. A shipped
+# name's SQL never changes; a changed index ships under a new name. The digest is read by ONE expression, the same
+# text in the index and in ``vetoed``'s query; a record that is not JSON leaves the index instead of failing a write.
+DIGEST_EXPR = "CASE WHEN json_valid(record) THEN json_extract(record, '$.digest') END"
+INDEXES = (
+    ("approvals__ix_pending_deadline",
+     "CREATE INDEX approvals__ix_pending_deadline ON approvals_records (expires_ms, approval_id) "
+     "WHERE state = 'pending'"),
+    ("approvals__ix_veto_digest",
+     "CREATE INDEX approvals__ix_veto_digest ON approvals_records (" + DIGEST_EXPR + ") "
+     "WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied')"),
+)
+# The WHERE terms are those of the partial index, word for word: SQLite uses a partial index only then.
+_VETOED = ("SELECT record FROM approvals_records WHERE source = 'plugin_effect' AND state IN ('vetoed', 'denied') "
+           "AND " + DIGEST_EXPR + " = ?")
+
+
+def declare(store) -> bool:
+    """Declare the lane's tables (``register_tables``), then its indexes where the store has ``register_indexes``:
+    the one declaration both declaring sites make (the queue's ``attach`` and the plugin gate), each behind its own
+    ``declare_tables``. True when every index is in place and checked. False on a store without indexes, or when one
+    could not be made or checked: every query is still right, only slower. Logged; nothing branches on it."""
+    store.register_tables(LANE, VERSION, DDL)
+    register = getattr(store, "register_indexes", None)
+    if register is None:
+        log.info("approvals: this store keeps no indexes; the approvals queries scan the table")
+        return False
+    made = register(LANE, INDEXES)
+    if not made:
+        log.warning("approvals: the indexes are not all in place; every approvals query is still right, and slower")
+    return made
 
 
 def log_of(record: dict) -> str:
@@ -139,9 +172,12 @@ def save(tx, record: dict, *, answered: bool = False) -> None:
 
 def vetoed(tx, digest: str) -> bool:
     """Whether the store holds a refused plugin approval for this digest: vetoed through a gate on the store, or
-    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction."""
-    found = tx.execute("SELECT record FROM approvals_records WHERE source = 'plugin_effect' "
-                       "AND state IN ('vetoed', 'denied') AND record LIKE ?", ('%"digest":"' + digest + '"%',))
+    denied through the approval queue. A veto is final for that intent. Read inside the caller's transaction. The
+    digest is read from each record by ``DIGEST_EXPR``, so a store with the index searches it and a store without it
+    scans, with the same answer; the record's JSON, checked again below, is the only truth."""
+    if not isinstance(digest, str):
+        raise TypeError("digest must be a str")
+    found = tx.execute(_VETOED, (digest,))
     for (text,) in found:
         try:
             held = json.loads(text)

@@ -1,5 +1,6 @@
 // Entrypoint for desktop/tests/e2e/package.json "test:ui".
-// Offline/CI mode (no --python): syntax-checks the 4 E2E scripts and runs all desktop/tests/js suites.
+// Offline/CI mode (no --python): syntax-checks the 4 E2E scripts, runs all desktop/tests/js suites,
+// and executes the live Node.js surface-render & incremental-patch FPS measurement (>= 120 Hz).
 // Browser mode (--python present): normalizes CLI flags, runs desktop/tests/e2e/run_ui_e2e.mjs, reads only
 // records appended by this run, and exits nonzero unless the runner exited 0, every expected check for every
 // requested browser reported PASS (or a UI_PLATFORM_CAPS-pinned NOT_APPLICABLE with matching reason for this
@@ -18,6 +19,8 @@ import { COUNTERS, ENGINES } from "./e2e/run_ui_e2e.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const E2E_DIR = join(HERE, "e2e");
 export const JS_DIR = join(HERE, "js");
+export const MEASURE_FPS_SCRIPT = join(HERE, "measure_surface_fps.mjs");
+export const MIN_SURFACE_FPS = 120;
 export const E2E_SCRIPTS = Object.freeze([
   "run_ui_e2e.mjs",
   "check_e2e_gui.mjs",
@@ -383,6 +386,94 @@ export function runBrowserMode(argv, options = {}) {
   return { exitCode: 0, report, normalized };
 }
 
+function failedFpsMetrics(reason) {
+  return {
+    probe: "interactive_agent_human_surface",
+    metric: "fps",
+    value: 0,
+    fps: 0,
+    frame_p99_ms: 0,
+    limit: MIN_SURFACE_FPS,
+    fps_limit: MIN_SURFACE_FPS,
+    unit: "hz",
+    fps_unit: "hz",
+    frames: 0,
+    passed: false,
+    reason,
+  };
+}
+
+function parseLastJsonLine(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+export function validateFpsMetrics(raw) {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+  }
+  const shapeOk = raw.probe === "interactive_agent_human_surface"
+    && raw.metric === "fps"
+    && typeof raw.fps === "number" && Number.isFinite(raw.fps) && raw.fps >= 0
+    && typeof raw.value === "number" && Number.isFinite(raw.value) && raw.value === raw.fps
+    && typeof raw.frame_p99_ms === "number" && Number.isFinite(raw.frame_p99_ms) && raw.frame_p99_ms >= 0
+    && Number.isInteger(raw.frames) && raw.frames >= MIN_SURFACE_FPS
+    && raw.limit === MIN_SURFACE_FPS && raw.fps_limit === MIN_SURFACE_FPS
+    && raw.unit === "hz" && raw.fps_unit === "hz"
+    && typeof raw.passed === "boolean";
+  if (!shapeOk) {
+    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+  }
+  const meetsFps = raw.fps >= MIN_SURFACE_FPS;
+  const passed = meetsFps && raw.passed === true;
+  const normalized = passed ? raw : { ...raw, passed: false };
+  const reason = passed ? "ok" : (meetsFps ? "fps_probe_failed" : "fps_below_budget");
+  return {
+    ok: passed,
+    reason,
+    metrics: normalized,
+  };
+}
+
+export function runSurfaceFpsCheck(options = {}) {
+  if (typeof options.measureFps === "function") {
+    return validateFpsMetrics(options.measureFps());
+  }
+  const fpsScript = options.fpsScript ?? MEASURE_FPS_SCRIPT;
+  if (!fpsScript || !existsSync(fpsScript)) {
+    return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
+  }
+  const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 60_000;
+  const run = spawnSync(process.execPath, [fpsScript], { encoding: "utf8", timeout: timeoutMs });
+  if (run.error) {
+    const reason = run.error.code === "ETIMEDOUT" ? "fps_probe_timeout" : "fps_probe_spawn_error";
+    return { ok: false, reason, metrics: failedFpsMetrics(reason) };
+  }
+  const parsed = parseLastJsonLine(run.stdout);
+  if (parsed === null) {
+    return { ok: false, reason: "fps_probe_malformed_json", metrics: failedFpsMetrics("fps_probe_malformed_json") };
+  }
+  const checked = validateFpsMetrics(parsed);
+  if (run.status !== 0 && checked.ok) {
+    return {
+      ok: false,
+      reason: "fps_probe_nonzero_exit",
+      metrics: { ...checked.metrics, passed: false, reason: "fps_probe_nonzero_exit" },
+    };
+  }
+  return checked;
+}
+
 export function runOfflineMode(argv, options = {}) {
   const args = stripLeadingSeparator(argv);
   const stdio = options.stdio ?? "inherit";
@@ -403,15 +494,30 @@ export function runOfflineMode(argv, options = {}) {
   if (tested.error || tested.status !== 0) {
     return { exitCode: tested.status ?? 1, report: { ok: false, reason: "js_suites_failed" } };
   }
+  const fpsCheck = runSurfaceFpsCheck(options);
+  if (!options.quiet) process.stdout.write(`${JSON.stringify(fpsCheck.metrics)}\n`);
+  const mode = args.includes("--ci") ? "ci" : "local";
+  if (!fpsCheck.ok) {
+    const report = {
+      probe: "interactive_agent_human_surface",
+      mode,
+      e2e_checked: E2E_SCRIPTS.length,
+      js_suites: suites.length,
+      passed: false,
+      reason: fpsCheck.reason,
+    };
+    if (!options.quiet) process.stdout.write(`${JSON.stringify(report)}\n`);
+    return { exitCode: 1, report, fps: fpsCheck.metrics };
+  }
   const report = {
     probe: "interactive_agent_human_surface",
-    mode: args.includes("--ci") ? "ci" : "local",
+    mode,
     e2e_checked: E2E_SCRIPTS.length,
     js_suites: suites.length,
     passed: true,
   };
   if (!options.quiet) process.stdout.write(`${JSON.stringify(report)}\n`);
-  return { exitCode: 0, report };
+  return { exitCode: 0, report, fps: fpsCheck.metrics };
 }
 
 export function main(argv = process.argv.slice(2), options = {}) {

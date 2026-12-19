@@ -518,6 +518,135 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         self.assertGreaterEqual(fps, limit_hz, f"fps={fps:.2f}hz below {limit_hz}hz")
         self.assertLessEqual(frame_p99_ms, fb.SLOT_NS_120HZ / 1e6, f"frame_p99_ms={frame_p99_ms:.3f}ms")
 
+    def test_production_loopback_gui_incremental_diff_and_120hz_throughput(self) -> None:
+        import socket
+
+        hooks = control_hooks.Hooks()
+        gui_hooks.register(hooks)
+        hooks.freeze()
+        daemon = _MiniGuiDaemon()
+        client = ControlClient(daemon.transport)
+        gui_hooks.bind_page(client, daemon, hooks)
+
+        with LoopbackGUI(client, _door, port=0) as gui:
+            port = gui.address[1]
+            host = f"127.0.0.1:{port}"
+            origin = f"http://{host}"
+            session_id = "ses-live-http-120hz"
+            header_prefix = (
+                "POST /api/workspace/dispatch HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Authorization: Bearer {_SECRET}\r\n"
+                f"Origin: {origin}\r\n"
+                "Sec-Fetch-Site: same-origin\r\n"
+                "Content-Type: application/json\r\n"
+                "Connection: close\r\n"
+            )
+
+            def _compile_http(step: int, *, target: str = "canvas2d") -> dict:
+                payload = json.dumps({
+                    "op": "surface.compile",
+                    "params": {
+                        "doc": _s1_widget_doc(step),
+                        "session_id": session_id,
+                        "target": target,
+                    },
+                }).encode("utf-8")
+                req_bytes = f"{header_prefix}Content-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+                # Connect before setting recv/send timeout so Winsock does not stall on non-blocking connect().
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    sock.connect(("127.0.0.1", port))
+                    sock.settimeout(10.0)
+                    sock.sendall(req_bytes)
+                    resp = http.client.HTTPResponse(sock, method="POST")
+                    resp.begin()
+                    raw = resp.read()
+                    self.assertEqual(resp.status, 200, raw)
+                    return json.loads(raw.decode("utf-8"))
+                finally:
+                    sock.close()
+
+            first = _compile_http(0, target="canvas2d")
+            self.assertEqual(first["code"], "ok", first)
+            self.assertTrue(first["render_patch"]["full"])
+            self.assertEqual(first["render_patch"]["reason"], "initial")
+            self.assertEqual(first["frame_budget"]["slot_ns"], fb.SLOT_NS_120HZ)
+            self.assertTrue(first["frame_budget"]["fits_120hz_budget"])
+            self.assertTrue(first["frame_budget"]["scheduled"])
+            prev_digest = first["plan"]["digest"]
+
+            for warm in range(1, 7):
+                warmed = _compile_http(warm, target="canvas2d")
+                self.assertEqual(warmed["code"], "ok")
+                self.assertFalse(warmed["render_patch"]["full"])
+                self.assertEqual(warmed["render_patch"]["prev_digest"], prev_digest)
+                prev_digest = warmed["plan"]["digest"]
+
+            frame_count = 120
+            rounds = 3
+            round_stats: list[tuple[float, float]] = []
+            for r_idx in range(rounds):
+                frame_times_ms: list[float] = []
+                t_start = time.perf_counter()
+                for idx in range(frame_count):
+                    step = 100 + r_idx * 1000 + idx
+                    t0 = time.perf_counter()
+                    compiled = _compile_http(step, target="canvas2d")
+                    frame_times_ms.append((time.perf_counter() - t0) * 1000.0)
+                    self.assertEqual(compiled["code"], "ok")
+                    patch = compiled["render_patch"]
+                    budget = compiled["frame_budget"]
+                    self.assertFalse(patch["full"])
+                    self.assertEqual(patch["reason"], "damage")
+                    self.assertEqual(patch["prev_digest"], prev_digest)
+                    self.assertEqual(patch["curr_digest"], compiled["plan"]["digest"])
+                    self.assertGreaterEqual(patch["region_count"], 1)
+                    self.assertLessEqual(patch["region_count"], srp.MAX_SCISSOR_REGIONS)
+                    self.assertEqual(len(patch["regions"]), patch["region_count"])
+                    self.assertEqual(budget["slot_ns"], fb.SLOT_NS_120HZ)
+                    self.assertTrue(budget["fits_120hz_budget"])
+                    self.assertTrue(budget["scheduled"])
+                    prev_digest = compiled["plan"]["digest"]
+                total_s = max(time.perf_counter() - t_start, 1e-9)
+                frame_times_ms.sort()
+                round_stats.append((
+                    frame_count / total_s,
+                    frame_times_ms[int(0.99 * (len(frame_times_ms) - 1))],
+                ))
+
+            # Verify optional webgpu target works end-to-end with target-switch full repaint then incremental diff.
+            switched = _compile_http(5000, target="webgpu")
+            self.assertEqual(switched["code"], "ok")
+            self.assertEqual(switched["plan"]["target"], "webgpu")
+            self.assertTrue(switched["render_patch"]["full"])
+            self.assertEqual(switched["render_patch"]["reason"], "target")
+            next_webgpu = _compile_http(5001, target="webgpu")
+            self.assertEqual(next_webgpu["code"], "ok")
+            self.assertEqual(next_webgpu["plan"]["target"], "webgpu")
+            self.assertFalse(next_webgpu["render_patch"]["full"])
+            self.assertEqual(next_webgpu["render_patch"]["reason"], "damage")
+            self.assertEqual(next_webgpu["render_patch"]["prev_digest"], switched["plan"]["digest"])
+
+        round_stats.sort(key=lambda item: item[0])
+        fps, frame_p99_ms = round_stats[len(round_stats) // 2]
+        limit_hz = 120.0
+        metrics = {
+            "probe": "interactive_agent_human_surface",
+            "metric": "fps",
+            "path": "loopback_http_surface_compile",
+            "value": round(fps, 2),
+            "frame_p99_ms": round(frame_p99_ms, 3),
+            "limit": limit_hz,
+            "unit": "hz",
+            "frames": frame_count,
+            "rounds": rounds,
+            "passed": fps >= limit_hz,
+        }
+        print(json.dumps(metrics, sort_keys=True), flush=True)
+        self.assertGreaterEqual(fps, limit_hz, f"loopback http fps={fps:.2f}hz below {limit_hz}hz")
+
 
 if __name__ == "__main__":
     unittest.main()

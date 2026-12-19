@@ -235,10 +235,11 @@ function paint(view, st) {
   }
   const openTools = new Set([...view.extra.querySelectorAll("details.tool[open]")].map((el) => el.dataset.toolKey));
   const openTrace = view.extra.querySelector("details.trace[open]") !== null;
+  const prevWidgets = view.extra.querySelector(".widget-set");
   view.extra.replaceChildren(...(st.tools || []).map((t, i) => {
     const k = t.id ? "id:" + t.id : "idx:" + i;
     return toolCard(t, k, openTools.has(k));
-  }), st.widgets && st.widgets.length ? widgetSet(st.widgets) : "", traceCard(st, openTrace));
+  }), st.widgets && st.widgets.length ? widgetSet(st.widgets, prevWidgets) : "", traceCard(st, openTrace));
 }
 
 function track(runId, view, t0, isMain) {

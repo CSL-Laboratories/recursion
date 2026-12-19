@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import math
 import os
 import shutil
 import socket
@@ -20,18 +22,35 @@ if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
 from recursion_core.control import hooks as control_hooks
+from recursion_core.control.api import ControlAPI
 from recursion_core.control.mcp import __main__ as mcp_entry
 from recursion_core.control.mcp import extension_tools, server
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp._ext_dispatch import AllowlistedMcpServer, ExtensionRuntime
 from recursion_core.control.mcp._ext_plugins import PluginToolRegistry, build_plugin_effect
 from recursion_core.control.mcp.client import McpClient
-from recursion_core.control.tests.fakes import FakeKillTree, make_api
+from recursion_core.control.tests.fakes import FakeKillTree
 from recursion_core.control_transport import UnixControlServer
-from recursion_core.daemon.control_adapter import DaemonControl
+from recursion_core.daemon.control_adapter import DaemonControl, DurableRunRegistry
+from recursion_core.events import db as events_db
+from recursion_core.events.db import EventStore, StoreError
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
 from recursion_core.plugin_host import polyglot_abi
-from recursion_core.plugin_security import ApprovalGate, ConnectionBreaker, CoreHealth, create_breaker_store
+from recursion_core.plugin_security import (
+    ApprovalGate,
+    ConnectionBreaker,
+    CoreHealth,
+    Grant,
+    PluginLoader,
+    ReservedEffects,
+    TrustStore,
+    create_breaker_store,
+)
+from recursion_core.plugin_security.canonical import canonical
+from recursion_core.plugin_security.errors import Refused as PluginRefused
+from recursion_core.plugin_security.runtime import GilProbe
+from recursion_core.plugin_security.signing import key_id
+from recursion_core.routes._mcp_inject import ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS, MCP_MODULE, prepare_engine_mcp
 
 CAN_SERVE_UNIX = hasattr(socket, "AF_UNIX") and hasattr(socket, "SO_PEERCRED") and hasattr(os, "geteuid")
 HANG_GUARD_S = 15.0
@@ -96,20 +115,94 @@ def _pipe_peer_factory(run_id: str = "gv7-peer-run-1"):
     return _factory
 
 
+class _Win32EventStore(EventStore):
+    """Production ``EventStore`` on disk with Windows ``msvcrt`` exclusive file lock."""
+
+    def __init__(self, path, *, clock=None) -> None:
+        import msvcrt
+
+        events_db._refuse_sqlite_wal_bug()
+        self._setup(os.fspath(path), clock)
+        fd = os.open(self._path + ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        try:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                raise StoreError("store_in_use") from None
+            self._lock_fd = fd
+            if not os.path.exists(self._path):
+                db_fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+                os.close(db_fd)
+            self._reader_path = os.path.realpath(self._path)
+            self._open()
+        except BaseException:
+            self._release_file_lock()
+            raise
+
+    def _release_file_lock(self) -> None:
+        if self._lock_fd is not None:
+            import msvcrt
+
+            fd = self._lock_fd
+            self._lock_fd = None
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _open_real_event_store(db_path: Path) -> EventStore:
+    return EventStore(str(db_path)) if events_db.fcntl is not None else _Win32EventStore(str(db_path))
+
+
+class _EventStoreControlBridge:
+    _CONTROL_DDL = "CREATE TABLE control_runs (run_id TEXT PRIMARY KEY, record TEXT NOT NULL)"
+
+    def __init__(self, store: EventStore) -> None:
+        self.store = store
+        self.store.register_tables("control", 1, self._CONTROL_DDL)
+
+    def control_put(self, run_id: str, document: str) -> None:
+        with self.store.transaction() as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO control_runs (run_id, record) VALUES (?, ?)",
+                (run_id, document),
+            )
+
+    def control_all(self) -> list[tuple[str, str]]:
+        return [
+            (str(row[0]), str(row[1]))
+            for row in self.store.read("SELECT run_id, record FROM control_runs ORDER BY run_id")
+        ]
+
+
+def _percentile(sorted_samples: list[float], q: float) -> float:
+    return sorted_samples[max(0, min(len(sorted_samples) - 1, math.ceil(q * len(sorted_samples)) - 1))]
+
+
 def _make_composed_daemon(test: unittest.TestCase):
     tmp_dir = tempfile.mkdtemp(prefix="gv7-ext-daemon-")
     test.addCleanup(shutil.rmtree, tmp_dir, True)
-    api, registry, _kill, _st = make_api(FakeKillTree())
+    store = _open_real_event_store(Path(tmp_dir) / "events.sqlite3")
+    bridge = _EventStoreControlBridge(store)
+    registry = DurableRunRegistry(bridge)
+    starter = _StubStarter()
+    api = ControlAPI(registry, FakeKillTree(), starter, clock=time.time)
     daemon = _StubDaemon()
     composed = control_hooks.compose()
-    control = DaemonControl(api, registry, daemon, _StubStarter(), Path(tmp_dir), hooks=composed)
+    control = DaemonControl(api, registry, daemon, starter, Path(tmp_dir), hooks=composed)
     ctx = control_hooks.ServiceContext(
         daemon=daemon, registry=daemon.registry, control_registry=registry, control=control,
-        store=None, state_dir=Path(tmp_dir), clock=time.monotonic, closing=composed.closing,
+        store=store, state_dir=Path(tmp_dir), clock=time.monotonic, closing=composed.closing,
     )
     composed.start_services(ctx)
-    test.addCleanup(lambda: (composed.begin_close(), composed.finish_close(ctx)))
-    return control, composed
+    test.addCleanup(lambda: (composed.begin_close(), composed.finish_close(ctx), store.close()))
+    return control, composed, store
 
 
 def _register_echo(plugins: PluginToolRegistry, plugin_id: str = "alpha", tool_name: str = "echo") -> None:
@@ -203,8 +296,107 @@ raise SystemExit(rc)
 
 
 class HarnessExtensionsProbe(unittest.TestCase):
+    def test_real_plugin_loader_discovery_event_store_and_mcp_inject_spec(self) -> None:
+        control, composed, store = _make_composed_daemon(self)
+        self.assertIsInstance(store, EventStore)
+        self.assertGreaterEqual(store.epoch, 1)
+
+        pkg_dir = Path(tempfile.mkdtemp(prefix="gv9c-ext-pkg-"))
+        self.addCleanup(shutil.rmtree, pkg_dir, True)
+        artifact = b"def transform(args):\n    return {'upper': str(args['text']).upper()}\n"
+        digest = hashlib.sha256(artifact).hexdigest()
+        (pkg_dir / "plugin.py").write_bytes(artifact)
+        dev_pub = "0" * 64
+        manifest_obj = {
+            "schema": "csl-plugin-manifest/1",
+            "plugin_id": "loader_demo",
+            "version": "1.0.0",
+            "runtime": "python-sandboxed/1",
+            "interface": "csl-plugin-api/1",
+            "artifact_sha256": digest,
+            "dependency_lock_sha256": None,
+            "install_scripts": [],
+            "developer_key": dev_pub,
+            "permissions": ["read", "tool"],
+            "network_destinations": [],
+            "credential_refs": [],
+            "files": {"plugin.py": digest},
+        }
+        manifest_bytes = canonical(manifest_obj)
+        (pkg_dir / "manifest.json").write_bytes(manifest_bytes)
+
+        health = CoreHealth()
+        free_threaded = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
+
+        class _GilOffStub:
+            def gil_enabled(self) -> bool:
+                return False
+
+        gil_probe = GilProbe() if free_threaded else _GilOffStub()
+        grant = Grant("loader_demo", digest, None, ("read", "tool"), developer_key_id=key_id(dev_pub))
+        loader = PluginLoader(TrustStore({}), {"loader_demo": grant}, ReservedEffects(), health, gil_probe=gil_probe)
+
+        disk_manifest = (pkg_dir / "manifest.json").read_bytes()
+        disk_artifact = (pkg_dir / "plugin.py").read_bytes()
+        doctor_findings = loader.doctor(disk_manifest, None, disk_artifact, package_dir=pkg_dir)
+        self.assertTrue(any(f["code"] == "manifest_ok" for f in doctor_findings), doctor_findings)
+
+        with self.assertRaises(PluginRefused) as tampered:
+            loader.load(disk_manifest, None, disk_artifact + b"# tampered\n", package_dir=pkg_dir)
+        self.assertEqual("artifact_digest_mismatch", tampered.exception.code)
+
+        loaded = loader.load(disk_manifest, None, disk_artifact, package_dir=pkg_dir)
+        self.assertEqual(("read", "tool"), loaded.permissions)
+        self.assertEqual("loader_demo", loaded.plugin_id)
+
+        plugins = mcp_hooks.provider_of(composed).runtime.plugins
+        plugins.register_tool(
+            plugin_id=loaded.plugin_id,
+            tool_name="transform",
+            handler=loaded.module.transform,
+            declaration=polyglot_abi.Declaration(needs=("text.read",)),
+            grant=polyglot_abi.HostGrant(capabilities=("text.read",)),
+            input_schema={
+                "type": "object",
+                "properties": {"text": {"type": "string", "minLength": 1}},
+                "required": ["text"],
+                "additionalProperties": False,
+            },
+        )
+        table = extension_tools.composed_extension_tool_table(control)
+        self.assertIn("plugin_loader_demo_transform", [t.name for t in table])
+        dispatcher = extension_tools.make_dispatcher(control, tools=table, forward_to_api=True)
+        out = dispatcher(control, "plugin_loader_demo_transform", {"text": "gv9c"})
+        self.assertFalse(out["isError"], out)
+        self.assertEqual({"upper": "GV9C"}, out["structuredContent"]["result"])
+
+        sock = "/run/user/1000/recursion/control.sock"
+        cfg_dir = tempfile.mkdtemp(prefix="gv9c-ext-mcp-")
+        self.addCleanup(shutil.rmtree, cfg_dir, True)
+        for engine in ("claude_code", "codex", "opencode"):
+            with prepare_engine_mcp(engine, {"route": {"mcp_socket": sock, "mcp_config_dir": cfg_dir}}, {}) as inj:
+                self.assertTrue(inj.active)
+                assert inj.config_path is not None and inj.spec is not None
+                with open(inj.config_path, encoding="ascii") as fh:
+                    parsed = json.loads(fh.read())
+                if engine == "opencode":
+                    self.assertEqual({"mcp"}, set(parsed))
+                    rec = parsed["mcp"]["recursion"]
+                    self.assertEqual("local", rec["type"])
+                    self.assertIs(True, rec["enabled"])
+                    self.assertEqual([sys.executable, "-m", MCP_MODULE, "--socket", sock], rec["command"])
+                    self.assertEqual("1", rec["environment"][ENV_MCP_EXTENSIONS])
+                    self.assertEqual(sock, rec["environment"][ENV_CONTROL_SOCKET])
+                else:
+                    rec = parsed["mcpServers"]["recursion"]
+                    self.assertEqual(sys.executable, rec["command"])
+                    self.assertEqual(["-m", MCP_MODULE, "--socket", sock], rec["args"])
+                    self.assertEqual("1", rec["env"][ENV_MCP_EXTENSIONS])
+                    self.assertEqual(sock, rec["env"][ENV_CONTROL_SOCKET])
+        self.assertEqual([], os.listdir(cfg_dir))
+
     def test_out_of_process_stdio_mcp_advertises_twelve_plus_tools_and_dispatches(self) -> None:
-        control, composed = _make_composed_daemon(self)
+        control, composed, _store = _make_composed_daemon(self)
         _register_echo(mcp_hooks.provider_of(composed).runtime.plugins)
         listed_ext = control.call("ext.tools.list", {})
         self.assertEqual(listed_ext["code"], "ok", listed_ext)
@@ -257,7 +449,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
     @unittest.skipUnless(CAN_SERVE_UNIX, "requires POSIX AF_UNIX and SO_PEERCRED")
     def test_posix_cli_module_mcp_extensions_over_unix_socket(self) -> None:
-        control, composed = _make_composed_daemon(self)
+        control, composed, _store = _make_composed_daemon(self)
         _register_echo(mcp_hooks.provider_of(composed).runtime.plugins, plugin_id="unixext", tool_name="echo")
         runtime_dir = tempfile.mkdtemp(prefix="gv7-ext-unix-")
         self.addCleanup(shutil.rmtree, runtime_dir, True)
@@ -470,7 +662,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
         self.assertEqual(unlisted["structuredContent"]["code"], "address_refused")
 
     def test_hyperopt_extension_load_ms_bound(self) -> None:
-        control, composed = _make_composed_daemon(self)
+        control, composed, _store = _make_composed_daemon(self)
         provider = mcp_hooks.provider_of(composed)
         for idx in range(6):
             provider.runtime.plugins.register_tool(
@@ -537,17 +729,16 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
         for w_i in range(6):
             _one_load(w_i)
-        sample_count, rounds = 24, 3
-        round_stats: list[tuple[float, float]] = []
-        for round_i in range(rounds):
-            samples_ms = sorted(_one_load(round_i * sample_count + i) for i in range(sample_count))
-            round_stats.append((samples_ms[int(0.95 * (len(samples_ms) - 1))], samples_ms[len(samples_ms) // 2]))
-        p95_ms, median_ms = min(round_stats, key=lambda item: item[0])
+        sample_count, rounds = 50, 1
+        samples_ms = sorted(_one_load(i) for i in range(sample_count))
+        p95_ms = _percentile(samples_ms, 0.95)
+        median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 15.0
         metrics = {
             "probe": "model_consumes_harness_extensions", "metric": "load_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
-            "limit": limit_ms, "unit": "ms", "samples": sample_count, "rounds": rounds, "passed": p95_ms <= limit_ms,
+            "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 6, "rounds": rounds,
+            "passed": p95_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p95_ms, limit_ms, f"load_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")

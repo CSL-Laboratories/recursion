@@ -32,6 +32,7 @@ from recursion_core.workspace._flight_schema import (
     MAX_BUNDLE_FILE_BYTES,
     MAX_FLIGHT_BUDGET_BYTES,
     MIN_FLIGHT_BUDGET_BYTES,
+    _FILE_ATTRIBUTE_REPARSE_POINT,
     _HEX64_RE,
     _VALID_OUTCOMES,
     _is_link_or_reparse,
@@ -463,6 +464,14 @@ class FlightBundleStore:
             raise ValueError("invalid_bundle_id")
         return self._bundles_dir / f"{valid}.json"
 
+    @staticmethod
+    def _stat_is_link_or_reparse(info: os.stat_result) -> bool:
+        return (
+            stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+            or bool(getattr(info, "st_reparse_tag", 0))
+        )
+
     def total_flight_bytes(self) -> int:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
         if self._flight_dir is None or not os.path.lexists(self._flight_dir) or _is_link_or_reparse(self._flight_dir):
@@ -472,19 +481,20 @@ class FlightBundleStore:
             if folder is None or not os.path.isdir(folder) or _is_link_or_reparse(folder):
                 continue
             try:
-                entries = os.listdir(folder)
+                with os.scandir(folder) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            info = entry.stat(follow_symlinks=False)
+                            if self._stat_is_link_or_reparse(info):
+                                continue
+                            if stat.S_ISREG(info.st_mode):
+                                total += max(0, info.st_size)
+                        except OSError:
+                            continue
             except OSError:
                 continue
-            for name in entries:
-                child = folder / name
-                try:
-                    if _is_link_or_reparse(child):
-                        continue
-                    info = os.lstat(child)
-                    if stat.S_ISREG(info.st_mode):
-                        total += max(0, info.st_size)
-                except OSError:
-                    continue
         return total
 
     def seed_from_disk(self) -> None:
@@ -606,37 +616,48 @@ class FlightBundleStore:
         if not self._indexed:
             self.seed_from_disk()
         target = self._bundle_path(bundle_id)
-        if os.path.lexists(target):
-            if _is_link_or_reparse(target) or not stat.S_ISREG(os.lstat(target).st_mode):
+        existing_size = 0
+        try:
+            target_info = os.lstat(target)
+        except FileNotFoundError:
+            target_info = None
+        except OSError:
+            return False, "bundle_target_refused", 0
+        if target_info is not None:
+            if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                 return False, "bundle_target_refused", 0
-        existing_size = os.lstat(target).st_size if os.path.lexists(target) else 0
+            existing_size = max(0, target_info.st_size)
         used = self.total_flight_bytes() - existing_size
-
-        # Refresh index entries for candidates that still exist before deciding eviction.
-        evictable: list[tuple[int, int, str, Path, int]] = []
-        evictable_bytes = 0
-        for old_id, (old_seq, old_mtime, _cached_sz) in list(self._index.items()):
-            if old_id == bundle_id:
-                continue
-            old_path = self._bundles_dir / f"{old_id}.json" if self._bundles_dir is not None else None
-            if old_path is None or not os.path.lexists(old_path) or _is_link_or_reparse(old_path):
-                self._index.pop(old_id, None)
-                continue
-            try:
-                old_sz = max(0, int(os.lstat(old_path).st_size))
-            except OSError:
-                self._index.pop(old_id, None)
-                continue
-            evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
-            evictable_bytes += old_sz
-
-        # Fail closed BEFORE evicting any bundle if non-evictable files alone prevent fitting.
-        non_evictable = max(0, used - evictable_bytes)
-        if non_evictable + new_size > self._budget_bytes:
-            return False, "flight_ring_budget_exhausted", 0
 
         evicted_now = 0
         if used + new_size > self._budget_bytes:
+            # Refresh index entries for candidates that still exist before deciding eviction.
+            evictable: list[tuple[int, int, str, Path, int]] = []
+            evictable_bytes = 0
+            for old_id, (old_seq, old_mtime, _cached_sz) in list(self._index.items()):
+                if old_id == bundle_id:
+                    continue
+                old_path = self._bundles_dir / f"{old_id}.json" if self._bundles_dir is not None else None
+                if old_path is None:
+                    self._index.pop(old_id, None)
+                    continue
+                try:
+                    old_info = os.lstat(old_path)
+                except OSError:
+                    self._index.pop(old_id, None)
+                    continue
+                if self._stat_is_link_or_reparse(old_info) or not stat.S_ISREG(old_info.st_mode):
+                    self._index.pop(old_id, None)
+                    continue
+                old_sz = max(0, int(old_info.st_size))
+                evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
+                evictable_bytes += old_sz
+
+            # Fail closed BEFORE evicting any bundle if non-evictable files alone prevent fitting.
+            non_evictable = max(0, used - evictable_bytes)
+            if non_evictable + new_size > self._budget_bytes:
+                return False, "flight_ring_budget_exhausted", 0
+
             evictable.sort(key=lambda row: (row[0], row[1], row[2]))
             for _seq, _mtime, old_id, old_path, old_size in evictable:
                 if used + new_size <= self._budget_bytes:
@@ -651,8 +672,8 @@ class FlightBundleStore:
                 self._evicted_count += 1
                 if callable(on_evict):
                     on_evict(old_id)
-        if used + new_size > self._budget_bytes:
-            return False, "flight_ring_budget_exhausted", evicted_now
+            if used + new_size > self._budget_bytes:
+                return False, "flight_ring_budget_exhausted", evicted_now
 
         tmp_path = bundles_dir / f".{bundle_id}.{secrets.token_hex(6)}.tmp"
         flags = (

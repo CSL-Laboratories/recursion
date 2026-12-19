@@ -702,6 +702,78 @@ class FlightLiveControlWiringTests(unittest.TestCase):
         hooks.stop_services(context)
         self.assertEqual(turnlog.open_handles(), 0)
 
+    def test_codex_p2_replay_and_grade_isolate_cached_mount_branches_and_blobs(self) -> None:
+        import gc
+        import weakref
+
+        from recursion_core.workspace import _flight_handlers as flight_handlers
+
+        cache_cap = 20_000
+        tmpdir, _state_dir, hooks, control, _reg, _starter, context, store = _make_composed_daemon(
+            flight_budget_bytes=500_000,
+            max_cache_ram_bytes=cache_cap,
+        )
+        self.addCleanup(_shutdown_harness, tmpdir, hooks, context, store)
+
+        rec = control.call(
+            "flight.record",
+            {
+                "bundle_id": "replay-iso-001",
+                "base_files": {"/cfg.txt": "initial\n"},
+                "steps": [{"tool": "vfs.cat", "path": "/cfg.txt"}],
+            },
+        )
+        self.assertEqual(rec["code"], "ok", rec)
+
+        svc = workspace_hooks.service_of(hooks)
+        ctrl = svc._flight
+        with ctrl._lock:
+            cached_mount = ctrl._bundles["replay-iso-001"][0].t0_mount
+        self.assertIsNotNone(cached_mount)
+        initial_branches = len(cached_mount._branches)
+        initial_blobs = len(cached_mount._blobs)
+        initial_cache_ram = control.call("flight.status", {})["cache_ram_bytes"]
+        self.assertLessEqual(initial_cache_ram, cache_cap)
+
+        created_refs: list[weakref.ReferenceType] = []
+        real_mount = flight_handlers.Mount
+
+        def _track_mount(base):
+            ephemeral = real_mount(base)
+            created_refs.append(weakref.ref(ephemeral))
+            return ephemeral
+
+        with mock.patch.object(flight_handlers, "Mount", side_effect=_track_mount):
+            for idx in range(5):
+                payload = f"corr-{idx}-" + ("Q" * 10_000) + "\n"
+                corr = [
+                    {"tool": "vfs.cat", "path": "/cfg.txt"},
+                    {"tool": "vfs.write", "path": "/cfg.txt", "args": {"content_utf8": payload}},
+                ]
+                rep = control.call(
+                    "flight.replay",
+                    {"bundle_id": "replay-iso-001", "corrected_actions": corr, "cold_reload": False},
+                )
+                self.assertEqual(rep["code"], "ok", rep)
+                self.assertEqual(rep["drift"], 0.0)
+                self.assertFalse(rep["detached_replay"])
+
+                grd = control.call(
+                    "flight.grade",
+                    {"bundle_id": "replay-iso-001", "corrected_actions": corr, "cold_reload": False},
+                )
+                self.assertEqual(grd["code"], "ok", grd)
+                self.assertEqual(grd["drift"], 0.0)
+
+        self.assertEqual(len(created_refs), 10)
+        gc.collect()
+        self.assertTrue(all(ref() is None for ref in created_refs))
+        self.assertEqual(len(cached_mount._branches), initial_branches)
+        self.assertEqual(len(cached_mount._blobs), initial_blobs)
+        self.assertEqual(control.call("flight.status", {})["cache_ram_bytes"], initial_cache_ram)
+        hooks.stop_services(context)
+        self.assertEqual(turnlog.open_handles(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

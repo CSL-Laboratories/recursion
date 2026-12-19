@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from recursion_core.events import turnlog
@@ -39,7 +40,7 @@ from recursion_core.workspace._flight_schema import (
     validate_bundle_id,
     validate_contained_workspace_dir,
 )
-from recursion_core.workspace._types import canonical_json
+from recursion_core.workspace._types import FlightBundle, canonical_json
 
 __all__ = [
     "handle_grade",
@@ -359,6 +360,13 @@ def handle_record(ctrl: Any, params: Mapping[str, Any] | None = None) -> dict[st
     }
 
 
+def _isolated_replay_bundle(bundle: FlightBundle) -> FlightBundle:
+    """Wrap a cached bundle's immutable ``BaseSnapshot`` in a throwaway ``Mount`` per request."""
+    if bundle.t0_mount is None:
+        return bundle
+    return replace(bundle, t0_mount=Mount(bundle.t0_mount.base))
+
+
 def _parse_replay_grade_common(
     ctrl: Any,
     params: Mapping[str, Any] | None,
@@ -398,6 +406,7 @@ def _parse_replay_grade_common(
     bundle, stored_rubric_dict, _meta, load_err = ctrl._load_bundle(bid, cold_reload=cold_reload)
     if load_err is not None or bundle is None:
         return None, load_err or {"code": "bundle_unknown", "bundle_id": bid}
+    bundle = _isolated_replay_bundle(bundle)
     if explicit_rubric is not None:
         rubric = explicit_rubric
     elif stored_rubric_dict is not None:

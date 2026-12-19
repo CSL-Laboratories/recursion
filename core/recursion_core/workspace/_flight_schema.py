@@ -182,22 +182,11 @@ def _is_link_or_reparse(path: str | Path) -> bool:
         info = os.lstat(path)
     except OSError:
         return False
-    if stat.S_ISLNK(info.st_mode):
-        return True
-    if getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
-        return True
-    if getattr(info, "st_reparse_tag", 0):
-        return True
-    if os.path.islink(path):
-        return True
-    isjunction = getattr(os, "isjunction", None)
-    if isjunction is not None:
-        try:
-            if isjunction(path):
-                return True
-        except OSError:
-            pass
-    return False
+    return (
+        stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+        or bool(getattr(info, "st_reparse_tag", 0))
+    )
 
 
 def _relative_parts_under(root_abs: str, cand_abs: str) -> tuple[str, ...] | None:

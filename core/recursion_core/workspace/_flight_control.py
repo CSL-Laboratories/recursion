@@ -1,12 +1,8 @@
 """Live control-plane controller and daemon run-lifecycle flight recording.
 
-Backs ``flight.status``, ``flight.list``, ``flight.record``, ``flight.replay``,
-and ``flight.grade`` on ``WorkspaceFlightService`` and attaches fail-safe run
-observers to ``DaemonControl`` / ``RouteStarter`` so real daemon runs record
-bounded, HMAC-authenticated, secret-redacted causal flight bundles under
-``<state_dir>/flight/`` (hard ceiling <= 500 MB across TBW1 and bundles).
-
-Python standard library only; pure 7-bit ASCII, zero external network calls.
+Backs ``flight.{status,list,record,replay,grade}`` and attaches fail-safe run
+observers to ``DaemonControl`` / ``RouteStarter`` for HMAC-authenticated,
+secret-redacted causal flight bundles under ``<state_dir>/flight/`` (<= 500 MB).
 """
 
 from __future__ import annotations
@@ -104,6 +100,7 @@ class DaemonFlightController:
         self._pre_start_local = threading.local()
         self._in_memory_evicted = 0
         self._tbw1_rotations = 0
+        self._recorder: flight_recorder.CausalFlightRecorder | None = None
 
     @property
     def budget_bytes(self) -> int:
@@ -143,6 +140,7 @@ class DaemonFlightController:
             self._early_results.clear()
             self._finalized_runs.clear()
             self._pre_start_snapshots.clear()
+            self._recorder = None
 
     def attach(self, context: Any) -> None:
         control = getattr(context, "control", None) if context is not None else None
@@ -181,6 +179,7 @@ class DaemonFlightController:
             self._live_runs.clear()
             self._early_results.clear()
             self._pre_start_snapshots.clear()
+            self._recorder = None
         if starter is not None:
             rem_res = getattr(starter, "remove_result_observer", None)
             if callable(rem_res):
@@ -231,6 +230,7 @@ class DaemonFlightController:
     def _do_rotate_tbw1_locked(self, base: Path, used: int) -> None:
         day_ord = int(time.time() // 86400)
         self._service.reset_recorder("daemon")
+        self._recorder = None
         try:
             spent_today = persist.load_dwpd_ledger(base, day_ord)
         except ValueError:
@@ -279,30 +279,25 @@ class DaemonFlightController:
                     self._do_rotate_tbw1_locked(base, used_after)
 
     def _disk_tbw1_eligible_locked(self) -> bool:
-        flight_dir = self._store.flight_dir
-        state_dir = self._store._state_dir
-        if (
-            self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES
-            or flight_dir is None
-            or state_dir is None
-            or not state_dir.is_dir()
-            or _is_link_or_reparse(state_dir)
-            or not _can_use_sqlite_turnlog()
+        flight_dir, state_dir = self._store.flight_dir, self._store._state_dir
+        if (self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES or flight_dir is None
+                or state_dir is None or not state_dir.is_dir()
+                or _is_link_or_reparse(state_dir) or not _can_use_sqlite_turnlog()):
+            return False
+        if os.path.lexists(flight_dir) and (
+            _is_link_or_reparse(flight_dir) or not stat.S_ISDIR(os.lstat(flight_dir).st_mode)
         ):
             return False
-        if os.path.lexists(flight_dir):
-            if _is_link_or_reparse(flight_dir) or not stat.S_ISDIR(os.lstat(flight_dir).st_mode):
-                return False
         return True
 
     def _daemon_recorder(
-        self,
-        *,
-        ensure_disk: bool = False,
-        reserve_bytes: int = 65536,
+        self, *, ensure_disk: bool = False, reserve_bytes: int = 65536,
     ) -> flight_recorder.CausalFlightRecorder:
         with self._lock:
             use_disk = self._disk_tbw1_eligible_locked()
+            if (not ensure_disk and self._recorder is not None and self._service.ready
+                    and (self._recorder.turnlog_path is not None) == use_disk):
+                return self._recorder
             if use_disk and ensure_disk:
                 try:
                     self._store.ensure_dirs()
@@ -312,17 +307,14 @@ class DaemonFlightController:
                 if ensure_disk:
                     self._rotate_tbw1_if_needed(reserve_bytes=reserve_bytes)
                 daily_cap = min(DEFAULT_MAX_SSD_BYTES_PER_DAY, max(self._tbw1_budget_bytes, self._budget_bytes))
-                return self._service.recorder(
-                    "daemon",
-                    turnlog_dir=self._store.flight_dir,
-                    max_ssd_bytes_per_day=daily_cap,
-                    require_ready=True,
+                rec = self._service.recorder(
+                    "daemon", turnlog_dir=self._store.flight_dir,
+                    max_ssd_bytes_per_day=daily_cap, require_ready=True,
                 )
-            return self._service.recorder(
-                "daemon-mem",
-                turnlog_dir=None,
-                require_ready=True,
-            )
+            else:
+                rec = self._service.recorder("daemon-mem", turnlog_dir=None, require_ready=True)
+            self._recorder = rec
+            return rec
 
     def _cache_bundle_locked(
         self,

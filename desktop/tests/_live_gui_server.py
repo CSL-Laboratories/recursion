@@ -1,9 +1,10 @@
-"""Live production LoopbackGUI loopback server helper for surface FPS measurement.
+"""Live production CrossOSDaemonRuntime + LoopbackGUI helper for surface FPS measurement.
 
-Starts the real ``recursion_core.daemon.gui.LoopbackGUI`` (backed by ``ControlClient``,
-``gui.hooks``, ``Workspace``, ``WorkspaceBridge``, ``WorkspaceWidgets``,
-``surface_render_plan.diff_render_plans``, and ``tui.frame_budget.FrameScheduler``)
-bound on ``127.0.0.1:0`` behind a fail-closed per-run bearer/cookie token door.
+Boots the real ``recursion_core.daemon.crossos_runtime.compose_local_runtime(..., with_gui=True)``
+(real ``CrossOSEventStore``, ``DurableLocalRunRegistry``, ``HostPersistenceService``,
+``LocalControlServer``, ``DaemonControl``, ``gui.hooks``, ``Workspace``, ``WorkspaceBridge``,
+``surface_render_plan.diff_render_plans``, ``tui.frame_budget.FrameScheduler``, and
+``LoopbackGUI`` behind the production paired device-token door).
 
 Prints one JSON readiness object to stdout and serves until stdin closes.
 Not a unittest module; pure stdlib + shipped ``recursion_core``.
@@ -11,11 +12,12 @@ Not a unittest module; pure stdlib + shipped ``recursion_core``.
 
 from __future__ import annotations
 
-import hmac
 import json
-import secrets
+import shutil
 import signal
+import sqlite3
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -24,85 +26,32 @@ _CORE_ROOT = str(_REPO_ROOT / "core")
 if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
-from recursion_core.control import hooks as control_hooks
 from recursion_core.daemon.control_adapter import DEVICE_COOKIE
-from recursion_core.daemon.gui import LoopbackGUI
-from recursion_core.gui import hooks as gui_hooks
-from recursion_core.gui.client import ControlClient
+from recursion_core.daemon.crossos_runtime import compose_local_runtime
+from recursion_core.events import db as events_db
 
 
-class _LiveSurfaceDaemon:
-    """Minimal loopback control backend so LoopbackGUI /workspace boots live."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self.runs: dict[str, dict] = {}
-
-    def transport(self, method: str, path: str, body: bytes | None):
-        if (method, path) == ("GET", "/v1/routes"):
-            payload = {
-                "routes": [
-                    {
-                        "id": "engine:codex",
-                        "engine": "codex",
-                        "class": "engine",
-                        "subject": "codex",
-                        "maturity": "beta",
-                        "configured": True,
-                        "sign_in": "subscription",
-                        "bars": {},
-                        "blocker": "",
-                    },
-                ],
-            }
-            return 200, json.dumps(payload).encode("utf-8")
-        if (method, path) == ("POST", "/v1/runs/stop"):
-            run_id = json.loads(body or b"{}").get("run_id", "")
-            return 200, json.dumps({"code": "pending", "run_id": run_id, "state": "pending"}).encode("utf-8")
-        return 404, b'{"error":"not_found"}'
-
-    def call(self, method: str, params: dict | None = None) -> dict:
-        with self._lock:
-            if method == "run.list":
-                return {"code": "ok", "runs": list(self.runs.values())}
-            if method == "session.list":
-                return {"code": "unsupported", "detail": "bridged"}
-            return {"code": "method_unknown", "detail": method}
-
-
-class _TokenDoor:
-    """Cross-platform constant-time Bearer/cookie door matching DeviceDoor semantics."""
-
-    def __init__(self, secret: str) -> None:
-        self._secret_bytes = secret.encode("ascii")
-
-    def __call__(self, env: dict) -> bool:
-        offered: list[str] = []
-        auth = env.get("HTTP_AUTHORIZATION")
-        if type(auth) is str and auth.startswith("Bearer "):
-            offered.append(auth[len("Bearer "):])
-        cookie = env.get("HTTP_COOKIE")
-        if type(cookie) is str:
-            for part in cookie.split(";"):
-                name, _, value = part.strip().partition("=")
-                if name == DEVICE_COOKIE:
-                    offered.append(value)
-        return any(
-            hmac.compare_digest(val.encode("utf-8", "replace"), self._secret_bytes)
-            for val in offered
-        )
+def _default_routes() -> dict[str, dict]:
+    return {
+        "codex": {
+            "deadline_s": 60.0,
+            "route": {
+                "engine": "codex",
+                "model": "gpt-5",
+                "connection": {"kind": "subscription"},
+            },
+        },
+    }
 
 
 def main() -> int:
-    secret = secrets.token_hex(24)
-    hooks = control_hooks.Hooks()
-    gui_hooks.register(hooks)
-    hooks.freeze()
-    daemon = _LiveSurfaceDaemon()
-    client = ControlClient(daemon.transport)
-    gui_hooks.bind_page(client, daemon, hooks)
-    door = _TokenDoor(secret)
+    native_sqlite = sqlite3.sqlite_version
+    sqlite_wal_stub_applied = False
+    if events_db.sqlite_wal_refusal() is not None:
+        from recursion_core.events.tests import sqlite_wal_stub
 
+        sqlite_wal_stub.setUpModule()
+        sqlite_wal_stub_applied = True
     stop_event = threading.Event()
 
     def _on_signal(_signum, _frame) -> None:
@@ -124,25 +73,42 @@ def main() -> int:
         finally:
             stop_event.set()
 
-    with LoopbackGUI(client, door, port=0) as gui:
-        port = gui.address[1]
-        host = f"127.0.0.1:{port}"
-        origin = f"http://{host}"
-        ready = {
-            "host": host,
-            "origin": origin,
-            "port": port,
-            "workspace_url": f"{origin}/workspace",
-            "token": secret,
-            "cookie_name": DEVICE_COOKIE,
-            "platform": sys.platform,
-        }
-        sys.stdout.write(json.dumps(ready, sort_keys=True) + "\n")
-        sys.stdout.flush()
-        watcher = threading.Thread(target=_watch_stdin, name="live-gui-stdin-watch", daemon=True)
-        watcher.start()
-        while not stop_event.is_set():
-            stop_event.wait(0.1)
+    tmp_dir = tempfile.mkdtemp(prefix="recursion-live-gui-")
+    state_dir = Path(tmp_dir) / "state"
+    runtime_dir = Path(tmp_dir) / "runtime"
+    try:
+        with compose_local_runtime(
+            state_dir,
+            runtime_dir,
+            routes=_default_routes(),
+            with_gui=True,
+            gui_port=0,
+        ) as rt:
+            assert rt.gui_address is not None and rt.gui_token is not None
+            port = rt.gui_address[1]
+            host = f"127.0.0.1:{port}"
+            origin = f"http://{host}"
+            ready = {
+                "host": host,
+                "origin": origin,
+                "port": port,
+                "workspace_url": f"{origin}/workspace",
+                "token": rt.gui_token,
+                "cookie_name": DEVICE_COOKIE,
+                "platform": sys.platform,
+                "runtime_mode": "compose_local_runtime",
+                "transport_kind": rt.transport_kind,
+                "native_sqlite_version": native_sqlite,
+                "sqlite_wal_stub_applied": sqlite_wal_stub_applied,
+            }
+            sys.stdout.write(json.dumps(ready, sort_keys=True) + "\n")
+            sys.stdout.flush()
+            watcher = threading.Thread(target=_watch_stdin, name="live-gui-stdin-watch", daemon=True)
+            watcher.start()
+            while not stop_event.is_set():
+                stop_event.wait(0.1)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     return 0
 
 

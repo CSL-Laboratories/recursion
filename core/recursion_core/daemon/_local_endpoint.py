@@ -313,8 +313,12 @@ def win32_open_verified_dir(
 
     probe_fn = getattr(real, "probe_attributes", None)
     folder_probe = probe_fn if callable(probe_fn) else real.describe
+    walk_fn = getattr(real, "open_dir_attr", None)
+    walk_open = walk_fn if callable(walk_fn) else real.open_dir
+    root_fn = getattr(real, "open_root_attr", None)
+    root_open = root_fn if callable(root_fn) else real.open_root
     try:
-        handle = real.open_root(root)
+        handle = root_open(root)
     except OSError as exc:
         raise InsecureSocketPath(f"directory_unavailable:{type(exc).__name__}") from None
     try:
@@ -324,7 +328,7 @@ def win32_open_verified_dir(
         if not seen.is_dir:
             raise InsecureSocketPath("not_a_directory")
         for part in names[:-1]:
-            child = real.open_dir(handle, part)
+            child = walk_open(handle, part)
             real.release_handle(handle)
             handle = child
             if handle is None:

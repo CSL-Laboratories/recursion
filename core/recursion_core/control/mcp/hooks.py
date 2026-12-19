@@ -67,6 +67,7 @@ _ORCHESTRATION_METHODS = frozenset({
     "subagent.await",
     "thread.agents.list",
     "thread.message.send",
+    "thread.message.recv",
 })
 _EXTENSION_METHODS = frozenset({
     "ext.codemode.run",

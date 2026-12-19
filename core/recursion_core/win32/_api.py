@@ -430,8 +430,14 @@ class Api:
         return value
 
     def open_root(self, path: str) -> object:
+        return self._open_root_access(path, _FOLDER_ACCESS)
+
+    def open_root_attr(self, path: str) -> object:
+        return self._open_root_access(path, FILE_READ_ATTRIBUTES)
+
+    def _open_root_access(self, path: str, access: int) -> object:
         handle = _kernel32.CreateFileW(
-            path, _FOLDER_ACCESS, FILE_SHARE_ALL, None, OPEN_EXISTING,
+            path, access, FILE_SHARE_ALL, None, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None,
         )
         if handle in (None, 0, _INVALID):
@@ -442,7 +448,13 @@ class Api:
         return handle
 
     def open_dir(self, parent: object, name: str) -> object | None:
-        status, handle = _nt_open(parent, _one_name(name), _FOLDER_ACCESS, FILE_OPEN, FILE_DIRECTORY_FILE | _NOFOLLOW)
+        return self._open_dir_access(parent, name, _FOLDER_ACCESS)
+
+    def open_dir_attr(self, parent: object, name: str) -> object | None:
+        return self._open_dir_access(parent, name, FILE_READ_ATTRIBUTES)
+
+    def _open_dir_access(self, parent: object, name: str, access: int) -> object | None:
+        status, handle = _nt_open(parent, _one_name(name), access, FILE_OPEN, FILE_DIRECTORY_FILE | _NOFOLLOW)
         if handle is not None:
             return handle
         if status in (STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND):

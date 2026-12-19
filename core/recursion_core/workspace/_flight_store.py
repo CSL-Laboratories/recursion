@@ -339,6 +339,7 @@ class FlightBundleStore:
         # bundle_id -> (recorded_seq, mtime_ns, size_bytes)
         self._index: dict[str, tuple[int, int, int]] = {}
         self._indexed = False
+        self._swept_temps = False
 
     @property
     def budget_bytes(self) -> int:
@@ -362,43 +363,55 @@ class FlightBundleStore:
         self._seq_counter += 1
         return self._seq_counter
 
-    def _check_dir_not_link(self, folder: Path) -> None:
-        if os.path.lexists(folder):
-            if _is_link_or_reparse(folder):
-                raise PermissionError(f"refused symlink at {folder}")
+    def _check_dir_not_link(self, folder: Path) -> bool:
+        try:
             info = os.lstat(folder)
-            if not stat.S_ISDIR(info.st_mode):
-                raise NotADirectoryError(f"expected directory at {folder}")
+        except FileNotFoundError:
+            return False
+        if self._stat_is_link_or_reparse(info):
+            raise PermissionError(f"refused symlink at {folder}")
+        if not stat.S_ISDIR(info.st_mode):
+            raise NotADirectoryError(f"expected directory at {folder}")
+        return True
 
     def _sweep_stale_temps(self, folder: Path) -> None:
         try:
-            names = os.listdir(folder)
+            with os.scandir(folder) as it:
+                for entry in it:
+                    name = entry.name
+                    if not (name.startswith(".") and name.endswith(".tmp")):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not self._stat_is_link_or_reparse(info) and stat.S_ISREG(info.st_mode):
+                            os.unlink(entry.path)
+                    except OSError:
+                        continue
         except OSError:
             return
-        for name in names:
-            if not (name.startswith(".") and name.endswith(".tmp")):
-                continue
-            cand = folder / name
-            try:
-                if _is_link_or_reparse(cand):
-                    continue
-                if stat.S_ISREG(os.lstat(cand).st_mode):
-                    os.unlink(cand)
-            except OSError:
-                continue
+
+    def _is_valid_dir(self, folder: Path | None) -> bool:
+        if folder is None:
+            return False
+        try:
+            info = os.lstat(folder)
+        except OSError:
+            return False
+        return not self._stat_is_link_or_reparse(info) and stat.S_ISDIR(info.st_mode)
 
     def ensure_dirs(self) -> Path:
         if self._state_dir is None or self._flight_dir is None or self._bundles_dir is None:
             raise RuntimeError("flight store has no state_dir")
-        if not self._state_dir.is_dir() or _is_link_or_reparse(self._state_dir):
+        if not self._is_valid_dir(self._state_dir):
             raise OSError(errno.ENOENT, "state_dir unavailable")
-        self._check_dir_not_link(self._flight_dir)
-        if not os.path.lexists(self._flight_dir):
+        if not self._check_dir_not_link(self._flight_dir):
             os.mkdir(self._flight_dir, 0o700)
-        self._check_dir_not_link(self._bundles_dir)
-        if not os.path.lexists(self._bundles_dir):
+        created_bundles = not self._check_dir_not_link(self._bundles_dir)
+        if created_bundles:
             os.mkdir(self._bundles_dir, 0o700)
-        self._sweep_stale_temps(self._bundles_dir)
+        elif not self._swept_temps:
+            self._sweep_stale_temps(self._bundles_dir)
+        self._swept_temps = True
         return self._bundles_dir
 
     def read_hmac_key(self) -> bytes | None:
@@ -472,24 +485,20 @@ class FlightBundleStore:
             or bool(getattr(info, "st_reparse_tag", 0))
         )
 
-    def total_flight_bytes(self) -> int:
+    def total_flight_bytes(self, *, _dirs_verified: bool = False) -> int:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
-        if self._flight_dir is None or not os.path.lexists(self._flight_dir) or _is_link_or_reparse(self._flight_dir):
+        if not _dirs_verified and not self._is_valid_dir(self._flight_dir):
             return 0
         total = 0
         for folder in (self._flight_dir, self._bundles_dir):
-            if folder is None or not os.path.isdir(folder) or _is_link_or_reparse(folder):
+            if folder is None or (not _dirs_verified and folder is not self._flight_dir and not self._is_valid_dir(folder)):
                 continue
             try:
                 with os.scandir(folder) as it:
                     for entry in it:
                         try:
-                            if entry.is_symlink():
-                                continue
                             info = entry.stat(follow_symlinks=False)
-                            if self._stat_is_link_or_reparse(info):
-                                continue
-                            if stat.S_ISREG(info.st_mode):
+                            if not self._stat_is_link_or_reparse(info) and stat.S_ISREG(info.st_mode):
                                 total += max(0, info.st_size)
                         except OSError:
                             continue
@@ -627,7 +636,7 @@ class FlightBundleStore:
             if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                 return False, "bundle_target_refused", 0
             existing_size = max(0, target_info.st_size)
-        used = self.total_flight_bytes() - existing_size
+        used = self.total_flight_bytes(_dirs_verified=True) - existing_size
 
         evicted_now = 0
         if used + new_size > self._budget_bytes:
@@ -675,7 +684,6 @@ class FlightBundleStore:
             if used + new_size > self._budget_bytes:
                 return False, "flight_ring_budget_exhausted", evicted_now
 
-        tmp_path = bundles_dir / f".{bundle_id}.{secrets.token_hex(6)}.tmp"
         flags = (
             os.O_WRONLY
             | os.O_CREAT
@@ -685,6 +693,7 @@ class FlightBundleStore:
             | getattr(os, "O_BINARY", 0)
             | getattr(os, "O_NOINHERIT", 0)
         )
+        tmp_path = bundles_dir / f".{bundle_id}.{secrets.token_hex(6)}.tmp"
         fd = os.open(os.fspath(tmp_path), flags, 0o600)
         try:
             view = memoryview(payload)
@@ -706,11 +715,7 @@ class FlightBundleStore:
             except OSError:
                 pass
             raise
-        try:
-            mtime_ns = int(os.lstat(target).st_mtime_ns)
-        except OSError:
-            mtime_ns = time.time_ns()
-        self._index[bundle_id] = (int(recorded_seq), mtime_ns, new_size)
+        self._index[bundle_id] = (int(recorded_seq), time.time_ns(), new_size)
         return True, "ok", evicted_now
 
     def read_bundle(self, bundle_id: str) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]] | None:

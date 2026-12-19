@@ -519,6 +519,82 @@ class SessionStore:
         with self._lock:
             return self._subagents.get(subagent_id)
 
+    def ancestor_lineage(
+        self, hint: str | None = None, *, thread_id: str | None = None,
+    ) -> tuple[str | None, list[str]]:
+        """Return (root_session_id, ordered_run_ids) for the full canonical ancestor chain."""
+
+        with self._lock:
+            root_tid = self._thread_root.get(thread_id) if type(thread_id) is str and thread_id else None
+            starts: list[str] = []
+            run_ids: list[str] = []
+            seen_runs: set[str] = set()
+
+            def _add_run(rid: str | None) -> None:
+                if type(rid) is str and rid and rid not in seen_runs:
+                    seen_runs.add(rid)
+                    run_ids.append(rid)
+
+            def _resolve_sub(token: str | None) -> str | None:
+                if type(token) is not str or not token:
+                    return None
+                if token in self._subagents:
+                    return token
+                by_run = self._run_to_subagent.get(token)
+                if by_run is not None:
+                    return by_run
+                by_tid = self._child_thread_to_subagent.get(token)
+                if by_tid is not None:
+                    return by_tid
+                if root_tid is not None:
+                    aliased = self._agent_aliases.get((root_tid, token))
+                    if aliased in self._subagents:
+                        return aliased
+                return None
+
+            for tok in (hint, thread_id):
+                sid = _resolve_sub(tok)
+                if sid is not None and sid not in starts:
+                    starts.append(sid)
+            if root_tid is None and type(hint) is str and hint:
+                if starts:
+                    root_tid = self._subagents[starts[0]].root_thread_id
+                else:
+                    root_tid = self._thread_root.get(hint) or self._root_runs.get(hint)
+                    if root_tid is None:
+                        ses_h = self._sessions.get(hint)
+                        if ses_h is not None:
+                            root_tid = ses_h.thread_id
+            if root_tid is not None and type(hint) is str and hint and not starts:
+                aliased = self._agent_aliases.get((root_tid, hint))
+                if aliased in self._subagents:
+                    starts.append(aliased)
+
+            seen_nodes: set[str] = set()
+            for start in starts:
+                cur: str | None = start
+                while cur is not None and cur not in seen_nodes:
+                    seen_nodes.add(cur)
+                    sub = self._subagents.get(cur)
+                    if sub is None:
+                        _add_run(cur)
+                        break
+                    _add_run(sub.child_run_id)
+                    if root_tid is None:
+                        root_tid = sub.root_thread_id
+                    cur = self._parent_of.get(cur)
+
+            root_sid: str | None = None
+            if root_tid is not None:
+                _add_run(root_tid)
+                root_sid = self._thread_to_session.get(root_tid)
+                for aid, info in self._thread_agents.get(root_tid, {}).items():
+                    if info.get("role") == "root":
+                        _add_run(aid)
+            if root_sid is None and type(hint) is str and hint in self._sessions:
+                root_sid = hint
+            return root_sid, run_ids
+
     def await_subagent(self, subagent_id: str, timeout_s: float) -> tuple[SubagentRecord | None, bool]:
         deadline = self._monotonic() + max(0.0, float(timeout_s))
         with self._cond:

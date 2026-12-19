@@ -1,20 +1,9 @@
 """Cross-OS live local daemon runtime and native doctor for Windows, macOS, and Linux.
 
-Composes a real local Recursion daemon natively on Windows, macOS, and Linux without
-requiring Linux systemd user units or cgroup v2:
-
-* Durable WAL ``EventStore`` (``events.sqlite3``) via ``open_crossos_event_store``.
-* Live ``HostPersistenceService`` (``Win32Persistence``, ``DarwinPersistence``, or
-  ``LinuxPersistence``) holding the real OS single-instance lock across the store lifecycle.
-* Live ``LocalControlServer`` (``AF_UNIX`` on POSIX, authenticated ``127.0.0.1``
-  ``TCP_NODELAY`` + Win32 DACL ``control.endpoint.json`` on Windows).
-* Full ``DaemonControl`` + all ``control/hooks.py`` registrants (``workspace.hooks``
-  FlightRecorder, ``sessions.hooks`` CrossFamilyOrchestrator, ``control.mcp.hooks``,
-  ``approvals.hooks``, ``routes.driver_hooks`` including ``recursion_loop``, and
-  ``hostos.hooks``) plus read-only ``host.persistence`` dispatch.
-* Strictly read-only ``run_crossos_doctor()`` reporting host platform, Python &
-  free-threading status, SQLite WAL safety, host persistence readiness, local control
-  transport readiness, host desktop backend readiness, and event store readiness.
+Composes a real local Recursion daemon natively without Linux systemd/cgroup v2:
+* Durable WAL ``EventStore`` (``open_crossos_event_store``) and ``HostPersistenceService`` lock.
+* Live ``LocalControlServer`` (``AF_UNIX`` on POSIX; authenticated ``127.0.0.1`` + Win32 DACL).
+* Full ``DaemonControl`` + ``control/hooks.py`` registrants + read-only ``run_crossos_doctor()``.
 """
 
 from __future__ import annotations
@@ -26,10 +15,8 @@ import logging
 import os
 import secrets
 import signal
-import socket
 import stat
 import sys
-import sysconfig
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -98,6 +85,9 @@ class _CrossOSDaemonStub:
     def __init__(self, registry: Any = None) -> None:
         self.registry: Any = _EmptyDaemonRegistry() if registry is None else registry
         self.closed = False
+
+    def reconcile(self, run_id: str) -> Any:
+        return self.registry.get(run_id)
 
 
 class _CrossOSStarter:
@@ -787,10 +777,9 @@ def run_crossos_doctor(
 
 
 __all__ = [
-    "CROSSOS_LOCAL_PRINCIPAL", "CrossOSDaemonRuntime", "CrossOSEventStore",
-    "DOCTOR_SCHEMA", "DurableLocalRunRegistry", "IsolatedProcess",
-    "adopt_persisted_process", "cli_main", "compose_local_runtime",
-    "format_doctor_text", "open_crossos_event_store", "run_crossos_doctor",
+    "CROSSOS_LOCAL_PRINCIPAL", "CrossOSDaemonRuntime", "CrossOSEventStore", "DOCTOR_SCHEMA",
+    "DurableLocalRunRegistry", "IsolatedProcess", "adopt_persisted_process", "cli_main",
+    "compose_local_runtime", "format_doctor_text", "open_crossos_event_store", "run_crossos_doctor",
     "run_local_doctor_cli", "run_local_serve_cli", "spawn_isolated_process",
 ]
 

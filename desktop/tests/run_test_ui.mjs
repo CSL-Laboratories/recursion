@@ -1,6 +1,7 @@
 // Entrypoint for desktop/tests/e2e/package.json "test:ui".
 // Offline/CI mode (no --python): syntax-checks the 4 E2E scripts, runs all desktop/tests/js suites,
-// and executes the live LoopbackGUI + headless browser CDP surface FPS measurement (>= 120 Hz, p95 <= 8.333 ms).
+// and executes the live LoopbackGUI + headless browser CDP surface FPS measurement
+// (>= 120 Hz, p50 <= 8.333 ms, CDP tail p95 <= 16.667 ms / HTTP tail p95 <= 8.333 ms).
 // Browser mode (--python present): normalizes CLI flags, runs desktop/tests/e2e/run_ui_e2e.mjs, reads only
 // records appended by this run, and exits nonzero unless the runner exited 0, every expected check for every
 // requested browser reported PASS (or a UI_PLATFORM_CAPS-pinned NOT_APPLICABLE with matching reason for this
@@ -8,9 +9,10 @@
 
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { findBrowserBinary } from "./_cdp_driver.mjs";
 import { CHECKS as A11Y_CHECKS } from "./e2e/check_e2e_a11y.mjs";
 import { CHECKS as DESKTOP_CHECKS } from "./e2e/check_e2e_desktop.mjs";
 import { CHECKS as GUI_CHECKS } from "./e2e/check_e2e_gui.mjs";
@@ -21,9 +23,12 @@ export const E2E_DIR = join(HERE, "e2e");
 export const JS_DIR = join(HERE, "js");
 export const MEASURE_FPS_SCRIPT = join(HERE, "measure_surface_fps.mjs");
 export const MIN_SURFACE_FPS = 120;
+export const MAX_SURFACE_FRAME_P50_MS = 8.333;
 export const MAX_SURFACE_FRAME_P95_MS = 8.333;
-export const MIN_BROWSER_HTTP_FPS = 20;
-export const MAX_BROWSER_HTTP_P95_MS = 100;
+export const MAX_CDP_TAIL_P95_MS = 16.667;
+export const MIN_BROWSER_HTTP_FPS = MIN_SURFACE_FPS;
+export const MAX_BROWSER_HTTP_P50_MS = MAX_SURFACE_FRAME_P50_MS;
+export const MAX_BROWSER_HTTP_P95_MS = MAX_CDP_TAIL_P95_MS;
 const VALID_SURFACE_MODES = new Set(["real_browser_cdp", "live_loopback_http"]);
 export const E2E_SCRIPTS = Object.freeze([
   "run_ui_e2e.mjs",
@@ -394,6 +399,7 @@ function failedFpsMetrics(reason) {
   return {
     probe: "interactive_agent_human_surface",
     metric: "fps",
+    metric_scope: "error",
     value: 0,
     fps: 0,
     frame_mean_ms: 0,
@@ -411,6 +417,9 @@ function failedFpsMetrics(reason) {
     rounds: 1,
     surface_mode: "error",
     browser_available: false,
+    browser_presented: false,
+    browser_presented_verified: false,
+    production_transcript_verified: false,
     live_server: false,
     live_http_verified: false,
     live_dom_verified: false,
@@ -418,6 +427,25 @@ function failedFpsMetrics(reason) {
     passed: false,
     reason,
   };
+}
+
+function withUserLocalBinPath(env, platform = process.platform) {
+  if (platform === "win32" || !env || typeof env.HOME !== "string" || !env.HOME.trim()) {
+    return env;
+  }
+  const localBin = join(env.HOME.trim(), ".local", "bin");
+  const curPath = typeof env.PATH === "string" ? env.PATH : "";
+  const parts = curPath.split(delimiter).filter(Boolean);
+  if (parts.includes(localBin)) return env;
+  return { ...env, PATH: curPath ? `${curPath}${delimiter}${localBin}` : localBin };
+}
+
+function detectHostBrowser(env = process.env) {
+  try {
+    return Boolean(findBrowserBinary(withUserLocalBinPath(env)));
+  } catch {
+    return true;
+  }
 }
 
 function parseLastJsonLine(text) {
@@ -437,6 +465,8 @@ function parseLastJsonLine(text) {
 
 export function validateFpsMetrics(raw, options = {}) {
   const requireLiveContract = options.requireLiveContract === true;
+  const requireBrowser = options.requireBrowser === true;
+  const browserDetected = options.browserDetected === true;
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
   }
@@ -466,34 +496,64 @@ export function validateFpsMetrics(raw, options = {}) {
       && typeof raw.frame_p95_ms === "number" && Number.isFinite(raw.frame_p95_ms)
       && raw.frame_p95_ms >= raw.frame_p50_ms && raw.frame_p99_ms >= raw.frame_p95_ms
       && typeof raw.server_fetch_fps === "number" && Number.isFinite(raw.server_fetch_fps) && raw.server_fetch_fps >= 0
-      && typeof raw.server_fetch_p95_ms === "number" && Number.isFinite(raw.server_fetch_p95_ms) && raw.server_fetch_p95_ms >= 0
+      && typeof raw.server_fetch_p50_ms === "number" && Number.isFinite(raw.server_fetch_p50_ms) && raw.server_fetch_p50_ms >= 0
+      && typeof raw.server_fetch_p95_ms === "number" && Number.isFinite(raw.server_fetch_p95_ms)
+      && raw.server_fetch_p95_ms >= raw.server_fetch_p50_ms
       && typeof raw.end_to_end_fps === "number" && Number.isFinite(raw.end_to_end_fps) && raw.end_to_end_fps >= 0;
     if (!liveShapeOk) {
       const reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_metrics_invalid";
       return { ok: false, reason, metrics: { ...raw, passed: false, reason } };
     }
   }
-  const minFetchFps = raw.surface_mode === "real_browser_cdp" ? MIN_BROWSER_HTTP_FPS : MIN_SURFACE_FPS;
-  const maxFetchP95 = raw.surface_mode === "real_browser_cdp" ? MAX_BROWSER_HTTP_P95_MS : MAX_SURFACE_FRAME_P95_MS;
-  const minE2eFps = raw.surface_mode === "real_browser_cdp" ? MIN_BROWSER_HTTP_FPS : MIN_SURFACE_FPS;
+  const minFetchFps = MIN_SURFACE_FPS;
+  const maxTailP95 = raw.surface_mode === "real_browser_cdp" ? MAX_CDP_TAIL_P95_MS : MAX_SURFACE_FRAME_P95_MS;
+  const minE2eFps = MIN_SURFACE_FPS;
   const meetsFps = raw.fps >= MIN_SURFACE_FPS;
   const meetsServerFetchFps = !hasLiveFields || raw.server_fetch_fps >= minFetchFps;
-  const meetsServerFetchP95 = !hasLiveFields || raw.server_fetch_p95_ms <= maxFetchP95;
+  const meetsServerFetchP50 = !hasLiveFields || raw.server_fetch_p50_ms <= MAX_SURFACE_FRAME_P50_MS;
+  const meetsServerFetchP95 = !hasLiveFields || raw.server_fetch_p95_ms <= maxTailP95;
   const meetsEndToEndFps = !hasLiveFields || raw.end_to_end_fps >= minE2eFps;
+  const meetsHeadlineHonest = !hasLiveFields || Math.abs(raw.fps - raw.end_to_end_fps) <= 0.05;
+  const meetsP50 = !hasLiveFields || raw.frame_p50_ms <= MAX_SURFACE_FRAME_P50_MS;
   const meetsP95 = !Object.hasOwn(raw, "frame_p95_ms")
-    || (typeof raw.frame_p95_ms === "number" && raw.frame_p95_ms <= MAX_SURFACE_FRAME_P95_MS);
+    || (typeof raw.frame_p95_ms === "number" && raw.frame_p95_ms <= maxTailP95);
+  const meetsRequireBrowser = !requireBrowser || raw.surface_mode === "real_browser_cdp";
+  const meetsDetectedBrowser = !browserDetected || !hasLiveFields || raw.surface_mode === "real_browser_cdp";
+  const browserCountsOk = !hasLiveFields || raw.surface_mode !== "real_browser_cdp" || (
+    (!Object.hasOwn(raw, "reused_dom_nodes") || (Number.isInteger(raw.reused_dom_nodes) && raw.reused_dom_nodes >= raw.frames))
+    && (!Object.hasOwn(raw, "canvas_patch_frames") || (Number.isInteger(raw.canvas_patch_frames) && raw.canvas_patch_frames >= raw.frames - 1))
+    && (!Object.hasOwn(raw, "browser_presented") || raw.browser_presented === true)
+    && (!Object.hasOwn(raw, "browser_presented_verified") || raw.browser_presented_verified === true)
+    && (!Object.hasOwn(raw, "production_transcript_verified") || raw.production_transcript_verified === true)
+    && (!Object.hasOwn(raw, "metric_scope") || raw.metric_scope === "browser_end_to_end")
+  );
+  const httpCountsHonest = !hasLiveFields || raw.surface_mode !== "live_loopback_http" || (
+    (!Object.hasOwn(raw, "reused_dom_nodes") || raw.reused_dom_nodes === 0)
+    && (!Object.hasOwn(raw, "tail_append_frames") || raw.tail_append_frames === 0)
+    && (!Object.hasOwn(raw, "canvas_patch_frames") || raw.canvas_patch_frames === 0)
+    && (!Object.hasOwn(raw, "browser_presented") || raw.browser_presented === false)
+    && (!Object.hasOwn(raw, "browser_presented_verified") || raw.browser_presented_verified === false)
+    && (!Object.hasOwn(raw, "production_transcript_verified") || raw.production_transcript_verified === false)
+    && (!Object.hasOwn(raw, "metric_scope") || raw.metric_scope === "http_server_only")
+  );
   const meetsModeGates = !hasLiveFields || (raw.surface_mode === "real_browser_cdp"
-    ? (raw.pixels_verified === true && raw.live_dom_verified === true && raw.cdp_errors === 0)
-    : (raw.pixels_verified === false && raw.live_dom_verified === false && raw.browser_available === false));
-  const passed = meetsFps && meetsServerFetchFps && meetsServerFetchP95 && meetsEndToEndFps
-    && meetsP95 && meetsModeGates && raw.passed === true;
+    ? (raw.pixels_verified === true && raw.live_dom_verified === true && raw.cdp_errors === 0 && browserCountsOk)
+    : (raw.pixels_verified === false && raw.live_dom_verified === false && raw.browser_available === false && httpCountsHonest));
+  const passed = meetsFps && meetsServerFetchFps && meetsServerFetchP50 && meetsServerFetchP95
+    && meetsEndToEndFps && meetsHeadlineHonest && meetsP50 && meetsP95
+    && meetsRequireBrowser && meetsDetectedBrowser && meetsModeGates && raw.passed === true;
   const normalized = passed ? raw : { ...raw, passed: false };
   let reason = "ok";
   if (!passed) {
-    if (!meetsFps) reason = "fps_below_budget";
+    if (!meetsRequireBrowser) reason = "browser_required_but_unavailable";
+    else if (!meetsDetectedBrowser) reason = "browser_present_but_fallback_used";
+    else if (!meetsFps) reason = "fps_below_budget";
     else if (!meetsServerFetchFps) reason = "server_fetch_fps_below_budget";
+    else if (!meetsServerFetchP50) reason = "server_fetch_p50_above_budget";
     else if (!meetsServerFetchP95) reason = "server_fetch_p95_above_budget";
     else if (!meetsEndToEndFps) reason = "end_to_end_fps_below_budget";
+    else if (!meetsHeadlineHonest) reason = "headline_fps_exceeds_end_to_end";
+    else if (!meetsP50) reason = "frame_p50_above_budget";
     else if (!meetsP95) reason = "frame_p95_above_budget";
     else if (!meetsModeGates) reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "surface_mode_invariant_failed";
     else reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_probe_failed";
@@ -507,17 +567,26 @@ export function validateFpsMetrics(raw, options = {}) {
 
 export function runSurfaceFpsCheck(options = {}) {
   if (typeof options.measureFps === "function") {
-    return validateFpsMetrics(options.measureFps());
+    return validateFpsMetrics(options.measureFps(), {
+      requireBrowser: options.requireBrowser === true,
+      browserDetected: options.browserDetected === true,
+    });
   }
   const fpsScript = options.fpsScript ?? MEASURE_FPS_SCRIPT;
   if (!fpsScript || !existsSync(fpsScript)) {
     return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
   }
+  const env = options.env ?? process.env;
+  const requireBrowser = options.requireBrowser === true;
+  const browserDetected = typeof options.browserDetected === "boolean"
+    ? options.browserDetected
+    : detectHostBrowser(env);
   const timeoutMs = Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 100_000;
-  const run = spawnSync(process.execPath, [fpsScript], {
+  const scriptArgs = requireBrowser ? [fpsScript, "--require-browser"] : [fpsScript];
+  const run = spawnSync(process.execPath, scriptArgs, {
     encoding: "utf8",
     timeout: timeoutMs,
-    env: options.env ?? process.env,
+    env,
   });
   if (run.error) {
     const reason = run.error.code === "ETIMEDOUT" ? "fps_probe_timeout" : "fps_probe_spawn_error";
@@ -528,7 +597,11 @@ export function runSurfaceFpsCheck(options = {}) {
     if (run.stderr && !options.quiet) process.stderr.write(run.stderr);
     return { ok: false, reason: "fps_probe_malformed_json", metrics: failedFpsMetrics("fps_probe_malformed_json") };
   }
-  const checked = validateFpsMetrics(parsed, { requireLiveContract: true });
+  const checked = validateFpsMetrics(parsed, {
+    requireLiveContract: true,
+    requireBrowser,
+    browserDetected,
+  });
   if (run.status !== 0 && checked.ok) {
     return {
       ok: false,
@@ -544,6 +617,7 @@ export function runSurfaceFpsCheck(options = {}) {
 
 export function runOfflineMode(argv, options = {}) {
   const args = stripLeadingSeparator(argv);
+  const requireBrowser = options.requireBrowser === true || args.includes("--require-browser");
   const stdio = options.stdio ?? "inherit";
   for (const script of E2E_SCRIPTS) {
     const checked = spawnSync(process.execPath, ["--check", join(E2E_DIR, script)], { stdio });
@@ -562,7 +636,7 @@ export function runOfflineMode(argv, options = {}) {
   if (tested.error || tested.status !== 0) {
     return { exitCode: tested.status ?? 1, report: { ok: false, reason: "js_suites_failed" } };
   }
-  const fpsCheck = runSurfaceFpsCheck(options);
+  const fpsCheck = runSurfaceFpsCheck({ ...options, requireBrowser });
   if (!options.quiet) process.stdout.write(`${JSON.stringify(fpsCheck.metrics)}\n`);
   const mode = args.includes("--ci") ? "ci" : "local";
   if (!fpsCheck.ok) {

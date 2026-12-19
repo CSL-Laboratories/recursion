@@ -31,10 +31,15 @@ import threading
 import time
 
 from ..tui.frame_budget import FRAME_HZ, INPUT_ECHO, SLOT_NS_120HZ, STOP_CONFIRM, VIEWPORT, FrameScheduler
-from .surface_ir import (DOC_VERSION, MAX_WIRE_BYTES, AdmissionError, admit_document, document_digest,
-                         loads_document, render_desktop, render_plain)
-from .surface_render_plan import (OPS_BUDGET_120HZ, DamagePatch, RenderPlan, RenderPlanRefused,
-                                  Viewport, compile_surface_plan, diff_render_plans)
+from ._surface_project import (
+    admit_document_with_digest, compile_surface_plan_admitted, diff_render_plans_fast,
+    render_desktop_admitted, render_plain_admitted,
+)
+from .surface_ir import DOC_VERSION, MAX_WIRE_BYTES, AdmissionError
+from .surface_render_plan import (
+    OPS_BUDGET_120HZ, DamagePatch, RenderPlan, RenderPlanRefused, Viewport, diff_render_plans,
+)
+_DEFAULT_DIFF_RENDER_PLANS = diff_render_plans
 
 __all__ = [
     "DEFAULT_SESSION_ID", "MAX_DOCS", "MAX_PLAN_SESSIONS", "WorkspaceWidgets",
@@ -160,7 +165,7 @@ def _slot_available_ops(scheduler: FrameScheduler) -> int:
 
 
 def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: FrameScheduler,
-                   *, force_full: bool = False) -> tuple[DamagePatch | None, str | None]:
+                   *, force_full: bool = False, prev_keyed=None, curr_keyed=None) -> tuple[DamagePatch | None, str | None]:
     """Run ``diff_render_plans`` inside ``scheduler``'s 120 Hz viewport lane.
 
     Enforces both the stop-epoch fence (returns ``(None, "STOPPED")`` when stopped) and the
@@ -182,12 +187,16 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
     if not scheduler.note_token():
         return None, "STOPPED"
     effective_prev = None if force_full else prev_plan
+    effective_prev_keyed = None if force_full else prev_keyed
     patch_box: list[DamagePatch] = []
     op_key = object()
 
     def _reserve_ops(offset: int, count: int) -> None:
         if offset + count == op_charge:
-            patch_box.append(diff_render_plans(effective_prev, plan))
+            if diff_render_plans is _DEFAULT_DIFF_RENDER_PLANS:
+                patch_box.append(diff_render_plans_fast(effective_prev, effective_prev_keyed, plan, curr_keyed))
+            else:
+                patch_box.append(diff_render_plans(effective_prev, plan))
 
     def _on_patch() -> None:
         scheduler.offer(VIEWPORT, op_key, op_charge, _reserve_ops)
@@ -214,9 +223,9 @@ def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: Fr
 
 def _compile_core(doc, viewport, target, scroll_y):
     try:
-        admitted = loads_document(doc) if type(doc) in (bytes, str) else admit_document(doc)
-        nodes = render_desktop(admitted)
-        plain = render_plain(admitted)
+        admitted, doc_digest = admit_document_with_digest(doc)
+        nodes = render_desktop_admitted(admitted)
+        plain = render_plain_admitted(admitted)
     except AdmissionError as exc:
         return None, {"code": "refused", "stage": "admission", "detail": _reason(exc)}
     except (RecursionError, ValueError, TypeError):
@@ -224,19 +233,20 @@ def _compile_core(doc, viewport, target, scroll_y):
     chosen_target = "canvas2d" if target is None else target
     chosen_scroll = 0 if scroll_y is None else scroll_y
     try:
-        plan = compile_surface_plan(admitted, _viewport(viewport), target=chosen_target, scroll_y=chosen_scroll)
+        plan, body, keyed = compile_surface_plan_admitted(
+            admitted, _viewport(viewport), target=chosen_target, scroll_y=chosen_scroll, doc_digest=doc_digest,
+        )
     except RenderPlanRefused as exc:
         return None, {"code": "refused", "stage": "plan", "detail": exc.code}
-    return (admitted, nodes, plain, plan), None
+    return (admitted, nodes, plain, plan, body, keyed), None
 
 
-def _build_answer(admitted, nodes, plain, plan: RenderPlan, patch: DamagePatch,
+def _build_answer(admitted, nodes, plain, body: dict, patch: DamagePatch,
                   scheduler: FrameScheduler, *, scheduled: bool) -> dict:
     budget = [MAX_NODES]
     cleaned = [c for c in (_clean_node(n, 0, budget) for n in nodes) if c is not None]
-    body = plan.as_dict()
     return {
-        "code": "ok", "version": DOC_VERSION, "digest": document_digest(admitted),
+        "code": "ok", "version": DOC_VERSION, "digest": body["doc_digest"],
         "widgets": [{"id": w["id"], "type": w["type"]} for w in admitted["widgets"]],
         "nodes": cleaned, "plain": plain,
         "plan": {"schema": body["schema"], "target": body["target"], "viewport": body["viewport"],
@@ -265,11 +275,12 @@ def _stopped_budget_dict(period_ns: int, budget_ops: int, *, refused: int = 1) -
 
 
 class _SessionSurface:
-    __slots__ = ("lock", "prev_plan", "scheduler")
+    __slots__ = ("lock", "prev_keyed", "prev_plan", "scheduler")
 
     def __init__(self, *, period_ns: int, budget_ops: int, clock) -> None:
         self.lock = threading.Lock()
         self.prev_plan: RenderPlan | None = None
+        self.prev_keyed = None
         self.scheduler = FrameScheduler(
             period_ns=period_ns, clock=clock, budget_ops=budget_ops, quantum=budget_ops,
             history=MAX_SCHEDULER_HISTORY,
@@ -374,6 +385,7 @@ class WorkspaceWidgets:
                                  fence_key: str, *, record_refusal: bool) -> dict:
         """Retire ``entry`` while holding ``entry.lock``; never recreates a fence cleared by resume."""
         entry.prev_plan = None
+        entry.prev_keyed = None
         retired = entry.scheduler.stop()
         if retired is None:
             retired = self._retired_epoch_of(entry.scheduler)
@@ -454,6 +466,7 @@ class WorkspaceWidgets:
     def _stop_entry(self, entry: _SessionSurface) -> int | None:
         with entry.lock:
             entry.prev_plan = None
+            entry.prev_keyed = None
             retired = entry.scheduler.stop()
             return retired if retired is not None else self._retired_epoch_of(entry.scheduler)
 
@@ -499,6 +512,7 @@ class WorkspaceWidgets:
             if retired is not None:
                 while entry.scheduler.active is not None and entry.scheduler.active <= retired:
                     entry.prev_plan = None
+                    entry.prev_keyed = None
                     entry.scheduler.stop()
                     entry.scheduler.resume()
             return entry.scheduler.active
@@ -552,7 +566,7 @@ class WorkspaceWidgets:
         compiled, refused = _compile_core(doc, viewport, target, scroll_y)
         if refused is not None:
             return refused
-        admitted, nodes, plain, plan = compiled
+        admitted, nodes, plain, plan, body, keyed = compiled
         entry, resumed_from, refused_count = self._acquire_surface(
             internal_key, fence_table=fence_table, fence_key=fence_key, resume=resume,
         )
@@ -572,6 +586,7 @@ class WorkspaceWidgets:
                 if resumed_from is not None:
                     while entry.scheduler.active is not None and entry.scheduler.active <= resumed_from:
                         entry.prev_plan = None
+                        entry.prev_keyed = None
                         entry.scheduler.stop()
                         entry.scheduler.resume()
             if entry.scheduler.active is None:
@@ -581,7 +596,10 @@ class WorkspaceWidgets:
                     "frame_budget": _frame_budget_dict(None, entry.scheduler, scheduled=False),
                 }
             force_full = entry.prev_plan is None or entry.scheduler._force_full
-            patch, fail_reason = _schedule_diff(entry.prev_plan, plan, entry.scheduler, force_full=force_full)
+            patch, fail_reason = _schedule_diff(
+                entry.prev_plan, plan, entry.scheduler, force_full=force_full,
+                prev_keyed=entry.prev_keyed, curr_keyed=keyed,
+            )
             if patch is None:
                 stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
                 return {
@@ -592,7 +610,8 @@ class WorkspaceWidgets:
                 return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
             entry.scheduler.take_full_repaint()
             entry.prev_plan = plan
-            return _build_answer(admitted, nodes, plain, plan, patch, entry.scheduler, scheduled=True)
+            entry.prev_keyed = keyed
+            return _build_answer(admitted, nodes, plain, body, patch, entry.scheduler, scheduled=True)
 
     def compile(self, doc, viewport=None, *, target="canvas2d", session_id=None, scroll_y=0,
                 resume: bool = False) -> dict:
@@ -641,7 +660,7 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
     compiled, refused = _compile_core(doc, viewport, target, scroll_y)
     if refused is not None:
         return refused
-    admitted, nodes, plain, plan = compiled
+    admitted, nodes, plain, plan, body, keyed = compiled
     if prev_plan is not None and type(prev_plan) is not RenderPlan:
         return {"code": "refused", "stage": "plan", "detail": "INVALID_PLAN"}
     if scheduler is not None and type(scheduler) is not FrameScheduler:
@@ -663,7 +682,7 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
         force_full = prev_plan is None
     else:
         force_full = prev_plan is None or (force_full_flag and sched.attempts > 0)
-    patch, fail_reason = _schedule_diff(prev_plan, plan, sched, force_full=force_full)
+    patch, fail_reason = _schedule_diff(prev_plan, plan, sched, force_full=force_full, curr_keyed=keyed)
     if patch is None:
         stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
         return {
@@ -678,7 +697,7 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
                 "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
             }
         sched._force_full = False
-    return _build_answer(admitted, nodes, plain, plan, patch, sched, scheduled=True)
+    return _build_answer(admitted, nodes, plain, body, patch, sched, scheduled=True)
 
 
 def extract_documents(text) -> tuple[str, list]:

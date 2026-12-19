@@ -1,8 +1,9 @@
 """Owner-only local endpoint descriptor I/O, DACL/POSIX checks, and exclusive locking.
 
-Split from ``control_transport/local.py`` to keep both modules concise and readable while
+Split from ``daemon/_local_transport.py`` to keep both modules concise and readable while
 sharing zero-TOCTOU Win32 handle-walk DACL verification and POSIX ``O_NOFOLLOW`` + ``dir_fd``
-checks across ``LocalControlServer``, ``LocalControlClient``, and ``CheckedLocalControlAPI``.
+checks across ``LocalControlServer``, ``LocalControlClient``, ``CheckedLocalControlAPI``,
+and ``CrossOSEventStore``.
 """
 
 from __future__ import annotations
@@ -17,12 +18,12 @@ import secrets
 import socket
 import stat
 import sys
+import threading
 from typing import Any
 
 from recursion_core.control._integrity import loads as _strict_loads
-
-from .errors import InsecureSocketPath, PlatformNotSupported, RemoteBindRefused
-from .unix import DEFAULT_SOCKET_NAME, _check_socket_ancestors, _is_bare_ipv6, _is_host
+from recursion_core.control_transport.errors import InsecureSocketPath, PlatformNotSupported, RemoteBindRefused
+from recursion_core.control_transport.unix import DEFAULT_SOCKET_NAME, _check_socket_ancestors, _is_bare_ipv6, _is_host
 
 try:
     import fcntl
@@ -175,6 +176,111 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
 
 # -- Win32 handle-walk DACL helpers (lazy import; never loads DLLs on POSIX) --------------------------
 
+_TOKEN_OWNER_LOCK = threading.Lock()
+_PROCESS_TOKEN_OWNER_SID: str | None = None
+_TOKEN_OWNER_CLASS = 4  # Win32 TOKEN_INFORMATION_CLASS.TokenOwner
+
+
+def _process_token_owner_sid() -> str | None:
+    """Return this Windows process token's default object owner SID (``TokenOwner``).
+
+    On standard non-admin tokens this equals ``TokenUser``. On elevated Administrator tokens
+    (such as Windows CI runners), Windows assigns newly created files/dirs (``os.mkdir``,
+    ``sqlite3.connect``) ``TokenOwner`` (``S-1-5-32-544``) instead of ``TokenUser``.
+    """
+    global _PROCESS_TOKEN_OWNER_SID
+    with _TOKEN_OWNER_LOCK:
+        if _PROCESS_TOKEN_OWNER_SID is not None:
+            return _PROCESS_TOKEN_OWNER_SID
+    if not is_native_win32():
+        return None
+    import ctypes
+    from ctypes import wintypes
+    from recursion_core.win32 import _api as wapi
+
+    class _TokenOwner(ctypes.Structure):
+        _fields_ = [("Owner", ctypes.c_void_p)]
+
+    tok = wintypes.HANDLE()
+    if not wapi._advapi32.OpenProcessToken(wapi._kernel32.GetCurrentProcess(), wapi.TOKEN_QUERY, ctypes.byref(tok)):
+        return None
+    try:
+        needed = wintypes.DWORD(0)
+        wapi._advapi32.GetTokenInformation(tok, _TOKEN_OWNER_CLASS, None, 0, ctypes.byref(needed))
+        if ctypes.get_last_error() != wapi.ERROR_INSUFFICIENT_BUFFER or not needed.value:
+            return None
+        buf = ctypes.create_string_buffer(needed.value)
+        if not wapi._advapi32.GetTokenInformation(tok, _TOKEN_OWNER_CLASS, buf, needed.value, ctypes.byref(needed)):
+            return None
+        sid = wapi._sid_string(_TokenOwner.from_buffer(buf).Owner)
+    except OSError:
+        return None
+    finally:
+        wapi._release(tok)
+    with _TOKEN_OWNER_LOCK:
+        _PROCESS_TOKEN_OWNER_SID = sid
+    return sid
+
+
+def win32_allowed_owners(real: Any, user_sid: str, *, is_native: bool) -> frozenset[str]:
+    """Owner SIDs belonging to this Windows process token (``TokenUser`` plus ``TokenOwner``).
+
+    Note: folders/files created while elevated keep ``TokenOwner`` (``S-1-5-32-544``); a later
+    non-elevated run under the same user will see ``owner_mismatch`` (availability only, never
+    a security weakening).
+    """
+    from recursion_core.win32 import paths as wpaths
+
+    owners = {wpaths._sid_key(user_sid)}
+    owner_fn = getattr(real, "current_owner_sid", None)
+    if callable(owner_fn):
+        extra = owner_fn()
+        if isinstance(extra, str) and extra:
+            owners.add(wpaths._sid_key(extra))
+    elif is_native:
+        extra = _process_token_owner_sid()
+        if extra:
+            owners.add(wpaths._sid_key(extra))
+    return frozenset(owners)
+
+
+def win32_check_or_repair_owned(
+    real: Any,
+    handle: object,
+    user_sid: str,
+    allowed_owners: frozenset[str],
+    sddl: str,
+    *,
+    seen: Any = None,
+    repair: bool = False,
+) -> None:
+    """Verify (and optionally DACL-repair) an opened Win32 object for this token's user.
+
+    Foreign owners outside ``allowed_owners`` are refused ``owner_mismatch`` without any security
+    write. The DACL is ALWAYS required to be strict single-ACE protected ``user_sid`` full access.
+    """
+    from recursion_core.win32 import paths as wpaths
+
+    if seen is None:
+        seen = real.describe(handle)
+    if seen.is_reparse:
+        raise wpaths.Win32Refused("reparse_point")
+    if wpaths._sid_key(seen.owner) not in allowed_owners:
+        raise wpaths.Win32Refused("owner_mismatch")
+    if wpaths.user_only_dacl(seen.dacl, user_sid):
+        return
+    if not repair:
+        raise wpaths.Win32Refused("dacl_refused")
+    real.apply_handle(handle, sddl)
+    seen = real.describe(handle)
+    if seen.is_reparse:
+        raise wpaths.Win32Refused("reparse_point")
+    if wpaths._sid_key(seen.owner) not in allowed_owners:
+        raise wpaths.Win32Refused("owner_mismatch")
+    if not wpaths.user_only_dacl(seen.dacl, user_sid):
+        raise wpaths.Win32Refused("dacl_refused")
+
+
 def _win32_real_api(api: object | None):
     from recursion_core.win32 import paths as wpaths
 
@@ -195,6 +301,7 @@ def win32_open_verified_dir(
     real, wpaths, is_native = _win32_real_api(api)
     try:
         sid = real.current_user_sid()
+        allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
         sddl = wpaths.protected_sddl(sid)
         root, names = wpaths.split_root(wpaths.normalize_windows_path(directory))
     except wpaths.Win32Refused as exc:
@@ -244,14 +351,11 @@ def win32_open_verified_dir(
             raise InsecureSocketPath("reparse_point")
         if not seen.is_dir:
             raise InsecureSocketPath("not_a_directory")
-        if (seen.owner or "").upper() != sid.upper():
+        if (seen.owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
         if not real.local_volume(handle):
             raise InsecureSocketPath("volume_not_local")
-        if not wpaths.user_only_dacl(seen.dacl, sid):
-            if not repair:
-                raise InsecureSocketPath("dacl_refused")
-            wpaths.check_owned(real, handle, sid, sddl, seen=seen)
+        win32_check_or_repair_owned(real, handle, sid, allowed_owners, sddl, seen=seen, repair=repair)
         held, handle = handle, None
         return real, held, sid, sddl, is_native
     except wpaths.Win32Refused as exc:
@@ -270,6 +374,7 @@ def win32_read_verified_endpoint(
     real, dir_h, sid, _sddl, is_native = win32_open_verified_dir(directory, create=False, repair=False, api=api)
     from recursion_core.win32 import paths as wpaths
 
+    allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
     file_h: object | None = None
     try:
         if not is_native:
@@ -296,7 +401,7 @@ def win32_read_verified_endpoint(
             raise InsecureSocketPath("reparse_point")
         if seen.is_dir:
             raise InsecureSocketPath("endpoint_not_a_file")
-        if (seen.owner or "").upper() != sid.upper():
+        if (seen.owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
         if real.links(file_h) != 1:
             raise InsecureSocketPath("hard_linked")
@@ -391,9 +496,10 @@ def win32_write_endpoint(
 def win32_acquire_endpoint_lock(
     directory: str, lock_leaf: str, *, api: object | None = None,
 ) -> tuple[Any, object]:
-    real, dir_h, sid, sddl, _is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
+    real, dir_h, sid, sddl, is_native = win32_open_verified_dir(directory, create=True, repair=True, api=api)
     from recursion_core.win32 import paths as wpaths
 
+    allowed_owners = win32_allowed_owners(real, sid, is_native=is_native)
     opened: object | None = None
     try:
         try:
@@ -405,13 +511,13 @@ def win32_acquire_endpoint_lock(
             raise InsecureSocketPath("reparse_point")
         if seen.is_dir:
             raise InsecureSocketPath("lock_is_directory")
-        if (seen.owner or "").upper() != sid.upper():
+        if (seen.owner or "").upper() not in allowed_owners:
             raise InsecureSocketPath("owner_mismatch")
         if real.links(opened) != 1:
             raise InsecureSocketPath("lock_hard_linked")
         if not real.local_volume(opened):
             raise InsecureSocketPath("volume_not_local")
-        wpaths.check_owned(real, opened, sid, sddl, seen=seen)
+        win32_check_or_repair_owned(real, opened, sid, allowed_owners, sddl, seen=seen, repair=True)
         try:
             held = real.lock(opened)
         except wpaths.SharingViolation:
@@ -593,15 +699,14 @@ def check_local_endpoint(path: str | os.PathLike[str], *, api: object | None = N
         raise PlatformNotSupported(
             "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
         )
-    if validated.endswith(".json"):
-        doc, _ident = posix_read_verified_endpoint(validated)
-        return {**doc, "path": validated}
     try:
         st = os.lstat(validated)
     except FileNotFoundError:
         raise InsecureSocketPath("endpoint_missing") from None
     except OSError as exc:
         raise InsecureSocketPath(f"endpoint_unreadable:{type(exc).__name__}") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise InsecureSocketPath("endpoint_symlink")
     if stat.S_ISSOCK(st.st_mode):
         return _check_unix_endpoint(validated)
     if stat.S_ISREG(st.st_mode):

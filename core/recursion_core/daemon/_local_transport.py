@@ -30,14 +30,14 @@ from ._local_endpoint import (
     posix_write_endpoint, release_endpoint_locks, select_transport_kind, validate_local_path,
     validate_single_name, win32_acquire_endpoint_lock, win32_read_verified_endpoint, win32_write_endpoint,
 )
-from .errors import (
+from recursion_core.control_transport.errors import (
     FrameError, PeerNotAdmitted, PeerRefused, PlatformNotSupported, RemoteBindRefused,
     TransportBusy, TransportRefused,
 )
-from .framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, read_frame, write_frame
-from .handlers import Connection, Handler, Message
-from .peercred import PeerCred
-from .unix import (
+from recursion_core.control_transport.framing import HEADER, MAX_FRAME_BYTES, decode_body, encode_frame, read_frame, write_frame
+from recursion_core.control_transport.handlers import Connection, Handler, Message
+from recursion_core.control_transport.peercred import PeerCred
+from recursion_core.control_transport.unix import (
     BUSY_FRAME, DEFAULT_SOCKET_NAME, IDLE_TIMEOUT_S, NOT_ADMITTED_FRAME, UnixControlClient,
     UnixControlServer, _close_quietly, _handler_reply, _seconds, _send_nowait, _send_quietly,
     _transport_refusal,
@@ -400,7 +400,7 @@ class _LoopbackAuthServer:
         try:
             request = read_frame(conn, max_bytes=self._max_frame_bytes, deadline=time.monotonic() + self._idle_timeout_s)
         except FrameError as exc:
-            _send_quietly(conn, {"ok": False, "error": {"code": "bad_frame", "detail": str(exc)}})
+            _send_quietly(conn, {"ok": False, "error": {"code": "request_invalid", "detail": str(exc)}})
             return False
         except OSError:
             return False
@@ -418,7 +418,7 @@ class _LoopbackAuthServer:
             write_frame(conn, response, max_bytes=self._max_frame_bytes)
             return True
         except FrameError:
-            _send_quietly(conn, {"ok": False, "error": {"code": "response_too_large"}, **echo})
+            _send_quietly(conn, {"ok": False, "error": {"code": "reply_too_large"}, **echo})
         except (TypeError, ValueError):
             _send_quietly(conn, {"ok": False, "error": {"code": "internal_error"}, **echo})
         except OSError:

@@ -32,7 +32,7 @@ from recursion_core.control_transport.errors import (
     RemoteBindRefused,
     TransportRefused,
 )
-from recursion_core.control_transport.local import (
+from recursion_core.daemon._local_transport import (
     TRANSPORT_UNIX,
     CheckedLocalControlAPI,
     check_local_endpoint,

@@ -6,7 +6,8 @@ import http.client
 import io
 import json
 import os
-import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,15 +17,12 @@ from recursion_core import _entrypoints
 from recursion_core.control.mcp import __main__ as mcp_main
 from recursion_core.control.mcp import _local_client
 from recursion_core.control.mcp.socket_check import CheckedSocketAPI, SocketCheckFailed
-from recursion_core.control_transport import CheckedLocalControlAPI, LocalControlClient
-from recursion_core.control_transport import _local_endpoint as ep_mod
 from recursion_core.daemon import _crossos_store as store_mod
+from recursion_core.daemon import _local_endpoint as ep_mod
 from recursion_core.daemon import crossos_runtime as rt_mod
+from recursion_core.daemon._local_transport import CheckedLocalControlAPI
 from recursion_core.daemon.crossos_runtime import (
-    DOCTOR_SCHEMA,
-    compose_local_runtime,
-    open_crossos_event_store,
-    run_crossos_doctor,
+    DOCTOR_SCHEMA, compose_local_runtime, open_crossos_event_store, run_crossos_doctor,
 )
 from recursion_core.events import db as events_db
 from recursion_core.events.db import StoreError
@@ -37,12 +35,7 @@ _HAS_REAL_OS_LOCK = _NATIVE_WIN32 or _POSIX_HOST
 _LOCK_SKIP_REASON = "requires native Win32 or POSIX OS lock backend"
 
 
-def _mcp_roundtrip(
-    endpoint_path: str,
-    requests: list[dict],
-    *,
-    host_tools: bool = True,
-) -> tuple[int, list[dict], str]:
+def _mcp_roundtrip(endpoint_path: str, requests: list[dict], *, host_tools: bool = True) -> tuple[int, list[dict], str]:
     stdin = io.BytesIO("".join(json.dumps(r) + "\n" for r in requests).encode("utf-8"))
     stdout = io.BytesIO()
     stderr = io.StringIO()
@@ -70,16 +63,8 @@ class TestCrossOSEventStore(unittest.TestCase):
 
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
     def test_durable_wal_store_locking_and_restart_recovery(self) -> None:
-        ev1 = {
-            "session_id": "ses-win-1", "run_id": None, "turn_id": None,
-            "type": "checkpoint", "source": "core", "trust": "trusted",
-            "payload": {"step": "boot"},
-        }
-        ev2 = {
-            "session_id": "ses-win-1", "run_id": None, "turn_id": None,
-            "type": "checkpoint", "source": "core", "trust": "trusted",
-            "payload": {"step": "ready"},
-        }
+        ev1 = {"session_id": "ses-win-1", "run_id": None, "turn_id": None, "type": "checkpoint", "source": "core", "trust": "trusted", "payload": {"step": "boot"}}
+        ev2 = {"session_id": "ses-win-1", "run_id": None, "turn_id": None, "type": "checkpoint", "source": "core", "trust": "trusted", "payload": {"step": "ready"}}
         store = open_crossos_event_store(self.state_dir)
         try:
             self.assertEqual(store.epoch, 1)
@@ -130,7 +115,8 @@ class TestCrossOSEventStore(unittest.TestCase):
         try:
             with self.assertRaises(StoreError) as ctx:
                 open_crossos_event_store(junc_dir)
-            self.assertIn("reparse_point", str(ctx.exception))
+            self.assertEqual(ctx.exception.code, "store_unavailable")
+            self.assertIn("reparse_point", ctx.exception.detail)
         finally:
             os.rmdir(junc_dir)
 
@@ -156,7 +142,8 @@ class TestCrossOSEventStore(unittest.TestCase):
 
         with self.assertRaises(StoreError) as ctx2:
             open_crossos_event_store(real_dir)
-        self.assertIn("dacl_refused", str(ctx2.exception))
+        self.assertEqual(ctx2.exception.code, "store_unavailable")
+        self.assertIn("dacl_refused", ctx2.exception.detail)
 
 
 class TestCrossOSDaemonRuntimeLive(unittest.TestCase):
@@ -247,6 +234,164 @@ class TestCrossOSDaemonRuntimeLive(unittest.TestCase):
         self.assertFalse(os.path.exists(ep_path))
         with compose_local_runtime(self.state_dir, self.runtime_dir) as rt2:
             self.assertEqual(rt2.checked_api().call("run.list", {"limit": 1})["code"], "ok")
+
+    @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
+    def test_live_run_start_and_stop_terminates_real_process_and_refuses_untracked(self) -> None:
+        # Codex P1 + Opus P1-1/P2-1 regressions:
+        # - run.stop MUST terminate the ENTIRE process tree (Win32 Job Object / POSIX pgid) and confirm empty.
+        # - Bare unmanaged PIDs and untracked cgroups MUST stay pending (zero PID-reuse hazard, never fake stopped).
+        # - Stubborn runs MUST stay pending (cgroup_populated).
+        spawned: list[subprocess.Popen] = []
+        child_pids: list[int] = []
+        # Spawns grandchild IMMEDIATELY on line 1 (zero stdin wait) to prove CREATE_SUSPENDED
+        # Win32 Job pre-assignment / POSIX start_new_session catches startup descendants!
+        tree_script = (
+            "import subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+            "print(c.pid, flush=True); "
+            "time.sleep(60)"
+        )
+
+        def _pid_is_dead(pid: int) -> bool:
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+                k32.OpenProcess.restype = wintypes.HANDLE
+                k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+                k32.GetExitCodeProcess.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+                k32.CloseHandle.restype = wintypes.BOOL
+                h = k32.OpenProcess(0x00001000, False, pid)
+                if not h:
+                    return ctypes.get_last_error() == 87
+                try:
+                    code = wintypes.DWORD(0)
+                    return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value != 259
+                finally:
+                    k32.CloseHandle(h)
+            try:
+                os.kill(pid, 0)
+                return False
+            except ProcessLookupError:
+                return True
+
+        def launch_real_tree(params: dict) -> dict:
+            iso = rt_mod.spawn_isolated_process(
+                [sys.executable, "-c", tree_script],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            )
+            spawned.append(iso.process)
+            out: dict = {"isolated": iso}
+            if params.get("prompt") == "dup_tree":
+                out["cgroup"] = "local-run:stubborn"
+            return out
+
+        def launch_raw_win_popen(_params: dict) -> dict:
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            spawned.append(proc)
+            return {"process": proc}
+
+        def launch_untracked(_params: dict) -> dict:
+            return {"cgroup": "/untracked/manual/cgroup"}
+
+        def launch_bare_pid(_params: dict) -> dict:
+            return {"cgroup": "/bare-pid/cgroup", "pid": 999999}
+
+        def launch_stubborn(_params: dict) -> dict:
+            return {"cgroup": "local-run:stubborn", "terminate": lambda: None, "is_alive": lambda: True}
+
+        routes = {
+            "real_tree": {"starter": launch_real_tree},
+            "raw_popen": {"starter": launch_raw_win_popen},
+            "untracked": {"starter": launch_untracked},
+            "bare_pid": {"starter": launch_bare_pid},
+            "stubborn": {"starter": launch_stubborn},
+        }
+        try:
+            with compose_local_runtime(
+                self.state_dir, self.runtime_dir, routes=routes, confirm_timeout_s=0.35,
+            ) as rt:
+                api = rt.checked_api()
+
+                # 1. Real immediate-grandchild tree: run.stop kills BOTH parent & grandchild!
+                started = api.call("run.start", {"tenant": "t1", "engine": "real_tree", "prompt": "tree"})
+                self.assertEqual(started["code"], "started", started)
+                self.assertEqual(len(spawned), 1)
+                proc = spawned[0]
+                assert proc.stdout is not None
+                grandchild_pid = int(proc.stdout.readline().strip())
+                child_pids.append(grandchild_pid)
+                self.assertIsNone(proc.poll())
+                self.assertFalse(_pid_is_dead(grandchild_pid))
+
+                stopped = api.call("run.stop", {"run_id": started["run"]["run_id"]})
+                self.assertEqual(stopped["code"], "stopped", stopped)
+                self.assertIsNotNone(proc.poll(), "parent process must be dead before stopped")
+                self.assertTrue(_pid_is_dead(grandchild_pid), "grandchild process must be dead before stopped")
+
+                # 2. Untracked cgroup, bare unmanaged PID, and (on Windows) raw non-isolated Popen MUST refuse.
+                refused_engines = ("untracked", "bare_pid", "raw_popen") if os.name == "nt" else ("untracked", "bare_pid")
+                for eng in refused_engines:
+                    u_start = api.call("run.start", {"tenant": "t1", "engine": eng, "prompt": "x"})
+                    self.assertEqual(u_start["code"], "start_failed", u_start)
+                    self.assertEqual(u_start.get("detail"), "StartRefused")
+                if os.name == "nt":
+                    spawned[-1].wait(timeout=3.0)
+                    self.assertIsNotNone(spawned[-1].poll())
+
+                # 3. Stubborn run that ignores stop: run.stop MUST stay pending (cgroup_populated).
+                s_start = api.call("run.start", {"tenant": "t1", "engine": "stubborn", "prompt": "x"})
+                self.assertEqual(s_start["code"], "started", s_start)
+                stubborn_run_id = s_start["run"]["run_id"]
+                s_stop = api.call("run.stop", {"run_id": stubborn_run_id})
+                self.assertEqual(s_stop["code"], "pending", s_stop)
+                self.assertEqual(s_stop.get("reason"), "cgroup_populated")
+
+                # Duplicate active cgroup registration MUST refuse launch AND kill the isolated tree!
+                dup_start = api.call("run.start", {"tenant": "t1", "engine": "real_tree", "prompt": "dup_tree"})
+                self.assertEqual(dup_start["code"], "start_failed", dup_start)
+                self.assertEqual(dup_start.get("detail"), "StartRefused")
+                dup_proc = spawned[-1]
+                dup_proc.wait(timeout=3.0)
+                self.assertIsNotNone(dup_proc.poll())
+
+                # 4. Pre-existing / untracked cgroup in registry: run.stop MUST fail closed as
+                # pending (cleanup_error), NEVER fake stopped!
+                rt.context.control_registry.put({
+                    "run_id": "run-untracked-orphan", "tenant": "t1", "engine": "stubborn",
+                    "state": "running", "cgroup": "/untracked/orphan", "started_at": 1.0, "stop": None,
+                })
+                r_stop = api.call("run.stop", {"run_id": "run-untracked-orphan"})
+                self.assertEqual(r_stop["code"], "pending", r_stop)
+                self.assertIn("cleanup_error", r_stop.get("reason", ""))
+        finally:
+            for proc in spawned:
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except OSError:
+                            pass
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3.0)
+            for pid in child_pids:
+                if not _pid_is_dead(pid):
+                    try:
+                        if os.name == "nt":
+                            import ctypes
+                            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                            h = k32.OpenProcess(0x00000001, False, pid)
+                            if h:
+                                k32.TerminateProcess(h, 1)
+                                k32.CloseHandle(h)
+                        else:
+                            os.kill(pid, 9)
+                    except OSError:
+                        pass
 
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
     def test_same_state_and_runtime_dir_refused(self) -> None:
@@ -483,6 +628,138 @@ class TestCrossOSDaemonRuntimeLive(unittest.TestCase):
             door.close()
             self.assertEqual(unlinked, [(rt_mod.DEVICE_TOKEN_FILE, 88)])
             self.assertEqual(closed_fds, [77, 88])
+
+    def test_posix_process_group_verification_and_killpg_escalation(self) -> None:
+        from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
+        from recursion_core.daemon import _crossos_killtree as kt_mod
+
+        with (
+            mock.patch.object(kt_mod.os, "getpgid", side_effect=lambda p: 900 if p == 900 else 100, create=True),
+            mock.patch.object(kt_mod.os, "getpgrp", return_value=100, create=True),
+            mock.patch.object(kt_mod.os, "killpg", return_value=None, create=True),
+        ):
+            self.assertEqual(kt_mod.verify_posix_process_group(mock.Mock(pid=900, returncode=None)), 900)
+            for bad in (mock.Mock(pid=900, returncode=0), mock.Mock(pid=901, returncode=None), mock.Mock(pid=100, returncode=None)):
+                with self.assertRaises(RuntimeError):
+                    kt_mod.verify_posix_process_group(bad)
+
+        events: list[tuple] = []
+        state = {"leader_zombie": True, "descendant_alive": True}
+        sigkill, sigterm = getattr(kt_mod.signal, "SIGKILL", 9), kt_mod.signal.SIGTERM
+
+        def fake_killpg(pgid: int, sig: int) -> None:
+            events.append(("killpg", pgid, sig))
+            if sig == 0:
+                if not state["descendant_alive"]:
+                    raise ProcessLookupError()
+                return
+            if sig == sigkill:
+                state["descendant_alive"] = False
+
+        class _FakeProc:
+            def __init__(self, *, pid: int = 900, rc: int | None = None) -> None:
+                self.pid, self.returncode = pid, rc
+
+            def poll(self) -> int:
+                events.append(("poll_reap", self.pid))
+                self.returncode = 0
+                return 0
+
+        # 1. With waitid(WNOWAIT): SIGKILL fires on pinned zombie BEFORE reap, then killpg(0) -> EMPTY.
+        kt = kt_mod.CrossOSKillTree()
+        kt.register(kt_mod.TrackedRun(run_id="r1", cgroup="cg1", process=_FakeProc(pid=900), pgid=900))
+        with (
+            mock.patch.object(kt_mod.os, "killpg", side_effect=fake_killpg, create=True),
+            mock.patch.object(kt_mod, "_posix_leader_exited_nowait", side_effect=lambda _p: state["leader_zombie"]),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            kt.request_stop("cg1")
+            self.assertEqual(kt.confirm("cg1", 0.5), EMPTY)
+        self.assertEqual(events, [
+            ("killpg", 900, sigterm), ("killpg", 900, sigkill), ("poll_reap", 900), ("killpg", 900, 0),
+        ])
+
+        # 2. macOS Python 3.12 (no os.waitid): confirm escalates SIGKILL BEFORE reaping, then EMPTY!
+        events.clear()
+        state["descendant_alive"] = True
+        kt_m12 = kt_mod.CrossOSKillTree()
+        kt_m12.register(kt_mod.TrackedRun(run_id="rm12", cgroup="cgm12", process=_FakeProc(pid=904), pgid=904))
+        with (
+            mock.patch.object(kt_mod.os, "killpg", side_effect=fake_killpg, create=True),
+            mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=kt_mod._WAITID_UNAVAILABLE),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            kt_m12.request_stop("cgm12")
+            self.assertEqual(kt_m12.confirm("cgm12", 0.2), EMPTY)
+        self.assertEqual(events, [
+            ("killpg", 904, sigterm), ("killpg", 904, sigkill), ("poll_reap", 904), ("killpg", 904, 0),
+        ])
+
+        # 3. prune_exited: WNOWAIT POSIX + Win32 Job finalized; macOS 3.12 without waitid stays pinned for stop!
+        released: list[int] = []
+        kt_p = kt_mod.CrossOSKillTree()
+        p_m12 = _FakeProc(pid=906)
+        kt_p.register(kt_mod.TrackedRun(run_id="p1", cgroup="cp1", process=_FakeProc(pid=905), pgid=905, on_exit=lambda: released.append(905)))
+        kt_p.register(kt_mod.TrackedRun(run_id="p2", cgroup="cp2", process=p_m12, pgid=906, on_exit=lambda: released.append(906)))
+        kt_p.register(kt_mod.TrackedRun(run_id="w1", cgroup="cw1", process=_FakeProc(pid=907), job_handle=777, on_exit=lambda: released.append(907)))
+        state["descendant_alive"] = True
+        with (
+            mock.patch.object(kt_mod.os, "killpg", side_effect=fake_killpg, create=True),
+            mock.patch.object(kt_mod, "_posix_leader_exited_nowait", side_effect=lambda p: True if p.pid == 905 else kt_mod._WAITID_UNAVAILABLE),
+            mock.patch.object(kt_mod, "_win32_job_active_processes", return_value=0),
+            mock.patch.object(kt_mod, "close_win32_job") as close_mock,
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            self.assertEqual(kt_p.prune_exited(), 2)  # p1 + w1 pruned; p2 stays pinned!
+            self.assertIsNone(p_m12.returncode)
+            state["descendant_alive"] = True
+            kt_p.request_stop("cp2")
+            self.assertEqual(kt_p.confirm("cp2", 0.2), EMPTY)
+        self.assertEqual(released, [905, 907, 906])
+        close_mock.assert_called_once_with(777)
+
+        # 4. EPERM on SIGKILL leaves escalated=False, leader unreaped, and confirm POPULATED.
+        kt_ep = kt_mod.CrossOSKillTree()
+        p_ep = _FakeProc(pid=909)
+        ep_entry = kt_mod.TrackedRun(run_id="ep", cgroup="cgep", process=p_ep, pgid=909)
+        kt_ep.register(ep_entry)
+        with (
+            mock.patch.object(kt_mod.os, "killpg", side_effect=PermissionError("eperm"), create=True),
+            mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=True),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+        ):
+            self.assertEqual(kt_ep.confirm("cgep", 0.05), POPULATED)
+        self.assertFalse(ep_entry.escalated)
+        self.assertFalse(ep_entry.leader_reaped)
+        self.assertIsNone(p_ep.returncode)
+
+        # 5. timeout_s=0 keeps leader unreaped; external reap refuses with 0 signals; post-reap read-only recovery.
+        kt_live = kt_mod.CrossOSKillTree()
+        p_live = _FakeProc(pid=901)
+        kt_live.register(kt_mod.TrackedRun(run_id="r1b", cgroup="cg1b", process=p_live, pgid=901))
+        with mock.patch.object(kt_mod, "_posix_leader_exited_nowait", return_value=False):
+            self.assertEqual(kt_live.confirm("cg1b", 0.0), POPULATED)
+        self.assertIsNone(p_live.returncode)
+
+        ext_signals: list[tuple[int, int]] = []
+        kt2 = kt_mod.CrossOSKillTree()
+        kt2.register(kt_mod.TrackedRun(run_id="r2", cgroup="cg2", process=_FakeProc(pid=902, rc=0), pgid=902))
+        with mock.patch.object(kt_mod.os, "killpg", side_effect=lambda p, s: ext_signals.append((p, s)), create=True):
+            with self.assertRaises(LookupError):
+                kt2.request_stop("cg2")
+            self.assertEqual(kt2.confirm("cg2", 0.2), UNKNOWN)
+        self.assertEqual(ext_signals, [])
+
+        ro_signals: list[tuple[int, int]] = []
+        kt_ro = kt_mod.CrossOSKillTree()
+        kt_ro.register(kt_mod.TrackedRun(run_id="ro", cgroup="cgro", process=_FakeProc(pid=908, rc=0), pgid=908, leader_reaped=True))
+        def ro_killpg(pgid: int, sig: int) -> None:
+            ro_signals.append((pgid, sig))
+            raise ProcessLookupError()
+        with mock.patch.object(kt_mod.os, "killpg", side_effect=ro_killpg, create=True):
+            kt_ro.request_stop("cgro")
+            self.assertEqual(kt_ro.confirm("cgro", 0.2), EMPTY)
+        self.assertTrue(all(sig == 0 for _p, sig in ro_signals))
 
     def test_simulated_windows_doctor_and_runtime_fail_closed(self) -> None:
         with (

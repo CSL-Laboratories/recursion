@@ -13,16 +13,6 @@ import time
 import unittest
 from unittest import mock
 
-from recursion_core.control_transport import (
-    CheckedLocalControlAPI,
-    LocalControlClient,
-    LocalControlServer,
-    check_local_endpoint,
-    local_endpoint_path,
-    select_transport_kind,
-)
-from recursion_core.control_transport import _local_endpoint as ep_mod
-from recursion_core.control_transport import local as local_mod
 from recursion_core.control_transport.errors import (
     FrameError,
     InsecureSocketPath,
@@ -33,6 +23,16 @@ from recursion_core.control_transport.errors import (
     TransportBusy,
 )
 from recursion_core.control_transport.framing import HEADER, encode_frame, read_frame, write_frame
+from recursion_core.daemon import _local_endpoint as ep_mod
+from recursion_core.daemon import _local_transport as local_mod
+from recursion_core.daemon._local_transport import (
+    CheckedLocalControlAPI,
+    LocalControlClient,
+    LocalControlServer,
+    check_local_endpoint,
+    local_endpoint_path,
+    select_transport_kind,
+)
 
 _NATIVE_WIN32 = ep_mod.is_native_win32()
 _POSIX_HOST = os.name != "nt" and hasattr(os, "geteuid") and ep_mod.fcntl is not None
@@ -120,6 +120,72 @@ class TestSelectionAndValidation(unittest.TestCase):
         for raw in bad_cases:
             with self.assertRaises(InsecureSocketPath):
                 ep_mod.parse_endpoint_payload(raw)
+
+    def test_posix_unix_socket_ending_in_dot_json_detected_by_lstat_first(self) -> None:
+        # Codex P2 regression: filesystem type (S_ISSOCK) MUST win over .json filename suffix.
+        import stat as stat_mod
+
+        sock_path = "C:\\tmp\\rt\\custom.json" if os.name == "nt" else "/tmp/rt/custom.json"
+        fake_st = mock.Mock(st_mode=stat_mod.S_IFSOCK | 0o600)
+        with (
+            mock.patch.object(ep_mod, "is_native_win32", return_value=False),
+            mock.patch.object(ep_mod.os, "geteuid", return_value=1000, create=True),
+            mock.patch.object(ep_mod.os, "lstat", return_value=fake_st),
+            mock.patch.object(ep_mod, "_check_unix_endpoint", return_value={"transport": "unix", "path": sock_path}) as chk_unix,
+            mock.patch.object(ep_mod, "posix_read_verified_endpoint", side_effect=AssertionError("must not read socket as JSON")),
+        ):
+            info = check_local_endpoint(sock_path)
+        self.assertEqual(info, {"transport": "unix", "path": sock_path})
+        chk_unix.assert_called_once_with(sock_path)
+
+    def test_win32_elevated_admin_token_owner_accepted_and_foreign_refused(self) -> None:
+        # Elevated Windows CI runners assign TokenOwner (S-1-5-32-544) to os.mkdir/sqlite files.
+        from recursion_core.win32.fake import RecordingFake
+        from recursion_core.win32.paths import Win32Refused, user_only_dacl
+
+        user_sid = "S-1-5-21-100-200-300-1001"
+        admin_owner = "S-1-5-32-544"
+        foreign_sid = "S-1-5-21-100-200-300-9999"
+
+        class _ElevatedFake(RecordingFake):
+            def current_owner_sid(self) -> str:
+                return admin_owner
+
+        fake = _ElevatedFake(user_sid, "C:\\Local")
+        fake.plant("C:\\Local\\rt", owner=admin_owner, dacl=f"D:AI(A;;FA;;;{admin_owner})(A;;FA;;;{user_sid})", is_dir=True)
+        real, handle, sid, sddl, _native = ep_mod.win32_open_verified_dir(
+            "C:\\Local\\rt", create=False, repair=True, api=fake,
+        )
+        try:
+            self.assertEqual(sid, user_sid)
+            self.assertIn(f"D:P(A;;FA;;;{user_sid})", sddl)
+            seen = real.describe(handle)
+            self.assertEqual(seen.owner, admin_owner)
+            self.assertTrue(user_only_dacl(seen.dacl, user_sid))
+        finally:
+            real.release_handle(handle)
+
+        # Client check (repair=False) accepts the repaired TokenOwner dir with user-only DACL.
+        real2, handle2, _sid2, _sddl2, _n2 = ep_mod.win32_open_verified_dir(
+            "C:\\Local\\rt", create=False, repair=False, api=fake,
+        )
+        real2.release_handle(handle2)
+
+        # Foreign owner SID is STILL strictly refused without rewriting DACL.
+        fake.plant("C:\\Local\\foreign", owner=foreign_sid, dacl=f"D:AI(A;;FA;;;{foreign_sid})", is_dir=True)
+        with self.assertRaises(InsecureSocketPath) as ctx:
+            ep_mod.win32_open_verified_dir("C:\\Local\\foreign", create=False, repair=True, api=fake)
+        self.assertIn("owner_mismatch", str(ctx.exception))
+        # Also test direct helper raises Win32Refused on foreign owner.
+        allowed = ep_mod.win32_allowed_owners(fake, user_sid, is_native=False)
+        self.assertEqual(allowed, frozenset({user_sid.upper(), admin_owner}))
+        with self.assertRaises(Win32Refused) as ctx2:
+            ep_mod.win32_check_or_repair_owned(
+                fake, object(), user_sid, allowed, sddl,
+                seen=mock.Mock(is_reparse=False, owner=foreign_sid, dacl=f"D:P(A;;FA;;;{user_sid})"),
+                repair=True,
+            )
+        self.assertEqual(ctx2.exception.reason, "owner_mismatch")
 
 
 class TestLoopbackAuthTransport(unittest.TestCase):
@@ -389,7 +455,7 @@ class TestLoopbackAuthTransport(unittest.TestCase):
             too_big = api.call("huge", {})
             self.assertEqual(too_big["code"], "control_api_unavailable")
             self.assertEqual(too_big["delivered"], True)
-            self.assertEqual(too_big["detail"], "daemon:response_too_large")
+            self.assertEqual(too_big["detail"], "daemon:reply_too_large")
 
             bad_rep = api.call("bad_reply", {})
             self.assertEqual(bad_rep["code"], "control_api_unavailable")
@@ -610,6 +676,14 @@ class TestPosixLocalTransportSecurity(unittest.TestCase):
             self.assertEqual(srv.transport_kind, "unix")
             with LocalControlClient(srv.endpoint_path) as cli:
                 self.assertEqual(cli.request({"id": 1, "v": "u"})["echo"], "u")
+
+        # Codex P2: AF_UNIX socket with a .json filename must work cleanly on POSIX.
+        rt_json_sock = os.path.join(self._tmp.name, "unix_json_rt")
+        with LocalControlServer(rt_json_sock, _echo_handler, transport="unix", name="custom.json") as srv:
+            self.assertEqual(srv.transport_kind, "unix")
+            self.assertTrue(srv.endpoint_path.endswith("custom.json"))
+            with LocalControlClient(srv.endpoint_path) as cli:
+                self.assertEqual(cli.request({"id": 2, "v": "sock-json"})["echo"], "sock-json")
 
         rt_lb = os.path.join(self._tmp.name, "lb_rt")
         with LocalControlServer(rt_lb, _echo_handler, transport="loopback_auth") as srv:

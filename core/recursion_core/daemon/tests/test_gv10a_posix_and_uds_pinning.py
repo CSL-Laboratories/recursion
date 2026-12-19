@@ -163,6 +163,96 @@ class TestPosixUnixStaleRetryAndCloseFinality(unittest.TestCase):
                     r3 = api.call("ping", {"n": 3})
                     self.assertEqual((r3["code"], r3["conn_id"], srv.accepted), ("ok", 2, 2))
 
+    def test_control_client_write_preserves_overall_deadline_against_slow_draining_reader(self) -> None:
+        # 1. Deterministic synthetic-clock proof: remaining timeout shrinks before every send().
+        now = [50.0]
+        timeouts_seen: list[float] = []
+
+        class _SlowCtrlSock:
+            def settimeout(self, t: float) -> None:
+                timeouts_seen.append(round(t, 4))
+
+            def send(self, buf: memoryview) -> int:
+                now[0] += 0.02
+                return min(1, len(buf))
+
+        client = object.__new__(LocalControlClient)
+        with mock.patch.object(local_mod.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaises(TimeoutError):
+                client._send_encoded(_SlowCtrlSock(), b"abcdef", track_first=True, deadline=50.05)  # type: ignore[arg-type]
+        self.assertEqual(timeouts_seen, [0.05, 0.03, 0.01])
+
+        # Zero-bytes-sent disconnect still raises _StaleBeforeSendError while deadline is active.
+        class _DeadCtrlSock:
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def send(self, _buf: memoryview) -> int:
+                raise BrokenPipeError("peer gone before first byte")
+
+        with self.assertRaises(local_mod._StaleBeforeSendError):
+            client._send_encoded(_DeadCtrlSock(), b"hello", track_first=True, deadline=time.monotonic() + 1.0)  # type: ignore[arg-type]
+
+        # 2. Live socketpair reproduction on both loopback (_sock) and POSIX (_unix) paths:
+        #    768 KiB frame, 50 ms timeout_s, slow reader drains 16 KiB every 15 ms (< 50 ms).
+        req_msg = {"op": "control", "method": "echo", "params": {"blob": "x" * (768 * 1024)}}
+        encoded = encode_frame(req_msg)
+        for mode in ("loopback", "unix"):
+            with self.subTest(mode=mode):
+                writer, reader = socket.socketpair()
+                self.addCleanup(writer.close)
+                self.addCleanup(reader.close)
+                for sock, opt in ((writer, socket.SO_SNDBUF), (reader, socket.SO_RCVBUF)):
+                    try:
+                        sock.setsockopt(socket.SOL_SOCKET, opt, 4096)
+                    except OSError:
+                        pass
+                stop_reader = threading.Event()
+                self.addCleanup(stop_reader.set)
+
+                def slow_drain(r: socket.socket = reader, ev: threading.Event = stop_reader) -> None:
+                    r.settimeout(0.05)
+                    while not ev.is_set():
+                        try:
+                            chunk = r.recv(16384)
+                            if not chunk:
+                                break
+                        except (TimeoutError, socket.timeout):
+                            continue
+                        except OSError:
+                            break
+                        ev.wait(0.015)
+
+                drainer = threading.Thread(target=slow_drain, daemon=True)
+                drainer.start()
+                if mode == "unix":
+                    ctrl = self._wrap_unix_client(writer)
+                    ctrl._timeout_s = 0.05
+                else:
+                    ctrl = object.__new__(LocalControlClient)
+                    ctrl._timeout_s = 0.05
+                    ctrl._max_frame_bytes = local_mod.MAX_FRAME_BYTES
+                    ctrl._lock = threading.Lock()
+                    ctrl.path = "/tmp/fake.json"
+                    ctrl.transport_kind = local_mod.TRANSPORT_LOOPBACK_AUTH
+                    ctrl._unix = None
+                    ctrl._sock = writer
+                try:
+                    t0 = time.perf_counter()
+                    with self.assertRaises(TimeoutError):
+                        ctrl._request_encoded(req_msg, encoded, track_first=True)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    self.assertLess(elapsed_ms, 200.0, f"{mode} control write exceeded deadline: {elapsed_ms:.1f}ms")
+                    if mode == "unix":
+                        self.assertIsNone(ctrl._unix._sock)
+                    else:
+                        self.assertIsNone(ctrl._sock)
+                finally:
+                    stop_reader.set()
+                    writer.close()
+                    reader.close()
+                    drainer.join(2.0)
+
 
 class TestUdsInodePinningAndRequestHeaderSafety(unittest.TestCase):
     def test_uds_inode_swap_during_stream_or_connect_refuses_pool_checkin(self) -> None:

@@ -610,16 +610,20 @@ class LocalControlClient:
 
     def is_idle_healthy(self) -> bool:
         """True iff this idle keep-alive client's socket has no pending EOF, error, or unread bytes."""
-        if self._unix is not None:
-            with self._unix._lock:
-                return _is_socket_idle_healthy(self._unix._sock)
-        with self._lock:
-            return _is_socket_idle_healthy(self._sock)
+        unix = self._unix
+        with (unix._lock if unix is not None else self._lock):
+            return _is_socket_idle_healthy(unix._sock if unix is not None else self._sock)
 
-    def _send_encoded(self, sock: socket.socket, frame: bytes, *, track_first: bool) -> None:
+    def _send_encoded(
+        self, sock: socket.socket, frame: bytes, *, track_first: bool, deadline: float | None = None,
+    ) -> None:
         view, sent = memoryview(frame), 0
         while sent < len(view):
-            try: written = sock.send(view[sent:])
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0: raise TimeoutError("control write timeout")
+                sock.settimeout(max(0.001, rem))
+            try: written = sock.send(view[sent:sent + 65536])
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 if sent == 0 and track_first: raise _StaleBeforeSendError("peer closed idle socket before send") from None
                 raise
@@ -637,9 +641,9 @@ class LocalControlClient:
                 deadline = time.monotonic() + self._timeout_s
                 sock.settimeout(self._timeout_s)
                 try:
-                    self._send_encoded(sock, encoded, track_first=track_first)
-                except OSError:
-                    if unix is not None:
+                    self._send_encoded(sock, encoded, track_first=track_first, deadline=deadline)
+                except OSError as exc:
+                    if unix is not None and not isinstance(exc, TimeoutError):
                         refusal = _pending_refusal(sock)
                         if refusal is not None: raise refusal from None
                     raise

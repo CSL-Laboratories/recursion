@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from recursion_core.workspace import _persistence as persist
+from recursion_core.workspace._flight_workspace_capture import (
+    deserialize_provenance_envelope,
+    serialize_provenance_envelope,
+)
 from recursion_core.workspace._flight_schema import (
     BUNDLES_SUBDIR,
     DEFAULT_FLIGHT_BUDGET_BYTES,
@@ -87,6 +91,9 @@ def _serialize_bundle_envelope(
         "rubric": rubric_dict,
         "bundle": zdr,
     }
+    prov_doc = serialize_provenance_envelope(bundle.evidence_provenance, bundle.boundary.content_blobs)
+    if prov_doc is not None:
+        body["evidence_provenance"] = prov_doc
     envelope = {**body, "envelope_hmac": _compute_envelope_hmac(hmac_key, body)}
     return (canonical_json(envelope) + "\n").encode("ascii")
 
@@ -235,6 +242,8 @@ def _deserialize_bundle_envelope(
         persisted_raw = zdr.get("persisted_turn_seqs", ())
         if not isinstance(persisted_raw, list):
             raise ValueError("persisted_turn_seqs_invalid")
+        raw_prov = doc.get("evidence_provenance")
+        prov_obj = deserialize_provenance_envelope(raw_prov, content_blobs) if raw_prov is not None else None
         bundle = FlightBundle(
             schema=BUNDLE_SCHEMA,
             run_id=run_id,
@@ -250,7 +259,7 @@ def _deserialize_bundle_envelope(
             post_head=None,
             persisted_turn_seqs=tuple(int(x) for x in persisted_raw),
             partial_workspace=True,
-            evidence_provenance=None,
+            evidence_provenance=prov_obj,
         )
         rubric_raw = doc.get("rubric")
         if rubric_raw is not None:

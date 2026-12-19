@@ -376,9 +376,10 @@ class RecordedSession:
             write_post = {p: self._store_blob_locked(post_view.lookup(p)) for p in sorted(self._write_set)}
             dl_tuple = tuple((d, ents) for d, ents in sorted(self._dir_listings.items()))
             pre_map, post_map = {**self._read_pre, **self._write_pre}, {**self._read_pre, **write_post}
-            b_pre = persist.compute_touched_tree_digest(pre_map, self._content_blobs, dl_tuple, provenance=self._evidence_provenance)
+            prov_for_hash = self._evidence_provenance if self._partial_workspace else None
+            b_pre = persist.compute_touched_tree_digest(pre_map, self._content_blobs, dl_tuple, provenance=prov_for_hash)
             b_post = (b_pre if post_map == pre_map else
-                      persist.compute_touched_tree_digest(post_map, self._content_blobs, dl_tuple, provenance=self._evidence_provenance))
+                      persist.compute_touched_tree_digest(post_map, self._content_blobs, dl_tuple, provenance=prov_for_hash))
             boundary = BoundarySnapshot(
                 self.pre_state_hash, post_view.tree_digest(), b_pre, b_post, self.pre_generation, post_head.generation,
                 self._total_workspace_files, tuple(sorted(self._read_set)), tuple(sorted(self._write_set)),

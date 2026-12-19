@@ -19,6 +19,9 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from recursion_core.control.mcp._ext_host_config import (
+    COMPUTER_USE_CONNECTION, ComputerUseConfig, validate_connection_id,
+)
 from recursion_core.control.mcp._ext_recovery import ext_errors
 from recursion_core.control_transport.framing import MAX_FRAME_BYTES
 from recursion_core.hostos.computer_use import (
@@ -39,7 +42,6 @@ __all__ = [
 
 COMPUTER_USE_PLUGIN_ID = "recursion.computer_use"
 COMPUTER_USE_EFFECT_KIND = "computer_use.input"
-COMPUTER_USE_CONNECTION = "host:computer_use"
 COMPUTER_USE_DEFAULT_SCOPE: dict[str, str] = {
     "account": "local", "venue": "desktop", "contract_family": "computer_use",
     "adapter": "hostos", "environment": "local",
@@ -73,34 +75,24 @@ def build_computer_use_effect(
     }
 
 
-def _scope_deny(reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
-    out: dict[str, Any] = {"code": "scope_refused", "reason": reason, "errors": ext_errors(kind, reason)}
+def _err(code: str, reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
+    out: dict[str, Any] = {"code": code, "reason": reason, "errors": ext_errors(kind, reason)}
     return {**out, "detail": detail} if detail else out
+
+
+def _scope_deny(reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
+    return _err("scope_refused", reason, detail, kind=kind)
 
 
 def _invalid_answer(reason: str, detail: str = "", *, kind: str = "computer_use_invalid") -> dict[str, Any]:
-    out: dict[str, Any] = {"code": "request_invalid", "reason": reason, "errors": ext_errors(kind, reason)}
-    return {**out, "detail": detail} if detail else out
-
-
-def _unavailable_answer(reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
-    out: dict[str, Any] = {"code": "unavailable", "reason": reason, "errors": ext_errors(kind, reason)}
-    return {**out, "detail": detail} if detail else out
-
-
-def _engine_answer(reason: str, detail: str = "", *, kind: str = "computer_use_refused") -> dict[str, Any]:
-    out: dict[str, Any] = {"code": "engine_error", "reason": reason, "errors": ext_errors(kind, reason)}
-    return {**out, "detail": detail} if detail else out
+    return _err("request_invalid", reason, detail, kind=kind)
 
 
 def _map_driver_error(exc: ComputerUseError) -> dict[str, Any]:
     if exc.code == "request_invalid":
         return _invalid_answer(exc.reason, exc.detail)
-    if exc.code == "unavailable":
-        return _unavailable_answer(exc.reason, exc.detail)
-    if exc.code == "engine_error":
-        return _engine_answer(exc.reason, exc.detail)
-    return _scope_deny(exc.reason, exc.detail)
+    code = exc.code if exc.code in ("unavailable", "engine_error") else "scope_refused"
+    return _err(code, exc.reason, exc.detail)
 
 
 class ComputerUseBridge:
@@ -115,7 +107,10 @@ class ComputerUseBridge:
         self._lock, self._budget_gate_lock, self._action_lock = threading.RLock(), threading.Lock(), threading.Lock()
         self._clock = clock
         self._health = CoreHealth() if health is None else health
-        self._gate, self._breaker, self._connection = gate, breaker, connection
+        self._health_bound = health is not None
+        self._gate, self._breaker = gate, breaker
+        self._connection = validate_connection_id(connection)
+        self._explicit_backend = backend is not None
         self._configured = backend is not None or gate is not None or bool(allow_observe)
         self._driver = ComputerUseDriver(
             HostDesktopBackend() if backend is None else backend,
@@ -125,27 +120,31 @@ class ComputerUseBridge:
 
     @property
     def is_configured(self) -> bool:
-        with self._lock:
-            return self._configured
+        with self._lock: return self._configured
 
     @property
     def health(self) -> CoreHealth:
-        with self._lock:
-            return self._health
+        with self._lock: return self._health
 
     def configure(
         self, *, backend: ComputerUseBackend | None = None, allow_observe: bool | None = None,
         health: CoreHealth | None = None, gate: ApprovalGate | None = None,
-        breaker: ConnectionBreaker | None = None, max_steps: int | None = None,
-        max_actions_per_minute: int | None = None,
+        breaker: ConnectionBreaker | None = None, connection: str | None = None,
+        max_steps: int | None = None, max_actions_per_minute: int | None = None,
     ) -> None:
-        with self._lock:
+        if connection is not None:
+            validate_connection_id(connection)
+        with self._action_lock, self._lock:
             if health is not None:
-                self._health = health
+                self._health, self._health_bound = health, True
             if gate is not None:
                 self._gate = gate
             if breaker is not None:
                 self._breaker = breaker
+            if connection is not None:
+                self._connection = connection
+            if backend is not None:
+                self._explicit_backend = True
             cur_backend = self._driver.backend if backend is None else backend
             cur_obs = self._driver.allow_observe if allow_observe is None else bool(allow_observe)
             cur_budget = self._driver.budget
@@ -159,13 +158,30 @@ class ComputerUseBridge:
             self._driver = ComputerUseDriver(cur_backend, allow_observe=cur_obs, budget=cur_budget)
             self._configured = True
 
+    def apply_production_config(self, cfg: ComputerUseConfig) -> bool:
+        if not isinstance(cfg, ComputerUseConfig):
+            raise TypeError("cfg must be a ComputerUseConfig")
+        with self._action_lock, self._lock:
+            if not cfg.enabled:
+                self._driver = ComputerUseDriver(self._driver.backend, allow_observe=False, budget=self._driver.budget)
+                self._configured = False
+                return False
+            backend = self._driver.backend if self._explicit_backend else HostDesktopBackend(
+                width=cfg.width, height=cfg.height, timeout_s=cfg.timeout_s,
+            )
+            budget = ActionBudget(max_steps=cfg.max_steps, max_actions_per_minute=cfg.max_actions_per_minute, clock=self._clock)
+            self._connection = cfg.connection
+            self._driver = ComputerUseDriver(backend, allow_observe=cfg.allow_observe, budget=budget)
+            self._configured = True
+            return True
+
     def bind_plugin_host(self, plugin_host: Any) -> None:
         if plugin_host is None:
             return
         with self._lock:
             host_health = getattr(plugin_host, "health", None)
             if isinstance(host_health, CoreHealth):
-                self._health = host_health
+                self._health, self._health_bound = host_health, True
             host_gate = getattr(plugin_host, "gate", None)
             if self._gate is None and isinstance(host_gate, ApprovalGate):
                 self._gate = host_gate
@@ -174,14 +190,33 @@ class ComputerUseBridge:
             if self._breaker is None and isinstance(host_breaker, ConnectionBreaker):
                 self._breaker = host_breaker
 
+    def bind_control(self, control: Any) -> None:
+        if control is None:
+            return
+        self.bind_plugin_host(getattr(control, "plugins", None))
+        with self._lock:
+            if self._breaker is None:
+                for raw_b in (getattr(control, "breaker", None), getattr(control, "_breaker", None)):
+                    cand = raw_b if isinstance(raw_b, ConnectionBreaker) else getattr(raw_b, "_stored", None)
+                    if isinstance(cand, ConnectionBreaker):
+                        self._breaker = cand
+                        break
+            ctrl_health = getattr(control, "health", None)
+            if not self._health_bound and isinstance(ctrl_health, CoreHealth):
+                self._health, self._health_bound = ctrl_health, True
+            ctrl_gate = getattr(control, "gate", None)
+            if self._gate is None and isinstance(ctrl_gate, ApprovalGate):
+                self._gate = ctrl_gate
+
     def status(self) -> dict[str, Any]:
         with self._lock:
-            driver, healthy = self._driver, (self._health.poisoned is None)
-            gate_ready, breaker_ready = (self._gate is not None), (self._breaker is not None)
+            driver, healthy, configured = self._driver, (self._health.poisoned is None), self._configured
+            gate_ready, breaker_ready, conn = (self._gate is not None), (self._breaker is not None), self._connection
         return {
-            "backend": driver.backend.capabilities(), "allow_observe": driver.allow_observe,
-            "approval_gate_configured": gate_ready, "breaker_configured": breaker_ready,
-            "healthy": healthy, "budget": driver.budget.snapshot(), "host_persistence": describe_host(),
+            "enabled": configured, "connection": conn, "backend": driver.backend.capabilities(),
+            "allow_observe": driver.allow_observe, "approval_gate_configured": gate_ready,
+            "breaker_configured": breaker_ready, "healthy": healthy,
+            "budget": driver.budget.snapshot(), "host_persistence": describe_host(),
         }
 
     def _check_breaker(self, params: Mapping[str, Any], effect: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -211,9 +246,11 @@ class ComputerUseBridge:
         params: Mapping[str, Any], effect: Mapping[str, Any] | None,
     ) -> tuple[ApprovalGate | None, str | None, dict[str, Any] | None]:
         with self._lock:
-            gate = self._gate
+            gate, configured = self._gate, self._configured
         if gate is None:
             return None, None, _scope_deny("approval_gate_unconfigured", "ApprovalGate required for mutating computer-use actions")
+        if not configured:
+            return None, None, _scope_deny("computer_use_disabled", "computer-use is disabled; enable via config or env")
         approval_id = params.get("approval_id")
         if type(approval_id) is not str or not approval_id or effect is None:
             return None, None, _scope_deny("approval_required", "approval_id and effect are required")
@@ -286,11 +323,14 @@ class ComputerUseBridge:
             return _invalid_answer("invalid_argument", "effect must be an object")
 
         with self._lock:
-            driver = self._driver
+            driver, configured, gate_present = self._driver, self._configured, (self._gate is not None)
         try:
             normalized = driver.normalize(action, raw_args)
         except ComputerUseError as exc:
             return _map_driver_error(exc)
+
+        if action in MUTATING_ACTIONS and gate_present and not configured:
+            return _scope_deny("computer_use_disabled", "computer-use is disabled; enable via config or env")
 
         breaker_denied = self._check_breaker(params, effect)
         if breaker_denied is not None:
@@ -302,6 +342,9 @@ class ComputerUseBridge:
                     budget_state = driver.reserve_observe_budget(action)
                 except ComputerUseError as exc:
                     return _map_driver_error(exc)
+            with self._lock:
+                if self._driver is not driver or not self._driver.allow_observe:
+                    return _scope_deny("observe_disabled", "observation disabled during call")
             try:
                 result = driver.run_observe_unlocked(action, normalized)
             except ComputerUseError as exc:
@@ -321,6 +364,14 @@ class ComputerUseBridge:
                 health_denied = self._check_health()
                 if health_denied is not None:
                     return health_denied
+                with self._lock:
+                    cur_driver = self._driver
+                if cur_driver is not driver:
+                    driver = cur_driver
+                    normalized = driver.normalize(action, raw_args)
+                gate, approval_id, env_denied = self._validate_approval_envelope(action, normalized, params, effect)
+                if env_denied is not None or gate is None or approval_id is None:
+                    return env_denied if env_denied is not None else _scope_deny("approval_required", "approval required")
                 breaker_denied = self._check_breaker(params, effect)
                 if breaker_denied is not None:
                     return breaker_denied
@@ -352,7 +403,7 @@ class ComputerUseBridge:
         try:
             return self._call_inner(params)
         except Exception as exc:  # noqa: BLE001 - daemon stays alive on driver failures
-            return _engine_answer("computer_use_error", f"{type(exc).__name__}: {exc}")
+            return _err("engine_error", "computer_use_error", f"{type(exc).__name__}: {exc}")
         except BaseException as exc:  # noqa: BLE001 - contain SystemExit/KeyboardInterrupt safely
             if isinstance(exc, SystemExit):
                 with self._lock:
@@ -369,16 +420,10 @@ def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any
             return _invalid_answer("invalid_argument", "params must be an object", kind="host_persistence_refused")
         action = payload.get("action", "describe")
         if type(action) is not str or action not in ("describe", "plan_service"):
-            return _invalid_answer(
-                "unknown_action", "action must be 'describe' or 'plan_service'",
-                kind="host_persistence_refused",
-            )
+            return _invalid_answer("unknown_action", "action must be 'describe' or 'plan_service'", kind="host_persistence_refused")
         platform = payload.get("platform")
         if platform is not None and (type(platform) is not str or platform not in _ALLOWED_PLATFORMS):
-            return _invalid_answer(
-                "platform_invalid", "platform must be 'linux', 'darwin', or 'win32'",
-                kind="host_persistence_refused",
-            )
+            return _invalid_answer("platform_invalid", "platform must be 'linux', 'darwin', or 'win32'", kind="host_persistence_refused")
         backend = persistence_for(platform)
         if action == "describe":
             return {"code": "ok", "action": "describe", "host": backend.describe_host()}
@@ -389,10 +434,7 @@ def dispatch_host_persistence(params: Mapping[str, Any] | None) -> dict[str, Any
                   if k in payload and payload[k] is not None}
         return {"code": "ok", "action": "plan_service", "plan": backend.plan_service(svc_action, **kwargs).to_dict()}
     except PersistenceRefused as exc:
-        if exc.code == "request_invalid":
-            return _invalid_answer(exc.reason, exc.detail, kind="host_persistence_refused")
-        if exc.code == "unavailable":
-            return _unavailable_answer(exc.reason, exc.detail, kind="host_persistence_refused")
-        return _scope_deny(exc.reason, exc.detail, kind="host_persistence_refused")
+        code = exc.code if exc.code in ("request_invalid", "unavailable") else "scope_refused"
+        return _err(code, exc.reason, exc.detail, kind="host_persistence_refused")
     except BaseException as exc:  # noqa: BLE001 - daemon stays alive
-        return _engine_answer("host_persistence_error", f"{type(exc).__name__}: {exc}", kind="host_persistence_refused")
+        return _err("engine_error", "host_persistence_error", f"{type(exc).__name__}: {exc}", kind="host_persistence_refused")

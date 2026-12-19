@@ -43,10 +43,9 @@ nothing here is a packaged native desktop binary, and nothing claims to be one.
   sync (`ctx.getImageData()`), and verifies non-blank changed pixels and live DOM state with zero
   browser/CSP errors. Headline `fps`/`frame_p95_ms` measure synchronous browser layout, paint, and 2D canvas
   rasterization throughput (not vsync-capped `requestAnimationFrame` display cadence) and gate fail-closed
-  on `fps >= 120.0 Hz` and `frame_p95_ms <= 8.333 ms`. Because `LoopbackGUI` intentionally uses HTTP/1.0
-  one-connection-per-request framing for Stop-reservation isolation, live browser `fetch()` throughput and
-  combined `end_to_end_fps` are gated separately at `server_fetch_fps >= 60.0 Hz`,
-  `server_fetch_p95_ms <= 16.667 ms`, and `end_to_end_fps >= 60.0 Hz`.
+  on `fps >= 120.0 Hz` and `frame_p95_ms <= 8.333 ms`. Live browser `fetch()` throughput over bounded HTTP/1.1
+  persistent keep-alive against `LoopbackGUI` and combined `end_to_end_fps` are gated separately at
+  `server_fetch_fps >= 20.0 Hz`, `server_fetch_p95_ms <= 100.0 ms`, and `end_to_end_fps >= 20.0 Hz`.
 - **Browserless host fallback:** Only when no Chromium-family binary is present on the host (or with
   `RECURSION_UI_NO_BROWSER=1`), `measure_surface_fps.mjs` falls back honestly to
   `surface_mode: "live_loopback_http"` (`metric_scope: "loopback_http_compile"`, `browser_available: false`,

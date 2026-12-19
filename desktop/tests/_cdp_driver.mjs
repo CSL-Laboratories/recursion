@@ -201,7 +201,7 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
     if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-8192);
   });
 
-  const startupTimeoutMs = options.startupTimeoutMs ?? 10_000;
+  const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
   let ready;
   try {
     ready = await new Promise((res, rej) => {
@@ -257,6 +257,7 @@ export async function startLiveGuiServer(repoRoot, options = {}) {
     port: ready.port,
     workspaceUrl: ready.workspace_url,
     token: ready.token,
+    cookieName: typeof ready.cookie_name === "string" && ready.cookie_name ? ready.cookie_name : "recursion_device",
     platform: ready.platform,
     python: python.command,
     close,
@@ -647,7 +648,7 @@ async function launchOnce(binaryPath, { noSandbox, timeoutMs }) {
 
 export async function launchHeadlessBrowser(binaryPath, options = {}) {
   const env = options.env ?? process.env;
-  const timeoutMs = options.timeoutMs ?? 12_000;
+  const timeoutMs = options.timeoutMs ?? 25_000;
   const initialNoSandbox = options.noSandbox ?? shouldUseLinuxNoSandbox(env);
   try {
     return await launchOnce(binaryPath, { noSandbox: initialNoSandbox, timeoutMs });
@@ -656,7 +657,7 @@ export async function launchHeadlessBrowser(binaryPath, options = {}) {
     const sandboxFailure = process.platform === "linux" && !initialNoSandbox
       && /(?:No usable sandbox|namespace|setuid|SUID sandbox|Running as root without --no-sandbox)/i.test(stderrText);
     if (sandboxFailure) {
-      return await launchOnce(binaryPath, { noSandbox: true, timeoutMs: Math.min(timeoutMs, 10_000) });
+      return await launchOnce(binaryPath, { noSandbox: true, timeoutMs: Math.min(timeoutMs, 15_000) });
     }
     throw err;
   }

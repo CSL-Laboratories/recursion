@@ -134,6 +134,7 @@ def main() -> int:
             "port": port,
             "workspace_url": f"{origin}/workspace",
             "token": secret,
+            "cookie_name": DEVICE_COOKIE,
             "platform": sys.platform,
         }
         sys.stdout.write(json.dumps(ready, sort_keys=True) + "\n")

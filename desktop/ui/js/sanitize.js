@@ -179,6 +179,7 @@ export class OutputSanitizer {
 }
 
 export function sanitize(text) {
+  if (typeof text === "string" && !/[^\x20-\x7e\n]/.test(text)) return text;
   const s = new OutputSanitizer();
   return s.feed(text) + s.flush();
 }

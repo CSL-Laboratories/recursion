@@ -129,11 +129,11 @@ class EntryTest(unittest.TestCase):
 
         self.assertIsNone(entry._fd_line(Gone(), {"event": "x"}))  # no exception reaches the caller
 
-    @unittest.skipUnless(os.name == "nt", "Windows-only: the real socket check refuses the platform")
+    @unittest.skipUnless(os.name == "nt", "Windows-only: empty environ refuses with endpoint_unavailable")
     def test_windows_refuses_with_the_real_check(self) -> None:
         err = io.StringIO()
         self.assertEqual(1, entry.main([], environ={}, stdin=Untouchable(), stdout=Untouchable(), stderr=err))
-        self.assertEqual("platform_unsupported", stderr_lines(err)[0]["reason"])
+        self.assertEqual("endpoint_unavailable", stderr_lines(err)[0]["reason"])
 
 
 if __name__ == "__main__":

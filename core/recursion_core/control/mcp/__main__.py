@@ -108,6 +108,7 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
     effective_env: Mapping[str, str] | None = environ
     if socket_override is not None:
         merged = dict(os.environ if environ is None else environ)
+        merged.pop(_local_client.LOCAL_ENDPOINT_ENV, None)
         merged[socket_check.ENV_CONTROL_SOCKET] = socket_override
         effective_env = merged
     try:  # an interrupt anywhere after the usage check, the socket check's read included, is status 130
@@ -119,7 +120,11 @@ def main(argv: list[str] | None = None, *, environ: Mapping[str, str] | None = N
 def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line: Callable[[dict], None]) -> int:
     active_check = (
         _local_client.check_local
-        if check is socket_check.check and _local_client.local_endpoint_from_env(environ) is not None
+        if check is socket_check.check and (
+            _local_client.local_endpoint_from_env(environ) is not None
+            or os.name == "nt"
+            or sys.platform == "darwin"
+        )
         else check
     )
     try:

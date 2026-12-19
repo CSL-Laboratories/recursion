@@ -130,8 +130,7 @@ class PlatformTests(unittest.TestCase):
         with mock.patch.object(entry, "_linux", return_value=False), \
                 mock.patch("recursion_core.control.commands.setup.dispatch") as dispatch, \
                 mock.patch("os.execv") as execv:
-            for argv in (["install"], ["upgrade"], ["uninstall"], ["serve"], ["serve", "--gui-port", "1"], ["doctor"],
-                         ["install", "--help"]):
+            for argv in (["install"], ["upgrade"], ["uninstall"], ["install", "--help"]):
                 with self.subTest(argv=argv):
                     code, out, _ = _main(argv)
                     self.assertEqual(code, 1)
@@ -312,13 +311,15 @@ class DoctorCommandTests(unittest.TestCase):
                 mock.patch.object(doctor, "run", run_at_root), account_untouched(asked):
             yield
 
-    def _assert_refused_off_linux(self, code, out, err, asked):
-        """Off Linux (the simulated-Windows step) ``doctor`` refuses, typed, before the doctor runs."""
+    def _assert_crossos_doctor_json_off_linux(self, code, out, err, asked):
+        """Off Linux ``doctor --json`` prints the cross-OS local doctor report without Linux account probes."""
 
-        self.assertEqual((code, err), (1, ""))
-        answer = json.loads(out)
-        self.assertEqual(answer["code"], "platform_unsupported")
-        self.assertIn("Windows and macOS are not supported yet", answer["detail"])
+        self.assertEqual(err, "")
+        self.assertTrue(out.endswith("\n") and not out.endswith("\n\n"), out)
+        report = json.loads(out)
+        self.assertEqual(out, json.dumps(report, sort_keys=True) + "\n")
+        self.assertEqual(report["schema"], "recursion.crossos_doctor.v1")
+        self.assertEqual(code, 0 if report["ok"] else 1)
         self.assertEqual(asked, [])
 
     def test_doctor_json_prints_one_report_and_exits_1_when_a_check_is_fail(self):
@@ -328,7 +329,7 @@ class DoctorCommandTests(unittest.TestCase):
         with self._at_root(home, env, asked):
             code, out, err = _main(["doctor", "--json"])
         if not entry._linux():
-            self._assert_refused_off_linux(code, out, err, asked)
+            self._assert_crossos_doctor_json_off_linux(code, out, err, asked)
             return
         self.assertNotEqual(code, 2, f"doctor is still an unknown command\n{err}\n{out}")
         self.assertEqual(err, "")
@@ -359,7 +360,14 @@ class DoctorCommandTests(unittest.TestCase):
         with self._at_root(home, env, asked):
             code, out, err = _main(["doctor"])
         if not entry._linux():
-            self._assert_refused_off_linux(code, out, err, asked)
+            self.assertEqual(err, "")
+            self.assertIn(code, (0, 1))
+            self.assertFalse(out.lstrip().startswith("{"), out)
+            self.assertIn("platform.host", out)
+            self.assertTrue(out.endswith("\n"))
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(out)
+            self.assertEqual(asked, [])
             return
         self.assertNotEqual(code, 2, err or out)
         self.assertEqual(err, "")
@@ -382,22 +390,30 @@ class DoctorCommandTests(unittest.TestCase):
 
     def test_doctor_off_linux_is_refused_like_every_other_command(self):
         import recursion_core.setup.doctor as doctor
-        for argv in (["doctor"], ["doctor", "--json"]):
-            with self.subTest(argv=argv):
-                with mock.patch.object(entry, "_linux", return_value=False), \
-                        mock.patch.object(doctor, "run") as run:
-                    code, out, err = _main(argv)
-                run.assert_not_called()
-                self._assert_refused_off_linux(code, out, err, [])
+        with mock.patch.object(entry, "_linux", return_value=False), \
+                mock.patch.object(doctor, "run") as run:
+            code_txt, out_txt, err_txt = _main(["doctor"])
+            code_json, out_json, err_json = _main(["doctor", "--json"])
+        run.assert_not_called()
+        self.assertEqual(err_txt, "")
+        self.assertIn("platform.host", out_txt)
+        self.assertIn(code_txt, (0, 1))
+        self._assert_crossos_doctor_json_off_linux(code_json, out_json, err_json, [])
 
     def test_an_interruption_propagates_and_a_probe_error_is_not_swallowed(self):
         import recursion_core.setup.doctor as doctor
         if not entry._linux():
-            # The refusal comes first, so the doctor (here one that raises) is never called.
+            import recursion_core.daemon.crossos_runtime as crossos_runtime
             with mock.patch.object(doctor, "run", side_effect=KeyboardInterrupt) as run:
                 code, out, err = _main(["doctor", "--json"])
             run.assert_not_called()
-            self._assert_refused_off_linux(code, out, err, [])
+            self._assert_crossos_doctor_json_off_linux(code, out, err, [])
+            with mock.patch.object(crossos_runtime, "run_crossos_doctor", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    _main(["doctor", "--json"])
+            with mock.patch.object(crossos_runtime, "run_crossos_doctor", side_effect=RuntimeError("probe")):
+                with self.assertRaises(RuntimeError):
+                    _main(["doctor", "--json"])
             return
         with mock.patch.object(doctor, "run", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
@@ -425,7 +441,7 @@ class DoctorCommandTests(unittest.TestCase):
             )
         self.assertIn(linux.stdout, ("True\n", "False\n"), linux.stderr)
         if linux.stdout == "False\n":
-            self._assert_refused_off_linux(done.returncode, done.stdout, done.stderr, [])
+            self._assert_crossos_doctor_json_off_linux(done.returncode, done.stdout, done.stderr, [])
             return
         self.assertNotEqual(done.returncode, 2, done.stderr or done.stdout)
         self.assertEqual(done.stderr, "")

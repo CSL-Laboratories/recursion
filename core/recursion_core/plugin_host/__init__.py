@@ -31,13 +31,11 @@ is ever taken there.
 from __future__ import annotations
 
 import base64
-import io
 import os
 import re
 import sys
 import types
 from collections import Counter, deque
-from contextlib import contextmanager
 from itertools import count
 from threading import get_ident
 
@@ -48,6 +46,7 @@ from recursion_core.plugin_security.limits import ARTIFACT
 from recursion_core.plugin_security.runtime import GilProbe
 
 from . import wall_linux
+from ._channel import _Channel
 
 # This becomes a setting in the person's own settings file. The daemon alone passes it.
 DEFAULT_GIL_CHECK = "on"
@@ -380,9 +379,9 @@ def _wall(channel=None):
         canary, folder, remove, helper, write_end = "", "", None, None, None
     refused, left = "", []
     unreadable = []
-    signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
-    keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
     try:
+        signals = _signal_descriptors(unreadable) if sys.platform.startswith("linux") else []
+        keep = tuple(sorted({0, 1, 2, *channel_fds, *([write_end] if write_end is not None else [])}))
         try:
             wall_linux.apply_wall(_install_paths(), keep_descriptors=keep, _canary_helper_pid=helper)
         except wall_linux.WallRefused as exc:
@@ -599,60 +598,6 @@ def _close_inherited():
     os.closerange(first, max(bounds, default=first))
 
 
-class _Channel:
-    """Own the two streams and carry the channel codec over them."""
-
-    def __init__(self, reader, writer):
-        self._reader, self._writer = reader, writer
-
-    def descriptors(self) -> tuple[int, int]:
-        return (self._reader.fileno(), self._writer.fileno())
-
-    @classmethod
-    @contextmanager
-    def from_stdio(cls):
-        with os.fdopen(os.dup(0), "rb") as reader, os.fdopen(os.dup(1), "wb") as writer:
-            for stream in (reader, writer):
-                os.set_inheritable(stream.fileno(), False)
-            # Plugin code gets the null device on all three standard descriptors, so a stray read
-            # or print does not touch the channel or the starter. This is not a boundary: the channel's
-            # two descriptors stay open in this process and plugin code can name them by number.
-            with open(os.devnull, "rb") as null_in, open(os.devnull, "wb") as null_out:
-                os.dup2(null_in.fileno(), 0)
-                os.dup2(null_out.fileno(), 1)
-                os.dup2(null_out.fileno(), 2)
-            sys.stdin = sys.__stdin__ = open(0, "r", encoding="utf-8", closefd=False)
-            sys.stdout = sys.__stdout__ = open(1, "w", encoding="utf-8", buffering=1, closefd=False)
-            sys.stderr = sys.__stderr__ = open(
-                2, "w", encoding="utf-8", errors="backslashreplace", buffering=1, closefd=False)
-            yield cls(reader, writer)
-
-    def receive(self):
-        header = self._reader.read(HEADER.size)
-        if not header:
-            return None
-        if len(header) != HEADER.size:
-            raise hc.ChannelRefusal("message_invalid", "frame_truncated")
-        (length,) = HEADER.unpack(header)
-        if length > hc.frame_limit("daemon"):
-            # Consume this frame so the next header is still at a frame boundary.
-            while length:
-                chunk = self._reader.read(min(length, io.DEFAULT_BUFFER_SIZE))
-                if not chunk:
-                    break
-                length -= len(chunk)
-            raise hc.ChannelRefusal("message_invalid", "frame_too_large")
-        body = self._reader.read(length)
-        if len(body) != length:
-            raise hc.ChannelRefusal("message_invalid", "frame_truncated")
-        return hc.decode(body, sender="daemon")
-
-    def send(self, message):
-        frame = hc.encode(hc.check_message(message, receiver="daemon"))
-        self._writer.write(frame)
-        self._writer.flush()
-
-
 class _Package:
     def __init__(self, files):
         self._files = files
@@ -729,7 +674,12 @@ class _Program:
     def status(self) -> dict:
         """Snapshot of the GIL gate and the latest GIL reading: "enabled", "disabled", "unknown" before any work,
         or "enabled_between_calls" when it was found enabled at the start of a load or call, not after one."""
-        return {"gil_check": self._gil_check, "gil": self._gil, "accepting_work": not self._gil_latched}
+        # The policy is set before work begins. Read the result first so a
+        # concurrent hello cannot pair a new result with the default policy.
+        gil = self._gil
+        check = self._gil_check
+        accepting = check == "off" or gil not in ("enabled", "enabled_between_calls")
+        return {"gil_check": check, "gil": gil, "accepting_work": accepting}
 
     def serve(self):
         """Send this host's hello, then answer the daemon until the channel ends.

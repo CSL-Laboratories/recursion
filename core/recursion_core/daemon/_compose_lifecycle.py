@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from recursion_core.control import hooks as control_hooks
 from recursion_core.hostos import hooks as hostos_hooks
 from recursion_core.hostos.persistence import (
     POSIX_LOCK_NAME,
@@ -26,9 +27,12 @@ from recursion_core.hostos.persistence import (
     canonical_lock_key,
 )
 
+from ._mcp_endpoint import RunLineageStore, build_engine_mcp_server
+
 __all__ = [
     "control_host_persistence_status",
     "start_composition_locks",
+    "start_composition_runtime",
     "teardown_composition",
 ]
 
@@ -106,6 +110,80 @@ def start_composition_locks(
     return hostos_svc
 
 
+def start_composition_runtime(
+    *,
+    hooks: Any,
+    context: Any,
+    server: Any,
+    door: Any,
+    plugins: Any,
+    breaker: Any,
+    control: Any,
+    starter: Any,
+    runtime_dir: Any,
+    state_dir: Any,
+    log: Any,
+) -> tuple[Any, Any]:
+    """Acquire locks, open stores, start owner + engine-MCP sockets, and publish door with full rollback."""
+    hostos_svc = None
+    mcp_server = None
+
+    def release() -> None:
+        teardown_composition(
+            hooks=hooks,
+            context=context,
+            server=server,
+            mcp_server=mcp_server,
+            door=door,
+            plugins=plugins,
+            breaker=breaker,
+            hostos_svc=hostos_svc,
+        )
+
+    try:
+        hostos_svc = start_composition_locks(
+            server=server, hooks=hooks, context=context, runtime_dir=runtime_dir, state_dir=state_dir,
+        )
+        try:
+            context.store = hooks.open_store(state_dir)
+        except control_hooks.HookError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - as the breaker store: the daemon starts, store methods refuse
+            log.error(
+                "event store cannot be opened (%s): approval methods answer store_absent; reads and Stop still work",
+                type(exc).__name__,
+            )
+        hooks.start_services(context)
+    except BaseException:
+        release()
+        raise
+    try:
+        server.start()
+    except BaseException:
+        release()
+        raise
+    try:
+        lineage = RunLineageStore(state_dir=state_dir)
+        mcp_server = build_engine_mcp_server(runtime_dir, control, lineage=lineage)
+        mcp_server.start()
+        configure = getattr(starter, "configure_mcp", None)
+        if callable(configure):
+            configure(
+                engine_mcp_socket=mcp_server.path,
+                control_socket=getattr(server, "path", None),
+                lineage=lineage,
+            )
+    except BaseException:
+        release()
+        raise
+    try:
+        door.publish()  # only now: the socket lock is ours, so no live daemon's token file is replaced
+    except BaseException:
+        release()
+        raise
+    return hostos_svc, mcp_server
+
+
 def teardown_composition(
     *,
     hooks: Any,
@@ -115,36 +193,47 @@ def teardown_composition(
     plugins: Any,
     breaker: Any,
     hostos_svc: Any = None,
+    mcp_server: Any = None,
 ) -> None:
-    """Shut down a composition while keeping both locks held until every store is closed."""
+    """Shut down a composition while keeping all locks held until every store is closed."""
 
     resolved_hostos = hostos_svc if hostos_svc is not None else hostos_hooks.find_service(hooks)
     lock_deferred = False
+    mcp_lock_deferred = False
     try:
         if hooks is not None:
             hooks.begin_close()
     finally:
         try:
-            lock_deferred = _close_server_keeping_lock(server)
+            mcp_lock_deferred = _close_server_keeping_lock(mcp_server)
         finally:
             try:
-                if hooks is not None:
-                    hooks.finish_close(context)
+                lock_deferred = _close_server_keeping_lock(server)
             finally:
                 try:
-                    if door is not None:
-                        door.close()
+                    if hooks is not None:
+                        hooks.finish_close(context)
                 finally:
                     try:
-                        for item in (plugins, breaker):
-                            if item is not None:
-                                item.close()
+                        if door is not None:
+                            door.close()
                     finally:
                         try:
-                            if resolved_hostos is not None:
-                                resolved_hostos.release_for_composition()
+                            for item in (plugins, breaker):
+                                if item is not None:
+                                    item.close()
                         finally:
-                            if lock_deferred and server is not None:
-                                release_fn = getattr(server, "release_lock", None)
-                                if callable(release_fn):
-                                    release_fn()
+                            try:
+                                if resolved_hostos is not None:
+                                    resolved_hostos.release_for_composition()
+                            finally:
+                                try:
+                                    if mcp_lock_deferred and mcp_server is not None:
+                                        release_mcp = getattr(mcp_server, "release_lock", None)
+                                        if callable(release_mcp):
+                                            release_mcp()
+                                finally:
+                                    if lock_deferred and server is not None:
+                                        release_fn = getattr(server, "release_lock", None)
+                                        if callable(release_fn):
+                                            release_fn()

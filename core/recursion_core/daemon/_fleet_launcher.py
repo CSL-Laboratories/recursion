@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import logging
 import os
@@ -10,7 +11,7 @@ import re
 import stat
 import threading
 
-from recursion_core.child_env import EnvRefused, build_child_env, policy as _env_policy
+from recursion_core.child_env import ChildRoute, EnvRefused, build_child_env, policy as _env_policy, profile_for
 
 from . import END_RECORD, RUN_ID, UNIT
 from ._in_process_launcher import (
@@ -158,15 +159,80 @@ def validate_guarded_engine(engine):
     return engine
 
 
+class ProductionChildEnv(Mapping[str, str]):
+    """Read-only view layering strictly validated MCP launch variables onto a ``ValidatedEnv``."""
+
+    __slots__ = ("_validated", "_extra", "_merged")
+
+    def __init__(self, validated, extra: Mapping[str, str]) -> None:
+        base = validated.to_dict()
+        extra_dict = dict(extra)
+        if set(base) & set(extra_dict):
+            raise ValueError("mcp_env_collision")
+        base.update(extra_dict)
+        self._validated = validated
+        self._extra = extra_dict
+        self._merged = base
+
+    @property
+    def engine(self) -> str:
+        return self._validated.engine
+
+    @property
+    def auth_mode(self) -> str | None:
+        return self._validated.auth_mode
+
+    @property
+    def dropped(self) -> tuple[str, ...]:
+        return self._validated.dropped
+
+    @property
+    def validated(self):
+        return self._validated
+
+    def __getitem__(self, name: str) -> str:
+        return self._merged[name]
+
+    def __iter__(self):
+        return iter(self._merged)
+
+    def __len__(self) -> int:
+        return len(self._merged)
+
+    def __repr__(self) -> str:
+        return (
+            f"ProductionChildEnv(engine={self.engine!r}, auth_mode={self.auth_mode!r}, "
+            f"names={sorted(self._merged)!r})"
+        )
+
+    def to_dict(self) -> dict[str, str]:
+        return dict(self._merged)
+
+
 def _extract_mcp_env(engine, parent, *, refused_fn):
     from recursion_core.routes._mcp_inject import (
         ENV_CONTROL_SOCKET,
+        ENV_MCP_COMMAND,
+        ENV_MCP_CONFIG,
         ENV_OPENCODE_CONFIG,
         MCP_ENV_KEYS,
         McpInjectionError,
+        validate_ephemeral_mcp_config_path,
         validate_ephemeral_opencode_config,
         validate_guarded_mcp_env,
     )
+
+    if os.name == 'nt':
+        folded_mcp = {k.lower(): k for k in MCP_ENV_KEYS}
+        if engine == 'opencode':
+            folded_mcp[ENV_OPENCODE_CONFIG.lower()] = ENV_OPENCODE_CONFIG
+        seen_folded = {}
+        for k in list(parent):
+            low = k.lower()
+            if low in folded_mcp:
+                if low in seen_folded or k != folded_mcp[low]:
+                    raise refused_fn(f'child_env:{folded_mcp[low]}:env_name_ambiguous')
+                seen_folded[low] = k
 
     preserved = {}
     for name in MCP_ENV_KEYS:
@@ -177,6 +243,15 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             preserved[name] = validate_guarded_mcp_env(name, raw)
         except McpInjectionError as exc:
             raise refused_fn(f'child_env:{name}:{exc.detail}') from None
+    if ENV_MCP_CONFIG in preserved:
+        try:
+            validate_ephemeral_mcp_config_path(preserved[ENV_MCP_CONFIG], engine=engine)
+        except McpInjectionError as exc:
+            raise refused_fn(f'child_env:{ENV_MCP_CONFIG}:{exc.detail}') from None
+    if ENV_CONTROL_SOCKET in preserved and ENV_MCP_COMMAND in preserved:
+        cmd_sock = json.loads(preserved[ENV_MCP_COMMAND])['args'][3]
+        if cmd_sock != preserved[ENV_CONTROL_SOCKET]:
+            raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_socket_mismatch')
     if engine == 'opencode' and ENV_OPENCODE_CONFIG in parent:
         raw_oc = parent.pop(ENV_OPENCODE_CONFIG)
         try:
@@ -185,7 +260,45 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             )
         except McpInjectionError as exc:
             raise refused_fn(f'child_env:{ENV_OPENCODE_CONFIG}:{exc.detail}') from None
+        if ENV_MCP_CONFIG in preserved and preserved[ENV_MCP_CONFIG] != preserved[ENV_OPENCODE_CONFIG]:
+            raise refused_fn(f'child_env:{ENV_OPENCODE_CONFIG}:mcp_opencode_config_path_mismatch')
     return preserved
+
+
+def production_child_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
+    """Validate and assemble child environment for B1 ``ProductionLauncher`` engines with MCP preservation."""
+    profile = profile_for(engine)
+    if profile is None:
+        raise ValueError(engine)
+    parent = {str(k): v for k, v in dict(env).items()}
+    mcp_env = _extract_mcp_env(engine, parent, refused_fn=refused_fn)
+    key = parent.pop(profile.key_name, None) if profile.key_name else None
+    switches = tuple(name for name in profile.provider_switches if name in parent)
+    for name in switches:
+        parent.pop(name)
+    if key is not None and switches:
+        raise refused_fn('child_env:route:key_and_cloud_provider')
+    mode = 'api_key' if key is not None else 'cloud_provider' if switches else 'subscription'
+    home = private_dir_fn(Path(state_dir) / 'homes' / engine)
+    try:
+        validated = build_child_env(
+            engine,
+            home=str(home),
+            auth_mode=mode,
+            route=ChildRoute(api_key=key, provider_switches=switches),
+            parent=parent,
+        )
+    except EnvRefused as exc:
+        raise refused_fn(f'child_env:{exc.name or "-"}:{exc.cause}') from None
+    lost = sorted(
+        name for name in parent
+        if name not in validated and name != 'HOME' and _env_policy._DENIED.search(name)
+    )
+    if lost:
+        raise refused_fn(f'child_env:{lost[0]}:not_carried_by_policy')
+    if not mcp_env:
+        return validated
+    return ProductionChildEnv(validated, mcp_env)
 
 
 def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
@@ -234,8 +347,8 @@ def guarded_environment(engine, state_dir, env, *, private_dir_fn, refused_fn):
 
 __all__ = [
     'IN_PROCESS_CGROUP_PREFIX', 'IN_PROCESS_ENGINES', 'InProcessHandle', 'InProcessLoopLauncher',
-    'OUTPUT_LIMIT_FILE', 'exit_code_from_end_record', 'freeze_cgroup', 'guarded_environment',
-    'in_process_confirm', 'in_process_reconcile', 'in_process_request_stop', 'in_process_run_id',
-    'is_in_process_engine', 'owns_in_process_run', 'read_unit_exit_code', 'record_output_limit',
-    'validate_guarded_engine',
+    'OUTPUT_LIMIT_FILE', 'ProductionChildEnv', 'exit_code_from_end_record', 'freeze_cgroup',
+    'guarded_environment', 'in_process_confirm', 'in_process_reconcile', 'in_process_request_stop',
+    'in_process_run_id', 'is_in_process_engine', 'owns_in_process_run', 'production_child_environment',
+    'read_unit_exit_code', 'record_output_limit', 'validate_guarded_engine',
 ]

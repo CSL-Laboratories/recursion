@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+import sys
 from typing import Any
 
 from recursion_core.routes import contract as c
@@ -49,7 +50,25 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _check_posix_base_stat(st: os.stat_result) -> None:
+def _is_native_win32() -> bool:
+    return (
+        sys.platform == "win32"
+        and os.name == "nt"
+        and os.path.__name__ == "ntpath"
+        and hasattr(sys, "getwindowsversion")
+    )
+
+
+def _is_native_posix() -> bool:
+    return (
+        os.name != "nt"
+        and sys.platform != "win32"
+        and hasattr(os, "geteuid")
+        and hasattr(os, "O_DIRECTORY")
+    )
+
+
+def _check_posix_base_stat(st: Any) -> None:
     if stat.S_ISLNK(st.st_mode):
         raise _err("mcp_config_dir_symlink")
     if not stat.S_ISDIR(st.st_mode):
@@ -249,9 +268,11 @@ def _write_win32_ephemeral_config(base_dir: str, file_name: str, payload: bytes)
 
 def write_ephemeral_config(base_dir: str, file_name: str, payload: bytes) -> tuple[str, str]:
     """Write ``payload`` into an isolated owner-only per-run directory under ``base_dir``."""
-    if os.name == "nt":
+    if _is_native_win32():
         return _write_win32_ephemeral_config(base_dir, file_name, payload)
-    return _write_posix_ephemeral_config(base_dir, file_name, payload)
+    if _is_native_posix():
+        return _write_posix_ephemeral_config(base_dir, file_name, payload)
+    raise _err("mcp_config_platform_unsupported")
 
 
 def _is_reparse_nt(path: str) -> bool:
@@ -272,7 +293,7 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
     file_name = os.path.basename(config_path)
     if not run_dir or not file_name:
         raise _err("mcp_config_path_invalid")
-    if os.name == "nt":
+    if _is_native_win32():
         from recursion_core.win32 import paths as win32_paths
 
         try:
@@ -327,6 +348,8 @@ def read_verified_ephemeral_file(config_path: str) -> bytes:
         finally:
             _win32_release_all(real, leaf, h)
 
+    if not _is_native_posix():
+        raise _err("mcp_config_platform_unsupported")
     open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         dir_fd = os.open(run_dir, open_dir_flags)
@@ -365,26 +388,30 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
     """Best-effort deterministic removal of an ephemeral MCP config file and its per-run directory."""
     if not run_dir and not config_path:
         return
-    if os.name != "nt" and run_dir and config_path:
-        file_name = os.path.basename(config_path)
-        open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-        try:
-            dir_fd = os.open(run_dir, open_dir_flags)
-        except OSError:
-            return
-        try:
-            st = os.fstat(dir_fd)
-            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
-                try:
-                    os.unlink(file_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
-        finally:
-            os.close(dir_fd)
-        try:
-            os.rmdir(run_dir)
-        except OSError:
-            pass
+    if _is_native_posix():
+        if run_dir and config_path:
+            file_name = os.path.basename(config_path)
+            open_dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            try:
+                dir_fd = os.open(run_dir, open_dir_flags)
+            except OSError:
+                return
+            try:
+                st = os.fstat(dir_fd)
+                if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
+                    try:
+                        os.unlink(file_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+            finally:
+                os.close(dir_fd)
+        if run_dir:
+            try:
+                os.rmdir(run_dir)
+            except OSError:
+                pass
+        return
+    if not _is_native_win32():
         return
     if run_dir and _is_reparse_nt(run_dir):
         return

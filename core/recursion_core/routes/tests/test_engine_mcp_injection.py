@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import tomllib
+import types
 import unittest
 
 from unittest import mock
@@ -41,6 +42,13 @@ from recursion_core.subscription_routes import PackagePin, WrapperInstall
 
 def _sock_path() -> str:
     return "/run/user/1000/recursion/control.sock"
+
+
+_IS_NATIVE_WIN32 = (
+    sys.platform == "win32" and os.name == "nt" and os.path.__name__ == "ntpath" and hasattr(sys, "getwindowsversion")
+)
+_IS_NATIVE_POSIX = os.name != "nt" and sys.platform != "win32" and hasattr(os, "geteuid")
+_SKIP_SIMWIN = unittest.skipIf(not _IS_NATIVE_WIN32 and not _IS_NATIVE_POSIX, "requires native POSIX or native Windows")
 
 
 class ValidationAndSanitizationTest(unittest.TestCase):
@@ -109,6 +117,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
         self.base = tempfile.mkdtemp(prefix="mcp-inj-sec-")
         self.addCleanup(shutil.rmtree, self.base, True)
 
+    @_SKIP_SIMWIN
     def test_ephemeral_file_owner_only_permissions_and_cleanup(self) -> None:
         req = {"route": {"mcp_socket": _sock_path(), "mcp_config_dir": self.base}}
         with prepare_engine_mcp("claude_code", req, {}) as inj:
@@ -120,7 +129,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
             with open(inj.config_path, encoding="ascii") as fh:
                 data = json.loads(fh.read())
             self.assertEqual(_sock_path(), data["mcpServers"]["recursion"]["env"][ENV_CONTROL_SOCKET])
-            if os.name == "nt":
+            if _IS_NATIVE_WIN32:
                 from recursion_core.win32 import paths as win32_paths
 
                 real = win32_paths.backend()
@@ -158,7 +167,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
         self.assertFalse(os.path.exists(saved_file))
         self.assertFalse(os.path.exists(saved_dir))
 
-    @unittest.skipUnless(os.name == "nt", "Windows NTFS junction refusal test")
+    @unittest.skipUnless(_IS_NATIVE_WIN32, "Windows NTFS junction refusal test")
     def test_windows_refuses_junction_config_dir(self) -> None:
         target = os.path.join(self.base, "real_dir")
         os.mkdir(target)
@@ -175,7 +184,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
         self.assertEqual("mcp_config_dir_reparse_point", caught.exception.detail)
         self.assertEqual([], os.listdir(target))
 
-    @unittest.skipIf(os.name == "nt", "POSIX symlink and mode checks")
+    @unittest.skipUnless(_IS_NATIVE_POSIX, "POSIX symlink and mode checks")
     def test_posix_refuses_symlink_and_world_writable_config_dir(self) -> None:
         real = os.path.join(self.base, "real")
         os.mkdir(real, 0o700)
@@ -204,7 +213,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
         setattr(os, "geteuid", lambda: fake_uid)
         try:
             def _st(mode: int, uid: int = fake_uid):
-                return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+                return types.SimpleNamespace(st_mode=mode, st_uid=uid)
 
             with self.assertRaises(McpInjectionError) as e1:
                 _check_posix_base_stat(_st(stat.S_IFLNK | 0o777))
@@ -230,6 +239,7 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
             else:
                 setattr(os, "geteuid", orig_geteuid)
 
+    @_SKIP_SIMWIN
     def test_concurrent_ephemeral_configs_isolated_and_cleaned(self) -> None:
         seen_paths: list[str] = []
         errors: list[BaseException] = []
@@ -238,13 +248,8 @@ class FileSecurityAndPermissionsTest(unittest.TestCase):
         def worker(idx: int) -> None:
             try:
                 for step in range(8):
-                    req = {
-                        "route": {
-                            "mcp_socket": _sock_path(),
-                            "mcp_config_dir": self.base,
-                            "mcp_env": {"RECURSION_RUN_ID": f"t{idx}-{step}"},
-                        }
-                    }
+                    req = {"route": {"mcp_socket": _sock_path(), "mcp_config_dir": self.base,
+                                     "mcp_env": {"RECURSION_RUN_ID": f"t{idx}-{step}"}}}
                     with prepare_engine_mcp("claude_code", req, {}) as inj:
                         assert inj.config_path is not None
                         with open(inj.config_path, encoding="ascii") as fh:
@@ -297,6 +302,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertNotIn("--mcp-config", launcher.calls[1]["argv"])
         self.assertNotIn(ENV_MCP_CONFIG, launcher.calls[1]["env"])
 
+    @_SKIP_SIMWIN
     def test_claude_code_injects_mcp_config_and_cleans_up(self) -> None:
         observed: dict[str, object] = {}
 
@@ -330,11 +336,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertEqual(sys.executable, server_cfg["command"])
         self.assertEqual(["-m", MCP_MODULE, "--socket", _sock_path()], server_cfg["args"])
         self.assertEqual(
-            {
-                ENV_CONTROL_SOCKET: _sock_path(),
-                ENV_MCP_EXTENSIONS: "1",
-                "RECURSION_RUN_ID": "r-cc",
-            },
+            {ENV_CONTROL_SOCKET: _sock_path(), ENV_MCP_EXTENSIONS: "1", "RECURSION_RUN_ID": "r-cc"},
             server_cfg["env"],
         )
         self.assertNotIn("ANTHROPIC_API_KEY", server_cfg["env"])
@@ -350,6 +352,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertFalse(os.path.exists(str(observed["path"])))
         self.assertEqual([], os.listdir(self.base))
 
+    @_SKIP_SIMWIN
     def test_claude_code_cleans_up_on_every_error_path(self) -> None:
         created_paths: list[str] = []
 
@@ -380,18 +383,10 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         class TimeoutProc:
             def __init__(self) -> None:
                 self.fenced: list[str] = []
-
-            def send(self, line: str) -> None:
-                pass
-
-            def close_stdin(self) -> None:
-                pass
-
-            def read_line(self, timeout_s: float):
-                raise Deadline()
-
-            def fence(self, reason: str) -> None:
-                self.fenced.append(reason)
+            def send(self, line: str) -> None: pass
+            def close_stdin(self) -> None: pass
+            def read_line(self, timeout_s: float): raise Deadline()
+            def fence(self, reason: str) -> None: self.fenced.append(reason)
 
         proc_dl = TimeoutProc()
         adapter_dl = ClaudeCodeAdapter(
@@ -436,6 +431,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
             self.assertEqual(c.LAUNCH_REFUSED, res["code"], patch)
         self.assertEqual([], launcher.calls)
 
+    @_SKIP_SIMWIN
     def test_codex_injects_valid_toml_c_overrides_before_app_server(self) -> None:
         launcher = FakeLauncher(lambda argv, env: codex_script("codex-ok"), self.clock)
         adapter = CodexAdapter(
@@ -458,6 +454,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertEqual(_sock_path(), launcher.calls[0]["env"][ENV_CONTROL_SOCKET])
         self.assertEqual([], os.listdir(self.base))
 
+    @_SKIP_SIMWIN
     def test_direct_fleet_and_opencode_and_guarded_environment_wiring(self) -> None:
         # Grok, Gemini CLI, Devin direct RouteAdapter engines
         for engine, factory in (
@@ -525,29 +522,19 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
             self.assertEqual("mcp_opencode_config_disallowed_keys", e_keys.exception.detail)
         self.assertEqual([], os.listdir(self.base))
 
+    @_SKIP_SIMWIN
     def test_profile_and_wrapper_adapters_run_with_mcp_injection_and_cleanup(self) -> None:
         home = tempfile.mkdtemp(prefix="mcp-rt-home-")
         self.addCleanup(shutil.rmtree, home, True)
         seen_oc: dict[str, object] = {}
 
         class _OpenCodeProc:
-            def __init__(self, lines: list[str]) -> None:
-                self._lines = list(lines)
-
-            def send(self, line: str) -> None:
-                pass
-
-            def close_stdin(self) -> None:
-                pass
-
-            def read_line(self, timeout_s: float):
-                return self._lines.pop(0) if self._lines else None
-
-            def exit_code(self) -> int:
-                return 0
-
-            def fence(self, reason: str) -> None:
-                pass
+            def __init__(self, lines: list[str]) -> None: self._lines = list(lines)
+            def send(self, line: str) -> None: pass
+            def close_stdin(self) -> None: pass
+            def read_line(self, timeout_s: float): return self._lines.pop(0) if self._lines else None
+            def exit_code(self) -> int: return 0
+            def fence(self, reason: str) -> None: pass
 
         def _oc_launcher(argv, *, env, shell=False):
             cfg = env[ENV_OPENCODE_CONFIG]
@@ -628,7 +615,7 @@ class EngineAdapterMcpWiringTest(unittest.TestCase):
         self.assertFalse(os.path.exists(seen_cur["env"][ENV_MCP_CONFIG]))
         self.assertEqual([], os.listdir(self.base))
 
-    @unittest.skipIf(os.name == "nt", "subscription_routes launch_env requires POSIX")
+    @unittest.skipUnless(_IS_NATIVE_POSIX, "subscription_routes launch_env requires POSIX")
     def test_fleet_guarded_environment_preserves_valid_and_refuses_forged_mcp_env(self) -> None:
         home = tempfile.mkdtemp(prefix="mcp-home-")
         os.chmod(home, 0o700)

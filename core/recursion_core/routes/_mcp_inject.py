@@ -55,8 +55,8 @@ __all__ = [
     "McpLaunchRequest", "McpServerSpec", "SUPPORTED_ENGINES", "apply_claude_mcp_argv",
     "apply_codex_mcp_argv", "build_direct_loop_mcp_bridge", "build_mcp_server_spec",
     "injection_mode_for", "prepare_engine_mcp", "resolve_direct_loop_mcp", "resolve_mcp_request",
-    "sanitize_mcp_env", "validate_ephemeral_opencode_config", "validate_guarded_mcp_env",
-    "validate_python_executable", "validate_socket_path",
+    "sanitize_mcp_env", "validate_ephemeral_mcp_config_path", "validate_ephemeral_opencode_config",
+    "validate_guarded_mcp_env", "validate_python_executable", "validate_socket_path",
 ]
 
 ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
@@ -304,6 +304,17 @@ def sanitize_mcp_env(env: Mapping[str, Any] | None) -> dict[str, str]:
     return clean
 
 
+def validate_ephemeral_mcp_config_path(config_path: object, *, engine: str) -> str:
+    """Validate that ``config_path`` matches an ephemeral per-run MCP config path for ``engine``."""
+    if type(engine) is not str or not _SAFE_ENGINE_TOKEN.fullmatch(engine):
+        raise McpInjectionError("mcp_engine_invalid")
+    checked = validate_socket_path(config_path)
+    parts = [p for p in checked.replace("\\", "/").split("/") if p]
+    if len(parts) < 2 or parts[-1] != f"{engine}-mcp.json" or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
+        raise McpInjectionError("mcp_config_untrusted_path")
+    return checked
+
+
 def validate_ephemeral_opencode_config(
     config_path: object, *, expected_socket: str | None = None,
 ) -> str:
@@ -376,11 +387,15 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
             raise McpInjectionError("mcp_command_invalid")
         validate_python_executable(parsed["command"])
         args = parsed["args"]
-        if not isinstance(args, list) or not args or not all(
-            type(item) is str and len(item) <= MAX_ENV_VALUE_LEN and not _has_bad_chars(item)
-            for item in args
+        if (
+            not isinstance(args, list)
+            or len(args) != 4
+            or args[0] != "-m"
+            or args[1] != MCP_MODULE
+            or args[2] != "--socket"
         ):
             raise McpInjectionError("mcp_command_invalid")
+        validate_socket_path(args[3])
         return raw
     if name == ENV_MCP_EXTENSIONS:
         if type(value) is not str or value not in ("0", "1"):
@@ -403,10 +418,7 @@ def build_mcp_server_spec(
         raise McpInjectionError("mcp_extensions_invalid")
     env = sanitize_mcp_env(extra_env)
     env[ENV_CONTROL_SOCKET] = checked_socket
-    if extensions_enabled:
-        env[ENV_MCP_EXTENSIONS] = "1"
-    else:
-        env.pop(ENV_MCP_EXTENSIONS, None)
+    env[ENV_MCP_EXTENSIONS] = "1" if extensions_enabled else "0"
     args = ("-m", MCP_MODULE, "--socket", checked_socket)
     return McpServerSpec(
         name=MCP_SERVER_NAME,

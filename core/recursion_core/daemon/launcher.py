@@ -57,7 +57,9 @@ from recursion_core.routes.launch import OutputLimit, ReadTimeout
 
 from . import TERMINAL, UNIT, PlatformUnsupported, SystemdUserManager, require_posix
 from ._fleet_launcher import (freeze_cgroup, guarded_environment as _guarded_environment, in_process_confirm,
-                             in_process_request_stop, read_unit_exit_code as _read_unit_exit_code,
+                             in_process_request_stop,
+                             production_child_environment as _production_child_environment,
+                             read_unit_exit_code as _read_unit_exit_code,
                              record_output_limit, validate_guarded_engine as _validate_guarded_engine)
 from .engine_exec import MAX_ENV_BYTES
 
@@ -768,29 +770,9 @@ class ProductionLauncher:
         A credential-like name the adapter selected and the policy would drop refuses the launch:
         the child would otherwise run on a different sign-in than the route names.
         """
-        profile = profile_for(self.engine)
-        if profile is None:
-            raise ValueError(self.engine)
-        parent = {str(k): v for k, v in dict(env).items()}
-        key = parent.pop(profile.key_name, None) if profile.key_name else None
-        switches = tuple(name for name in profile.provider_switches if name in parent)
-        for name in switches:
-            parent.pop(name)
-        if key is not None and switches:
-            raise refused('child_env:route:key_and_cloud_provider')
-        mode = 'api_key' if key is not None else 'cloud_provider' if switches else 'subscription'
-        home = private_dir(self._state / 'homes' / self.engine)
-        try:
-            validated = build_child_env(self.engine, home=str(home), auth_mode=mode,
-                                        route=ChildRoute(api_key=key, provider_switches=switches),
-                                        parent=parent)
-        except EnvRefused as exc:
-            raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
-        lost = sorted(name for name in parent
-                      if name not in validated and name != 'HOME' and _env_policy._DENIED.search(name))
-        if lost:
-            raise refused(f'child_env:{lost[0]}:not_carried_by_policy')
-        return validated
+        return _production_child_environment(
+            self.engine, self._state, env, private_dir_fn=private_dir, refused_fn=refused,
+        )
 
     def unit_argv(self, executable, argv, env_fifo):
         return [self._python, '-I', '-S', str(ENGINE_EXEC), str(env_fifo), '--', executable, *argv[1:]]
@@ -835,7 +817,7 @@ class ProductionLauncher:
         ctx = self._prepare_run_context(argv)
         validated = self.child_environment(env)
         try:
-            executable = _resolve_executable(argv[0], validated)
+            executable = _resolve_executable(argv[0], getattr(validated, 'validated', validated))
         except EnvRefused as exc:
             raise refused(f'child_env:{exc.name or "-"}:{exc.cause}') from None
         home = self._state / 'homes' / self.engine

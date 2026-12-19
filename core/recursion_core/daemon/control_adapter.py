@@ -997,15 +997,18 @@ class DaemonControl:
             return None
         try:
             with _open_regular(self._state / 'runs' / run_id / 'stdout.jsonl') as handle:
-                size = os.fstat(handle.fileno()).st_size
+                size = max(0, os.fstat(handle.fileno()).st_size)
                 start = max(0, size - OUTPUT_TAIL_BYTES)
                 # A nonzero start is mid-line unless the byte just before the window is a newline.
                 aligned = not start
                 if start:
                     handle.seek(start - 1)
                     aligned = handle.read(1) == b'\n'
-                handle.seek(start)
-                data = handle.read(OUTPUT_TAIL_BYTES)
+                # Sample EOF once: bound the read to size so concurrent appends surface on the next poll.
+                data = b''
+                if size > start:
+                    handle.seek(start)
+                    data = handle.read(size - start)
         except FileNotFoundError:
             return None  # the run never reached a launch
         except OSError as exc:

@@ -36,6 +36,7 @@ from recursion_core.control import mcp_tools
 from recursion_core.control.client import socket_path
 from recursion_core.control.mcp import server, tools as mcp_table
 from recursion_core.control.mcp._ext_dispatch import MCP_EXTENSIONS_FILE, ExtensionRuntime
+from recursion_core.control.mcp._ext_host_config import ComputerUseConfig
 from recursion_core.control.mcp.tools import Tool, check_arguments, tool_table
 from recursion_core.control.methods import INSTALL_TENANT, NotAccepted
 from recursion_core.control_transport import PlatformNotSupported
@@ -240,6 +241,8 @@ class MCPOrchestrationService:
     ) -> None:
         self.name = SERVICE_NAME
         self.orchestrator = orchestrator if orchestrator is not None else CrossFamilyOrchestrator()
+        self._explicit_runtime = runtime is not None
+        self._applied_cu_on_start = False
         self.runtime = ExtensionRuntime() if runtime is None else runtime
         self._hooks = hooks
         self._extensions_config = None if extensions_config is None else os.fspath(extensions_config)
@@ -276,10 +279,7 @@ class MCPOrchestrationService:
         orig_answer = getattr(control, "_answer", None)
         if not callable(orig_answer):
             return
-        plugin_host = getattr(control, "plugins", None)
-        if plugin_host is not None:
-            self.runtime.plugins.bind_plugin_host(plugin_host)
-            self.runtime.computer_use.bind_plugin_host(plugin_host)
+        self.runtime.bind_control(control)
 
         def _wrapped_answer(method: Any, params: Any, reserved_bytes: int = 0, principal: Any = None) -> Any:
             if type(method) is not str or method not in SOCKET_METHODS:
@@ -308,34 +308,62 @@ class MCPOrchestrationService:
             control._mcp_provider = self
 
     def _load_extensions_configs(self, context: Any) -> None:
+        """Load owner-only extension configs ambient -> explicit (explicit wins); fail-closed on invalid files."""
+
+        if self._applied_cu_on_start:
+            self.runtime.computer_use.apply_production_config(ComputerUseConfig(enabled=False))
+            self.runtime.enable_host_tools(False)
+            self._applied_cu_on_start = False
+        pre_configured = self._explicit_runtime and self.runtime.computer_use.is_configured
+
         candidates: list[str] = []
-        if self._extensions_config:
-            candidates.append(self._extensions_config)
-        env_cfg = os.environ.get("RECURSION_MCP_EXTENSIONS_CONFIG")
-        if env_cfg:
-            candidates.append(env_cfg)
+        if context is not None:
+            state_dir = getattr(context, "state_dir", None)
+            if state_dir:
+                candidates.append(str(Path(state_dir) / MCP_EXTENSIONS_FILE))
+            runtime_dir = getattr(context, "runtime_dir", None)
+            if runtime_dir:
+                candidates.append(str(Path(runtime_dir) / MCP_EXTENSIONS_FILE))
         try:
             sock_dir = os.path.dirname(socket_path(None))
             if sock_dir:
                 candidates.append(os.path.join(sock_dir, MCP_EXTENSIONS_FILE))
         except PlatformNotSupported:
             pass
-        if context is not None:
-            runtime_dir = getattr(context, "runtime_dir", None)
-            if runtime_dir:
-                candidates.append(str(Path(runtime_dir) / MCP_EXTENSIONS_FILE))
-            state_dir = getattr(context, "state_dir", None)
-            if state_dir:
-                candidates.append(str(Path(state_dir) / MCP_EXTENSIONS_FILE))
+        env_cfg = os.environ.get("RECURSION_MCP_EXTENSIONS_CONFIG")
+        if env_cfg:
+            candidates.append(env_cfg)
+        if self._extensions_config:
+            candidates.append(self._extensions_config)
+
+        # Deduplicate keeping the highest-precedence (last) occurrence of each existing path.
+        deduped: list[str] = []
         seen: set[str] = set()
-        for path in candidates:
+        for path in reversed(candidates):
             if not path or path in seen or not os.path.lexists(path):
                 continue
             seen.add(path)
+            deduped.append(path)
+        deduped.reverse()
+
+        saw_computer_use = False
+        config_failed = False
+        for path in deduped:
             try:
-                self.runtime.mcp_client.load_config(path)
+                _count, cu_cfg = self.runtime.load_config(path)
+                if cu_cfg is not None:
+                    saw_computer_use = True
+                    self._applied_cu_on_start = True
             except (OSError, ValueError, OverflowError, RecursionError) as exc:
                 log.warning("refused mcp extensions config %s: %s", path, exc)
+                config_failed = True
+        if config_failed:
+            self.runtime.computer_use.apply_production_config(ComputerUseConfig(enabled=False))
+            self.runtime.enable_host_tools(False)
+            self._applied_cu_on_start = True
+        elif not saw_computer_use and not pre_configured:
+            if self.runtime.apply_host_env():
+                self._applied_cu_on_start = True
 
     def start(self, context=None) -> None:
         self._detach_control()

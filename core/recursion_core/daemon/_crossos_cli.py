@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import os
+import posixpath
 import signal
 import socket
 import stat
@@ -51,11 +52,12 @@ def default_local_dirs(environ: Mapping[str, str] | None = None) -> tuple[str, s
         root = os.path.join(base, "Recursion")
         return state_env or os.path.join(root, "state"), runtime_env or os.path.join(root, "runtime")
     if sys.platform == "darwin":
-        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Recursion")
+        home = (env.get("HOME") or "").strip() or os.path.expanduser("~")
+        base = posixpath.join(home, "Library", "Application Support", "Recursion")
         xdg_state = (env.get("XDG_STATE_HOME") or "").strip()
         xdg_rt = (env.get("XDG_RUNTIME_DIR") or "").strip()
-        sdir = state_env or (os.path.join(xdg_state, "recursion") if xdg_state else os.path.join(base, "state"))
-        rdir = runtime_env or (os.path.join(xdg_rt, "recursion") if xdg_rt else os.path.join(base, "runtime"))
+        sdir = state_env or (posixpath.join(xdg_state, "recursion") if xdg_state else posixpath.join(base, "state"))
+        rdir = runtime_env or (posixpath.join(xdg_rt, "recursion") if xdg_rt else posixpath.join(base, "runtime"))
         return sdir, rdir
     xdg_state = (env.get("XDG_STATE_HOME") or "").strip() or os.path.join(os.path.expanduser("~"), ".local", "state")
     xdg_rt = (env.get("XDG_RUNTIME_DIR") or "").strip()

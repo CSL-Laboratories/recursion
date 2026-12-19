@@ -142,31 +142,75 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
 
     def test_unknown_flag_and_browser_mode_without_evaluator_fail_closed(self) -> None:
         node = self._require_node()
-
-        for bad_args, want_reason in (
+        bad_cases = (
             (["--unknown-flag"], "unknown_argument"),
             (["--unknown", "--python", "py"], "unknown_argument"),
             (["--python", "py", "--unknown"], "unknown_argument"),
             (["--python", "py1", "--python", "py2"], "duplicate_argument"),
             (["--python=py1", "--python=py2"], "duplicate_argument"),
-        ):
-            with self.subTest(bad_args=bad_args):
-                unknown = subprocess.run(
-                    [node, str(ROOT_RUNNER), *bad_args],
-                    cwd=str(REPO),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-                self.assertEqual(2, unknown.returncode, unknown.stdout + unknown.stderr)
-                err_obj = _last_json_line(unknown.stderr)
-                self.assertFalse(err_obj["passed"])
-                self.assertEqual(want_reason, err_obj["reason"])
+        )
+        browser_cases = (["--python", "python3"], ["--python=python3", "--out", "../out"])
+
+        # Always verify standalone fail-closed parsing against a repo root without a delegated runner.
+        with tempfile.TemporaryDirectory(prefix="root-ui-standalone-") as tmp_dir:
+            for bad_args, want_reason in bad_cases:
+                with self.subTest(mode="standalone", bad_args=bad_args):
+                    script = (
+                        f"import {{ runRootTestUi }} from {json.dumps(ROOT_RUNNER.as_uri())};\n"
+                        f"process.exit(runRootTestUi({json.dumps(bad_args)}, "
+                        f"{{ repoRoot: {json.dumps(tmp_dir)}, cwd: {json.dumps(tmp_dir)} }}));\n"
+                    )
+                    unknown = subprocess.run(
+                        [node, "--input-type=module", "-e", script],
+                        cwd=str(REPO),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(2, unknown.returncode, unknown.stdout + unknown.stderr)
+                    err_obj = _last_json_line(unknown.stderr)
+                    self.assertFalse(err_obj["passed"])
+                    self.assertEqual(want_reason, err_obj["reason"])
+
+            for cli_args in browser_cases:
+                with self.subTest(mode="standalone", args=cli_args):
+                    script = (
+                        f"import {{ runRootTestUi }} from {json.dumps(ROOT_RUNNER.as_uri())};\n"
+                        f"process.exit(runRootTestUi({json.dumps(cli_args)}, "
+                        f"{{ repoRoot: {json.dumps(tmp_dir)}, cwd: {json.dumps(tmp_dir)} }}));\n"
+                    )
+                    browser = subprocess.run(
+                        [node, "--input-type=module", "-e", script],
+                        cwd=str(REPO),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(1, browser.returncode, browser.stdout + browser.stderr)
+                    b_obj = _last_json_line(browser.stdout)
+                    self.assertFalse(b_obj["passed"])
+                    self.assertEqual("browser_runner_evaluator_absent", b_obj["reason"])
 
         if not (REPO / "desktop" / "tests" / "run_test_ui.mjs").is_file():
-            for cli_args in (["--python", "python3"], ["--python=python3", "--out", "../out"]):
-                with self.subTest(args=cli_args):
+            for bad_args, want_reason in bad_cases:
+                with self.subTest(mode="live_cli", bad_args=bad_args):
+                    unknown = subprocess.run(
+                        [node, str(ROOT_RUNNER), *bad_args],
+                        cwd=str(REPO),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(2, unknown.returncode, unknown.stdout + unknown.stderr)
+                    err_obj = _last_json_line(unknown.stderr)
+                    self.assertFalse(err_obj["passed"])
+                    self.assertEqual(want_reason, err_obj["reason"])
+
+            for cli_args in browser_cases:
+                with self.subTest(mode="live_cli", args=cli_args):
                     browser = subprocess.run(
                         [node, str(ROOT_RUNNER), *cli_args],
                         cwd=str(REPO),
@@ -264,16 +308,17 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
                     self.skipTest(f"directory symlink unavailable on this host: {exc}")
             try:
                 linked_runner = link_repo / "tools" / "run_root_test_ui.mjs"
-                bogus = subprocess.run(
-                    [node, str(linked_runner), "--bogus"],
-                    cwd=str(link_repo),
-                    capture_output=True,
-                    text=True,
-                    timeout=60,
-                    check=False,
-                )
-                self.assertEqual(2, bogus.returncode, bogus.stdout + bogus.stderr)
-                self.assertEqual("unknown_argument", _last_json_line(bogus.stderr)["reason"])
+                if not (REPO / "desktop" / "tests" / "run_test_ui.mjs").is_file():
+                    bogus = subprocess.run(
+                        [node, str(linked_runner), "--bogus"],
+                        cwd=str(link_repo),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(2, bogus.returncode, bogus.stdout + bogus.stderr)
+                    self.assertEqual("unknown_argument", _last_json_line(bogus.stderr)["reason"])
 
                 ci = subprocess.run(
                     [node, str(linked_runner), "--ci"],

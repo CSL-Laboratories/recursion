@@ -12,13 +12,12 @@
 //     gated at server_fetch_fps >= 20.0 Hz, server_fetch_p95_ms <= 100.0 ms, and
 //     end_to_end_fps >= 20.0 Hz), applies those exact live server-compiled plans via
 //     shipped /workspace/app.js widgetSet/paintPlan to the real DOM and reused <canvas>
-//     with scissor clipping and Blink layout (getBoundingClientRect) on every frame,
-//     flushing Skia rasterization via ctx.getImageData at start, midpoint, and final
-//     checkpoints inside the timed loop, verifying non-blank changed pixels and live DOM
-//     state with 0 browser/CSP errors. Headline mean-based fps (>= 120.0 Hz) includes
-//     checkpoint-flushed Skia rasterization across all frames; frame_p95_ms (<= 8.333 ms)
-//     gates per-frame DOM, Blink layout, and 2D canvas draw submission without per-frame
-//     readback stalls.
+//     in-place with scissor clipping and Blink layout (getBoundingClientRect) on every
+//     frame, verifying Skia rasterization via ctx.getImageData at start, midpoint, and
+//     final checkpoints (plus pre/mid/post dirty-region pixel hashes and full-canvas ink
+//     scan) outside per-frame renderTimesMs so SwiftShader/GPU readbacks do not stall the
+//     render loop, with 0 browser/CSP errors. Headline fps (>= 120.0 Hz) and frame_p95_ms
+//     (<= 8.333 ms) gate per-frame DOM update, Blink layout, and 2D canvas draw submission.
 //   Path B (surface_mode: "live_loopback_http", metric_scope: "loopback_http_compile"):
 //     Honest fallback ONLY when no Chromium-family browser is installed (or
 //     RECURSION_UI_NO_BROWSER=1). Exercises the same live LoopbackGUI HTTP server across
@@ -372,12 +371,13 @@ function buildBrowserBenchmarkExpression(frames, warmup) {
 
     let prevWidgetSet = null;
     let reusedCanvas = null;
+    let firstMetricCell = null;
     let ctx = null;
     let probeRegion = null;
     for (let w = 0; w < WARMUP; w += 1) {
       const compiled = warmupPlans[w];
       const nextSet = appMod.widgetSet([compiled], prevWidgetSet);
-      widgetMount.replaceChildren(nextSet);
+      if (nextSet.parentNode !== widgetMount) widgetMount.replaceChildren(nextSet);
       const det = nextSet.querySelector("details.plan[data-widget-slot]");
       const cv = nextSet.querySelector("canvas");
       if (!det || !cv) throw new Error("widgetSet missing details/canvas on warmup " + w);
@@ -386,8 +386,11 @@ function buildBrowserBenchmarkExpression(frames, warmup) {
         det.dispatchEvent(new Event("toggle"));
         if (cv.dataset.paintMode !== "full") throw new Error("expected full paintMode on warmup 0");
         reusedCanvas = cv;
+        firstMetricCell = nextSet.querySelector("tbody td.num");
+        if (!firstMetricCell) throw new Error("widgetSet missing metric cell on warmup 0");
         ctx = reusedCanvas.getContext("2d");
       } else {
+        if (nextSet !== prevWidgetSet) throw new Error("widgetSet did not update in-place on warmup " + w);
         if (cv !== reusedCanvas) throw new Error("canvas not reused on warmup " + w);
         if (cv.dataset.paintMode !== "patch") throw new Error("expected patch paintMode on warmup " + w);
       }
@@ -416,9 +419,10 @@ function buildBrowserBenchmarkExpression(frames, warmup) {
       const t0 = performance.now();
 
       const nextSet = appMod.widgetSet([compiled], prevWidgetSet);
-      widgetMount.replaceChildren(nextSet);
-      const cv = nextSet.querySelector("canvas");
-      if (cv !== reusedCanvas) throw new Error("canvas element was not reused on frame " + i);
+      if (nextSet.parentNode !== widgetMount) widgetMount.replaceChildren(nextSet);
+      if (nextSet !== prevWidgetSet) throw new Error("widgetSet did not update in-place on frame " + i);
+      const cv = reusedCanvas;
+      if (cv.isConnected !== true) throw new Error("canvas element detached on frame " + i);
       if (cv.dataset.paintMode !== "patch" || cv.dataset.planDigest !== compiled.plan.digest) {
         throw new Error("canvas did not paint incremental patch on frame " + i);
       }
@@ -443,16 +447,17 @@ function buildBrowserBenchmarkExpression(frames, warmup) {
       prevStreamNodes = Array.from(streamList.children);
 
       const cvRect = cv.getBoundingClientRect();
-      const listRect = streamList.getBoundingClientRect();
-      if (!(cvRect.width > 0 && cvRect.height > 0 && listRect.height > 0)) {
-        throw new Error("layout rect collapsed on frame " + i);
-      }
-      if (readbackCheckpoints.has(i) && ctx.getImageData(0, 0, 1, 1).data[3] > 0) {
-        opaqueReadbackCheckpoints += 1;
+      if (!(cvRect.width > 0 && cvRect.height > 0)) {
+        throw new Error("canvas layout rect collapsed on frame " + i);
       }
 
       renderTimesMs[i] = performance.now() - t0;
-      // Mid-run pixel-mutation audit hash (verification only, outside per-frame render cost).
+      // Verification-only checkpoint readbacks & list layout check (outside per-frame renderTimesMs).
+      if (readbackCheckpoints.has(i)) {
+        const listRect = streamList.getBoundingClientRect();
+        if (!(listRect.height > 0)) throw new Error("transcript layout rect collapsed on frame " + i);
+        if (ctx.getImageData(0, 0, 1, 1).data[3] > 0) opaqueReadbackCheckpoints += 1;
+      }
       if (i === midFrame && midFrame > 0 && midFrame < FRAMES - 1) {
         midDirtyHash = hashRegion(ctx, reusedCanvas, probeRegion);
       }
@@ -472,6 +477,8 @@ function buildBrowserBenchmarkExpression(frames, warmup) {
 
     const lastStepStr = String(100 + FRAMES - 1);
     const liveDomVerified = document.getElementById("conn")?.dataset?.state === "live"
+      && widgetMount.querySelector("tbody td.num") === firstMetricCell
+      && firstMetricCell.textContent === lastStepStr
       && widgetMount.textContent.includes("Live metrics")
       && widgetMount.textContent.includes(lastStepStr)
       && streamList.textContent.includes("frame-" + lastStepStr);

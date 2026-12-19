@@ -403,7 +403,7 @@ class ProductionLauncherMcpEnvTest(unittest.TestCase):
                 self.assertNotIn("LD_PRELOAD", env_dict)
                 self.assertFalse(os.path.exists(env_dict[ENV_MCP_CONFIG]))
 
-    @unittest.skipUnless(_IS_NATIVE_POSIX, "ProductionLauncher requires POSIX")
+    @unittest.skipUnless(_IS_LINUX_LAUNCHER, "ProductionLauncher requires Linux launcher platform")
     def test_real_production_launcher_gemini_cli_discovers_native_system_settings(self) -> None:
         from recursion_core.daemon import launcher as daemon_launcher
 

@@ -526,7 +526,7 @@ class RouteStarterMcpSocketRoutingTest(unittest.TestCase):
         self.assertEqual(1, len(seen_requests))
 
 
-@unittest.skipUnless(_IS_NATIVE_POSIX, "AF_UNIX live production-boundary test requires POSIX")
+@unittest.skipUnless(_IS_LINUX_LAUNCHER, "SO_PEERCRED pid and /proc/<pid>/cgroup admission require Linux")
 class LiveUnixEngineMcpEndpointTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="rc-mcp-live-"))

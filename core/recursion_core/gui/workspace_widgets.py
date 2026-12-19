@@ -30,7 +30,7 @@ import re
 import threading
 import time
 
-from ..tui.frame_budget import FRAME_HZ, SLOT_NS_120HZ, VIEWPORT, FrameScheduler
+from ..tui.frame_budget import FRAME_HZ, INPUT_ECHO, SLOT_NS_120HZ, STOP_CONFIRM, VIEWPORT, FrameScheduler
 from .surface_ir import (DOC_VERSION, MAX_WIRE_BYTES, AdmissionError, admit_document, document_digest,
                          loads_document, render_desktop, render_plain)
 from .surface_render_plan import (OPS_BUDGET_120HZ, DamagePatch, RenderPlan, RenderPlanRefused,
@@ -135,33 +135,79 @@ def _frame_budget_dict(body: dict | None, scheduler: FrameScheduler, *, schedule
     }
 
 
+def _slot_available_ops(scheduler: FrameScheduler) -> int:
+    """Remaining ops in ``scheduler``'s current 120 Hz slot, minus ops already queued ahead of the patch."""
+    now_ns = scheduler._clock()
+    slot = now_ns // scheduler.period_ns
+    if scheduler._last_slot is None or slot > scheduler._last_slot:
+        available = scheduler.budget_ops
+    else:
+        available = max(0, scheduler.budget_ops - scheduler._slot_spent)
+    if scheduler.cost_ns_per_op:
+        deadline = (slot + 1) * scheduler.period_ns
+        time_ops = max(0, (deadline - now_ns) // scheduler.cost_ns_per_op)
+        available = min(available, time_ops)
+    queued_ahead = 0
+    with scheduler._lock:
+        for lane_name in (INPUT_ECHO, STOP_CONFIRM, VIEWPORT):
+            for work in scheduler._lanes[lane_name]:
+                if work.epoch in scheduler._retired:
+                    continue
+                if lane_name == VIEWPORT and work.run == scheduler._patch:
+                    continue  # already counted in the 1-op patch charge
+                queued_ahead += max(0, work.total - work.offset)
+    return max(0, available - queued_ahead)
+
+
 def _schedule_diff(prev_plan: RenderPlan | None, plan: RenderPlan, scheduler: FrameScheduler,
                    *, force_full: bool = False) -> tuple[DamagePatch | None, str | None]:
     """Run ``diff_render_plans`` inside ``scheduler``'s 120 Hz viewport lane.
 
     Enforces both the stop-epoch fence (returns ``(None, "STOPPED")`` when stopped) and the
-    per-slot op budget (returns ``(None, "FRAME_BUDGET_EXHAUSTED")`` without bypassing the
-    scheduler when the current 120 Hz slot has no remaining op budget).
+    complete per-slot op charge (1 patch op + ``plan_ops`` draw charge) BEFORE publishing any
+    patch, returning ``(None, "FRAME_BUDGET_EXHAUSTED")`` if the full charge does not fit.
     """
+    max_charge = max(1, scheduler.budget_ops - 1)
+    op_charge = min(max(1, plan.estimated_ops), max_charge)
+    total_charge = 1 + op_charge
+    with scheduler._lock:
+        start_epoch = scheduler.active
+    if start_epoch is None:
+        scheduler.note_token()
+        return None, "STOPPED"
+    if _slot_available_ops(scheduler) < total_charge:
+        if not scheduler.note_token():
+            return None, "STOPPED"
+        return None, "FRAME_BUDGET_EXHAUSTED"
     if not scheduler.note_token():
         return None, "STOPPED"
     effective_prev = None if force_full else prev_plan
     patch_box: list[DamagePatch] = []
+    op_key = object()
 
-    # Charge the plan's estimated draw ops against this 120 Hz slot's op budget.
-    max_charge = max(1, scheduler.budget_ops - 1)
-    op_charge = min(max(1, plan.estimated_ops), max_charge)
+    def _reserve_ops(offset: int, count: int) -> None:
+        if offset + count == op_charge:
+            patch_box.append(diff_render_plans(effective_prev, plan))
 
-    def _compute_patch() -> None:
-        patch_box.append(diff_render_plans(effective_prev, plan))
-        scheduler.offer(VIEWPORT, "plan_ops", op_charge, lambda _o, _c: None)
+    def _on_patch() -> None:
+        scheduler.offer(VIEWPORT, op_key, op_charge, _reserve_ops)
 
-    scheduler.on_patch = _compute_patch
+    scheduler.on_patch = _on_patch
     try:
         scheduler.run_frame()
     finally:
         scheduler.on_patch = None
+        if not patch_box:
+            with scheduler._lock:
+                lane = scheduler._lanes[VIEWPORT]
+                if any(w.key is op_key for w in lane):
+                    kept = [w for w in lane if w.key is not op_key]
+                    lane.clear()
+                    lane.extend(kept)
     if not patch_box:
+        with scheduler._lock:
+            if scheduler.active != start_epoch:
+                return None, "STOPPED"
         return None, "FRAME_BUDGET_EXHAUSTED"
     return patch_box[0], None
 
@@ -260,35 +306,101 @@ class WorkspaceWidgets:
             return None
         return key
 
+    def _get_or_create_unlocked(self, internal_key: str) -> _SessionSurface:
+        """Caller MUST hold ``self._lock``."""
+        entry = self._sessions.get(internal_key)
+        if entry is None:
+            entry = _SessionSurface(
+                period_ns=self._period_ns, budget_ops=self._budget_ops, clock=self._clock,
+            )
+            self._sessions[internal_key] = entry
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+        else:
+            self._sessions.move_to_end(internal_key)
+        return entry
+
     def _entry(self, internal_key: str) -> _SessionSurface:
         with self._lock:
-            entry = self._sessions.get(internal_key)
-            if entry is None:
-                entry = _SessionSurface(
-                    period_ns=self._period_ns, budget_ops=self._budget_ops, clock=self._clock,
-                )
-                self._sessions[internal_key] = entry
-                while len(self._sessions) > self._max_sessions:
-                    self._sessions.popitem(last=False)
-            else:
-                self._sessions.move_to_end(internal_key)
-            return entry
+            return self._get_or_create_unlocked(internal_key)
 
     def _lookup(self, internal_key: str) -> _SessionSurface | None:
         with self._lock:
             return self._sessions.get(internal_key)
 
+    def _acquire_surface(self, internal_key: str, *, fence_table: OrderedDict[str, list[int]],
+                         fence_key: str, resume: bool) -> tuple[_SessionSurface | None, int | None, int | None]:
+        """Atomically validate/clear the stop fence and acquire or create the surface LRU entry.
+
+        Returns ``(entry, resumed_from_epoch, refused_count)``. When ``refused_count`` is not None,
+        the fence is active and no new LRU entry was created.
+        """
+        with self._lock:
+            if resume:
+                rec = fence_table.pop(fence_key, None)
+                resumed_from = None if rec is None else rec[0]
+                return self._get_or_create_unlocked(internal_key), resumed_from, None
+            rec = fence_table.get(fence_key)
+            if rec is not None:
+                rec[1] += 1
+                fence_table.move_to_end(fence_key)
+                return self._sessions.get(internal_key), None, rec[1]
+            return self._get_or_create_unlocked(internal_key), None, None
+
+    def _revalidate_fence(self, fence_table: OrderedDict[str, list[int]], fence_key: str) -> int | None:
+        """Leaf-lock revalidation callable while holding ``entry.lock`` (strict lock order: entry -> self)."""
+        with self._lock:
+            rec = fence_table.get(fence_key)
+            if rec is None:
+                return None
+            rec[1] += 1
+            fence_table.move_to_end(fence_key)
+            return rec[1]
+
+    def _update_stopped_if_present(self, table: OrderedDict[str, list[int]], key: str, retired_epoch: int) -> None:
+        """Update an existing fence record's retired epoch without ever recreating a cleared fence."""
+        with self._lock:
+            existing = table.get(key)
+            if existing is not None:
+                existing[0] = max(existing[0], retired_epoch)
+                table.move_to_end(key)
+
+    @staticmethod
+    def _retired_epoch_of(scheduler: FrameScheduler) -> int | None:
+        with scheduler._lock:
+            return max(scheduler._retired, default=None)
+
+    def _retire_entry_under_lock(self, entry: _SessionSurface, fence_table: OrderedDict[str, list[int]],
+                                 fence_key: str, *, record_refusal: bool) -> dict:
+        """Retire ``entry`` while holding ``entry.lock``; never recreates a fence cleared by resume."""
+        entry.prev_plan = None
+        retired = entry.scheduler.stop()
+        if retired is None:
+            retired = self._retired_epoch_of(entry.scheduler)
+        if retired is not None:
+            self._update_stopped_if_present(fence_table, fence_key, retired)
+        if record_refusal:
+            entry.scheduler.note_token()
+        return {
+            "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
+            "frame_budget": _frame_budget_dict(None, entry.scheduler, scheduled=False),
+        }
+
     def _note_tokens(self, internal_key: str, count: int = 1, *,
-                     fence_table: OrderedDict[str, list[int]] | None = None,
-                     fence_key: str | None = None) -> int:
+                     fence_table: OrderedDict[str, list[int]],
+                     fence_key: str) -> int:
         if type(count) is not int or count < 1:
             return 0
-        if fence_table is not None and fence_key is not None:
-            if self._check_stopped(fence_table, fence_key) is not None:
-                return 0
-        entry = self._entry(internal_key)
+        entry, _, refused = self._acquire_surface(
+            internal_key, fence_table=fence_table, fence_key=fence_key, resume=False,
+        )
+        if refused is not None or entry is None:
+            return 0
         accepted = 0
         with entry.lock:
+            if self._revalidate_fence(fence_table, fence_key) is not None:
+                self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=False)
+                return 0
             for _ in range(min(count, _MAX_COALESCE_BATCH)):
                 if entry.scheduler.note_token():
                     accepted += 1
@@ -311,59 +423,58 @@ class WorkspaceWidgets:
         with self._lock:
             if rkey in self._stopped_runs:
                 return 0
+            entries = [e for idx in range(MAX_DOCS) if (e := self._sessions.get(_namespaced_key("r", ident, idx))) is not None]
         total = 0
-        for idx in range(MAX_DOCS):
-            entry = self._lookup(_namespaced_key("r", ident, idx))
-            if entry is None:
-                continue
+        for entry in entries:
             with entry.lock:
+                if self._revalidate_fence(self._stopped_runs, rkey) is not None:
+                    self._retire_entry_under_lock(entry, self._stopped_runs, rkey, record_refusal=False)
+                    return total
                 for _ in range(min(count, _MAX_COALESCE_BATCH)):
                     if entry.scheduler.note_token():
                         total += 1
         return total
 
+    def _record_stopped_unlocked(self, table: OrderedDict[str, list[int]], key: str, retired_epoch: int) -> int:
+        """Caller MUST hold ``self._lock``."""
+        existing = table.get(key)
+        if existing is None:
+            table[key] = [retired_epoch, 0]
+            while len(table) > self._max_stopped:
+                table.popitem(last=False)
+        else:
+            existing[0] = max(existing[0], retired_epoch)
+            table.move_to_end(key)
+        return table[key][0]
+
     def _record_stopped(self, table: OrderedDict[str, list[int]], key: str, retired_epoch: int) -> int:
         with self._lock:
-            existing = table.get(key)
-            if existing is None:
-                table[key] = [retired_epoch, 0]
-                while len(table) > self._max_stopped:
-                    table.popitem(last=False)
-            else:
-                existing[0] = max(existing[0], retired_epoch)
-                table.move_to_end(key)
-            return table[key][0]
+            return self._record_stopped_unlocked(table, key, retired_epoch)
 
-    def _check_stopped(self, table: OrderedDict[str, list[int]], key: str) -> int | None:
-        with self._lock:
-            rec = table.get(key)
-            if rec is None:
-                return None
-            rec[1] += 1
-            table.move_to_end(key)
-            return rec[1]
-
-    def _clear_stopped(self, table: OrderedDict[str, list[int]], key: str) -> int | None:
-        with self._lock:
-            rec = table.pop(key, None)
-            return None if rec is None else rec[0]
-
-    def _stop_key(self, internal_key: str) -> int | None:
-        entry = self._lookup(internal_key)
-        if entry is None:
-            return None
+    def _stop_entry(self, entry: _SessionSurface) -> int | None:
         with entry.lock:
             entry.prev_plan = None
-            return entry.scheduler.stop()
+            retired = entry.scheduler.stop()
+            return retired if retired is not None else self._retired_epoch_of(entry.scheduler)
 
     def stop_session(self, session_id=None) -> int | None:
-        """Durably engage the session's stop fence; compiles stay refused even across LRU eviction."""
+        """Durably engage the session's stop fence atomically before retiring its scheduler."""
         ident = self._normalize_ident(session_id)
         if ident is None:
             return None
         skey = _namespaced_key("s", ident)
-        retired = self._stop_key(skey)
-        return self._record_stopped(self._stopped_sessions, skey, retired if retired is not None else 1)
+        with self._lock:
+            recorded = self._record_stopped_unlocked(self._stopped_sessions, skey, 1)
+            entry = self._sessions.get(skey)
+        if entry is not None:
+            retired = self._stop_entry(entry)
+            with self._lock:
+                if retired is not None:
+                    return self._record_stopped_unlocked(self._stopped_sessions, skey, retired)
+                cur = self._stopped_sessions.get(skey)
+                if cur is not None:
+                    return cur[0]
+        return recorded
 
     def resume_session(self, session_id=None) -> int | None:
         """Explicitly open a new epoch after a stop on ``session_id``."""
@@ -371,13 +482,18 @@ class WorkspaceWidgets:
         if ident is None:
             return None
         skey = _namespaced_key("s", ident)
-        retired = self._clear_stopped(self._stopped_sessions, skey)
-        entry = self._lookup(skey)
-        if entry is None:
-            if retired is None:
-                return None
-            entry = self._entry(skey)
+        with self._lock:
+            rec = self._stopped_sessions.pop(skey, None)
+            retired = None if rec is None else rec[0]
+            entry = self._sessions.get(skey)
+            if entry is None:
+                if retired is None:
+                    return None
+                entry = self._get_or_create_unlocked(skey)
         with entry.lock:
+            if self._revalidate_fence(self._stopped_sessions, skey) is not None:
+                self._retire_entry_under_lock(entry, self._stopped_sessions, skey, record_refusal=False)
+                return None
             if entry.scheduler.active is None:
                 entry.scheduler.resume()
             if retired is not None:
@@ -388,19 +504,23 @@ class WorkspaceWidgets:
             return entry.scheduler.active
 
     def stop_run_surfaces(self, run_id: str) -> int:
-        """Durably engage the stop fence for ``run_id`` in the run namespace (never crosses into ``s:``)."""
+        """Durably engage the stop fence for ``run_id`` atomically before retiring its slots."""
         ident = self._normalize_ident(run_id)
         if ident is None:
             return 0
         rkey = _namespaced_key("r", ident)
+        with self._lock:
+            self._record_stopped_unlocked(self._stopped_runs, rkey, 1)
+            entries = [e for idx in range(MAX_DOCS) if (e := self._sessions.get(_namespaced_key("r", ident, idx))) is not None]
         stopped_slots = 0
         max_retired = 1
-        for idx in range(MAX_DOCS):
-            retired = self._stop_key(_namespaced_key("r", ident, idx))
+        for entry in entries:
+            retired = self._stop_entry(entry)
             if retired is not None:
                 stopped_slots += 1
                 max_retired = max(max_retired, retired)
-        self._record_stopped(self._stopped_runs, rkey, max_retired)
+        if max_retired > 1:
+            self._record_stopped(self._stopped_runs, rkey, max_retired)
         return max(1, stopped_slots)
 
     def session_count(self) -> int:
@@ -433,22 +553,19 @@ class WorkspaceWidgets:
         if refused is not None:
             return refused
         admitted, nodes, plain, plan = compiled
-        resumed_from: int | None = None
-        if resume:
-            resumed_from = self._clear_stopped(fence_table, fence_key)
-        else:
-            refused_count = self._check_stopped(fence_table, fence_key)
-            if refused_count is not None:
-                existing = self._lookup(internal_key)
-                if existing is not None:
-                    with existing.lock:
-                        existing.scheduler.note_token()
-                        budget = _frame_budget_dict(None, existing.scheduler, scheduled=False)
-                else:
-                    budget = _stopped_budget_dict(self._period_ns, self._budget_ops, refused=refused_count)
-                return {"code": "refused", "stage": "stop_fence", "detail": "STOPPED", "frame_budget": budget}
-        entry = self._entry(internal_key)
+        entry, resumed_from, refused_count = self._acquire_surface(
+            internal_key, fence_table=fence_table, fence_key=fence_key, resume=resume,
+        )
+        if refused_count is not None or entry is None:
+            if entry is not None:
+                with entry.lock:
+                    if self._revalidate_fence(fence_table, fence_key) is not None:
+                        return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
+            budget = _stopped_budget_dict(self._period_ns, self._budget_ops, refused=refused_count or 1)
+            return {"code": "refused", "stage": "stop_fence", "detail": "STOPPED", "frame_budget": budget}
         with entry.lock:
+            if self._revalidate_fence(fence_table, fence_key) is not None:
+                return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
             if resume:
                 if entry.scheduler.active is None:
                     entry.scheduler.resume()
@@ -463,7 +580,7 @@ class WorkspaceWidgets:
                     "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
                     "frame_budget": _frame_budget_dict(None, entry.scheduler, scheduled=False),
                 }
-            force_full = entry.scheduler.take_full_repaint() or entry.prev_plan is None
+            force_full = entry.prev_plan is None or entry.scheduler._force_full
             patch, fail_reason = _schedule_diff(entry.prev_plan, plan, entry.scheduler, force_full=force_full)
             if patch is None:
                 stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
@@ -471,6 +588,9 @@ class WorkspaceWidgets:
                     "code": "refused", "stage": stage, "detail": fail_reason,
                     "frame_budget": _frame_budget_dict(None, entry.scheduler, scheduled=False),
                 }
+            if self._revalidate_fence(fence_table, fence_key) is not None:
+                return self._retire_entry_under_lock(entry, fence_table, fence_key, record_refusal=True)
+            entry.scheduler.take_full_repaint()
             entry.prev_plan = plan
             return _build_answer(admitted, nodes, plain, plan, patch, entry.scheduler, scheduled=True)
 
@@ -530,18 +650,19 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
         period_ns=SLOT_NS_120HZ, clock=time.perf_counter_ns, budget_ops=OPS_BUDGET_120HZ,
         quantum=OPS_BUDGET_120HZ, history=MAX_SCHEDULER_HISTORY,
     )
-    if sched.active is None:
+    with sched._lock:
+        start_epoch = sched.active
+        force_full_flag = sched._force_full
+    if start_epoch is None:
         sched.note_token()
         return {
             "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
             "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
         }
     if scheduler is None:
-        sched.take_full_repaint()
         force_full = prev_plan is None
     else:
-        was_forced = sched.take_full_repaint()
-        force_full = prev_plan is None or (was_forced and sched.attempts > 0)
+        force_full = prev_plan is None or (force_full_flag and sched.attempts > 0)
     patch, fail_reason = _schedule_diff(prev_plan, plan, sched, force_full=force_full)
     if patch is None:
         stage = "stop_fence" if fail_reason == "STOPPED" else "frame_budget"
@@ -549,6 +670,14 @@ def compile_widgets(doc, viewport=None, *, target="canvas2d", prev_plan=None, sc
             "code": "refused", "stage": stage, "detail": fail_reason,
             "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
         }
+    with sched._lock:
+        if sched.active != start_epoch:
+            sched.refused += 1
+            return {
+                "code": "refused", "stage": "stop_fence", "detail": "STOPPED",
+                "frame_budget": _frame_budget_dict(None, sched, scheduled=False),
+            }
+        sched._force_full = False
     return _build_answer(admitted, nodes, plain, plan, patch, sched, scheduled=True)
 
 

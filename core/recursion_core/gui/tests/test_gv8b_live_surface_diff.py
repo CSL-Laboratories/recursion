@@ -289,6 +289,291 @@ class WorkspaceWidgetsUnitTests(unittest.TestCase):
         self.assertEqual(f2["render_patch"]["reason"], "damage")
         self.assertEqual(f2["render_patch"]["prev_digest"], f1["plan"]["digest"])
 
+    def test_budget_ops_100_reserves_complete_draw_charge_before_publishing(self) -> None:
+        clock = fb.VirtualClock(start_ns=0)
+        sample = srp.compile_surface_plan(_doc(1), srp.Viewport(720, 900, 1000), target="canvas2d")
+        self.assertEqual(sample.estimated_ops, 38)
+        # Three 38-op plans require 3 * (1 + 38) = 117 ops, which exceeds budget_ops=100 in a single slot.
+        tracker = WorkspaceWidgets(max_sessions=4, budget_ops=100, clock=clock)
+
+        c1 = tracker.compile(_doc(1), session_id="ses-100")
+        c2 = tracker.compile(_doc(2), session_id="ses-100")
+        c3 = tracker.compile(_doc(3), session_id="ses-100")
+        self.assertEqual((c1["code"], c1["render_patch"]["full"]), ("ok", True))
+        self.assertEqual((c2["code"], c2["render_patch"]["full"]), ("ok", False))
+        self.assertEqual(c2["render_patch"]["prev_digest"], c1["plan"]["digest"])
+        self.assertEqual(
+            (c3["code"], c3["stage"], c3["detail"], c3["frame_budget"]["scheduled"]),
+            ("refused", "frame_budget", "FRAME_BUDGET_EXHAUSTED", False),
+        )
+        # Only two frames were published in slot 0; total frame_ops stayed within 100.
+        stats = tracker.session_stats("ses-100")
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["patches"], 2)
+        self.assertLessEqual(sum(stats["frame_ops"]), 100)
+
+        # Next 120 Hz slot resets budget cleanly and chains from c2 (not the refused c3).
+        clock.advance(fb.SLOT_NS_120HZ)
+        c4 = tracker.compile(_doc(4), session_id="ses-100")
+        self.assertEqual((c4["code"], c4["render_patch"]["full"]), ("ok", False))
+        self.assertEqual(c4["render_patch"]["prev_digest"], c2["plan"]["digest"])
+
+        # Caller-supplied scheduler with 70 ops queued ahead in INPUT_ECHO and budget_ops=100:
+        # 30 ops remaining < 39 required -> must refuse without draining INPUT_ECHO or leaking plan_ops.
+        sched = fb.FrameScheduler(period_ns=fb.SLOT_NS_120HZ, budget_ops=100, quantum=100, clock=clock)
+        self.assertTrue(sched.offer(fb.INPUT_ECHO, "echo", 70, lambda _o, _c: None))
+        refused = compile_widgets(_doc(1), scheduler=sched)
+        self.assertEqual(
+            (refused["code"], refused["stage"], refused["detail"], refused["frame_budget"]["scheduled"]),
+            ("refused", "frame_budget", "FRAME_BUDGET_EXHAUSTED", False),
+        )
+        # Drain slot 0's 70 INPUT_ECHO ops cleanly, advance to slot 1, and verify next compile succeeds!
+        sched.run_frame()
+        clock.advance(fb.SLOT_NS_120HZ)
+        ok_after = compile_widgets(_doc(1), scheduler=sched)
+        self.assertEqual((ok_after["code"], ok_after["render_patch"]["full"]), ("ok", True))
+
+    def test_atomic_stop_fence_blocks_in_flight_first_compile_and_post_eviction_race(self) -> None:
+        from recursion_core.gui import workspace_widgets as ww
+
+        def _run_worker(fn) -> tuple[threading.Thread, list[BaseException]]:
+            errors: list[BaseException] = []
+
+            def _wrapped() -> None:
+                try:
+                    fn()
+                except BaseException as exc:  # noqa: BLE001 - asserted on main thread
+                    errors.append(exc)
+
+            t = threading.Thread(target=_wrapped)
+            t.start()
+            return t, errors
+
+        # 1. Pause a first run widget compile right before entry acquisition AND right after entry
+        # acquisition while another thread completes stop_run_surfaces(); neither may return ok.
+        for pause_point in ("before_acquire", "after_acquire"):
+            with self.subTest(case="run_first_compile", pause_point=pause_point):
+                tracker = WorkspaceWidgets(max_sessions=4)
+                paused = threading.Event()
+                release = threading.Event()
+                orig_acquire = tracker._acquire_surface
+                results: list[dict] = []
+
+                def hooked_acquire(*args, **kwargs):
+                    if pause_point == "before_acquire":
+                        paused.set()
+                        if not release.wait(timeout=10):
+                            raise TimeoutError("release event timed out")
+                        return orig_acquire(*args, **kwargs)
+                    res = orig_acquire(*args, **kwargs)
+                    paused.set()
+                    if not release.wait(timeout=10):
+                        raise TimeoutError("release event timed out")
+                    return res
+
+                tracker._acquire_surface = hooked_acquire  # type: ignore[method-assign]
+                worker, errors = _run_worker(
+                    lambda: results.extend(tracker.widgets_for({"surface": _doc(1)}, session_id="run-race")[1]),
+                )
+                self.assertTrue(paused.wait(timeout=10))
+                self.assertGreaterEqual(tracker.stop_run_surfaces("run-race"), 1)
+                release.set()
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 1)
+                self.assertEqual((results[0]["code"], results[0]["stage"], results[0]["detail"]),
+                                 ("refused", "stop_fence", "STOPPED"))
+                _, follow = tracker.widgets_for({"surface": _doc(2)}, session_id="run-race")
+                self.assertEqual((follow[0]["code"], follow[0]["detail"]), ("refused", "STOPPED"))
+
+        # 2. Same race on stop_session() after a session was evicted from a 1-slot LRU.
+        for pause_point in ("before_acquire", "after_acquire"):
+            with self.subTest(case="session_post_eviction", pause_point=pause_point):
+                tracker = WorkspaceWidgets(max_sessions=1)
+                self.assertEqual(tracker.compile(_doc(1), session_id="ses-race")["code"], "ok")
+                self.assertEqual(tracker.compile(_doc(1), session_id="ses-evictor")["code"], "ok")
+                self.assertIsNone(tracker.session_stats("ses-race"))
+
+                paused = threading.Event()
+                release = threading.Event()
+                orig_acquire = tracker._acquire_surface
+                out: list[dict] = []
+
+                def hooked_session_acquire(*args, **kwargs):
+                    if pause_point == "before_acquire":
+                        paused.set()
+                        if not release.wait(timeout=10):
+                            raise TimeoutError("release event timed out")
+                        return orig_acquire(*args, **kwargs)
+                    res = orig_acquire(*args, **kwargs)
+                    paused.set()
+                    if not release.wait(timeout=10):
+                        raise TimeoutError("release event timed out")
+                    return res
+
+                tracker._acquire_surface = hooked_session_acquire  # type: ignore[method-assign]
+                worker, errors = _run_worker(lambda: out.append(tracker.compile(_doc(2), session_id="ses-race")))
+                self.assertTrue(paused.wait(timeout=10))
+                self.assertIsNotNone(tracker.stop_session("ses-race"))
+                release.set()
+                worker.join(timeout=10)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(errors, [])
+                self.assertEqual(len(out), 1)
+                self.assertEqual((out[0]["code"], out[0]["stage"], out[0]["detail"]),
+                                 ("refused", "stop_fence", "STOPPED"))
+
+        # 3. Orphaned entry race: entry evicted between _acquire_surface and entry.lock while Stop runs.
+        with self.subTest(case="orphaned_entry_evicted_before_stop"):
+            tracker = WorkspaceWidgets(max_sessions=1)
+            paused = threading.Event()
+            release = threading.Event()
+            orig_acquire = tracker._acquire_surface
+            out_orphan: list[dict] = []
+
+            def hooked_orphan_acquire(*args, **kwargs):
+                res = orig_acquire(*args, **kwargs)
+                if args and not paused.is_set():
+                    paused.set()
+                    if not release.wait(timeout=10):
+                        raise TimeoutError("release event timed out")
+                return res
+
+            tracker._acquire_surface = hooked_orphan_acquire  # type: ignore[method-assign]
+            worker, errors = _run_worker(lambda: out_orphan.append(tracker.compile(_doc(1), session_id="ses-orphan")))
+            self.assertTrue(paused.wait(timeout=10))
+            tracker._acquire_surface = orig_acquire  # type: ignore[method-assign]
+            self.assertEqual(tracker.compile(_doc(9), session_id="ses-other")["code"], "ok")
+            self.assertIsNotNone(tracker.stop_session("ses-orphan"))
+            release.set()
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(len(out_orphan), 1)
+            self.assertEqual((out_orphan[0]["code"], out_orphan[0]["stage"], out_orphan[0]["detail"]),
+                             ("refused", "stop_fence", "STOPPED"))
+
+        # 4. Refusal-vs-resume race: a refused compile paused after _acquire_surface must NEVER undo a
+        # resume_session() that completed before the refused compile enters entry.lock.
+        with self.subTest(case="refusal_cannot_undo_completed_resume"):
+            tracker = WorkspaceWidgets(max_sessions=4)
+            self.assertEqual(tracker.compile(_doc(1), session_id="ses-res")["code"], "ok")
+            self.assertEqual(tracker.stop_session("ses-res"), 1)
+
+            paused = threading.Event()
+            release = threading.Event()
+            orig_acquire = tracker._acquire_surface
+            out_ref: list[dict] = []
+
+            def hooked_ref_acquire(*args, **kwargs):
+                res = orig_acquire(*args, **kwargs)
+                paused.set()
+                if not release.wait(timeout=10):
+                    raise TimeoutError("release event timed out")
+                return res
+
+            tracker._acquire_surface = hooked_ref_acquire  # type: ignore[method-assign]
+            worker, errors = _run_worker(lambda: out_ref.append(tracker.compile(_doc(2), session_id="ses-res")))
+            self.assertTrue(paused.wait(timeout=10))
+            tracker._acquire_surface = orig_acquire  # type: ignore[method-assign]
+            resumed_epoch = tracker.resume_session("ses-res")
+            self.assertEqual(resumed_epoch, 2)
+            release.set()
+            worker.join(timeout=10)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual((out_ref[0]["code"], out_ref[0]["detail"]), ("refused", "STOPPED"))
+            # Session MUST still be active in epoch 2 with no fence!
+            after_resume = tracker.compile(_doc(3), session_id="ses-res")
+            self.assertEqual((after_resume["code"], after_resume["frame_budget"]["epoch"]), ("ok", 2))
+            self.assertTrue(after_resume["render_patch"]["full"])
+
+        # 5. Post-schedule fence revalidation: stop arriving DURING diff_render_plans refuses commit,
+        # clears prev_plan, and next compile after resume is a full repaint in epoch 2.
+        with self.subTest(case="stop_during_diff_render_plans"):
+            tracker = WorkspaceWidgets(max_sessions=4)
+            self.assertEqual(tracker.compile(_doc(1), session_id="ses-mid")["code"], "ok")
+            stop_entered = threading.Event()
+            stop_done = threading.Event()
+            stop_out: list[int | None] = []
+            orig_diff = ww.diff_render_plans
+
+            def hooked_diff(prev, curr, **kw):
+                out_patch = orig_diff(prev, curr, **kw)
+                stop_entered.set()
+                # Wait briefly until stop_session has inserted the fence into _stopped_sessions.
+                deadline = threading.Event()
+                for _ in range(200):
+                    with tracker._lock:
+                        if ww._namespaced_key("s", "ses-mid") in tracker._stopped_sessions:
+                            break
+                    deadline.wait(0.005)
+                return out_patch
+
+            ww.diff_render_plans = hooked_diff  # type: ignore[assignment]
+            try:
+                stop_worker, stop_errs = _run_worker(
+                    lambda: (stop_entered.wait(timeout=10), stop_out.append(tracker.stop_session("ses-mid")),
+                             stop_done.set()),
+                )
+                mid_reply = tracker.compile(_doc(2), session_id="ses-mid")
+                self.assertTrue(stop_done.wait(timeout=10))
+                stop_worker.join(timeout=10)
+                self.assertFalse(stop_worker.is_alive())
+                self.assertEqual(stop_errs, [])
+            finally:
+                ww.diff_render_plans = orig_diff  # type: ignore[assignment]
+
+            self.assertEqual((mid_reply["code"], mid_reply["stage"], mid_reply["detail"]),
+                             ("refused", "stop_fence", "STOPPED"))
+            self.assertEqual(stop_out, [1])
+            after = tracker.compile(_doc(3), session_id="ses-mid", resume=True)
+            self.assertEqual((after["code"], after["frame_budget"]["epoch"]), ("ok", 2))
+            self.assertTrue(after["render_patch"]["full"])
+
+        # 6. Standalone compile_widgets preserves _force_full when caller's scheduler stops mid-diff.
+        with self.subTest(case="compile_widgets_preserves_force_full_on_concurrent_stop"):
+            sched = fb.FrameScheduler(period_ns=fb.SLOT_NS_120HZ, budget_ops=srp.OPS_BUDGET_120HZ)
+            orig_diff = ww.diff_render_plans
+
+            def stop_during_diff(prev, curr, **kw):
+                res = orig_diff(prev, curr, **kw)
+                sched.stop()
+                return res
+
+            ww.diff_render_plans = stop_during_diff  # type: ignore[assignment]
+            try:
+                res = compile_widgets(_doc(1), scheduler=sched)
+            finally:
+                ww.diff_render_plans = orig_diff  # type: ignore[assignment]
+            self.assertEqual((res["code"], res["stage"], res["detail"]), ("refused", "stop_fence", "STOPPED"))
+            self.assertTrue(sched.take_full_repaint())
+
+        # 7. STOP_CONFIRM lane calling stop() ahead of VIEWPORT must report STOPPED (not FRAME_BUDGET_EXHAUSTED).
+        with self.subTest(case="stop_confirm_lane_reports_stopped"):
+            sched = fb.FrameScheduler(period_ns=fb.SLOT_NS_120HZ, budget_ops=2048, clock=fb.VirtualClock(0))
+            self.assertTrue(sched.offer(fb.STOP_CONFIRM, "approve", 1, lambda _o, _c: sched.stop()))
+            res = compile_widgets(_doc(1), scheduler=sched)
+            self.assertEqual((res["code"], res["stage"], res["detail"]), ("refused", "stop_fence", "STOPPED"))
+            self.assertIsNone(sched.active)
+
+        # 8. stop_session preserves the true retired epoch even after fence-table eviction.
+        with self.subTest(case="stop_session_preserves_retired_epoch_after_fence_eviction"):
+            tracker = WorkspaceWidgets(max_sessions=4, max_stopped=1)
+            self.assertEqual(tracker.compile(_doc(1), session_id="a")["code"], "ok")
+            self.assertEqual(tracker.stop_session("a"), 1)
+            self.assertEqual(tracker.resume_session("a"), 2)
+            self.assertEqual(tracker.stop_session("a"), 2)
+            # Evict "a" from the 1-entry fence table while "a"'s surface stays cached.
+            self.assertEqual(tracker.stop_session("b"), 1)
+            # Re-stopping "a" must report true retired epoch 2 (never placeholder 1).
+            self.assertEqual(tracker.stop_session("a"), 2)
+            # Even after evicting "a"'s surface entry, resume must advance past epoch 2 -> epoch 3!
+            for idx in range(5):
+                self.assertEqual(tracker.compile(_doc(idx), session_id=f"fill-{idx}")["code"], "ok")
+            self.assertEqual(tracker.resume_session("a"), 3)
+
     def test_long_run_ids_and_namespace_isolation_never_collide_or_miss_stop_fence(self) -> None:
         clock = fb.VirtualClock(start_ns=0)
         tracker = WorkspaceWidgets(max_sessions=16, clock=clock)

@@ -214,44 +214,62 @@ class TestCheckedLocalControlAPIKeepAlive(unittest.TestCase):
         starter = lambda p: {"cgroup": f"local-run:{p['run_id']}", "terminate": lambda: None, "is_alive": lambda: False}
         routes = {"claude_code": {"starter": starter}, "codex": {"starter": starter}}
         with compose_local_runtime(state_dir, rt_dir, routes=routes) as rt:
-            with rt.checked_api() as api:
-                direct_ms: list[float] = []
-                transport_ms: list[float] = []
-                for batch in range(3):
-                    rd = rt.control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": f"rd-{batch}"})
-                    rt_r = api.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": f"rt-{batch}"})
-                    self.assertEqual((rd["code"], rt_r["code"]), ("started", "started"))
-                    pid_d, pid_t = rd["run"]["run_id"], rt_r["run"]["run_id"]
-                    for idx in range(8):
-                        for caller, pid, tag, bucket in (
-                            (rt.control, pid_d, "d", direct_ms),
-                            (api, pid_t, "t", transport_ms),
-                        ):
+            orig_answer = rt.control._answer
+            ans_lock, ans_tls = threading.Lock(), threading.local()
+            handler_ms = [0.0]
+
+            def timed_control_answer(*args, **kwargs):
+                depth = getattr(ans_tls, "depth", 0) + 1; ans_tls.depth = depth
+                t_h = time.perf_counter() if depth == 1 else 0.0
+                try: return orig_answer(*args, **kwargs)
+                finally:
+                    if depth == 1:
+                        dt = (time.perf_counter() - t_h) * 1000.0
+                        with ans_lock: handler_ms[0] += dt
+                    ans_tls.depth = depth - 1
+
+            rt.control._answer = timed_control_answer  # type: ignore[method-assign]
+            try:
+                with rt.checked_api() as api:
+                    transport_ms, server_ms, overhead_ms = [], [], []
+                    for batch in range(3):
+                        rt_r = api.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": f"rt-{batch}"})
+                        self.assertEqual(rt_r["code"], "started", rt_r)
+                        pid_t = rt_r["run"]["run_id"]
+                        for idx in range(8):
+                            with ans_lock:
+                                handler_ms[0] = 0.0
                             t0 = time.perf_counter()
-                            sp = caller.call("subagent.spawn", {
-                                "parent_run_id": pid, "thread_id": pid,
-                                "target_engine": "codex", "role": "worker", "prompt": f"{tag}-{batch}-{idx}",
+                            sp = api.call("subagent.spawn", {
+                                "parent_run_id": pid_t, "thread_id": pid_t,
+                                "target_engine": "codex", "role": "worker", "prompt": f"t-{batch}-{idx}",
                             })
                             self.assertEqual(sp["code"], "ok", sp)
-                            msg = caller.call("thread.message.send", {
-                                "thread_id": pid, "from_agent_id": pid,
-                                "to_agent_id": sp["subagent_id"], "body": f"{tag}m-{batch}-{idx}",
+                            msg = api.call("thread.message.send", {
+                                "thread_id": pid_t, "from_agent_id": pid_t,
+                                "to_agent_id": sp["subagent_id"], "body": f"tm-{batch}-{idx}",
                             })
                             self.assertEqual(msg["code"], "ok", msg)
+                            wall = (time.perf_counter() - t0) * 1000.0
+                            with ans_lock: srv = handler_ms[0]
+                            self.assertGreaterEqual(wall, srv, f"wall={wall:.3f}ms < srv={srv:.3f}ms")
                             if batch > 0 or idx >= 2:
-                                bucket.append((time.perf_counter() - t0) * 1000.0)
-                direct_p50, direct_p95 = _pct(direct_ms, 0.50), _pct(direct_ms, 0.95)
-                transport_p50, transport_p95 = _pct(transport_ms, 0.50), _pct(transport_ms, 0.95)
-                overhead_p50, overhead_p95 = transport_p50 - direct_p50, transport_p95 - direct_p95
-                self.assertEqual(rt.server.accepted, 1)
-                self.assertLess(overhead_p50, 8.0, f"transport overhead p50={overhead_p50:.3f}ms >= 8.0ms")
-                print(json.dumps({
-                    "probe": "gv10a_real_transport_spawn_send",
-                    "direct_p50_ms": round(direct_p50, 3), "direct_p95_ms": round(direct_p95, 3),
-                    "transport_p50_ms": round(transport_p50, 3), "transport_p95_ms": round(transport_p95, 3),
-                    "overhead_p50_ms": round(overhead_p50, 3), "overhead_p95_ms": round(overhead_p95, 3),
-                    "server_accepted": rt.server.accepted, "samples": len(transport_ms),
-                }, sort_keys=True), flush=True)
+                                transport_ms.append(wall); server_ms.append(srv); overhead_ms.append(wall - srv)
+                    server_p50, server_p95 = _pct(server_ms, 0.50), _pct(server_ms, 0.95)
+                    transport_p50, transport_p95 = _pct(transport_ms, 0.50), _pct(transport_ms, 0.95)
+                    overhead_p50, overhead_p95 = _pct(overhead_ms, 0.50), _pct(overhead_ms, 0.95)
+                    self.assertEqual(rt.server.accepted, 1); self.assertGreater(server_p50, 0.0)
+                    self.assertLess(overhead_p50, 12.0, f"transport overhead p50={overhead_p50:.3f}ms >= 12.0ms")
+                    self.assertLess(overhead_p95, 20.0, f"transport overhead p95={overhead_p95:.3f}ms >= 20.0ms")
+                    print(json.dumps({
+                        "probe": "gv10a_real_transport_spawn_send", "server_accepted": rt.server.accepted,
+                        "samples": len(transport_ms), "server_p50_ms": round(server_p50, 3),
+                        "server_p95_ms": round(server_p95, 3), "transport_p50_ms": round(transport_p50, 3),
+                        "transport_p95_ms": round(transport_p95, 3), "overhead_p50_ms": round(overhead_p50, 3),
+                        "overhead_p95_ms": round(overhead_p95, 3),
+                    }, sort_keys=True), flush=True)
+            finally:
+                rt.control._answer = orig_answer  # type: ignore[method-assign]
 
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP)
     def test_per_call_endpoint_check_drops_cached_socket_on_tamper_delete_or_rotation(self) -> None:

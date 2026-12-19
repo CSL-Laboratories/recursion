@@ -52,12 +52,25 @@ def close_socket_quietly(sock: socket.socket | None) -> None:
         sock.close()
 
 
-def send_all_track_zero(sock: socket.socket, data: bytes) -> None:
-    """Write all bytes in ``data``, raising ``StalePooledWriteError`` iff peer fails at 0 bytes sent."""
+def send_all_track_zero(
+    sock: socket.socket,
+    data: bytes,
+    *,
+    deadline_at: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Write all bytes in ``data`` within ``deadline_at``, raising ``StalePooledWriteError`` at 0 bytes sent."""
     view, sent = memoryview(data), 0
+    settimeout = getattr(sock, "settimeout", None)
     while sent < len(view):
+        if deadline_at is not None:
+            rem = deadline_at - clock()
+            if rem <= 0:
+                raise TimeoutError("egress write timeout")
+            if callable(settimeout):
+                settimeout(max(0.001, rem))
         try:
-            written = sock.send(view[sent:])
+            written = sock.send(view[sent:sent + 65536])
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             if sent == 0:
                 raise StalePooledWriteError("pooled socket closed before write") from None

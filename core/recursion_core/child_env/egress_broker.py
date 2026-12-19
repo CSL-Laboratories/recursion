@@ -644,7 +644,7 @@ def _send_all_cancellable(sock: socket.socket, data: bytes, *,
             sock.settimeout(max(0.001, _need_rem(cancel_event, deadline_at, clock, "write")))
         try:
             if track_zero_send and callable(getattr(sock, "send", None)):
-                send_all_track_zero(sock, data)
+                send_all_track_zero(sock, data, deadline_at=deadline_at, clock=clock)
             else:
                 sock.sendall(data)
         except (TimeoutError, socket.timeout):

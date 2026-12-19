@@ -24,7 +24,7 @@ import unittest
 from unittest import mock
 
 from recursion_core.child_env import egress_broker as eb
-from recursion_core.child_env._egress_pool import EgressConnectionPool
+from recursion_core.child_env._egress_pool import EgressConnectionPool, StalePooledWriteError, send_all_track_zero
 from recursion_core.control_transport.errors import TransportBusy
 from recursion_core.control_transport.framing import encode_frame, read_frame, write_frame
 from recursion_core.control_transport.unix import BUSY_FRAME
@@ -256,6 +256,88 @@ class TestUdsInodePinningAndRequestHeaderSafety(unittest.TestCase):
                 with self.assertRaises(eb.EgressRefused) as err:
                     eb._format_http_request(loop_target, "POST", "/v1", {bad_hdr: "chunked"}, b"{}")
                 self.assertEqual(err.exception.cause, "header_not_allowed")
+
+    def test_pooled_write_preserves_overall_deadline_against_slow_draining_reader(self) -> None:
+        loop_target = eb.EgressTarget("loopback_http", "http", "127.0.0.1", 8080, "/v1", "http://127.0.0.1:8080",
+                                      resolved_ips=("127.0.0.1",))
+
+        # 1. Deterministic synthetic-clock verification: remaining timeout shrinks before every send().
+        now = [100.0]
+        timeouts_seen: list[float] = []
+
+        class _SlowPartialSock:
+            def settimeout(self, t: float) -> None:
+                timeouts_seen.append(round(t, 4))
+
+            def send(self, buf: memoryview) -> int:
+                now[0] += 0.02
+                return min(1, len(buf))
+
+        with eb.EgressBroker() as broker:
+            with self.assertRaises(eb.EgressTimeout):
+                broker.write_http_request(
+                    _SlowPartialSock(), loop_target, "POST", "/v1", {}, b"abcdef",
+                    timeout_s=0.05, cancel_event=None, clock=lambda: now[0], track_zero_send=True,
+                )
+        # First settimeout in _send_all_cancellable (0.05), then shrinking per chunk inside send_all_track_zero.
+        self.assertEqual(timeouts_seen, [0.05, 0.05, 0.03, 0.01])
+
+        # Zero-bytes-sent BrokenPipeError still raises StalePooledWriteError when deadline is active.
+        class _DeadAtZeroSock:
+            def settimeout(self, _t: float) -> None:
+                pass
+
+            def send(self, _buf: memoryview) -> int:
+                raise BrokenPipeError("peer gone before first byte")
+
+        with self.assertRaises(StalePooledWriteError):
+            send_all_track_zero(_DeadAtZeroSock(), b"hello", deadline_at=time.monotonic() + 1.0)
+
+        # 2. Real socketpair reproduction: slow reader drains 64 KiB every 15 ms (< 50 ms timeout_s),
+        #    so every individual send() unblocks before 50 ms and ONLY overall deadline tracking fires EgressTimeout.
+        writer, reader = socket.socketpair()
+        self.addCleanup(writer.close)
+        self.addCleanup(reader.close)
+        for sock, opt in ((writer, socket.SO_SNDBUF), (reader, socket.SO_RCVBUF)):
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, opt, 4096)
+            except OSError:
+                pass
+        stop_reader = threading.Event()
+        self.addCleanup(stop_reader.set)
+
+        def slow_drain() -> None:
+            reader.settimeout(0.05)
+            while not stop_reader.is_set():
+                try:
+                    data = reader.recv(65536)
+                    if not data:
+                        break
+                except (TimeoutError, socket.timeout):
+                    continue
+                except OSError:
+                    break
+                stop_reader.wait(0.015)
+
+        drainer = threading.Thread(target=slow_drain, daemon=True)
+        drainer.start()
+        # 2 MiB guarantees >= 32 chunks across Windows, Linux, and macOS (~480 ms if deadline were reset per send).
+        payload = b"x" * (2 * 1024 * 1024)
+        try:
+            with eb.EgressBroker() as broker:
+                t0 = time.perf_counter()
+                with self.assertRaises(eb.EgressTimeout):
+                    broker.write_http_request(
+                        writer, loop_target, "POST", "/v1", {}, payload,
+                        timeout_s=0.05, cancel_event=None, track_zero_send=True,
+                    )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertLess(elapsed_ms, 300.0, f"pooled write exceeded overall deadline: {elapsed_ms:.1f}ms")
+        finally:
+            stop_reader.set()
+            writer.close()
+            reader.close()
+            drainer.join(2.0)
 
 
 if __name__ == "__main__":

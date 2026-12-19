@@ -5,9 +5,11 @@ Classic-Chatbot workspace (``gui.workspace``) may call through ``POST /v1/contro
 registers: it opens nothing, starts no thread and reads no state. It registers no method handler
 and no service, so the admission gate and every table answer stay what they were.
 
-Importing this module binds the S1 widget compiler (``gui.workspace_widgets`` over
-``gui.surface_ir`` and ``gui.surface_render_plan``) into the daemon's composition: both modules
-are reached from the shipped entrypoints through this registrant and through ``gui.surface``.
+Importing this module binds the S1 widget compiler (``gui.workspace_widgets.WorkspaceWidgets``
+and ``compile_widgets`` over ``gui.surface_ir``, ``gui.surface_render_plan`` with
+``diff_render_plans``, and ``tui.frame_budget.FrameScheduler``) into the daemon's composition:
+these modules are reached from the shipped entrypoints through this registrant and through
+``gui.surface``.
 
 ``bind_page(client, control, hooks)`` is called once by the composition root
 (``daemon/__main__.py``), after ``compose_control`` and before the page is served. It wraps the
@@ -25,9 +27,12 @@ import logging
 from recursion_core.control.hooks import DEVICE
 
 from .client import PAGE_CONTROL
-from .workspace_widgets import compile_widgets
+from .workspace_widgets import WorkspaceWidgets, compile_widgets
 
-__all__ = ["PAGE_METHODS", "WIDGET_COMPILER", "bind_page", "page_transport", "register"]
+__all__ = [
+    "PAGE_METHODS", "WIDGET_COMPILER", "WIDGET_TRACKER", "WorkspaceWidgets",
+    "bind_page", "page_transport", "register",
+]
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +43,7 @@ PAGE_METHODS = frozenset({
     "run.list", "run.start", "run.status",
 })
 WIDGET_COMPILER = compile_widgets
+WIDGET_TRACKER = WorkspaceWidgets
 _MAX_PAGE_BODY = 1 << 20
 
 

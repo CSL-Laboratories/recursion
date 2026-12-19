@@ -37,7 +37,7 @@ from collections import OrderedDict
 from ..routes.engines import MATURITY, ROUTED
 from .client import ControlError
 from .workspace_stream import StreamAccumulator, usage_of
-from .workspace_widgets import compile_widgets, widgets_for
+from .workspace_widgets import WorkspaceWidgets, extract_documents
 
 __all__ = ["ENGINE_META", "SCHEMA", "BadInput", "WorkspaceBridge"]
 
@@ -138,6 +138,7 @@ class WorkspaceBridge:
         self._sessions: OrderedDict = OrderedDict()   # bridged sessions, oldest first
         self._runs: OrderedDict = OrderedDict()       # run_id -> lineage and last seen state
         self._streams: OrderedDict = OrderedDict()    # run_id -> bounded StreamAccumulator
+        self._widgets = WorkspaceWidgets()
 
     # -- the control API ---------------------------------------------------------------------
     def _control(self, method, params) -> dict:
@@ -349,15 +350,23 @@ class WorkspaceBridge:
 
     def _ingest_stream(self, run_id: str, output) -> dict:
         with self._lock:
-            acc = self._streams.get(run_id)
-            if acc is None:
-                acc = StreamAccumulator()
-                self._streams[run_id] = acc
+            slot = self._streams.get(run_id)
+            if slot is None:
+                acc, before = StreamAccumulator(), 0
+                slot = [acc, 0]
+                self._streams[run_id] = slot
                 while len(self._streams) > MAX_RUNS:
                     self._streams.popitem(last=False)
             else:
+                acc, before = slot
                 self._streams.move_to_end(run_id)
-            return acc.ingest(output)
+            streamed = acc.ingest(output)
+            after = streamed["lines"]
+            slot[1] = after
+            delta = max(0, after - before)
+        if delta > 0:
+            self._widgets.note_run_updates(run_id, count=delta)
+        return streamed
 
     # -- reads -------------------------------------------------------------------------------
     def run_status(self, params) -> dict:
@@ -368,10 +377,17 @@ class WorkspaceBridge:
             return {"code": answer.get("code"), "detail": answer.get("detail"), "run_id": run_id}
         streamed = self._ingest_stream(run_id, run.get("output"))
         result = run.get("result") if type(run.get("result")) is dict else None
-        text, widgets = widgets_for(result, params.get("viewport")) if result else ("", [])
+        text, widgets = (
+            self._widgets.widgets_for(result, params.get("viewport"), session_id=run_id)
+            if result else ("", [])
+        )
         if not text:
-            text, more = widgets_for({"text": streamed["text"]}, params.get("viewport"))
-            widgets = widgets or more
+            if widgets:
+                text, _ = extract_documents(streamed["text"])
+            else:
+                text, widgets = self._widgets.widgets_for(
+                    {"text": streamed["text"]}, params.get("viewport"), session_id=run_id,
+                )
         state = run.get("state") if type(run.get("state")) is str else "unknown"
         done = state not in LIVE_STATES
         self._note_run(run_id, state=state, engine=run.get("engine") if type(run.get("engine")) is str else None)
@@ -416,8 +432,27 @@ class WorkspaceBridge:
         state = data.get("state") if type(data.get("state")) is str else None
         if state is not None:
             self._note_run(run_id, state=state)
+        self._stop_surface_for_run(run_id)
         return {"code": data.get("code") if type(data.get("code")) is str else "not reported", "sent": True,
                 "state": state or "not reported", "run_id": run_id, "answer": _bounded(data, 8192)}
+
+    def _stop_surface_for_run(self, run_id: str) -> None:
+        self._widgets.stop_run_surfaces(run_id)
+
+    def surface_compile(self, params) -> dict:
+        session_id = _ident(params, "session_id", _RUN, required=False)
+        target = params.get("target")
+        scroll_y = params.get("scroll_y")
+        resume = params.get("resume", False)
+        if type(resume) is not bool:
+            raise BadInput("resume")
+        return self._widgets.compile(
+            params.get("doc"), params.get("viewport"),
+            target="canvas2d" if target is None else target,
+            session_id=session_id,
+            scroll_y=0 if scroll_y is None else scroll_y,
+            resume=resume,
+        )
 
     # -- the dispatch table ------------------------------------------------------------------
     def dispatch(self, op, params) -> dict:
@@ -433,7 +468,7 @@ class WorkspaceBridge:
             "session.turn": self.session_turn, "session.status": self.session_status,
             "run.list": lambda p: self.runs(), "run.start": self.run_start, "run.status": self.run_status,
             "subagent.spawn": self.subagent, "lineage": lambda p: {"code": "ok", "lineage": self.lineage()},
-            "surface.compile": lambda p: compile_widgets(p.get("doc"), p.get("viewport")),
+            "surface.compile": self.surface_compile,
         }
         handler = table.get(op) if type(op) is str else None
         if handler is None:

@@ -31,6 +31,8 @@ function canonicalPath(target) {
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = absPath("..", HERE);
 export const DELEGATE_RELPATH = join("desktop", "tests", "run_test_ui.mjs");
+export const MEASURE_FPS_RELPATH = join("desktop", "tests", "measure_surface_fps.mjs");
+export const MIN_SURFACE_FPS = 120;
 export const PROBE_NAME = "interactive_agent_human_surface";
 export const E2E_SCRIPTS = Object.freeze([
   join("desktop", "tests", "e2e", "run_ui_e2e.mjs"),
@@ -124,7 +126,92 @@ export function delegateToRunner(runnerPath, argv, cwd) {
   return typeof res.status === "number" ? res.status : 1;
 }
 
-export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stderr = process.stderr) {
+function failedFpsMetrics(reason) {
+  return {
+    probe: PROBE_NAME,
+    metric: "fps",
+    value: 0,
+    fps: 0,
+    frame_p99_ms: 0,
+    limit: MIN_SURFACE_FPS,
+    fps_limit: MIN_SURFACE_FPS,
+    unit: "hz",
+    fps_unit: "hz",
+    frames: 0,
+    passed: false,
+    reason,
+  };
+}
+
+function parseLastJsonLine(text) {
+  const lines = String(text || "").split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        return JSON.parse(trimmed);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function validateFpsMetrics(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+  }
+  const shapeOk = raw.probe === PROBE_NAME
+    && raw.metric === "fps"
+    && typeof raw.fps === "number" && Number.isFinite(raw.fps) && raw.fps >= 0
+    && typeof raw.value === "number" && Number.isFinite(raw.value) && raw.value === raw.fps
+    && typeof raw.frame_p99_ms === "number" && Number.isFinite(raw.frame_p99_ms) && raw.frame_p99_ms >= 0
+    && Number.isInteger(raw.frames) && raw.frames >= MIN_SURFACE_FPS
+    && raw.limit === MIN_SURFACE_FPS && raw.fps_limit === MIN_SURFACE_FPS
+    && raw.unit === "hz" && raw.fps_unit === "hz"
+    && typeof raw.passed === "boolean";
+  if (!shapeOk) {
+    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+  }
+  const meetsFps = raw.fps >= MIN_SURFACE_FPS;
+  const passed = meetsFps && raw.passed === true;
+  const normalized = passed ? raw : { ...raw, passed: false };
+  const reason = passed ? "ok" : (meetsFps ? "fps_probe_failed" : "fps_below_budget");
+  return { ok: passed, reason, metrics: normalized };
+}
+
+function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = 60_000) {
+  if (typeof measureFps === "function") {
+    return validateFpsMetrics(measureFps());
+  }
+  const full = join(root, MEASURE_FPS_RELPATH);
+  if (!existsSync(full)) {
+    return { ok: false, reason: "fps_probe_missing", metrics: failedFpsMetrics("fps_probe_missing") };
+  }
+  const res = spawnSync(process.execPath, [full], { cwd: root, encoding: "utf8", env: process.env, timeout: timeoutMs });
+  if (res.error) {
+    const reason = res.error.code === "ETIMEDOUT" ? "fps_probe_timeout" : "fps_probe_spawn_error";
+    stderr.write(`failed to run surface FPS probe ${full}: ${res.error.message}\n`);
+    return { ok: false, reason, metrics: failedFpsMetrics(reason) };
+  }
+  const parsed = parseLastJsonLine(res.stdout);
+  if (parsed === null) {
+    if (res.stderr) stderr.write(res.stderr);
+    return { ok: false, reason: "fps_probe_malformed_json", metrics: failedFpsMetrics("fps_probe_malformed_json") };
+  }
+  const checked = validateFpsMetrics(parsed);
+  if (res.status !== 0 && checked.ok) {
+    return {
+      ok: false,
+      reason: "fps_probe_nonzero_exit",
+      metrics: { ...checked.metrics, passed: false, reason: "fps_probe_nonzero_exit" },
+    };
+  }
+  return checked;
+}
+
+export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stderr = process.stderr, options = {}) {
   const root = absPath(repoRoot);
   const failures = [];
   let e2eChecked = 0;
@@ -152,7 +239,16 @@ export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stde
       failures.push({ kind: "js_suite", file: rel.replaceAll("\\", "/"), status: typeof res.status === "number" ? res.status : 1 });
     } else jsPassed += 1;
   }
-  const passed = failures.length === 0 && e2eChecked === E2E_SCRIPTS.length && jsPassed === suites.length && suites.length > 0;
+  const fpsCheck = runOfflineSurfaceFps(root, stderr, options.measureFps ?? null);
+  writeJson(stdout, fpsCheck.metrics);
+  if (!fpsCheck.ok) {
+    failures.push({ kind: "surface_fps", reason: fpsCheck.reason, fps: fpsCheck.metrics.fps, limit: MIN_SURFACE_FPS });
+  }
+  const passed = failures.length === 0
+    && e2eChecked === E2E_SCRIPTS.length
+    && jsPassed === suites.length
+    && suites.length > 0
+    && fpsCheck.ok;
   const summary = { probe: PROBE_NAME, mode: "ci", e2e_checked: e2eChecked, js_suites: jsPassed, passed };
   if (!passed) summary.failures = failures;
   writeJson(stdout, summary);

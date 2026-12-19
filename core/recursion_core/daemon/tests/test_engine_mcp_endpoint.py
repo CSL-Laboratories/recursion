@@ -26,7 +26,7 @@ from recursion_core.control_transport import UnixControlServer, with_ping_health
 from recursion_core.daemon import Daemon, Registry, control_adapter as adapter, launcher
 from recursion_core.daemon._mcp_endpoint import (
     ENGINE_MCP_ALLOWED_METHODS,
-    ENGINE_MCP_SUBDIR,
+    ENGINE_MCP_SOCKET_NAME,
     MAX_LINEAGE_DEPTH,
     EngineMcpHandler,
     PeerCgroupUnreadable,
@@ -419,7 +419,7 @@ class RouteStarterMcpSocketRoutingTest(unittest.TestCase):
 
     def test_prepare_route_mcp_request_routes_to_engine_mcp_and_blocks_owner_socket(self) -> None:
         owner_sock = "/run/user/1000/recursion/control.sock"
-        engine_sock = "/run/user/1000/recursion/engine-mcp/control.sock"
+        engine_sock = "/run/user/1000/recursion/mcp.sock"
 
         # 1. Default inactive route stays completely untouched.
         req_plain = {"route": {"engine": "claude_code", "model": "m1"}}
@@ -477,7 +477,7 @@ class RouteStarterMcpSocketRoutingTest(unittest.TestCase):
 
     def test_route_starter_injects_engine_mcp_socket_and_refuses_unadmitted_owner_socket(self) -> None:
         owner_sock = "/run/user/1000/recursion/control.sock"
-        engine_sock = "/run/user/1000/recursion/engine-mcp/control.sock"
+        engine_sock = "/run/user/1000/recursion/mcp.sock"
         seen_requests: list[dict] = []
 
         class _StubService:
@@ -552,9 +552,10 @@ class LiveUnixEngineMcpEndpointTest(unittest.TestCase):
         mcp_server.start()
         self.addCleanup(mcp_server.close)
 
-        mcp_dir = rt_dir / ENGINE_MCP_SUBDIR
-        self.assertEqual(0o700, stat.S_IMODE(os.lstat(mcp_dir).st_mode))
+        self.assertEqual(0o700, stat.S_IMODE(os.lstat(rt_dir).st_mode))
         self.assertEqual(0o600, stat.S_IMODE(os.lstat(mcp_server.path).st_mode))
+        self.assertEqual(str(rt_dir / ENGINE_MCP_SOCKET_NAME), mcp_server.path)
+        self.assertLess(len(os.fsencode(mcp_server.path)), len(os.fsencode(owner_server.path)))
 
         with (
             mock.patch.object(adapter, "peer_is_engine", return_value=True),
@@ -667,7 +668,7 @@ class LiveUnixEngineMcpEndpointTest(unittest.TestCase):
             routes={},
         )
         try:
-            expected = str(rt_dir / "recursion" / ENGINE_MCP_SUBDIR / "control.sock")
+            expected = str(rt_dir / "recursion" / ENGINE_MCP_SOCKET_NAME)
             self.assertEqual(expected, composed.engine_mcp_socket)
             self.assertIsNotNone(composed.mcp_server)
             self.assertEqual(expected, composed.control.starter._engine_mcp_socket)
@@ -688,6 +689,40 @@ class LiveUnixEngineMcpEndpointTest(unittest.TestCase):
         finally:
             composed.close()
         self.assertFalse(os.path.exists(expected))
+
+    @unittest.skipUnless(_IS_LINUX_LAUNCHER, "compose_control requires Linux launcher platform")
+    def test_compose_control_preserves_long_runtime_socket_paths_up_to_107_bytes(self) -> None:
+        # Codex P2 regression: a 104-byte owner control.sock path (valid <= 107 bytes) must start cleanly.
+        state_dir = self.tmp / "long-state"
+        cfg_dir = self.tmp / "long-cfg"
+        for d in (state_dir, cfg_dir):
+            d.mkdir(mode=0o700)
+        base = Path(tempfile.mkdtemp(prefix="rec-l-"))
+        self.addCleanup(lambda: shutil.rmtree(base, ignore_errors=True))
+        os.chmod(base, 0o700)
+        # Pad XDG_RUNTIME_DIR so <xdg>/recursion/control.sock is exactly 104 bytes (97..107 range).
+        suffix_len = 104 - len(os.fsencode(str(base))) - len("/recursion/control.sock") - 1
+        self.assertGreater(suffix_len, 4)
+        long_xdg = base / ("a" * suffix_len)
+        long_xdg.mkdir(mode=0o700)
+        owner_expected = str(long_xdg / "recursion" / "control.sock")
+        self.assertEqual(104, len(os.fsencode(owner_expected)))
+        daemon = Daemon(Registry(state_dir), launcher.EngineUnitManager(), boot_id=lambda: "boot-long-1")
+        self.addCleanup(daemon.close)
+        composed = adapter.compose_control(
+            daemon,
+            state_dir,
+            environ={"XDG_RUNTIME_DIR": str(long_xdg), "XDG_CONFIG_HOME": str(cfg_dir), "PATH": "/usr/bin:/bin"},
+            routes={},
+        )
+        try:
+            self.assertEqual(owner_expected, composed.server.path)
+            self.assertEqual(str(long_xdg / "recursion" / ENGINE_MCP_SOCKET_NAME), composed.engine_mcp_socket)
+            self.assertEqual(100, len(os.fsencode(composed.engine_mcp_socket)))
+            self.assertTrue(os.path.exists(composed.engine_mcp_socket))
+        finally:
+            composed.close()
+        self.assertFalse(os.path.exists(composed.engine_mcp_socket))
 
 
 from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401

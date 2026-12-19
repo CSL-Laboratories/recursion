@@ -1,7 +1,7 @@
 """Scoped daemon-owned AF_UNIX listener and lineage guard for engine-launched MCP servers.
 
 Owner-only ``<runtime_dir>/control.sock`` still refuses every peer inside ``recursion-run-*``.
-Engine-injected MCP servers connect to ``<runtime_dir>/engine-mcp/control.sock`` (0700 dir,
+Engine-injected MCP servers connect to ``<runtime_dir>/mcp.sock`` (0700 dir,
 0600 socket, ``SO_PEERCRED`` same-UID) with a closed MCP method allowlist and kernel-verified
 ``/proc/<pid>/cgroup`` lineage enforcement for ``run.start``, ``subagent.spawn``, and ``run.stop``.
 """
@@ -25,12 +25,12 @@ from . import RUN_ID
 from ._flight_bridge import _find_retained_start
 
 __all__ = [
-    "ENGINE_MCP_ALLOWED_METHODS", "ENGINE_MCP_SUBDIR", "EngineMcpHandler", "MAX_LINEAGE_DEPTH",
+    "ENGINE_MCP_ALLOWED_METHODS", "ENGINE_MCP_SOCKET_NAME", "EngineMcpHandler", "MAX_LINEAGE_DEPTH",
     "PeerCgroupUnreadable", "RunLineageStore", "admit_engine_mcp_peer", "build_engine_mcp_server",
     "current_caller_run_id", "peer_run_id", "prepare_route_mcp_request",
 ]
 
-ENGINE_MCP_SUBDIR = "engine-mcp"
+ENGINE_MCP_SOCKET_NAME = "mcp.sock"
 MAX_LINEAGE_DEPTH = 16
 _MAX_CGROUP_BYTES = 65536
 _UNIT_CGROUP_RE = re.compile(r"^recursion-run-([a-zA-Z0-9_-]{1,64})\.service$")
@@ -134,7 +134,7 @@ def _peer_uid_matches(cred: Any) -> bool:
 
 
 def admit_engine_mcp_peer(cred: Any) -> bool:
-    """Admission callback for ``engine-mcp/control.sock``: fail closed on unreadable cgroups or bad UID."""
+    """Admission callback for ``<runtime_dir>/mcp.sock``: fail closed on unreadable cgroups or bad UID."""
     if not _peer_uid_matches(cred):
         return False
     try:
@@ -249,7 +249,7 @@ def _scope_result(detail: str) -> dict[str, Any]:
 
 
 class EngineMcpHandler:
-    """Strictly scoped control handler for ``<runtime_dir>/engine-mcp/control.sock``."""
+    """Strictly scoped control handler for ``<runtime_dir>/mcp.sock``."""
 
     def __init__(self, control: Any, *, lineage: RunLineageStore | None = None) -> None:
         self._control = control
@@ -353,15 +353,16 @@ class EngineMcpHandler:
 def build_engine_mcp_server(
     runtime_dir: Path | str, control: Any, *, lineage: RunLineageStore | None = None, peer_cred: Any = None,
 ) -> UnixControlServer:
-    """Create the scoped ``UnixControlServer`` at ``<runtime_dir>/engine-mcp/control.sock``."""
+    """Create the scoped ``UnixControlServer`` at ``<runtime_dir>/mcp.sock`` (shorter than ``control.sock``)."""
     handler = EngineMcpHandler(control, lineage=lineage)
     kwargs: dict[str, Any] = {
+        "name": ENGINE_MCP_SOCKET_NAME,
         "admit": admit_engine_mcp_peer, "max_connections": 16, "reading_max": 64,
         "listen_backlog": 128, "idle_timeout_s": 30.0, "first_request_timeout_s": 5.0,
     }
     if peer_cred is not None:
         kwargs["peer_cred"] = peer_cred
-    server = UnixControlServer(Path(runtime_dir) / ENGINE_MCP_SUBDIR, with_ping_health(handler.handle), **kwargs)
+    server = UnixControlServer(Path(runtime_dir), with_ping_health(handler.handle), **kwargs)
     server.engine_mcp_handler = handler  # type: ignore[attr-defined]
     return server
 
@@ -386,7 +387,7 @@ def prepare_route_mcp_request(
     environ: Mapping[str, str] | None = None,
     lineage: RunLineageStore | None = None,
 ) -> tuple[str, str] | None:
-    """Route daemon-launched MCP injection onto ``engine-mcp/control.sock`` and bind lineage."""
+    """Route daemon-launched MCP injection onto ``<runtime_dir>/mcp.sock`` and bind lineage."""
     if lineage is not None:
         caller = current_caller_run_id()
         if caller is not None and caller != run_id:

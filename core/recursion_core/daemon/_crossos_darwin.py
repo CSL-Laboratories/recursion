@@ -1,0 +1,273 @@
+"""Zero-subprocess macOS (Darwin/XNU) process inspection via ``libSystem.B.dylib``.
+
+* ``waitid(P_PID=1, pid, &siginfo, WEXITED | WNOHANG | WNOWAIT)`` (checking ``si_code``) for zero-reap exit probes.
+* ``proc_pidinfo(pid, PROC_PIDTBSDINFO=3, 1, &proc_bsdinfo, 136)`` for creation-time identity & ``SZOMB`` detection.
+* ``proc_listpids(PROC_PGRP_ONLY=2, pgid, ...)`` for verified process-group descendant discovery.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import errno
+import os
+import subprocess
+import sys
+import threading
+from typing import Any
+
+_WAITID_UNAVAILABLE = "unavailable"
+_WAITID_ECHILD = "echild"
+
+# XNU <sys/wait.h> & <sys/signal.h> constants (macOS arm64 & x86_64)
+_DARWIN_P_PID = 1
+_DARWIN_WNOHANG = 0x00000001
+_DARWIN_WEXITED = 0x00000004
+_DARWIN_WNOWAIT = 0x00000020
+_DARWIN_CLD_EXITED_CODES = frozenset({1, 2, 3})   # CLD_EXITED, CLD_KILLED, CLD_DUMPED
+_DARWIN_CLD_STOPPED_CODES = frozenset({4, 5, 6})  # CLD_TRAPPED, CLD_STOPPED, CLD_CONTINUED
+
+# XNU <sys/proc_info.h> constants (macOS arm64 & x86_64)
+_PROC_PGRP_ONLY = 2
+_PROC_PIDTBSDINFO = 3
+_PROC_PIDTBSDINFO_FINDZOMB = 1  # arg != 0 enables XNU proc_find_zombref() for zombies
+_SZOMB = 5
+_PROC_BSDINFO_SIZE = 136
+_MAX_PGRP_PIDS = 4096
+
+
+class _DarwinSigInfo(ctypes.Structure):
+    """64-bit Darwin ``siginfo_t`` prefix (128 bytes total, ``si_pid`` at offset 12)."""
+
+    _fields_ = [
+        ("si_signo", ctypes.c_int),
+        ("si_errno", ctypes.c_int),
+        ("si_code", ctypes.c_int),
+        ("si_pid", ctypes.c_int32),
+        ("_pad", ctypes.c_byte * 112),
+    ]
+
+
+class _DarwinProcBsdInfo(ctypes.Structure):
+    """Exact XNU ``struct proc_bsdinfo`` (136 bytes on 64-bit Darwin arm64 & x86_64)."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32), ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32), ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32), ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32), ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32), ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32), ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16), ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32), ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32), ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32), ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64), ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+assert ctypes.sizeof(_DarwinProcBsdInfo) == _PROC_BSDINFO_SIZE  # noqa: S101
+assert ctypes.sizeof(_DarwinSigInfo) == 128  # noqa: S101
+
+_LIB_LOCK = threading.Lock()
+_LIB_LOADED = False
+_LIB_SYSTEM: Any = None
+
+
+def _darwin_lib() -> Any:
+    global _LIB_LOADED, _LIB_SYSTEM
+    if _LIB_LOADED:
+        return _LIB_SYSTEM
+    with _LIB_LOCK:
+        if _LIB_LOADED:
+            return _LIB_SYSTEM
+        if sys.platform != "darwin":
+            _LIB_LOADED = True
+            return None
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            lib.waitid.argtypes = (ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
+            lib.waitid.restype = ctypes.c_int
+            lib.proc_pidinfo.argtypes = (
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+            )
+            lib.proc_pidinfo.restype = ctypes.c_int
+            lib.proc_listpids.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
+            lib.proc_listpids.restype = ctypes.c_int
+            _LIB_SYSTEM = lib
+        except (OSError, AttributeError):
+            _LIB_SYSTEM = None
+        _LIB_LOADED = True
+        return _LIB_SYSTEM
+
+
+def darwin_proc_bsdinfo(pid: int) -> _DarwinProcBsdInfo | None:
+    """Query XNU ``proc_pidinfo(PROC_PIDTBSDINFO, arg=1)`` for live or zombie ``pid``."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    lib = _darwin_lib()
+    if lib is None:
+        return None
+    info = _DarwinProcBsdInfo()
+    ret = int(lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, _PROC_PIDTBSDINFO_FINDZOMB, ctypes.byref(info), _PROC_BSDINFO_SIZE))
+    if ret != _PROC_BSDINFO_SIZE or int(info.pbi_pid) != pid:
+        return None
+    return info
+
+
+def darwin_waitid_exited_nowait(pid: int) -> bool | str:
+    """Zero-reap zombie check on macOS via ``libSystem`` ``waitid(WNOWAIT)`` (rejecting ``CLD_STOPPED``)."""
+    if type(pid) is not int or pid <= 0:
+        return _WAITID_UNAVAILABLE
+    lib = _darwin_lib()
+    if lib is None:
+        return _WAITID_UNAVAILABLE
+    flags = _DARWIN_WEXITED | _DARWIN_WNOHANG | _DARWIN_WNOWAIT
+    info = _DarwinSigInfo()
+    for _ in range(3):
+        ctypes.memset(ctypes.byref(info), 0, ctypes.sizeof(info))
+        ctypes.set_errno(0)
+        rc = int(lib.waitid(_DARWIN_P_PID, pid, ctypes.byref(info), flags))
+        if rc == 0:
+            if int(info.si_pid) != pid:
+                return False
+            code = int(info.si_code)
+            if code in _DARWIN_CLD_EXITED_CODES:
+                return True
+            if code in _DARWIN_CLD_STOPPED_CODES:
+                return False
+            bsd = darwin_proc_bsdinfo(pid)
+            return bool(bsd is not None and int(bsd.pbi_status) == _SZOMB)
+        err = ctypes.get_errno()
+        if err == errno.EINTR:
+            continue
+        if err == errno.ECHILD:
+            return _WAITID_ECHILD
+        break
+    bsd = darwin_proc_bsdinfo(pid)
+    return int(bsd.pbi_status) == _SZOMB if bsd is not None else _WAITID_UNAVAILABLE
+
+
+def _darwin_ps_fallback(pid: int, *, zombie: bool) -> str | None:
+    """Corrected BSD ``ps`` fallback (two separate ``-o`` flags) used ONLY if ``libSystem`` fails to load."""
+    try:
+        env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+        done = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
+            capture_output=True, text=True, timeout=2.0, env=env,
+        )
+        if done.returncode != 0 or not done.stdout.strip():
+            return None
+        parts = done.stdout.strip().split(None, 1)
+        if len(parts) != 2:
+            return None
+        is_z = parts[0].startswith("Z")
+        return f"darwin:{parts[1].strip()}" if (is_z if zombie else not is_z) else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def darwin_read_create_time(pid: int, *, zombie: bool = False) -> str | None:
+    """Return ``darwin:<sec>.<usec:06d>`` via XNU ``proc_pidinfo`` (zero subprocesses)."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    if _darwin_lib() is None:
+        return _darwin_ps_fallback(pid, zombie=zombie)
+    bsd = darwin_proc_bsdinfo(pid)
+    if bsd is None:
+        return None
+    is_z = int(bsd.pbi_status) == _SZOMB
+    if is_z != bool(zombie):
+        return None
+    sec, usec = int(bsd.pbi_start_tvsec), int(bsd.pbi_start_tvusec)
+    if sec == 0 and usec == 0:
+        return None
+    return f"darwin:{sec}.{usec:06d}"
+
+
+def parse_darwin_create_time(create_time: str | None) -> tuple[int, int] | None:
+    """Parse ``darwin:<sec>.<usec>`` into ``(sec, usec)``, or None."""
+    if not isinstance(create_time, str) or not create_time.startswith("darwin:"):
+        return None
+    body = create_time[7:]
+    if "." not in body:
+        return None
+    sec_s, usec_s = body.split(".", 1)
+    try:
+        sec, usec = int(sec_s), int(usec_s)
+    except ValueError:
+        return None
+    return (sec, usec) if (sec > 0 or usec > 0) and sec >= 0 and usec >= 0 else None
+
+
+def darwin_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> bool:
+    """On macOS, verify via ``proc_listpids(PROC_PGRP_ONLY)`` that a live member started at/after leader."""
+    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+        return False
+    leader_start = parse_darwin_create_time(create_time)
+    if leader_start is None:
+        return False
+    lib = _darwin_lib()
+    if lib is None:
+        return False
+    buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
+    ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
+    if ret <= 0:
+        return False
+    count = min(_MAX_PGRP_PIDS, ret // ctypes.sizeof(ctypes.c_int32))
+    for i in range(count):
+        pid = int(buf[i])
+        if pid <= 0:
+            continue
+        bsd = darwin_proc_bsdinfo(pid)
+        if bsd is None:
+            continue
+        if int(bsd.pbi_pgid) != pgid or int(bsd.pbi_status) == _SZOMB:
+            continue
+        if (int(bsd.pbi_start_tvsec), int(bsd.pbi_start_tvusec)) >= leader_start:
+            return True
+    return False
+
+
+def darwin_pgroup_has_no_live_members(pgid: int, *, expected_uid: int | None = None) -> bool:
+    """True ONLY when XNU proves ``pgid`` has same-UID ``SZOMB`` member(s) and zero live members."""
+    if sys.platform != "darwin" or type(pgid) is not int or pgid <= 0:
+        return False
+    lib = _darwin_lib()
+    if lib is None:
+        return False
+    buf = (ctypes.c_int32 * _MAX_PGRP_PIDS)()
+    ret = int(lib.proc_listpids(_PROC_PGRP_ONLY, pgid, ctypes.byref(buf), ctypes.sizeof(buf)))
+    if ret <= 0 or ret >= ctypes.sizeof(buf):
+        return False
+    count = ret // ctypes.sizeof(ctypes.c_int32)
+    saw_zombie = False
+    for i in range(count):
+        pid = int(buf[i])
+        if pid <= 0:
+            continue
+        bsd = darwin_proc_bsdinfo(pid)
+        if bsd is None:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                continue
+            except OSError:
+                return False
+            return False
+        if int(bsd.pbi_pgid) != pgid:
+            continue
+        if expected_uid is not None and int(bsd.pbi_uid) != expected_uid:
+            return False
+        if int(bsd.pbi_status) != _SZOMB:
+            return False
+        saw_zombie = True
+    return saw_zombie
+
+
+__all__ = [
+    "_DarwinProcBsdInfo", "_DarwinSigInfo", "_PROC_BSDINFO_SIZE",
+    "_PROC_PGRP_ONLY", "_PROC_PIDTBSDINFO", "_PROC_PIDTBSDINFO_FINDZOMB", "_SZOMB",
+    "darwin_pgroup_has_no_live_members", "darwin_pgroup_has_verified_descendant",
+    "darwin_proc_bsdinfo", "darwin_read_create_time", "darwin_waitid_exited_nowait",
+    "parse_darwin_create_time",
+]

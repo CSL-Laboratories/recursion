@@ -109,8 +109,8 @@ def require_launcher_platform():
 class RunContext:
     """One control-API run while its route request is in flight. Set by the starter, read by the launcher."""
 
-    def __init__(self, run_id, *, breaker=None):
-        self.run_id = run_id
+    def __init__(self, run_id, *, breaker=None, working_directory=None):
+        self.run_id, self.working_directory = run_id, working_directory
         self.breaker = breaker
         self.admitted = None
         self.bound = False
@@ -828,13 +828,13 @@ class ProductionLauncher:
         if len(payload) > MAX_ENV_BYTES:
             raise refused('child_env:-:environment_too_large')
         run_dir = private_dir(self._state / 'runs' / ctx.run_id)
-        if not _unit_path_ok(run_dir) or not _unit_path_ok(home):
+        work_dir = ctx.working_directory if ctx.working_directory is not None else home
+        if not _unit_path_ok(run_dir) or not _unit_path_ok(work_dir):
             raise refused('state_path_not_unit_safe')
         unit = f'recursion-run-{ctx.run_id}.service'
         if not UNIT.fullmatch(unit):
             raise refused('run_id')
-        stdin_fd = env_fd = pidfd = None
-        process = None
+        stdin_fd = env_fd = pidfd = process = None
         try:
             for name in ('stdin.fifo', 'env.fifo'):
                 os.mkfifo(run_dir / name, 0o600)
@@ -844,7 +844,7 @@ class ProductionLauncher:
             flags = os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
             stdin_fd = os.open(run_dir / 'stdin.fifo', flags)
             env_fd = os.open(run_dir / 'env.fifo', flags)
-            self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=home)
+            self._manager.prepare(unit, properties=self.unit_properties(run_dir), working_directory=work_dir)
             ctx.launches += 1
             try:
                 self._daemon.start(ctx.run_id, self.unit_argv(executable, argv, run_dir / 'env.fifo'))

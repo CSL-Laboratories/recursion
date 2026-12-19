@@ -98,6 +98,7 @@ _RECORD_KEYS = frozenset({
     "run_id",
     "mode",
     "workspace_dir",
+    "cwd",
     "base_files",
     "steps",
     "ambient",
@@ -595,11 +596,11 @@ def _redact_ambient(ambient: AmbientBoundary) -> AmbientBoundary:
 
 
 def _bundle_cache_ram_bytes(bundle: FlightBundle) -> int:
-    """Account for resident RAM of ``bundle`` including any pinned ``t0_mount`` base blobs."""
+    """Account for resident RAM of ``bundle`` including pinned ``t0_mount`` and provenance blobs."""
     total = bundle.approx_ram_bytes()
+    seen = set(bundle.boundary.content_blobs.keys())
     mount = bundle.t0_mount
     if mount is not None:
-        seen = set(bundle.boundary.content_blobs.keys())
         base = getattr(mount, "base", None)
         files = getattr(base, "files", None)
         if files is not None:
@@ -608,6 +609,14 @@ def _bundle_cache_ram_bytes(bundle: FlightBundle) -> int:
                 if blob.sha256 not in seen:
                     seen.add(blob.sha256)
                     total += blob.size
+    prov = bundle.evidence_provenance
+    if prov is not None:
+        for path, _sha in prov.known_contents:
+            total += len(path) + 96
+        for sha, data in prov.known_blobs:
+            if sha not in seen:
+                seen.add(sha)
+                total += len(data)
     return total
 
 

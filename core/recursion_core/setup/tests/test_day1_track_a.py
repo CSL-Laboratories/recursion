@@ -174,8 +174,7 @@ class OffLinuxHelpTests(unittest.TestCase):
                 self.assertIn("on Linux", out)
 
     def test_everything_else_is_still_refused_off_linux(self):
-        for argv in (["tui"], ["tui", "--plain"], ["tui", "--help", "x"], ["serve"], ["serve", "--help", "x"],
-                     ["install", "--help"], ["doctor"]):
+        for argv in (["tui"], ["tui", "--plain"], ["tui", "--help", "x"], ["install", "--help"]):
             with self.subTest(argv=argv):
                 code, out, _ = self._off_linux(argv)
                 self.assertEqual(1, code)

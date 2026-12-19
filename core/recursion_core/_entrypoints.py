@@ -85,10 +85,14 @@ def _configure_local_doctor(parser) -> None:
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="optional runtime directory to inspect")
 
 
-def _local_doctor(argv) -> int:
+def _local_doctor(argv, *, prog: str = f"{PROG} local-doctor") -> int:
     import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
 
-    return crossos_runtime.run_local_doctor_cli(argv, prog=f"{PROG} local-doctor")
+    return crossos_runtime.run_local_doctor_cli(argv, prog=prog)
+
+
+def _local_doctor_default(argv) -> int:
+    return _local_doctor(argv, prog=f"{PROG} doctor")
 
 
 def _handle_local_doctor(args) -> int:
@@ -112,10 +116,10 @@ def _configure_local_serve(parser) -> None:
     parser.add_argument("--once", action="store_true", help="boot, print JSON status line, shut down, and exit 0")
 
 
-def _local_serve(argv) -> int:
+def _local_serve(argv, *, prog: str = f"{PROG} local-serve") -> int:
     import recursion_core.daemon.crossos_runtime as crossos_runtime  # ast.Import: keeps ImportFrom set unchanged
 
-    return crossos_runtime.run_local_serve_cli(argv, prog=f"{PROG} local-serve")
+    return crossos_runtime.run_local_serve_cli(argv, prog=prog)
 
 
 def _handle_local_serve(args) -> int:
@@ -310,6 +314,10 @@ def main(argv=None) -> int:
         return _local_doctor(argv[1:])
     if argv[:1] == ["local-serve"]:
         return _local_serve(argv[1:])
+    if argv[:1] == ["doctor"] and not _linux():
+        if human:
+            return _as_human(_local_doctor_default, argv[1:])
+        return _local_doctor_default(argv[1:])
     if argv[:1] and argv[0] not in ("-h", "--help") and not _linux():
         if human:
             return _refuse_human("platform_unsupported", _platform_detail())
@@ -359,11 +367,20 @@ def serve(args) -> int:
     """Run the daemon in this process's place, with the GIL off. Returns only on a refusal."""
 
     if not _linux():
-        if list(args) in (["-h"], ["--help"]):
-            print("usage: recursiond serve [daemon options]\n\n"
-                  "run the daemon in the foreground on Linux; options after serve go to recursion_core.daemon")
+        argv = list(args)
+        if argv in (["-h"], ["--help"]):
+            print(
+                "usage: recursiond serve [options]\n\n"
+                "run the daemon in the foreground on Linux (options go to recursion_core.daemon) "
+                "or the cross-OS local runtime on Windows and macOS\n"
+                "options (Windows/macOS): --state-dir PATH, --runtime-dir PATH, "
+                "--transport {auto,unix,loopback_auth}, --with-gui, --gui-port PORT, --once"
+            )
             return EXIT_OK
-        return _refuse("platform_unsupported", _platform_detail())
+        if any(tok in ("-h", "--help") for tok in argv):
+            print("usage error: --help takes no extra arguments", file=sys.stderr)
+            return EXIT_USAGE
+        return _local_serve(argv, prog=f"{PROG} serve")
     if not _daemon_build():
         return _refuse("build_not_free_threaded",
                        f"the daemon needs free-threaded CPython 3.14 (python3.14t); this is "

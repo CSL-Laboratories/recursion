@@ -29,9 +29,20 @@ from recursion_core.vfs import names as vfs_names
 from recursion_core.vfs import ops as vfs_ops
 from recursion_core.vfs import overlay as vfs_overlay
 from recursion_core.vfs import publish as vfs_publish
+from recursion_core.workspace import _flight_control as flight_control
 from recursion_core.workspace import flight_recorder, replay, split_rubric
+from recursion_core.workspace._flight_control import (
+    DEFAULT_FLIGHT_BUDGET_BYTES,
+    FLIGHT_METHODS,
+    MAX_FLIGHT_BUDGET_BYTES,
+    MUTATING_FLIGHT_METHODS,
+)
 
 __all__ = [
+    "DEFAULT_FLIGHT_BUDGET_BYTES",
+    "FLIGHT_METHODS",
+    "MAX_FLIGHT_BUDGET_BYTES",
+    "MUTATING_FLIGHT_METHODS",
     "WorkspaceFlightService",
     "install",
     "register",
@@ -39,41 +50,94 @@ __all__ = [
 ]
 
 _SERVICES: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_UNSET = object()
 
 
 class WorkspaceFlightService:
     """S13 workspace service backing CoW checkpoints, diffs, VFS escalation/publish, and causal replay."""
 
     name = "workspace"
+    control_methods = FLIGHT_METHODS
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        flight_budget_bytes: int = DEFAULT_FLIGHT_BUDGET_BYTES,
+        workspace_roots: tuple[str | Path, ...] = (),
+        max_cache_ram_bytes: int | None = None,
+    ) -> None:
         self._lock = threading.RLock()
+        self._inflight_cond = threading.Condition(self._lock)
+        self._inflight_ops = 0
+        self._stopping = False
         self._ready = False
         self._state_dir: Path | None = None
         self._mounts: dict[str, vfs_overlay.Mount] = {}
         self._checkpoints: dict[tuple[str, str], dict] = {}
         self._recorders: dict[str, flight_recorder.CausalFlightRecorder] = {}
+        self._flight = flight_control.DaemonFlightController(
+            self,
+            budget_bytes=flight_budget_bytes,
+            workspace_roots=workspace_roots,
+            max_cache_ram_bytes=max_cache_ram_bytes,
+        )
 
     @property
     def ready(self) -> bool:
         with self._lock:
-            return self._ready
+            return self._ready and not self._stopping
+
+    def enter_flight_op(self) -> bool:
+        """Admit an in-flight flight observer/control op; returns False once stop begins."""
+        with self._lock:
+            if not self._ready or self._stopping:
+                return False
+            self._inflight_ops += 1
+            return True
+
+    def leave_flight_op(self) -> None:
+        """Release an admitted in-flight op and wake teardown when drained."""
+        with self._lock:
+            self._inflight_ops = max(0, self._inflight_ops - 1)
+            if self._inflight_ops == 0:
+                self._inflight_cond.notify_all()
+
+    @property
+    def flight_dir(self) -> Path | None:
+        return self._flight.flight_dir
+
+    @property
+    def flight_budget_bytes(self) -> int:
+        return self._flight.budget_bytes
 
     def start(self, context) -> None:
-        """Bind daemon state directory lazily; opens no files and spawns no background thread."""
+        """Bind daemon state directory, register live flight control methods, and attach run observer."""
         with self._lock:
             raw_dir = getattr(context, "state_dir", None)
             self._state_dir = Path(os.fspath(raw_dir)) if raw_dir is not None else None
+            self._stopping = False
+        self._flight.prepare(context)
+        with self._lock:
             self._ready = True
+        self._flight.attach(context)
 
     def stop(self, context=None) -> None:
-        """Drain and shut down any active flight recorders cleanly (idempotent)."""
+        """Detach live control wiring, drain in-flight ops, and shut down all flight recorders (idempotent)."""
         with self._lock:
+            self._ready = False
+            self._stopping = True
+        self._flight.stop(context)
+        with self._lock:
+            while self._inflight_ops > 0:
+                self._inflight_cond.wait()
             recorders = list(self._recorders.values())
             self._recorders.clear()
-            self._ready = False
         for rec in recorders:
             rec.shutdown()
+
+    def dispatch(self, method: str, params=None) -> dict:
+        """Dispatch one live causal flight control method (``flight.status/list/record/replay/grade``)."""
+        return self._flight.dispatch(method, params)
 
     # -- CoW VFS mounts, checkpoints (workspace.checkpoint), and diffs (workspace.diff) ----------
 
@@ -206,16 +270,19 @@ class WorkspaceFlightService:
         self,
         session_id: str = "default",
         *,
-        turnlog_dir=None,
+        turnlog_dir=_UNSET,
+        require_ready: bool = False,
         **kwargs,
     ) -> flight_recorder.CausalFlightRecorder:
         """Return or lazily construct a named ``CausalFlightRecorder``."""
         key = str(session_id)
         with self._lock:
+            if require_ready and (not self._ready or self._stopping):
+                raise RuntimeError("workspace service not ready")
             existing = self._recorders.get(key)
             if existing is not None:
                 return existing
-            chosen_dir = turnlog_dir if turnlog_dir is not None else self._state_dir
+            chosen_dir = self._state_dir if turnlog_dir is _UNSET else turnlog_dir
             filename = kwargs.pop("turnlog_filename", f"{key}-{events_hooks.TURNLOG_FILE}")
             created = flight_recorder.CausalFlightRecorder(
                 turnlog_dir=chosen_dir,
@@ -224,6 +291,14 @@ class WorkspaceFlightService:
             )
             self._recorders[key] = created
             return created
+
+    def reset_recorder(self, session_id: str) -> None:
+        """Remove and cleanly shut down a single named recorder (used on TBW1 ring rotation)."""
+        key = str(session_id)
+        with self._lock:
+            existing = self._recorders.pop(key, None)
+        if existing is not None:
+            existing.shutdown()
 
     def grade_bundle(
         self,

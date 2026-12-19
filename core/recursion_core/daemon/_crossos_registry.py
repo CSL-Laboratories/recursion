@@ -26,8 +26,8 @@ from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_proc import (
     close_win32_job, linux_boot_id, linux_pgroup_has_verified_descendant, open_win32_job,
-    parse_linux_create_time, read_process_create_time, win32_job_active_processes,
-    win32_open_verified_job_leader, win32_open_verified_tree_handles,
+    parse_linux_create_time, read_process_create_time, read_process_zombie_create_time,
+    win32_job_active_processes, win32_open_verified_job_leader, win32_open_verified_tree_handles,
 )
 from recursion_core.daemon._crossos_store import (
     _win32_check_existing_file, _win32_harden_file_dacl, _win32_open_verified_folder,
@@ -260,13 +260,22 @@ def adopt_persisted_process(
                 ), False
             if actual_pgid is not None:
                 return None, False
-        # Leader gone (or exited between create_time and getpgid): check verified descendants on Linux.
+        # Leader gone (or exited between create_time and getpgid): check verified descendants or zombie leader.
         if (actual_ct is None or actual_ct == create_time) and (pgid is None or pgid == pid):
             if linux_pgroup_has_verified_descendant(pid, create_time):
                 return TrackedRun(
                     run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
                     adopted_posix=True, on_exit=on_exit,
                 ), False
+            if read_process_zombie_create_time(pid) == create_time:
+                try:
+                    if os.getpgid(pid) == pid:
+                        return TrackedRun(
+                            run_id=run_id, cgroup=cgroup, pgid=pid, create_time=create_time,
+                            adopted_posix=True, on_exit=on_exit,
+                        ), False
+                except OSError:
+                    pass
             try:
                 os.killpg(pid, 0)
             except ProcessLookupError:

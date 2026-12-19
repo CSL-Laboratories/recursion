@@ -37,6 +37,19 @@ _HAS_REAL_OS_LOCK = _NATIVE_WIN32 or _POSIX_HOST
 _LOCK_SKIP_REASON = "requires native Win32 or POSIX OS lock backend"
 
 
+def _cleanup_procs(procs: list[subprocess.Popen]) -> None:
+    for proc in procs:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError):
+                    pipe.close()
+        if proc.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=3.0)
+
+
 def _child_env(stub_dir: str | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
     env["PYTHONPATH"] = f"{stub_dir}{os.pathsep}{_CORE_DIR}" if stub_dir else _CORE_DIR
@@ -200,13 +213,7 @@ class TestCrossOSCliEntrypoints(unittest.TestCase):
             self.assertEqual(rc, 0, proc.stderr.read() if proc.stderr else "")
             self.assertFalse(os.path.exists(ep_path))
         finally:
-            for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                if pipe is not None:
-                    with contextlib.suppress(OSError):
-                        pipe.close()
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=3.0)
+            _cleanup_procs([proc])
 
 
 class TestCrossOSRestartNaturalExitAndCallbackCleanup(unittest.TestCase):
@@ -323,14 +330,7 @@ class TestCrossOSRestartNaturalExitAndCallbackCleanup(unittest.TestCase):
                 self.assertTrue(post_st["run"]["observed"]["stop_requested"])
                 self.assertEqual(observer_calls, [])
         finally:
-            for proc in spawned:
-                for pipe in (proc.stdin, proc.stdout, proc.stderr):
-                    if pipe is not None:
-                        with contextlib.suppress(OSError):
-                            pipe.close()
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
+            _cleanup_procs(spawned)
             for pid in gc_pids:
                 if not _pid_is_dead(pid):
                     with contextlib.suppress(OSError):
@@ -422,10 +422,7 @@ class TestCrossOSRestartNaturalExitAndCallbackCleanup(unittest.TestCase):
                     st_stop3 = rt3.checked_api().call("run.stop", {"run_id": run_id})
                     self.assertEqual(st_stop3["code"], "pending", st_stop3)
         finally:
-            for proc in spawned:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
+            _cleanup_procs(spawned)
 
     @unittest.skipUnless(_HAS_REAL_OS_LOCK, _LOCK_SKIP_REASON)
     def test_natural_exit_updates_observation_result_and_flight_workspace_diff(self) -> None:
@@ -561,10 +558,7 @@ class TestCrossOSRestartNaturalExitAndCallbackCleanup(unittest.TestCase):
                 self.assertEqual(stopped["code"], "stopped", stopped)
                 first_proc.wait(timeout=3.0)
         finally:
-            for proc in spawned:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
+            _cleanup_procs(spawned)
 
     def test_linux_boot_id_adopted_posix_descendants_and_unknown_exit_code(self) -> None:
         from recursion_core.control.registry import EMPTY
@@ -613,6 +607,50 @@ class TestCrossOSRestartNaturalExitAndCallbackCleanup(unittest.TestCase):
             self.assertEqual(kt.confirm("cg-ad", 0.5), EMPTY)
         self.assertIn((701, kt_mod.signal.SIGTERM), sent)
         self.assertIn((701, sigkill), sent)
+
+        # Adopted own-child POSIX zombie: SIGKILL delivered BEFORE os.waitpid reap -> EMPTY, and recycled zombie refused!
+        z_events: list[str] = []
+        z_state = {"leader_alive": True, "zombie": False}
+
+        def fake_z_killpg(pgid: int, sig: int) -> None:
+            if sig == 0:
+                if not z_state["leader_alive"] and not z_state["zombie"]:
+                    raise ProcessLookupError()
+                return
+            z_events.append(f"killpg:{sig}")
+            if sig == kt_mod.signal.SIGTERM:
+                z_state["leader_alive"], z_state["zombie"] = False, True
+
+        def fake_waitpid(pid: int, flags: int) -> tuple[int, int]:
+            z_events.append(f"waitpid:{pid}")
+            if z_state["zombie"]:
+                z_state["zombie"] = False
+                return pid, 0
+            raise ChildProcessError()
+
+        z_kt = kt_mod.CrossOSKillTree()
+        z_entry = kt_mod.TrackedRun(
+            run_id="r-zom", cgroup="cg-zom", pgid=702, create_time="linux:boot-a:88", adopted_posix=True,
+        )
+        z_kt.register(z_entry)
+        with (
+            mock.patch.object(kt_mod.os, "name", "posix"),
+            mock.patch.object(kt_mod.os, "WNOHANG", 1, create=True),
+            mock.patch.object(kt_mod.os, "waitpid", side_effect=fake_waitpid, create=True),
+            mock.patch.object(kt_mod.os, "getpgid", return_value=702, create=True),
+            mock.patch.object(kt_mod.os, "killpg", side_effect=fake_z_killpg, create=True),
+            mock.patch.object(kt_mod.signal, "SIGKILL", sigkill, create=True),
+            mock.patch.object(kt_mod, "read_process_create_time", side_effect=lambda _p: "linux:boot-a:88" if z_state["leader_alive"] else None),
+            mock.patch.object(kt_mod, "read_process_zombie_create_time", side_effect=lambda _p: "linux:boot-a:88" if z_state["zombie"] else None),
+        ):
+            z_kt.request_stop("cg-zom")
+            self.assertEqual(z_kt.confirm("cg-zom", 0.5), EMPTY)
+            self.assertTrue(z_entry.leader_reaped)
+            self.assertEqual(z_events, [f"killpg:{kt_mod.signal.SIGTERM}", f"killpg:{sigkill}", "waitpid:702"])
+            # Recycled PID zombie (mismatched create_time) MUST NOT be reaped!
+            bad_z = kt_mod.TrackedRun(run_id="r-badz", cgroup="cg-badz", pgid=703, create_time="linux:boot-a:1", adopted_posix=True, stop_verified_group=True)
+            with mock.patch.object(kt_mod, "read_process_zombie_create_time", return_value="linux:boot-a:999"):
+                self.assertFalse(kt_mod._reap_own_posix_zombie(bad_z))
 
         # P2-6: Natural exit with exit_code=None (adopted POSIX) records status=unknown (never failed/engine_exited).
         fake_reg = mock.Mock()

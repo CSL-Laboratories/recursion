@@ -29,6 +29,7 @@ from recursion_core.daemon._crossos_proc import (
     linux_pgroup_has_verified_descendant,
     posix_leader_exited_nowait as _posix_leader_exited_nowait,
     read_process_create_time,
+    read_process_zombie_create_time,
     spawn_isolated_process,
     terminate_win32_job,
     verify_posix_process_group,
@@ -104,6 +105,48 @@ def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
         return False, True
 
 
+def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
+    """True when ``entry.pgid`` is a zombie (``Z``) whose kernel identity and pgid still match."""
+    if entry.pgid is None or not entry.create_time:
+        return False
+    z_ct = read_process_zombie_create_time(entry.pgid)
+    if z_ct is None or z_ct != entry.create_time:
+        return False
+    try:
+        return os.getpgid(entry.pgid) == entry.pgid
+    except OSError:
+        return False
+
+
+def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
+    """Non-blocking reap ONLY for a verified own-child zombie leader (no-op for reparented children)."""
+    wnohang = getattr(os, "WNOHANG", None)
+    if entry.pgid is None or entry.leader_reaped or os.name == "nt" or wnohang is None or not hasattr(os, "waitpid"):
+        return False
+    z_ct = read_process_zombie_create_time(entry.pgid)
+    if z_ct is not None and z_ct != entry.create_time:
+        return False
+    if z_ct != entry.create_time:
+        if not entry.stop_verified_group:
+            return False
+        try:
+            if os.getpgid(entry.pgid) != entry.pgid:
+                return False
+        except OSError:
+            return False
+    try:
+        wpid, status = os.waitpid(entry.pgid, wnohang)
+    except (ChildProcessError, OSError):
+        return False
+    if wpid == entry.pgid:
+        entry.leader_reaped = True
+        if entry.exit_code is None and hasattr(os, "waitstatus_to_exitcode"):
+            with contextlib.suppress(ValueError):
+                entry.exit_code = int(os.waitstatus_to_exitcode(status))
+        return True
+    return False
+
+
 def _adopted_posix_can_signal_descendants(entry: TrackedRun) -> bool:
     """True when leader exited (gone) yet verified descendants still pin ``entry.pgid``."""
     if entry.pgid is None:
@@ -150,7 +193,7 @@ def _terminate_tree(entry: TrackedRun, *, force: bool) -> None:
                 if gone:
                     if _posix_pgroup_alive(entry.pgid) is False:
                         return
-                    if _adopted_posix_can_signal_descendants(entry):
+                    if _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry):
                         entry.stop_verified_group = True
                         if not _posix_killpg(entry.pgid, sig):
                             raise PermissionError(f"killpg_failed:{entry.pgid}")
@@ -248,8 +291,17 @@ class CrossOSKillTree:
                 return False
             if entry.adopted_posix:
                 matches, gone = _adopted_posix_matches(entry)
-                if not matches and gone and _posix_pgroup_alive(entry.pgid) is False:
-                    finalize = True
+                if not matches and gone:
+                    if _posix_pgroup_alive(entry.pgid) is False:
+                        finalize = True
+                    elif _adopted_posix_zombie_matches(entry):
+                        if not entry.escalated and _posix_killpg(entry.pgid, sigkill):
+                            entry.escalated = True
+                        if entry.escalated and _reap_own_posix_zombie(entry):
+                            if _posix_pgroup_alive(entry.pgid) is False:
+                                finalize = True
+                    elif entry.leader_reaped and _posix_pgroup_alive(entry.pgid) is False:
+                        finalize = True
             elif entry.leader_reaped:
                 if _posix_pgroup_alive(entry.pgid) is False:
                     finalize = True
@@ -444,9 +496,18 @@ class CrossOSKillTree:
                         finalize = True
                     elif group_alive is None:
                         return UNKNOWN
-                    elif not entry.escalated and _adopted_posix_can_signal_descendants(entry):
-                        if _posix_killpg(entry.pgid, sigkill):
-                            entry.escalated = True
+                    else:
+                        if not entry.escalated and (
+                            _adopted_posix_can_signal_descendants(entry) or _adopted_posix_zombie_matches(entry)
+                        ):
+                            if _posix_killpg(entry.pgid, sigkill):
+                                entry.escalated = True
+                        if entry.escalated and _reap_own_posix_zombie(entry):
+                            group_alive = _posix_pgroup_alive(entry.pgid)
+                            if group_alive is False:
+                                finalize = True
+                            elif group_alive is None:
+                                return UNKNOWN
                 else:
                     return UNKNOWN
             if finalize:

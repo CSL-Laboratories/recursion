@@ -507,8 +507,35 @@ def linux_pgroup_has_verified_descendant(pgid: int, create_time: str | None) -> 
     return False
 
 
+def _read_posix_create_time(pid: int, *, zombie: bool) -> str | None:
+    if sys.platform.startswith("linux"):
+        info = _linux_proc_stat(pid)
+        bid = linux_boot_id()
+        if info is None or not bid:
+            return None
+        ok = info[0] == "Z" if zombie else info[0] not in ("Z", "X")
+        return f"linux:{bid}:{info[2]}" if ok else None
+    if sys.platform == "darwin":
+        try:
+            env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+            done = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "state=,lstart="],
+                capture_output=True, text=True, timeout=2.0, env=env,
+            )
+            if done.returncode != 0 or not done.stdout.strip():
+                return None
+            parts = done.stdout.strip().split(None, 1)
+            if len(parts) != 2:
+                return None
+            is_z = parts[0].startswith("Z")
+            return f"darwin:{parts[1].strip()}" if (is_z if zombie else not is_z) else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
 def read_process_create_time(pid: int, *, proc: Any = None) -> str | None:
-    """Return kernel-verified creation-time identity for ``pid`` (Windows/Linux/macOS), or None."""
+    """Return kernel-verified creation-time identity for live ``pid`` (Windows/Linux/macOS), or None."""
     if type(pid) is not int or pid <= 0:
         return None
     if is_native_win32():
@@ -524,28 +551,14 @@ def read_process_create_time(pid: int, *, proc: Any = None) -> str | None:
             return win32_handle_creation_time(int(h)) if active is True else None
         finally:
             k32.CloseHandle(h)
-    if sys.platform.startswith("linux"):
-        info = _linux_proc_stat(pid)
-        bid = linux_boot_id()
-        if info is not None and bid and info[0] not in ("Z", "X"):
-            return f"linux:{bid}:{info[2]}"
+    return _read_posix_create_time(pid, zombie=False)
+
+
+def read_process_zombie_create_time(pid: int) -> str | None:
+    """Return kernel-verified creation-time identity ONLY when POSIX ``pid`` is a zombie (``Z``)."""
+    if type(pid) is not int or pid <= 0 or is_native_win32():
         return None
-    if sys.platform == "darwin":
-        try:
-            env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
-            done = subprocess.run(
-                ["ps", "-p", str(pid), "-o", "state=,lstart="],
-                capture_output=True, text=True, timeout=2.0, env=env,
-            )
-            if done.returncode != 0 or not done.stdout.strip():
-                return None
-            parts = done.stdout.strip().split(None, 1)
-            if len(parts) != 2 or parts[0].startswith("Z"):
-                return None
-            return f"darwin:{parts[1].strip()}"
-        except (OSError, subprocess.SubprocessError):
-            return None
-    return None
+    return _read_posix_create_time(pid, zombie=True)
 
 
 def verify_posix_process_group(proc: Any) -> int:
@@ -769,6 +782,7 @@ __all__ = [
     "parse_linux_create_time",
     "posix_leader_exited_nowait",
     "read_process_create_time",
+    "read_process_zombie_create_time",
     "spawn_isolated_process",
     "terminate_win32_job",
     "verify_posix_process_group",

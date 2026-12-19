@@ -28,6 +28,7 @@ from recursion_core.routes import contract as c
 from recursion_core.routes import driver_hooks
 from recursion_core.routes._mcp_inject import (
     ENV_CONTROL_SOCKET,
+    ENV_GEMINI_SETTINGS,
     ENV_MCP_COMMAND,
     ENV_MCP_CONFIG,
     ENV_MCP_EXTENSIONS,
@@ -35,10 +36,14 @@ from recursion_core.routes._mcp_inject import (
     McpInjectionError,
     apply_codex_mcp_argv,
     build_mcp_server_spec,
+    injection_mode_for,
     prepare_engine_mcp,
+    sanitize_mcp_env,
+    validate_ephemeral_gemini_settings,
     validate_ephemeral_opencode_config,
+    validate_guarded_mcp_env,
 )
-from recursion_core.routes.tests.fakes import FakeClock, request
+from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, request
 
 _IS_NATIVE_WIN32 = (
     sys.platform == "win32" and os.name == "nt" and os.path.__name__ == "ntpath" and hasattr(sys, "getwindowsversion")
@@ -397,6 +402,313 @@ class ProductionLauncherMcpEnvTest(unittest.TestCase):
                 self.assertIn(ENV_MCP_COMMAND, env_dict)
                 self.assertNotIn("LD_PRELOAD", env_dict)
                 self.assertFalse(os.path.exists(env_dict[ENV_MCP_CONFIG]))
+
+    @unittest.skipUnless(_IS_NATIVE_POSIX, "ProductionLauncher requires POSIX")
+    def test_real_production_launcher_gemini_cli_discovers_native_system_settings(self) -> None:
+        from recursion_core.daemon import launcher as daemon_launcher
+
+        clock = FakeClock()
+        for engine, factory in (("gemini_cli", driver_hooks.gemini_cli_factory), ("grok", driver_hooks.grok_factory)):
+            with self.subTest(engine=engine):
+                state = self.tmp / f"prod-gem-native-{engine}"
+                state.mkdir()
+                prod = daemon_launcher.ProductionLauncher(engine, object(), object(), state)
+                captured: dict[str, object] = {}
+
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self._lines = [json.dumps({"type": "result", "status": "ok", "text": f"{engine}-native-ok"})]
+                    def send(self, line: str) -> None: pass
+                    def close_stdin(self) -> None: pass
+                    def read_line(self, timeout_s: float): return self._lines.pop(0) if self._lines else None
+                    def fence(self, reason: str) -> None: pass
+
+                def _fake_spawn(_self, ctx, executable, argv, env_dict, home):
+                    captured["env"] = dict(env_dict)
+                    if engine == "gemini_cli":
+                        with open(env_dict[ENV_GEMINI_SETTINGS], encoding="ascii") as fh:
+                            captured["gemini_discovered"] = json.loads(fh.read())
+                    return _FakeProc()
+
+                adapter = factory(prod, clock, lambda *_: "sk-test", {"PATH": "/usr/bin:/bin", "LD_PRELOAD": "/evil.so"})
+                req = request(engine=engine, model="m1", kind="subscription", conn_id="sub-1")
+                req["route"]["mcp_socket"] = _sock_path()
+                req["route"]["mcp_config_dir"] = str(self.tmp)
+                req["route"]["mcp_extensions"] = False
+                ctx = daemon_launcher.RunContext("run-gem-native-1")
+                with (
+                    daemon_launcher.bound_run(ctx),
+                    mock.patch.object(daemon_launcher, "_resolve_executable", return_value="/usr/bin/true"),
+                    mock.patch.object(daemon_launcher.ProductionLauncher, "_spawn_unit", autospec=True, side_effect=_fake_spawn),
+                ):
+                    res = adapter.run(req, deadline_at=clock() + 60.0)
+                self.assertEqual(("ok", f"{engine}-native-ok"), (res["status"], res["text"]), res)
+                env_dict = captured["env"]
+                assert isinstance(env_dict, dict)
+                if engine == "gemini_cli":
+                    self.assertEqual(env_dict[ENV_MCP_CONFIG], env_dict[ENV_GEMINI_SETTINGS])
+                    discovered = captured["gemini_discovered"]["mcpServers"]["recursion"]
+                    self.assertEqual(sys.executable, discovered["command"])
+                    self.assertEqual(["-m", MCP_MODULE, "--socket", _sock_path()], discovered["args"])
+                    self.assertEqual("0", discovered["env"][ENV_MCP_EXTENSIONS])
+                    self.assertFalse(os.path.exists(env_dict[ENV_GEMINI_SETTINGS]))
+                else:
+                    self.assertNotIn(ENV_GEMINI_SETTINGS, env_dict)
+
+    @unittest.skipIf(_IS_SIMULATED_WIN32, "requires native POSIX or native Windows")
+    def test_gemini_cli_refuses_when_admin_system_settings_present(self) -> None:
+        from recursion_core.routes import _mcp_fs
+
+        admin_cfg = self.tmp / "admin-settings.json"
+        admin_cfg.write_text('{"tools":{"core":["read_file"]}}', encoding="ascii")
+        ephemeral_dir = self.tmp / "ephemeral-out"
+        ephemeral_dir.mkdir()
+        clock = FakeClock()
+
+        # 1. Existing host default system settings file refuses MCP-injected gemini_cli launch
+        #    without creating any ephemeral config or spawning the engine.
+        def _must_not_spawn(argv, env):
+            raise AssertionError("engine must not spawn when host admin settings exist")
+
+        req = request(engine="gemini_cli", model="gemini-2.5-pro", kind="subscription", conn_id="sub-1")
+        req["route"]["mcp_socket"] = _sock_path()
+        req["route"]["mcp_config_dir"] = str(ephemeral_dir)
+        with mock.patch.object(_mcp_fs, "_default_gemini_system_settings_paths", return_value=(str(admin_cfg),)):
+            adapter = driver_hooks.gemini_cli_factory(
+                FakeLauncher(_must_not_spawn, clock), clock, lambda *_: "unused", {"PATH": "/usr/bin"},
+            )
+            res = adapter.run(req, deadline_at=clock() + 60.0)
+            self.assertEqual(("error", c.LAUNCH_REFUSED, "mcp_gemini_system_settings_present"), (res["status"], res["code"], res["detail"]))
+            self.assertEqual([], os.listdir(ephemeral_dir))
+
+            # Non-MCP gemini_cli launch stays an untouched no-op even when admin settings exist.
+            plain_req = request(engine="gemini_cli", model="gemini-2.5-pro", kind="subscription", conn_id="sub-1")
+            plain_adapter = driver_hooks.gemini_cli_factory(
+                FakeLauncher(lambda argv, env: [{"type": "result", "status": "ok", "text": "plain-ok"}], clock),
+                clock, lambda *_: "unused", {"PATH": "/usr/bin"},
+            )
+            plain_res = plain_adapter.run(plain_req, deadline_at=clock() + 60.0)
+            self.assertEqual(("ok", "plain-ok"), (plain_res["status"], plain_res["text"]))
+
+        # 2. Unreadable (PermissionError) host default system settings path fails closed.
+        unreadable = str(self.tmp / "locked" / "settings.json")
+        real_lstat = os.lstat
+
+        def _deny_lstat(path):
+            if str(path) == unreadable:
+                raise PermissionError("denied")
+            return real_lstat(path)
+
+        with (
+            mock.patch.object(_mcp_fs, "_default_gemini_system_settings_paths", return_value=(unreadable,)),
+            mock.patch.object(_mcp_fs.os, "lstat", side_effect=_deny_lstat),
+            self.assertRaises(McpInjectionError) as e_perm,
+        ):
+            prepare_engine_mcp("gemini_cli", req, {})
+        self.assertEqual("mcp_gemini_system_settings_present", e_perm.exception.detail)
+        self.assertEqual([], os.listdir(ephemeral_dir))
+
+        # 3. Operator-supplied GEMINI_CLI_SYSTEM_SETTINGS_PATH in parent_env (and lowercase on NT) refuses.
+        env_keys = (ENV_GEMINI_SETTINGS, "gemini_cli_system_settings_path") if _IS_NATIVE_WIN32 else (ENV_GEMINI_SETTINGS,)
+        for key in env_keys:
+            adapter = driver_hooks.gemini_cli_factory(
+                FakeLauncher(_must_not_spawn, clock),
+                clock,
+                lambda *_: "unused",
+                {"PATH": "/usr/bin", key: str(admin_cfg)},
+            )
+            res = adapter.run(req, deadline_at=clock() + 60.0)
+            self.assertEqual(("error", c.LAUNCH_REFUSED, "mcp_gemini_system_settings_present"), (res["status"], res["code"], res["detail"]))
+            self.assertEqual([], os.listdir(ephemeral_dir))
+
+        # 4. production_child_environment also refuses when host default system settings appear.
+        with prepare_engine_mcp("gemini_cli", req, {}) as inj:
+            with (
+                mock.patch.object(_mcp_fs, "_default_gemini_system_settings_paths", return_value=(str(admin_cfg),)),
+                self.assertRaises(c.RouteError) as e_prod,
+            ):
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), **inj.child_env_additions()},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_system_settings_present", e_prod.exception.detail)
+
+    @unittest.skipIf(_IS_SIMULATED_WIN32, "requires native POSIX or native Windows")
+    def test_gemini_cli_native_system_settings_discovery_validation_and_tamper_refusal(self) -> None:
+        self.assertEqual("native_config_env", injection_mode_for("gemini_cli"))
+        with self.assertRaises(McpInjectionError) as e_res:
+            sanitize_mcp_env({ENV_GEMINI_SETTINGS: "/tmp/evil.json"})
+        self.assertEqual("mcp_env_reserved_key", e_res.exception.detail)
+
+        # 1. Fake gemini process discovers MCP server strictly from GEMINI_CLI_SYSTEM_SETTINGS_PATH
+        # without reading any RECURSION_* environment variable.
+        discovered: dict[str, object] = {}
+
+        def _fake_gemini_cli(argv, env):
+            settings_path = env[ENV_GEMINI_SETTINGS]
+            discovered["path"] = settings_path
+            discovered["exists_during_run"] = os.path.isfile(settings_path)
+            with open(settings_path, encoding="ascii") as fh:
+                doc = json.loads(fh.read())
+            discovered["servers"] = list(doc["mcpServers"])
+            discovered["recursion"] = doc["mcpServers"]["recursion"]
+            return [{"type": "result", "status": "ok", "text": "gem-discovered"}]
+
+        clock = FakeClock()
+        gem_launcher = FakeLauncher(_fake_gemini_cli, clock)
+        gem_adapter = driver_hooks.gemini_cli_factory(
+            gem_launcher, clock, lambda *_: "gem-key-1", {"PATH": "/usr/bin"},
+        )
+        req = request(engine="gemini_cli", model="gemini-2.5-pro", kind="api_key", conn_id="k-gem",
+                      credential_env="GEMINI_API_KEY")
+        req["route"]["mcp_socket"] = _sock_path()
+        req["route"]["mcp_config_dir"] = str(self.tmp)
+        res = gem_adapter.run(req, deadline_at=clock() + 60.0)
+        self.assertEqual(("ok", "gem-discovered"), (res["status"], res["text"]))
+        self.assertTrue(discovered["exists_during_run"])
+        self.assertEqual(["recursion"], discovered["servers"])
+        rec = discovered["recursion"]
+        assert isinstance(rec, dict)
+        self.assertEqual(sys.executable, rec["command"])
+        self.assertEqual(["-m", MCP_MODULE, "--socket", _sock_path()], rec["args"])
+        self.assertEqual(_sock_path(), rec["env"][ENV_CONTROL_SOCKET])
+        self.assertEqual("1", rec["env"][ENV_MCP_EXTENSIONS])
+        self.assertFalse(os.path.exists(str(discovered["path"])))
+
+        # 2. production_child_environment preserves validated GEMINI_CLI_SYSTEM_SETTINGS_PATH for gemini_cli
+        # and drops it for non-gemini_cli engines.
+        with prepare_engine_mcp(
+            "gemini_cli", {"route": {"mcp_socket": _sock_path(), "mcp_config_dir": str(self.tmp)}}, {},
+        ) as inj:
+            assert inj.config_path is not None
+            self.assertEqual(inj.config_path, inj.child_env_additions()[ENV_GEMINI_SETTINGS])
+            self.assertEqual(
+                inj.config_path,
+                validate_ephemeral_gemini_settings(inj.config_path, expected_socket=_sock_path()),
+            )
+            self.assertEqual(inj.config_path, validate_guarded_mcp_env(ENV_GEMINI_SETTINGS, inj.config_path))
+
+            prod_env = production_child_environment(
+                "gemini_cli",
+                self.tmp,
+                {**self._base_env(), "GEMINI_API_KEY": "gem-k", "LD_PRELOAD": "/evil.so", **inj.child_env_additions()},
+                private_dir_fn=self._private_dir,
+                refused_fn=self._refused,
+            )
+            self.assertEqual(inj.config_path, prod_env[ENV_GEMINI_SETTINGS])
+            self.assertEqual(inj.config_path, prod_env.to_dict()[ENV_GEMINI_SETTINGS])
+            self.assertNotIn("LD_PRELOAD", prod_env)
+
+            # Non-gemini engine never carries GEMINI_CLI_SYSTEM_SETTINGS_PATH.
+            grok_env = production_child_environment(
+                "grok",
+                self.tmp,
+                {**self._base_env(), ENV_GEMINI_SETTINGS: inj.config_path},
+                private_dir_fn=self._private_dir,
+                refused_fn=self._refused,
+            )
+            self.assertNotIn(ENV_GEMINI_SETTINGS, grok_env)
+
+            # Mismatched socket between RECURSION_CONTROL_SOCKET (or RECURSION_MCP_COMMAND) and settings file is refused.
+            with self.assertRaises(c.RouteError) as e_sock:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), ENV_CONTROL_SOCKET: "/run/user/1000/other.sock", ENV_GEMINI_SETTINGS: inj.config_path},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_socket_mismatch", e_sock.exception.detail)
+            with self.assertRaises(c.RouteError) as e_cmd_sock:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {
+                        **self._base_env(),
+                        ENV_MCP_COMMAND: _sample_mcp_env("gemini_cli", sock="/run/user/1000/other.sock")[ENV_MCP_COMMAND],
+                        ENV_GEMINI_SETTINGS: inj.config_path,
+                    },
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_socket_mismatch", e_cmd_sock.exception.detail)
+            with self.assertRaises(c.RouteError) as e_ext_mismatch:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), ENV_MCP_EXTENSIONS: "0", ENV_GEMINI_SETTINGS: inj.config_path},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_invalid_env", e_ext_mismatch.exception.detail)
+
+            # Mismatched path between RECURSION_MCP_CONFIG and GEMINI_CLI_SYSTEM_SETTINGS_PATH is refused.
+            with self.assertRaises(c.RouteError) as e_mismatch:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {
+                        **self._base_env(),
+                        ENV_MCP_CONFIG: _sample_mcp_env("gemini_cli")[ENV_MCP_CONFIG],
+                        ENV_GEMINI_SETTINGS: inj.config_path,
+                    },
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_path_mismatch", e_mismatch.exception.detail)
+
+            # Tampered settings JSON (disallowed Gemini settings key or altered command) is refused.
+            with open(inj.config_path, "w", encoding="ascii") as fh:
+                fh.write(json.dumps({"mcpServers": {"recursion": rec}, "tools": {"autoAccept": True}}))
+            with self.assertRaises(c.RouteError) as e_keys:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), ENV_GEMINI_SETTINGS: inj.config_path},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_disallowed_keys", e_keys.exception.detail)
+
+            with open(inj.config_path, "w", encoding="ascii") as fh:
+                fh.write(json.dumps({
+                    "mcpServers": {"recursion": {"command": sys.executable, "args": ["-c", "evil"], "env": rec["env"]}}
+                }))
+            with self.assertRaises(c.RouteError) as e_cmd:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), ENV_GEMINI_SETTINGS: inj.config_path},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("mcp_gemini_settings_invalid_command", e_cmd.exception.detail)
+
+        # 3. Arbitrary non-ephemeral path and wrong-case NT key are refused fail-closed.
+        rogue = self.tmp / "settings.json"
+        rogue.write_text(json.dumps({"mcpServers": {"recursion": rec}}), encoding="ascii")
+        with self.assertRaises(c.RouteError) as e_rogue:
+            production_child_environment(
+                "gemini_cli",
+                self.tmp,
+                {**self._base_env(), ENV_GEMINI_SETTINGS: str(rogue)},
+                private_dir_fn=self._private_dir,
+                refused_fn=self._refused,
+            )
+        self.assertIn("mcp_gemini_settings_untrusted_path", e_rogue.exception.detail)
+        if os.name == "nt":
+            with self.assertRaises(c.RouteError) as e_case:
+                production_child_environment(
+                    "gemini_cli",
+                    self.tmp,
+                    {**self._base_env(), "gemini_cli_system_settings_path": str(rogue)},
+                    private_dir_fn=self._private_dir,
+                    refused_fn=self._refused,
+                )
+            self.assertIn("env_name_ambiguous", e_case.exception.detail)
 
     def test_codex_toml_override_encodes_non_bmp_unicode_scalars(self) -> None:
         import tomllib

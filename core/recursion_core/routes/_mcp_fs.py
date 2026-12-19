@@ -12,6 +12,7 @@ ownership, protected DACL, and single hard-link count before returning.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import secrets
 import stat
@@ -21,6 +22,7 @@ from typing import Any
 from recursion_core.routes import contract as c
 
 __all__ = [
+    "check_gemini_system_settings_absent",
     "cleanup_ephemeral_paths",
     "read_verified_ephemeral_file",
     "write_ephemeral_config",
@@ -427,3 +429,48 @@ def cleanup_ephemeral_paths(run_dir: str | None, config_path: str | None) -> Non
                 os.rmdir(run_dir)
         except OSError:
             pass
+
+
+def _default_gemini_system_settings_paths(parent_env: Any = None) -> tuple[str, ...]:
+    """Return host platform default Gemini CLI system override settings paths."""
+    if _is_native_win32():
+        candidates: list[str] = [os.path.join(r"C:\ProgramData", "gemini-cli", "settings.json")]
+        seen = {candidates[0].lower()}
+        for source in (parent_env, os.environ):
+            if not isinstance(source, Mapping):
+                continue
+            for key, val in source.items():
+                if isinstance(key, str) and key.lower() == "programdata" and isinstance(val, str) and val:
+                    path = os.path.join(val, "gemini-cli", "settings.json")
+                    if path.lower() not in seen:
+                        seen.add(path.lower())
+                        candidates.append(path)
+        return tuple(candidates)
+    if _is_native_posix():
+        if sys.platform == "darwin":
+            return ("/Library/Application Support/GeminiCli/settings.json",)
+        return ("/etc/gemini-cli/settings.json",)
+    raise _err("mcp_config_platform_unsupported")
+
+
+def check_gemini_system_settings_absent(parent_env: Any = None) -> None:
+    """Refuse fail-closed if host or operator Gemini CLI system override settings are present."""
+    if isinstance(parent_env, Mapping):
+        for key, val in parent_env.items():
+            if not isinstance(key, str):
+                continue
+            matched = (
+                key.lower() == "gemini_cli_system_settings_path"
+                if _is_native_win32()
+                else key == "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
+            )
+            if matched and val not in (None, ""):
+                raise _err("mcp_gemini_system_settings_present")
+    for path in _default_gemini_system_settings_paths(parent_env):
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            raise _err("mcp_gemini_system_settings_present") from None
+        raise _err("mcp_gemini_system_settings_present")

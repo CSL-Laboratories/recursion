@@ -212,11 +212,14 @@ class ProductionChildEnv(Mapping[str, str]):
 def _extract_mcp_env(engine, parent, *, refused_fn):
     from recursion_core.routes._mcp_inject import (
         ENV_CONTROL_SOCKET,
+        ENV_GEMINI_SETTINGS,
         ENV_MCP_COMMAND,
         ENV_MCP_CONFIG,
+        ENV_MCP_EXTENSIONS,
         ENV_OPENCODE_CONFIG,
         MCP_ENV_KEYS,
         McpInjectionError,
+        validate_ephemeral_gemini_settings,
         validate_ephemeral_mcp_config_path,
         validate_ephemeral_opencode_config,
         validate_guarded_mcp_env,
@@ -226,6 +229,8 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
         folded_mcp = {k.lower(): k for k in MCP_ENV_KEYS}
         if engine == 'opencode':
             folded_mcp[ENV_OPENCODE_CONFIG.lower()] = ENV_OPENCODE_CONFIG
+        elif engine == 'gemini_cli':
+            folded_mcp[ENV_GEMINI_SETTINGS.lower()] = ENV_GEMINI_SETTINGS
         seen_folded = {}
         for k in list(parent):
             low = k.lower()
@@ -248,20 +253,33 @@ def _extract_mcp_env(engine, parent, *, refused_fn):
             validate_ephemeral_mcp_config_path(preserved[ENV_MCP_CONFIG], engine=engine)
         except McpInjectionError as exc:
             raise refused_fn(f'child_env:{ENV_MCP_CONFIG}:{exc.detail}') from None
-    if ENV_CONTROL_SOCKET in preserved and ENV_MCP_COMMAND in preserved:
+    expected_sock = preserved.get(ENV_CONTROL_SOCKET)
+    if ENV_MCP_COMMAND in preserved:
         cmd_sock = json.loads(preserved[ENV_MCP_COMMAND])['args'][3]
-        if cmd_sock != preserved[ENV_CONTROL_SOCKET]:
+        if expected_sock is not None and cmd_sock != expected_sock:
             raise refused_fn(f'child_env:{ENV_MCP_COMMAND}:mcp_command_socket_mismatch')
+        expected_sock = cmd_sock
+    expected_ext = preserved.get(ENV_MCP_EXTENSIONS)
     if engine == 'opencode' and ENV_OPENCODE_CONFIG in parent:
         raw_oc = parent.pop(ENV_OPENCODE_CONFIG)
         try:
             preserved[ENV_OPENCODE_CONFIG] = validate_ephemeral_opencode_config(
-                raw_oc, expected_socket=preserved.get(ENV_CONTROL_SOCKET),
+                raw_oc, expected_socket=expected_sock, expected_extensions=expected_ext,
             )
         except McpInjectionError as exc:
             raise refused_fn(f'child_env:{ENV_OPENCODE_CONFIG}:{exc.detail}') from None
         if ENV_MCP_CONFIG in preserved and preserved[ENV_MCP_CONFIG] != preserved[ENV_OPENCODE_CONFIG]:
             raise refused_fn(f'child_env:{ENV_OPENCODE_CONFIG}:mcp_opencode_config_path_mismatch')
+    if engine == 'gemini_cli' and ENV_GEMINI_SETTINGS in parent:
+        raw_gem = parent.pop(ENV_GEMINI_SETTINGS)
+        try:
+            preserved[ENV_GEMINI_SETTINGS] = validate_ephemeral_gemini_settings(
+                raw_gem, expected_socket=expected_sock, expected_extensions=expected_ext,
+            )
+        except McpInjectionError as exc:
+            raise refused_fn(f'child_env:{ENV_GEMINI_SETTINGS}:{exc.detail}') from None
+        if ENV_MCP_CONFIG in preserved and preserved[ENV_MCP_CONFIG] != preserved[ENV_GEMINI_SETTINGS]:
+            raise refused_fn(f'child_env:{ENV_GEMINI_SETTINGS}:mcp_gemini_settings_path_mismatch')
     return preserved
 
 

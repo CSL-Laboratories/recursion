@@ -13,18 +13,17 @@ When a launch context supplies a live Recursion control socket (via ``mcp_socket
    - ``codex`` (``argv_toml_override``): inserts ``-c mcp_servers.recursion.*`` TOML
      overrides before the final ``app-server`` subcommand (survives ``daemon/launcher.py``
      B1 child_env filtering) plus structured ``RECURSION_*`` env vars.
-   - ``opencode`` (``native_config_env``): writes OpenCode's native ``mcp.recursion``
-     local server JSON and sets ``OPENCODE_CONFIG=<path>`` plus ``RECURSION_*`` env vars
-     post-guard (preserved through ``daemon/_fleet_launcher.guarded_environment``).
+   - ``opencode`` / ``gemini_cli`` (``native_config_env``): writes native MCP JSON
+     config and sets ``OPENCODE_CONFIG=<path>`` (OpenCode ``mcp.recursion``) or
+     ``GEMINI_CLI_SYSTEM_SETTINGS_PATH=<path>`` (Gemini CLI ``mcpServers.recursion``)
+     plus ``RECURSION_*`` env vars (validated and preserved by ``daemon/_fleet_launcher``).
    - ``recursion_loop`` (``inprocess_tool_bridge``): native in-process
      ``DirectLoopMcpBridge`` registering the live Recursion MCP tool table and dispatcher
      directly onto ``DirectLoopSession``.
    - ``antigravity``, ``cursor``, ``pi``, ``hermes``, ``grok``, ``grok_build``,
-     ``gemini_cli``, ``devin`` (``structured_env``): writes the owner-only MCP JSON config
+     ``devin`` (``structured_env``): writes the owner-only MCP JSON config
      and sets ``RECURSION_CONTROL_SOCKET``, ``RECURSION_MCP_CONFIG``,
-     ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS`` (applied post-guard for
-     ``subscription_routes`` wrappers and preserved by ``guarded_environment`` for
-     guarded fleet engines).
+     ``RECURSION_MCP_COMMAND``, and ``RECURSION_MCP_EXTENSIONS``.
 
 When no control socket or ``inject_mcp`` flag is present, every helper is a strict no-op,
 leaving argv, env, and disk completely untouched.
@@ -45,18 +44,21 @@ import weakref
 
 from recursion_core.routes import contract as c
 from recursion_core.routes._mcp_fs import (
-    cleanup_ephemeral_paths, read_verified_ephemeral_file, write_ephemeral_config,
+    check_gemini_system_settings_absent, cleanup_ephemeral_paths,
+    read_verified_ephemeral_file, write_ephemeral_config,
 )
 
 __all__ = [
-    "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_MCP_COMMAND", "ENV_MCP_CONFIG",
-    "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG", "EphemeralMcpConfig", "MAX_ENV_VALUE_LEN",
-    "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS", "MCP_MODULE", "MCP_SERVER_NAME", "McpInjectionError",
-    "McpLaunchRequest", "McpServerSpec", "SUPPORTED_ENGINES", "apply_claude_mcp_argv",
-    "apply_codex_mcp_argv", "build_direct_loop_mcp_bridge", "build_mcp_server_spec",
-    "injection_mode_for", "prepare_engine_mcp", "resolve_direct_loop_mcp", "resolve_mcp_request",
-    "sanitize_mcp_env", "validate_ephemeral_mcp_config_path", "validate_ephemeral_opencode_config",
-    "validate_guarded_mcp_env", "validate_python_executable", "validate_socket_path",
+    "DirectLoopMcpBridge", "ENV_CONTROL_SOCKET", "ENV_GEMINI_SETTINGS", "ENV_MCP_COMMAND",
+    "ENV_MCP_CONFIG", "ENV_MCP_EXTENSIONS", "ENV_OPENCODE_CONFIG", "EphemeralMcpConfig",
+    "MAX_ENV_VALUE_LEN", "MAX_SOCKET_PATH_LEN", "MCP_ENV_KEYS", "MCP_MODULE", "MCP_SERVER_NAME",
+    "McpInjectionError", "McpLaunchRequest", "McpServerSpec", "SUPPORTED_ENGINES",
+    "apply_claude_mcp_argv", "apply_codex_mcp_argv", "build_direct_loop_mcp_bridge",
+    "build_mcp_server_spec", "injection_mode_for", "prepare_engine_mcp",
+    "resolve_direct_loop_mcp", "resolve_mcp_request", "sanitize_mcp_env",
+    "validate_ephemeral_gemini_settings", "validate_ephemeral_mcp_config_path",
+    "validate_ephemeral_opencode_config", "validate_guarded_mcp_env",
+    "validate_python_executable", "validate_socket_path",
 ]
 
 ENV_CONTROL_SOCKET = "RECURSION_CONTROL_SOCKET"
@@ -64,6 +66,7 @@ ENV_MCP_CONFIG = "RECURSION_MCP_CONFIG"
 ENV_MCP_COMMAND = "RECURSION_MCP_COMMAND"
 ENV_MCP_EXTENSIONS = "RECURSION_MCP_EXTENSIONS"
 ENV_OPENCODE_CONFIG = "OPENCODE_CONFIG"
+ENV_GEMINI_SETTINGS = "GEMINI_CLI_SYSTEM_SETTINGS_PATH"
 MCP_ENV_KEYS = (ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS)
 
 MCP_SERVER_NAME = "recursion"
@@ -77,10 +80,11 @@ SUPPORTED_ENGINES = frozenset({
 })
 _ENGINE_INJECTION_MODES = MappingProxyType({
     "claude_code": "argv_config_file", "codex": "argv_toml_override",
-    "opencode": "native_config_env", "recursion_loop": "inprocess_tool_bridge",
+    "opencode": "native_config_env", "gemini_cli": "native_config_env",
+    "recursion_loop": "inprocess_tool_bridge",
     "antigravity": "structured_env", "cursor": "structured_env", "pi": "structured_env",
     "hermes": "structured_env", "grok": "structured_env", "grok_build": "structured_env",
-    "gemini_cli": "structured_env", "devin": "structured_env",
+    "devin": "structured_env",
 })
 
 _CONTROL_OR_SURROGATE = re.compile(r"[\x00-\x1f\x7f" + chr(0xD800) + "-" + chr(0xDFFF) + r"]")
@@ -96,23 +100,13 @@ _SECRET_KEY_RE = re.compile(
 _BLOCKED_LOADER_PREFIXES = ("PYTHON", "LD_", "DYLD_", "NODE_", "SSL_", "CURL_", "HTTP_", "HTTPS_")
 _BLOCKED_EXACT_KEYS = frozenset({"PATH", "IFS", "ENV", "BASH_ENV", "SHELLOPTS", "PS4", "CDPATH"})
 _RESERVED_MCP_ENV_KEYS = frozenset({
-    ENV_CONTROL_SOCKET,
-    ENV_MCP_CONFIG,
-    ENV_MCP_COMMAND,
-    ENV_MCP_EXTENSIONS,
-    ENV_OPENCODE_CONFIG,
-    "RECURSION_MCP_HOST_TOOLS",
+    ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, ENV_MCP_COMMAND, ENV_MCP_EXTENSIONS,
+    ENV_OPENCODE_CONFIG, ENV_GEMINI_SETTINGS, "RECURSION_MCP_HOST_TOOLS",
     "RECURSION_MCP_EXTENSIONS_CONFIG",
 })
 _ALLOWED_STATIC_ENV_KEYS = frozenset({
-    "RECURSION_RUN_ID",
-    "RECURSION_TENANT",
-    "RECURSION_ENGINE",
-    "LANG",
-    "LC_ALL",
-    "LC_CTYPE",
-    "TZ",
-    "NO_COLOR",
+    "RECURSION_RUN_ID", "RECURSION_TENANT", "RECURSION_ENGINE",
+    "LANG", "LC_ALL", "LC_CTYPE", "TZ", "NO_COLOR",
 })
 
 
@@ -150,24 +144,14 @@ class McpServerSpec:
     socket_path: str
 
     def to_claude_config(self) -> dict[str, Any]:
-        return {
-            "mcpServers": {
-                self.name: {
-                    "command": self.command,
-                    "args": list(self.args),
-                    "env": dict(self.env),
-                }
-            }
-        }
+        return {"mcpServers": {self.name: {"command": self.command, "args": list(self.args), "env": dict(self.env)}}}
 
     def to_opencode_config(self) -> dict[str, Any]:
         return {
             "mcp": {
                 self.name: {
-                    "type": "local",
-                    "command": [self.command, *self.args],
-                    "environment": dict(self.env),
-                    "enabled": True,
+                    "type": "local", "command": [self.command, *self.args],
+                    "environment": dict(self.env), "enabled": True,
                 }
             }
         }
@@ -178,17 +162,11 @@ class McpServerSpec:
     def config_for_engine(self, engine: str) -> dict[str, Any]:
         if engine == "opencode":
             return self.to_opencode_config()
-        if engine == "claude_code":
-            return self.to_claude_config()
-        return self.to_generic_config()
+        return self.to_claude_config() if engine == "claude_code" else self.to_generic_config()
 
     def command_json(self) -> str:
-        return json.dumps(
-            {"command": self.command, "args": list(self.args)},
-            separators=(",", ":"),
-            sort_keys=True,
-            ensure_ascii=True,
-        )
+        return json.dumps({"command": self.command, "args": list(self.args)},
+                          separators=(",", ":"), sort_keys=True, ensure_ascii=True)
 
 
 def _has_bad_chars(value: str) -> bool:
@@ -284,8 +262,9 @@ def sanitize_mcp_env(env: Mapping[str, Any] | None) -> dict[str, str]:
     """Return a secret-free, closed-allowlist subset of ``env`` safe for MCP config files.
 
     Reserved MCP control variables (e.g. ``RECURSION_MCP_HOST_TOOLS``, ``RECURSION_MCP_CONFIG``,
-    ``RECURSION_MCP_COMMAND``, ``RECURSION_CONTROL_SOCKET``, ``OPENCODE_CONFIG``) are refused
-    fail-closed so a request cannot smuggle privilege or config overrides into the MCP server.
+    ``RECURSION_MCP_COMMAND``, ``RECURSION_CONTROL_SOCKET``, ``OPENCODE_CONFIG``,
+    ``GEMINI_CLI_SYSTEM_SETTINGS_PATH``) are refused fail-closed so a request cannot smuggle
+    privilege or config overrides into the MCP server.
     """
     if env is None:
         return {}
@@ -315,33 +294,47 @@ def validate_ephemeral_mcp_config_path(config_path: object, *, engine: str) -> s
     return checked
 
 
-def validate_ephemeral_opencode_config(
-    config_path: object, *, expected_socket: str | None = None,
-) -> str:
-    """Strictly validate an ephemeral ``OPENCODE_CONFIG`` file for the daemon's second-check guard.
+def _validate_ephemeral_server_env(
+    env: object, sock: str, *, label: str, expected_extensions: str | None = None,
+) -> None:
+    if not isinstance(env, dict) or env.get(ENV_CONTROL_SOCKET) != sock:
+        raise McpInjectionError(label)
+    if expected_extensions is not None and env.get(ENV_MCP_EXTENSIONS) != expected_extensions:
+        raise McpInjectionError(label)
+    allowed_keys = _ALLOWED_STATIC_ENV_KEYS | {ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS}
+    for k, v in env.items():
+        if type(k) is not str or k not in allowed_keys:
+            raise McpInjectionError(label)
+        _validate_env_value(v, label=label)
+        if k == ENV_MCP_EXTENSIONS and v not in ("0", "1"):
+            raise McpInjectionError(label)
 
-    Refuses any arbitrary config path (preserving Q12's ban on provider-bearing ``OPENCODE_CONFIG``):
-    1. Path must match ``<abs-base>/recursion-mcp-<24hex>/opencode-mcp.json``.
-    2. Directory and file must be owner-only, non-symlink/non-reparse, single-link regular file.
-    3. JSON payload must contain ONLY ``{"mcp": {"recursion": {...}}}`` with a local
-       ``recursion_core.control.mcp --socket <sock>`` command and secret-free environment.
-    """
+
+def _read_verified_ephemeral_json(config_path: object, *, filename: str, prefix: str) -> tuple[str, dict[str, Any]]:
     checked = validate_socket_path(config_path)
-    norm_slash = checked.replace("\\", "/")
-    parts = [p for p in norm_slash.split("/") if p]
-    if len(parts) < 2 or parts[-1] != "opencode-mcp.json" or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
-        raise McpInjectionError("mcp_opencode_config_untrusted_path")
+    parts = [p for p in checked.replace("\\", "/").split("/") if p]
+    if len(parts) < 2 or parts[-1] != filename or not _EPHEMERAL_DIR_NAME.fullmatch(parts[-2]):
+        raise McpInjectionError(f"{prefix}_untrusted_path")
     raw = read_verified_ephemeral_file(checked)
     try:
         parsed = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        raise McpInjectionError("mcp_opencode_config_invalid_json") from None
-    if not isinstance(parsed, dict) or set(parsed) != {"mcp"}:
+        raise McpInjectionError(f"{prefix}_invalid_json") from None
+    if not isinstance(parsed, dict):
+        raise McpInjectionError(f"{prefix}_disallowed_keys")
+    return checked, parsed
+
+
+def validate_ephemeral_opencode_config(
+    config_path: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
+) -> str:
+    """Strictly validate an ephemeral ``OPENCODE_CONFIG`` file for the daemon's second-check guard."""
+    checked, parsed = _read_verified_ephemeral_json(
+        config_path, filename="opencode-mcp.json", prefix="mcp_opencode_config",
+    )
+    if set(parsed) != {"mcp"} or not isinstance(parsed["mcp"], dict) or set(parsed["mcp"]) != {MCP_SERVER_NAME}:
         raise McpInjectionError("mcp_opencode_config_disallowed_keys")
-    mcp_block = parsed["mcp"]
-    if not isinstance(mcp_block, dict) or set(mcp_block) != {MCP_SERVER_NAME}:
-        raise McpInjectionError("mcp_opencode_config_disallowed_keys")
-    rec = mcp_block[MCP_SERVER_NAME]
+    rec = parsed["mcp"][MCP_SERVER_NAME]
     if not isinstance(rec, dict) or set(rec) != {"type", "command", "environment", "enabled"}:
         raise McpInjectionError("mcp_opencode_config_disallowed_keys")
     if rec["type"] != "local" or rec["enabled"] is not True:
@@ -353,16 +346,35 @@ def validate_ephemeral_opencode_config(
     sock = validate_socket_path(cmd[4])
     if expected_socket is not None and sock != expected_socket:
         raise McpInjectionError("mcp_opencode_config_socket_mismatch")
-    env = rec["environment"]
-    if not isinstance(env, dict) or env.get(ENV_CONTROL_SOCKET) != sock:
-        raise McpInjectionError("mcp_opencode_config_invalid_env")
-    allowed_keys = _ALLOWED_STATIC_ENV_KEYS | {ENV_CONTROL_SOCKET, ENV_MCP_EXTENSIONS}
-    for k, v in env.items():
-        if type(k) is not str or k not in allowed_keys:
-            raise McpInjectionError("mcp_opencode_config_invalid_env")
-        _validate_env_value(v, label="mcp_opencode_config_invalid_env")
-        if k == ENV_MCP_EXTENSIONS and v not in ("0", "1"):
-            raise McpInjectionError("mcp_opencode_config_invalid_env")
+    _validate_ephemeral_server_env(
+        rec["environment"], sock, label="mcp_opencode_config_invalid_env", expected_extensions=expected_extensions,
+    )
+    return checked
+
+
+def validate_ephemeral_gemini_settings(
+    config_path: object, *, expected_socket: str | None = None, expected_extensions: str | None = None,
+) -> str:
+    """Strictly validate an ephemeral ``GEMINI_CLI_SYSTEM_SETTINGS_PATH`` file for ``ProductionLauncher``."""
+    check_gemini_system_settings_absent()
+    checked, parsed = _read_verified_ephemeral_json(
+        config_path, filename="gemini_cli-mcp.json", prefix="mcp_gemini_settings",
+    )
+    if set(parsed) != {"mcpServers"} or not isinstance(parsed["mcpServers"], dict) or set(parsed["mcpServers"]) != {MCP_SERVER_NAME}:
+        raise McpInjectionError("mcp_gemini_settings_disallowed_keys")
+    rec = parsed["mcpServers"][MCP_SERVER_NAME]
+    if not isinstance(rec, dict) or set(rec) != {"command", "args", "env"}:
+        raise McpInjectionError("mcp_gemini_settings_disallowed_keys")
+    validate_python_executable(rec["command"])
+    args = rec["args"]
+    if not isinstance(args, list) or len(args) != 4 or args[0] != "-m" or args[1] != MCP_MODULE or args[2] != "--socket":
+        raise McpInjectionError("mcp_gemini_settings_invalid_command")
+    sock = validate_socket_path(args[3])
+    if expected_socket is not None and sock != expected_socket:
+        raise McpInjectionError("mcp_gemini_settings_socket_mismatch")
+    _validate_ephemeral_server_env(
+        rec["env"], sock, label="mcp_gemini_settings_invalid_env", expected_extensions=expected_extensions,
+    )
     return checked
 
 
@@ -377,6 +389,8 @@ def validate_guarded_mcp_env(name: str, value: object) -> str:
         return checked
     if name == ENV_OPENCODE_CONFIG:
         return validate_ephemeral_opencode_config(value)
+    if name == ENV_GEMINI_SETTINGS:
+        return validate_ephemeral_gemini_settings(value)
     if name == ENV_MCP_COMMAND:
         raw = _validate_env_value(value, label="mcp_command_invalid")
         try:
@@ -574,6 +588,8 @@ class EphemeralMcpConfig:
         }
         if self.engine == "opencode":
             out[ENV_OPENCODE_CONFIG] = self.config_path
+        elif self.engine == "gemini_cli":
+            out[ENV_GEMINI_SETTINGS] = self.config_path
         ext = self.spec.env.get(ENV_MCP_EXTENSIONS)
         if ext in ("0", "1"):
             out[ENV_MCP_EXTENSIONS] = ext
@@ -625,6 +641,8 @@ def prepare_engine_mcp(
     resolved = resolve_mcp_request(request, parent_env)
     if resolved is None:
         return EphemeralMcpConfig(engine=engine, active=False)
+    if engine == "gemini_cli":
+        check_gemini_system_settings_absent(parent_env)
     spec = build_mcp_server_spec(
         resolved.socket_path,
         python_executable=resolved.python_executable,

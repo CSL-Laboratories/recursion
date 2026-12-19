@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 from recursion_core.child_env.egress_broker import (
     AuthProvider, EgressBroker, EgressCancelled, EgressTarget, EgressTimeout, Resolver,
+    StalePooledWriteError,
 )
 from recursion_core.routes import serving_profile as sp
 
@@ -154,6 +155,20 @@ def _shut_socket(sock: socket.socket | None) -> None:
         pass
 
 
+def _conn_tokens(raw: str | None) -> frozenset[str]:
+    return frozenset(tok.strip().lower() for tok in raw.split(",") if tok.strip()) if raw else frozenset()
+
+
+def _release_or_shut(broker: object, sock: socket.socket | None, target: EgressTarget | None, *,
+                     reusable: bool, ssl_context: ssl.SSLContext | None, clock: Callable[[], float]) -> None:
+    if sock is None: return
+    release_fn = getattr(broker, "release_socket", None)
+    if target is not None and callable(release_fn):
+        try: release_fn(sock, target, reusable=reusable, ssl_context=ssl_context, clock=clock); return
+        except OSError: pass
+    _shut_socket(sock)
+
+
 def _check_cancel_and_deadline(
     cancel_event: threading.Event | None,
     deadline_at: float | None,
@@ -178,6 +193,15 @@ class _BoundedSocketReader:
         self._sock, self._limits, self._clock = sock, limits, clock
         self._cancel, self._deadline = cancel_event, deadline_at
         self._buf, self._eof = bytearray(), False
+        self.http_version = ""
+        self.framed = False
+        self.body_complete = False
+        self.ambiguous_framing = False
+
+    @property
+    def eof(self) -> bool: return self._eof
+    @property
+    def has_leftover_bytes(self) -> bool: return bool(self._buf)
 
     def _check_control(self) -> float:
         remaining = _check_cancel_and_deadline(self._cancel, self._deadline, self._clock, "during read")
@@ -217,7 +241,9 @@ class _BoundedSocketReader:
         parts = lines[0].decode("latin-1").split(" ", 2) if lines else []
         if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not parts[1].isdigit():
             raise StreamProtocolError("malformed http status line")
+        self.http_version = parts[0]
         headers: dict[str, str] = {}
+        cl_values: list[str] = []
         for line in lines[1:]:
             if not line:
                 continue
@@ -225,7 +251,13 @@ class _BoundedSocketReader:
             if not sep_b:
                 raise StreamProtocolError("malformed http response header")
             key, val = name.decode("latin-1").strip().lower(), value.decode("latin-1").strip()
+            if key == "content-length":
+                cl_values.extend(part.strip() for part in val.split(",") if part.strip())
             headers[key] = f"{headers[key]}, {val}" if key in headers else val
+        self.ambiguous_framing = (
+            ("transfer-encoding" in headers and "content-length" in headers)
+            or len(set(cl_values)) > 1
+        )
         return int(parts[1]), headers
 
     def read_exact(self, count: int) -> bytes:
@@ -250,8 +282,12 @@ class _BoundedSocketReader:
             if not self._fill():
                 raise StreamProtocolError("unexpected eof in chunked stream")
 
-    def _drain_remaining(self, count: int) -> Iterator[bytes]:
+    def _drain_remaining(self, count: int, *, mark_complete: bool = False) -> Iterator[bytes]:
         remaining = count
+        if remaining == 0:
+            if mark_complete:
+                self.body_complete = True
+            return
         while remaining > 0:
             if not self._buf and not self._fill(min(16384, remaining)):
                 raise StreamProtocolError("unexpected eof in http body")
@@ -259,12 +295,16 @@ class _BoundedSocketReader:
             piece = bytes(self._buf[:take])
             del self._buf[:take]
             remaining -= take
+            if remaining == 0 and mark_complete:
+                self.body_complete = True
             yield piece
 
     def iter_body_chunks(self, headers: Mapping[str, str]) -> Iterator[bytes]:
         te = headers.get("transfer-encoding", "").lower()
         max_payload, total = self._limits.max_payload_bytes, 0
+        self.body_complete = False
         if "chunked" in te:
+            self.framed = True
             while True:
                 size_line = self.read_crlf_line(1024).split(b";", 1)[0].strip()
                 if not size_line:
@@ -278,6 +318,7 @@ class _BoundedSocketReader:
                 if chunk_len == 0:
                     while self.read_crlf_line(4096):
                         pass
+                    self.body_complete = True
                     return
                 if total + chunk_len > max_payload:
                     raise StreamLimitExceeded("http response payload exceeded limit")
@@ -287,14 +328,16 @@ class _BoundedSocketReader:
                     raise StreamProtocolError("missing crlf after chunk body")
         raw_cl = headers.get("content-length")
         if raw_cl is not None:
+            self.framed = True
             cl_str = raw_cl.split(",", 1)[0].strip()
             if not cl_str.isdigit():
                 raise StreamProtocolError("invalid content-length")
             expected = int(cl_str)
             if expected > max_payload:
                 raise StreamLimitExceeded("http content-length exceeded limit")
-            yield from self._drain_remaining(expected)
+            yield from self._drain_remaining(expected, mark_complete=True)
             return
+        self.framed = False
         while True:
             if self._buf:
                 piece = bytes(self._buf)
@@ -305,6 +348,25 @@ class _BoundedSocketReader:
                 yield piece
             if not self._fill():
                 return
+
+    def drain_framed_tail(self, line_iter: Iterator[tuple[bytes, bool]], *, max_bytes: int = 1024, budget_s: float = 0.05) -> bool:
+        """Finish consuming terminating chunked/Content-Length framing after ``[DONE]``."""
+        if not self.framed:
+            return False
+        saved_deadline = self._deadline
+        short_deadline = self._clock() + budget_s
+        self._deadline = short_deadline if saved_deadline is None else min(saved_deadline, short_deadline)
+        tail = 0
+        try:
+            for raw_line, _had_lf in line_iter:
+                tail += len(raw_line) + 1
+                if tail > max_bytes or raw_line.strip():
+                    return False
+        except (StreamError, OSError):
+            return False
+        finally:
+            self._deadline = saved_deadline
+        return self.body_complete and not self._eof and not self._buf
 
 
 def _parse_retry_after(raw: str | None) -> float | None:
@@ -498,12 +560,69 @@ class LocalUdsClient:
                  clock: Callable[[], float] = time.monotonic, ssl_context: ssl.SSLContext | None = None) -> None:
         if type(limits) is not StreamLimits:
             raise TypeError("limits must be a StreamLimits")
+        self._owns_broker = broker is None
         self._broker = broker if broker is not None else EgressBroker()
         self._limits, self._clock, self._ssl_context = limits, clock, ssl_context
 
     @property
-    def broker(self) -> EgressBroker:
-        return self._broker
+    def broker(self) -> EgressBroker: return self._broker
+
+    def close(self) -> None:
+        if self._owns_broker:
+            close_fn = getattr(self._broker, "close", None)
+            if callable(close_fn): close_fn()
+
+    def __enter__(self) -> LocalUdsClient: return self
+    def __exit__(self, *exc: object) -> None: self.close()
+
+    def _open_for_stream(
+        self, endpoint: str, *, connect_timeout: float, proxy_env: Mapping[str, str] | None,
+        resolver: Resolver | None, cancel_event: threading.Event | None, allow_pooled: bool,
+    ) -> tuple[socket.socket, EgressTarget, bool]:
+        try:
+            sock, target = self._broker.open_socket(
+                endpoint, timeout_s=connect_timeout, env=proxy_env, resolver=resolver,
+                ssl_context=self._ssl_context, cancel_event=cancel_event, clock=self._clock,
+                allow_pooled=allow_pooled,
+            )
+        except EgressCancelled:
+            raise StreamCancelled("stream cancelled during connect") from None
+        except (EgressTimeout, TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("stream cancelled during connect") from None
+            raise StreamTimeout("stream deadline exceeded during connect") from None
+        take_flag = getattr(self._broker, "take_pooled_flag", None)
+        was_pooled = bool(take_flag(sock)) if callable(take_flag) else False
+        return sock, target, was_pooled
+
+    def _write_for_stream(
+        self, sock: socket.socket, target: EgressTarget, req_path: str, req_headers: dict[str, str],
+        body_bytes: bytes, *, auth_provider: AuthProvider | None, cancel_event: threading.Event | None,
+        write_timeout: float, track_zero_send: bool,
+    ) -> None:
+        try:
+            self._broker.write_http_request(
+                sock, target, "POST", req_path, req_headers, body_bytes,
+                auth_provider=auth_provider, cancel_event=cancel_event,
+                timeout_s=write_timeout, clock=self._clock, track_zero_send=track_zero_send,
+            )
+        except EgressCancelled:
+            raise StreamCancelled("stream cancelled during write") from None
+        except (EgressTimeout, TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                raise StreamCancelled("stream cancelled during write") from None
+            raise StreamTimeout("stream deadline exceeded during write") from None
+
+    @staticmethod
+    def _can_reuse(reader: _BoundedSocketReader, resp_headers: Mapping[str, str],
+                   want_keepalive: bool, cancel_event: threading.Event | None) -> bool:
+        return (
+            want_keepalive and reader.http_version == "HTTP/1.1"
+            and "close" not in _conn_tokens(resp_headers.get("connection"))
+            and not reader.ambiguous_framing and reader.framed and reader.body_complete
+            and not reader.eof and not reader.has_leftover_bytes
+            and (cancel_event is None or not cancel_event.is_set())
+        )
 
     def stream_chat_completion(
         self,
@@ -526,18 +645,22 @@ class LocalUdsClient:
         if local_profile is not None:
             for key, val in local_profile.extra_body:
                 body_dict.setdefault(key, val)
+        req_headers = dict(headers) if isinstance(headers, Mapping) else dict(headers)
+        if not any(k.lower() == "content-type" for k in req_headers):
+            req_headers["content-type"] = "application/json"
+        broker_has_pool = getattr(self._broker, "pool", None) is not None
+        explicit_conn = next((req_headers[k] for k in req_headers if k.lower() == "connection"), None)
+        if explicit_conn is None:
+            want_keepalive = broker_has_pool
+            req_headers["connection"] = "keep-alive" if want_keepalive else "close"
+        else:
+            want_keepalive = broker_has_pool and "close" not in _conn_tokens(explicit_conn)
         connect_timeout = self._limits.connect_timeout_s if rem_pre is None else min(self._limits.connect_timeout_s, rem_pre)
-        try:
-            sock, target = self._broker.open_socket(
-                endpoint, timeout_s=connect_timeout, env=proxy_env, resolver=resolver,
-                ssl_context=self._ssl_context, cancel_event=cancel_event, clock=self._clock,
-            )
-        except EgressCancelled:
-            raise StreamCancelled("stream cancelled during connect") from None
-        except (EgressTimeout, TimeoutError, socket.timeout):
-            if cancel_event is not None and cancel_event.is_set():
-                raise StreamCancelled("stream cancelled during connect") from None
-            raise StreamTimeout("stream deadline exceeded during connect") from None
+        sock, target, was_pooled = self._open_for_stream(
+            endpoint, connect_timeout=connect_timeout, proxy_env=proxy_env,
+            resolver=resolver, cancel_event=cancel_event, allow_pooled=want_keepalive,
+        )
+        reusable = False
         try:
             rem_post = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
             write_timeout = self._limits.connect_timeout_s if rem_post is None else min(self._limits.connect_timeout_s, rem_post)
@@ -545,20 +668,27 @@ class LocalUdsClient:
             req_path = _request_path(target, local_profile)
             _apply_stream_usage_option(body_dict, req_path, target.host, local_profile)
             body_bytes = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            req_headers = dict(headers) if isinstance(headers, Mapping) else dict(headers)
-            req_headers.setdefault("content-type", "application/json")
             try:
-                self._broker.write_http_request(
-                    sock, target, "POST", req_path, req_headers, body_bytes,
-                    auth_provider=auth_provider, cancel_event=cancel_event,
-                    timeout_s=write_timeout, clock=self._clock,
+                self._write_for_stream(
+                    sock, target, req_path, req_headers, body_bytes, auth_provider=auth_provider,
+                    cancel_event=cancel_event, write_timeout=write_timeout, track_zero_send=was_pooled,
                 )
-            except EgressCancelled:
-                raise StreamCancelled("stream cancelled during write") from None
-            except (EgressTimeout, TimeoutError, socket.timeout):
-                if cancel_event is not None and cancel_event.is_set():
-                    raise StreamCancelled("stream cancelled during write") from None
-                raise StreamTimeout("stream deadline exceeded during write") from None
+            except StalePooledWriteError:
+                _shut_socket(sock)
+                sock = None
+                rem_retry = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "before connect")
+                retry_to = self._limits.connect_timeout_s if rem_retry is None else min(self._limits.connect_timeout_s, rem_retry)
+                sock, target, _ = self._open_for_stream(
+                    endpoint, connect_timeout=retry_to, proxy_env=proxy_env,
+                    resolver=resolver, cancel_event=cancel_event, allow_pooled=False,
+                )
+                rem_w = _check_cancel_and_deadline(cancel_event, deadline_at, self._clock, "after connect")
+                write_timeout = self._limits.connect_timeout_s if rem_w is None else min(self._limits.connect_timeout_s, rem_w)
+                sock.settimeout(write_timeout)
+                self._write_for_stream(
+                    sock, target, req_path, req_headers, body_bytes, auth_provider=auth_provider,
+                    cancel_event=cancel_event, write_timeout=write_timeout, track_zero_send=False,
+                )
             reader = _BoundedSocketReader(sock, self._limits, self._clock, cancel_event, deadline_at)
             status_code, resp_headers = reader.read_headers()
             if status_code < 200 or status_code >= 300:
@@ -574,10 +704,15 @@ class LocalUdsClient:
                 chunks, finish, _done = _parse_json_frame(json_text)
                 yield from chunks
                 yield StreamChunk("done", finish_reason=finish or "stop")
+                reusable = self._can_reuse(reader, resp_headers, want_keepalive, cancel_event)
                 return
-            yield from self._parse_event_stream(reader, resp_headers, is_sse=is_sse, cancel_event=cancel_event)
+            ka_cand = want_keepalive and reader.http_version == "HTTP/1.1" and "close" not in _conn_tokens(resp_headers.get("connection"))
+            drained_clean = yield from self._parse_event_stream(
+                reader, resp_headers, is_sse=is_sse, cancel_event=cancel_event, drain_tail=ka_cand,
+            )
+            reusable = drained_clean and self._can_reuse(reader, resp_headers, want_keepalive, cancel_event)
         finally:
-            _shut_socket(sock)
+            _release_or_shut(self._broker, sock, target, reusable=reusable, ssl_context=self._ssl_context, clock=self._clock)
 
     def _parse_event_stream(
         self,
@@ -586,12 +721,14 @@ class LocalUdsClient:
         *,
         is_sse: bool,
         cancel_event: threading.Event | None,
+        drain_tail: bool = False,
     ) -> Iterator[StreamChunk]:
         last_finish: str | None = None
         completed = False
         sse_lines: list[str] = []
         sse_bytes = 0
-        for raw_line, had_lf in _iter_lines(reader.iter_body_chunks(resp_headers), self._limits.max_line_bytes):
+        line_iter = _iter_lines(reader.iter_body_chunks(resp_headers), self._limits.max_line_bytes)
+        for raw_line, had_lf in line_iter:
             if cancel_event is not None and cancel_event.is_set():
                 raise StreamCancelled("stream cancelled")
             if not raw_line:
@@ -601,7 +738,7 @@ class LocalUdsClient:
                     sse_bytes = 0
                     if payload == "[DONE]":
                         yield StreamChunk("done", finish_reason=last_finish or "stop")
-                        return
+                        return reader.drain_framed_tail(line_iter) if drain_tail else False
                     chunks, finish, done_flag = _parse_json_frame(payload)
                     if finish is not None:
                         last_finish = finish
@@ -637,3 +774,4 @@ class LocalUdsClient:
         if not completed:
             raise StreamProtocolError("truncated_stream")
         yield StreamChunk("done", finish_reason=last_finish or "stop")
+        return True

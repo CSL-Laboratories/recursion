@@ -145,6 +145,9 @@ def _run(environ: Mapping[str, str] | None, stdin: Any, stdout: Any, check, line
     except Exception as exc:  # noqa: BLE001 - one diagnostic line, an exit status of its own
         line({"code": "internal_error", "detail": f"{type(exc).__name__}: {exc}"})
         return EXIT_INTERNAL
+    finally:
+        if isinstance(api, _local_client.CheckedLocalControlAPI):
+            api.close()
 
 
 if __name__ == "__main__":

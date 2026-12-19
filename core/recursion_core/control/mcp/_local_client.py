@@ -226,6 +226,8 @@ def check_local(
     answer = api.call(PROBE[0], dict(PROBE[1]))
     code = answer.get("code") if isinstance(answer, dict) else None
     if not isinstance(code, str) or code == UNAVAILABLE:
+        if isinstance(api, CheckedLocalControlAPI):
+            api.close()
         detail = answer.get("detail") if isinstance(answer, dict) else None
         raise SocketCheckFailed("daemon_unreachable", str(detail) if detail else "no control answer")
     return api

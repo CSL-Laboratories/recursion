@@ -742,7 +742,7 @@ def _check_unix_endpoint(path: str) -> dict[str, Any]:
             raise InsecureSocketPath("socket_foreign_owner")
         if st.st_mode & 0o077:
             raise InsecureSocketPath(f"socket_mode:{stat.S_IMODE(st.st_mode):04o}")
-        return {"transport": TRANSPORT_UNIX, "path": path}
+        return {"transport": TRANSPORT_UNIX, "path": path, "endpoint_identity": (st.st_dev, st.st_ino)}
     finally:
         os.close(dir_fd)
 
@@ -760,8 +760,8 @@ def check_local_endpoint(path: str | os.PathLike[str], *, api: object | None = N
     """Verify an existing local endpoint (AF_UNIX socket or owner-only ``control.endpoint.json``)."""
     validated = validate_local_path(path, label="endpoint path")
     if api is not None or is_native_win32():
-        doc, _ident = win32_read_verified_endpoint(validated, api=api)
-        return {**doc, "path": validated}
+        doc, ident = win32_read_verified_endpoint(validated, api=api)
+        return {**doc, "path": validated, "endpoint_identity": ident}
     if not hasattr(os, "geteuid"):
         raise PlatformNotSupported(
             "platform_unsupported: owner-only DACL or POSIX uid verification is unavailable on this host"
@@ -777,6 +777,6 @@ def check_local_endpoint(path: str | os.PathLike[str], *, api: object | None = N
     if stat.S_ISSOCK(st.st_mode):
         return _check_unix_endpoint(validated)
     if stat.S_ISREG(st.st_mode):
-        doc, _ident = posix_read_verified_endpoint(validated)
-        return {**doc, "path": validated}
+        doc, ident = posix_read_verified_endpoint(validated)
+        return {**doc, "path": validated, "endpoint_identity": ident}
     raise InsecureSocketPath("endpoint_not_valid")

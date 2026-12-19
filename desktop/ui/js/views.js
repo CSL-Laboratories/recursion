@@ -81,18 +81,57 @@ function lineText(value) {
   }
 }
 
+const TRANSCRIPT_KEY = new WeakMap();
+
 export function renderTranscript(doc, list, answer) {
   const lines = isMapping(answer) && Array.isArray(answer.lines) ? answer.lines.filter(isMapping) : [];
-  const items = lines.map((line) => {
+  const existing = Array.isArray(list.children) ? list.children : Array.from(list.children || []);
+  const want = [];
+  if (isMapping(answer) && answer.epoch_advanced === true) {
+    want.push({ key: "note:epoch", build: () => el(doc, "li", { class: "note" }, EPOCH_ADVANCED) });
+  }
+  for (const line of lines) {
     const trusted = line.trust === "trusted";
-    const item = el(doc, "li", { class: "line", "data-trust": trusted ? "trusted" : "untrusted" });
-    item.appendChild(el(doc, "span", { class: "meta" }, `${field(line.seq)} ${field(line.source)}`));
-    if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
-    item.appendChild(el(doc, "span", { class: "text" }, sanitize(lineText(line.text))));
-    return item;
-  });
-  if (isMapping(answer) && answer.epoch_advanced === true) items.unshift(el(doc, "li", { class: "note" }, EPOCH_ADVANCED));
-  if (isMapping(answer) && answer.timed_out === true && !lines.length) items.push(el(doc, "li", { class: "note" }, FOLLOW_TIMED_OUT));
+    const meta = `${field(line.seq)} ${field(line.source)}`;
+    const text = sanitize(lineText(line.text));
+    const key = `line:${trusted ? "1" : "0"}:${meta.length}:${meta}:${text}`;
+    want.push({
+      key,
+      build: () => {
+        const item = el(doc, "li", { class: "line", "data-trust": trusted ? "trusted" : "untrusted" });
+        item.appendChild(el(doc, "span", { class: "meta" }, meta));
+        if (!trusted) item.appendChild(el(doc, "span", { class: "tag" }, "untrusted"));
+        item.appendChild(el(doc, "span", { class: "text" }, text));
+        return item;
+      },
+    });
+  }
+  if (isMapping(answer) && answer.timed_out === true && !lines.length) {
+    want.push({ key: "note:timeout", build: () => el(doc, "li", { class: "note" }, FOLLOW_TIMED_OUT) });
+  }
+  const childCount = list.childNodes ? list.childNodes.length : existing.length;
+  let shared = 0;
+  while (shared < existing.length && shared < want.length && TRANSCRIPT_KEY.get(existing[shared]) === want[shared].key) {
+    shared += 1;
+  }
+  if (shared === existing.length && existing.length > 0 && childCount === existing.length && want.length >= existing.length) {
+    for (let i = shared; i < want.length; i += 1) {
+      const node = want[i].build();
+      TRANSCRIPT_KEY.set(node, want[i].key);
+      list.appendChild(node);
+    }
+    return lines.length;
+  }
+  const items = new Array(want.length);
+  for (let i = 0; i < want.length; i += 1) {
+    if (i < existing.length && TRANSCRIPT_KEY.get(existing[i]) === want[i].key) {
+      items[i] = existing[i];
+    } else {
+      const node = want[i].build();
+      TRANSCRIPT_KEY.set(node, want[i].key);
+      items[i] = node;
+    }
+  }
   list.replaceChildren(...items);
   return lines.length;
 }

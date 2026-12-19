@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import stat
 import subprocess
 import threading
 import time
@@ -26,6 +25,10 @@ from dataclasses import dataclass
 from typing import Any, BinaryIO
 
 from recursion_core.control.mcp._ext_computer_use import ComputerUseBridge, dispatch_host_persistence
+from recursion_core.control.mcp._ext_host_config import (
+    CONFIG_TOP_KEYS, MAX_CONFIG_BYTES, MCP_EXTENSIONS_FILE, MCP_EXTENSIONS_SCHEMA,
+    ComputerUseConfig, computer_use_env_opt_in, load_extensions_doc, read_trusted_config_bytes,
+)
 from recursion_core.control.mcp._ext_plugins import (
     PluginToolRegistry, RegisteredPluginTool, parse_capabilities,
 )
@@ -38,16 +41,13 @@ from recursion_core.gui import codemode, codemode_bridge, codemode_worker, surfa
 from recursion_core.plugin_host import polyglot_abi
 
 __all__ = [
-    "AllowlistedMcpServer", "CodeModeExecutor", "ExtensionRuntime", "ExternalMcpBridge",
+    "AllowlistedMcpServer", "CodeModeExecutor", "ComputerUseConfig", "ExtensionRuntime", "ExternalMcpBridge",
     "MAX_CONFIG_BYTES", "MCP_EXTENSIONS_FILE", "MCP_EXTENSIONS_SCHEMA",
     "PluginToolRegistry", "RegisteredPluginTool", "validate_server_target",
 ]
 
-MAX_CONFIG_BYTES = 64 * 1024
-MCP_EXTENSIONS_FILE = "mcp-extensions.json"
-MCP_EXTENSIONS_SCHEMA = "csl-mcp-extensions/1"
 _MAX_CONFIG_SERVERS = 64
-_CONFIG_TOP_KEYS = frozenset({"schema", "servers"})
+_CONFIG_TOP_KEYS = CONFIG_TOP_KEYS
 _CONFIG_SERVER_KEYS = frozenset({"server_id", "transport", "command", "allowed_tools", "max_deadline_s", "env"})
 _DANGEROUS_ENV_KEYS = frozenset({
     "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
@@ -311,61 +311,14 @@ class ExternalMcpBridge:
 
     @staticmethod
     def _read_trusted_config_bytes(path: str) -> bytes:
-        if not os.path.isabs(path):
-            raise ValueError("mcp_config_untrusted: config path must be absolute")
-        info = os.lstat(path)
-        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise ValueError("mcp_config_untrusted: config must be a regular non-symlink file")
-        if hasattr(os, "geteuid"):
-            uid = os.geteuid()
-            if info.st_uid != uid or (info.st_mode & 0o077) != 0:
-                raise ValueError("mcp_config_untrusted: config must be owner-only mode 0600")
-            pinfo = os.lstat(os.path.dirname(path))
-            if stat.S_ISLNK(pinfo.st_mode) or not stat.S_ISDIR(pinfo.st_mode):
-                raise ValueError("mcp_config_untrusted: config parent must be a real directory")
-            if pinfo.st_uid not in (uid, 0) or (pinfo.st_mode & 0o022) != 0:
-                raise ValueError("mcp_config_untrusted: config parent directory is group/other writable")
-            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-            fd = os.open(path, flags)
-            try:
-                finfo = os.fstat(fd)
-                if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
-                    raise ValueError("mcp_config_untrusted: config file changed during open")
-                if finfo.st_size > MAX_CONFIG_BYTES:
-                    raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
-                with os.fdopen(fd, "rb") as handle:
-                    fd = -1
-                    raw = handle.read(MAX_CONFIG_BYTES + 1)
-            finally:
-                if fd >= 0:
-                    os.close(fd)
-        else:
-            if info.st_size > MAX_CONFIG_BYTES:
-                raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
-            with open(path, "rb") as handle:
-                raw = handle.read(MAX_CONFIG_BYTES + 1)
-        if len(raw) > MAX_CONFIG_BYTES:
-            raise ValueError(f"mcp_config_invalid: config exceeds {MAX_CONFIG_BYTES} bytes")
-        return raw
+        return read_trusted_config_bytes(path, max_bytes=MAX_CONFIG_BYTES)
 
-    def load_config(self, path: str | os.PathLike[str]) -> int:
-        """Load and validate allowlisted stdio MCP servers from an owner-only JSON config file."""
+    def _stage_config_with_host(self, path: str | os.PathLike[str]) -> tuple[list[AllowlistedMcpServer], ComputerUseConfig | None]:
+        """Validate owner-only ``mcp-extensions.json`` into staged servers + optional host config without mutating."""
 
-        raw = self._read_trusted_config_bytes(os.fspath(path))
-        def _reject_const(token: str) -> Any:
-            raise ValueError(f"mcp_config_invalid: non-JSON constant {token}")
-        try:
-            doc = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise ValueError(f"mcp_config_invalid: {exc}") from None
-        if type(doc) is not dict or set(doc) - _CONFIG_TOP_KEYS:
-            raise ValueError("mcp_config_invalid: root must be an object with schema/servers")
-        schema = doc.get("schema")
-        if schema is not None and schema != MCP_EXTENSIONS_SCHEMA:
-            raise ValueError(f"mcp_config_invalid: unsupported schema {schema!r}")
-        entries = doc.get("servers")
-        if type(entries) is not list or len(entries) > _MAX_CONFIG_SERVERS:
-            raise ValueError(f"mcp_config_invalid: servers must be a list of at most {_MAX_CONFIG_SERVERS} entries")
+        entries, cu_cfg = load_extensions_doc(path, max_bytes=MAX_CONFIG_BYTES)
+        if len(entries) > _MAX_CONFIG_SERVERS:
+            raise ValueError(f"mcp_config_invalid: servers must have at most {_MAX_CONFIG_SERVERS} entries")
         staged: list[AllowlistedMcpServer] = []
         seen_ids: set[str] = set()
         for item in entries:
@@ -412,10 +365,19 @@ class ExternalMcpBridge:
                 raise ValueError(f"mcp_config_invalid: duplicate server_id {target.server_id!r}")
             seen_ids.add(target.server_id)
             staged.append(target)
+        return staged, cu_cfg
+
+    def _commit_staged_servers(self, staged: Sequence[AllowlistedMcpServer]) -> int:
         with self._lock:
             for target in staged:
                 self._servers[target.server_id] = target
         return len(staged)
+
+    def load_config(self, path: str | os.PathLike[str]) -> int:
+        """Load and validate allowlisted stdio MCP servers from an owner-only JSON config file."""
+
+        staged, _cu_cfg = self._stage_config_with_host(path)
+        return self._commit_staged_servers(staged)
 
     def _open_streams(
         self,
@@ -649,6 +611,33 @@ class ExtensionRuntime:
     def host_tools_enabled(self) -> bool: return self._advertise_host_tools or self.computer_use.is_configured
 
     def enable_host_tools(self, enabled: bool = True) -> None: self._advertise_host_tools = bool(enabled)
+
+    def load_config(self, path: str | os.PathLike[str]) -> tuple[int, ComputerUseConfig | None]:
+        """Atomically load owner-only ``mcp-extensions.json`` servers and optional ``computer_use`` config."""
+
+        staged, cu_cfg = self.mcp_client._stage_config_with_host(path)
+        if cu_cfg is not None:
+            enabled = self.computer_use.apply_production_config(cu_cfg)
+            self.enable_host_tools(enabled)
+        return self.mcp_client._commit_staged_servers(staged), cu_cfg
+
+    def apply_host_env(self, environ: Mapping[str, str] | None = None) -> bool:
+        """Apply explicit environment opt-in for host tools when no config file set ``computer_use``."""
+
+        cfg = computer_use_env_opt_in(environ)
+        if cfg is None:
+            return False
+        enabled = self.computer_use.apply_production_config(cfg)
+        self.enable_host_tools(enabled)
+        return enabled
+
+    def bind_control(self, control: Any) -> None:
+        """Bind daemon ``PluginHost`` and control security guards without enabling host tools."""
+
+        if control is None:
+            return
+        self.plugins.bind_plugin_host(getattr(control, "plugins", None))
+        self.computer_use.bind_control(control)
 
     def dispatch(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         payload: Mapping[str, Any] = {} if params is None else params

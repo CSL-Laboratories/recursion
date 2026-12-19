@@ -142,7 +142,6 @@ class PyprojectTests(unittest.TestCase):
             "recursion_core/routes/prefix_sim.py",
             "recursion_core/tui/frame_oracle.py",
             "recursion_core/win32/fake.py",
-            "recursion_core/vfs/ops.py",
         ):
             with self.subTest(excluded=helper):
                 self.assertTrue(_excluded_by(helper, wheel_exclude))

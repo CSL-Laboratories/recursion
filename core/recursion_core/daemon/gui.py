@@ -378,7 +378,7 @@ class _Handler(WSGIRequestHandler):
             "SERVER_PROTOCOL": "HTTP/1.1",
             "SERVER_SOFTWARE": self.server_version,
             "GATEWAY_INTERFACE": "CGI/1.1",
-            "REMOTE_ADDR": self.client_address[0],
+            "REMOTE_ADDR": self.address_string(),
             "REMOTE_HOST": "",
             "CONTENT_TYPE": headers.get("content-type", "text/plain"),
             "CONTENT_LENGTH": cl_raw if cl_raw else "",
@@ -395,7 +395,8 @@ class _Handler(WSGIRequestHandler):
             if norm in ("CONTENT_TYPE", "CONTENT_LENGTH"):
                 continue
             key = "HTTP_" + norm
-            env[key] = f"{env[key]},{val}" if key in env else val
+            prev_val = env.get(key)
+            env[key] = val if prev_val is None else (prev_val + "," + val)
 
         status_box = [None]
         resp_headers_box = [None]

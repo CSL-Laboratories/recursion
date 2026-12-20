@@ -13,6 +13,7 @@ Not a unittest module; pure stdlib + shipped ``recursion_core``.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import signal
 import sqlite3
@@ -73,9 +74,10 @@ def main() -> int:
         finally:
             stop_event.set()
 
-    tmp_dir = tempfile.mkdtemp(prefix="recursion-live-gui-")
-    state_dir = Path(tmp_dir) / "state"
-    runtime_dir = Path(tmp_dir) / "runtime"
+    tmp_base = "/tmp" if os.name != "nt" and len(tempfile.gettempdir()) > 24 else None
+    tmp_dir = tempfile.mkdtemp(prefix="rgui-", dir=tmp_base)
+    state_dir = Path(tmp_dir) / "s"
+    runtime_dir = Path(tmp_dir) / "r"
     try:
         with compose_local_runtime(
             state_dir,

@@ -182,10 +182,10 @@ def _bind_real_plugin_host_or_loader(
     pkgs: list[dict[str, object]], *, registry: PluginToolRegistry, config_root: Path, state_root: Path,
     health: CoreHealth, gate: ApprovalGate | None = None, breaker: ConnectionBreaker | None = None,
 ) -> tuple[PluginLoader, list, PluginHost | None, int]:
-    """Load real on-disk plugins using production ``PluginHost`` (POSIX) or ``PluginLoader`` (Windows/no-crypto)."""
+    """Load real on-disk plugins using production ``PluginHost`` (Linux) or ``PluginLoader`` (Windows/macOS/no-crypto)."""
     assert FREE_THREADED
     probe = GilProbe()
-    if os.name != "nt" and all(bool(p["signed"]) for p in pkgs):
+    if sys.platform.startswith("linux") and all(bool(p["signed"]) for p in pkgs):
         config_root.mkdir(parents=True, exist_ok=True)
         _chmod_private(config_root, 0o700)
         plugins_cfg = config_root / "plugins"

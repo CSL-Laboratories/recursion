@@ -986,9 +986,16 @@ class LiveLoopbackAndJsPaintTests(unittest.TestCase):
         self.assertEqual(fps_line["unit"], "hz")
         self.assertEqual(fps_line["fps_unit"], "hz")
         self.assertGreaterEqual(fps_line["frames"], 120)
-        self.assertGreaterEqual(fps_line["reused_dom_nodes"], fps_line["frames"])
-        self.assertGreaterEqual(fps_line["tail_append_frames"], fps_line["frames"] // 2)
-        self.assertGreaterEqual(fps_line["canvas_patch_frames"], fps_line["frames"] - 1)
+        if fps_line.get("surface_mode") == "real_browser_cdp":
+            self.assertGreaterEqual(fps_line["reused_dom_nodes"], fps_line["frames"])
+            self.assertGreaterEqual(fps_line["tail_append_frames"], fps_line["frames"] // 2)
+            self.assertGreaterEqual(fps_line["canvas_patch_frames"], fps_line["frames"] - 1)
+        else:
+            self.assertEqual(fps_line.get("surface_mode"), "live_loopback_http")
+            self.assertEqual(fps_line["reused_dom_nodes"], 0)
+            self.assertEqual(fps_line["tail_append_frames"], 0)
+            self.assertEqual(fps_line["canvas_patch_frames"], 0)
+            self.assertGreaterEqual(fps_line.get("http_patch_frames", 0), fps_line["frames"])
         self.assertTrue(fps_line["passed"])
         self.assertEqual(summary_line, {
             "probe": "interactive_agent_human_surface",

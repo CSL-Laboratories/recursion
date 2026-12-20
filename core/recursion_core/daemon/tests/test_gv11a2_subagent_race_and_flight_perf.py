@@ -412,6 +412,28 @@ class _EphemeralInProcessSyncTests(unittest.TestCase):
             finally:
                 reg.close()
 
+            # Case 3: non-sqlite3 BaseException (e.g. MemoryError) during FULL restore drops _conn and re-raises.
+            reg3 = DurableLocalRunRegistry(sd)
+            try:
+                assert reg3._conn is not None
+                orig3 = reg3._conn
+
+                class _MemErrRestoreConn:
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(orig3, name)
+
+                    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                        if sql == "PRAGMA synchronous=FULL":
+                            raise MemoryError("oom_on_restore")
+                        return orig3.execute(sql, *args, **kwargs)
+
+                reg3._conn = _MemErrRestoreConn()  # type: ignore[assignment]
+                with self.assertRaises(MemoryError):
+                    reg3.put({"run_id": "inproc-oom", "tenant": "t1", "engine": "recursion_loop", "state": "starting"})
+                self.assertIsNone(reg3._conn)
+            finally:
+                reg3.close()
+
 
 if __name__ == "__main__":
     unittest.main()

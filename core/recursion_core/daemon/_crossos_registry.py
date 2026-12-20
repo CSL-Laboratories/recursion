@@ -327,11 +327,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             raise
 
     @property
-    def db_path(self) -> str:
-        return self._db_path
-
-    def _new_marker(self) -> str:
-        return f"cg-{uuid.uuid4().hex}"
+    def db_path(self) -> str: return self._db_path
+    def _new_marker(self) -> str: return f"cg-{uuid.uuid4().hex}"
 
     @contextlib.contextmanager
     def ephemeral_in_process_commit(self):
@@ -358,8 +355,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 relaxed = False
                 try:
                     if ephemeral and not self._conn.in_transaction:
-                        self._conn.execute("PRAGMA synchronous=NORMAL")
                         relaxed = True
+                        self._conn.execute("PRAGMA synchronous=NORMAL")
                     self._conn.execute(
                         "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
                         "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
@@ -391,10 +388,12 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                             if self._conn.in_transaction:
                                 self._conn.rollback()
                             self._conn.execute("PRAGMA synchronous=FULL")
-                        except sqlite3.Error:
+                        except BaseException as rexc:
                             dead, self._conn = self._conn, None
                             with contextlib.suppress(sqlite3.Error):
                                 dead.close()
+                            if not isinstance(rexc, sqlite3.Error):
+                                raise
                 if stopped_meta is not None:
                     self._meta[rec["run_id"]] = copy.deepcopy(stopped_meta)
         super()._store(rec)

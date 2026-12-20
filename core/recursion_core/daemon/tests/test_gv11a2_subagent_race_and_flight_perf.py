@@ -1,8 +1,7 @@
-"""Regression tests for GV-11a-2: subagent result-commit race and FlightBundleStore O(1) write path."""
+"""Regression tests for GV-11a-2: subagent result-commit race and exact flight-store budget enforcement."""
 
 from __future__ import annotations
 
-import os
 import pathlib
 import tempfile
 import unittest
@@ -202,38 +201,33 @@ class _SubagentRaceTests(unittest.TestCase):
         self.assertEqual(launched, {"run_id": rid, "status": "running"})
 
 
-class _FlightStoreFastPathTests(unittest.TestCase):
-    def test_write_bundle_avoids_quadratic_bundles_rescan_and_stays_exact(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="gv11a2-fstore-") as tmp:
+class _FlightStoreExactBudgetTests(unittest.TestCase):
+    def test_in_place_bundle_growth_is_detected_before_exceeding_budget(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gv11a2-grow-") as tmp:
             sd = pathlib.Path(tmp)
-            store = FlightBundleStore(sd, budget_bytes=2 * 1024 * 1024)
-            bundles_scans = 0
-            orig_scan = store._scan_dir_bytes
-
-            def _counting_scan(folder: pathlib.Path | None) -> int:
-                nonlocal bundles_scans
-                if folder is not None and store.bundles_dir is not None and folder == store.bundles_dir:
-                    bundles_scans += 1
-                return orig_scan(folder)
-
-            store._scan_dir_bytes = _counting_scan  # type: ignore[method-assign]
-            payload = b'{"bundle":"' + (b"x" * 512) + b'"}\n'
-            for i in range(60):
-                ok, reason, evicted = store.write_bundle(f"run-{i:04d}", payload, recorded_seq=i + 1)
+            budget = 24_000
+            store = FlightBundleStore(sd, budget_bytes=budget)
+            payload_500 = b"{" + b'"p":"' + (b"a" * 491) + b'"}\n'
+            self.assertEqual(len(payload_500), 500)
+            for i in range(12):
+                ok, reason, evicted = store.write_bundle(f"b-{i:03d}", payload_500, recorded_seq=i + 1)
                 self.assertTrue(ok, (i, reason))
-                self.assertEqual(reason, "ok")
                 self.assertEqual(evicted, 0)
 
-            # Small-N guard scans first 9 writes; remaining 51 writes use O(1) indexed byte accounting.
-            self.assertLessEqual(bundles_scans, 12, f"expected <= 12 bundles/ scans, got {bundles_scans}")
-            self.assertEqual(store._indexed_bundle_bytes, 60 * len(payload))
-            self.assertEqual(orig_scan(store.bundles_dir), store._indexed_bundle_bytes)
+            # Append 17,500 bytes in place to an existing bundle (leaves bundles/ dir mtime/ctime/size unchanged).
+            assert store.bundles_dir is not None
+            grown = store.bundles_dir / "b-000.json"
+            with open(grown, "ab") as fh:
+                fh.write(b"Z" * 17_500)
+            self.assertEqual(store.total_flight_bytes(), 12 * 500 + 17_500)
 
-            # Overwriting an existing bundle keeps indexed bytes byte-exact.
-            bigger = b'{"bundle":"' + (b"y" * 1024) + b'"}\n'
-            ok_ov, reason_ov, _ = store.write_bundle("run-0005", bigger, recorded_seq=61)
-            self.assertTrue(ok_ov, reason_ov)
-            self.assertEqual(orig_scan(store.bundles_dir), store._indexed_bundle_bytes)
+            # Next 1,000-byte write must immediately detect the growth and enforce total_flight_bytes() <= budget.
+            payload_1000 = b"{" + b'"p":"' + (b"b" * 991) + b'"}\n'
+            self.assertEqual(len(payload_1000), 1000)
+            ok_next, reason_next, ev_next = store.write_bundle("b-012", payload_1000, recorded_seq=13)
+            self.assertTrue(ok_next, reason_next)
+            self.assertGreaterEqual(ev_next, 1)
+            self.assertLessEqual(store.total_flight_bytes(), budget)
 
     def test_planted_files_in_flight_and_bundles_are_detected_immediately(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gv11a2-plant-") as tmp:
@@ -245,7 +239,7 @@ class _FlightStoreFastPathTests(unittest.TestCase):
                 ok, reason, _ = store.write_bundle(f"b-{i:03d}", payload, recorded_seq=i + 1)
                 self.assertTrue(ok, reason)
 
-            # 1) Plant a non-evictable file directly in flight/ (O(1) scanned on every write).
+            # 1) Plant a non-evictable file directly in flight/.
             assert store.flight_dir is not None and store.bundles_dir is not None
             blocker = store.flight_dir / "non_evictable.bin"
             blocker.write_bytes(b"Z" * (budget - 200))
@@ -256,28 +250,24 @@ class _FlightStoreFastPathTests(unittest.TestCase):
             self.assertEqual(store.bundle_count(), 12)
             blocker.unlink()
 
-            # 2) Plant an external file inside bundles/ and shift mtime (detects dir change + flags untracked).
+            # 2) Plant an external file inside bundles/ without touching mtime -> immediately detected!
             planted = store.bundles_dir / "external.bin"
             planted.write_bytes(b"Q" * (budget - 200))
-            st_dir = os.lstat(store.bundles_dir)
-            os.utime(store.bundles_dir, ns=(st_dir.st_atime_ns, st_dir.st_mtime_ns + 1_000_000_000))
             ok_p, reason_p, ev_p = store.write_bundle("b-blocked-bundles", payload, recorded_seq=14)
             self.assertFalse(ok_p)
             self.assertEqual(reason_p, "flight_ring_budget_exhausted")
             self.assertEqual(ev_p, 0)
-            self.assertTrue(store._bundles_untracked)
             self.assertEqual(store.bundle_count(), 12)
 
-            # 3) Removing external file restores budget and allows eviction-exact writes.
+            # 3) Removing external file restores budget and allows eviction-exact writes + seed_from_disk.
             planted.unlink()
-            st_dir2 = os.lstat(store.bundles_dir)
-            os.utime(store.bundles_dir, ns=(st_dir2.st_atime_ns, st_dir2.st_mtime_ns + 2_000_000_000))
             for i in range(12, 60):
                 ok_ev, reason_ev, _ = store.write_bundle(f"b-{i:03d}", payload, recorded_seq=i + 3)
                 self.assertTrue(ok_ev, (i, reason_ev))
                 self.assertLessEqual(store.total_flight_bytes(), budget)
-            self.assertFalse(store._bundles_untracked)
-            self.assertEqual(store._scan_dir_bytes(store.bundles_dir), store._indexed_bundle_bytes)
+            reseeded = FlightBundleStore(sd, budget_bytes=budget)
+            reseeded.seed_from_disk()
+            self.assertEqual(len(reseeded._index), store.bundle_count())
 
 
 if __name__ == "__main__":

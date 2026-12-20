@@ -300,10 +300,6 @@ class FlightBundleStore:
         self._seq_counter = 0
         # bundle_id -> (recorded_seq, mtime_ns, size_bytes)
         self._index: dict[str, tuple[int, int, int]] = {}
-        self._indexed_bundle_bytes = 0
-        self._bundles_dir_sig: tuple[int, int, int] | None = None
-        self._bundles_untracked = False
-        self._writes_since_scan = 0
         self._indexed = False
         self._swept_temps = False
 
@@ -329,43 +325,16 @@ class FlightBundleStore:
         self._seq_counter += 1
         return self._seq_counter
 
-    @staticmethod
-    def _dir_sig(info: os.stat_result) -> tuple[int, int, int]:
-        return (int(info.st_mtime_ns), int(info.st_ctime_ns), int(info.st_size))
-
-    def _capture_bundles_dir_sig(self) -> tuple[int, int, int] | None:
-        if self._bundles_dir is None:
-            return None
-        try:
-            info = os.lstat(self._bundles_dir)
-        except OSError:
-            return None
-        if self._stat_is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
-            return None
-        return self._dir_sig(info)
-
-    def _index_put(self, bundle_id: str, entry: tuple[int, int, int]) -> None:
-        prev = self._index.get(bundle_id)
-        if prev is not None:
-            self._indexed_bundle_bytes = max(0, self._indexed_bundle_bytes - prev[2])
-        self._index[bundle_id] = entry
-        self._indexed_bundle_bytes += entry[2]
-
-    def _index_pop(self, bundle_id: str) -> None:
-        prev = self._index.pop(bundle_id, None)
-        if prev is not None:
-            self._indexed_bundle_bytes = max(0, self._indexed_bundle_bytes - prev[2])
-
-    def _check_dir_not_link(self, folder: Path) -> os.stat_result | None:
+    def _check_dir_not_link(self, folder: Path) -> bool:
         try:
             info = os.lstat(folder)
         except FileNotFoundError:
-            return None
+            return False
         if self._stat_is_link_or_reparse(info):
             raise PermissionError(f"refused symlink at {folder}")
         if not stat.S_ISDIR(info.st_mode):
             raise NotADirectoryError(f"expected directory at {folder}")
-        return info
+        return True
 
     def _sweep_stale_temps(self, folder: Path) -> None:
         try:
@@ -397,14 +366,12 @@ class FlightBundleStore:
             raise RuntimeError("flight store has no state_dir")
         if not self._is_valid_dir(self._state_dir):
             raise OSError(errno.ENOENT, "state_dir unavailable")
-        if self._check_dir_not_link(self._flight_dir) is None:
+        if not self._check_dir_not_link(self._flight_dir):
             os.mkdir(self._flight_dir, 0o700)
-        if self._check_dir_not_link(self._bundles_dir) is None:
+        if not self._check_dir_not_link(self._bundles_dir):
             os.mkdir(self._bundles_dir, 0o700)
-            self._bundles_dir_sig = None
         elif not self._swept_temps:
             self._sweep_stale_temps(self._bundles_dir)
-            self._bundles_dir_sig = None
         self._swept_temps = True
         return self._bundles_dir
 
@@ -503,10 +470,6 @@ class FlightBundleStore:
     def seed_from_disk(self) -> None:
         """Read-only scan of existing bundle files to seed ``_seq_counter`` and eviction index."""
         self._index.clear()
-        self._indexed_bundle_bytes = 0
-        self._bundles_untracked = False
-        self._bundles_dir_sig = None
-        self._writes_since_scan = 0
         self._indexed = True
         if not self._is_valid_dir(self._bundles_dir) or self._bundles_dir is None:
             return
@@ -526,7 +489,6 @@ class FlightBundleStore:
             fname = entry.name
             valid, err = validate_bundle_id(fname[:-5]) if (fname.endswith(".json") and not fname.startswith(".")) else (None, "skip")
             if err is not None or valid is None:
-                self._bundles_untracked = True
                 continue
             seq = 0
             try:
@@ -538,9 +500,8 @@ class FlightBundleStore:
                 seq = 0
             if seq > max_seq:
                 max_seq = seq
-            self._index_put(valid, (seq, int(info.st_mtime_ns), max(0, int(info.st_size))))
+            self._index[valid] = (seq, int(info.st_mtime_ns), max(0, int(info.st_size)))
         self._seq_counter = max_seq
-        self._bundles_dir_sig = self._capture_bundles_dir_sig()
 
     def bundle_count(self) -> int:
         if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
@@ -578,12 +539,12 @@ class FlightBundleStore:
         for old_id, (old_seq, old_mtime, _cached_sz) in list(self._index.items()):
             old_path = self._bundles_dir / f"{old_id}.json"
             if not os.path.lexists(old_path) or _is_link_or_reparse(old_path):
-                self._index_pop(old_id)
+                self._index.pop(old_id, None)
                 continue
             try:
                 old_sz = max(0, int(os.lstat(old_path).st_size))
             except OSError:
-                self._index_pop(old_id)
+                self._index.pop(old_id, None)
                 continue
             evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
         evictable.sort(key=lambda row: (row[0], row[1], row[2]))
@@ -595,14 +556,12 @@ class FlightBundleStore:
                 os.unlink(old_path)
             except OSError:
                 continue
-            self._index_pop(old_id)
+            self._index.pop(old_id, None)
             used = max(0, used - old_size)
             evicted_now += 1
             self._evicted_count += 1
             if callable(on_evict):
                 on_evict(old_id)
-        if evicted_now:
-            self._bundles_dir_sig = None
         return evicted_now
 
     def write_bundle(
@@ -634,23 +593,7 @@ class FlightBundleStore:
             if self._stat_is_link_or_reparse(target_info) or not stat.S_ISREG(target_info.st_mode):
                 return False, "bundle_target_refused", 0
             existing_size = max(0, target_info.st_size)
-        cur_sig = self._capture_bundles_dir_sig()
-        prior_indexed = self._index.get(bundle_id)
-        prior_indexed_size = prior_indexed[2] if prior_indexed is not None else 0
-        flight_meta_bytes = self._scan_dir_bytes(self._flight_dir)
-        fast_used = flight_meta_bytes + max(0, self._indexed_bundle_bytes - prior_indexed_size)
-        if (
-            cur_sig is not None and cur_sig == self._bundles_dir_sig
-            and not self._bundles_untracked and len(self._index) > 8
-            and self._writes_since_scan < 64 and existing_size == prior_indexed_size
-            and fast_used + new_size <= self._budget_bytes
-        ):
-            used = fast_used
-        else:
-            bundles_disk_bytes = self._scan_dir_bytes(self._bundles_dir)
-            self._bundles_untracked = (bundles_disk_bytes != self._indexed_bundle_bytes)
-            used = (flight_meta_bytes + bundles_disk_bytes) - existing_size
-            self._writes_since_scan = 0
+        used = self.total_flight_bytes(_dirs_verified=True) - existing_size
 
         evicted_now = 0
         if used + new_size > self._budget_bytes:
@@ -662,15 +605,15 @@ class FlightBundleStore:
                     continue
                 old_path = self._bundles_dir / f"{old_id}.json" if self._bundles_dir is not None else None
                 if old_path is None:
-                    self._index_pop(old_id)
+                    self._index.pop(old_id, None)
                     continue
                 try:
                     old_info = os.lstat(old_path)
                 except OSError:
-                    self._index_pop(old_id)
+                    self._index.pop(old_id, None)
                     continue
                 if self._stat_is_link_or_reparse(old_info) or not stat.S_ISREG(old_info.st_mode):
-                    self._index_pop(old_id)
+                    self._index.pop(old_id, None)
                     continue
                 old_sz = max(0, int(old_info.st_size))
                 evictable.append((old_seq, old_mtime, old_id, old_path, old_sz))
@@ -689,15 +632,13 @@ class FlightBundleStore:
                     os.unlink(old_path)
                 except OSError:
                     continue
-                self._index_pop(old_id)
+                self._index.pop(old_id, None)
                 used = max(0, used - old_size)
                 evicted_now += 1
                 self._evicted_count += 1
                 if callable(on_evict):
                     on_evict(old_id)
             if used + new_size > self._budget_bytes:
-                if evicted_now:
-                    self._bundles_dir_sig = None
                 return False, "flight_ring_budget_exhausted", evicted_now
 
         flags = (
@@ -722,9 +663,7 @@ class FlightBundleStore:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
             raise
-        self._index_put(bundle_id, (int(recorded_seq), time.time_ns(), new_size))
-        self._writes_since_scan += 1
-        self._bundles_dir_sig = None if evicted_now else self._capture_bundles_dir_sig()
+        self._index[bundle_id] = (int(recorded_seq), time.time_ns(), new_size)
         return True, "ok", evicted_now
 
     def read_bundle(self, bundle_id: str) -> tuple[FlightBundle, dict[str, Any] | None, dict[str, Any]] | None:

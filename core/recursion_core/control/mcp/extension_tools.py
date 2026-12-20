@@ -18,7 +18,6 @@ All schemas adhere strictly to ``control/mcp/tools.py``'s supported JSON Schema 
 
 from __future__ import annotations
 
-import copy
 import json
 import os
 import stat
@@ -254,25 +253,38 @@ def extension_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": copy.deepcopy(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
     return out
 
 
-def extension_tool_table() -> tuple[Tool, ...]:
-    """Build and schema-validate Tool entries for the three core harness extension tools."""
-
-    descriptors = {item["name"]: item for item in extension_descriptors()}
-    built: list[Tool] = []
-    for entry in EXTENSION_TOOLS:
-        descriptor = copy.deepcopy(descriptors[entry["name"]])
+def _build_static_templates(
+    entries: tuple[dict[str, Any], ...],
+    desc_fn: Callable[[], list[dict[str, Any]]],
+) -> tuple[tuple[str, str, dict[str, Any]], ...]:
+    descriptors = {item["name"]: item for item in desc_fn()}
+    templates: list[tuple[str, str, dict[str, Any]]] = []
+    for entry in entries:
+        descriptor = descriptors[entry["name"]]
         mcp_table._require_supported(descriptor["inputSchema"], entry["name"])
         if descriptor["inputSchema"].get("type") != "object":
             raise mcp_table.SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
-        built.append(Tool(entry["name"], entry["method"], descriptor))
-    return tuple(built)
+        templates.append((entry["name"], entry["method"], descriptor))
+    return tuple(templates)
+
+
+_DEFAULT_EXT_TOOLS = EXTENSION_TOOLS
+_CACHED_EXT_TEMPLATES = _build_static_templates(EXTENSION_TOOLS, extension_descriptors)
+
+
+def extension_tool_table() -> tuple[Tool, ...]:
+    """Build and schema-validate Tool entries for the three core harness extension tools."""
+
+    if EXTENSION_TOOLS is _DEFAULT_EXT_TOOLS:
+        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_EXT_TEMPLATES)
+    return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(EXTENSION_TOOLS, extension_descriptors))
 
 
 def host_extension_descriptors() -> list[dict[str, Any]]:
@@ -286,25 +298,23 @@ def host_extension_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": copy.deepcopy(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
     return out
 
 
+_DEFAULT_HOST_EXT_TOOLS = HOST_EXTENSION_TOOLS
+_CACHED_HOST_EXT_TEMPLATES = _build_static_templates(HOST_EXTENSION_TOOLS, host_extension_descriptors)
+
+
 def host_extension_tool_table() -> tuple[Tool, ...]:
     """Build and schema-validate Tool entries for host persistence and computer-use tools."""
 
-    descriptors = {item["name"]: item for item in host_extension_descriptors()}
-    built: list[Tool] = []
-    for entry in HOST_EXTENSION_TOOLS:
-        descriptor = copy.deepcopy(descriptors[entry["name"]])
-        mcp_table._require_supported(descriptor["inputSchema"], entry["name"])
-        if descriptor["inputSchema"].get("type") != "object":
-            raise mcp_table.SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
-        built.append(Tool(entry["name"], entry["method"], descriptor))
-    return tuple(built)
+    if HOST_EXTENSION_TOOLS is _DEFAULT_HOST_EXT_TOOLS:
+        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_HOST_EXT_TEMPLATES)
+    return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(HOST_EXTENSION_TOOLS, host_extension_descriptors))
 
 
 def _host_tools_env_flag(environ: Mapping[str, str] | None) -> bool | None:
@@ -352,7 +362,7 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
         if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
             continue
         try:
-            cloned = copy.deepcopy(dict(desc))
+            cloned = mcp_table._clone_json(dict(desc))
             mcp_table._require_supported(cloned["inputSchema"], name)
             if cloned["inputSchema"].get("type") != "object":
                 continue

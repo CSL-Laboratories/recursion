@@ -21,7 +21,6 @@ every legacy and GV-2 contract test remains intact. The full live extension tool
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -195,25 +194,35 @@ def cross_family_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": copy.deepcopy(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
     return out
 
 
-def cross_family_tool_table() -> tuple[Tool, ...]:
-    """Build and schema-validate Tool entries for the four cross-family orchestration tools."""
-
+def _build_cross_family_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
     descriptors = {item["name"]: item for item in cross_family_descriptors()}
-    built: list[Tool] = []
+    templates: list[tuple[str, str, dict[str, Any]]] = []
     for entry in CROSS_FAMILY_TOOLS:
-        descriptor = copy.deepcopy(descriptors[entry["name"]])
+        descriptor = descriptors[entry["name"]]
         mcp_table._require_supported(descriptor["inputSchema"], entry["name"])
         if descriptor["inputSchema"].get("type") != "object":
             raise mcp_table.SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
-        built.append(Tool(entry["name"], entry["method"], descriptor))
-    return tuple(built)
+        templates.append((entry["name"], entry["method"], descriptor))
+    return tuple(templates)
+
+
+_DEFAULT_CROSS_TOOLS = CROSS_FAMILY_TOOLS
+_CACHED_CROSS_TEMPLATES = _build_cross_family_templates()
+
+
+def cross_family_tool_table() -> tuple[Tool, ...]:
+    """Build and schema-validate Tool entries for the four cross-family orchestration tools."""
+
+    if CROSS_FAMILY_TOOLS is _DEFAULT_CROSS_TOOLS:
+        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_CROSS_TEMPLATES)
+    return tuple(Tool(name, method, desc) for name, method, desc in _build_cross_family_templates())
 
 
 def composed_tool_table() -> tuple[Tool, ...]:

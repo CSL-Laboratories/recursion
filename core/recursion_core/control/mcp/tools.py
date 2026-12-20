@@ -28,6 +28,22 @@ STOP_METHOD = "run.stop"
 _SUPPORTED = frozenset({"type", "properties", "required", "additionalProperties", "minLength", "maxLength",
                         "minimum", "maximum"})
 _TYPES = frozenset({"object", "string", "integer"})
+_ATOMIC_TYPES = (str, int, float, bool, type(None))
+
+
+def _clone_json(value: Any) -> Any:
+    """Fast deep-clone for JSON schema/descriptor trees (100% isolated copy without deepcopy overhead)."""
+
+    t = type(value)
+    if t in _ATOMIC_TYPES:
+        return value
+    if t is dict:
+        return {k: _clone_json(v) for k, v in value.items()}
+    if t is list:
+        return [_clone_json(v) for v in value]
+    if t is tuple:
+        return tuple(_clone_json(v) for v in value)
+    return copy.deepcopy(value)
 
 
 class SchemaUnsupported(ValueError):
@@ -77,18 +93,29 @@ def _require_supported(schema: Any, where: str) -> None:
         _require_supported(sub, f"{where}.{name}")
 
 
-def tool_table() -> tuple[Tool, ...]:
-    """The served tools, in the order control/mcp_tools.py lists them."""
-
+def _build_legacy_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
     descriptors = {d["name"]: d for d in mcp_tools.descriptors()}
-    tools = []
+    templates: list[tuple[str, str, dict[str, Any]]] = []
     for entry in mcp_tools.TOOLS:
-        descriptor = copy.deepcopy(descriptors[entry["name"]])
+        descriptor = _clone_json(descriptors[entry["name"]])
         _require_supported(descriptor["inputSchema"], entry["name"])
         if descriptor["inputSchema"].get("type") != "object":
             raise SchemaUnsupported(f"{entry['name']}: a tool's input schema must be an object")
-        tools.append(Tool(entry["name"], entry["method"], descriptor))
-    return tuple(tools)
+        templates.append((entry["name"], entry["method"], descriptor))
+    return tuple(templates)
+
+
+_DEFAULT_LEGACY_TOOLS = mcp_tools.TOOLS
+_DEFAULT_LEGACY_DESCRIPTORS = mcp_tools.descriptors
+_CACHED_LEGACY_TEMPLATES = _build_legacy_templates()
+
+
+def tool_table() -> tuple[Tool, ...]:
+    """The served tools, in the order control/mcp_tools.py lists them."""
+
+    if mcp_tools.TOOLS is _DEFAULT_LEGACY_TOOLS and mcp_tools.descriptors is _DEFAULT_LEGACY_DESCRIPTORS:
+        return tuple(Tool(name, method, _clone_json(desc)) for name, method, desc in _CACHED_LEGACY_TEMPLATES)
+    return tuple(Tool(name, method, desc) for name, method, desc in _build_legacy_templates())
 
 
 def _type_ok(kind: str, value: Any) -> bool:

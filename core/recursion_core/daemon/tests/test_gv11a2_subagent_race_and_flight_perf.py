@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import sqlite3
 import tempfile
 import unittest
 from typing import Any
@@ -357,6 +358,59 @@ class _EphemeralInProcessSyncTests(unittest.TestCase):
                 self.assertEqual(reg2.get("inproc-1")["state"], "stopped")
             finally:
                 reg2.close()
+
+    def test_ephemeral_wal_commit_rolls_back_on_interrupt_and_drops_conn_if_restore_fails(self) -> None:
+        if events_db.sqlite_wal_refusal() is not None:
+            self.skipTest("host sqlite triggers intentional WAL refusal")
+        with tempfile.TemporaryDirectory(prefix="gv11a2-sync-err-") as tmp:
+            base_dir = pathlib.Path(tmp) / "state"
+            base_dir.mkdir(parents=True)
+            if os.name != "nt":
+                os.chmod(base_dir, 0o700)
+                sd = base_dir
+            else:
+                sd = pathlib.Path(persistence_for("win32").verify_state_root(str(base_dir), create=True, repair=True).path)
+
+            reg = DurableLocalRunRegistry(sd)
+            try:
+                assert reg._conn is not None
+                orig_conn = reg._conn
+
+                # Case 1: non-sqlite3 BaseException between INSERT and commit() must roll back & restore FULL.
+                class _InterruptBeforeCommit:
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(orig_conn, name)
+
+                    def commit(self) -> None:
+                        raise RuntimeError("mid_write_interrupt")
+
+                reg._conn = _InterruptBeforeCommit()  # type: ignore[assignment]
+                with self.assertRaises(RuntimeError):
+                    reg.put({"run_id": "inproc-abort", "tenant": "t1", "engine": "recursion_loop", "state": "starting"})
+                self.assertFalse(orig_conn.in_transaction)
+                self.assertEqual(orig_conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+                self.assertIsNone(
+                    orig_conn.execute("SELECT 1 FROM crossos_runs WHERE run_id=?", ("inproc-abort",)).fetchone()
+                )
+
+                # Case 2: failure during PRAGMA synchronous=FULL restore closes and drops _conn (never writes at NORMAL).
+                class _FailRestoreConn:
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(orig_conn, name)
+
+                    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                        if sql == "PRAGMA synchronous=FULL":
+                            raise sqlite3.OperationalError("restore_failed")
+                        return orig_conn.execute(sql, *args, **kwargs)
+
+                reg._conn = _FailRestoreConn()  # type: ignore[assignment]
+                reg.put({"run_id": "inproc-drop", "tenant": "t1", "engine": "recursion_loop", "state": "starting"})
+                self.assertIsNone(reg._conn)
+                with self.assertRaises(events_db.StoreError) as ctx:
+                    reg.put({"run_id": "after-drop", "tenant": "t1", "engine": "codex", "state": "starting"})
+                self.assertEqual(str(ctx.exception), "store_closed")
+            finally:
+                reg.close()
 
 
 if __name__ == "__main__":

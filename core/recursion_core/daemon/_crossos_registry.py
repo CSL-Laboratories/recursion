@@ -115,13 +115,11 @@ def _posix_tighten_sidecars(db_path: str) -> None:
         if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077):
             with contextlib.suppress(OSError):
                 os.chmod(cand, 0o600)
-
 def _init_runs_conn(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
     try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=FULL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        for stmt in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=5000"):
+            conn.execute(stmt)
         conn.executescript(_SCHEMA_SQL)
         _ensure_meta_columns(conn)
         conn.commit()
@@ -380,14 +378,23 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                         self._persist_meta_locked(rec["run_id"], cur, commit=False)
                         stopped_meta = cur
                     self._conn.commit()
-                except sqlite3.Error as exc:
-                    with contextlib.suppress(sqlite3.Error):
-                        self._conn.rollback()
-                    raise events_db.StoreError("store_unavailable", f"runs_db_write:{type(exc).__name__}") from None
-                finally:
-                    if relaxed and self._conn is not None and not self._conn.in_transaction:
+                except BaseException as exc:
+                    if self._conn is not None and self._conn.in_transaction:
                         with contextlib.suppress(sqlite3.Error):
+                            self._conn.rollback()
+                    if isinstance(exc, sqlite3.Error):
+                        raise events_db.StoreError("store_unavailable", f"runs_db_write:{type(exc).__name__}") from None
+                    raise
+                finally:
+                    if relaxed and self._conn is not None:
+                        try:
+                            if self._conn.in_transaction:
+                                self._conn.rollback()
                             self._conn.execute("PRAGMA synchronous=FULL")
+                        except sqlite3.Error:
+                            dead, self._conn = self._conn, None
+                            with contextlib.suppress(sqlite3.Error):
+                                dead.close()
                 if stopped_meta is not None:
                     self._meta[rec["run_id"]] = copy.deepcopy(stopped_meta)
         super()._store(rec)
@@ -417,13 +424,11 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             cur["member_pids"], cur["clean_shutdown"] = list(member_pids), bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
-
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
         with self._db_lock:
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             cur["clean_shutdown"] = bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
-
     def save_observation(self, run_id: str, *, observed: dict[str, Any],
                          result: dict[str, Any] | None = None, exit_code: int | None = None) -> None:
         with self._db_lock:
@@ -476,11 +481,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._db_lock:
             item = self._meta.get(run_id)
             return copy.deepcopy(item) if item is not None else None
-
     def all_meta(self) -> dict[str, dict[str, Any]]:
         with self._db_lock:
             return {k: copy.deepcopy(v) for k, v in self._meta.items()}
-
     def has_stop_pending(self) -> bool:
         with self._lock:
             return any(rec.get("state") == "stop_pending" for rec in self._runs.values())

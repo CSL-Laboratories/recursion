@@ -327,10 +327,13 @@ def _parse_http11_headers(rfile):
 
 
 class _Handler(WSGIRequestHandler):
-    disable_nagle_algorithm = True
 
     def setup(self):
         super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.connection.settimeout(RECV_TIMEOUT_S)
         self.rfile.close()
         self._reader = _DeadlineReader(self.connection, time.monotonic() + HEADER_DEADLINE_S)

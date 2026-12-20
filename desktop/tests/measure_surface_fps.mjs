@@ -694,17 +694,18 @@ async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, 
       if (!params?.canceled) cdpErrors.push(`network_failed:${params?.errorText || "unknown"}`);
     });
 
-    await cdp.send("Page.enable", {}, Math.min(5000, remaining()));
-    await cdp.send("Runtime.enable", {}, Math.min(5000, remaining()));
-    await cdp.send("Network.enable", {}, Math.min(5000, remaining()));
-    try { await cdp.send("Log.enable", {}, Math.min(5000, remaining())); } catch { /* Optional domain. */ }
+    const setupTimeoutMs = () => Math.min(15_000, remaining());
+    await cdp.send("Page.enable", {}, setupTimeoutMs());
+    await cdp.send("Runtime.enable", {}, setupTimeoutMs());
+    await cdp.send("Network.enable", {}, setupTimeoutMs());
+    try { await cdp.send("Log.enable", {}, setupTimeoutMs()); } catch { /* Optional domain. */ }
     const cookieRes = await cdp.send("Network.setCookie", {
       name: server.cookieName,
       value: server.token,
       url: server.origin,
       httpOnly: true,
       sameSite: "Strict",
-    }, Math.min(5000, remaining()));
+    }, setupTimeoutMs());
     if (cookieRes && cookieRes.success === false) {
       throw new Error("CDP Network.setCookie refused device cookie");
     }

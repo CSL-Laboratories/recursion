@@ -6,6 +6,7 @@ Python standard library only; pure 7-bit ASCII, zero external network calls.
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -20,42 +21,21 @@ from typing import Any
 
 from recursion_core.workspace import _persistence as persist
 from recursion_core.workspace._flight_workspace_capture import (
-    deserialize_provenance_envelope,
-    serialize_provenance_envelope,
+    deserialize_provenance_envelope, serialize_provenance_envelope,
 )
 from recursion_core.workspace._flight_schema import (
-    BUNDLES_SUBDIR,
-    DEFAULT_FLIGHT_BUDGET_BYTES,
-    FLIGHT_ENVELOPE_SCHEMA,
-    FLIGHT_SUBDIR,
-    HMAC_KEY_FILENAME,
-    MAX_BUNDLE_FILE_BYTES,
-    MAX_FLIGHT_BUDGET_BYTES,
-    MIN_FLIGHT_BUDGET_BYTES,
-    _FILE_ATTRIBUTE_REPARSE_POINT,
-    _HEX64_RE,
-    _VALID_OUTCOMES,
-    _is_link_or_reparse,
-    _parse_rubric,
-    _redact_ambient,
-    _valid_utf8_str,
-    validate_bundle_id,
+    BUNDLES_SUBDIR, DEFAULT_FLIGHT_BUDGET_BYTES, FLIGHT_ENVELOPE_SCHEMA, FLIGHT_SUBDIR,
+    HMAC_KEY_FILENAME, MAX_BUNDLE_FILE_BYTES, MAX_FLIGHT_BUDGET_BYTES, MIN_FLIGHT_BUDGET_BYTES,
+    _FILE_ATTRIBUTE_REPARSE_POINT, _HEX64_RE, _VALID_OUTCOMES, _is_link_or_reparse,
+    _parse_rubric, _redact_ambient, _valid_utf8_str, validate_bundle_id,
 )
 from recursion_core.workspace._types import (
-    BUNDLE_SCHEMA,
-    AmbientBoundary,
-    BoundarySnapshot,
-    FlightBundle,
-    ToolStep,
-    canonical_json,
+    BUNDLE_SCHEMA, AmbientBoundary, BoundarySnapshot, FlightBundle, ToolStep, canonical_json,
 )
 
 __all__ = [
-    "FlightBundleStore",
-    "_compute_envelope_hmac",
-    "_deserialize_bundle_envelope",
-    "_read_regular_file_bounded",
-    "_serialize_bundle_envelope",
+    "FlightBundleStore", "_compute_envelope_hmac", "_deserialize_bundle_envelope",
+    "_read_regular_file_bounded", "_serialize_bundle_envelope",
 ]
 
 def _compute_envelope_hmac(hmac_key: bytes, body: Mapping[str, Any]) -> str:
@@ -63,34 +43,19 @@ def _compute_envelope_hmac(hmac_key: bytes, body: Mapping[str, Any]) -> str:
 
 
 def _serialize_bundle_envelope(
-    bundle_id: str,
-    bundle: FlightBundle,
-    *,
-    hmac_key: bytes,
-    source: str,
-    recorded_seq: int,
-    recorded_at: float,
-    promoted: bool,
-    promotion_reason: str,
-    rubric_dict: dict[str, Any] | None = None,
+    bundle_id: str, bundle: FlightBundle, *, hmac_key: bytes, source: str, recorded_seq: int,
+    recorded_at: float, promoted: bool, promotion_reason: str, rubric_dict: dict[str, Any] | None = None,
 ) -> bytes:
     zdr = persist.export_zdr_bundle(bundle, redact_env_secrets=True)
     redacted_amb = _redact_ambient(bundle.ambient_boundary)
     zdr["ambient_boundary"] = redacted_amb.to_dict(redact_env_secrets=True)
     zdr["ambient_digest"] = redacted_amb.digest()
     body: dict[str, Any] = {
-        "envelope_schema": FLIGHT_ENVELOPE_SCHEMA,
-        "bundle_id": bundle_id,
-        "source": source,
-        "recorded_seq": int(recorded_seq),
-        "recorded_at": round(float(recorded_at), 6),
-        "promoted": bool(promoted),
-        "promotion_reason": str(promotion_reason),
-        "zdr_ambient_digest": redacted_amb.digest(),
-        "assistant_claim": bundle.assistant_claim,
-        "cot_trace": bundle.cot_trace,
-        "rubric": rubric_dict,
-        "bundle": zdr,
+        "envelope_schema": FLIGHT_ENVELOPE_SCHEMA, "bundle_id": bundle_id, "source": source,
+        "recorded_seq": int(recorded_seq), "recorded_at": round(float(recorded_at), 6),
+        "promoted": bool(promoted), "promotion_reason": str(promotion_reason),
+        "zdr_ambient_digest": redacted_amb.digest(), "assistant_claim": bundle.assistant_claim,
+        "cot_trace": bundle.cot_trace, "rubric": rubric_dict, "bundle": zdr,
     }
     prov_doc = serialize_provenance_envelope(bundle.evidence_provenance, bundle.boundary.content_blobs)
     if prov_doc is not None:
@@ -286,11 +251,8 @@ def _deserialize_bundle_envelope(
 def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
     """Open ``path`` without following symlinks and read up to ``max_bytes``."""
     flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
     )
     if _is_link_or_reparse(path):
         raise ValueError("symlink_refused")
@@ -406,8 +368,7 @@ class FlightBundleStore:
             raise OSError(errno.ENOENT, "state_dir unavailable")
         if not self._check_dir_not_link(self._flight_dir):
             os.mkdir(self._flight_dir, 0o700)
-        created_bundles = not self._check_dir_not_link(self._bundles_dir)
-        if created_bundles:
+        if not self._check_dir_not_link(self._bundles_dir):
             os.mkdir(self._bundles_dir, 0o700)
         elif not self._swept_temps:
             self._sweep_stale_temps(self._bundles_dir)
@@ -441,13 +402,8 @@ class FlightBundleStore:
         fresh = secrets.token_bytes(32)
         payload = (fresh.hex() + "\n").encode("ascii")
         flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOINHERIT", 0)
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
         )
         try:
             fd = os.open(os.fspath(self._key_path), flags, 0o600)
@@ -485,65 +441,66 @@ class FlightBundleStore:
             or bool(getattr(info, "st_reparse_tag", 0))
         )
 
+    def _scan_dir_bytes(self, folder: Path | None) -> int:
+        if folder is None:
+            return 0
+        total = 0
+        try:
+            with os.scandir(folder) as it:
+                for entry in it:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not self._stat_is_link_or_reparse(info) and stat.S_ISREG(info.st_mode):
+                            total += max(0, info.st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        return total
+
     def total_flight_bytes(self, *, _dirs_verified: bool = False) -> int:
         """Sum regular file sizes across ``<state_dir>/flight/`` and ``bundles/``."""
         if not _dirs_verified and not self._is_valid_dir(self._flight_dir):
             return 0
-        total = 0
-        for folder in (self._flight_dir, self._bundles_dir):
-            if folder is None or (not _dirs_verified and folder is not self._flight_dir and not self._is_valid_dir(folder)):
-                continue
-            try:
-                with os.scandir(folder) as it:
-                    for entry in it:
-                        try:
-                            info = entry.stat(follow_symlinks=False)
-                            if not self._stat_is_link_or_reparse(info) and stat.S_ISREG(info.st_mode):
-                                total += max(0, info.st_size)
-                        except OSError:
-                            continue
-            except OSError:
-                continue
+        total = self._scan_dir_bytes(self._flight_dir)
+        if self._bundles_dir is not None and (_dirs_verified or self._is_valid_dir(self._bundles_dir)):
+            total += self._scan_dir_bytes(self._bundles_dir)
         return total
 
     def seed_from_disk(self) -> None:
         """Read-only scan of existing bundle files to seed ``_seq_counter`` and eviction index."""
         self._index.clear()
         self._indexed = True
-        if self._bundles_dir is None or not os.path.isdir(self._bundles_dir) or _is_link_or_reparse(self._bundles_dir):
-            return
-        try:
-            names = sorted(os.listdir(self._bundles_dir))
-        except OSError:
+        if not self._is_valid_dir(self._bundles_dir) or self._bundles_dir is None:
             return
         max_seq = self._seq_counter
-        for fname in names:
-            if not fname.endswith(".json") or fname.startswith("."):
-                continue
-            bid = fname[:-5]
-            valid, err = validate_bundle_id(bid)
-            if err is not None or valid is None:
-                continue
-            fpath = self._bundles_dir / fname
+        try:
+            with os.scandir(self._bundles_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
             try:
-                if _is_link_or_reparse(fpath):
-                    continue
-                info = os.lstat(fpath)
-                if not stat.S_ISREG(info.st_mode):
-                    continue
-                seq = 0
-                try:
-                    raw = _read_regular_file_bounded(fpath, MAX_BUNDLE_FILE_BYTES)
-                    doc = json.loads(raw.decode("ascii"))
-                    if isinstance(doc, dict) and type(doc.get("recorded_seq")) is int:
-                        seq = doc["recorded_seq"]
-                except (OSError, ValueError, UnicodeDecodeError, RecursionError):
-                    seq = 0
-                if seq > max_seq:
-                    max_seq = seq
-                self._index[valid] = (seq, int(info.st_mtime_ns), max(0, int(info.st_size)))
+                info = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
+            if self._stat_is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            fname = entry.name
+            valid, err = validate_bundle_id(fname[:-5]) if (fname.endswith(".json") and not fname.startswith(".")) else (None, "skip")
+            if err is not None or valid is None:
+                continue
+            seq = 0
+            try:
+                raw = _read_regular_file_bounded(Path(entry.path), MAX_BUNDLE_FILE_BYTES)
+                doc = json.loads(raw.decode("ascii"))
+                if isinstance(doc, dict) and type(doc.get("recorded_seq")) is int:
+                    seq = doc["recorded_seq"]
+            except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+                seq = 0
+            if seq > max_seq:
+                max_seq = seq
+            self._index[valid] = (seq, int(info.st_mtime_ns), max(0, int(info.st_size)))
         self._seq_counter = max_seq
 
     def bundle_count(self) -> int:
@@ -685,13 +642,8 @@ class FlightBundleStore:
                 return False, "flight_ring_budget_exhausted", evicted_now
 
         flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_CLOEXEC", 0)
-            | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOINHERIT", 0)
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
         )
         tmp_path = bundles_dir / f".{bundle_id}.{secrets.token_hex(6)}.tmp"
         fd = os.open(os.fspath(tmp_path), flags, 0o600)
@@ -701,19 +653,15 @@ class FlightBundleStore:
                 view = view[os.write(fd, view):]
         except BaseException:
             os.close(fd)
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
             raise
         os.close(fd)
         try:
             os.replace(os.fspath(tmp_path), os.fspath(target))
         except BaseException:
-            try:
+            with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-            except OSError:
-                pass
             raise
         self._index[bundle_id] = (int(recorded_seq), time.time_ns(), new_size)
         return True, "ok", evicted_now
@@ -773,19 +721,14 @@ class FlightBundleStore:
                     continue
                 touched = sorted({str(p) for p in read_set} | {str(p) for p in write_set})
                 summaries.append({
-                    "bundle_id": valid,
-                    "run_id": str(zdr.get("run_id", valid)),
-                    "outcome": outcome,
-                    "hard_task": bool(zdr.get("hard_task", False)),
-                    "source": str(doc.get("source", "unknown")),
-                    "step_count": len(steps),
-                    "touched_paths": touched,
+                    "bundle_id": valid, "run_id": str(zdr.get("run_id", valid)), "outcome": outcome,
+                    "hard_task": bool(zdr.get("hard_task", False)), "source": str(doc.get("source", "unknown")),
+                    "step_count": len(steps), "touched_paths": touched,
                     "pre_state_hash": str(braw.get("pre_state_hash", "")),
                     "post_state_hash": str(braw.get("post_state_hash", "")),
                     "boundary_pre_hash": str(braw.get("boundary_pre_hash", "")),
                     "boundary_post_hash": str(braw.get("boundary_post_hash", "")),
-                    "size_bytes": len(raw),
-                    "promoted": bool(doc.get("promoted", False)),
+                    "size_bytes": len(raw), "promoted": bool(doc.get("promoted", False)),
                 })
             except (OSError, ValueError, UnicodeDecodeError, TypeError, KeyError, RecursionError):
                 continue

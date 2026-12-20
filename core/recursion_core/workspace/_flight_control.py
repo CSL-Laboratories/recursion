@@ -276,15 +276,20 @@ class DaemonFlightController:
 
     def _disk_tbw1_eligible_locked(self) -> bool:
         flight_dir, state_dir = self._store.flight_dir, self._store._state_dir
-        if (self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES or flight_dir is None
-                or state_dir is None or not state_dir.is_dir()
-                or _is_link_or_reparse(state_dir) or not _can_use_sqlite_turnlog()):
-            return False
-        if os.path.lexists(flight_dir) and (
-            _is_link_or_reparse(flight_dir) or not stat.S_ISDIR(os.lstat(flight_dir).st_mode)
+        if (
+            self._tbw1_budget_bytes < MIN_TBW1_DISK_BUDGET_BYTES
+            or flight_dir is None
+            or not self._store._is_valid_dir(state_dir)
+            or not _can_use_sqlite_turnlog()
         ):
             return False
-        return True
+        try:
+            finfo = os.lstat(flight_dir)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return not FlightBundleStore._stat_is_link_or_reparse(finfo) and stat.S_ISDIR(finfo.st_mode)
 
     def _daemon_recorder(
         self, *, ensure_disk: bool = False, reserve_bytes: int = 65536,
@@ -368,8 +373,7 @@ class DaemonFlightController:
             now = time.time()
             use_disk = (
                 self._store.flight_dir is not None
-                and self._store._state_dir is not None
-                and self._store._state_dir.is_dir()
+                and self._store._is_valid_dir(self._store._state_dir)
             )
             hmac_key = self._store.get_or_create_hmac_key() if use_disk else (
                 self._store.read_hmac_key() or self._store.get_or_create_hmac_key()

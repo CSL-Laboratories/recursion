@@ -33,7 +33,7 @@ from recursion_core.daemon._crossos_proc import (
 from recursion_core.daemon._crossos_store import (
     _win32_check_existing_file, _win32_harden_file_dacl, _win32_open_verified_folder,
 )
-from recursion_core.daemon._in_process_launcher import in_process_run_id
+from recursion_core.daemon._in_process_launcher import in_process_run_id, is_in_process_engine
 from recursion_core.events import db as events_db
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -115,6 +115,18 @@ def _posix_tighten_sidecars(db_path: str) -> None:
         if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077):
             with contextlib.suppress(OSError):
                 os.chmod(cand, 0o600)
+def _init_runs_conn(db_path: str) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
+    try:
+        for stmt in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL", "PRAGMA busy_timeout=5000"):
+            conn.execute(stmt)
+        conn.executescript(_SCHEMA_SQL)
+        _ensure_meta_columns(conn)
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
 
 def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connection, str]:
     if events_db.fcntl is None and not is_native_win32():
@@ -134,17 +146,7 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
             for suffix in ("", "-wal", "-shm", "-journal"):
                 _win32_check_existing_file(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, "store_path")
             _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE, sid, allowed_owners, sddl, create_if_missing=True)
-            conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA synchronous=FULL")
-                conn.execute("PRAGMA busy_timeout=5000")
-                conn.executescript(_SCHEMA_SQL)
-                _ensure_meta_columns(conn)
-                conn.commit()
-            except BaseException:
-                conn.close()
-                raise
+            conn = _init_runs_conn(db_path)
             for suffix in ("", "-wal", "-shm"):
                 _win32_harden_file_dacl(real, dir_h, RUNS_DB_FILE + suffix, sid, allowed_owners, sddl, create_if_missing=False)
             return conn, db_path
@@ -157,17 +159,7 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
 
     db_path = _posix_verify_and_prepare_runs_db(folder, RUNS_DB_FILE)
     try:
-        conn = sqlite3.connect(db_path, timeout=5.0, check_same_thread=False)
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(_SCHEMA_SQL)
-            _ensure_meta_columns(conn)
-            conn.commit()
-        except BaseException:
-            conn.close()
-            raise
+        conn = _init_runs_conn(db_path)
     except sqlite3.Error as exc:
         raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
     _posix_tighten_sidecars(db_path)
@@ -280,6 +272,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def __init__(self, state_dir: str | os.PathLike[str], *, processes: Callable[[int], bool] | None = None) -> None:
         self._db_lock = threading.RLock()
+        self._ephemeral_sync_tls = threading.local()
         self._conn: sqlite3.Connection | None = None
         self._initialized = False
         self._meta: dict[str, dict[str, Any]] = {}
@@ -334,20 +327,36 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             raise
 
     @property
-    def db_path(self) -> str:
-        return self._db_path
+    def db_path(self) -> str: return self._db_path
+    def _new_marker(self) -> str: return f"cg-{uuid.uuid4().hex}"
 
-    def _new_marker(self) -> str:
-        return f"cg-{uuid.uuid4().hex}"
+    @contextlib.contextmanager
+    def ephemeral_in_process_commit(self):
+        """Allow WAL ``synchronous=NORMAL`` for daemon-ephemeral in-process ``starting``/``running`` writes."""
+        depth = getattr(self._ephemeral_sync_tls, "depth", 0)
+        self._ephemeral_sync_tls.depth = depth + 1
+        try:
+            yield
+        finally:
+            self._ephemeral_sync_tls.depth = depth
 
     def _store(self, rec: dict) -> None:
         if self._initialized:
             payload, now = json.dumps(rec, sort_keys=True), time.time()
+            ephemeral = (
+                is_in_process_engine(rec.get("engine"))
+                and rec.get("state") in ("starting", "running")
+                and (not rec.get("start_key") or getattr(self._ephemeral_sync_tls, "depth", 0) > 0)
+            )
             with self._db_lock:
                 if self._conn is None:
                     raise events_db.StoreError("store_closed")
                 stopped_meta: dict[str, Any] | None = None
+                relaxed = False
                 try:
+                    if ephemeral and not self._conn.in_transaction:
+                        relaxed = True
+                        self._conn.execute("PRAGMA synchronous=NORMAL")
                     self._conn.execute(
                         "INSERT INTO crossos_runs(run_id, record_json, updated_at) VALUES(?, ?, ?) "
                         "ON CONFLICT(run_id) DO UPDATE SET record_json=excluded.record_json, updated_at=excluded.updated_at",
@@ -366,10 +375,25 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                         self._persist_meta_locked(rec["run_id"], cur, commit=False)
                         stopped_meta = cur
                     self._conn.commit()
-                except sqlite3.Error as exc:
-                    with contextlib.suppress(sqlite3.Error):
-                        self._conn.rollback()
-                    raise events_db.StoreError("store_unavailable", f"runs_db_write:{type(exc).__name__}") from None
+                except BaseException as exc:
+                    if self._conn is not None and self._conn.in_transaction:
+                        with contextlib.suppress(sqlite3.Error):
+                            self._conn.rollback()
+                    if isinstance(exc, sqlite3.Error):
+                        raise events_db.StoreError("store_unavailable", f"runs_db_write:{type(exc).__name__}") from None
+                    raise
+                finally:
+                    if relaxed and self._conn is not None:
+                        try:
+                            if self._conn.in_transaction:
+                                self._conn.rollback()
+                            self._conn.execute("PRAGMA synchronous=FULL")
+                        except BaseException as rexc:
+                            dead, self._conn = self._conn, None
+                            with contextlib.suppress(sqlite3.Error):
+                                dead.close()
+                            if not isinstance(rexc, sqlite3.Error):
+                                raise
                 if stopped_meta is not None:
                     self._meta[rec["run_id"]] = copy.deepcopy(stopped_meta)
         super()._store(rec)
@@ -399,13 +423,11 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             cur["member_pids"], cur["clean_shutdown"] = list(member_pids), bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
-
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
         with self._db_lock:
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
             cur["clean_shutdown"] = bool(clean_shutdown)
             self._persist_meta_locked(run_id, cur)
-
     def save_observation(self, run_id: str, *, observed: dict[str, Any],
                          result: dict[str, Any] | None = None, exit_code: int | None = None) -> None:
         with self._db_lock:
@@ -458,11 +480,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._db_lock:
             item = self._meta.get(run_id)
             return copy.deepcopy(item) if item is not None else None
-
     def all_meta(self) -> dict[str, dict[str, Any]]:
         with self._db_lock:
             return {k: copy.deepcopy(v) for k, v in self._meta.items()}
-
     def has_stop_pending(self) -> bool:
         with self._lock:
             return any(rec.get("state") == "stop_pending" for rec in self._runs.values())
@@ -481,11 +501,8 @@ class CrossOSExitReconciler:
     """Re-adopts surviving processes across restart and propagates natural exits to observations & flight."""
 
     def __init__(self, registry: DurableLocalRunRegistry, kill_tree: CrossOSKillTree, starter: Any) -> None:
-        self._registry = registry
-        self._kill_tree = kill_tree
-        self._starter = starter
-        self._lock = threading.Lock()
-        self._stop_event = threading.Event()
+        self._registry, self._kill_tree, self._starter = registry, kill_tree, starter
+        self._lock, self._stop_event = threading.Lock(), threading.Event()
         self._thread: threading.Thread | None = None
         self._on_stop_settled: Callable[[str], None] | None = None
         self._kill_tree.set_natural_exit_callback(self._record_natural_exit)
@@ -496,8 +513,8 @@ class CrossOSExitReconciler:
             self._on_stop_settled = cb
 
     def record_launch(
-        self, run_id: str, *, pid: int | None, create_time: str | None, pgid: int | None, cgroup: str,
-        job_name: str | None = None,
+        self, run_id: str, *, pid: int | None, create_time: str | None, pgid: int | None,
+        cgroup: str, job_name: str | None = None,
     ) -> None:
         observed = {"state": "running", "detail": "running", "unit": cgroup, "stop_requested": False}
         members = [(pid, create_time)] if (type(pid) is int and pid > 0 and isinstance(create_time, str) and create_time) else []
@@ -518,9 +535,7 @@ class CrossOSExitReconciler:
 
     def adopt_on_startup(self) -> int:
         """Re-adopt surviving verified processes (including crash-during-start), mark vanished runs."""
-        adopted_count = 0
-        all_meta = self._registry.all_meta()
-        all_recs = self._registry.list()
+        adopted_count, all_meta, all_recs = 0, self._registry.all_meta(), self._registry.list()
         for run_id, meta in all_meta.items():
             if isinstance(meta.get("result"), dict):
                 self._starter.restore_persisted_result(run_id, meta["result"])
@@ -532,10 +547,8 @@ class CrossOSExitReconciler:
                 is_live = rec.get("state") in ("starting", "running", "stop_pending") and not (
                     isinstance(robs, dict) and robs.get("state") in ("terminated", "lost_reboot")
                 )
-                if is_live != active_pass:
-                    continue
                 cg_all = rec.get("cgroup") or rmeta.get("cgroup")
-                if isinstance(cg_all, str) and cg_all:
+                if is_live == active_pass and isinstance(cg_all, str) and cg_all:
                     self._kill_tree.reserve_cgroup_owner(cg_all, rec["run_id"])
         for run_id, meta in all_meta.items():
             if isinstance(meta.get("cgroup"), str) and meta["cgroup"]:
@@ -594,20 +607,15 @@ class CrossOSExitReconciler:
                         self._registry.save_clean_shutdown(run_id, clean_shutdown=False)
                     lost_obs = {
                         "state": "lost_reboot", "detail": "process unavailable across restart",
-                        "unit": cg, "stop_requested": bool(rec.get("stop")),
-                        "verified_gone": bool(verified_gone),
+                        "unit": cg, "stop_requested": bool(rec.get("stop")), "verified_gone": bool(verified_gone),
                     }
                     lost_res = {"status": "unknown", "detail": "process exited or lost across restart"}
                     self._registry.save_observation(run_id, observed=lost_obs, result=lost_res)
                     self._starter.restore_persisted_result(run_id, lost_res)
                     if verified_gone:
-                        stop_req = bool(
-                            state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested")
-                        )
+                        stop_req = bool(state == "stop_pending" and isinstance(rec.get("stop"), dict) and rec["stop"].get("requested"))
                         with contextlib.suppress(ValueError, RuntimeError):
-                            self._kill_tree.register(
-                                TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True, stop_requested=stop_req)
-                            )
+                            self._kill_tree.register(TrackedRun(run_id=run_id, cgroup=cg, confirmed_empty=True, stop_requested=stop_req))
             elif isinstance(cg, str) and cg:
                 # In-process callback handles cannot survive daemon restart: report unknown honestly.
                 unk = {"state": "unknown", "detail": "callback handle lost across restart",
@@ -624,10 +632,7 @@ class CrossOSExitReconciler:
             obs_existing = meta.get("observed") if isinstance(meta, dict) else None
             if isinstance(obs_existing, dict) and obs_existing.get("state") in ("terminated", "lost_reboot", "unknown"):
                 return
-            unk_obs = {
-                "state": "unknown", "detail": "known handles exited; unverified tree",
-                "unit": cgroup, "stop_requested": False,
-            }
+            unk_obs = {"state": "unknown", "detail": "known handles exited; unverified tree", "unit": cgroup, "stop_requested": False}
             unk_res = {"status": "unknown", "detail": "known handles exited; unverified tree"}
             self._registry.save_observation(run_id, observed=unk_obs, result=unk_res)
             self._starter.restore_persisted_result(run_id, unk_res)
@@ -719,14 +724,11 @@ class CrossOSExitReconciler:
     def _reconcile_pending_record(self, rec: dict[str, Any] | None) -> bool:
         if not isinstance(rec, dict) or rec.get("state") != "stop_pending":
             return False
-        stop_info = rec.get("stop")
-        cgroup = rec.get("cgroup")
+        stop_info, cgroup = rec.get("stop"), rec.get("cgroup")
         if not isinstance(stop_info, dict) or not stop_info.get("requested") or not isinstance(cgroup, str) or not cgroup:
             return False
         settled, rc = self._kill_tree.poll_pending_stop(cgroup)
-        if settled:
-            return self._settle_pending_stop(rec["run_id"], cgroup, rc)
-        return False
+        return self._settle_pending_stop(rec["run_id"], cgroup, rc) if settled else False
 
     def reconcile_run(self, run_id: str) -> None:
         if self._reconcile_pending_record(self._registry.get(run_id)):
@@ -746,7 +748,6 @@ class CrossOSExitReconciler:
         if self._thread is not None:
             return
         self._stop_event.clear()
-
         def _loop() -> None:
             tick = 0
             while not self._stop_event.wait(0.05):
@@ -759,7 +760,6 @@ class CrossOSExitReconciler:
                             if members is not None:
                                 with contextlib.suppress(Exception):
                                     self._registry.save_member_pids(rid, members, clean_shutdown=False)
-
         self._thread = threading.Thread(target=_loop, name="crossos-exit-reconciler", daemon=True)
         self._thread.start()
 

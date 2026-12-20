@@ -372,7 +372,7 @@ class InMemoryRunRegistry:
                 return False, []
             keys = sorted(self._runs)
             start = 0 if after is None else keys.index(after) + 1
-            return True, [_copy_record(self._runs[k]) for k in keys[start:start + limit + 1]]
+            return True, [copy.deepcopy(self._runs[k]) for k in keys[start:start + limit + 1]]
 
     def put(self, record: dict) -> dict:
         """Insert a new run, or replace one when ``(generation, state)`` is still current.

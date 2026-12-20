@@ -17,8 +17,21 @@ from recursion_core.plugin_security.runtime import GilProbe
 __all__ = [
     "build_crossos_plugin_host",
     "compose_crossos_hooks",
+    "default_crossos_plugin_config_dir",
     "wire_crossos_plugin_security",
 ]
+
+
+def default_crossos_plugin_config_dir(environ: Mapping[str, str] | None = None) -> Path:
+    """Resolve the installed plugin config directory matching ``plugin_security._entrypoints._config_dir``."""
+    env = os.environ if environ is None else environ
+    xdg = env.get("XDG_CONFIG_HOME")
+    if isinstance(xdg, str) and xdg:
+        return Path(xdg) / "recursion"
+    home = env.get("HOME")
+    if isinstance(home, str) and home:
+        return Path(home) / ".config" / "recursion"
+    return Path.home() / ".config" / "recursion"
 
 
 def compose_crossos_hooks(
@@ -51,6 +64,7 @@ def build_crossos_plugin_host(
     state_dir: str | os.PathLike[str],
     *,
     config_dir: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None,
     plugin_dirs: Sequence[str | os.PathLike[str]] = (),
     plugin_options: Mapping[str, Any] | None = None,
 ) -> PluginHost | None:
@@ -58,7 +72,7 @@ def build_crossos_plugin_host(
     if not sys.platform.startswith("linux"):
         return None
     state_path = Path(state_dir)
-    cfg_dir = Path(config_dir) if config_dir is not None else (state_path / "config")
+    cfg_dir = Path(config_dir) if config_dir is not None else default_crossos_plugin_config_dir(environ)
     opts = dict(plugin_options or {})
     dirs = tuple(plugin_dirs or ())
     if dirs or "plugin_dirs" not in opts:

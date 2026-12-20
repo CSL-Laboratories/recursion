@@ -605,7 +605,7 @@ def compose_local_runtime(
         daemon.bind(registry, kill_tree, reconciler)
         api = ControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
         plugin_host = build_crossos_plugin_host(
-            effective_state, config_dir=config_dir, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
+            effective_state, config_dir=config_dir, environ=environ, plugin_dirs=plugin_dirs, plugin_options=plugin_options,
         )
         control = DaemonControl(
             api, registry, daemon, starter, effective_state,

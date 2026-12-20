@@ -432,18 +432,88 @@ class GV12aPluginHostAndGilGateTests(unittest.TestCase):
         with mock.patch.object(plugins_mod.sys, "platform", "darwin"):
             self.assertIsNone(plugins_mod.build_crossos_plugin_host(Path("unused")))
 
+        # Default config_dir resolution matches installer ($XDG_CONFIG_HOME/recursion or $HOME/.config/recursion).
+        self.assertEqual(
+            plugins_mod.default_crossos_plugin_config_dir({"XDG_CONFIG_HOME": "/srv/xdg", "HOME": "/srv/home"}),
+            Path("/srv/xdg") / "recursion",
+        )
+        self.assertEqual(
+            plugins_mod.default_crossos_plugin_config_dir({"HOME": "/srv/home"}),
+            Path("/srv/home") / ".config" / "recursion",
+        )
+        seen_calls: list[tuple[Path, Path]] = []
+
+        def _capture_host(cfg: Path, st: Path, **_opts: object) -> str:
+            seen_calls.append((Path(cfg), Path(st)))
+            return "host"
+
+        with mock.patch.object(plugins_mod.sys, "platform", "linux"), mock.patch.object(
+            plugins_mod, "PluginHost", side_effect=_capture_host,
+        ):
+            self.assertEqual(
+                plugins_mod.build_crossos_plugin_host(Path("/tmp/st"), environ={"XDG_CONFIG_HOME": "/srv/xdg"}),
+                "host",
+            )
+            self.assertEqual(
+                plugins_mod.build_crossos_plugin_host(
+                    Path("/tmp/st"), config_dir=Path("/srv/explicit"), environ={"XDG_CONFIG_HOME": "/srv/xdg"},
+                ),
+                "host",
+            )
+        self.assertEqual(seen_calls, [(Path("/srv/xdg") / "recursion", Path("/tmp/st")), (Path("/srv/explicit"), Path("/tmp/st"))])
+
+        # Verify local-serve CLI accepts --config-dir and forwards it to compose_local_runtime.
+        import io
+        from recursion_core.daemon import _crossos_cli as crossos_cli
+
+        captured_kw: dict[str, object] = {}
+
+        class _DummyRt:
+            server = type("_S", (), {"path": "/tmp/ep"})()
+            transport_kind = "unix"
+            state_dir = Path("/tmp/s")
+            runtime_dir = Path("/tmp/r")
+            gui = None
+            gui_token_path = None
+
+            def __enter__(self) -> _DummyRt:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+        def _fake_compose(_s: object, _r: object, **kw: object) -> _DummyRt:
+            captured_kw.update(kw)
+            return _DummyRt()
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch("recursion_core.daemon.crossos_runtime.compose_local_runtime", side_effect=_fake_compose), mock.patch.object(
+            crossos_cli, "_ensure_parent_exists",
+        ):
+            rc = crossos_cli.run_local_serve_cli(
+                ["--once", "--state-dir", "/tmp/s", "--runtime-dir", "/tmp/r", "--config-dir", "/tmp/my-cfg"],
+                stdout=out_buf, stderr=err_buf, environ={"XDG_CONFIG_HOME": "/tmp/xdg"},
+            )
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        self.assertEqual(captured_kw.get("config_dir"), "/tmp/my-cfg")
+        self.assertEqual(captured_kw.get("environ"), {"XDG_CONFIG_HOME": "/tmp/xdg"})
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux PluginHost live loading test")
     def test_linux_compose_local_runtime_loads_signed_plugin_or_refuses_on_gil(self) -> None:
         tmp = _short_tempdir("gv12a-linux-ph-")
         self.addCleanup(_rmtree_strict, tmp)
         root = Path(tmp)
         _chmod_private(root, 0o700)
-        cfg_dir = root / "config"
+        xdg_dir = root / "xdg"
+        xdg_dir.mkdir(parents=True, exist_ok=True)
+        _chmod_private(xdg_dir, 0o700)
+        cfg_dir = xdg_dir / "recursion"
         state_dir, runtime_dir = root / "state", root / "runtime"
         _write_signed_plugin_config(cfg_dir, plugin_id="gv12a_demo")
 
         plugin_host_ref: PluginHost | None = None
-        with compose_local_runtime(state_dir, runtime_dir, config_dir=cfg_dir) as rt:
+        # Default config_dir=None resolves $XDG_CONFIG_HOME/recursion directly without explicit override.
+        with compose_local_runtime(state_dir, runtime_dir, environ=_clean_env(XDG_CONFIG_HOME=str(xdg_dir))) as rt:
             self.assertIsInstance(rt.plugins, PluginHost)
             plugin_host_ref = rt.plugins
             provider = mcp_hooks.provider_of(rt.hooks)

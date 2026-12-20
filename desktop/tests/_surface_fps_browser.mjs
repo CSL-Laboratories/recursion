@@ -1,46 +1,7 @@
-// Production desktop/ui/js views bundler, S1 widget doc builder, and in-browser CDP benchmark script.
+// S1 widget doc builder and in-browser CDP benchmark script using native LoopbackGUI /workspace/views.js.
 // Split out from desktop/tests/measure_surface_fps.mjs to stay well below the 800-LOC module cap.
 
-import { readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-import { renderTranscript as productionRenderTranscript } from "../ui/js/views.js";
-
 export const PRIMER_FRAMES = 24;
-
-const HERE = dirname(fileURLToPath(import.meta.url));
-const DESKTOP_UI_JS_DIR = resolve(HERE, "..", "ui", "js");
-if (typeof productionRenderTranscript !== "function") {
-  throw new Error("desktop/ui/js/views.js missing production renderTranscript export");
-}
-
-function stripEsmSyntax(source) {
-  return source
-    .replace(/^\s*import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, "")
-    .replace(/^\s*export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)/gm, "");
-}
-
-function buildProductionViewsBundleSource() {
-  const sanitizeSrc = stripEsmSyntax(readFileSync(join(DESKTOP_UI_JS_DIR, "sanitize.js"), "utf8"));
-  const modelSrc = stripEsmSyntax(readFileSync(join(DESKTOP_UI_JS_DIR, "model.js"), "utf8"));
-  const viewsSrc = stripEsmSyntax(readFileSync(join(DESKTOP_UI_JS_DIR, "views.js"), "utf8"));
-  return [
-    "const _prodSanitize = (() => {",
-    sanitizeSrc,
-    "  return { field, pyStr, sanitize, OutputSanitizer, marker };",
-    "})();",
-    "const _prodModel = ((field, pyStr) => {",
-    modelSrc,
-    "  return { conditionsFor, deliveryNote, stopUnconfirmed };",
-    "})(_prodSanitize.field, _prodSanitize.pyStr);",
-    "const _prodViews = ((field, pyStr, sanitize, conditionsFor, deliveryNote, stopUnconfirmed) => {",
-    viewsSrc,
-    "  return { renderTranscript };",
-    "})(_prodSanitize.field, _prodSanitize.pyStr, _prodSanitize.sanitize,",
-    "   _prodModel.conditionsFor, _prodModel.deliveryNote, _prodModel.stopUnconfirmed);",
-  ].join("\n");
-}
 
 export function makeS1WidgetDoc(step) {
   const target = { width: 44, height: 44 };
@@ -86,17 +47,11 @@ export function countClippedCommands(cmds, regions) {
 }
 
 export function buildBrowserBenchmarkExpression(frames, warmup) {
-  const prodViewsBundle = buildProductionViewsBundleSource();
-  const body = `(async () => {
+  return `(async () => {
     const FRAMES = ${Number(frames)};
     const WARMUP = ${Number(warmup)};
     const makeDoc = ${makeS1WidgetDoc.toString()};
     const countClipped = ${countClippedCommands.toString()};
-    __PROD_VIEWS_BUNDLE__
-    const prodRenderTranscript = _prodViews.renderTranscript;
-    if (typeof prodRenderTranscript !== "function") {
-      throw new Error("Bundled production desktop/ui/js/views.js missing renderTranscript");
-    }
 
     const deadline = performance.now() + 8000;
     while (performance.now() < deadline) {
@@ -106,6 +61,11 @@ export function buildBrowserBenchmarkExpression(frames, warmup) {
     const connState = document.getElementById("conn")?.dataset?.state || "";
     if (connState !== "live") throw new Error("Workspace did not reach live state (" + connState + ")");
     const appMod = await import("/workspace/app.js");
+    const viewsMod = await import("/workspace/views.js");
+    const prodRenderTranscript = viewsMod.renderTranscript;
+    if (typeof prodRenderTranscript !== "function" || appMod.renderTranscript !== prodRenderTranscript) {
+      throw new Error("Native /workspace/views.js or /workspace/app.js renderTranscript export mismatch");
+    }
     if (typeof appMod.widgetSet !== "function" || typeof appMod.paintPlan !== "function") {
       throw new Error("/workspace/app.js missing widgetSet/paintPlan");
     }
@@ -389,8 +349,7 @@ export function buildBrowserBenchmarkExpression(frames, warmup) {
       opaqueReadbackCheckpoints, expectedReadbackCheckpoints: 1,
       inkPixels, dirtyPixelsChanged,
       canvasWidth: reusedCanvas.width, canvasHeight: reusedCanvas.height,
-      liveDomVerified, productionTranscriptVerified,
+      liveDomVerified, productionTranscriptVerified, nativeViewsServed: true,
     };
   })()`;
-  return body.replace("__PROD_VIEWS_BUNDLE__", () => prodViewsBundle);
 }

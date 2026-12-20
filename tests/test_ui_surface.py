@@ -8,6 +8,7 @@ import math
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,16 @@ from recursion_core.gui.workspace import CSP_PAGE
 from recursion_core.tui import frame_budget as fb
 
 
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
+
+
 def setUpModule() -> None:
-    if events_db.sqlite_wal_refusal() is not None:
+    if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1":
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
@@ -66,6 +75,20 @@ def _s1_widget_doc(step: int) -> dict:
     }
 
 
+def _rmtree_strict(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 def _percentile(sorted_vals: list[float], p: float) -> float:
     if not sorted_vals:
         return 0.0
@@ -74,6 +97,10 @@ def _percentile(sorted_vals: list[float], p: float) -> float:
 
 
 class InteractiveSurfaceProbe(unittest.TestCase):
+    def setUp(self) -> None:
+        if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") != "1":
+            self.skipTest(f"native SQLite {sqlite3.sqlite_version} refused WAL; set RECURSION_ALLOW_SQLITE_WAL_STUB=1 to opt in")
+
     def test_desktop_e2e_package_json_exposes_test_ui_and_ascii_lf(self) -> None:
         pkg_path = _REPO_ROOT / "desktop" / "tests" / "e2e" / "package.json"
         raw = pkg_path.read_bytes()
@@ -292,67 +319,32 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         self.assertEqual(out["equals_pass"]["normalized"]["forwarded"].count("--results"), 1)
         self.assertFalse(out["equals_pass"]["normalized"]["injectedResults"])
 
-        self.assertEqual(out["fail_record"]["exitCode"], 1)
-        self.assertEqual(out["fail_record"]["report"]["reason"], "check_not_passed")
+        self.assertEqual((out["fail_record"]["exitCode"], out["fail_record"]["report"]["reason"]), (1, "check_not_passed"))
+        self.assertEqual((out["not_run_record"]["exitCode"], out["not_run_record"]["report"]["reason"]), (1, "check_not_passed"))
 
-        self.assertEqual(out["not_run_record"]["exitCode"], 1)
-        self.assertEqual(out["not_run_record"]["report"]["reason"], "check_not_passed")
-
-        expected_caps = {
-            f"{check_id}:{plat}": word
-            for (check_id, plat), word in evidence_ui_harness.UI_PLATFORM_CAPS.items()
-        }
+        expected_caps = {f"{cid}:{plat}": word for (cid, plat), word in evidence_ui_harness.UI_PLATFORM_CAPS.items()}
         self.assertEqual(out["ui_platform_caps"], expected_caps)
 
         self.assertEqual(out["win32_pinned_na_pass"]["exitCode"], 0, out["win32_pinned_na_pass"])
-        self.assertTrue(out["win32_pinned_na_pass"]["report"]["passed"])
-        self.assertEqual(out["win32_pinned_na_pass"]["report"]["checks_passed"], 18)
-        self.assertEqual(out["win32_pinned_na_pass"]["report"]["checks_not_applicable"], 8)
-        self.assertEqual(out["win32_pinned_na_pass"]["report"]["expected_checks"], 26)
+        r_na = out["win32_pinned_na_pass"]["report"]
+        self.assertTrue(r_na["passed"])
+        self.assertEqual((r_na["checks_passed"], r_na["checks_not_applicable"], r_na["expected_checks"]), (18, 8, 26))
 
-        self.assertEqual(out["linux_same_na_fails"]["exitCode"], 1)
-        self.assertEqual(out["linux_same_na_fails"]["report"]["reason"], "check_not_passed")
-
-        self.assertEqual(out["win32_wrong_word_na_fails"]["exitCode"], 1)
-        self.assertEqual(out["win32_wrong_word_na_fails"]["report"]["reason"], "check_not_passed")
-
-        self.assertEqual(out["win32_unpinned_id_na_fails"]["exitCode"], 1)
-        self.assertEqual(out["win32_unpinned_id_na_fails"]["report"]["reason"], "check_not_passed")
-
-        self.assertEqual(out["missing_file"]["exitCode"], 1)
-        self.assertEqual(out["missing_file"]["report"]["reason"], "missing_results_file")
-
-        self.assertEqual(out["empty_file"]["exitCode"], 1)
-        self.assertEqual(out["empty_file"]["report"]["reason"], "empty_results")
-
-        self.assertEqual(out["stale_no_new_lines"]["exitCode"], 1)
-        self.assertEqual(out["stale_no_new_lines"]["report"]["reason"], "empty_results")
-        self.assertTrue(out["stale_preserved"])
-
+        for k in ("linux_same_na_fails", "win32_wrong_word_na_fails", "win32_unpinned_id_na_fails"):
+            self.assertEqual((out[k]["exitCode"], out[k]["report"]["reason"]), (1, "check_not_passed"), k)
+        for k, reason in (
+            ("missing_file", "missing_results_file"), ("empty_file", "empty_results"),
+            ("stale_no_new_lines", "empty_results"), ("malformed_json", "malformed_json"),
+            ("partial_checks", "missing_expected_checks"), ("nonzero_counter", "nonzero_runtime_counter"),
+            ("ga_latency_fail", "ga_latency_budget_exceeded"), ("hybrid_record", "unexpected_record"),
+        ):
+            self.assertEqual((out[k]["exitCode"], out[k]["report"]["reason"]), (1, reason), k)
+        self.assertTrue(out["stale_preserved"] and out["prior_fail_kept"])
         self.assertEqual(out["append_pass_after_prior_fail"]["exitCode"], 0)
-        self.assertTrue(out["prior_fail_kept"])
-
-        self.assertEqual(out["malformed_json"]["exitCode"], 1)
-        self.assertEqual(out["malformed_json"]["report"]["reason"], "malformed_json")
-
-        self.assertEqual(out["partial_checks"]["exitCode"], 1)
-        self.assertEqual(out["partial_checks"]["report"]["reason"], "missing_expected_checks")
-
-        self.assertEqual(out["nonzero_counter"]["exitCode"], 1)
-        self.assertEqual(out["nonzero_counter"]["report"]["reason"], "nonzero_runtime_counter")
-
-        self.assertEqual(out["ga_latency_fail"]["exitCode"], 1)
-        self.assertEqual(out["ga_latency_fail"]["report"]["reason"], "ga_latency_budget_exceeded")
-
         self.assertEqual(out["injected_results_pass"]["exitCode"], 0)
         self.assertTrue(out["injected_results_pass"]["normalized"]["injectedResults"])
         self.assertEqual(out["injected_results_pass"]["normalized"]["forwarded"].count("--results"), 1)
-
-        self.assertEqual(out["runner_exit_3"]["exitCode"], 3)
-        self.assertEqual(out["runner_exit_3"]["report"]["reason"], "runner_nonzero_exit")
-
-        self.assertEqual(out["hybrid_record"]["exitCode"], 1)
-        self.assertEqual(out["hybrid_record"]["report"]["reason"], "unexpected_record")
+        self.assertEqual((out["runner_exit_3"]["exitCode"], out["runner_exit_3"]["report"]["reason"]), (3, "runner_nonzero_exit"))
 
     def test_workspace_render_and_loopback_gui_strict_csp(self) -> None:
         js = workspace_render.RENDER_JS
@@ -361,7 +353,7 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.assertNotIn(sink, js)
 
         tmp_dir = tempfile.mkdtemp(prefix="gv10b-ui-csp-")
-        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.addCleanup(_rmtree_strict, tmp_dir)
         with compose_local_runtime(Path(tmp_dir) / "state", Path(tmp_dir) / "runtime", with_gui=True) as rt:
             assert rt.gui_address is not None and rt.gui_token is not None
             port = rt.gui_address[1]
@@ -393,17 +385,24 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(headers["content-security-policy"], CSP_PAGE)
 
-            js_status, js_headers, js_body = _req(
-                "GET", "/workspace/app.js", extra_headers={"Origin": origin, "Sec-Fetch-Site": "same-origin"},
-            )
+            same_origin = {"Origin": origin, "Sec-Fetch-Site": "same-origin"}
+            js_status, js_headers, js_body = _req("GET", "/workspace/app.js", extra_headers=same_origin)
             self.assertEqual(js_status, 200)
             self.assertIn("text/javascript", js_headers["content-type"])
             self.assertIn(b"export function paintPlan", js_body)
+            self.assertIn(b'export { renderTranscript } from "/workspace/views.js";', js_body)
+            for mod_path, marker in (
+                ("/workspace/sanitize.js", b"export function sanitize"),
+                ("/workspace/model.js", b"export function conditionsFor"),
+                ("/workspace/views.js", b"export function renderTranscript"),
+            ):
+                m_st, m_hdrs, m_body = _req("GET", mod_path, extra_headers=same_origin)
+                self.assertEqual(m_st, 200, mod_path)
+                self.assertIn("text/javascript", m_hdrs["content-type"])
+                self.assertIn(marker, m_body)
 
             post_status, _hdrs, raw = _req(
-                "POST",
-                "/api/workspace/dispatch",
-                {"op": "surface.compile", "params": {"doc": _s1_widget_doc(1)}},
+                "POST", "/api/workspace/dispatch", {"op": "surface.compile", "params": {"doc": _s1_widget_doc(1)}},
             )
             self.assertEqual(post_status, 200)
             compiled = json.loads(raw.decode("utf-8"))
@@ -502,21 +501,14 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         frame_p95_ms = _percentile(sorted_ms, 0.95)
         frame_p99_ms = _percentile(sorted_ms, 0.99)
 
-        limit_hz = 120.0
-        slot_ms = fb.SLOT_NS_120HZ / 1e6
+        limit_hz, slot_ms = 120.0, fb.SLOT_NS_120HZ / 1e6
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
-            "probe": "interactive_agent_human_surface",
-            "metric": "fps",
-            "value": round(fps, 2),
-            "frame_mean_ms": round(frame_mean_ms, 3),
-            "frame_p50_ms": round(frame_p50_ms, 3),
-            "frame_p95_ms": round(frame_p95_ms, 3),
-            "frame_p99_ms": round(frame_p99_ms, 3),
-            "limit": limit_hz,
-            "unit": "hz",
-            "samples": frame_count,
-            "frames": frame_count,
-            "rounds": rounds,
+            "probe": "interactive_agent_human_surface", "metric": "fps", "value": round(fps, 2),
+            "frame_mean_ms": round(frame_mean_ms, 3), "frame_p50_ms": round(frame_p50_ms, 3),
+            "frame_p95_ms": round(frame_p95_ms, 3), "frame_p99_ms": round(frame_p99_ms, 3),
+            "limit": limit_hz, "unit": "hz", "samples": frame_count, "frames": frame_count, "rounds": rounds,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
@@ -526,7 +518,7 @@ class InteractiveSurfaceProbe(unittest.TestCase):
 
     def test_production_loopback_gui_incremental_diff_and_120hz_throughput(self) -> None:
         tmp_dir = tempfile.mkdtemp(prefix="gv10b-ui-120hz-")
-        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.addCleanup(_rmtree_strict, tmp_dir)
         with compose_local_runtime(Path(tmp_dir) / "state", Path(tmp_dir) / "runtime", with_gui=True) as rt:
             assert rt.gui_address is not None and rt.gui_token is not None
             port = rt.gui_address[1]
@@ -612,13 +604,15 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             _percentile(sorted_ms, 0.50), _percentile(sorted_ms, 0.95), _percentile(sorted_ms, 0.99),
         )
         limit_hz, slot_ms = 120.0, fb.SLOT_NS_120HZ / 1e6
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "interactive_agent_human_surface", "metric": "fps",
             "path": "loopback_http_surface_compile", "value": round(fps, 2),
             "frame_mean_ms": round(frame_mean_ms, 3), "frame_p50_ms": round(frame_p50_ms, 3),
             "frame_p95_ms": round(frame_p95_ms, 3), "frame_p99_ms": round(frame_p99_ms, 3),
-            "limit": limit_hz, "unit": "hz", "samples": frame_count, "frames": frame_count,
-            "rounds": rounds, "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
+            "limit": limit_hz, "unit": "hz", "samples": frame_count, "frames": frame_count, "rounds": rounds,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
+            "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertGreaterEqual(fps, limit_hz, f"loopback http fps={fps:.2f}hz below {limit_hz}hz")
@@ -630,10 +624,12 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.skipTest("node runtime unavailable")
 
         measure_path = _REPO_ROOT / "desktop" / "tests" / "measure_surface_fps.mjs"
+        browser_path = _REPO_ROOT / "desktop" / "tests" / "_surface_fps_browser.mjs"
         cdp_path = _REPO_ROOT / "desktop" / "tests" / "_cdp_driver.mjs"
         srv_path = _REPO_ROOT / "desktop" / "tests" / "_live_gui_server.py"
         has_git = (_REPO_ROOT / ".git").exists()
         for rel, p in (("desktop/tests/measure_surface_fps.mjs", measure_path),
+                       ("desktop/tests/_surface_fps_browser.mjs", browser_path),
                        ("desktop/tests/_cdp_driver.mjs", cdp_path), ("desktop/tests/_live_gui_server.py", srv_path)):
             self.assertTrue(p.is_file(), f"missing {rel}")
             raw = p.read_bytes()
@@ -644,7 +640,7 @@ class InteractiveSurfaceProbe(unittest.TestCase):
                 self.assertNotIn(b"\r", blob, f"committed {rel} contains CR")
             if os.name != "nt" or blob is None:
                 self.assertNotIn(b"\r", raw, f"{rel} contains CR")
-        for script in (measure_path, cdp_path):
+        for script in (measure_path, browser_path, cdp_path):
             chk = subprocess.run([node, "--check", str(script)], capture_output=True, text=True, timeout=30)
             self.assertEqual(chk.returncode, 0, chk.stderr)
 
@@ -656,9 +652,12 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             raise AssertionError(f"no JSON output:\n{stdout}")
 
         def _assert_common(m: dict) -> None:
+            sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
             self.assertEqual((m["probe"], m["metric"], m["limit"], m["unit"], m["rounds"]),
                              ("interactive_agent_human_surface", "fps", 120, "hz", 1))
-            self.assertTrue(m["live_server"] and m["live_http_verified"] and m["passed"])
+            self.assertTrue(m["live_server"] and m["live_http_verified"] and m["native_views_served"] and m["passed"])
+            self.assertEqual(m["runtime_mode"], "compose_local_runtime")
+            self.assertEqual((m["sqlite_version"], m["sqlite_stubbed"]), (sqlite_ver, sqlite_stubbed))
             self.assertGreaterEqual(m["samples"], 120)
             self.assertEqual(m["samples"], m["frames"])
             self.assertGreaterEqual(m["value"], 120.0)
@@ -689,8 +688,10 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             self.assertTrue(
                 m_primary["live_dom_verified"] and m_primary["pixels_verified"] and m_primary["dirty_pixels_changed"]
                 and m_primary["browser_presented"] and m_primary["browser_presented_verified"]
-                and m_primary["production_transcript_verified"]
+                and m_primary["production_transcript_verified"] and m_primary["native_views_served"]
             )
+            if not _sqlite_runtime_meta()[1]:
+                self.assertFalse(m_primary["sqlite_stubbed"])
             self.assertGreater(m_primary["ink_pixels"], 100)
             self.assertGreaterEqual(m_primary["reused_dom_nodes"], m_primary["frames"])
             self.assertGreaterEqual(m_primary["canvas_patch_frames"], m_primary["frames"] - 1)
@@ -728,16 +729,20 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         self.assertNotEqual(bad_browser.returncode, 0, bad_browser.stdout + bad_browser.stderr)
         self.assertFalse(_parse_json(bad_browser.stdout)["passed"])
 
-        # Verify run_test_ui.mjs validateFpsMetrics fails closed on live-contract & 120 Hz violations.
+        # Verify run_test_ui.mjs validateFpsMetrics + measure_surface_fps evaluateSurfaceFps fail closed.
         run_ui_uri = (_REPO_ROOT / "desktop" / "tests" / "run_test_ui.mjs").as_uri()
+        measure_uri = measure_path.as_uri()
         check_js = "\n".join([
             f"import {{ validateFpsMetrics }} from {json.dumps(run_ui_uri)};",
+            f"import {{ evaluateSurfaceFps }} from {json.dumps(measure_uri)};",
             "const good = { probe: 'interactive_agent_human_surface', metric: 'fps', metric_scope: 'browser_end_to_end',",
             "  value: 240, fps: 240, frame_mean_ms: 4.167, frame_p50_ms: 4.0, frame_p95_ms: 5.0, frame_p99_ms: 6.0,",
             "  server_fetch_fps: 260, server_fetch_p50_ms: 3.5, server_fetch_p95_ms: 4.5, end_to_end_fps: 240,",
             "  limit: 120, fps_limit: 120, unit: 'hz', fps_unit: 'hz', samples: 150, frames: 150, rounds: 1,",
             "  surface_mode: 'real_browser_cdp', browser_available: true, browser_presented: true,",
-            "  browser_presented_verified: true, production_transcript_verified: true, live_server: true,",
+            "  browser_presented_verified: true, production_transcript_verified: true, native_views_served: true,",
+            "  runtime_mode: 'compose_local_runtime', sqlite_version: '3.53.1', sqlite_stubbed: false,",
+            "  browser_render_fps: 300, tail_append_frames: 150, live_server: true,",
             "  live_http_verified: true, live_dom_verified: true, pixels_verified: true, reused_dom_nodes: 2000,",
             "  canvas_patch_frames: 150, cdp_errors: 0, passed: true };",
             "const httpGood = { ...good, surface_mode: 'live_loopback_http', metric_scope: 'http_server_only',",
@@ -746,6 +751,8 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             "  reused_dom_nodes: 0, tail_append_frames: 0, canvas_patch_frames: 0 };",
             "const chk = (o, opts = {}) => validateFpsMetrics(o, { requireLiveContract: true, ...opts });",
             "process.stdout.write(JSON.stringify({ ok: chk(good), httpOk: chk(httpGood), badRounds: chk({ ...good, rounds: 3 }),",
+            "  evalFakeRuntime: evaluateSurfaceFps({ ...good, runtime_mode: 'loopback_gui_no_store' }),",
+            "  evalStubRefused: evaluateSurfaceFps({ ...good, sqlite_stubbed: true }, 120, { requireUnstubbed: true }),",
             "  noServer: chk({ ...good, live_server: false }), highP50: chk({ ...good, frame_p50_ms: 8.5, frame_p95_ms: 9.0, frame_p99_ms: 10.0 }),",
             "  slowFetchP50: chk({ ...good, server_fetch_p50_ms: 8.5, server_fetch_p95_ms: 9.0 }),",
             "  highP95: chk({ ...good, frame_p95_ms: 17.0, frame_p99_ms: 18.0 }), slowFetch: chk({ ...good, server_fetch_fps: 80 }),",
@@ -762,6 +769,7 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         self.assertEqual(checked.returncode, 0, checked.stderr)
         res = json.loads(checked.stdout)
         self.assertTrue(res["ok"]["ok"] and res["httpOk"]["ok"])
+        self.assertFalse(res["evalFakeRuntime"]["passed"] or res["evalStubRefused"]["passed"])
         expected_reasons = {
             "highP50": "frame_p50_above_budget", "slowFetchP50": "server_fetch_p50_above_budget",
             "highP95": "frame_p95_above_budget", "httpHighP95": "frame_p95_above_budget",

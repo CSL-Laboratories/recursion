@@ -43,14 +43,19 @@ from recursion_core.workspace.replay import (
 )
 from recursion_core.workspace.split_rubric import RubricCheck, SplitRubric
 
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
 _DROP_ENV_PREFIXES = ("RECURSION_LOOP_", "RECURSION_MCP_")
 _DROP_ENV_EXACT = frozenset({"RECURSION_CONTROL_SOCKET", "RECURSION_LOCAL_ENDPOINT", "GROK_HOME"})
 
 
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
+
+
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if (
         os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1"
         and events_db.sqlite_wal_refusal() is not None
@@ -58,7 +63,6 @@ def setUpModule() -> None:
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 _NEED_LOCK = unittest.skipIf(
@@ -403,6 +407,7 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
         self.assertEqual(len(drifts), 6 + worker_count)
         self.assertEqual(len(corrected_hashes), 1)
         max_drift = max(drifts)
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "causal_flight_recorder_and_eval_proof",
             "metric": "drift",
@@ -410,8 +415,8 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
             "limit": 0.0,
             "unit": "err",
             "replays": len(drifts),
-            "sqlite_version": _NATIVE_SQLITE_VERSION,
-            "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver,
+            "sqlite_stubbed": sqlite_stubbed,
             "passed": max_drift == 0.0,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
@@ -716,6 +721,7 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
         live_drifts.append(float(tbw1_rep.replay_drift))
 
         max_live_drift = max(live_drifts)
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         live_metrics = {
             "probe": "causal_flight_recorder_live_workspace_capture",
             "metric": "drift",
@@ -730,8 +736,8 @@ class CausalFlightRecorderReplayProbeTests(unittest.TestCase):
             "event_store_backend": "crossos_sqlite_event_store",
             "kill_tree_backend": "crossos_kill_tree",
             "tbw1_cold_verified": True,
-            "sqlite_version": _NATIVE_SQLITE_VERSION,
-            "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver,
+            "sqlite_stubbed": sqlite_stubbed,
             "passed": max_live_drift == 0.0,
         }
         print(json.dumps(live_metrics, sort_keys=True), flush=True)

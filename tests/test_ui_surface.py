@@ -30,17 +30,19 @@ from recursion_core.gui.workspace import CSP_PAGE
 from recursion_core.tui import frame_budget as fb
 
 
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
 
 
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1":
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 def _s1_widget_doc(step: int) -> dict:
@@ -500,12 +502,13 @@ class InteractiveSurfaceProbe(unittest.TestCase):
         frame_p99_ms = _percentile(sorted_ms, 0.99)
 
         limit_hz, slot_ms = 120.0, fb.SLOT_NS_120HZ / 1e6
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "interactive_agent_human_surface", "metric": "fps", "value": round(fps, 2),
             "frame_mean_ms": round(frame_mean_ms, 3), "frame_p50_ms": round(frame_p50_ms, 3),
             "frame_p95_ms": round(frame_p95_ms, 3), "frame_p99_ms": round(frame_p99_ms, 3),
             "limit": limit_hz, "unit": "hz", "samples": frame_count, "frames": frame_count, "rounds": rounds,
-            "sqlite_version": _NATIVE_SQLITE_VERSION, "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
@@ -601,13 +604,14 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             _percentile(sorted_ms, 0.50), _percentile(sorted_ms, 0.95), _percentile(sorted_ms, 0.99),
         )
         limit_hz, slot_ms = 120.0, fb.SLOT_NS_120HZ / 1e6
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "interactive_agent_human_surface", "metric": "fps",
             "path": "loopback_http_surface_compile", "value": round(fps, 2),
             "frame_mean_ms": round(frame_mean_ms, 3), "frame_p50_ms": round(frame_p50_ms, 3),
             "frame_p95_ms": round(frame_p95_ms, 3), "frame_p99_ms": round(frame_p99_ms, 3),
             "limit": limit_hz, "unit": "hz", "samples": frame_count, "frames": frame_count, "rounds": rounds,
-            "sqlite_version": _NATIVE_SQLITE_VERSION, "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": fps >= limit_hz and frame_p95_ms <= slot_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
@@ -648,11 +652,12 @@ class InteractiveSurfaceProbe(unittest.TestCase):
             raise AssertionError(f"no JSON output:\n{stdout}")
 
         def _assert_common(m: dict) -> None:
+            sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
             self.assertEqual((m["probe"], m["metric"], m["limit"], m["unit"], m["rounds"]),
                              ("interactive_agent_human_surface", "fps", 120, "hz", 1))
             self.assertTrue(m["live_server"] and m["live_http_verified"] and m["native_views_served"] and m["passed"])
             self.assertEqual(m["runtime_mode"], "compose_local_runtime")
-            self.assertEqual((m["sqlite_version"], m["sqlite_stubbed"]), (_NATIVE_SQLITE_VERSION, _SQLITE_STUBBED))
+            self.assertEqual((m["sqlite_version"], m["sqlite_stubbed"]), (sqlite_ver, sqlite_stubbed))
             self.assertGreaterEqual(m["samples"], 120)
             self.assertEqual(m["samples"], m["frames"])
             self.assertGreaterEqual(m["value"], 120.0)
@@ -685,7 +690,7 @@ class InteractiveSurfaceProbe(unittest.TestCase):
                 and m_primary["browser_presented"] and m_primary["browser_presented_verified"]
                 and m_primary["production_transcript_verified"] and m_primary["native_views_served"]
             )
-            if not _SQLITE_STUBBED:
+            if not _sqlite_runtime_meta()[1]:
                 self.assertFalse(m_primary["sqlite_stubbed"])
             self.assertGreater(m_primary["ink_pixels"], 100)
             self.assertGreaterEqual(m_primary["reused_dom_nodes"], m_primary["frames"])

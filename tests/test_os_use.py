@@ -49,19 +49,23 @@ POSIX_HOST = os.name != "nt" and hasattr(os, "geteuid")
 _SECRET = "GV11B-DESKTOP-PASSWORD-TOKEN-7741"
 _TEST_SID = "S-1-5-21-101-202-303-1001"
 _TEST_LOCAL = "D:\\StateRoot\\Local"
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
 _DROP_ENV_PREFIXES = ("RECURSION_LOOP_", "RECURSION_MCP_")
 _DROP_ENV_EXACT = frozenset({"RECURSION_CONTROL_SOCKET", "RECURSION_LOCAL_ENDPOINT", "GROK_HOME"})
 
 
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
+
+
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1" and events_db.sqlite_wal_refusal() is not None:
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 def _short_tempdir(prefix: str) -> str:
@@ -147,10 +151,8 @@ def _wait_result_file(state_dir: Path, run_id: str, timeout_s: float = 15.0) -> 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if target.is_file():
-            try:
+            with contextlib.suppress(ValueError):
                 return json.loads(target.read_text(encoding="utf-8"))
-            except ValueError:
-                pass
         time.sleep(0.02)
     raise AssertionError(f"timed out waiting for {target}")
 
@@ -174,11 +176,23 @@ def _pid_alive(pid: int) -> bool:
             k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        pass
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="replace")
+        except (FileNotFoundError, ProcessLookupError):
+            return False
+        except OSError:
+            return True
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            parts = raw[rparen + 1:].split()
+            if parts and parts[0] in ("Z", "X"):
+                return False
+    return True
 
 
 def _force_kill_pid(pid: int) -> None:
@@ -249,15 +263,13 @@ class _FastLoopSseServer:
     """Minimal loopback SSE server for default recursion_loop cold-resume benchmarks."""
 
     def __init__(self) -> None:
-        self._stop, self._lock, self.requests = threading.Event(), threading.Lock(), 0
-        self._conns: list[socket.socket] = []
+        self._stop, self._lock, self.requests, self._conns = threading.Event(), threading.Lock(), 0, []
         body = (
             b'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}\n\n'
             b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
         )
         self._resp = (
-            f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
-            f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+            f"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
         ).encode("ascii") + body
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -311,11 +323,9 @@ class _FastLoopSseServer:
         self._stop.set()
         with self._lock:
             conns, self._conns = list(self._conns), []
-        for c in conns:
+        for c in (*conns, self._sock):
             with contextlib.suppress(OSError):
                 c.close()
-        with contextlib.suppress(OSError):
-            self._sock.close()
         self._thread.join(2.0)
 
 
@@ -493,36 +503,29 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
 
                 cu = lambda act, args=None, **kw: client.call_tool("recursion_ext_computer_use", {"action": act, "arguments": args or {}, **kw})
                 hp = lambda **kw: client.call_tool("recursion_ext_host_persistence", kw)
-
                 for plat, sup in (("linux", "systemd_user"), ("darwin", "launchd_agent"), ("win32", "win32_user_lock")):
                     ans = hp(action="describe", platform=plat)
                     self.assertFalse(ans["isError"], ans)
                     self.assertEqual(ans["structuredContent"]["host"]["supervisor"], sup)
-
                 live_hp = hp(action="status")
                 self.assertFalse(live_hp["isError"], live_hp)
                 self.assertTrue(live_hp["structuredContent"]["host"]["lock_held"] and live_hp["structuredContent"]["host"]["state_root_verified"])
                 for redacted in ("state_root_owner", "state_dir", "lock_path"):
                     self.assertNotIn(redacted, live_hp["structuredContent"]["host"])
-
                 plan_ans = hp(action="plan_service", platform="win32", service_action="install", local_appdata=_TEST_LOCAL, user_sid=_TEST_SID)
                 self.assertFalse(plan_ans["isError"], plan_ans)
                 self.assertEqual(plan_ans["structuredContent"]["plan"]["artifact_kind"], "win32_state_dacl")
-
                 for bad_act in ("verify_state_root", "acquire_instance_lock", "install"):
                     mut = hp(action=bad_act)
                     self.assertTrue(mut["isError"], bad_act)
                     self.assertEqual((mut["structuredContent"]["code"], mut["structuredContent"]["reason"]), ("request_invalid", "unknown_action"))
                 with self.assertRaises(McpServerError):
                     hp(action="describe", path="/tmp/x", create="yes")
-
                 cu_st = cu("status")
-                self.assertFalse(cu_st["isError"], cu_st)
-                self.assertFalse(cu_st["structuredContent"]["enabled"])
+                self.assertFalse(cu_st["isError"] or cu_st["structuredContent"]["enabled"], cu_st)
                 self.assertEqual((cu_st["structuredContent"]["backend"]["backend"], cu_st["structuredContent"]["backend"]["desktop_backend"]), ("host_desktop", _expected_desktop_backend()))
                 cu_dis = cu("click", {"x": 10, "y": 10})
                 self.assertTrue(cu_dis["isError"] and cu_dis["structuredContent"]["reason"] in ("approval_gate_unconfigured", "computer_use_disabled"))
-
                 provider.runtime.computer_use.configure(backend=host_backend, allow_observe=False, health=health, gate=None, breaker=breaker)
                 cu_hst = cu("status")
                 self.assertFalse(cu_hst["isError"] or cu_hst["structuredContent"]["allow_observe"])
@@ -534,41 +537,33 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
 
                 desktop = HeadlessDesktopBackend(width=1280, height=720, secret_value=_SECRET)
                 provider.runtime.computer_use.configure(
-                    backend=desktop, allow_observe=True, health=health, gate=gate,
-                    breaker=breaker, max_steps=20, max_actions_per_minute=20,
+                    backend=desktop, allow_observe=True, health=health, gate=gate, breaker=breaker, max_steps=20, max_actions_per_minute=20,
                 )
                 shot = cu("screenshot")
                 self.assertFalse(shot["isError"], shot)
                 png = base64.b64decode(shot["structuredContent"]["result"]["data_base64"].encode("ascii"), validate=True)
                 self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n") and len(png) <= MAX_SCREENSHOT_BYTES)
                 self.assertEqual(hashlib.sha256(png).hexdigest(), shot["structuredContent"]["result"]["sha256"])
-
                 tree = cu("accessibility_tree", {"max_depth": 6})
                 self.assertFalse(tree["isError"], tree)
                 self.assertNotIn(_SECRET, json.dumps(tree))
                 pwd = next(n for n in tree["structuredContent"]["result"]["children"] if n["id"] == "api_password")
                 self.assertEqual((pwd["value"], pwd["redacted"]), ("[REDACTED]", True))
-
                 unapproved = cu("click", {"x": 150, "y": 180})
                 self.assertTrue(unapproved["isError"] and unapproved["structuredContent"]["reason"] == "approval_required")
-
                 norm_click = provider.runtime.computer_use._driver.normalize("click", {"x": 150, "y": 180})
                 eff = build_computer_use_effect(action="click", arguments=norm_click, run_id="run-gv11b-cu")
                 aid, digest = gate.request(eff)
                 pending = cu("click", {"x": 150, "y": 180}, approval_id=aid, effect=eff)
                 self.assertTrue(pending["isError"] and pending["structuredContent"]["reason"] == "approval_not_granted")
-
                 gate.decide(aid, digest, "op-secret", True)
                 tampered = cu("click", {"x": 150, "y": 120}, approval_id=aid, effect=eff)
                 self.assertTrue(tampered["isError"] and tampered["structuredContent"]["reason"] == "effect_arguments_mismatch")
-
                 ok = cu("click", {"x": 150, "y": 180}, approval_id=aid, effect=eff)
                 self.assertFalse(ok["isError"], ok)
                 self.assertEqual((ok["structuredContent"]["approval_digest"], ok["structuredContent"]["result"]["submit_clicks"]), (digest, 1))
-
                 replay = cu("click", {"x": 150, "y": 180}, approval_id=aid, effect=eff)
                 self.assertTrue(replay["isError"] and replay["structuredContent"]["reason"] == "approval_replayed")
-
                 v_norm = provider.runtime.computer_use._driver.normalize("move", {"x": 20, "y": 30})
                 v_eff = build_computer_use_effect(action="move", arguments=v_norm, run_id="run-gv11b-cu", extra_payload={"n": "veto"})
                 v_id, v_dig = gate.request(v_eff)
@@ -655,13 +650,14 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 with rt1.checked_api() as api1:
                     mcp_stat = api1.call("ext.host.persistence", {"action": "status"})
                     started = api1.call("run.start", {"tenant": "t1", "engine": "codex", "prompt": "seed-turn-1", "client_key": "k-autolock-seed"})
+                if started.get("code") == "started":
+                    run_ids1.append(started["run"]["run_id"])
                 self.assertEqual("ok", mcp_stat["code"], mcp_stat)
                 self.assertTrue(mcp_stat["host"]["lock_held"] and mcp_stat["host"]["state_root_verified"], mcp_stat)
                 for redacted in ("state_root_owner", "state_dir", "lock_path"):
                     self.assertNotIn(redacted, mcp_stat["host"])
                 self.assertEqual("started", started["code"], started)
                 seed_run_id = started["run"]["run_id"]
-                run_ids1.append(seed_run_id)
                 seed_res = _wait_result_file(rt1.state_dir, seed_run_id)
                 self.assertEqual((seed_res["status"], seed_res["code"]), ("ok", None), seed_res)
                 seed_marker = json.loads(seed_res["text"])
@@ -669,11 +665,8 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                 self.assertNotEqual(seed_marker["pid"], os.getpid())
 
                 with rt1.store.transaction() as tx:
-                    tx.append({
-                        "session_id": f"run:{seed_run_id}", "run_id": seed_run_id, "turn_id": None,
-                        "type": "state.changed", "source": "core", "trust": "trusted",
-                        "payload": {"phase": "seed_marker_committed", "marker_pid": seed_marker["pid"]},
-                    })
+                    tx.append({"session_id": f"run:{seed_run_id}", "run_id": seed_run_id, "turn_id": None, "type": "state.changed",
+                               "source": "core", "trust": "trusted", "payload": {"phase": "seed_marker_committed", "marker_pid": seed_marker["pid"]}})
                 events_before = rt1.store.read("SELECT position, log_id, seq, event FROM event_log ORDER BY position")
                 self.assertGreaterEqual(len(events_before), 1)
 
@@ -704,10 +697,11 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                     run_st = api2.call("run.status", {"run_id": seed_run_id})
                     ses_st = api2.call("session.status", {"session_id": seed_run_id})
                     turn2 = api2.call("session.turn", {"command_id": "cmd-post-reboot", "session_id": seed_run_id, "prompt": "consume-persisted-state"})
+                if turn2.get("run_id"):
+                    run_ids2.append(turn2["run_id"])
                 self.assertEqual(("ok", seed_run_id), (run_st["code"], run_st["run"]["run_id"]), run_st)
                 self.assertEqual(("ok", seed_run_id), (ses_st["code"], ses_st["session"]["session_id"]), ses_st)
                 self.assertEqual("ok", turn2["code"], turn2)
-                run_ids2.append(turn2["run_id"])
                 turn2_res = _wait_result_file(rt2.state_dir, turn2["run_id"])
                 self.assertEqual((turn2_res["status"], turn2_res["code"]), ("ok", None), turn2_res)
                 persisted = json.loads(shared_state.read_text(encoding="utf-8"))
@@ -762,10 +756,11 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
                         status = api.call("session.status", {"session_id": session_id})
                         turn = api.call("session.turn", {"command_id": f"cmd-resume-{idx}", "session_id": session_id, "prompt": f"resume-{idx}"})
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    if turn.get("run_id"):
+                        turn_rids.append(turn["run_id"])
                     self.assertGreater(rt.store.epoch, prev_epoch[0])
                     prev_epoch[0] = rt.store.epoch
                     self.assertEqual((rt.server.accepted, status["code"], status["session"]["session_id"], turn["code"]), (1, "ok", session_id, "ok"))
-                    turn_rids.append(turn["run_id"])
                     _wait_result_file(rt.state_dir, turn["run_id"])
                     return elapsed_ms
                 except BaseException:
@@ -781,14 +776,15 @@ class CrossOsPersistenceAndComputerUseProbe(unittest.TestCase):
         samples_ms = sorted(_one_cold_resume(i + 100) for i in range(sample_count))
         self.assertGreaterEqual(sse.requests, 1 + 2 + sample_count)
         p95_ms, median_ms = _percentile(samples_ms, 0.95), samples_ms[len(samples_ms) // 2]
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "cross_os_persistent_and_computer_use", "metric": "resume_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 2, "rounds": 1,
             "real_local_transport": True, "no_injected_starter": True,
             "transport_kind": transport_kind, "lock_backend": lock_backend,
-            "real_host_desktop_probed": True, "sqlite_version": _NATIVE_SQLITE_VERSION,
-            "sqlite_stubbed": _SQLITE_STUBBED, "passed": p95_ms <= limit_ms,
+            "real_host_desktop_probed": True, "sqlite_version": sqlite_ver,
+            "sqlite_stubbed": sqlite_stubbed, "passed": p95_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p95_ms, limit_ms, f"resume_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")

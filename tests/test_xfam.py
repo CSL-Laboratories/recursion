@@ -39,14 +39,19 @@ from recursion_core.sessions import CrossFamilyOrchestrator
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
 _DROP_ENV_PREFIXES = ("RECURSION_LOOP_", "RECURSION_MCP_")
 _DROP_ENV_EXACT = frozenset({"RECURSION_CONTROL_SOCKET", "RECURSION_LOCAL_ENDPOINT", "GROK_HOME"})
 
 
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
+
+
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if (
         os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1"
         and events_db.sqlite_wal_refusal() is not None
@@ -54,7 +59,6 @@ def setUpModule() -> None:
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 def _short_tempdir(prefix: str) -> str:
@@ -407,10 +411,10 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
                         },
                     )
                     self.assertEqual(spawned["code"], "ok", spawned)
-                    self.assertEqual((spawned["target_engine"], spawned["target_family"]), ("codex", "openai"))
                     sub_id = spawned["subagent_id"]
                     if spawned.get("child_run_id"):
                         run_ids.append(str(spawned["child_run_id"]))
+                    self.assertEqual((spawned["target_engine"], spawned["target_family"]), ("codex", "openai"))
 
                     listed = api.call("thread.agents.list", {"thread_id": parent_id})
                     self.assertEqual(listed["code"], "ok", listed)
@@ -688,6 +692,7 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         p95_ms = _percentile(samples_ms, 0.95)
         median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 25.0
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "cross_family_subagents_and_threads",
             "metric": "handoff_ms",
@@ -705,8 +710,8 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
             "sse_requests_total": len(sse.requests),
             "transport_kind": transport_kind,
             "server_accepts_total": total_accepts,
-            "sqlite_version": _NATIVE_SQLITE_VERSION,
-            "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver,
+            "sqlite_stubbed": sqlite_stubbed,
             "passed": p95_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)

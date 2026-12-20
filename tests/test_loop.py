@@ -39,14 +39,19 @@ from recursion_core.routes._mcp_inject import MCP_MODULE
 from recursion_core.routes.engines import EngineTable, local_uds
 from recursion_core.routes.engines import recursion_loop as rl
 
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
 _DROP_ENV_PREFIXES = ("RECURSION_LOOP_", "RECURSION_MCP_")
 _DROP_ENV_EXACT = frozenset({"RECURSION_CONTROL_SOCKET", "RECURSION_LOCAL_ENDPOINT", "GROK_HOME"})
 
 
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
+
+
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if (
         os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1"
         and events_db.sqlite_wal_refusal() is not None
@@ -54,7 +59,6 @@ def setUpModule() -> None:
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 def _short_tempdir(prefix: str) -> str:
@@ -772,13 +776,14 @@ class MultiCliAndDirectLoopProbe(unittest.TestCase):
         p95_ms = samples_ms[max(0, min(len(samples_ms) - 1, math.ceil(0.95 * len(samples_ms)) - 1))]
         median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 10.0
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "multi_cli_and_direct_loop", "metric": "p99_ms",
             "value": round(p99_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": warmups, "rounds": rounds,
             "pool_hits": pool_stats["hits"], "server_accepts": srv.accepts,
             "real_egress_broker": True, "no_injected_starter": True,
-            "sqlite_version": _NATIVE_SQLITE_VERSION, "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": p99_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)

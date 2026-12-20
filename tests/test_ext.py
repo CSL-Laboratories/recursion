@@ -51,17 +51,19 @@ _SCOPE = {
 }
 
 
-_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
-_SQLITE_STUBBED = False
+def _sqlite_runtime_meta() -> tuple[str, bool]:
+    native = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    stub_mod = sys.modules.get("recursion_core.events.tests.sqlite_wal_stub")
+    if stub_mod is not None and isinstance(getattr(stub_mod, "FOUND", None), str):
+        native = stub_mod.FOUND
+    return native, sqlite3.sqlite_version != native
 
 
 def setUpModule() -> None:
-    global _SQLITE_STUBBED
     if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1":
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
-        _SQLITE_STUBBED = True
 
 
 def _verify_ed25519_package_signature(test: unittest.TestCase, pkg: dict[str, object], parsed_manifest, disk_sig: str | None) -> bool:
@@ -758,6 +760,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
         expected_host = FREE_THREADED and sys.platform.startswith("linux")
         host_ok = host_used is expected_host
         passed = (p95_ms <= limit_ms) and sig_verified and host_ok
+        sqlite_ver, sqlite_stubbed = _sqlite_runtime_meta()
         metrics = {
             "probe": "model_consumes_harness_extensions", "metric": "load_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
@@ -769,7 +772,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
             "signature_verified": sig_verified, "tool_inventory_count": tool_inventory_count,
             "real_local_transport": True, "transport_kind": transport_kind,
             "server_accepted": server_accepted,
-            "sqlite_version": _NATIVE_SQLITE_VERSION, "sqlite_stubbed": _SQLITE_STUBBED,
+            "sqlite_version": sqlite_ver, "sqlite_stubbed": sqlite_stubbed,
             "passed": passed,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)

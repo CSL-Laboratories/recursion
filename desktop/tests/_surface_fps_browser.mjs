@@ -394,4 +394,3 @@ export function buildBrowserBenchmarkExpression(frames, warmup) {
   })()`;
   return body.replace("__PROD_VIEWS_BUNDLE__", () => prodViewsBundle);
 }
-

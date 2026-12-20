@@ -150,6 +150,7 @@ def configure_local_doctor_parser(parser: argparse.ArgumentParser) -> None:
 
 
 def configure_local_serve_parser(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--routes", dest="routes_config", default=None, help="owner-only TOML or JSON routes file")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="durable state directory path")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="owner-only runtime directory path")
     parser.add_argument("--transport", default="auto", choices=("auto", "unix", "loopback_auth"),
@@ -212,6 +213,8 @@ def _ensure_parent_exists(path: str) -> None:
 
 
 def _refusal_code_for(exc: BaseException) -> str:
+    if type(exc).__name__ == "RoutesUnreadable":
+        return "routes_unreadable"
     if isinstance(exc, PlatformNotSupported):
         return "unsupported_platform"
     if isinstance(exc, StoreError):
@@ -234,6 +237,7 @@ def run_local_serve_cli(
     environ: Mapping[str, str] | None = None,
 ) -> int:
     from recursion_core.daemon.crossos_runtime import compose_local_runtime
+    from recursion_core.daemon.control_adapter import RoutesUnreadable
 
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -261,7 +265,7 @@ def run_local_serve_cli(
         _ensure_parent_exists(state_dir)
         _ensure_parent_exists(runtime_dir)
         with compose_local_runtime(
-            state_dir, runtime_dir, environ=environ, transport=args.transport,
+            state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, transport=args.transport,
             with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
         ) as rt:
             status_doc: dict[str, Any] = {
@@ -316,7 +320,7 @@ def run_local_serve_cli(
                     with contextlib.suppress(OSError, ValueError):
                         signal.signal(sig_val, prev)
             return EXIT_OK
-    except (PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
+    except (RoutesUnreadable, PersistenceRefused, StoreError, TransportRefused, HookError, StopUnattested, ValueError, OSError) as exc:
         code = _refusal_code_for(exc)
         detail = getattr(exc, "reason", None) or getattr(exc, "detail", None)
         if not detail and isinstance(exc, TransportRefused):

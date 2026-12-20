@@ -1,4 +1,4 @@
-"""The Classic-Chatbot-First workspace: its page, its two static assets and its JSON bridge.
+"""The Classic-Chatbot-First workspace: its page, its static assets and its JSON bridge.
 
 Served by ``surface.Application`` behind the SAME door as every operator route, in the same order
 (request line, ``Host``, ``Origin``, ``Sec-Fetch-Site``, the core's device door). This module is
@@ -7,8 +7,10 @@ reached only once the door has admitted the request; it never reads a token or a
 Routes:
 
 * ``GET /workspace``: the page. No inline script, no inline style, no event-handler attribute.
-* ``GET /workspace/app.css`` and ``GET /workspace/app.js``: zero-dependency CSS and a vanilla ES
-  module, built from ``workspace_ui`` and ``workspace_assets``. No external fetch of any kind.
+* ``GET /workspace/app.css``, ``GET /workspace/app.js`` and the native view ES modules
+  (``/workspace/sanitize.js``, ``/workspace/model.js``, ``/workspace/views.js``): zero-dependency
+  CSS and vanilla ES modules, built from ``workspace_ui``, ``workspace_assets`` and
+  ``workspace_views``. No external fetch of any kind.
 * ``GET /api/workspace/bootstrap``: engines, sessions, runs and subagent lineage (``workspace_bridge``).
 * ``POST /api/workspace/dispatch``: ``{"op": ..., "params": {...}}`` -> the bridge's answer.
 * ``POST /api/workspace/stop``: ``{"run_id": ..., "confirm": "explicit"}`` -> the run Stop through
@@ -31,6 +33,7 @@ import math
 from .workspace_assets import APP_JS
 from .workspace_bridge import BadInput, WorkspaceBridge
 from .workspace_ui import APP_CSS, PAGE_HTML
+from .workspace_views import MODEL_JS, SANITIZE_JS, VIEWS_JS
 
 __all__ = ["CSP_ASSET", "CSP_JSON", "CSP_PAGE", "MAX_BODY", "PATHS", "STOP_PATH", "Workspace"]
 
@@ -45,6 +48,9 @@ _STATIC = {
     "/workspace": ("text/html; charset=utf-8", CSP_PAGE, PAGE_HTML),
     "/workspace/app.css": ("text/css; charset=utf-8", CSP_ASSET, APP_CSS),
     "/workspace/app.js": ("text/javascript; charset=utf-8", CSP_ASSET, APP_JS),
+    "/workspace/sanitize.js": ("text/javascript; charset=utf-8", CSP_ASSET, SANITIZE_JS),
+    "/workspace/model.js": ("text/javascript; charset=utf-8", CSP_ASSET, MODEL_JS),
+    "/workspace/views.js": ("text/javascript; charset=utf-8", CSP_ASSET, VIEWS_JS),
 }
 _GETS = frozenset(_STATIC) | {"/api/workspace/bootstrap"}
 _POSTS = frozenset({"/api/workspace/dispatch", STOP_PATH})

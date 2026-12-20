@@ -94,6 +94,7 @@ class DaemonFlightController:
         self._live_snapshot_ram_bytes = 0
         self._max_live_snapshot_ram_bytes = resolved_cache_ram
         self._live_runs: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+        self._finalizing_runs: set[str] = set()
         self._early_results: collections.OrderedDict[str, Any] = collections.OrderedDict()
         self._finalized_runs: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._pre_start_snapshots: collections.OrderedDict[str, tuple[Path | None, ws_capture.WorkspaceTreeSnapshot | None, str | None, int]] = collections.OrderedDict()
@@ -133,13 +134,10 @@ class DaemonFlightController:
         state_dir = getattr(self._service, "_state_dir", None)
         with self._lock:
             self._store = FlightBundleStore(state_dir, budget_bytes=self._budget_bytes)
-            self._bundles.clear()
-            self._cache_ram_bytes = 0
-            self._live_snapshot_ram_bytes = 0
-            self._live_runs.clear()
-            self._early_results.clear()
-            self._finalized_runs.clear()
-            self._pre_start_snapshots.clear()
+            self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
+            for coll in (self._bundles, self._live_runs, self._finalizing_runs,
+                         self._early_results, self._finalized_runs, self._pre_start_snapshots):
+                coll.clear()
             self._recorder = None
 
     def attach(self, context: Any) -> None:
@@ -173,12 +171,10 @@ class DaemonFlightController:
         with self._lock:
             control, self._control = self._control, None
             starter, self._starter = self._starter, None
-            self._bundles.clear()
-            self._cache_ram_bytes = 0
-            self._live_snapshot_ram_bytes = 0
-            self._live_runs.clear()
-            self._early_results.clear()
-            self._pre_start_snapshots.clear()
+            self._cache_ram_bytes = self._live_snapshot_ram_bytes = 0
+            for coll in (self._bundles, self._live_runs, self._finalizing_runs,
+                         self._early_results, self._pre_start_snapshots):
+                coll.clear()
             self._recorder = None
         if starter is not None:
             rem_res = getattr(starter, "remove_result_observer", None)
@@ -654,9 +650,11 @@ class DaemonFlightController:
                     if early_result is not None and not failed:
                         failed = self._apply_result_to_record(valid_id, record, early_result)
                         self._mark_finalized_locked(valid_id)
+                        self._finalizing_runs.add(valid_id)
                         finalized_now = True
                     elif failed:
                         self._mark_finalized_locked(valid_id)
+                        self._finalizing_runs.add(valid_id)
                         finalized_now = True
                     else:
                         if snap_ram > 0:
@@ -672,11 +670,14 @@ class DaemonFlightController:
                             self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - evicted_rec.get("snapshot_ram_bytes", 0))
                         finalized_now = False
                     snapshot = {**record, "manifest": dict(record["manifest"]), "events": list(record["events"])}
-                if finalized_now and code != "start_failed":
-                    self._attach_t1_diff(snapshot)
-                self._build_run_bundle(
-                    valid_id, snapshot, failed=failed, skip_if_finalized=(not finalized_now),
-                )
+                try:
+                    if finalized_now and code != "start_failed":
+                        self._attach_t1_diff(snapshot)
+                    self._build_run_bundle(valid_id, snapshot, failed=failed, skip_if_finalized=(not finalized_now))
+                finally:
+                    if finalized_now:
+                        with self._lock:
+                            self._finalizing_runs.discard(valid_id)
                 return
 
             if method in ("run.status", "run.stop"):
@@ -691,26 +692,29 @@ class DaemonFlightController:
                         return
                     self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
                     self._mark_finalized_locked(valid_id)
-                run = answer.get("run") if isinstance(answer.get("run"), Mapping) else {}
-                res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(
-                    run.get("result"), max_prose_bytes=MAX_PROSE_BYTES,
-                )
-                failed = failed or res_failed
-                record["state"] = term_state
-                record["result"] = safe_result
-                if claim:
-                    record["claim"] = claim
-                if cot:
-                    record["cot_trace"] = cot
-                record["events"].append({
-                    "tool": "daemon.run.stop" if method == "run.stop" else "daemon.run.finish",
-                    "path": "/run/lifecycle.json",
-                    "args": {"method": method, "terminal_state": term_state},
-                    "output": canonical_json({"run_id": valid_id, "state": term_state, "failed": failed}),
-                    "exit_code": 1 if failed else 0,
-                })
-                self._attach_t1_diff(record)
-                self._build_run_bundle(valid_id, record, failed=failed)
+                    self._finalizing_runs.add(valid_id)
+                try:
+                    run = answer.get("run") if isinstance(answer.get("run"), Mapping) else {}
+                    res_failed, safe_result, claim, cot = ws_capture.safe_extract_result_metadata(
+                        run.get("result"), max_prose_bytes=MAX_PROSE_BYTES,
+                    )
+                    failed = failed or res_failed
+                    record["state"], record["result"] = term_state, safe_result
+                    if claim:
+                        record["claim"] = claim
+                    if cot:
+                        record["cot_trace"] = cot
+                    record["events"].append({
+                        "tool": "daemon.run.stop" if method == "run.stop" else "daemon.run.finish",
+                        "path": "/run/lifecycle.json", "args": {"method": method, "terminal_state": term_state},
+                        "output": canonical_json({"run_id": valid_id, "state": term_state, "failed": failed}),
+                        "exit_code": 1 if failed else 0,
+                    })
+                    self._attach_t1_diff(record)
+                    self._build_run_bundle(valid_id, record, failed=failed)
+                finally:
+                    with self._lock:
+                        self._finalizing_runs.discard(valid_id)
         except Exception:  # noqa: BLE001 - fail-safe: recorder errors never disrupt daemon control
             log.debug("daemon flight auto-record skipped after error on %s", method, exc_info=True)
         finally:
@@ -737,9 +741,14 @@ class DaemonFlightController:
                     return
                 self._live_snapshot_ram_bytes = max(0, self._live_snapshot_ram_bytes - record.get("snapshot_ram_bytes", 0))
                 self._mark_finalized_locked(valid_id)
-            failed = self._apply_result_to_record(valid_id, record, result)
-            self._attach_t1_diff(record)
-            self._build_run_bundle(valid_id, record, failed=failed)
+                self._finalizing_runs.add(valid_id)
+            try:
+                failed = self._apply_result_to_record(valid_id, record, result)
+                self._attach_t1_diff(record)
+                self._build_run_bundle(valid_id, record, failed=failed)
+            finally:
+                with self._lock:
+                    self._finalizing_runs.discard(valid_id)
         except Exception:  # noqa: BLE001 - fail-safe
             log.debug("daemon flight result observer skipped for %s", run_id, exc_info=True)
         finally:

@@ -38,8 +38,10 @@ from recursion_core.daemon._crossos_killtree import (
     spawn_isolated_process, terminate_win32_job, verify_posix_process_group,
 )
 from recursion_core.daemon._crossos_registry import (
-    CrossOSExitReconciler, CrossOSObservationRegistry, DurableLocalRunRegistry, adopt_persisted_process,
+    CrossOSExitReconciler, DurableLocalRunRegistry, adopt_persisted_process,
 )
+from recursion_core.daemon._crossos_daemon import CrossOSDaemon
+from recursion_core.daemon._crossos_routes import CROSSOS_WIRED_ENGINES, build_crossos_route_starter
 from recursion_core.daemon._crossos_store import CrossOSEventStore, open_crossos_event_store
 from recursion_core.daemon._flight_bridge import ResultObserverRegistry, current_start_workspace
 from recursion_core.daemon._local_endpoint import (
@@ -75,21 +77,6 @@ _STRIPPED_CHILD_ENV_KEYS = frozenset({
     "RECURSION_LOCAL_ENDPOINT", "RECURSION_CONTROL_SOCKET", "RECURSION_MCP_HOST_TOOLS",
 })
 
-
-class _EmptyDaemonRegistry:
-    def get(self, run_id: str) -> object:
-        raise KeyError(run_id)
-
-
-class _CrossOSDaemonStub:
-    def __init__(self, registry: Any = None) -> None:
-        self.registry: Any = _EmptyDaemonRegistry() if registry is None else registry
-        self.closed = False
-
-    def reconcile(self, run_id: str) -> Any:
-        return self.registry.get(run_id)
-
-
 class _CrossOSStarter:
     """Local starter facade compatible with ``DaemonControl`` and ``WorkspaceFlightService``."""
 
@@ -105,6 +92,7 @@ class _CrossOSStarter:
         self._routes = dict(routes or {})
         self._kill_tree = kill_tree
         self._reconciler = reconciler
+        self._route_starter = self._state_dir = self._ensure_engine_mcp = None
         self.results: dict[str, dict[str, Any]] = {}
         self.failures: dict[str, dict[str, Any]] = {}
         self._result_observers = ResultObserverRegistry()
@@ -134,10 +122,18 @@ class _CrossOSStarter:
             if run_id in self._notified_results:
                 return
             self._notified_results.add(run_id)
+        if self._reconciler is not None:
+            registry = self._reconciler._registry
+            meta = registry.get_meta(run_id) or {}
+            if isinstance(meta.get("observed"), dict):
+                registry.save_observation(run_id, observed=meta["observed"], result=payload)
         self._result_observers.notify(run_id, payload)
 
-    def active(self, _run_id: str) -> bool:
-        return False
+    def has_active_route_worker(self, run_id: str) -> bool:
+        return self._route_starter is not None and self._route_starter.active(run_id)
+
+    def active(self, run_id: str) -> bool:
+        return self.has_active_route_worker(run_id)
 
     def track_active_pid(self, pid: int) -> None:
         if type(pid) is int and pid > 0:
@@ -218,6 +214,7 @@ class _CrossOSStarter:
                         self._kill_tree.register(TrackedRun(
                             run_id=run_id, cgroup=cgroup, process=proc, job_handle=owned_job,
                             job_name=job_name, pgid=verified_pgid, create_time=create_time,
+                            capture_stdout=not launched.get("owns_pipes"),
                             on_exit=(lambda p=pid: self.release_pid(p)) if pid is not None else None,
                         ))
                         os_registered = True
@@ -277,9 +274,16 @@ class _CrossOSStarter:
                     self.failures[run_id] = {"code": "launch_refused", "detail": "stoppable_handle_required"}
                     raise StartRefused("launch_refused", "stoppable_handle_required")
             return {k: v for k, v in launched.items() if isinstance(v, str)}
+        if self._route_starter is not None and engine in self._route_starter._routes:
+            if callable(self._ensure_engine_mcp) and engine != "recursion_loop":
+                self._ensure_engine_mcp()
+            try:
+                return self._route_starter(params)
+            except StartRefused as exc:
+                self.failures[run_id] = {"code": exc.code, "detail": exc.detail}
+                raise
         self.failures[run_id] = {"code": "route_not_configured", "detail": engine}
         raise StartRefused("route_not_configured", engine)
-
 
 class _LocalDeviceDoor:
     """Per-runtime CSPRNG token door (publishes owner-only ``gui-device-token`` on POSIX and Windows)."""
@@ -352,7 +356,6 @@ class _LocalDeviceDoor:
         finally:
             os.close(dir_fd)
 
-
 def _compose_crossos_hooks(*, workspace_roots: tuple[str | os.PathLike[str], ...] = ()) -> control_hooks.Hooks:
     """Compose all installed ``control/hooks.py`` registrants plus ``recursion_loop`` and cross-OS EventStore."""
     hooks = control_hooks.Hooks()
@@ -376,7 +379,6 @@ def _compose_crossos_hooks(*, workspace_roots: tuple[str | os.PathLike[str], ...
     hooks.freeze()
     return hooks
 
-
 def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
     """Return peer admission predicate: strict Linux cgroup ``admit_peer``, or cross-OS owner/PID check."""
     if sys.platform.startswith("linux"):
@@ -392,7 +394,6 @@ def _make_admit_predicate(starter: _CrossOSStarter) -> Callable[[Any], bool]:
         return True
 
     return _crossos_admit
-
 
 def _make_control_handler(
     control: DaemonControl, transport_kind: str, reconciler: CrossOSExitReconciler | None = None,
@@ -443,13 +444,12 @@ def _make_control_handler(
 
     return handle
 
-
 class CrossOSDaemonRuntime:
     """Live local Recursion daemon runtime composed natively for Windows, macOS, and Linux."""
 
     def __init__(
         self, *, state_dir: Path, runtime_dir: Path, hooks: control_hooks.Hooks,
-        context: control_hooks.ServiceContext, control: DaemonControl, daemon: _CrossOSDaemonStub,
+        context: control_hooks.ServiceContext, control: DaemonControl, daemon: CrossOSDaemon,
         server: LocalControlServer, hostos_svc: Any, store: events_db.EventStore | None,
         gui: LoopbackGUI | None = None, door: _LocalDeviceDoor | None = None,
         kill_tree: CrossOSKillTree | None = None, run_registry: DurableLocalRunRegistry | None = None,
@@ -465,6 +465,7 @@ class CrossOSDaemonRuntime:
         self._host_persistence_handler = host_persistence_handler
         self._close_lock = threading.Lock()
         self._closed = False
+        self._engine_mcp_server = None
 
     @property
     def endpoint_path(self) -> str: return self.server.endpoint_path
@@ -508,7 +509,10 @@ class CrossOSDaemonRuntime:
             if self._closed:
                 return
             self._closed = True
-        self._daemon.closed = True
+        self._daemon.close()
+        if self._engine_mcp_server is not None:
+            with contextlib.suppress(Exception):
+                self._engine_mcp_server.close()
         try:
             if self._reconciler is not None:
                 with contextlib.suppress(Exception):
@@ -536,13 +540,14 @@ class CrossOSDaemonRuntime:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-
 def compose_local_runtime(
     state_dir: str | os.PathLike[str],
     runtime_dir: str | os.PathLike[str],
     *,
     environ: Mapping[str, str] | None = None,
     routes: Mapping[str, Any] | None = None,
+    routes_config: str | os.PathLike[str] | None = None,
+    credentials: Callable[..., str] | None = None,
     with_gui: bool = False,
     transport: str = "auto",
     gui_port: int = 0,
@@ -551,7 +556,6 @@ def compose_local_runtime(
     clock: Callable[[], float] = time.monotonic,
 ) -> CrossOSDaemonRuntime:
     """Boot a live cross-OS Recursion local daemon runtime on Windows, macOS, or Linux."""
-    del environ
     selected_kind = select_transport_kind(transport)
     if sys.platform.startswith("linux") and selected_kind == TRANSPORT_LOOPBACK_AUTH:
         raise TransportRefused("linux_requires_unix_peercred_transport")
@@ -559,7 +563,7 @@ def compose_local_runtime(
     runtime_path = Path(os.path.abspath(os.fspath(runtime_dir)))
     hooks = _compose_crossos_hooks(workspace_roots=workspace_roots)
     kill_tree = CrossOSKillTree()
-    daemon = _CrossOSDaemonStub()
+    daemon = CrossOSDaemon()
     starter = _CrossOSStarter(routes=routes, kill_tree=kill_tree)
     active_handler: list[Callable[[dict[str, Any], Any], dict[str, Any]] | None] = [None]
 
@@ -586,9 +590,12 @@ def compose_local_runtime(
     door: _LocalDeviceDoor | None = None
     gui: LoopbackGUI | None = None
     hp_handler: Callable[..., Any] | None = None
+    engine_mcp_server = None
 
     def _cleanup() -> None:
-        daemon.closed = True
+        daemon.close()
+        if engine_mcp_server is not None:
+            with contextlib.suppress(Exception): engine_mcp_server.close()
         if reconciler is not None:
             with contextlib.suppress(Exception):
                 reconciler.stop()
@@ -613,11 +620,16 @@ def compose_local_runtime(
         registry = DurableLocalRunRegistry(effective_state)
         reconciler = CrossOSExitReconciler(registry, kill_tree, starter)
         starter.set_reconciler(reconciler)
-        daemon.registry = CrossOSObservationRegistry(registry, reconciler)
+        daemon.bind(registry, kill_tree, reconciler)
         api = ControlAPI(registry, kill_tree, starter, time.time, confirm_timeout_s=confirm_timeout_s)
         control = DaemonControl(
             api, registry, daemon, starter, effective_state,
-            routes=dict(routes or {}), hooks=hooks, wired_engines=hooks.engines.names(),
+            routes=dict(routes or {}), hooks=hooks, wired_engines=CROSSOS_WIRED_ENGINES,
+        )
+        _route_starter, engine_mcp_server = build_crossos_route_starter(
+            state_dir=effective_state, runtime_dir=runtime_path, routes=routes, routes_config=routes_config,
+            environ=environ, credentials=credentials, hooks=hooks, daemon=daemon, kill_tree=kill_tree,
+            reconciler=reconciler, starter=starter, control=control, clock=clock, control_socket=server.path,
         )
 
         def _on_stop_settled(run_id: str) -> None:
@@ -657,13 +669,14 @@ def compose_local_runtime(
         _cleanup()
         raise
 
-    return CrossOSDaemonRuntime(
+    runtime = CrossOSDaemonRuntime(
         state_dir=effective_state, runtime_dir=runtime_path, hooks=hooks, context=context,
         control=control, daemon=daemon, server=server, hostos_svc=hostos_svc, store=store,
         gui=gui, door=door, kill_tree=kill_tree, run_registry=registry, reconciler=reconciler,
         host_persistence_handler=hp_handler,
     )
-
+    runtime._engine_mcp_server = engine_mcp_server
+    return runtime
 
 def _doctor_platform() -> dict[str, Any]:
     norm, native_win = normalize_platform(sys.platform), is_native_win32()
@@ -674,7 +687,6 @@ def _doctor_platform() -> dict[str, Any]:
         f"simulated windows environment ({sys.platform})" if sim_win else f"native {norm} host ({sys.platform})",
         {"sys_platform": sys.platform, "os_name": os.name, "normalized": norm, "native_win32": native_win},
     )
-
 
 def _doctor_persistence(state_dir: str | os.PathLike[str] | None) -> dict[str, Any]:
     backend = persistence_for(sys.platform)
@@ -696,7 +708,6 @@ def _doctor_persistence(state_dir: str | os.PathLike[str] | None) -> dict[str, A
         if exc.reason in ("state_dir_missing", "localappdata_missing"):
             return _check_row("host.persistence", "warn", f"state root not initialized ({exc.reason})", data)
         return _check_row("host.persistence", "fail", f"state root check refused ({exc.reason})", data)
-
 
 def _doctor_transport(
     runtime_dir: str | os.PathLike[str] | None, *, environ: Mapping[str, str] | None = None,

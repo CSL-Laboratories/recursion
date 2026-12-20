@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 
 from recursion_core.routes import contract as c
 from recursion_core.routes import usage as u
@@ -155,7 +156,11 @@ class ClaudeCodeAdapter(RouteAdapter):
         super().__init__(*args, **kwargs)
         # Anthropic's own binary, unmodified: no wrapper name here. Its exact path, hash and version are
         # the R2a launch check's job (CSL-732), not this adapter's.
-        if not isinstance(binary, str) or binary.rsplit("/", 1)[-1] != "claude":
+        if not isinstance(binary, str) or not (
+            binary.replace("\\", "/").rsplit("/", 1)[-1].lower() in ("claude", "claude.exe")
+            if sys.platform == "win32"
+            else binary.rsplit("/", 1)[-1] == "claude"
+        ):
             raise ValueError("Claude Code routes launch the claude binary itself")
         self._binary = binary
 

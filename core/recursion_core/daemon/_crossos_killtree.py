@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from recursion_core.control.registry import EMPTY, POPULATED, UNKNOWN
+from ._in_process_launcher import in_process_confirm, in_process_request_stop, in_process_run_id
 from recursion_core.daemon._crossos_proc import (
     IsolatedProcess,
     _WAITID_ECHILD,
@@ -44,7 +45,6 @@ from recursion_core.daemon._crossos_proc import (
 
 _MAX_TRACKED_RUNS = 4096
 _ASYNC_STOP_ESCALATE_S = 0.25
-
 
 @dataclass
 class TrackedRun:
@@ -71,8 +71,9 @@ class TrackedRun:
     leader_reaped: bool = False
     confirm_in_flight: int = 0
     exit_code: int | None = None
+    capture_stdout: bool = False
+    stdout_bytes: bytes | None = None
     io_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
-
 
 def _posix_killpg_zero_gone(pgid: int) -> bool:
     try:
@@ -82,7 +83,6 @@ def _posix_killpg_zero_gone(pgid: int) -> bool:
         return True
     except OSError:
         return False
-
 
 def _posix_pgroup_alive(pgid: int) -> bool | None:
     try:
@@ -109,7 +109,6 @@ def _posix_pgroup_alive(pgid: int) -> bool | None:
             return False
     return True
 
-
 def _posix_killpg(pgid: int, sig: int) -> bool:
     """Deliver ``sig`` to ``pgid``; returns True if delivered, group gone, or Darwin zombie-only."""
     try:
@@ -125,7 +124,6 @@ def _posix_killpg(pgid: int, sig: int) -> bool:
     except OSError:
         return False
 
-
 def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
     """Return ``(matches, gone)`` for an adopted POSIX process group leader."""
     if entry.pgid is None or not entry.create_time:
@@ -140,7 +138,6 @@ def _adopted_posix_matches(entry: TrackedRun) -> tuple[bool, bool]:
     except OSError:
         return False, True
 
-
 def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
     """True when ``entry.pgid`` is a zombie (``Z``) whose kernel identity and pgid still match."""
     if entry.pgid is None or not entry.create_time:
@@ -152,7 +149,6 @@ def _adopted_posix_zombie_matches(entry: TrackedRun) -> bool:
         return os.getpgid(entry.pgid) == entry.pgid
     except OSError:
         return False
-
 
 def _reap_own_posix_zombie(entry: TrackedRun) -> bool:
     """Non-blocking reap ONLY for a verified own-child zombie leader (no-op for reparented children)."""
@@ -304,6 +300,10 @@ class CrossOSKillTree:
         self._cgroup_owners: dict[str, str] = {}
         self._natural_exit_cb: Callable[[str, str, int | None], None] | None = None
         self._unverified_exit_cb: Callable[[str, str], None] | None = None
+        self._daemon = None
+
+    def set_daemon(self, daemon) -> None:
+        self._daemon = daemon
 
     def reserve_cgroup_owner(self, cgroup: str, run_id: str) -> None:
         """Reserve ``cgroup`` permanently for ``run_id`` (seeded on startup from all durable runs)."""
@@ -532,6 +532,8 @@ class CrossOSKillTree:
         return False, None
 
     def poll_pending_stop(self, cgroup: str) -> tuple[bool, int | None]:
+        if in_process_run_id(cgroup) is not None:
+            return in_process_confirm(self._daemon, cgroup, 0.0) == EMPTY, None
         with self._lock:
             entry = self._runs.get(cgroup)
         return self.poll_pending_stop_entry(entry) if entry is not None else (False, None)
@@ -596,6 +598,11 @@ class CrossOSKillTree:
             job, entry.job_handle = entry.job_handle, None
             handles, entry.adopted_win32_handles = list(entry.adopted_win32_handles), []
             entry.adopted_leader_handle = None
+            if entry.capture_stdout:
+                from ._crossos_daemon import capture_unread_stdout
+                captured = capture_unread_stdout(entry.process)
+                if not entry.stop_requested:
+                    entry.stdout_bytes = captured
             entry.process = None
             if job is not None:
                 close_win32_job(job)
@@ -621,6 +628,9 @@ class CrossOSKillTree:
                     close_win32_job(h)
 
     def request_stop(self, cgroup: str) -> None:
+        if in_process_run_id(cgroup) is not None:
+            in_process_request_stop(self._daemon, cgroup)
+            return
         with self._lock:
             entry = self._runs.get(cgroup)
             if entry is None:
@@ -724,6 +734,8 @@ class CrossOSKillTree:
                 time.sleep(step)
 
     def confirm(self, cgroup: str, timeout_s: float) -> str:
+        if in_process_run_id(cgroup) is not None:
+            return in_process_confirm(self._daemon, cgroup, timeout_s)
         window = max(0.0, float(timeout_s))
         now = time.monotonic()
         deadline = now + window

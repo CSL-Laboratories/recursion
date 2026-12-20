@@ -682,19 +682,24 @@ def build_direct_loop_mcp_bridge(
 ) -> DirectLoopMcpBridge:
     """Build a live Recursion MCP tool-provider bridge for ``DirectLoopSession``."""
     from recursion_core.control.mcp import extension_tools, socket_check
+    from recursion_core.control.mcp._local_client import CheckedLocalControlAPI, LOCAL_ENDPOINT_ENV, check_local
     from recursion_core.routes.engines._loop_helpers import accepts_cancel_event
+    import weakref
 
     if type(extensions_enabled) is not bool:
         raise McpInjectionError("mcp_extensions_invalid")
     checked_socket: str | None = None
+    owned_api = False
     if api is None:
         if socket_path is None:
             raise McpInjectionError("mcp_socket_missing")
         checked_socket = validate_socket_path(socket_path)
         env = dict(environ or {})
         env[ENV_CONTROL_SOCKET] = checked_socket
+        env[LOCAL_ENDPOINT_ENV] = checked_socket
         try:
-            api = socket_check.check(env)
+            api = check_local(env)
+            owned_api = True
         except socket_check.SocketCheckFailed as exc:
             raise McpInjectionError(f"mcp_socket_check_failed:{exc.reason}") from None
     elif socket_path is not None:
@@ -702,7 +707,7 @@ def build_direct_loop_mcp_bridge(
     if not callable(getattr(api, "call", None)):
         raise McpInjectionError("mcp_api_invalid")
 
-    is_socket = isinstance(api, socket_check.CheckedSocketAPI)
+    is_socket = isinstance(api, (socket_check.CheckedSocketAPI, CheckedLocalControlAPI))
     if extensions_enabled:
         raw_tools = extension_tools.composed_extension_tool_table(api, query_api=is_socket, environ=environ)
     else:
@@ -737,6 +742,8 @@ def build_direct_loop_mcp_bridge(
             return fallback_executor(name, args)
         return {"error": f"unknown_tool:{name}"}
 
+    if owned_api and isinstance(api, CheckedLocalControlAPI):
+        weakref.finalize(execute, api.close)
     return DirectLoopMcpBridge(
         tools=openai_defs,
         tool_names=tool_names,

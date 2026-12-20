@@ -21,11 +21,12 @@ from unittest import mock
 from recursion_core.daemon._crossos_cli import EXIT_REFUSED, run_local_serve_cli
 from recursion_core.daemon._crossos_daemon import CrossOSDaemon, capture_unread_stdout
 from recursion_core.daemon._crossos_killtree import spawn_isolated_process
-from recursion_core.daemon._crossos_launcher import private_directory
+from recursion_core.daemon._crossos_launcher import CrossOSEngineProcess, private_directory
 from recursion_core.daemon._crossos_routes import _ScopedMcpAPI, load_crossos_routes
 from recursion_core.daemon.control_adapter import RoutesUnreadable
 from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.events import db as events_db
+from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes._mcp_inject import ENV_CONTROL_SOCKET, build_direct_loop_mcp_bridge
 from recursion_core.routes.claude_code import ClaudeCodeAdapter
 
@@ -36,7 +37,7 @@ def _short_tempdir(prefix: str) -> str:
 
 
 def _owner_only_write(path: Path, text: str) -> None:
-    if os.name == "nt":
+    if is_native_win32():
         from recursion_core.daemon._local_endpoint import win32_write_endpoint
 
         win32_write_endpoint(str(path.parent), path.name, text.encode("utf-8"))
@@ -182,6 +183,9 @@ def _wait_result_file(state_dir: Path, run_id: str, timeout_s: float = 12.0) -> 
 
 class TestGv11aCrossOsRouteWiringAndExitFlight(unittest.TestCase):
     def setUp(self) -> None:
+        has_os_lock = is_native_win32() or (os.name != "nt" and hasattr(os, "geteuid") and events_db.fcntl is not None)
+        if not has_os_lock:
+            self.skipTest("requires native Win32 or POSIX OS lock backend")
         if events_db.sqlite_wal_refusal() is not None:
             self.skipTest("host sqlite triggers intentional WAL refusal")
 
@@ -460,6 +464,12 @@ class TestGv11aStoreIndependentUnits(unittest.TestCase):
                 'id = "sub-acl"\n'
             ),
         )
+        if not (is_native_win32() or hasattr(os, "geteuid")):
+            with self.assertRaises(RoutesUnreadable) as ctx:
+                load_crossos_routes(valid)
+            self.assertEqual(str(ctx.exception), "routes_permissions_refused")
+            return
+
         parsed = load_crossos_routes(valid)
         self.assertIn("codex", parsed)
 
@@ -468,7 +478,7 @@ class TestGv11aStoreIndependentUnits(unittest.TestCase):
         wide_dir.mkdir(parents=True, exist_ok=True)
         wide_file = wide_dir / "routes.toml"
         wide_file.write_bytes(valid.read_bytes())
-        if os.name != "nt":
+        if not is_native_win32():
             os.chmod(wide_file, 0o644)
         with self.assertRaises(RoutesUnreadable) as ctx:
             load_crossos_routes(wide_file)
@@ -550,6 +560,101 @@ class TestGv11aStoreIndependentUnits(unittest.TestCase):
         self.assertEqual(len(seen_envs), 1)
         self.assertEqual(seen_envs[0]["RECURSION_CONTROL_SOCKET"], scoped)
         self.assertEqual(seen_envs[0]["RECURSION_LOCAL_ENDPOINT"], scoped)
+
+    def test_crossos_engine_process_bounds_stalled_stdin_and_wakes_on_eof(self) -> None:
+        tmp = _short_tempdir("gv11a-io-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = Path(tmp)
+
+        class _NoopDaemon:
+            def stop(self, _rid, *, cgroup=None):
+                del cgroup
+
+        # 1. EOF sentinel wakes a waiting read_line(5.0) promptly when child exits silently.
+        eof_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(0.12)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        out1 = open(root / "eof_out.jsonl", "wb", buffering=0)
+        err1 = open(root / "eof_err.log", "wb", buffering=0)
+        eng1 = CrossOSEngineProcess(
+            eof_proc, daemon=_NoopDaemon(), run_id="run-eof", cgroup="local-run:run-eof",
+            stdout_file=out1, stderr_file=err1,
+        )
+        try:
+            t0 = time.monotonic()
+            got = eng1.read_line(5.0)
+            elapsed = time.monotonic() - t0
+            self.assertIsNone(got)
+            self.assertLess(elapsed, 2.0, f"read_line blocked for {elapsed:.3f}s after EOF")
+        finally:
+            eng1.close()
+            eof_proc.wait(timeout=5.0)
+            if eof_proc.stderr is not None:
+                eof_proc.stderr.close()
+
+        # 2. Stalled child that never reads stdin: > 1 MiB write times out cleanly and close() does not deadlock.
+        stall_proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(lambda: (stall_proc.kill(), stall_proc.wait(timeout=5.0)) if stall_proc.poll() is None else None)
+        out2 = open(root / "stall_out.jsonl", "wb", buffering=0)
+        err2 = open(root / "stall_err.log", "wb", buffering=0)
+        eng2 = CrossOSEngineProcess(
+            stall_proc, daemon=_NoopDaemon(), run_id="run-stall", cgroup="local-run:run-stall",
+            stdout_file=out2, stderr_file=err2, max_line_bytes=2 * 1024 * 1024, send_timeout_s=0.35,
+        )
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                eng2.send("x" * (1024 * 1024))
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 3.0, f"stalled send took {elapsed:.3f}s")
+            t_close = time.monotonic()
+            eng2.close()
+            self.assertLess(time.monotonic() - t_close, 2.0)
+        finally:
+            stall_proc.kill()
+            stall_proc.wait(timeout=5.0)
+            if stall_proc.stderr is not None:
+                stall_proc.stderr.close()
+
+        # 3. Concurrent close() unblocks an in-flight stalled send() without deadlocking.
+        stall2 = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(15)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.addCleanup(lambda: (stall2.kill(), stall2.wait(timeout=5.0)) if stall2.poll() is None else None)
+        out3 = open(root / "stall2_out.jsonl", "wb", buffering=0)
+        err3 = open(root / "stall2_err.log", "wb", buffering=0)
+        eng3 = CrossOSEngineProcess(
+            stall2, daemon=_NoopDaemon(), run_id="run-stall2", cgroup="local-run:run-stall2",
+            stdout_file=out3, stderr_file=err3, max_line_bytes=2 * 1024 * 1024, send_timeout_s=5.0,
+        )
+        send_err: list[BaseException] = []
+
+        def _bg_send() -> None:
+            try:
+                eng3.send("y" * (1024 * 1024))
+            except BaseException as exc:  # noqa: BLE001
+                send_err.append(exc)
+
+        bg = threading.Thread(target=_bg_send, daemon=True)
+        try:
+            bg.start()
+            time.sleep(0.1)
+            t_close2 = time.monotonic()
+            eng3.close()
+            bg.join(timeout=3.0)
+            self.assertFalse(bg.is_alive(), "stalled send thread did not exit after close()")
+            self.assertLess(time.monotonic() - t_close2, 2.0)
+            self.assertTrue(send_err and isinstance(send_err[0], OSError), send_err)
+        finally:
+            stall2.kill()
+            stall2.wait(timeout=5.0)
+            if stall2.stderr is not None:
+                stall2.stderr.close()
 
 
 if __name__ == "__main__":

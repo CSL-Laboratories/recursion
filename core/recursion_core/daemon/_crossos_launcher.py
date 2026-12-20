@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import os
 import queue
+import selectors
 import shutil
 import stat
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from recursion_core.child_env import EnvRefused, profile_for
@@ -21,7 +24,10 @@ from ._crossos_killtree import TrackedRun, _terminate_tree, spawn_isolated_proce
 from ._crossos_proc import close_win32_job
 from ._fleet_launcher import guarded_environment, production_child_environment
 from ._in_process_launcher import _prepare_in_process_context
-from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, _current, refused
+from .launcher import MAX_LINE_BYTES, MAX_OUTPUT_BYTES, SEND_TIMEOUT_S, _current, refused
+
+_EOF = object()
+_STDIN_CHUNK = 16384
 
 
 def private_directory(path: Path) -> Path:
@@ -54,15 +60,34 @@ class CrossOSEngineProcess:
     """A bounded producer/consumer reader; no POSIX-only pipe polling."""
 
     def __init__(self, process, *, daemon, run_id, cgroup, stdout_file, stderr_file,
-                 max_line_bytes=MAX_LINE_BYTES, max_output_bytes=MAX_OUTPUT_BYTES):
+                 max_line_bytes=MAX_LINE_BYTES, max_output_bytes=MAX_OUTPUT_BYTES,
+                 send_timeout_s=SEND_TIMEOUT_S):
         self._process, self._daemon = process, daemon
         self.run_id, self.cgroup = run_id, cgroup
         self._stdout_file, self._stderr_file = stdout_file, stderr_file
         self._max_line, self._max_output = max_line_bytes, max_output_bytes
+        self._send_timeout_s = max(0.05, float(send_timeout_s))
         self._lines = queue.Queue(maxsize=16)
         self._closed = threading.Event()
         self._eof = threading.Event()
+        self._stdin_closed = threading.Event()
         self._lock = threading.Lock()
+        self._stdin_lock = threading.Lock()
+        self._stdin_serialize = threading.Lock()
+        self._stdin_fd: int | None = None
+        raw_stdin = getattr(process, "stdin", None)
+        if raw_stdin is not None and not getattr(raw_stdin, "closed", True):
+            dup_fd = os.dup(raw_stdin.fileno())
+            with contextlib.suppress(OSError):
+                os.set_inheritable(dup_fd, False)
+            if not is_native_win32() and hasattr(os, "set_blocking"):
+                with contextlib.suppress(OSError, ValueError):
+                    os.set_blocking(dup_fd, False)
+            with contextlib.suppress(OSError, ValueError):
+                raw_stdin.close()
+            self._stdin_fd = dup_fd
+        self._stdin_active = 0
+        self._win_writer_handle = None
         self._limit = None
         self.fenced = []
         self._reader = threading.Thread(target=self._read, name=f"crossos-stdout-{run_id}", daemon=True)
@@ -100,6 +125,10 @@ class CrossOSEngineProcess:
             self._put(exc)
         finally:
             self._eof.set()
+            try:
+                self._lines.put_nowait(_EOF)
+            except queue.Full:
+                self._put(_EOF)
             self._stdout_file.close()
             with contextlib.suppress(OSError):
                 self._process.stdout.close()
@@ -126,22 +155,176 @@ class CrossOSEngineProcess:
             if self._eof.is_set():
                 return None
             raise ReadTimeout() from None
+        if item is _EOF:
+            return None
         if isinstance(item, Exception):
             raise item
         return item
 
+    def _cancel_win32_writer_locked(self) -> None:
+        """Issue non-blocking CancelSynchronousIo while ``_stdin_lock`` guards the handle."""
+        handle = self._win_writer_handle
+        if not handle or not is_native_win32():
+            return
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CancelSynchronousIo.argtypes = (wintypes.HANDLE,)
+        k32.CancelSynchronousIo.restype = wintypes.BOOL
+        with contextlib.suppress(OSError):
+            k32.CancelSynchronousIo(handle)
+
+    def _release_stdin_user(self) -> None:
+        fd_to_close: int | None = None
+        with self._stdin_lock:
+            self._stdin_active = max(0, self._stdin_active - 1)
+            if self._stdin_active == 0 and self._stdin_closed.is_set() and self._stdin_fd is not None:
+                fd_to_close, self._stdin_fd = self._stdin_fd, None
+        if fd_to_close is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd_to_close)
+
+    def _write_posix(self, fd: int, payload: bytes, deadline: float) -> None:
+        view = memoryview(payload)
+        with selectors.DefaultSelector() as sel:
+            sel.register(fd, selectors.EVENT_WRITE)
+            while view:
+                if self._closed.is_set() or self._stdin_closed.is_set():
+                    raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError(errno.ETIMEDOUT, "engine did not read its stdin")
+                if not sel.select(min(left, 0.05)):
+                    continue
+                if self._closed.is_set() or self._stdin_closed.is_set():
+                    raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
+                try:
+                    written = os.write(fd, view)
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
+                view = view[written:]
+
+    def _write_win32(self, fd: int, payload: bytes, deadline: float) -> None:
+        """Write to a Windows pipe on a worker that owns both its thread handle and the stdin refcount."""
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentThreadId.restype = wintypes.DWORD
+        k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.OpenThread.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        k32.CloseHandle.restype = wintypes.BOOL
+        done = threading.Event()
+        err_box: list[BaseException] = []
+
+        def _worker() -> None:
+            h_thr = k32.OpenThread(0x00100001, False, k32.GetCurrentThreadId()) or None
+            try:
+                with self._stdin_lock:
+                    if self._closed.is_set() or self._stdin_closed.is_set():
+                        err_box.append(BrokenPipeError(errno.EPIPE, "engine stdin is closed"))
+                        return
+                    self._win_writer_handle = h_thr
+                view = memoryview(payload)
+                while view:
+                    if self._closed.is_set() or self._stdin_closed.is_set():
+                        err_box.append(BrokenPipeError(errno.EPIPE, "engine stdin is closed"))
+                        return
+                    n = os.write(fd, view[:_STDIN_CHUNK])
+                    if n <= 0:
+                        err_box.append(BrokenPipeError(errno.EPIPE, "engine stdin is closed"))
+                        return
+                    view = view[n:]
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+            finally:
+                with self._stdin_lock:
+                    if h_thr is not None and self._win_writer_handle == h_thr:
+                        self._win_writer_handle = None
+                    if h_thr is not None:
+                        with contextlib.suppress(OSError):
+                            k32.CloseHandle(h_thr)
+                self._release_stdin_user()
+                done.set()
+
+        t = threading.Thread(target=_worker, name=f"crossos-stdin-{self.run_id}", daemon=True)
+        try:
+            t.start()
+        except BaseException:
+            self._release_stdin_user()
+            raise
+        timed_out = False
+        cancelled = False
+        while not done.is_set():
+            if self._closed.is_set() or self._stdin_closed.is_set():
+                cancelled = True
+                break
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            done.wait(min(left, 0.05))
+        if not done.is_set():
+            cancel_end = time.monotonic() + 0.5
+            while not done.is_set() and time.monotonic() < cancel_end:
+                with self._stdin_lock:
+                    self._cancel_win32_writer_locked()
+                done.wait(0.02)
+            if not done.is_set():
+                with contextlib.suppress(Exception):
+                    self._daemon.stop(self.run_id, cgroup=self.cgroup)
+                done.wait(0.5)
+        t.join(timeout=0.5)
+        if not done.is_set():
+            # Worker is still inside a blocked WriteFile: poison stdin so no later send() can collide.
+            self._stdin_closed.set()
+        if timed_out:
+            raise TimeoutError(errno.ETIMEDOUT, "engine did not read its stdin")
+        if cancelled:
+            raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
+        if err_box:
+            raise err_box[0]
+
     def send(self, line):
-        if not isinstance(line, str) or self._closed.is_set():
-            raise OSError("stdin_closed")
+        if not isinstance(line, str):
+            raise ValueError("stdin_line_not_str")
+        if self._closed.is_set() or self._stdin_closed.is_set():
+            raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
         payload = (line.rstrip("\n") + "\n").encode("utf-8")
         if len(payload) > self._max_line:
             raise ValueError("stdin_line_too_large")
-        self._process.stdin.write(payload)
-        self._process.stdin.flush()
+        deadline = time.monotonic() + self._send_timeout_s
+        if not self._stdin_serialize.acquire(timeout=self._send_timeout_s):
+            raise TimeoutError(errno.ETIMEDOUT, "engine did not read its stdin")
+        try:
+            with self._stdin_lock:
+                if self._closed.is_set() or self._stdin_closed.is_set() or self._stdin_fd is None:
+                    raise BrokenPipeError(errno.EPIPE, "engine stdin is closed")
+                fd = self._stdin_fd
+                self._stdin_active += 1
+            if is_native_win32():
+                # _write_win32 transfers the _stdin_active refcount to the worker's finally block.
+                self._write_win32(fd, payload, deadline)
+            else:
+                try:
+                    self._write_posix(fd, payload, deadline)
+                finally:
+                    self._release_stdin_user()
+        finally:
+            self._stdin_serialize.release()
 
     def close_stdin(self):
-        with contextlib.suppress(OSError):
-            self._process.stdin.close()
+        self._stdin_closed.set()
+        fd_to_close: int | None = None
+        with self._stdin_lock:
+            self._cancel_win32_writer_locked()
+            if self._stdin_active == 0 and self._stdin_fd is not None:
+                fd_to_close, self._stdin_fd = self._stdin_fd, None
+        if fd_to_close is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd_to_close)
 
     @property
     def exit_code(self):
@@ -158,6 +341,8 @@ class CrossOSEngineProcess:
 
     def close(self):
         self._closed.set()
+        with contextlib.suppress(queue.Full):
+            self._lines.put_nowait(_EOF)
         self.close_stdin()
         if self._reader is not threading.current_thread():
             self._reader.join(timeout=1.0)

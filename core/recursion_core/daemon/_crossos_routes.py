@@ -14,6 +14,7 @@ from typing import Any
 
 from recursion_core.control import hooks as control_hooks
 from recursion_core.control_transport import with_ping_health
+from recursion_core.hostos.persistence import is_native_win32
 from recursion_core.routes import ConnectionBreaker, RouteService, driver_hooks
 from ._crossos_launcher import CrossOSProcessLauncher
 from ._fleet_compose import _entry_option, parse_routes_data
@@ -93,9 +94,9 @@ def _read_win32_verified_routes_bytes(path: Path) -> bytes:
 def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[str, dict[str, Any]]:
     path = Path(path)
     try:
-        if os.name == "nt":
+        if is_native_win32():
             raw = _read_win32_verified_routes_bytes(path)
-        else:
+        elif hasattr(os, "geteuid"):
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode) or getattr(info, "st_reparse_tag", 0):
                 raise RoutesUnreadable("routes_not_regular")
@@ -111,6 +112,8 @@ def load_crossos_routes(path, *, wired_engines=CROSSOS_WIRED_ENGINES) -> dict[st
                 raw = stream.read(_MAX_ROUTES_BYTES + 1)
             if len(raw) > _MAX_ROUTES_BYTES:
                 raise RoutesUnreadable("routes_too_large")
+        else:
+            raise RoutesUnreadable("routes_permissions_refused")
         data = tomllib.loads(raw.decode("utf-8")) if path.suffix.lower() == ".toml" else json.loads(raw, object_pairs_hook=_json_object)
     except (OSError, UnicodeError, ValueError) as exc:
         raise RoutesUnreadable(f"routes_unreadable:{type(exc).__name__}") from None

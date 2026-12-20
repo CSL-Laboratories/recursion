@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from recursion_core.control.registry import EMPTY
+from recursion_core.hostos.persistence import is_native_win32
 from . import RUN_ID
 from ._crossos_proc import _win32_apis, close_win32_job, win32_handle_exit_code
 from ._crossos_registry import CrossOSObservedRow
@@ -29,7 +30,7 @@ def capture_unread_stdout(process) -> bytes | None:
         try:
             fd = pipe.fileno()
             if stat.S_ISFIFO(os.fstat(fd).st_mode):
-                if os.name == "nt":
+                if is_native_win32():
                     import ctypes
                     import msvcrt
                     from ctypes import wintypes

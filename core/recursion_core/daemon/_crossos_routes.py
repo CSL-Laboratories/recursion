@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import stat
-import sys
 import threading
 import tomllib
 from collections.abc import Mapping
@@ -20,7 +19,7 @@ from ._crossos_launcher import CrossOSProcessLauncher
 from ._fleet_compose import _entry_option, parse_routes_data
 from ._in_process_launcher import InProcessLoopLauncher
 from ._local_transport import LocalControlServer
-from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, RunLineageStore, build_engine_mcp_server
+from ._mcp_endpoint import ENGINE_MCP_ALLOWED_METHODS, RunLineageStore
 from .control_adapter import RouteStarter, RoutesUnreadable
 
 CROSSOS_WIRED_ENGINES = (
@@ -225,13 +224,12 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
     scoped_api = _ScopedMcpAPI(control)
     mcp_name = "mcp.endpoint.json" if os.name == "nt" else "mcp.sock"
     socket_path = os.path.join(os.path.abspath(os.fspath(runtime_dir)), mcp_name)
-    if sys.platform.startswith("linux"):
-        server = _LazyEngineMcpServer(lambda: build_engine_mcp_server(runtime_dir, control, lineage=lineage), socket_path)
-    else:
-        server = _LazyEngineMcpServer(
-            lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
-            socket_path,
-        )
+    # Always serve engine MCP behind scoped_api on every OS: CrossOSProcessLauncher runs
+    # engines outside systemd cgroup slices, so peer cgroup lineage is unavailable on Linux.
+    server = _LazyEngineMcpServer(
+        lambda: LocalControlServer(runtime_dir, with_ping_health(scoped_api.handle), name=mcp_name),
+        socket_path,
+    )
     try:
         if credentials is None:
             def credentials(_connection, _name):

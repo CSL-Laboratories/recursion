@@ -33,6 +33,7 @@ from recursion_core.daemon._crossos_proc import (
 from recursion_core.daemon._crossos_store import (
     _win32_check_existing_file, _win32_harden_file_dacl, _win32_open_verified_folder,
 )
+from recursion_core.daemon._in_process_launcher import in_process_run_id
 from recursion_core.events import db as events_db
 from recursion_core.hostos.persistence import is_native_win32
 
@@ -544,7 +545,9 @@ class CrossOSExitReconciler:
                     self._registry.put({**rec, "state": "start_failed"})
                 continue
             if meta is None:
-                continue
+                if in_process_run_id(rec.get("cgroup")) is None:
+                    continue
+                meta = {}
             obs = meta.get("observed")
             cg = rec.get("cgroup") or meta.get("cgroup")
             if isinstance(obs, dict) and obs.get("state") in ("terminated", "lost_reboot"):
@@ -602,11 +605,9 @@ class CrossOSExitReconciler:
                             )
             elif isinstance(cg, str) and cg:
                 # In-process callback handles cannot survive daemon restart: report unknown honestly.
-                self._registry.save_observation(
-                    run_id,
-                    observed={"state": "unknown", "detail": "callback handle lost across restart",
-                              "unit": cg, "stop_requested": bool(rec.get("stop"))},
-                )
+                unk = {"state": "unknown", "detail": "callback handle lost across restart",
+                       "unit": cg, "stop_requested": bool(rec.get("stop"))}
+                self._registry.save_process_meta(run_id, pid=None, process_create_time=None, pgid=None, cgroup=cg, observed=unk)
         return adopted_count
 
     def _record_unverified_exit(self, run_id: str, cgroup: str) -> None:

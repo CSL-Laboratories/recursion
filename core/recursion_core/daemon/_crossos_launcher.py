@@ -133,33 +133,49 @@ class CrossOSEngineProcess:
             with contextlib.suppress(OSError):
                 self._process.stdout.close()
 
-    def output_limit(self):
+    def _check_stderr(self):
         with self._lock:
-            return self._limit
-
-    def read_line(self, timeout_s):
-        limit = self.output_limit()
-        if limit is not None:
-            raise limit
+            if self._limit is not None:
+                return self._limit
         with contextlib.suppress(OSError, ValueError):
             size = os.fstat(self._stderr_file.fileno()).st_size
             if size > self._max_output:
                 self._cap("stderr", self._max_output, size)
-        if self.output_limit() is not None:
-            raise self.output_limit()
-        if self._eof.is_set() and self._lines.empty():
-            return None
-        try:
-            item = self._lines.get(timeout=max(0.0, float(timeout_s)))
-        except queue.Empty:
-            if self._eof.is_set():
+        with self._lock:
+            return self._limit
+
+    def output_limit(self):
+        return self._check_stderr()
+
+    def read_line(self, timeout_s):
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while True:
+            limit = self._check_stderr()
+            if limit is not None:
+                raise limit
+            if self._eof.is_set() and self._lines.empty():
                 return None
-            raise ReadTimeout() from None
-        if item is _EOF:
-            return None
-        if isinstance(item, Exception):
-            raise item
-        return item
+            remaining = deadline - time.monotonic()
+            slice_s = max(0.0, min(remaining, 0.05))
+            try:
+                item = self._lines.get(timeout=slice_s)
+            except queue.Empty:
+                limit = self._check_stderr()
+                if limit is not None:
+                    raise limit
+                if self._eof.is_set():
+                    return None
+                if time.monotonic() >= deadline:
+                    raise ReadTimeout() from None
+                continue
+            limit = self._check_stderr()
+            if limit is not None:
+                raise limit
+            if item is _EOF:
+                return None
+            if isinstance(item, Exception):
+                raise item
+            return item
 
     def _cancel_win32_writer_locked(self) -> None:
         """Issue non-blocking CancelSynchronousIo while ``_stdin_lock`` guards the handle."""

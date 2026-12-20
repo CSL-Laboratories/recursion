@@ -122,10 +122,15 @@ class CrossOSDaemonRegistry:
     def __init__(self, registry=None, reconciler=None) -> None:
         self._registry, self._reconciler = registry, reconciler
         self._lock = threading.RLock()
+        self._in_mem: dict[str, CrossOSObservedRow] = {}
 
     def get(self, run_id: str) -> CrossOSObservedRow:
         if self._registry is None:
             raise KeyError(run_id)
+        with self._lock:
+            cached = self._in_mem.get(run_id)
+            if cached is not None:
+                return cached
         if self._reconciler is not None:
             self._reconciler.reconcile_run(run_id)
         meta = self._registry.get_meta(run_id) or {}
@@ -137,10 +142,13 @@ class CrossOSDaemonRegistry:
                                   bool(obs.get("stop_requested")), obs.get("exit_code"))
 
     def all(self) -> dict[str, CrossOSObservedRow]:
-        rows = {}
+        rows: dict[str, CrossOSObservedRow] = {}
+        with self._lock:
+            rows.update(self._in_mem)
         for rid in self._registry.all_meta() if self._registry is not None else ():
-            with contextlib.suppress(KeyError):
-                rows[rid] = self.get(rid)
+            if rid not in rows:
+                with contextlib.suppress(KeyError):
+                    rows[rid] = self.get(rid)
         return rows
 
     def add(self, run_id: str, boot_id: str, *, unit: str | None = None) -> CrossOSObservedRow:
@@ -153,23 +161,49 @@ class CrossOSDaemonRegistry:
             except KeyError:
                 group = unit or f"{IN_PROCESS_CGROUP_PREFIX}recursion-run-{run_id}.service"
                 row = CrossOSObservedRow("starting", "", group)
-                self._registry.save_process_meta(run_id, pid=None, process_create_time=None, pgid=None,
-                                                 cgroup=group, observed=asdict(row))
+                if in_process_run_id(group) is not None:
+                    self._in_mem[run_id] = row
+                else:
+                    self._registry.save_process_meta(run_id, pid=None, process_create_time=None, pgid=None,
+                                                     cgroup=group, observed=asdict(row))
                 return row
 
     def state(self, run_id: str, new_state: str, detail: str = "", *,
               exit_code: int | None = None) -> CrossOSObservedRow:
         with self._lock:
             row = replace(self.get(run_id), state=new_state, detail=detail, exit_code=exit_code)
-            self._registry.save_observation(run_id, observed=asdict(row), exit_code=exit_code)
+            if in_process_run_id(row.unit) is not None:
+                if new_state in ("terminated", "lost_reboot", "unknown"):
+                    self._registry.save_process_meta(
+                        run_id, pid=None, process_create_time=None, pgid=None,
+                        cgroup=row.unit, observed=asdict(row),
+                    )
+                    if exit_code is not None:
+                        self._registry.save_observation(run_id, observed=asdict(row), exit_code=exit_code)
+                    self._in_mem.pop(run_id, None)
+                else:
+                    self._in_mem[run_id] = row
+            else:
+                self._registry.save_observation(run_id, observed=asdict(row), exit_code=exit_code)
             return row
 
     def request_stop(self, run_id: str) -> None:
         with self._lock:
             row = replace(self.get(run_id), stop_requested=True)
-            self._registry.save_observation(run_id, observed=asdict(row))
+            if in_process_run_id(row.unit) is not None:
+                self._in_mem[run_id] = row
+                self._registry.save_process_meta(
+                    run_id, pid=None, process_create_time=None, pgid=None,
+                    cgroup=row.unit, observed=asdict(row),
+                )
+            else:
+                self._registry.save_observation(run_id, observed=asdict(row))
 
     def control_identity(self, run_id: str) -> tuple[str, str] | None:
+        with self._lock:
+            cached = self._in_mem.get(run_id)
+            if cached is not None and cached.unit:
+                return run_id, cached.unit
         meta = self._registry.get_meta(run_id) if self._registry is not None else None
         if not meta or not meta.get("cgroup"):
             return None

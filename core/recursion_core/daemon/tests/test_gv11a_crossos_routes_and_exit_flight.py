@@ -224,6 +224,25 @@ class TestGv11aCrossOsRouteWiringAndExitFlight(unittest.TestCase):
                 self.assertEqual(len(sse.requests), 1)
                 obs = rt._daemon.reconcile(rid)
                 self.assertEqual(obs.state, "terminated")
+                from recursion_core.daemon._in_process_launcher import IN_PROCESS_CGROUP_PREFIX
+                # Terminal in-process row is durably persisted (including cgroup) and evicted from _in_mem.
+                self.assertNotIn(rid, rt._daemon.registry._in_mem)
+                expected_cg = f"{IN_PROCESS_CGROUP_PREFIX}recursion-run-{rid}.service"
+                self.assertEqual(rt._daemon.registry.control_identity(rid), (rid, expected_cg))
+                # Simulate daemon crash while an in-process run is still running with no meta row yet.
+                crash_id = "run-0123456789abcdef0123456789abcdef"
+                crash_cg = f"{IN_PROCESS_CGROUP_PREFIX}recursion-run-{crash_id}.service"
+                rt._run_registry.put({"run_id": crash_id, "state": "running", "cgroup": crash_cg, "tenant": "t1"})
+                rt._daemon.registry.add(crash_id, rt._daemon.boot_id(), unit=crash_cg)
+                rt._daemon.registry.state(crash_id, "running", "in_process")
+                self.assertIsNone(rt._run_registry.get_meta(crash_id))
+
+        # Reopen fresh runtime after simulated crash: adopt_on_startup recovers the in-process run as unknown with cgroup.
+        with compose_local_runtime(state_b, rt_b, environ=clean_env) as rt_reopen:
+            obs_crash = rt_reopen._daemon.reconcile(crash_id)
+            self.assertEqual(obs_crash.state, "unknown")
+            self.assertEqual(rt_reopen._daemon.registry.control_identity(crash_id), (crash_id, crash_cg))
+            self.assertEqual(rt_reopen._daemon.registry.control_identity(rid), (rid, expected_cg))
 
         # 3. Slow-streaming recursion_loop cancelled truthfully by run.stop through CrossOSKillTree.
         state_c, rt_c = Path(tmp) / "sc", Path(tmp) / "rc"
@@ -306,12 +325,32 @@ class TestGv11aCrossOsRouteWiringAndExitFlight(unittest.TestCase):
                 obs = rt._daemon.reconcile(rid)
                 self.assertIn(obs.state, ("running", "terminated"))
 
-            # Verify lazy scoped engine-MCP endpoint was started & injected into child process.
-            self.assertTrue((runtime_dir / mcp_name).exists())
+            # Verify lazy scoped engine-MCP endpoint was started, injected, AND refuses run mutations on all OSes.
+            mcp_endpoint = runtime_dir / mcp_name
+            self.assertTrue(mcp_endpoint.exists())
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
-            self.assertEqual(Path(marker["mcp_socket"]), runtime_dir / mcp_name)
+            self.assertEqual(Path(marker["mcp_socket"]), mcp_endpoint)
             self.assertNotEqual(Path(marker["mcp_socket"]), Path(rt.endpoint_path))
             self.assertTrue((rt.state_dir / "runs" / rid / "stdout.jsonl").is_file())
+
+            from recursion_core.control.mcp._local_client import LOCAL_ENDPOINT_ENV, check_local
+
+            mcp_api = check_local({ENV_CONTROL_SOCKET: str(mcp_endpoint), LOCAL_ENDPOINT_ENV: str(mcp_endpoint)})
+            try:
+                listed = mcp_api.call("run.list", {})
+                self.assertEqual(listed.get("code"), "ok", listed)
+                for blocked in ("run.start", "run.stop", "subagent.spawn"):
+                    refused = mcp_api.call(blocked, {"tenant": "t1", "engine": "codex", "prompt": "x"})
+                    self.assertNotEqual(refused.get("code"), "started", (blocked, refused))
+                    self.assertNotEqual(refused.get("code"), "ok", (blocked, refused))
+                    self.assertTrue(
+                        refused.get("code") == "scope_refused" or "scope_refused" in str(refused.get("detail", "")),
+                        (blocked, refused),
+                    )
+            finally:
+                close_fn = getattr(mcp_api, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
     def test_real_os_nonzero_exit_automatically_triggers_flight_capture_and_replay(self) -> None:
         """Real child sys.exit(1) triggers CrossOSExitReconciler -> WorkspaceFlightService with ZERO manual notify."""
@@ -655,6 +694,68 @@ class TestGv11aStoreIndependentUnits(unittest.TestCase):
             stall2.wait(timeout=5.0)
             if stall2.stderr is not None:
                 stall2.stderr.close()
+
+    def test_crossos_engine_process_enforces_stderr_limit_during_wait_and_final_probe(self) -> None:
+        from recursion_core.routes.launch import OutputLimit
+
+        tmp = _short_tempdir("gv11a-stderr-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        root = Path(tmp)
+
+        class _RecordingDaemon:
+            def __init__(self) -> None:
+                self.stopped: list[str] = []
+
+            def stop(self, rid, *, cgroup=None):
+                del cgroup
+                self.stopped.append(rid)
+
+        # 1. Stderr-only producer overflowing cap during blocking read_line(5.0) wakes promptly with OutputLimit.
+        err1 = open(root / "only_err.log", "wb", buffering=0)
+        out1 = open(root / "only_out.jsonl", "wb", buffering=0)
+        p1 = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; time.sleep(0.12); sys.stderr.write('E' * 256); sys.stderr.flush(); time.sleep(5)"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err1,
+        )
+        self.addCleanup(lambda: (p1.kill(), p1.wait(timeout=5.0)) if p1.poll() is None else None)
+        d1 = _RecordingDaemon()
+        eng1 = CrossOSEngineProcess(
+            p1, daemon=d1, run_id="run-err1", cgroup="local-run:run-err1",
+            stdout_file=out1, stderr_file=err1, max_output_bytes=128,
+        )
+        try:
+            t0 = time.monotonic()
+            with self.assertRaises(OutputLimit) as ctx1:
+                eng1.read_line(5.0)
+            self.assertEqual(ctx1.exception.stream, "stderr")
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertIn("run-err1", d1.stopped)
+        finally:
+            eng1.close()
+            p1.kill()
+            p1.wait(timeout=5.0)
+
+        # 2. Late stderr burst before/alongside terminal stdout is caught by read_line/output_limit.
+        err2 = open(root / "late_err.log", "wb", buffering=0)
+        out2 = open(root / "late_out.jsonl", "wb", buffering=0)
+        p2 = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.stdout.write('ok\\n'); sys.stdout.flush(); time.sleep(0.05); sys.stderr.write('X' * 256); sys.stderr.flush()"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err2,
+        )
+        self.addCleanup(lambda: (p2.kill(), p2.wait(timeout=5.0)) if p2.poll() is None else None)
+        d2 = _RecordingDaemon()
+        eng2 = CrossOSEngineProcess(
+            p2, daemon=d2, run_id="run-err2", cgroup="local-run:run-err2",
+            stdout_file=out2, stderr_file=err2, max_output_bytes=128,
+        )
+        try:
+            p2.wait(timeout=5.0)
+            lim = eng2.output_limit()
+            self.assertIsInstance(lim, OutputLimit)
+            self.assertEqual(lim.stream, "stderr")
+            self.assertIn("run-err2", d2.stopped)
+        finally:
+            eng2.close()
 
 
 if __name__ == "__main__":

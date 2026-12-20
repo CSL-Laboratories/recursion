@@ -50,7 +50,7 @@ SERIAL_TESTS: frozenset[str] = frozenset(
         "tests/test_ext.py",
         "tests/test_os_use.py",
         "tests/test_ui_surface.py",
-        "core/recursion_core/gui/tests/test_gv8b_live_surface_diff.py",
+        "core/recursion_core/gui/tests/test_gv8b_live_surface_fps.py",
         "core/recursion_core/gui/tests/test_root_package_test_ui.py",
     }
 )

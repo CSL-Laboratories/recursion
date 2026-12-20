@@ -69,21 +69,24 @@ def _finite(value, depth=0):
     return value
 
 
+_STRICT_JSON_ENCODE = json.JSONEncoder(
+    sort_keys=True, ensure_ascii=True, allow_nan=False, separators=(",", ":"),
+).encode
+
+
 def _json_bytes(value) -> bytes:
     try:
-        text = json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        text = _STRICT_JSON_ENCODE(value)
     except ValueError:
-        text = json.dumps(_finite(value), sort_keys=True, ensure_ascii=True, allow_nan=False)
+        text = _STRICT_JSON_ENCODE(_finite(value))
     text = text.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
     return text.encode("ascii")
 
 
 def _no_duplicates(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate key")
-        out[key] = value
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate key")
     return out
 
 

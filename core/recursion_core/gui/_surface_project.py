@@ -1,0 +1,474 @@
+"""Fast S1 projections, plan lowering, and damage diffing for already-admitted documents.
+
+``workspace_widgets._compile_core`` admits untrusted documents once via ``surface_ir.loads_document``
+or ``surface_ir.admit_document``. Operating directly on that fresh private admitted snapshot avoids
+redundant ``admit_document`` re-validations, repeated ``json.loads(plan.wire)`` decodes, and
+per-command ``json.dumps`` serialization inside ``diff_render_plans`` while remaining bit-for-bit
+identical to ``surface_ir`` and ``surface_render_plan``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+
+from ..shown_address import shown_address
+from . import surface_ir as _ir
+from . import surface_render_plan as _srp
+
+__all__ = [
+    "admit_document_with_digest",
+    "compile_surface_plan_admitted",
+    "diff_render_plans_fast",
+    "render_desktop_admitted",
+    "render_plain_admitted",
+]
+
+# Printable ASCII excluding backslash (0x5C): every char in 0x20..0x7E except '\' is unconditionally
+# displayable and <= 0x7E, so surface_ir.escape_text(text, ascii_only=...) is the identity function.
+_CLEAN_ASCII_RE = re.compile(r"\A[\x20-\x5B\x5D-\x7E]*\Z")
+# Printable ASCII excluding '<' (0x3C), '>' (0x3E), and '\' (0x5C): surface_render_plan.text_span is identity.
+_SAFE_SPAN_RE = re.compile(r"\A[\x20-\x3B\x3D\x3F-\x5B\x5D-\x7E]*\Z")
+
+
+def _fast_text_span(value) -> str:
+    if type(value) is str and _SAFE_SPAN_RE.match(value) is not None:
+        return value
+    return _srp.text_span(value)
+
+
+def _canonical_bytes_fast(doc) -> bytes:
+    """Iterative equivalent of ``surface_ir.canonical_bytes`` enforcing identical budget & type limits."""
+    max_depth = _ir.MAX_DEPTH
+    max_nodes = _ir.MAX_NODES
+    max_bytes = _ir.MAX_BYTES
+    max_int = _ir.MAX_INT
+    nodes = 0
+    budget = 0
+    stack: list[tuple[object, int]] = [(doc, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if depth > max_depth:
+            raise _ir.AdmissionError("document: nesting deeper than the S1 limit")
+        t = type(value)
+        if t is dict:
+            nodes += 1
+            if nodes > max_nodes or len(value) > max_bytes:
+                raise _ir.AdmissionError("document: more nodes than the S1 limit")
+            nd = depth + 1
+            for key, item in value.items():
+                if type(key) is not str:
+                    raise _ir.AdmissionError("document: a key that is not exact text")
+                budget += len(key)
+                stack.append((item, nd))
+        elif t is list:
+            nodes += 1
+            if nodes > max_nodes or len(value) > max_bytes:
+                raise _ir.AdmissionError("document: more nodes than the S1 limit")
+            nd = depth + 1
+            for item in value:
+                stack.append((item, nd))
+        elif t is str:
+            budget += len(value)
+        elif t is int:
+            if abs(value) > max_int:
+                raise _ir.AdmissionError("document: integer outside the exact JSON range")
+        elif t is float:
+            if not math.isfinite(value):
+                raise _ir.AdmissionError("document: non-finite number")
+        elif value is not None and t is not bool:
+            raise _ir.AdmissionError("document: a value that is not an exact JSON type")
+        budget += 1
+        if budget > max_bytes:
+            raise _ir.AdmissionError("document: larger than the S1 byte limit")
+    try:
+        data = json.dumps(
+            doc, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        raise _ir.AdmissionError("document: a lone surrogate, not Unicode text") from None
+    if len(data) > max_bytes:
+        raise _ir.AdmissionError("document: larger than the S1 byte limit")
+    return data
+
+
+class _FastCard(_srp._Card):
+    """``surface_render_plan._Card`` using C-speed ASCII ``_fast_text_span`` with identical output."""
+
+    def run(self, text, x=None, width=None, color="text", size=None, height=None):
+        m = self.m
+        x = m.pad if x is None else x
+        width = self.inner if width is None else width
+        span = _fast_text_span(text)
+        span = span[:min(_srp.MAX_RUN_CHARS, max(0, width // m.char))]
+        height = m.line if height is None else height
+        if span:
+            self.items.append(("text_run", [x, self.y, len(span) * m.char, height], color,
+                               {"text": span, "size": m.body if size is None else size}))
+
+    def wrapped(self, text):
+        span = _fast_text_span(text)
+        per = min(_srp.MAX_RUN_CHARS, max(1, self.inner // self.m.char))
+        lines = [span[i:i + per] for i in range(0, len(span), per)] or [""]
+        if len(lines) > _srp.MAX_WRAP_LINES:
+            lines = lines[:_srp.MAX_WRAP_LINES]
+            lines[-1] = lines[-1][:max(0, per - 3)] + "..."
+        for line in lines:
+            self._raw_run(line)
+            self.y += self.m.line
+
+
+def _layout_fast(w, width, m, theme):
+    card = _FastCard(w, width, m, theme)
+    card.run(w["title"], size=m.head, height=m.title)
+    card.y += m.title
+    kind = w["type"]
+    if kind == "ComparisonTable":
+        _srp._layout_table(card, w)
+    elif kind == "DataChart":
+        _srp._layout_chart(card, w)
+    elif kind == "CitationCard":
+        card.wrapped("claim: " + w["claim"])
+        card.line("source status (widget claim): " + w["badge"])
+        card.wrapped("source: " + shown_address(w["url"], schemes=("https",), plain_path=True))
+        card.wrapped(f"published {w['published_at']} retrieved {w['retrieved_at']}")
+        if w["quote"] is not None:
+            card.wrapped("quote: " + w["quote"])
+    elif kind == "MediaPreviewCard":
+        card.line(f"{w['media_kind']} {w['artifact_id']} {w['width_px']}x{w['height_px']}")
+        box_w = min(card.inner, m.preview)
+        box_h = max(1, min(m.preview, box_w * w["height_px"] // w["width_px"]))
+        if box_w:
+            card.items.append(("fill_rect", [m.pad, card.y, box_w, box_h], "ui", {}))
+        card.y += box_h + m.inset
+        card.wrapped("alt: " + w["alt_text"])
+        if w["caption"] is not None:
+            card.wrapped("caption: " + w["caption"])
+        card.line("sha256 " + w["sha256"][:16])
+    else:
+        added, removed = w["added_lines"], w["removed_lines"]
+        total = added + removed
+        added_w = card.inner * added // total if total else 0
+        if card.inner:
+            card.items.append(("diff_row", [m.pad, card.y, card.inner, max(1, m.line - m.inset)], "text",
+                               {"added": added, "removed": removed, "added_w": added_w, "alt_color": "ui"}))
+        card.y += m.line
+        card.line(f"diff +{added} -{removed} ({w['reversibility']})")
+        for c in w["controls"]:
+            card.line(c["label"] + " = " + _srp._reading(c["value"]))
+        for b in w["actions"]:
+            card.line("action: " + b["label"])
+    height = card.y + m.pad
+    items = [("stroke_rect", [0, 0, width, height], "ui", {"line": m.stroke})] + card.items
+    return height, items
+
+
+def _fast_escape(text: str, *, ascii_only: bool = False) -> str:
+    if _CLEAN_ASCII_RE.match(text) is not None:
+        return text
+    return _ir.escape_text(text, ascii_only=ascii_only)
+
+
+def _fast_reading(value, *, ascii_only: bool = True) -> str:
+    if value is None:
+        return "Unknown"
+    t = type(value)
+    if t is bool:
+        return "yes" if value else "no"
+    if t is str:
+        return '"' + _fast_escape(value, ascii_only=ascii_only).replace('"', '\\"') + '"'
+    if t is int:
+        return str(value)
+    return json.dumps(value, allow_nan=False)
+
+
+def _admitted_doc_digest(snapshot: dict) -> str:
+    """Bit-identical ``surface_ir.document_digest`` without repeating ``_budget`` on an admitted snapshot."""
+    raw = json.dumps(
+        snapshot, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def admit_document_with_digest(doc) -> tuple[dict, str]:
+    """Admit ``doc`` via ``surface_ir`` rules and return ``(snapshot, doc_digest)`` with one ``canonical_bytes``."""
+    if type(doc) in (bytes, str):
+        snapshot = _ir.loads_document(doc)
+        return snapshot, _admitted_doc_digest(snapshot)
+    raw = _canonical_bytes_fast(doc)
+    snapshot = json.loads(raw)
+    _ir._fields(snapshot, "$", frozenset({"version", "scope", "theme", "widgets"}))
+    if snapshot["version"] != _ir.DOC_VERSION or snapshot["scope"] != _ir.SCOPE:
+        raise _ir.AdmissionError("$: wrong version or a scope other than #workspace")
+    _ir._theme(snapshot["theme"], "$.theme")
+    widgets = _ir._items(snapshot["widgets"], "$.widgets", 1, 16)
+    actions, controls = [], []
+    for i, w in enumerate(widgets):
+        path = f"$.widgets[{i}]"
+        kind = w.get("type") if type(w) is dict else None
+        if type(kind) is not str or kind not in _ir._EXTRA:
+            raise _ir.AdmissionError(f"{path}: not one of the five S1 archetypes")
+        _ir._fields(w, path, _ir._BASE | _ir._EXTRA[kind])
+        _ir._ident(w["id"], path + ".id")
+        _ir.guard_text(w["title"], path + ".title", max_len=128, chrome=True)
+        _ir._choice(w["live"], path + ".live", _ir._LIVE)
+        if kind == "ComparisonTable":
+            _ir._table(w, path, actions)
+        elif kind == "DataChart":
+            _ir._chart(w, path)
+        elif kind == "CitationCard":
+            _ir._citation(w, path, actions)
+        elif kind == "MediaPreviewCard":
+            _ir._media(w, path)
+        else:
+            _ir._form(w, path, actions, controls)
+    _ir._unique((w["id"] for w in widgets), "widget id")
+    _ir._unique(actions, "action_id")
+    _ir._unique((c["id"] for c in controls), "control id")
+    return snapshot, hashlib.sha256(raw).hexdigest()
+
+
+def _cmd_key(cmd: dict) -> tuple:
+    """Injective hashable key for a draw command (matches ``_canonical(cmd)`` equality)."""
+    kind = cmd["kind"]
+    base = (
+        kind,
+        cmd["layer"],
+        cmd["z"],
+        cmd["widget"],
+        tuple(cmd["rect"]),
+        tuple(cmd["scissor"]),
+        cmd["color"],
+    )
+    if kind == "fill_rect":
+        return base
+    if kind == "stroke_rect":
+        return (*base, cmd["line"])
+    if kind == "text_run":
+        return (*base, cmd["text"], cmd["size"])
+    if kind == "bar_series":
+        return (*base, tuple(tuple(b) for b in cmd["bars"]), cmd["style"])
+    return (*base, cmd["added"], cmd["removed"], cmd["added_w"], cmd["alt_color"])
+
+
+def render_plain_admitted(doc: dict, leaves=None, *, ascii_only: bool = True) -> str:
+    """Terminal projection of a snapshot already returned by ``surface_ir.admit_document``."""
+    values = _ir._leaf_values(doc, leaves)
+    out: list[str] = []
+    for w in doc["widgets"]:
+        out.append(f"[{w['type']} {w['id']}] {_fast_escape(w['title'], ascii_only=ascii_only)}")
+        kind = w["type"]
+        if kind == "ComparisonTable":
+            out.append(" | ".join(_fast_escape(c["label"], ascii_only=ascii_only) for c in w["columns"]))
+            for r in _ir._ordered_rows(w):
+                out.append(" | ".join(_fast_reading(v, ascii_only=ascii_only) for v in r["cells"]))
+                shown = shown_address(r["provenance"], schemes=("https",), plain_path=True)
+                out.append(f"row {r['id']} provenance: {shown}")
+        elif kind == "DataChart":
+            if w["axis_break_shown"]:
+                out.append("(axis does not start at zero)")
+            top = max((abs(p["value"]) for p in w["points"] if p["value"] is not None), default=0)
+            unit = _fast_escape(w["unit"], ascii_only=ascii_only)
+            for p in w["points"]:
+                bar = "#" * _ir._bar(p["value"], top) if w["style"] == "bar" else ""
+                out.append(f"{_fast_escape(p['label'], ascii_only=ascii_only)}: "
+                           f"{_fast_reading(p['value'])} {unit} {bar}".rstrip())
+        elif kind == "CitationCard":
+            out.append(f"claim: {_fast_reading(w['claim'], ascii_only=ascii_only)}")
+            out.append(f"source status (widget claim): {w['badge']}")
+            source = shown_address(w["url"], schemes=("https",), plain_path=True)
+            out.append(f"source: {source} published {w['published_at']} retrieved {w['retrieved_at']}")
+            out.append(f"quote: {_fast_reading(w['quote'], ascii_only=ascii_only)}")
+        elif kind == "MediaPreviewCard":
+            out.append(f"{w['media_kind']} {w['artifact_id']} {w['width_px']}x{w['height_px']} "
+                       f"sha256={w['sha256']}")
+            out.append(f"alt: {_fast_reading(w['alt_text'], ascii_only=ascii_only)}")
+            out.append(f"caption: {_fast_reading(w['caption'], ascii_only=ascii_only)}")
+        else:
+            out.append(f"diff +{w['added_lines']} -{w['removed_lines']} ({w['reversibility']})")
+            for c in w["controls"]:
+                out.append(f"{_fast_escape(c['label'], ascii_only=ascii_only)} = "
+                           f"{_fast_reading(values[c['id']], ascii_only=ascii_only)}")
+            for b in w["actions"]:
+                out.append(f"[action {b['action_id']}] {_fast_escape(b['label'], ascii_only=ascii_only)}")
+    return "\n".join(out) + "\n"
+
+
+def render_desktop_admitted(doc: dict, leaves=None) -> list:
+    """Desktop projection of a snapshot already returned by ``surface_ir.admit_document``."""
+    values = _ir._leaf_values(doc, leaves)
+    nodes: list[dict] = []
+    for w in doc["widgets"]:
+        kids = [_ir._node("h2", _fast_escape(w["title"]))]
+        kind = w["type"]
+        if kind == "ComparisonTable":
+            head = [_ir._node("th", _fast_escape(c["label"]), attrs=_ir._bound(c)) for c in w["columns"]]
+            rows = [_ir._node("tr", children=[_ir._node("td", _fast_reading(v, ascii_only=False)) for v in r["cells"]],
+                              attrs={"data-key": r["id"], "data-provenance": r["provenance"]})
+                    for r in _ir._ordered_rows(w)]
+            kids.append(_ir._node("table", children=[_ir._node("tr", children=head), *rows]))
+        elif kind == "DataChart":
+            if w["axis_break_shown"]:
+                kids.append(_ir._node("p", "(axis does not start at zero)"))
+            top = max((abs(p["value"]) for p in w["points"] if p["value"] is not None), default=0)
+            for p in w["points"]:
+                attrs = {"data-bar": _ir._bar(p["value"], top)} if w["style"] == "bar" else {}
+                kids.append(_ir._node("li", f"{_fast_escape(p['label'])}: {_fast_reading(p['value'])} "
+                                            f"{_fast_escape(w['unit'])}", attrs=attrs))
+        elif kind == "CitationCard":
+            kids.append(_ir._node("p", _fast_reading(w["claim"], ascii_only=False)))
+            kids.append(_ir._node("p", f"source status (widget claim): {w['badge']}"))
+            kids.append(_ir._node("p", f"published {w['published_at']} retrieved {w['retrieved_at']}"))
+            kids.append(_ir._node("blockquote", _fast_reading(w["quote"], ascii_only=False), aria={"label": "quote"}))
+            kids.append(_ir._node("button", w["url"], attrs={**_ir._bound(w), "type": "button"},
+                                  aria={"label": "open source"}))
+        elif kind == "MediaPreviewCard":
+            kids.append(_ir._node("figure", attrs={"data-artifact": w["artifact_id"], "data-sha256": w["sha256"]},
+                                  aria={"label": _fast_escape(w["alt_text"])},
+                                  children=[_ir._node("figcaption", _fast_reading(w["caption"], ascii_only=False))]))
+        else:
+            kids.append(_ir._node("p", f"diff +{w['added_lines']} -{w['removed_lines']} ({w['reversibility']})"))
+            for c in w["controls"]:
+                attrs = {**_ir._bound(c), "data-key": c["id"], "data-kind": c["type"]}
+                options = []
+                if c["type"] == "stepper":
+                    attrs.update({"data-min": c["min"], "data-max": c["max"], "data-step": c["step"]})
+                elif c["type"] == "select":
+                    options = [_ir._node("option", _fast_reading(o, ascii_only=False), attrs={"data-index": j})
+                               for j, o in enumerate(c["options"])]
+                kids.append(_ir._node("output", _fast_reading(values[c["id"]], ascii_only=False), attrs=attrs,
+                                      aria={"label": _fast_escape(c["label"])}, children=options))
+            for b in w["actions"]:
+                kids.append(_ir._node("button", _fast_escape(b["label"]), attrs={**_ir._bound(b), "type": "button"},
+                                      aria={"label": _fast_escape(b["label"])}))
+        nodes.append(_ir._node("section", attrs={"data-widget": w["id"], "data-type": w["type"]},
+                               aria={"live": w["live"]}, children=kids))
+    return nodes
+
+
+def compile_surface_plan_admitted(
+    snapshot: dict, viewport: _srp.Viewport, *, target: str = "canvas2d", scroll_y: int = 0,
+    doc_digest: str | None = None,
+) -> tuple[_srp.RenderPlan, dict, tuple[tuple[tuple, tuple[int, int, int, int]], ...]]:
+    """Lower an already-admitted snapshot into ``(RenderPlan, body_dict, keyed_cmds)``."""
+    if type(viewport) is not _srp.Viewport:
+        raise _srp.RenderPlanRefused("INVALID_VIEWPORT")
+    if type(target) is not str or target not in _srp.TARGETS:
+        raise _srp.RenderPlanRefused("UNKNOWN_TARGET")
+    if not _srp._exact_int(scroll_y, 0, _srp.MAX_SCROLL):
+        raise _srp.RenderPlanRefused("INVALID_ARGUMENT")
+    widgets = snapshot["widgets"]
+    theme = snapshot["theme"]
+    m = _srp._Metrics(viewport.dpr_milli)
+    vw, vh = viewport.width, viewport.height
+    full = [0, 0, vw, vh]
+    card_w = max(0, vw - 2 * m.pad)
+    laid = [(w, *_layout_fast(w, card_w, m, theme)) for w in widgets]
+
+    flow_region = _srp._clamp([0, 0, vw, vh], full)
+    content_h = sum(h + m.gap for _, h, _ in laid) + m.gap
+    max_scroll = max(0, content_h - flow_region[3])
+    scroll = min(scroll_y, max_scroll)
+
+    out = _srp._Emitter(theme)
+    out.add("fill_rect", "chrome", "", list(full), list(full), "background", {})
+    y = m.gap - scroll
+    for w, h, items in laid:
+        rect = [m.pad, y, card_w, h]
+        if y < vh and y + h > 0:
+            out.place("transcript", w["id"], items, m.pad, y, _srp._card_scissor(rect, flow_region))
+        y += h + m.gap
+    if max_scroll and flow_region[3]:
+        region_h = flow_region[3]
+        thumb = max(min(m.line, region_h), region_h * region_h // content_h)
+        ty = (region_h - thumb) * scroll // max_scroll
+        rect = _srp._clamp([vw - m.bar, ty, m.bar, thumb], flow_region)
+        if rect[2] and rect[3]:
+            out.add("fill_rect", "overlays", "", rect, list(flow_region), "ui", {})
+
+    commands = sorted(out.commands, key=_srp._paint_key)
+    ops = sum(_srp._op_cost(c) for c in commands)
+    resolved_doc_digest = _admitted_doc_digest(snapshot) if doc_digest is None else doc_digest
+    counts = {"commands": len(commands), "text_runs": out.text_runs}
+    fits = ops <= _srp.OPS_BUDGET_120HZ
+    vp_dict = {"width": vw, "height": vh, "dpr_milli": viewport.dpr_milli}
+    layers_list = list(_srp.LAYERS)
+    # Keys strictly before "plan_digest" vs strictly after "plan_digest" in canonical sorted JSON:
+    # avoids serializing the entire commands list twice while remaining bit-identical to _canonical(body).
+    prefix_bytes = _srp._canonical({
+        "commands": commands, "counts": counts, "doc_digest": resolved_doc_digest,
+        "estimated_ops": ops, "fits_120hz_budget": fits, "layers": layers_list, "pinned": [],
+    })[:-1]
+    tail_bytes = _srp._canonical({
+        "schema": _srp.SCHEMA, "scroll_y": scroll, "stop_epoch": 0, "target": target, "viewport": vp_dict,
+    })[1:]
+    digest = hashlib.sha256(prefix_bytes + b"," + tail_bytes).hexdigest()
+    wire = prefix_bytes + b',"plan_digest":"' + digest.encode("ascii") + b'",' + tail_bytes
+    if len(wire) > _srp.MAX_PLAN_BYTES:
+        raise _srp.RenderPlanRefused("PLAN_TOO_LARGE")
+    body = {
+        "schema": _srp.SCHEMA, "target": target, "viewport": vp_dict,
+        "stop_epoch": 0, "scroll_y": scroll, "doc_digest": resolved_doc_digest,
+        "pinned": [], "layers": layers_list, "commands": commands,
+        "counts": counts, "estimated_ops": ops, "fits_120hz_budget": fits, "plan_digest": digest,
+    }
+    plan = _srp.RenderPlan(
+        wire, digest, target, viewport, 0, scroll, len(commands), out.text_runs, ops, fits,
+    )
+    keyed = tuple((_cmd_key(c), tuple(c["rect"])) for c in commands)
+    return plan, body, keyed
+
+
+def diff_render_plans_fast(
+    prev: _srp.RenderPlan | None,
+    prev_keyed: tuple[tuple[tuple, tuple[int, int, int, int]], ...] | None,
+    curr: _srp.RenderPlan,
+    curr_keyed: tuple[tuple[tuple, tuple[int, int, int, int]], ...],
+    *,
+    max_regions: int = _srp.MAX_SCISSOR_REGIONS,
+) -> _srp.DamagePatch:
+    """Bit-identical ``diff_render_plans`` using pre-keyed commands (zero JSON re-parsing)."""
+    if prev is not None and prev_keyed is None:
+        return _srp.diff_render_plans(prev, curr, max_regions=max_regions)
+    width, height = curr.viewport.width, curr.viewport.height
+    prev_digest = None if prev is None else prev.plan_digest
+
+    def patch(full, reason, regions):
+        return _srp.DamagePatch(
+            full, reason, tuple(tuple(r) for r in regions), width, height, prev_digest, curr.plan_digest,
+        )
+
+    reason = _srp._full_reason(prev, curr)
+    if reason is not None:
+        return patch(True, reason, [(0, 0, width, height)])
+    assert prev_keyed is not None
+    budget: dict[tuple, int] = {}
+    for key, _ in curr_keyed:
+        budget[key] = budget.get(key, 0) + 1
+    common_old: list[tuple] = []
+    dirty: list[tuple[int, int, int, int]] = []
+    for key, rect in prev_keyed:
+        if budget.get(key, 0):
+            budget[key] -= 1
+            common_old.append(key)
+        else:
+            dirty.append(rect)
+    budget = {}
+    for key, _ in prev_keyed:
+        budget[key] = budget.get(key, 0) + 1
+    common_new: list[tuple] = []
+    for key, rect in curr_keyed:
+        if budget.get(key, 0):
+            budget[key] -= 1
+            common_new.append(key)
+        else:
+            dirty.append(rect)
+    if common_old != common_new:
+        return patch(True, "order", [(0, 0, width, height)])
+    if not dirty:
+        return patch(False, "none", [])
+    bounds = [0, 0, width, height]
+    clamped = [_srp._clamp(r, bounds) for r in dirty]
+    return patch(False, "damage", _srp._coalesce(clamped, max_regions, height))

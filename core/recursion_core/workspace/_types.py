@@ -39,8 +39,13 @@ class RamBudgetExceeded(RuntimeError):
     """Raised when an active recording session exceeds ``max_ram_bytes``."""
 
 
+_CANONICAL_ENCODE = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False,
+).encode
+
+
 def canonical_json(obj) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return _CANONICAL_ENCODE(obj)
 
 
 def _is_secret_env_key(key: str) -> bool:

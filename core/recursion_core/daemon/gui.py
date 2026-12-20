@@ -25,6 +25,7 @@ the page (``gui.surface``), so a Stop cut short this way names no run at all.
 """
 from collections.abc import Mapping
 import io
+import re
 import socket
 from socketserver import TCPServer, ThreadingMixIn
 from threading import Lock, Thread
@@ -73,7 +74,7 @@ DRAIN_CAP_BYTES = 1 << 20  # unread request bytes read and dropped after the ans
 DRAIN_DEADLINE_S = 1.0     # and for at most this long, from the end of the answer
 MAX_DRAIN_THREADS = 8      # connections drained at once; past this a connection is not drained
 KEEPALIVE_IDLE_S = 2.0     # max idle wait between requests on a persistent HTTP/1.1 connection
-MAX_KEEPALIVE_REQUESTS = 256  # max requests served on one persistent HTTP/1.1 connection
+MAX_KEEPALIVE_REQUESTS = 512  # max requests served on one persistent HTTP/1.1 connection
 LISTEN_BACKLOG = 64        # TCP listen queue size (avoids burst SYN resets on busy runners)
 
 
@@ -82,6 +83,7 @@ class _DeadlineReader(io.RawIOBase):
 
     def __init__(self, sock, deadline):
         self._sock, self.deadline = sock, deadline
+        self._last_timeout = None
 
     def readable(self):
         return True
@@ -90,7 +92,11 @@ class _DeadlineReader(io.RawIOBase):
         left = self.deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("request deadline")
-        self._sock.settimeout(min(left, RECV_TIMEOUT_S))
+        want = min(left, RECV_TIMEOUT_S)
+        last = self._last_timeout
+        if last is None or want < last or want > last + 0.15:
+            self._sock.settimeout(want)
+            self._last_timeout = want
         return self._sock.recv_into(buffer)
 
 
@@ -175,6 +181,10 @@ class _AnswerWriter(io.BufferedIOBase):
         return n
 
     def flush(self):
+        if self._buf and (not self._buffering or len(self._buf) >= 65536):
+            self.flush_final()
+
+    def flush_final(self):
         if self._buf:
             payload = bytes(self._buf)
             self._buf.clear()
@@ -186,7 +196,7 @@ class _WsgiHandler(ServerHandler):
     """WSGI handler that coalesces headers+body and negotiates RFC 9112 HTTP/1.1 keep-alive."""
 
     def __init__(self, stdin, stdout, stderr, environ, *, want_keepalive=False, body_input=None, can_keepalive=None):
-        super().__init__(stdin, stdout, stderr, environ, multithread=False)
+        super().__init__(stdin, stdout, stderr, environ, multithread=True)
         self.http_version = "1.1" if want_keepalive else "1.0"
         self._want_keepalive = want_keepalive
         self._body_input = body_input
@@ -216,6 +226,15 @@ class _WsgiHandler(ServerHandler):
             self.keep_alive = False
 
 
+_TCHAR_BYTES = frozenset(
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+_BAD_HDR_VAL_RE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
+_BAD_REQ_LINE_RE = re.compile(rb"[\x00-\x1f\x7f]")
+_MAX_HEADERS = 100
+_MAX_HEADER_BYTES = 65536
+
+
 def _connection_tokens(headers):
     tokens = set()
     for raw in headers.get_all("Connection", ()):
@@ -235,11 +254,86 @@ def _declared_body_length(headers):
     return None
 
 
+def _parse_raw_cl(raw):
+    if raw is None:
+        return 0
+    if type(raw) is str and raw.isascii() and raw.isdigit() and len(raw) <= 12:
+        return int(raw)
+    return None
+
+
+def _parse_http11_headers(rfile):
+    """Strict RFC 9112 HTTP/1.1 header reader returning ('ok', headers, conn_close, body_len) or ('error', code, msg)."""
+    headers = {}
+    conn_close = False
+    count = 0
+    total_bytes = 0
+    while True:
+        line = rfile.readline(65537)
+        if not line:
+            return ("eof", 0, "", None)
+        if line in (b"\r\n", b"\n"):
+            if "host" not in headers:
+                conn_close = True
+            cl_raw = headers.get("content-length")
+            body_len = _parse_raw_cl(cl_raw)
+            if body_len is None:
+                return ("error", 400, "Invalid Content-Length", None)
+            return ("ok", headers, conn_close, body_len)
+        if len(line) > 65536:
+            return ("error", 431, "Header line too long", None)
+        total_bytes += len(line)
+        if total_bytes > _MAX_HEADER_BYTES:
+            return ("error", 431, "Request Header Fields Too Large", None)
+        count += 1
+        if count > _MAX_HEADERS:
+            return ("error", 431, "Too many headers", None)
+        if line.endswith(b"\r\n"):
+            raw = line[:-2]
+        elif line.endswith(b"\n"):
+            raw = line[:-1]
+        else:
+            return ("error", 400, "Malformed header line", None)
+        colon = raw.find(b":")
+        if colon <= 0:
+            return ("error", 400, "Malformed header", None)
+        name_b = raw[:colon]
+        if not _TCHAR_BYTES.issuperset(name_b):
+            return ("error", 400, "Invalid header name", None)
+        val_b = raw[colon + 1:]
+        if _BAD_HDR_VAL_RE.search(val_b) is not None or b"\r" in val_b:
+            return ("error", 400, "Invalid header value", None)
+        lname = name_b.decode("ascii").lower()
+        val = val_b.decode("iso-8859-1").strip(" \t")
+        if lname == "transfer-encoding":
+            return ("error", 400, "ambiguous request length", None)
+        if lname == "content-length":
+            if "content-length" in headers:
+                return ("error", 400, "ambiguous request length", None)
+            headers["content-length"] = val
+        elif lname == "host":
+            if "host" in headers:
+                conn_close = True
+                headers["host"] = f"{headers['host']},{val}"
+            else:
+                headers["host"] = val
+        else:
+            if lname == "connection":
+                for item in val.split(","):
+                    if item.strip().lower() == "close":
+                        conn_close = True
+            prev = headers.get(lname)
+            headers[lname] = val if prev is None else f"{prev},{val}"
+
+
 class _Handler(WSGIRequestHandler):
-    disable_nagle_algorithm = True
 
     def setup(self):
         super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.connection.settimeout(RECV_TIMEOUT_S)
         self.rfile.close()
         self._reader = _DeadlineReader(self.connection, time.monotonic() + HEADER_DEADLINE_S)
@@ -248,7 +342,141 @@ class _Handler(WSGIRequestHandler):
     def _want_keepalive(self):
         if self.request_version != "HTTP/1.1" or self.command not in ("GET", "POST"):
             return False
+        if len(self.headers.get_all("Host", ())) != 1:
+            return False
         return "close" not in _connection_tokens(self.headers)
+
+    def _handle_fast_http11(self, command, path, served):
+        """Strict fast-path HTTP/1.1 GET/POST parser + single-write WSGI dispatch."""
+        self.command = command
+        self.path = path
+        self.request_version = "HTTP/1.1"
+        self.requestline = f"{command} {path} HTTP/1.1"
+        kind, payload, conn_close, body_len = _parse_http11_headers(self.rfile)
+        if kind == "eof":
+            return False
+        if kind == "error":
+            self.send_error(payload, conn_close)
+            return False
+        headers = payload
+        self._reader.deadline = time.monotonic() + BODY_DEADLINE_S
+        if not self.server.headers_read(self.connection, command, path):
+            self.send_error(503, "GUI busy: every request thread is answering; only Stop is taken now")
+            return False
+        want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and not conn_close
+        cl_raw = headers.get("content-length")
+        body_input = _BoundedInput(self.rfile, body_len) if body_len is not None else None
+        wsgi_in = body_input if body_input is not None else self.rfile
+        if "?" in path:
+            raw_path, query = path.split("?", 1)
+        else:
+            raw_path, query = path, ""
+        env = {
+            "REQUEST_METHOD": command,
+            "SCRIPT_NAME": "",
+            "PATH_INFO": unquote(raw_path, "iso-8859-1"),
+            "QUERY_STRING": query,
+            "SERVER_NAME": self.server.server_name,
+            "SERVER_PORT": str(self.server.server_port),
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "SERVER_SOFTWARE": self.server_version,
+            "GATEWAY_INTERFACE": "CGI/1.1",
+            "REMOTE_ADDR": self.address_string(),
+            "REMOTE_HOST": "",
+            "CONTENT_TYPE": headers.get("content-type", "text/plain"),
+            "CONTENT_LENGTH": cl_raw if cl_raw else "",
+            "wsgi.version": (1, 0),
+            "wsgi.url_scheme": "http",
+            "wsgi.input": wsgi_in,
+            "wsgi.errors": self.get_stderr(),
+            "wsgi.multithread": True,
+            "wsgi.multiprocess": False,
+            "wsgi.run_once": False,
+        }
+        for lname, val in headers.items():
+            norm = lname.replace("-", "_").upper()
+            if norm in ("CONTENT_TYPE", "CONTENT_LENGTH"):
+                continue
+            key = "HTTP_" + norm
+            prev_val = env.get(key)
+            env[key] = val if prev_val is None else (prev_val + "," + val)
+
+        status_box = [None]
+        resp_headers_box = [None]
+        extra_chunks = []
+
+        def start_response(status, response_headers, exc_info=None):
+            if exc_info is not None:
+                try:
+                    if self._answer.sent:
+                        raise exc_info[1].with_traceback(exc_info[2])
+                finally:
+                    exc_info = None
+            elif status_box[0] is not None:
+                raise AssertionError("Headers already set!")
+            if "\r" in status or "\n" in status:
+                raise ValueError("invalid WSGI status line")
+            hdrs = list(response_headers)
+            for k, v in hdrs:
+                if "\r" in k or "\n" in k or "\r" in v or "\n" in v:
+                    raise ValueError("invalid WSGI header")
+            status_box[0] = status
+            resp_headers_box[0] = hdrs
+            return extra_chunks.append
+
+        result = None
+        try:
+            result = self.server.get_app()(env, start_response)
+            chunks = extra_chunks + [bytes(c) for c in result if c]
+        except Exception:
+            if not self._answer.sent:
+                err_body = b"A server error occurred.  Please contact the administrator."
+                raw_err = (
+                    b"HTTP/1.1 500 Internal Server Error\r\n"
+                    b"Content-Type: text/plain\r\n"
+                    b"Content-Length: " + str(len(err_body)).encode("ascii") + b"\r\n"
+                    b"Connection: close\r\n\r\n" + err_body
+                )
+                self._answer.write(raw_err)
+                self._answer.flush_final()
+            return False
+        finally:
+            close_fn = getattr(result, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        status = status_box[0] or "500 Internal Server Error"
+        resp_headers = resp_headers_box[0] or []
+        try:
+            code = int(status.split(" ", 1)[0])
+        except (AttributeError, ValueError, IndexError):
+            code = 500
+        has_cl = any(k.lower() == "content-length" for k, _ in resp_headers)
+        if not has_cl and len(chunks) <= 1:
+            total_len = sum(len(c) for c in chunks)
+            resp_headers.append(("Content-Length", str(total_len)))
+            has_cl = True
+        body_done = body_input is not None and body_input.remaining == 0
+        keep_alive = (
+            want_ka
+            and 200 <= code < 400 and code not in (204, 304)
+            and has_cl
+            and body_done
+            and self.server.can_keepalive(self.connection)
+        )
+        out = bytearray()
+        out += b"HTTP/1.1 " + status.encode("iso-8859-1") + b"\r\n"
+        for k, v in resp_headers:
+            if k.lower() == "connection":
+                continue
+            out += k.encode("iso-8859-1") + b": " + v.encode("iso-8859-1") + b"\r\n"
+        out += b"Connection: keep-alive\r\n\r\n" if keep_alive else b"Connection: close\r\n\r\n"
+        for chunk in chunks:
+            out += chunk
+        self._answer._buffering = False
+        self._answer.write(out)
+        self._answer.flush_final()
+        return keep_alive
 
     def handle(self):
         self.wfile = self._answer = _AnswerWriter(self.connection)
@@ -269,6 +497,43 @@ class _Handler(WSGIRequestHandler):
                     return
                 if served > 0:
                     self._reader.deadline = time.monotonic() + HEADER_DEADLINE_S
+                if self.raw_requestline.endswith(b"\r\n"):
+                    raw_line = self.raw_requestline[:-2]
+                elif self.raw_requestline.endswith(b"\n"):
+                    raw_line = self.raw_requestline[:-1]
+                else:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(400, "Malformed request line")
+                    return
+                if _BAD_REQ_LINE_RE.search(raw_line) is not None:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(400, "Invalid control character in request line")
+                    return
+                line_s = raw_line.decode("iso-8859-1")
+                if (
+                    line_s.endswith(" HTTP/1.1")
+                    and (line_s.startswith("POST ") or line_s.startswith("GET "))
+                    and line_s.count(" ") == 2
+                ):
+                    cmd, req_path, _ver = line_s.split(" ")
+                    if not req_path or (not req_path.startswith("/") and req_path != "*"):
+                        self.requestline = line_s
+                        self.request_version = "HTTP/1.1"
+                        self.command = cmd
+                        self.send_error(400, "Invalid request target")
+                        return
+                    keep_alive = self._handle_fast_http11(cmd, req_path, served)
+                    served += 1
+                    if not keep_alive:
+                        return
+                    if not self.server.park_keepalive(self.connection):
+                        return
+                    self._reader.deadline = time.monotonic() + KEEPALIVE_IDLE_S
+                    continue
                 if not self.parse_request():
                     return
                 want_ka = (served + 1 < MAX_KEEPALIVE_REQUESTS) and self._want_keepalive()
@@ -285,7 +550,7 @@ class _Handler(WSGIRequestHandler):
                 self._answer._buffering = True
                 try:
                     handler.run(self.server.get_app())
-                    self.wfile.flush()
+                    self.wfile.flush_final()
                 finally:
                     self._answer._buffering = False
                 served += 1
@@ -304,9 +569,20 @@ class _Handler(WSGIRequestHandler):
             # dict stands in), so there is no Host or token to check. Refused before any header is read.
             self.send_error(400, "a request needs an HTTP version")
             return False
+        if parsed:
+            total_hdr_bytes = 0
+            for hname, hval in self.headers.items():
+                total_hdr_bytes += len(hname) + len(hval) + 4
+                if total_hdr_bytes > _MAX_HEADER_BYTES:
+                    self.send_error(431, "Request Header Fields Too Large")
+                    return False
+                if _BAD_HDR_VAL_RE.search(hval.encode("iso-8859-1", "replace")) is not None or "\r" in hval:
+                    self.send_error(400, "Invalid header value")
+                    return False
         if parsed and (len(self.headers.get_all("Content-Length", ())) > 1
-                       or self.headers.get("Transfer-Encoding") is not None):
-            # One Content-Length and no transfer coding: this server reads a body by its length only.
+                       or self.headers.get("Transfer-Encoding") is not None
+                       or _declared_body_length(self.headers) is None):
+            # One valid Content-Length and no transfer coding; missing/duplicate Host is refused 403 + close.
             self.send_error(400, "ambiguous request length")
             return False
         self._reader.deadline = time.monotonic() + BODY_DEADLINE_S

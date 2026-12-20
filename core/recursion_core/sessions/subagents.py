@@ -103,12 +103,33 @@ class CrossFamilyOrchestrator:
     def set_route_policy(self, route_policy: RoutePolicy | None) -> None:
         self._route_policy = route_policy
 
-    def refresh(self, hint: str | None = None) -> None:
+    def refresh(
+        self,
+        hint: str | None = None,
+        *,
+        include_descendants: bool = True,
+        thread_id: str | None = None,
+    ) -> None:
         hook = self._refresh_hook
         if hook is None:
             return
         try:
+            bridge = getattr(hook, "__self__", None)
+            if bridge is not None and getattr(bridge, "refresh_from_registry", None) == hook:
+                bridge.refresh_from_registry(
+                    hint, include_descendants=include_descendants, thread_id=thread_id,
+                )
+                return
             hook(hint)
+            if type(thread_id) is str and thread_id and thread_id != hint:
+                hook(thread_id)
+            if hint is not None or thread_id is not None:
+                seen = {x for x in (hint, thread_id) if type(x) is str and x}
+                _root_sid, lineage = self.store.ancestor_lineage(hint, thread_id=thread_id)
+                for anc_id in lineage:
+                    if anc_id not in seen:
+                        seen.add(anc_id)
+                        hook(anc_id)
         except Exception:  # noqa: BLE001 - read-only refresh never breaks orchestration
             pass
 
@@ -413,21 +434,29 @@ class CrossFamilyOrchestrator:
             prompt = data.get("prompt")
             depth = data.get("depth")
 
-            # Sync live daemon runs first, then derive store-verified lineage before policy check.
-            if type(parent_run_id) is str:
-                self.refresh(parent_run_id)
-            if type(thread_id) is str and thread_id != parent_run_id:
-                self.refresh(thread_id)
+            # Sync live parent, thread, and full canonical ancestor chain (O(depth));
+            # refresh all active descendants only if the swarm cap is hit.
+            p_hint = parent_run_id if type(parent_run_id) is str and parent_run_id else None
+            t_hint = thread_id if type(thread_id) is str and thread_id else None
+            if p_hint is not None or t_hint is not None:
+                self.refresh(p_hint or t_hint, include_descendants=False, thread_id=t_hint)
             validated_family = family_for_engine(target_engine, target_family)
-            policy_descriptor = self.store.preview_subagent_spawn(
-                parent_run_id=parent_run_id,
-                parent_thread_id=thread_id,
-                target_engine=target_engine,
-                role=role,
-                prompt=prompt,
-                target_family=validated_family,
-                depth=depth,
-            )
+            try:
+                policy_descriptor = self.store.preview_subagent_spawn(
+                    parent_run_id=parent_run_id, parent_thread_id=thread_id,
+                    target_engine=target_engine, role=role, prompt=prompt,
+                    target_family=validated_family, depth=depth,
+                )
+            except SessionError as first_err:
+                if first_err.code != "delegation_limit" or first_err.detail != "max_thread_subagents_exceeded":
+                    raise
+                if p_hint is not None or t_hint is not None:
+                    self.refresh(p_hint or t_hint, include_descendants=True, thread_id=t_hint)
+                policy_descriptor = self.store.preview_subagent_spawn(
+                    parent_run_id=parent_run_id, parent_thread_id=thread_id,
+                    target_engine=target_engine, role=role, prompt=prompt,
+                    target_family=validated_family, depth=depth,
+                )
             self._check_route_policy(policy_descriptor)
             rec = self.store.register_subagent(
                 parent_run_id=parent_run_id,

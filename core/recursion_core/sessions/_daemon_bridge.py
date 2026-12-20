@@ -442,30 +442,52 @@ class DaemonSessionsBridge:
         for rec in records:
             self.sync_run_record(rec)
 
-    def refresh_from_registry(self, hint: str | None = None) -> None:
+    def refresh_from_registry(
+        self,
+        hint: str | None = None,
+        *,
+        include_descendants: bool = True,
+        thread_id: str | None = None,
+    ) -> None:
         if self._registry is None:
             return
         try:
-            if type(hint) is str and hint:
-                rec = self._read_observed_run(hint, full=False)
+            has_hint = type(hint) is str and bool(hint)
+            has_tid = type(thread_id) is str and bool(thread_id)
+            if has_hint or has_tid:
+                primary = hint if has_hint else thread_id
+                assert primary is not None
+                rec = self._read_observed_run(primary, full=False)
                 if isinstance(rec, Mapping):
                     self.sync_run_record(rec)
+                root_sid, lineage_ids = self.orchestrator.store.ancestor_lineage(
+                    hint if has_hint else None,
+                    thread_id=thread_id if has_tid else None,
+                )
+                extra_ids: list[str] = list(lineage_ids)
+                if has_tid and thread_id != primary:
+                    extra_ids.append(thread_id)
                 with self._lock:
-                    extra_ids = list(self._session_runs.get(hint, ()))
-                    owner = self._managed_runs.get(hint)
-                    if owner is not None and owner[0] in ("session", "session_turn"):
-                        extra_ids.extend(self._session_runs.get(owner[1], ()))
-                sub = self.orchestrator.store.get_subagent(hint)
-                if sub is not None and sub.child_run_id:
-                    extra_ids.append(sub.child_run_id)
-                ses = self.orchestrator.store.get_session(hint) or self.orchestrator.store.get_session_by_thread(hint)
+                    for key in (primary, thread_id if has_tid else None, root_sid):
+                        if key is None:
+                            continue
+                        extra_ids.extend(self._session_runs.get(key, ()))
+                        owner = self._managed_runs.get(key)
+                        if owner is not None and owner[0] in ("session", "session_turn"):
+                            extra_ids.extend(self._session_runs.get(owner[1], ()))
+                ses = (
+                    (self.orchestrator.store.get_session(root_sid) if root_sid else None)
+                    or self.orchestrator.store.get_session(primary)
+                    or self.orchestrator.store.get_session_by_thread(primary)
+                )
                 if ses is not None:
                     with self._lock:
                         extra_ids.extend(self._session_runs.get(ses.session_id, ()))
-                    for desc in self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
-                        if desc.child_run_id:
-                            extra_ids.append(desc.child_run_id)
-                seen = {hint}
+                    if include_descendants:
+                        for desc in self.orchestrator.store.descendant_subagents(ses.thread_id, active_only=True):
+                            if desc.child_run_id:
+                                extra_ids.append(desc.child_run_id)
+                seen = {primary}
                 for rid in extra_ids:
                     if rid not in seen:
                         seen.add(rid)

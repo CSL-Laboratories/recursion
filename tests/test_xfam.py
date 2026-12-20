@@ -1,17 +1,15 @@
-"""GV-7 executable probe: cross-family subagents, threads, MCP stdio, and handoff_ms bound."""
+"""Stage-2 executable probe: live cross-family subagents, threads, MCP stdio, and handoff_ms bound."""
 
 from __future__ import annotations
 
-import io
+import hashlib
 import json
 import math
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -20,576 +18,355 @@ _CORE_ROOT = str(Path(__file__).resolve().parents[1] / "core")
 if _CORE_ROOT not in sys.path:
     sys.path.insert(0, _CORE_ROOT)
 
-from recursion_core.control import hooks as control_hooks
-from recursion_core.control.api import ControlAPI
-from recursion_core.control.mcp import __main__ as mcp_entry
 from recursion_core.control.mcp import extension_tools
 from recursion_core.control.mcp import hooks as mcp_hooks
 from recursion_core.control.mcp.client import McpClient
-from recursion_core.control.tests.fakes import FakeKillTree
-from recursion_core.control_transport import UnixControlServer
-from recursion_core.daemon.control_adapter import DaemonControl, DurableRunRegistry
+from recursion_core.daemon.crossos_runtime import (
+    compose_local_runtime,
+    spawn_isolated_process,
+)
 from recursion_core.events import db as events_db
-from recursion_core.events.db import EventStore, StoreError
-from recursion_core.events.tests.sqlite_wal_stub import setUpModule  # noqa: F401
-from recursion_core.routes._mcp_inject import ENV_CONTROL_SOCKET, ENV_MCP_CONFIG, MCP_MODULE, prepare_engine_mcp
-from recursion_core.routes.claude_code import ClaudeCodeAdapter
-from recursion_core.routes.codex import CodexAdapter
+from recursion_core.events.db import EventStore
+from recursion_core.routes._mcp_inject import (
+    ENV_CONTROL_SOCKET,
+    MCP_MODULE,
+    apply_claude_mcp_argv,
+    apply_codex_mcp_argv,
+    prepare_engine_mcp,
+)
 from recursion_core.routes.engines.recursion_loop import DirectLoopSession
-from recursion_core.routes.tests.fakes import FakeClock, FakeLauncher, claude_ok, codex_script, request as route_req
 from recursion_core.sessions import CrossFamilyOrchestrator
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 
-CAN_SERVE_UNIX = hasattr(socket, "AF_UNIX") and hasattr(socket, "SO_PEERCRED") and hasattr(os, "geteuid")
-HANG_GUARD_S = 15.0
 
+def setUpModule() -> None:
+    if events_db.sqlite_wal_refusal() is not None:
+        from recursion_core.events.tests import sqlite_wal_stub
 
-class _FakeDaemonRegistry:
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._rows: dict[str, object] = {}
+        sqlite_wal_stub.setUpModule()
 
-    def get(self, run_id: str):
-        with self._lock:
-            return self._rows[run_id]
-
-    def set_row(self, run_id: str, row: object) -> None:
-        with self._lock:
-            self._rows[run_id] = row
-
-
-class _FakeRow:
-    def __init__(self, state: str = "active", detail: str = "", unit: str = "u-gv7") -> None:
-        self.state = state
-        self.detail = detail
-        self.unit = unit
-        self.stop_requested = False
-
-
-class _FakeDaemon:
-    def __init__(self) -> None:
-        self.registry = _FakeDaemonRegistry()
-        self.closed = False
-
-
-class _Win32EventStore(EventStore):
-    """Production ``EventStore`` on disk with Windows ``msvcrt`` exclusive file lock."""
-
-    def __init__(self, path, *, clock=None) -> None:
-        import msvcrt
-
-        events_db._refuse_sqlite_wal_bug()
-        self._setup(os.fspath(path), clock)
-        fd = os.open(self._path + ".lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-        try:
-            try:
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except OSError:
-                raise StoreError("store_in_use") from None
-            self._lock_fd = fd
-            if not os.path.exists(self._path):
-                db_fd = os.open(self._path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(db_fd)
-            self._reader_path = os.path.realpath(self._path)
-            self._open()
-        except BaseException:
-            self._release_file_lock()
-            raise
-
-    def _release_file_lock(self) -> None:
-        if self._lock_fd is not None:
-            import msvcrt
-
-            fd = self._lock_fd
-            self._lock_fd = None
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def _open_real_event_store(db_path: Path) -> EventStore:
-    return EventStore(str(db_path)) if events_db.fcntl is not None else _Win32EventStore(str(db_path))
-
-
-class _EventStoreControlBridge:
-    _CONTROL_DDL = "CREATE TABLE control_runs (run_id TEXT PRIMARY KEY, record TEXT NOT NULL)"
-
-    def __init__(self, store: EventStore) -> None:
-        self.store = store
-        self.store.register_tables("control", 1, self._CONTROL_DDL)
-
-    def control_put(self, run_id: str, document: str) -> None:
-        with self.store.transaction() as tx:
-            tx.execute(
-                "INSERT OR REPLACE INTO control_runs (run_id, record) VALUES (?, ?)",
-                (run_id, document),
-            )
-
-    def control_all(self) -> list[tuple[str, str]]:
-        return [
-            (str(row[0]), str(row[1]))
-            for row in self.store.read("SELECT run_id, record FROM control_runs ORDER BY run_id")
-        ]
+_CODEX_WORKER_SCRIPT = (
+    "import hashlib, json, os, sys; "
+    "run_id, prompt = sys.argv[1], sys.argv[2]; "
+    "digest = hashlib.sha256(prompt.encode('utf-8')).hexdigest(); "
+    "print(json.dumps({"
+    "'engine': 'codex', 'family': 'openai', 'run_id': run_id, "
+    "'pid': os.getpid(), 'prompt': prompt, 'prompt_sha256': digest"
+    "}, sort_keys=True), flush=True)"
+)
 
 
 def _percentile(sorted_samples: list[float], q: float) -> float:
     return sorted_samples[max(0, min(len(sorted_samples) - 1, math.ceil(q * len(sorted_samples)) - 1))]
 
 
-class _FakeStarter:
-    def __init__(self) -> None:
-        self.results: dict[str, dict] = {}
-        self.failures: dict[str, dict] = {}
-        self.calls: list[dict] = []
-
-    def __call__(self, params: dict) -> dict:
-        self.calls.append(dict(params))
-        return {"cgroup": f"/sys/fs/cgroup/gv7/{params['run_id']}"}
-
-    def active(self, _run_id: str) -> bool:
-        return False
-
-
-def _boot_composed_daemon():
-    tmp_dir = tempfile.mkdtemp(prefix="gv7-xfam-daemon-")
-    store: EventStore | None = None
-    composed = None
-    ctx = None
-    try:
-        store = _open_real_event_store(Path(tmp_dir) / "events.sqlite3")
-        bridge = _EventStoreControlBridge(store)
-        registry = DurableRunRegistry(bridge)
-        fake_starter = _FakeStarter()
-        api = ControlAPI(registry, FakeKillTree(), fake_starter, clock=time.time)
-        fake_daemon = _FakeDaemon()
-        composed = control_hooks.compose()
-        control = DaemonControl(
-            api,
-            registry,
-            fake_daemon,
-            fake_starter,
-            Path(tmp_dir),
-            hooks=composed,
-        )
-        ctx = control_hooks.ServiceContext(
-            daemon=fake_daemon,
-            registry=fake_daemon.registry,
-            control_registry=registry,
-            control=control,
-            store=store,
-            state_dir=Path(tmp_dir),
-            clock=time.monotonic,
-            closing=composed.closing,
-        )
-        composed.start_services(ctx)
-    except BaseException:
-        if composed is not None and ctx is not None:
-            composed.begin_close()
-            composed.finish_close(ctx)
-        if store is not None:
-            store.close()
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
-    def _shut() -> None:
+def _cleanup_subproc(test: unittest.TestCase, proc: subprocess.Popen[bytes]) -> None:
+    def _done() -> None:
+        if proc.poll() is None:
+            proc.kill()
         try:
-            composed.begin_close()
-            composed.finish_close(ctx)
-        finally:
-            try:
-                store.close()
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    return control, composed, fake_daemon, fake_starter, store, _shut
-
-
-def _make_composed_daemon(test: unittest.TestCase):
-    control, composed, fake_daemon, fake_starter, store, shut = _boot_composed_daemon()
-    test.addCleanup(shut)
-    return control, composed, fake_daemon, fake_starter, store
-
-
-_SUBPROC_SERVER_SCRIPT = """
-import io, os, shutil, sys, tempfile, threading, time
-from pathlib import Path
-from recursion_core.control import hooks as control_hooks
-from recursion_core.control.mcp import __main__ as mcp_entry
-from recursion_core.control.tests.fakes import FakeKillTree, make_api
-from recursion_core.daemon.control_adapter import DaemonControl
-from recursion_core.sessions import hooks as session_hooks
-
-class _Reg:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._rows = {}
-    def get(self, rid):
-        with self._lock:
-            return self._rows[rid]
-    def set_row(self, rid, row):
-        with self._lock:
-            self._rows[rid] = row
-
-class _Row:
-    def __init__(self, state='active'):
-        self.state = state
-        self.detail = ''
-        self.unit = 'u-sub'
-        self.stop_requested = False
-
-class _Daemon:
-    def __init__(self):
-        self.registry = _Reg()
-        self.closed = False
-
-class _Starter:
-    def __init__(self):
-        self.results = {}
-        self.failures = {}
-        self.calls = []
-    def active(self, _rid):
-        return False
-
-tmp = tempfile.mkdtemp(prefix='gv7-mcp-sub-')
-try:
-    api, reg, _kill, _st = make_api(FakeKillTree())
-    daemon = _Daemon()
-    starter = _Starter()
-    composed = control_hooks.compose()
-    control = DaemonControl(api, reg, daemon, starter, Path(tmp), hooks=composed)
-    ctx = control_hooks.ServiceContext(
-        daemon=daemon, registry=daemon.registry, control_registry=reg, control=control,
-        store=None, state_dir=Path(tmp), clock=time.monotonic, closing=composed.closing,
-    )
-    composed.start_services(ctx)
-    orch = session_hooks.orchestrator_of(composed)
-    orig_answer = control._answer
-    def _auto_complete_answer(method, params, reserved_bytes=0, principal=None):
-        ans = orig_answer(method, params, reserved_bytes, principal)
-        if method == 'run.start' and isinstance(ans, dict) and ans.get('code') == 'started':
-            rid = ans['run']['run_id']
-            daemon.registry.set_row(rid, _Row('active'))
-        elif method == 'thread.message.send' and isinstance(ans, dict) and ans.get('code') == 'ok':
-            to_id = (params or {}).get('to_agent_id', '')
-            rec = orch.store.get_subagent(to_id)
-            if rec is not None and rec.child_run_id:
-                inbox = orch.recv_thread_messages({
-                    'thread_id': rec.root_thread_id, 'agent_id': rec.subagent_id, 'timeout_ms': 100,
-                })
-                heard = inbox['messages'][-1]['body'] if inbox.get('messages') else ''
-                starter.results[rec.child_run_id] = {
-                    'status': 'ok',
-                    'text': f'codex heard: {heard}',
-                    'engine': rec.target_engine,
-                    'family': rec.target_family,
-                }
-                daemon.registry.set_row(rec.child_run_id, _Row('terminated'))
-        return ans
-    control._answer = _auto_complete_answer
-    try:
-        rc = mcp_entry.main(
-            [], environ={}, stdin=sys.stdin.buffer, stdout=sys.stdout.buffer,
-            stderr=io.StringIO(), check=lambda _env: control,
-        )
-    finally:
-        composed.begin_close()
-        composed.finish_close(ctx)
-finally:
-    shutil.rmtree(tmp, ignore_errors=True)
-raise SystemExit(rc)
-"""
-
-
-class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
-    def test_composition_sessions_hooks_daemon_bridge_and_tool_tables(self) -> None:
-        control, composed, fake_daemon, fake_starter, store = _make_composed_daemon(self)
-        self.assertIsInstance(store, EventStore)
-        self.assertGreaterEqual(store.epoch, 1)
-        orch = session_hooks.orchestrator_of(composed)
-        svc = session_hooks.service_of(composed)
-        provider = mcp_hooks.provider_of(composed)
-
-        self.assertIsInstance(orch, CrossFamilyOrchestrator)
-        self.assertIs(svc.orchestrator, orch)
-        self.assertIs(provider.orchestrator, orch)
-        self.assertIsInstance(svc._bridge, DaemonSessionsBridge)
-
-        eight = [tool.name for tool in mcp_hooks.composed_tool_table()]
-        self.assertEqual(len(eight), 8)
-        for name in ("spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"):
-            self.assertIn(name, eight)
-
-        ext_table = [tool.name for tool in extension_tools.composed_extension_tool_table(control)]
-        self.assertGreaterEqual(len(ext_table), 11)
-        for name in ("spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"):
-            self.assertIn(name, ext_table)
-
-        started = control.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root task"})
-        self.assertEqual(started["code"], "started", started)
-        parent_id = started["run"]["run_id"]
-        fake_daemon.registry.set_row(parent_id, _FakeRow("active"))
-
-        spawned = control.call(
-            "subagent.spawn",
-            {
-                "parent_run_id": parent_id,
-                "thread_id": parent_id,
-                "target_engine": "codex",
-                "role": "auditor",
-                "prompt": "check cross-family handoff",
-            },
-        )
-        self.assertEqual(spawned["code"], "ok", spawned)
-        self.assertEqual((spawned["target_engine"], spawned["target_family"]), ("codex", "openai"))
-        sub_id = spawned["subagent_id"]
-        child_run_id = spawned["child_run_id"]
-
-        listed = control.call("thread.agents.list", {"thread_id": parent_id})
-        self.assertEqual(listed["code"], "ok", listed)
-        self.assertEqual({a["engine"] for a in listed["agents"]}, {"claude_code", "codex"})
-        self.assertEqual({a["family"] for a in listed["agents"]}, {"anthropic", "openai"})
-
-        sent = control.call(
-            "thread.message.send",
-            {
-                "thread_id": parent_id,
-                "from_agent_id": parent_id,
-                "to_agent_id": sub_id,
-                "body": "inspect slice gv7",
-            },
-        )
-        self.assertEqual(sent["code"], "ok", sent)
-        inbox = orch.recv_thread_messages({"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500})
-        self.assertEqual(inbox["messages"][0]["body"], "inspect slice gv7")
-
-        fake_starter.results[child_run_id] = {"status": "ok", "text": "verified by codex"}
-        fake_daemon.registry.set_row(child_run_id, _FakeRow("terminated"))
-        awaited = control.call("subagent.await", {"subagent_id": sub_id, "timeout_ms": 2000})
-        self.assertEqual((awaited["code"], awaited["status"]), ("ok", "completed"), awaited)
-        self.assertEqual(awaited["result"]["text"], "verified by codex")
-        persisted = store.read("SELECT run_id FROM control_runs ORDER BY run_id")
-        self.assertGreaterEqual(len(persisted), 2)
-
-    def test_live_engine_mcp_injection_config_points_to_active_socket(self) -> None:
-        control, _composed, _fake_daemon, _fake_starter, _store = _make_composed_daemon(self)
-        sock = "/run/user/1000/recursion/control.sock"
-        cfg_dir = tempfile.mkdtemp(prefix="gv9c-xfam-mcp-")
-        self.addCleanup(shutil.rmtree, cfg_dir, True)
-        clock = FakeClock()
-
-        captured_cc: dict[str, object] = {}
-
-        def _cc_launch(argv, env):
-            cfg_path = argv[argv.index("--mcp-config") + 1]
-            with open(cfg_path, encoding="ascii") as fh:
-                captured_cc["cfg"] = json.loads(fh.read())
-            captured_cc["path"] = cfg_path
-            captured_cc["env"] = dict(env)
-            return claude_ok("mcp-wired")
-
-        cc_adapter = ClaudeCodeAdapter(
-            FakeLauncher(_cc_launch, clock), clock, lambda *_: "sk-test", {"PATH": "/usr/bin"},
-        )
-        cc_req = route_req(engine="claude_code", model="claude-sonnet-4-6", kind="api_key",
-                           conn_id="k1", credential_env="ANTHROPIC_API_KEY")
-        cc_req["route"]["mcp_socket"] = sock
-        cc_req["route"]["mcp_config_dir"] = cfg_dir
-        res_cc = cc_adapter.run(cc_req, deadline_at=clock() + 60.0)
-        self.assertEqual("ok", res_cc["status"])
-        rec = captured_cc["cfg"]["mcpServers"]["recursion"]
-        self.assertEqual(sys.executable, rec["command"])
-        self.assertEqual(["-m", MCP_MODULE, "--socket", sock], rec["args"])
-        self.assertEqual(sock, rec["env"][ENV_CONTROL_SOCKET])
-        self.assertEqual(sock, captured_cc["env"][ENV_CONTROL_SOCKET])
-        self.assertFalse(os.path.exists(str(captured_cc["path"])))
-
-        cx_launcher = FakeLauncher(lambda argv, env: codex_script("cx-wired"), clock)
-        cx_adapter = CodexAdapter(cx_launcher, clock, lambda *_: "sk-test",
-                                  {"PATH": "/usr/bin", ENV_CONTROL_SOCKET: sock})
-        cx_req = route_req(engine="codex", model="gpt-5")
-        cx_req["route"]["mcp_config_dir"] = cfg_dir
-        self.assertEqual("ok", cx_adapter.run(cx_req, deadline_at=clock() + 60.0)["status"])
-        self.assertTrue(any("mcp_servers.recursion.command=" in a for a in cx_launcher.calls[0]["argv"]))
-        self.assertEqual(sock, cx_launcher.calls[0]["env"][ENV_CONTROL_SOCKET])
-        self.assertEqual([], os.listdir(cfg_dir))
-
-        loop_session = DirectLoopSession(
-            endpoint="http://127.0.0.1:1/v1/chat/completions", model="local-m1", mcp_api=control,
-        )
-        loop_tools = {t["name"] for t in loop_session.tools}
-        self.assertTrue({"spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"} <= loop_tools)
-        assert loop_session.mcp_bridge is not None
-        listed_via_bridge = loop_session.mcp_bridge.tool_executor("recursion_run_list", {"limit": 5})
-        self.assertEqual("ok", listed_via_bridge["code"], listed_via_bridge)
-
-    def test_out_of_process_stdio_mcp_server_cross_family_handoff(self) -> None:
-        env = dict(os.environ)
-        env["PYTHONPATH"] = os.pathsep.join(p for p in (_CORE_ROOT, env.get("PYTHONPATH", "")) if p)
-        proc = subprocess.Popen(
-            [sys.executable, "-X", "utf8", "-B", "-c", _SUBPROC_SERVER_SCRIPT],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
-
-        def _cleanup_proc() -> None:
-            if proc.poll() is None:
-                proc.kill()
             proc.wait(timeout=5)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
+        except subprocess.TimeoutExpired:
+            pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
                 try:
                     stream.close()
                 except OSError:
                     pass
 
-        self.addCleanup(_cleanup_proc)
-        client = McpClient(proc.stdout, proc.stdin)
-        self.addCleanup(client.close)
+    test.addCleanup(_done)
 
-        init = client.open(deadline_s=5.0)
-        self.assertEqual(init["protocolVersion"], "2025-06-18")
-        names = {t["name"] for t in client.list_tools(deadline_s=5.0)}
-        self.assertTrue(
-            {"spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"} <= names,
-            names,
+
+def _real_subprocess_routes(state_holder: list[Path | None], spawned: list[subprocess.Popen]) -> dict[str, dict]:
+    """Routes launching real isolated OS child processes for parent and cross-family subagent runs."""
+
+    def _start_claude_parent(_params: dict) -> dict:
+        iso = spawn_isolated_process(
+            [sys.executable, "-B", "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
+        spawned.append(iso.process)
+        return {"isolated": iso}
 
-        root = client.call_tool(
-            "recursion_run_start",
-            {"tenant": "t1", "engine": "claude_code", "prompt": "coordinate cross-family"},
-        )
-        self.assertFalse(root["isError"], root)
-        parent_id = root["structuredContent"]["run"]["run_id"]
-
-        spawned = client.call_tool(
-            "spawn_subagent",
-            {
-                "parent_run_id": parent_id,
-                "thread_id": parent_id,
-                "target_engine": "codex",
-                "role": "verifier",
-                "prompt": "audit output",
-            },
-        )
-        self.assertFalse(spawned["isError"], spawned)
-        sub_id = spawned["structuredContent"]["subagent_id"]
-        self.assertEqual(spawned["structuredContent"]["target_family"], "openai")
-
-        listed = client.call_tool("list_thread_agents", {"thread_id": parent_id})
-        self.assertFalse(listed["isError"], listed)
-        self.assertEqual({a["engine"] for a in listed["structuredContent"]["agents"]}, {"claude_code", "codex"})
-
-        sent = client.call_tool(
-            "send_thread_message",
-            {
-                "thread_id": parent_id,
-                "from_agent_id": parent_id,
-                "to_agent_id": sub_id,
-                "body": "cross-family ping",
-            },
-        )
-        self.assertFalse(sent["isError"], sent)
-
-        awaited = client.call_tool("await_subagent", {"subagent_id": sub_id, "timeout_ms": 3000})
-        self.assertFalse(awaited["isError"], awaited)
-        self.assertEqual(awaited["structuredContent"]["status"], "completed")
-        self.assertEqual(awaited["structuredContent"]["result"]["text"], "codex heard: cross-family ping")
-
-        client.close()
-        self.assertEqual(proc.wait(timeout=5), 0)
-
-    @unittest.skipUnless(CAN_SERVE_UNIX, "requires POSIX AF_UNIX and SO_PEERCRED")
-    def test_posix_cli_module_mcp_stdio_over_unix_socket(self) -> None:
-        control, _composed, fake_daemon, fake_starter, _store = _make_composed_daemon(self)
-        runtime_dir = tempfile.mkdtemp(prefix="gv7-xfam-unix-")
-        self.addCleanup(shutil.rmtree, runtime_dir, True)
-        sock_dir = os.path.join(runtime_dir, "recursion")
-
-        def _handle(message, _conn):
-            if message.get("op") != "control":
-                return {"ok": False, "error": {"code": "unknown_op"}}
-            return {
-                "ok": True,
-                "result": control._answer(message["method"], message.get("params"), 0, control_hooks.OWNER),
-            }
-
-        unix_srv = UnixControlServer(sock_dir, _handle)
-        unix_srv.start()
-        self.addCleanup(unix_srv.close)
-
-        marker = os.path.join(sock_dir, "gui-device-token")
-        fd = os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, b"gv7-token\n")
-        finally:
-            os.close(fd)
-
-        with prepare_engine_mcp("claude_code", {"route": {"mcp_socket": unix_srv.path}}, {}) as mcp_inj:
-            assert mcp_inj.config_path is not None
-            with open(mcp_inj.config_path, encoding="ascii") as fh:
-                server_cfg = json.loads(fh.read())["mcpServers"]["recursion"]
-            env = dict(os.environ)
-            env.update(server_cfg["env"])
-            env["PYTHONPATH"] = os.pathsep.join(p for p in (_CORE_ROOT, env.get("PYTHONPATH", "")) if p)
-            proc = subprocess.Popen(
-                [server_cfg["command"], *server_cfg["args"]],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=env,
+    def _start_codex_worker(params: dict) -> dict:
+        run_id = str(params["run_id"])
+        prompt = str(params.get("prompt", ""))
+        base_state = state_holder[0]
+        assert base_state is not None
+        run_dir = base_state / "runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        stdout_path = run_dir / "stdout.jsonl"
+        with open(stdout_path, "wb") as out_fh:
+            iso = spawn_isolated_process(
+                [sys.executable, "-X", "utf8", "-B", "-c", _CODEX_WORKER_SCRIPT, run_id, prompt],
+                stdin=subprocess.DEVNULL,
+                stdout=out_fh,
+                stderr=subprocess.DEVNULL,
             )
-            assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        spawned.append(iso.process)
+        return {"isolated": iso}
 
-            def _cleanup_proc() -> None:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait(timeout=5)
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+    return {
+        "claude_code": {"starter": _start_claude_parent},
+        "codex": {"starter": _start_codex_worker},
+    }
 
-            self.addCleanup(_cleanup_proc)
-            client = McpClient(proc.stdout, proc.stdin)
-            self.addCleanup(client.close)
-            client.open(deadline_s=5.0)
-            names = {t["name"] for t in client.list_tools(deadline_s=5.0)}
-            self.assertTrue({"spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"} <= names)
 
-            root = client.call_tool("recursion_run_start", {"tenant": "t1", "engine": "claude_code", "prompt": "root"})
-            parent_id = root["structuredContent"]["run"]["run_id"]
-            fake_daemon.registry.set_row(parent_id, _FakeRow("active"))
+def _reap_spawned(spawned: list[subprocess.Popen]) -> None:
+    for proc in spawned:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
-            spawned = client.call_tool(
-                "spawn_subagent",
-                {
-                    "parent_run_id": parent_id,
-                    "thread_id": parent_id,
-                    "target_engine": "codex",
-                    "role": "checker",
-                    "prompt": "verify unix mcp",
-                },
-            )
-            self.assertFalse(spawned["isError"], spawned)
-            sub_id = spawned["structuredContent"]["subagent_id"]
-            child_run_id = spawned["structuredContent"]["child_run_id"]
-            fake_starter.results[child_run_id] = {"status": "ok", "text": "unix ok"}
-            fake_daemon.registry.set_row(child_run_id, _FakeRow("terminated"))
-            awaited = client.call_tool("await_subagent", {"subagent_id": sub_id, "timeout_ms": 2000})
-            self.assertEqual(awaited["structuredContent"]["status"], "completed")
 
-            client.close()
-            self.assertEqual(proc.wait(timeout=5), 0)
+class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
+    def test_composition_sessions_hooks_daemon_bridge_and_real_subprocess_handoff(self) -> None:
+        tmp_dir = tempfile.mkdtemp(prefix="gv10b-xfam-live-")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        state_dir = Path(tmp_dir) / "state"
+        runtime_dir = Path(tmp_dir) / "runtime"
+        state_holder: list[Path | None] = [None]
+        spawned_procs: list[subprocess.Popen] = []
+        self.addCleanup(_reap_spawned, spawned_procs)
+
+        routes = _real_subprocess_routes(state_holder, spawned_procs)
+        with compose_local_runtime(state_dir, runtime_dir, routes=routes) as rt:
+            state_holder[0] = rt.state_dir
+            self.assertIsInstance(rt.store, EventStore)
+            self.assertGreaterEqual(rt.store.epoch, 1)
+
+            orch = session_hooks.orchestrator_of(rt.hooks)
+            svc = session_hooks.service_of(rt.hooks)
+            provider = mcp_hooks.provider_of(rt.hooks)
+            self.assertIsInstance(orch, CrossFamilyOrchestrator)
+            self.assertIs(svc.orchestrator, orch)
+            self.assertIs(provider.orchestrator, orch)
+            self.assertIsInstance(svc._bridge, DaemonSessionsBridge)
+
+            eight = [tool.name for tool in mcp_hooks.composed_tool_table()]
+            self.assertEqual(len(eight), 8)
+            for name in ("spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"):
+                self.assertIn(name, eight)
+
+            ext_table = [tool.name for tool in extension_tools.composed_extension_tool_table(rt.control)]
+            self.assertGreaterEqual(len(ext_table), 11)
+            for name in ("spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"):
+                self.assertIn(name, ext_table)
+
+            with rt.checked_api() as api:
+                started = api.call("run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "root task"})
+                self.assertEqual(started["code"], "started", started)
+                parent_id = started["run"]["run_id"]
+
+                sub_prompt = "check cross-family handoff"
+                spawned = api.call(
+                    "subagent.spawn",
+                    {
+                        "parent_run_id": parent_id,
+                        "thread_id": parent_id,
+                        "target_engine": "codex",
+                        "role": "auditor",
+                        "prompt": sub_prompt,
+                    },
+                )
+                self.assertEqual(spawned["code"], "ok", spawned)
+                self.assertEqual((spawned["target_engine"], spawned["target_family"]), ("codex", "openai"))
+                sub_id = spawned["subagent_id"]
+
+                listed = api.call("thread.agents.list", {"thread_id": parent_id})
+                self.assertEqual(listed["code"], "ok", listed)
+                self.assertEqual({a["engine"] for a in listed["agents"]}, {"claude_code", "codex"})
+                self.assertEqual({a["family"] for a in listed["agents"]}, {"anthropic", "openai"})
+
+                sent = api.call(
+                    "thread.message.send",
+                    {
+                        "thread_id": parent_id,
+                        "from_agent_id": parent_id,
+                        "to_agent_id": sub_id,
+                        "body": "inspect slice gv10b",
+                    },
+                )
+                self.assertEqual(sent["code"], "ok", sent)
+                inbox = api.call("thread.message.recv", {"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500})
+                self.assertEqual(inbox["code"], "ok", inbox)
+                self.assertEqual(inbox["messages"][0]["body"], "inspect slice gv10b")
+
+                awaited = api.call("subagent.await", {"subagent_id": sub_id, "timeout_ms": 10_000})
+                self.assertEqual((awaited["code"], awaited["status"]), ("ok", "completed"), awaited)
+                out_lines = awaited["result"]["output"]["lines"]
+                self.assertGreaterEqual(len(out_lines), 1, awaited)
+                child_doc = json.loads(out_lines[-1])
+                self.assertEqual(child_doc["engine"], "codex")
+                self.assertEqual(child_doc["family"], "openai")
+                self.assertNotEqual(child_doc["pid"], os.getpid())
+                self.assertEqual(child_doc["prompt"], sub_prompt)
+                self.assertEqual(child_doc["prompt_sha256"], hashlib.sha256(sub_prompt.encode("utf-8")).hexdigest())
+
+                stopped = api.call("run.stop", {"run_id": parent_id})
+                self.assertEqual(stopped["code"], "stopped", stopped)
+                self.assertEqual(rt.server.accepted, 1)
+
+            self.assertGreaterEqual(len(rt.context.control_registry.list()), 2)
+
+    def test_live_engine_mcp_injection_config_and_direct_loop_over_real_endpoint(self) -> None:
+        tmp_dir = tempfile.mkdtemp(prefix="gv10b-xfam-mcp-")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        state_dir = Path(tmp_dir) / "state"
+        runtime_dir = Path(tmp_dir) / "runtime"
+        cfg_dir = Path(tmp_dir) / "cfg"
+        cfg_dir.mkdir(parents=True)
+
+        with compose_local_runtime(state_dir, runtime_dir) as rt:
+            live_ep = rt.endpoint_path
+            with prepare_engine_mcp(
+                "claude_code",
+                {"route": {"mcp_socket": live_ep, "mcp_config_dir": str(cfg_dir)}},
+                {},
+            ) as cc_inj:
+                self.assertTrue(cc_inj.active)
+                assert cc_inj.config_path is not None
+                cc_argv = apply_claude_mcp_argv(["claude", "-p"], cc_inj.config_path)
+                cfg_path = cc_argv[cc_argv.index("--mcp-config") + 1]
+                parsed = json.loads(Path(cfg_path).read_text(encoding="ascii"))
+                rec = parsed["mcpServers"]["recursion"]
+                self.assertEqual(rec["command"], sys.executable)
+                self.assertEqual(rec["args"], ["-m", MCP_MODULE, "--socket", live_ep])
+                self.assertEqual(rec["env"][ENV_CONTROL_SOCKET], live_ep)
+                self.assertEqual(cc_inj.apply_env({})[ENV_CONTROL_SOCKET], live_ep)
+            self.assertFalse(os.path.exists(cfg_path))
+
+            with prepare_engine_mcp(
+                "codex",
+                {"route": {"mcp_config_dir": str(cfg_dir)}},
+                {ENV_CONTROL_SOCKET: live_ep},
+            ) as cx_inj:
+                self.assertTrue(cx_inj.active)
+                assert cx_inj.spec is not None
+                cx_argv = apply_codex_mcp_argv(["codex", "app-server"], cx_inj.spec)
+                self.assertTrue(any("mcp_servers.recursion.command=" in a for a in cx_argv))
+                self.assertEqual(cx_inj.apply_env({})[ENV_CONTROL_SOCKET], live_ep)
+            self.assertEqual(os.listdir(cfg_dir), [])
+
+            with rt.checked_api() as api:
+                loop_session = DirectLoopSession(
+                    endpoint="http://127.0.0.1:1/v1/chat/completions",
+                    model="local-m1",
+                    mcp_api=api,
+                )
+                loop_tools = {t["name"] for t in loop_session.tools}
+                self.assertTrue(
+                    {"spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"} <= loop_tools
+                )
+                assert loop_session.mcp_bridge is not None
+                listed = loop_session.mcp_bridge.tool_executor("recursion_run_list", {"limit": 5})
+                self.assertEqual(listed["code"], "ok", listed)
+                self.assertEqual(rt.server.accepted, 1)
+
+    def test_crossos_cli_module_mcp_stdio_over_real_local_transport(self) -> None:
+        tmp_dir = tempfile.mkdtemp(prefix="gv10b-xfam-cli-")
+        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        state_dir = Path(tmp_dir) / "state"
+        runtime_dir = Path(tmp_dir) / "runtime"
+        state_holder: list[Path | None] = [None]
+        spawned_procs: list[subprocess.Popen] = []
+        self.addCleanup(_reap_spawned, spawned_procs)
+
+        routes = _real_subprocess_routes(state_holder, spawned_procs)
+        with compose_local_runtime(state_dir, runtime_dir, routes=routes) as rt:
+            state_holder[0] = rt.state_dir
+            with prepare_engine_mcp("claude_code", {"route": {"mcp_socket": rt.endpoint_path}}, {}) as mcp_inj:
+                assert mcp_inj.config_path is not None
+                server_cfg = json.loads(Path(mcp_inj.config_path).read_text(encoding="ascii"))["mcpServers"]["recursion"]
+                env = dict(os.environ)
+                env.update(server_cfg["env"])
+                env["PYTHONPATH"] = os.pathsep.join(p for p in (_CORE_ROOT, env.get("PYTHONPATH", "")) if p)
+                proc = subprocess.Popen(
+                    [server_cfg["command"], "-X", "utf8", "-B", *server_cfg["args"]],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                )
+                assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                _cleanup_subproc(self, proc)
+
+                client = McpClient(proc.stdout, proc.stdin)
+                self.addCleanup(client.close)
+                init = client.open(deadline_s=8.0)
+                self.assertEqual(init["protocolVersion"], "2025-06-18")
+                names = {t["name"] for t in client.list_tools(deadline_s=8.0)}
+                self.assertTrue(
+                    {"spawn_subagent", "await_subagent", "list_thread_agents", "send_thread_message"} <= names,
+                    names,
+                )
+
+                root = client.call_tool(
+                    "recursion_run_start",
+                    {"tenant": "t1", "engine": "claude_code", "prompt": "coordinate cross-family"},
+                )
+                self.assertFalse(root["isError"], root)
+                parent_id = root["structuredContent"]["run"]["run_id"]
+
+                sub_prompt = "audit crossos real subprocess"
+                spawned = client.call_tool(
+                    "spawn_subagent",
+                    {
+                        "parent_run_id": parent_id,
+                        "thread_id": parent_id,
+                        "target_engine": "codex",
+                        "role": "verifier",
+                        "prompt": sub_prompt,
+                    },
+                )
+                self.assertFalse(spawned["isError"], spawned)
+                sub_id = spawned["structuredContent"]["subagent_id"]
+                self.assertEqual(spawned["structuredContent"]["target_family"], "openai")
+
+                listed = client.call_tool("list_thread_agents", {"thread_id": parent_id})
+                self.assertFalse(listed["isError"], listed)
+                self.assertEqual({a["engine"] for a in listed["structuredContent"]["agents"]}, {"claude_code", "codex"})
+
+                sent = client.call_tool(
+                    "send_thread_message",
+                    {
+                        "thread_id": parent_id,
+                        "from_agent_id": parent_id,
+                        "to_agent_id": sub_id,
+                        "body": "cross-family ping",
+                    },
+                )
+                self.assertFalse(sent["isError"], sent)
+
+                awaited = client.call_tool("await_subagent", {"subagent_id": sub_id, "timeout_ms": 10_000})
+                self.assertFalse(awaited["isError"], awaited)
+                self.assertEqual(awaited["structuredContent"]["status"], "completed", awaited)
+                out_lines = awaited["structuredContent"]["result"]["output"]["lines"]
+                child_doc = json.loads(out_lines[-1])
+                self.assertNotIn(child_doc["pid"], (os.getpid(), proc.pid))
+                self.assertEqual(child_doc["engine"], "codex")
+                self.assertEqual(child_doc["prompt"], sub_prompt)
+                self.assertEqual(child_doc["prompt_sha256"], hashlib.sha256(sub_prompt.encode("utf-8")).hexdigest())
+
+                stopped = client.call_tool("recursion_run_stop", {"run_id": parent_id})
+                self.assertFalse(stopped["isError"], stopped)
+                self.assertEqual(stopped["structuredContent"]["code"], "stopped")
+
+                client.close()
+                self.assertEqual(proc.wait(timeout=8), 0)
 
     def test_hyperopt_cross_family_handoff_ms_bound(self) -> None:
         swarms = 5
@@ -597,89 +374,76 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
         sample_count = swarms * handoffs_per_swarm
         rounds = 1
         samples_ms: list[float] = []
+        total_accepts = 0
+        transport_kind = ""
+
+        def _cb_starter(params: dict) -> dict:
+            return {
+                "cgroup": f"local-run:{params['run_id']}",
+                "terminate": lambda: None,
+                "is_alive": lambda: False,
+            }
+
+        routes = {"claude_code": {"starter": _cb_starter}, "codex": {"starter": _cb_starter}}
 
         for swarm_i in range(swarms):
-            control, composed, fake_daemon, _fake_starter, store, shut_daemon = _boot_composed_daemon()
+            tmp_dir = tempfile.mkdtemp(prefix=f"gv10b-xfam-bench-{swarm_i}-")
             try:
-                self.assertIsInstance(store, EventStore)
-                orch = session_hooks.orchestrator_of(composed)
-
-                c2s_r, c2s_w = os.pipe()
-                s2c_r, s2c_w = os.pipe()
-                server_in = os.fdopen(c2s_r, "rb")
-                server_out = os.fdopen(s2c_w, "wb")
-                client_in = os.fdopen(s2c_r, "rb")
-                client_out = os.fdopen(c2s_w, "wb")
-                served = threading.Event()
-
-                def _serve(ctrl=control, s_in=server_in, s_out=server_out, done=served) -> None:
-                    try:
-                        mcp_entry.main(
-                            [], environ={}, stdin=s_in, stdout=s_out,
-                            stderr=io.StringIO(), check=lambda _env: ctrl,
+                state_dir = Path(tmp_dir) / "state"
+                runtime_dir = Path(tmp_dir) / "runtime"
+                with compose_local_runtime(state_dir, runtime_dir, routes=routes) as rt:
+                    self.assertIsInstance(rt.store, EventStore)
+                    transport_kind = rt.transport_kind
+                    with rt.checked_api() as api, rt.checked_api() as recv_api:
+                        root = api.call(
+                            "run.start",
+                            {"tenant": "t1", "engine": "claude_code", "prompt": f"bench-root-{swarm_i}"},
                         )
-                    finally:
-                        done.set()
+                        self.assertEqual(root["code"], "started", root)
+                        parent_id = root["run"]["run_id"]
 
-                srv_thread = threading.Thread(target=_serve, name=f"gv7-xfam-pipe-{swarm_i}", daemon=True)
-                srv_thread.start()
-                client = McpClient(client_in, client_out)
-                try:
-                    client.open(deadline_s=5.0)
-                    root = client.call_tool(
-                        "recursion_run_start",
-                        {"tenant": "t1", "engine": "claude_code", "prompt": f"bench-root-{swarm_i}"},
-                    )
-                    self.assertFalse(root["isError"], root)
-                    parent_id = root["structuredContent"]["run"]["run_id"]
-                    fake_daemon.registry.set_row(parent_id, _FakeRow("active"))
+                        def _one_handoff(tag: str) -> float:
+                            t0 = time.perf_counter()
+                            sp = api.call(
+                                "subagent.spawn",
+                                {
+                                    "parent_run_id": parent_id,
+                                    "thread_id": parent_id,
+                                    "target_engine": "codex",
+                                    "role": "worker",
+                                    "prompt": tag,
+                                },
+                            )
+                            self.assertEqual(sp["code"], "ok", sp)
+                            sub_id = sp["subagent_id"]
+                            msg = api.call(
+                                "thread.message.send",
+                                {
+                                    "thread_id": parent_id,
+                                    "from_agent_id": parent_id,
+                                    "to_agent_id": sub_id,
+                                    "body": f"payload-{tag}",
+                                },
+                            )
+                            self.assertEqual(msg["code"], "ok", msg)
+                            inbox = recv_api.call(
+                                "thread.message.recv",
+                                {"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500},
+                            )
+                            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                            self.assertEqual(inbox["code"], "ok", inbox)
+                            self.assertEqual(len(inbox["messages"]), 1)
+                            return elapsed_ms
 
-                    def _one_handoff(tag: str) -> float:
-                        t0 = time.perf_counter()
-                        sp = client.call_tool(
-                            "spawn_subagent",
-                            {
-                                "parent_run_id": parent_id,
-                                "thread_id": parent_id,
-                                "target_engine": "codex",
-                                "role": "worker",
-                                "prompt": tag,
-                            },
-                        )
-                        self.assertFalse(sp["isError"], sp)
-                        sub_id = sp["structuredContent"]["subagent_id"]
-                        msg = client.call_tool(
-                            "send_thread_message",
-                            {
-                                "thread_id": parent_id,
-                                "from_agent_id": parent_id,
-                                "to_agent_id": sub_id,
-                                "body": f"payload-{tag}",
-                            },
-                        )
-                        self.assertFalse(msg["isError"], msg)
-                        inbox = orch.recv_thread_messages({"thread_id": parent_id, "agent_id": sub_id, "timeout_ms": 500})
-                        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                        self.assertEqual(len(inbox["messages"]), 1)
-                        return elapsed_ms
+                        _one_handoff(f"warm-{swarm_i}")
 
-                    if swarm_i == 0:
-                        for w_i in range(2):
-                            _one_handoff(f"warm-{w_i}")
+                        for idx in range(handoffs_per_swarm):
+                            samples_ms.append(_one_handoff(f"handoff-{swarm_i}-{idx}"))
 
-                    for idx in range(handoffs_per_swarm):
-                        samples_ms.append(_one_handoff(f"handoff-{swarm_i}-{idx}"))
-                finally:
-                    client.close()
-                    served.wait(HANG_GUARD_S)
-                    srv_thread.join(timeout=HANG_GUARD_S)
-                    for stream in (server_out, server_in, client_out, client_in):
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
+                    self.assertEqual(rt.server.accepted, 2)
+                    total_accepts += rt.server.accepted
             finally:
-                shut_daemon()
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
         samples_ms.sort()
         p95_ms = _percentile(samples_ms, 0.95)
@@ -694,12 +458,107 @@ class CrossFamilySubagentsAndThreadsProbe(unittest.TestCase):
             "limit": limit_ms,
             "unit": "ms",
             "samples": sample_count,
-            "warmups": 2,
+            "warmups": swarms,
             "rounds": rounds,
+            "real_local_transport": True,
+            "recv_over_transport": True,
+            "transport_kind": transport_kind,
+            "server_accepts_total": total_accepts,
             "passed": p95_ms <= limit_ms,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
         self.assertLessEqual(p95_ms, limit_ms, f"handoff_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
+
+    def test_terminal_grandparent_blocks_nested_delegation_after_ancestor_refresh(self) -> None:
+        """An asynchronous OS exit of a grandparent blocks spawn beneath a still-running parent."""
+        with tempfile.TemporaryDirectory(prefix="gv10b-xfam-anc-") as tmp_dir:
+            stop_flag = Path(tmp_dir) / "gp_exit.flag"
+            alive: dict[str, bool] = {}
+            gp_procs: list[object] = []
+
+            def _ctrl_starter(params: dict) -> dict:
+                rid = params["run_id"]
+                if params.get("prompt") == "gp-work":
+                    iso = spawn_isolated_process(
+                        [
+                            sys.executable, "-c",
+                            "import pathlib, sys, time\n"
+                            "p = pathlib.Path(sys.argv[1])\n"
+                            "deadline = time.monotonic() + 15.0\n"
+                            "while not p.exists() and time.monotonic() < deadline:\n"
+                            "    time.sleep(0.01)\n",
+                            str(stop_flag),
+                        ],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    )
+                    gp_procs.append(iso.process)
+                    return {"isolated": iso, "pid": iso.process.pid, "cgroup": f"local-run:{rid}"}
+                alive[rid] = True
+
+                def _stop() -> None:
+                    alive[rid] = False
+
+                return {
+                    "cgroup": f"local-run:{rid}",
+                    "terminate": _stop,
+                    "is_alive": lambda r=rid: alive.get(r, False),
+                }
+
+            routes = {"claude_code": {"starter": _ctrl_starter}, "codex": {"starter": _ctrl_starter}}
+            state_dir, runtime_dir = Path(tmp_dir) / "state", Path(tmp_dir) / "runtime"
+            with compose_local_runtime(state_dir, runtime_dir, routes=routes) as rt:
+                with rt.checked_api() as api:
+                    root = api.call(
+                        "run.start", {"tenant": "t1", "engine": "claude_code", "prompt": "anc-root"},
+                    )
+                    self.assertEqual(root["code"], "started", root)
+                    root_id = root["run"]["run_id"]
+
+                    gp = api.call(
+                        "subagent.spawn",
+                        {
+                            "parent_run_id": root_id, "thread_id": root_id,
+                            "target_engine": "codex", "role": "grandparent", "prompt": "gp-work",
+                        },
+                    )
+                    self.assertEqual(gp["code"], "ok", gp)
+                    gp_sub_id, gp_tid, gp_run_id = gp["subagent_id"], gp["child_thread_id"], gp["child_run_id"]
+                    self.assertTrue(gp_run_id)
+
+                    parent = api.call(
+                        "subagent.spawn",
+                        {
+                            "parent_run_id": gp_sub_id, "thread_id": gp_tid,
+                            "target_engine": "claude_code", "role": "parent", "prompt": "parent-work",
+                        },
+                    )
+                    self.assertEqual(parent["code"], "ok", parent)
+                    p_sub_id, p_tid = parent["subagent_id"], parent["child_thread_id"]
+
+                    # Let grandparent OS subprocess exit naturally; reconciler updates durable registry
+                    # out-of-band without pushing an inbound event to SessionStore.
+                    stop_flag.write_text("exit\n", encoding="utf-8")
+                    gp_procs[0].wait(timeout=10)
+                    rt._reconciler.reconcile_run(gp_run_id)
+                    orch = session_hooks.orchestrator_of(rt.hooks)
+                    assert orch is not None
+                    gp_before = orch.store.get_subagent(gp_sub_id)
+                    self.assertIsNotNone(gp_before)
+                    self.assertEqual(gp_before.status, "running")
+
+                    # Full canonical ancestor chain refresh must detect terminal grandparent and refuse spawn.
+                    blocked = api.call(
+                        "subagent.spawn",
+                        {
+                            "parent_run_id": p_sub_id, "thread_id": p_tid,
+                            "target_engine": "codex", "role": "child", "prompt": "must-refuse",
+                        },
+                    )
+                    self.assertEqual(blocked["code"], "conflict", blocked)
+                    self.assertEqual(blocked["detail"], "thread_stopped", blocked)
+                    gp_after = orch.store.get_subagent(gp_sub_id)
+                    self.assertIsNotNone(gp_after)
+                    self.assertNotEqual(gp_after.status, "running")
 
 
 if __name__ == "__main__":

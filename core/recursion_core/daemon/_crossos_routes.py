@@ -236,25 +236,38 @@ def build_crossos_route_starter(*, state_dir, runtime_dir, routes, routes_config
                 raise KeyError("credential_not_supplied")
         factories = dict(hooks.engines.items())
         factories["grok_build"] = driver_hooks._make_cli_fleet_factory("grok_build")
-        adapters = {}
         for engine, entry in configured.items():
             if engine not in factories:
                 raise RoutesUnreadable(f"engine_not_wired:{engine}")
+            limits = entry.get("route", {}).get("limits")
+            for fb in (limits.get("fallback") if isinstance(limits, Mapping) else ()) or ():
+                if isinstance(fb, Mapping) and fb.get("engine") not in factories:
+                    raise RoutesUnreadable(f"engine_not_wired:{fb.get('engine')}")
+        adapters = {}
+        for engine, factory in factories.items():
+            entry = configured.get(engine)
             if engine == "recursion_loop":
                 launcher = InProcessLoopLauncher(engine, daemon=daemon, manager=daemon.manager, state_dir=state_dir)
                 options = {k: _entry_option(entry, k) for k in ("endpoint", "local_engine", "serving_profile", "max_turns")
-                           if _entry_option(entry, k) is not None}
+                           if _entry_option(entry, k) is not None} if isinstance(entry, Mapping) else {}
                 options.update(mcp_api=scoped_api, mcp_socket=socket_path)
             else:
                 launcher = CrossOSProcessLauncher(engine, daemon, state_dir, kill_tree=kill_tree,
                                                   reconciler=reconciler, starter=starter)
-                options = {"binary": entry["binary"]} if entry.get("binary") else {}
-                if engine in ("pi", "hermes", "cursor", "antigravity"):
-                    key = "wrapper" if engine in ("pi", "hermes") else "pin"
-                    value = _entry_option(entry, "wrapper", "antigravity_pin", "pin")
+                options = {"binary": entry["binary"]} if isinstance(entry, Mapping) and entry.get("binary") else {}
+                if engine in ("pi", "hermes"):
+                    value = _entry_option(entry, "wrapper")
                     if value is not None:
-                        options[key] = value
-            adapters[engine] = factories[engine](launcher, clock, credentials, env, **options)
+                        options["wrapper"] = value
+                elif engine == "cursor":
+                    value = _entry_option(entry, "wrapper", "pin")
+                    if value is not None:
+                        options["pin"] = value
+                elif engine == "antigravity":
+                    value = _entry_option(entry, "antigravity_pin", "pin")
+                    if value is not None:
+                        options["pin"] = value
+            adapters[engine] = factory(launcher, clock, credentials, env, **options)
         service = RouteService(adapters, ConnectionBreaker(clock), clock)
         route_starter = RouteStarter(service, configured, daemon, state_dir, environ=env)
         route_starter.configure_mcp(engine_mcp_socket=socket_path, control_socket=control_socket, lineage=lineage)

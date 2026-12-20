@@ -20,6 +20,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -32,27 +33,57 @@ from recursion_core.daemon.crossos_runtime import compose_local_runtime
 from recursion_core.events import db as events_db
 
 
-def _default_routes() -> dict[str, dict]:
-    return {
-        "codex": {
-            "deadline_s": 60.0,
-            "route": {
-                "engine": "codex",
-                "model": "gpt-5",
-                "connection": {"kind": "subscription"},
-            },
-        },
-    }
+def _rmtree_strict(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    deadline = time.monotonic() + 3.0
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
+def _write_ready_file(payload: dict) -> None:
+    ready_file = os.environ.get("RECURSION_GUI_READY_FILE")
+    if not ready_file:
+        return
+    Path(ready_file).write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="ascii", newline="\n")
+
+
+def _serve_until_stopped(ready: dict, stop_event: threading.Event, watch_stdin) -> None:
+    _write_ready_file(ready)
+    sys.stdout.write(json.dumps(ready, sort_keys=True) + "\n")
+    sys.stdout.flush()
+    watcher = threading.Thread(target=watch_stdin, name="live-gui-stdin-watch", daemon=True)
+    watcher.start()
+    while not stop_event.is_set():
+        stop_event.wait(0.1)
 
 
 def main() -> int:
     native_sqlite = sqlite3.sqlite_version
     sqlite_wal_stub_applied = False
     if events_db.sqlite_wal_refusal() is not None:
-        from recursion_core.events.tests import sqlite_wal_stub
+        if os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1":
+            from recursion_core.events.tests import sqlite_wal_stub
 
-        sqlite_wal_stub.setUpModule()
-        sqlite_wal_stub_applied = True
+            sqlite_wal_stub.setUpModule()
+            sqlite_wal_stub_applied = True
+        else:
+            err = {
+                "error": "store_sqlite_wal_bug",
+                "runtime_mode": "refused",
+                "sqlite_version": native_sqlite,
+                "sqlite_stubbed": False,
+            }
+            _write_ready_file(err)
+            sys.stderr.write(json.dumps(err, sort_keys=True) + "\n")
+            sys.stderr.flush()
+            return 1
     stop_event = threading.Event()
 
     def _on_signal(_signum, _frame) -> None:
@@ -82,7 +113,7 @@ def main() -> int:
         with compose_local_runtime(
             state_dir,
             runtime_dir,
-            routes=_default_routes(),
+            routes=None,
             with_gui=True,
             gui_port=0,
         ) as rt:
@@ -100,17 +131,14 @@ def main() -> int:
                 "platform": sys.platform,
                 "runtime_mode": "compose_local_runtime",
                 "transport_kind": rt.transport_kind,
+                "sqlite_version": native_sqlite,
+                "sqlite_stubbed": sqlite_wal_stub_applied,
                 "native_sqlite_version": native_sqlite,
                 "sqlite_wal_stub_applied": sqlite_wal_stub_applied,
             }
-            sys.stdout.write(json.dumps(ready, sort_keys=True) + "\n")
-            sys.stdout.flush()
-            watcher = threading.Thread(target=_watch_stdin, name="live-gui-stdin-watch", daemon=True)
-            watcher.start()
-            while not stop_event.is_set():
-                stop_event.wait(0.1)
+            _serve_until_stopped(ready, stop_event, _watch_stdin)
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _rmtree_strict(tmp_dir)
     return 0
 
 

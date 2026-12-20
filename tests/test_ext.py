@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -49,11 +51,43 @@ _SCOPE = {
 }
 
 
+_NATIVE_SQLITE_VERSION = sqlite3.sqlite_version
+_SQLITE_STUBBED = False
+
+
 def setUpModule() -> None:
-    if events_db.sqlite_wal_refusal() is not None:
+    global _SQLITE_STUBBED
+    if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") == "1":
         from recursion_core.events.tests import sqlite_wal_stub
 
         sqlite_wal_stub.setUpModule()
+        _SQLITE_STUBBED = True
+
+
+def _verify_ed25519_package_signature(test: unittest.TestCase, pkg: dict[str, object], parsed_manifest, disk_sig: str | None) -> bool:
+    """Verify real Ed25519 signature via TrustStore (valid + tampered byte refusal); never degrade."""
+    test.assertTrue(pkg["signed"], "Ed25519 signing backend is required; unsigned fallback is refused")
+    test.assertIsNotNone(disk_sig)
+    trust = pkg["trust"]
+    test.assertEqual(trust.classify(parsed_manifest, disk_sig)[:2], ("signed", pkg["dev_kid"]))
+    sig_hex = str(disk_sig)
+    flipped = ("00" if sig_hex.startswith("ff") else "ff") + sig_hex[2:]
+    test.assertEqual(trust.classify(parsed_manifest, flipped)[:2], ("unsigned", None))
+    return True
+
+
+def _rmtree_strict(path: str) -> None:
+    if not os.path.exists(path):
+        return
+    dl = time.monotonic() + 3.0
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError:
+            if time.monotonic() >= dl:
+                raise
+            time.sleep(0.02)
 
 
 def _percentile(sorted_samples: list[float], q: float) -> float:
@@ -64,16 +98,12 @@ def _cleanup_subproc(test: unittest.TestCase, proc: subprocess.Popen[bytes]) -> 
     def _done() -> None:
         if proc.poll() is None:
             proc.kill()
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
         for st in (proc.stdin, proc.stdout, proc.stderr):
             if st is not None:
-                try:
+                with contextlib.suppress(OSError):
                     st.close()
-                except OSError:
-                    pass
 
     test.addCleanup(_done)
 
@@ -98,10 +128,8 @@ def _pipe_peer_factory(run_id: str = "gv10b-peer-run-1"):
             done.wait(HANG_GUARD_S)
             t.join(timeout=HANG_GUARD_S)
             for st in (s_out, s_in):
-                try:
+                with contextlib.suppress(OSError):
                     st.close()
-                except OSError:
-                    pass
 
         return c_in, c_out, _tear_down
 
@@ -116,7 +144,9 @@ def _chmod_private(path: Path, mode: int) -> None:
 def _write_disk_plugin_package(
     pkg_dir: Path, *, plugin_id: str, source_text: str, permissions: tuple[str, ...] = ("read", "tool"),
 ) -> dict[str, object]:
-    """Write a canonical ``csl-plugin-manifest/1`` plugin package (plus real Ed25519 ``manifest.sig`` when available)."""
+    """Write a canonical ``csl-plugin-manifest/1`` plugin package signed with real Ed25519 ``manifest.sig``."""
+    if not signing.backend_available():
+        raise RuntimeError("Ed25519 cryptography signing backend is required for extension probe")
     pkg_dir.mkdir(parents=True, exist_ok=True)
     _chmod_private(pkg_dir, 0o700)
     artifact = source_text.encode("utf-8")
@@ -125,15 +155,9 @@ def _write_disk_plugin_package(
     art_path.write_bytes(artifact)
     _chmod_private(art_path, 0o600)
 
-    signed = False
-    if signing.backend_available():
-        priv_cls, ser = signing.signing_backend()
-        priv = priv_cls.generate()
-        dev_pub = priv.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw).hex()
-        signed = True
-    else:
-        priv, dev_pub = None, "0" * 64
-
+    priv_cls, ser = signing.signing_backend()
+    priv = priv_cls.generate()
+    dev_pub = priv.public_key().public_bytes(ser.Encoding.Raw, ser.PublicFormat.Raw).hex()
     manifest_bytes = canonical({
         "schema": "csl-plugin-manifest/1", "plugin_id": plugin_id, "version": "1.0.0",
         "runtime": "python-sandboxed/1", "interface": "csl-plugin-api/1",
@@ -144,18 +168,16 @@ def _write_disk_plugin_package(
     man_path = pkg_dir / "manifest.json"
     man_path.write_bytes(manifest_bytes)
     _chmod_private(man_path, 0o600)
-    sig_path: Path | None = None
-    if signed and priv is not None:
-        sig_path = pkg_dir / "manifest.sig"
-        sig_path.write_text(priv.sign(manifest_bytes).hex() + "\n", encoding="ascii")
-        _chmod_private(sig_path, 0o600)
+    sig_path = pkg_dir / "manifest.sig"
+    sig_path.write_text(priv.sign(manifest_bytes).hex() + "\n", encoding="ascii")
+    _chmod_private(sig_path, 0o600)
 
     dev_kid = key_id(dev_pub)
-    trust = TrustStore({"dev": dev_pub}) if signed else TrustStore({})
-    grant = Grant(plugin_id, digest, dev_kid if signed else None, permissions, developer_key_id=None if signed else dev_kid)
+    trust = TrustStore({"dev": dev_pub})
+    grant = Grant(plugin_id, digest, dev_kid, permissions)
     return {
         "pkg_dir": pkg_dir, "plugin_id": plugin_id, "digest": digest, "dev_pub": dev_pub, "dev_kid": dev_kid,
-        "signed": signed, "trust": trust, "grant": grant, "permissions": permissions,
+        "signed": True, "trust": trust, "grant": grant, "permissions": permissions,
         "manifest_path": man_path, "sig_path": sig_path, "artifact_path": art_path,
     }
 
@@ -182,10 +204,11 @@ def _bind_real_plugin_host_or_loader(
     pkgs: list[dict[str, object]], *, registry: PluginToolRegistry, config_root: Path, state_root: Path,
     health: CoreHealth, gate: ApprovalGate | None = None, breaker: ConnectionBreaker | None = None,
 ) -> tuple[PluginLoader, list, PluginHost | None, int]:
-    """Load real on-disk plugins using production ``PluginHost`` (Linux) or ``PluginLoader`` (Windows/macOS/no-crypto)."""
+    """Load real signed on-disk plugins via production ``PluginHost`` (Linux) or ``PluginLoader`` (Windows/macOS)."""
     assert FREE_THREADED
+    assert all(bool(p["signed"]) for p in pkgs), "unsigned plugin packages are refused"
     probe = GilProbe()
-    if sys.platform.startswith("linux") and all(bool(p["signed"]) for p in pkgs):
+    if sys.platform.startswith("linux"):
         config_root.mkdir(parents=True, exist_ok=True)
         _chmod_private(config_root, 0o700)
         plugins_cfg = config_root / "plugins"
@@ -298,9 +321,13 @@ def _start_live_mcp_stdio(test: unittest.TestCase, endpoint_path: str):
 
 
 class HarnessExtensionsProbe(unittest.TestCase):
+    def setUp(self) -> None:
+        if events_db.sqlite_wal_refusal() is not None and os.environ.get("RECURSION_ALLOW_SQLITE_WAL_STUB") != "1":
+            self.skipTest(f"native SQLite {sqlite3.sqlite_version} refused WAL; set RECURSION_ALLOW_SQLITE_WAL_STUB=1 to opt in")
+
     def test_real_disk_plugin_loader_host_gil_gate_and_mcp_inject_specs(self) -> None:
         tmp_dir = tempfile.mkdtemp(prefix="gv10b-ext-disk-")
-        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.addCleanup(_rmtree_strict, tmp_dir)
         state_dir, runtime_dir = Path(tmp_dir) / "state", Path(tmp_dir) / "runtime"
         pkg_dir, cfg_dir = Path(tmp_dir) / "pkg_loader_demo", Path(tmp_dir) / "mcp_cfg"
         cfg_dir.mkdir(parents=True)
@@ -312,10 +339,7 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
         parsed_manifest = parse_manifest(disk_manifest)
         self.assertEqual(parsed_manifest.plugin_id, "loader_demo")
-        if not pkg["signed"]:
-            with self.assertRaises(PluginRefused) as no_crypto:
-                TrustStore({"dev": str(pkg["dev_pub"])}).classify(parsed_manifest, "00" * 64)
-            self.assertEqual(no_crypto.exception.code, "signature_backend_unavailable")
+        _verify_ed25519_package_signature(self, pkg, parsed_manifest, disk_sig)
 
         # Verify polyglot_abi default-deny admission refusal for ungranted capabilities.
         with self.assertRaises(polyglot_abi.Refused) as denied_cap:
@@ -327,15 +351,11 @@ class HarnessExtensionsProbe(unittest.TestCase):
 
         # Verify real PluginLoader.doctor, tamper refusal, and unbound-grant refusal using ONLY real GilProbe().
         real_probe = GilProbe()
-        doc_loader = PluginLoader(
-            pkg["trust"], {"loader_demo": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=real_probe,
-        )
+        doc_loader = PluginLoader(pkg["trust"], {"loader_demo": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=real_probe)
         findings = doc_loader.doctor(disk_manifest, disk_sig, disk_artifact, package_dir=pkg_dir)
         self.assertTrue(any(f["code"] == "manifest_ok" for f in findings), findings)
 
-        tamper_loader = PluginLoader(
-            pkg["trust"], {"loader_demo": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=real_probe,
-        )
+        tamper_loader = PluginLoader(pkg["trust"], {"loader_demo": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=real_probe)
         with self.assertRaises(PluginRefused) as tampered:
             tamper_loader.load(disk_manifest, disk_sig, disk_artifact + b"# tampered\n", package_dir=pkg_dir)
         if FREE_THREADED:
@@ -372,13 +392,35 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     [pkg], registry=provider.runtime.plugins, config_root=Path(tmp_dir) / "host_cfg",
                     state_root=rt.state_dir, health=CoreHealth(),
                 )
-                self.addCleanup(lambda: host.close() if host is not None else None)
-                self.assertEqual((added, loaded.plugin_id, loaded.permissions), (1, "loader_demo", ("read", "tool")))
-                if pkg["signed"]:
+                try:
+                    if sys.platform.startswith("linux"):
+                        self.assertIsNotNone(host)
+                    else:
+                        self.assertIsNone(host)
+                    self.assertEqual((added, loaded.plugin_id, loaded.permissions), (1, "loader_demo", ("read", "tool")))
                     self.assertEqual((loaded.trust, loaded.package_verified), ("signed", True))
-                self.assertEqual(len(loader.active_plugins()), 1)
+                    self.assertEqual(len(loader.active_plugins()), 1)
+                    with rt.checked_api() as api:
+                        listed = api.call("ext.tools.list", {})
+                        self.assertEqual(listed["code"], "ok", listed)
+                        self.assertIn("plugin_loader_demo_transform", [t["mcp_name"] for t in listed["plugin_tools"]])
+                        invoked = api.call(
+                            "ext.plugin.call", {"mcp_name": "plugin_loader_demo_transform", "arguments": {"text": "gv10b"}},
+                        )
+                        self.assertEqual((invoked["code"], invoked["result"]), ("ok", {"upper": "GV10B"}))
+                        ungranted = api.call(
+                            "ext.plugin.call",
+                            {"mcp_name": "plugin_loader_demo_transform", "arguments": {"text": "gv10b"},
+                             "requested_capabilities": "network.egress"},
+                        )
+                        self.assertEqual((ungranted["code"], ungranted["reason"]), ("scope_refused", "undeclared_capability"))
+                        self.assertEqual(rt.server.accepted, 1)
+                finally:
+                    if host is not None:
+                        host.close()
             else:
                 # On GIL-enabled builds, real PluginLoader + real GilProbe MUST refuse and poison CoreHealth.
+                # Option A (no manual lambda tool shortcut): ext.tools.list omits it and ext.plugin.call refuses.
                 gil_health = CoreHealth()
                 gil_loader = PluginLoader(
                     pkg["trust"], {"loader_demo": pkg["grant"]}, ReservedEffects(), gil_health, gil_probe=real_probe,
@@ -388,24 +430,12 @@ class HarnessExtensionsProbe(unittest.TestCase):
                 self.assertEqual(gil_refused.exception.code, "core_poisoned_gil_enabled")
                 self.assertTrue(str(gil_health.poisoned or "").startswith("gil_enabled_after_load:"))
                 self.assertEqual(len(gil_loader.active_plugins()), 0)
-                provider.runtime.plugins.register_tool(
-                    plugin_id="loader_demo", tool_name="transform",
-                    handler=lambda args: {"upper": str(args["text"]).upper()},
-                    declaration=polyglot_abi.Declaration(needs=("plugin.tool",)),
-                    grant=polyglot_abi.HostGrant(capabilities=("plugin.tool",)),
-                    input_schema={"type": "object", "properties": {"text": {"type": "string", "minLength": 1}},
-                                  "required": ["text"], "additionalProperties": False},
-                )
-
-            with rt.checked_api() as api:
-                listed = api.call("ext.tools.list", {})
-                self.assertEqual(listed["code"], "ok", listed)
-                self.assertIn("plugin_loader_demo_transform", [t["mcp_name"] for t in listed["plugin_tools"]])
-                invoked = api.call(
-                    "ext.plugin.call", {"mcp_name": "plugin_loader_demo_transform", "arguments": {"text": "gv10b"}},
-                )
-                self.assertEqual((invoked["code"], invoked["result"]), ("ok", {"upper": "GV10B"}))
-                self.assertEqual(rt.server.accepted, 1)
+                with rt.checked_api() as api:
+                    listed = api.call("ext.tools.list", {})
+                    self.assertEqual(listed["code"], "ok", listed)
+                    self.assertNotIn("plugin_loader_demo_transform", [t["mcp_name"] for t in listed["plugin_tools"]])
+                    refused = api.call("ext.plugin.call", {"mcp_name": "plugin_loader_demo_transform", "arguments": {"text": "gv10b"}})
+                    self.assertEqual((refused["code"], refused["reason"], rt.server.accepted), ("scope_refused", "tool_not_granted", 1))
 
             live_ep = rt.endpoint_path
             for engine in ("claude_code", "codex", "opencode"):
@@ -418,19 +448,16 @@ class HarnessExtensionsProbe(unittest.TestCase):
                         rec = parsed["mcp"]["recursion"]
                         self.assertEqual((rec["type"], rec["enabled"]), ("local", True))
                         self.assertEqual(rec["command"], [sys.executable, "-m", MCP_MODULE, "--socket", live_ep])
-                        self.assertEqual(rec["environment"][ENV_MCP_EXTENSIONS], "1")
-                        self.assertEqual(rec["environment"][ENV_CONTROL_SOCKET], live_ep)
+                        self.assertEqual((rec["environment"][ENV_MCP_EXTENSIONS], rec["environment"][ENV_CONTROL_SOCKET]), ("1", live_ep))
                     else:
                         rec = parsed["mcpServers"]["recursion"]
-                        self.assertEqual(rec["command"], sys.executable)
-                        self.assertEqual(rec["args"], ["-m", MCP_MODULE, "--socket", live_ep])
-                        self.assertEqual(rec["env"][ENV_MCP_EXTENSIONS], "1")
-                        self.assertEqual(rec["env"][ENV_CONTROL_SOCKET], live_ep)
+                        self.assertEqual((rec["command"], rec["args"]), (sys.executable, ["-m", MCP_MODULE, "--socket", live_ep]))
+                        self.assertEqual((rec["env"][ENV_MCP_EXTENSIONS], rec["env"][ENV_CONTROL_SOCKET]), ("1", live_ep))
             self.assertEqual(os.listdir(cfg_dir), [])
 
     def test_crossos_cli_module_mcp_stdio_17_tool_inventory_and_approval_digest_over_real_transport(self) -> None:
         tmp_dir = tempfile.mkdtemp(prefix="gv10b-ext-mcp-")
-        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.addCleanup(_rmtree_strict, tmp_dir)
         state_dir, runtime_dir = Path(tmp_dir) / "state", Path(tmp_dir) / "runtime"
         pkg_t = _write_disk_plugin_package(Path(tmp_dir) / "pkg_transform", plugin_id="loader_demo", source_text=_TRANSFORM_PLUGIN_SRC)
         pkg_o = _write_disk_plugin_package(Path(tmp_dir) / "pkg_ops", plugin_id="ops", source_text=_ORDER_PLUGIN_SRC)
@@ -450,104 +477,123 @@ class HarnessExtensionsProbe(unittest.TestCase):
         seen_orders: list[dict] = []
         with compose_local_runtime(state_dir, runtime_dir) as rt:
             provider = mcp_hooks.provider_of(rt.hooks)
-            if FREE_THREADED:
-                _loader, (_loaded_t, loaded_ops), host, added = _bind_real_plugin_host_or_loader(
-                    [pkg_t, pkg_o], registry=provider.runtime.plugins, config_root=Path(tmp_dir) / "host_cfg",
-                    state_root=rt.state_dir, health=health, gate=gate, breaker=breaker,
-                )
-                self.addCleanup(lambda: host.close() if host is not None else None)
-                self.assertEqual(added, 2)
-                seen_orders = loaded_ops.module.SEEN
-            else:
-                provider.runtime.plugins.set_security(health=health, gate=gate, breaker=breaker, gil_probe=GilProbe())
-                provider.runtime.plugins.register_tool(
-                    plugin_id="loader_demo", tool_name="transform",
-                    handler=lambda args: {"upper": str(args["text"]).upper()},
-                    declaration=polyglot_abi.Declaration(needs=("plugin.tool",)),
-                    grant=polyglot_abi.HostGrant(capabilities=("plugin.tool",)),
-                    input_schema={"type": "object", "properties": {"text": {"type": "string", "minLength": 1}},
-                                  "required": ["text"], "additionalProperties": False},
-                )
-                provider.runtime.plugins.register_tool(
-                    plugin_id="ops", tool_name="submit_order",
-                    handler=lambda args: (seen_orders.append(dict(args)), {"accepted": True, "qty": args["qty"]})[1],
-                    declaration=polyglot_abi.Declaration(needs=("plugin.tool",)),
-                    grant=polyglot_abi.HostGrant(capabilities=("plugin.tool",)),
-                    input_schema={"type": "object", "properties": {"qty": {"type": "integer", "minimum": 1}},
-                                  "required": ["qty"], "additionalProperties": False},
-                    connection="conn-gv10b", requires_approval=True, effect_kind="order.submit",
-                    read_only=False, destructive=True,
+            host: PluginHost | None = None
+            try:
+                if FREE_THREADED:
+                    _loader, (_loaded_t, loaded_ops), host, added = _bind_real_plugin_host_or_loader(
+                        [pkg_t, pkg_o], registry=provider.runtime.plugins, config_root=Path(tmp_dir) / "host_cfg",
+                        state_root=rt.state_dir, health=health, gate=gate, breaker=breaker,
+                    )
+                    if sys.platform.startswith("linux"):
+                        self.assertIsNotNone(host)
+                    self.assertEqual(added, 2)
+                    seen_orders = loaded_ops.module.SEEN
+                else:
+                    # Option A: never register hand-wired lambda plugin shortcuts on GIL builds.
+                    provider.runtime.plugins.set_security(health=health, gate=gate, breaker=breaker, gil_probe=GilProbe())
+
+                _register_six_inventory_tools(provider.runtime.plugins)
+                provider.runtime.mcp_client.register_server(
+                    AllowlistedMcpServer(server_id="peer-1", transport="pipe", stream_factory=_pipe_peer_factory("live-peer-1"))
                 )
 
-            _register_six_inventory_tools(provider.runtime.plugins)
-            provider.runtime.mcp_client.register_server(
-                AllowlistedMcpServer(server_id="peer-1", transport="pipe", stream_factory=_pipe_peer_factory("live-peer-1"))
-            )
+                proc, client = _start_live_mcp_stdio(self, rt.endpoint_path)
+                tool_names = [t["name"] for t in client.list_tools(deadline_s=8.0)]
+                self.assertGreaterEqual(len(tool_names), 17, tool_names)
+                expected_names = (
+                    _BASE_17_TOOLS | {"plugin_loader_demo_transform", "plugin_ops_submit_order"}
+                    if FREE_THREADED else _BASE_17_TOOLS
+                )
+                self.assertTrue(expected_names <= set(tool_names))
 
-            proc, client = _start_live_mcp_stdio(self, rt.endpoint_path)
-            tool_names = [t["name"] for t in client.list_tools(deadline_s=8.0)]
-            self.assertGreaterEqual(len(tool_names), 17, tool_names)
-            self.assertTrue((_BASE_17_TOOLS | {"plugin_loader_demo_transform", "plugin_ops_submit_order"}) <= set(tool_names))
+                cm = client.call_tool(
+                    "recursion_codemode_run_cell",
+                    {"source": "result = {'sum': sum(inputs['v'])}", "inputs": {"v": [5, 7]}, "grants": "kv.v"},
+                )
+                self.assertFalse(cm["isError"], cm)
+                self.assertEqual(cm["structuredContent"]["result"], {"sum": 12})
 
-            cm = client.call_tool(
-                "recursion_codemode_run_cell",
-                {"source": "result = {'sum': sum(inputs['v'])}", "inputs": {"v": [5, 7]}, "grants": "kv.v"},
-            )
-            self.assertFalse(cm["isError"], cm)
-            self.assertEqual(cm["structuredContent"]["result"], {"sum": 12})
+                ext = client.call_tool(
+                    "recursion_mcp_client_call",
+                    {"server_id": "peer-1", "action": "call_tool", "tool_name": "recursion_run_list", "arguments": {}},
+                )
+                self.assertFalse(ext["isError"], ext)
+                self.assertEqual(ext["structuredContent"]["result"]["structuredContent"]["runs"][0]["run_id"], "live-peer-1")
 
-            dyn = client.call_tool("plugin_loader_demo_transform", {"text": "gv10b-live"})
-            self.assertFalse(dyn["isError"], dyn)
-            self.assertEqual(dyn["structuredContent"]["result"], {"upper": "GV10B-LIVE"})
+                safe_effect = build_plugin_effect(
+                    plugin_id="ops", tool_name="submit_order", kind="order.submit", run_id="run-gv10b",
+                    connection="conn-gv10b", scope=_SCOPE, currency="USD", amount_minor=200, arguments={"qty": 2},
+                )
+                forged_effect = build_plugin_effect(
+                    plugin_id="ops", tool_name="submit_order", kind="order.submit", run_id="run-gv10b",
+                    connection="conn-gv10b", scope=_SCOPE, currency="USD", amount_minor=200, arguments={"qty": 99},
+                )
+                self.assertIn("arguments_sha256", safe_effect["payload"])
+                self.assertNotEqual(safe_effect["payload"]["arguments_sha256"], forged_effect["payload"]["arguments_sha256"])
 
-            ext = client.call_tool(
-                "recursion_mcp_client_call",
-                {"server_id": "peer-1", "action": "call_tool", "tool_name": "recursion_run_list", "arguments": {}},
-            )
-            self.assertFalse(ext["isError"], ext)
-            self.assertEqual(ext["structuredContent"]["result"]["structuredContent"]["runs"][0]["run_id"], "live-peer-1")
+                if FREE_THREADED:
+                    dyn = client.call_tool("plugin_loader_demo_transform", {"text": "gv10b-live"})
+                    self.assertFalse(dyn["isError"], dyn)
+                    self.assertEqual(dyn["structuredContent"]["result"], {"upper": "GV10B-LIVE"})
 
-            # Real approval + arguments_sha256 + tamper + forged + replay verification over live MCP stdio.
-            no_apr = client.call_tool("plugin_ops_submit_order", {"qty": 2})
-            self.assertTrue(no_apr["isError"])
-            self.assertEqual(no_apr["structuredContent"]["reason"], "approval_required")
+                    no_apr = client.call_tool("plugin_ops_submit_order", {"qty": 2})
+                    self.assertEqual((no_apr["isError"], no_apr["structuredContent"]["reason"]), (True, "approval_required"))
 
-            safe_effect = build_plugin_effect(
-                plugin_id="ops", tool_name="submit_order", kind="order.submit", run_id="run-gv10b",
-                connection="conn-gv10b", scope=_SCOPE, currency="USD", amount_minor=200, arguments={"qty": 2},
-            )
-            self.assertIn("arguments_sha256", safe_effect["payload"])
-            approval_id, digest = gate.request(safe_effect)
-            gate.decide(approval_id, digest, "op-secret", True)
+                    approval_id, digest = gate.request(safe_effect)
+                    gate.decide(approval_id, digest, "op-secret", True)
 
-            tampered = client.call_tool("plugin_ops_submit_order", {"qty": 99, "approval_id": approval_id, "effect": safe_effect})
-            self.assertTrue(tampered["isError"])
-            self.assertEqual(tampered["structuredContent"]["reason"], "effect_arguments_mismatch")
+                    tampered = client.call_tool("plugin_ops_submit_order", {"qty": 99, "approval_id": approval_id, "effect": safe_effect})
+                    self.assertEqual((tampered["isError"], tampered["structuredContent"]["reason"]), (True, "effect_arguments_mismatch"))
 
-            forged_effect = build_plugin_effect(
-                plugin_id="ops", tool_name="submit_order", kind="order.submit", run_id="run-gv10b",
-                connection="conn-gv10b", scope=_SCOPE, currency="USD", amount_minor=200, arguments={"qty": 99},
-            )
-            forged = client.call_tool(
-                "recursion_plugin_tool_call",
-                {"plugin_id": "ops", "tool_name": "submit_order", "arguments": {"qty": 99},
-                 "approval_id": approval_id, "effect": forged_effect},
-            )
-            self.assertTrue(forged["isError"])
-            self.assertEqual(forged["structuredContent"]["reason"], "approval_digest_mismatch")
-            self.assertEqual(seen_orders, [])
+                    forged = client.call_tool(
+                        "recursion_plugin_tool_call",
+                        {"plugin_id": "ops", "tool_name": "submit_order", "arguments": {"qty": 99},
+                         "approval_id": approval_id, "effect": forged_effect},
+                    )
+                    self.assertEqual((forged["isError"], forged["structuredContent"]["reason"], seen_orders), (True, "approval_digest_mismatch", []))
 
-            ok = client.call_tool("plugin_ops_submit_order", {"qty": 2, "approval_id": approval_id, "effect": safe_effect})
-            self.assertFalse(ok["isError"], ok)
-            self.assertEqual(ok["structuredContent"]["result"], {"accepted": True, "qty": 2})
-            self.assertEqual(ok["structuredContent"]["approval_digest"], digest)
+                    ok = client.call_tool("plugin_ops_submit_order", {"qty": 2, "approval_id": approval_id, "effect": safe_effect})
+                    self.assertFalse(ok["isError"], ok)
+                    self.assertEqual((ok["structuredContent"]["result"], ok["structuredContent"]["approval_digest"]), ({"accepted": True, "qty": 2}, digest))
 
-            replay = client.call_tool("plugin_ops_submit_order", {"qty": 2, "approval_id": approval_id, "effect": safe_effect})
-            self.assertTrue(replay["isError"])
-            self.assertEqual(replay["structuredContent"]["reason"], "approval_replayed")
+                    replay = client.call_tool("plugin_ops_submit_order", {"qty": 2, "approval_id": approval_id, "effect": safe_effect})
+                    self.assertEqual((replay["isError"], replay["structuredContent"]["reason"]), (True, "approval_replayed"))
+                else:
+                    self.assertNotIn("plugin_loader_demo_transform", tool_names)
+                    self.assertNotIn("plugin_ops_submit_order", tool_names)
+                    no_shortcut = client.call_tool(
+                        "recursion_plugin_tool_call",
+                        {"plugin_id": "loader_demo", "tool_name": "transform", "arguments": {"text": "gv10b-live"}},
+                    )
+                    self.assertEqual((no_shortcut["isError"], no_shortcut["structuredContent"]["reason"]), (True, "tool_not_granted"))
 
-            client.close()
-            self.assertEqual(proc.wait(timeout=8), 0)
+                    with self.assertRaises(PluginRefused) as missing_err:
+                        gate.take("apr-missing", safe_effect)
+                    self.assertEqual(missing_err.exception.code, "approval_required")
+                    approval_id, digest = gate.request(safe_effect)
+                    with self.assertRaises(PluginRefused) as pending_err:
+                        gate.take(approval_id, safe_effect)
+                    self.assertEqual(pending_err.exception.code, "approval_not_granted")
+                    gate.decide(approval_id, digest, "op-secret", True)
+                    with self.assertRaises(PluginRefused) as forged_err:
+                        gate.take(approval_id, forged_effect)
+                    self.assertEqual(forged_err.exception.code, "approval_digest_mismatch")
+                    self.assertEqual(gate.take(approval_id, safe_effect), digest)
+                    with self.assertRaises(PluginRefused) as replay_err:
+                        gate.take(approval_id, safe_effect)
+                    self.assertEqual(replay_err.exception.code, "approval_replayed")
+                    no_ops = client.call_tool(
+                        "recursion_plugin_tool_call",
+                        {"plugin_id": "ops", "tool_name": "submit_order", "arguments": {"qty": 2},
+                         "approval_id": approval_id, "effect": safe_effect},
+                    )
+                    self.assertEqual((no_ops["isError"], no_ops["structuredContent"]["reason"]), (True, "tool_not_granted"))
+
+                client.close()
+                self.assertEqual(proc.wait(timeout=8), 0)
+            finally:
+                if host is not None:
+                    host.close()
 
     def test_codemode_cell_widget_bridge_and_s0_host_only_refusal(self) -> None:
         runtime = ExtensionRuntime()
@@ -613,29 +659,29 @@ class HarnessExtensionsProbe(unittest.TestCase):
         self.assertFalse(listed["isError"], listed)
         self.assertIn("recursion_run_list", [t["name"] for t in listed["structuredContent"]["tools"]])
 
-        called = dispatcher(
-            None, "recursion_mcp_client_call",
-            {"server_id": "gv10b-peer", "action": "call_tool", "tool_name": "recursion_run_list", "arguments": {}},
-        )
+        called = dispatcher(None, "recursion_mcp_client_call", {"server_id": "gv10b-peer", "action": "call_tool", "tool_name": "recursion_run_list", "arguments": {}})
         self.assertFalse(called["isError"], called)
         self.assertEqual(called["structuredContent"]["result"]["structuredContent"]["runs"][0]["run_id"], "gv10b-peer-run-1")
 
-        blocked = dispatcher(
-            None, "recursion_mcp_client_call",
-            {"server_id": "gv10b-peer", "action": "call_tool", "tool_name": "recursion_run_stop", "arguments": {"run_id": "x"}},
-        )
-        self.assertTrue(blocked["isError"])
-        self.assertEqual(blocked["structuredContent"]["reason"], "tool_not_allowlisted")
+        blocked = dispatcher(None, "recursion_mcp_client_call", {"server_id": "gv10b-peer", "action": "call_tool", "tool_name": "recursion_run_stop", "arguments": {"run_id": "x"}})
+        self.assertTrue(blocked["isError"] and blocked["structuredContent"]["reason"] == "tool_not_allowlisted")
 
         unlisted = dispatcher(None, "recursion_mcp_client_call", {"server_id": "unknown-srv", "action": "list_tools"})
-        self.assertTrue(unlisted["isError"])
-        self.assertEqual(unlisted["structuredContent"]["code"], "address_refused")
+        self.assertTrue(unlisted["isError"] and unlisted["structuredContent"]["code"] == "address_refused")
 
     def test_hyperopt_extension_load_ms_bound(self) -> None:
         tmp_dir = tempfile.mkdtemp(prefix="gv10b-ext-bench-")
-        self.addCleanup(shutil.rmtree, tmp_dir, True)
+        self.addCleanup(_rmtree_strict, tmp_dir)
         state_dir, runtime_dir = Path(tmp_dir) / "state", Path(tmp_dir) / "runtime"
         pkg = _write_disk_plugin_package(Path(tmp_dir) / "pkg_bench_ext", plugin_id="bench_ext", source_text=_BENCH_PLUGIN_SRC)
+        bench_manifest = parse_manifest(Path(pkg["manifest_path"]).read_bytes())
+        bench_sig = Path(pkg["sig_path"]).read_text(encoding="ascii").strip() if pkg["sig_path"] else None
+        sig_verified = _verify_ed25519_package_signature(self, pkg, bench_manifest, bench_sig)
+        platform_unsupported_verified = False
+        if os.name == "nt":
+            with self.assertRaises(PlatformUnsupported):
+                PluginHost(Path(tmp_dir) / "bench_win_cfg", state_dir, gil_probe=GilProbe())
+            platform_unsupported_verified = True
         required_tools = set(_BASE_17_TOOLS) | ({"plugin_bench_ext_echo"} if FREE_THREADED else set())
 
         with compose_local_runtime(state_dir, runtime_dir) as rt:
@@ -651,15 +697,11 @@ class HarnessExtensionsProbe(unittest.TestCase):
                     init_host.close()
                 self.assertEqual(init_added, 1)
             else:
-                gil_loader = PluginLoader(
-                    pkg["trust"], {"bench_ext": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=GilProbe(),
-                )
+                gil_loader = PluginLoader(pkg["trust"], {"bench_ext": pkg["grant"]}, ReservedEffects(), CoreHealth(), gil_probe=GilProbe())
                 with self.assertRaises(PluginRefused) as gil_err:
                     gil_loader.load(
-                        Path(pkg["manifest_path"]).read_bytes(),
-                        Path(pkg["sig_path"]).read_text(encoding="ascii").strip() if pkg["sig_path"] else None,
-                        Path(pkg["artifact_path"]).read_bytes(),
-                        package_dir=Path(pkg["pkg_dir"]),
+                        Path(pkg["manifest_path"]).read_bytes(), Path(pkg["sig_path"]).read_text(encoding="ascii").strip(),
+                        Path(pkg["artifact_path"]).read_bytes(), package_dir=Path(pkg["pkg_dir"]),
                     )
                 self.assertEqual(gil_err.exception.code, "core_poisoned_gil_enabled")
 
@@ -674,9 +716,14 @@ class HarnessExtensionsProbe(unittest.TestCase):
                         [pkg], registry=provider.runtime.plugins, config_root=Path(tmp_dir) / "bench_host_cfg",
                         state_root=rt.state_dir, health=CoreHealth(),
                     )
-                    if host is not None:
-                        host_used = True
-                        host.close()
+                    try:
+                        if sys.platform.startswith("linux"):
+                            self.assertIsNotNone(host)
+                        if host is not None:
+                            host_used = True
+                    finally:
+                        if host is not None:
+                            host.close()
                     self.assertEqual(added, 1)
                 table = extension_tools.composed_extension_tool_table(rt.control)
                 polyglot_abi.admit(
@@ -708,17 +755,26 @@ class HarnessExtensionsProbe(unittest.TestCase):
         p95_ms = _percentile(samples_ms, 0.95)
         median_ms = samples_ms[len(samples_ms) // 2]
         limit_ms = 15.0
+        expected_host = FREE_THREADED and sys.platform.startswith("linux")
+        host_ok = host_used is expected_host
+        passed = (p95_ms <= limit_ms) and sig_verified and host_ok
         metrics = {
             "probe": "model_consumes_harness_extensions", "metric": "load_ms",
             "value": round(p95_ms, 3), "p95_ms": round(p95_ms, 3), "median_ms": round(median_ms, 3),
             "limit": limit_ms, "unit": "ms", "samples": sample_count, "warmups": 6, "rounds": rounds,
             "real_gil_probe": True, "gil_refusal_verified": not FREE_THREADED,
+            "platform_unsupported_verified": platform_unsupported_verified,
             "plugin_loaded_from_disk": FREE_THREADED, "plugin_host_used": host_used,
-            "signature_verified": bool(pkg["signed"]), "tool_inventory_count": tool_inventory_count,
+            "manual_tool_shortcut_used": False,
+            "signature_verified": sig_verified, "tool_inventory_count": tool_inventory_count,
             "real_local_transport": True, "transport_kind": transport_kind,
-            "server_accepted": server_accepted, "passed": p95_ms <= limit_ms,
+            "server_accepted": server_accepted,
+            "sqlite_version": _NATIVE_SQLITE_VERSION, "sqlite_stubbed": _SQLITE_STUBBED,
+            "passed": passed,
         }
         print(json.dumps(metrics, sort_keys=True), flush=True)
+        self.assertTrue(sig_verified)
+        self.assertTrue(host_ok, f"plugin_host_used={host_used} expected={expected_host}")
         self.assertLessEqual(p95_ms, limit_ms, f"load_ms p95={p95_ms:.3f}ms exceeded {limit_ms}ms")
 
 

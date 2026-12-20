@@ -29,7 +29,8 @@
 //     browser_presented_verified: false, live_dom_verified: false, pixels_verified: false,
 //     reused_dom_nodes: 0, tail_append_frames: 0, and canvas_patch_frames: 0.
 
-import { realpathSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -100,7 +101,17 @@ function withUserLocalBinPath(env, platform = process.platform) {
   return { ...env, PATH: curPath ? `${curPath}${delimiter}${localBin}` : localBin };
 }
 
-export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
+function readReadyMeta(readyFile) {
+  if (!readyFile) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(readyFile, "utf8").trim());
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function evaluateSurfaceFps(measured, minFps = MIN_FPS, { requireUnstubbed = false } = {}) {
   const limit = Number.isFinite(minFps) && minFps >= MIN_FPS ? minFps : MIN_FPS;
   const maxP50 = round3(1000.0 / limit);
   const endToEndFps = measured && typeof measured.end_to_end_fps === "number" ? measured.end_to_end_fps : Number.NaN;
@@ -129,6 +140,14 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
   const browserPresented = Boolean(measured && measured.browser_presented === true);
   const browserPresentedVerified = Boolean(measured && measured.browser_presented_verified === true);
   const productionTranscriptVerified = Boolean(measured && measured.production_transcript_verified === true);
+  const nativeViewsServed = Boolean(measured && measured.native_views_served === true);
+  const runtimeMode = typeof measured?.runtime_mode === "string" && measured.runtime_mode
+    ? measured.runtime_mode
+    : null;
+  const sqliteVersion = typeof measured?.sqlite_version === "string" && measured.sqlite_version
+    ? measured.sqlite_version
+    : null;
+  const sqliteStubbed = Boolean(measured && measured.sqlite_stubbed === true);
   const liveServer = Boolean(measured && measured.live_server === true);
   const liveHttpVerified = Boolean(measured && measured.live_http_verified === true);
   const pixelsVerified = Boolean(measured && measured.pixels_verified === true);
@@ -144,6 +163,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
       && browserPresented
       && browserPresentedVerified
       && productionTranscriptVerified
+      && nativeViewsServed
       && pixelsVerified
       && liveDomVerified
       && cdpErrors === 0
@@ -154,6 +174,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
     )
     : (
       surfaceMode === "live_loopback_http"
+      && nativeViewsServed
       && !browserAvailable
       && !browserPresented
       && !browserPresentedVerified
@@ -165,6 +186,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
       && canvasPatchFrames === 0
     );
 
+  const runtimeOk = runtimeMode === "compose_local_runtime" && (!requireUnstubbed || !sqliteStubbed);
   const ok = Number.isFinite(fps) && fps >= limit
     && Number.isFinite(endToEndFps) && endToEndFps >= limit
     && Number.isFinite(serverFetchFps) && serverFetchFps >= limit
@@ -175,7 +197,7 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
     && Number.isFinite(frameP95Ms) && frameP95Ms >= frameP50Ms && frameP95Ms <= maxTailP95
     && Number.isFinite(frameP99Ms) && frameP99Ms >= frameP95Ms
     && frames >= MIN_FPS && samples === frames && rounds === HONEST_ROUNDS
-    && liveServer && liveHttpVerified && VALID_SURFACE_MODES.has(surfaceMode)
+    && liveServer && liveHttpVerified && runtimeOk && VALID_SURFACE_MODES.has(surfaceMode)
     && modeGatesOk;
 
   const roundedFps = Number.isFinite(fps) ? round2(fps) : 0;
@@ -199,6 +221,10 @@ export function evaluateSurfaceFps(measured, minFps = MIN_FPS) {
     browser_available: browserAvailable, browser_presented: browserPresented,
     browser_presented_verified: browserPresentedVerified,
     production_transcript_verified: productionTranscriptVerified,
+    native_views_served: nativeViewsServed,
+    runtime_mode: runtimeMode,
+    sqlite_version: sqliteVersion,
+    sqlite_stubbed: sqliteStubbed,
     live_server: liveServer,
     live_http_verified: liveHttpVerified, live_dom_verified: liveDomVerified,
     pixels_verified: pixelsVerified,
@@ -274,8 +300,31 @@ async function verifyLiveServerAssets(server, deadlineAt) {
   const jsRes = await fetch(`${server.origin}/workspace/app.js`, { headers: authHeaders, signal: sig() });
   if (jsRes.status !== 200) throw new Error(`GET /workspace/app.js failed with HTTP ${jsRes.status}`);
   const jsText = await jsRes.text();
-  if (!jsText.includes("export function paintPlan") || !jsText.includes("export function widgetSet")) {
-    throw new Error("GET /workspace/app.js missing paintPlan/widgetSet exports");
+  if (!jsText.includes("export function paintPlan") || !jsText.includes("export function widgetSet")
+      || !jsText.includes('export { renderTranscript } from "/workspace/views.js";')) {
+    throw new Error("GET /workspace/app.js missing paintPlan/widgetSet/renderTranscript exports");
+  }
+
+  const unauthSameOrigin = { Origin: server.origin, "Sec-Fetch-Site": "same-origin" };
+  const nativeModules = [
+    ["/workspace/sanitize.js", "export function sanitize"],
+    ["/workspace/model.js", "export function conditionsFor"],
+    ["/workspace/views.js", "export function renderTranscript"],
+  ];
+  for (const [modPath, marker] of nativeModules) {
+    const unauthMod = await fetch(`${server.origin}${modPath}`, { headers: unauthSameOrigin, signal: sig() });
+    if (unauthMod.status !== 401) {
+      throw new Error(`LoopbackGUI unauthenticated GET ${modPath} expected 401, got ${unauthMod.status}`);
+    }
+    await unauthMod.text();
+
+    const modRes = await fetch(`${server.origin}${modPath}`, { headers: authHeaders, signal: sig() });
+    if (modRes.status !== 200) throw new Error(`GET ${modPath} failed with HTTP ${modRes.status}`);
+    const modType = modRes.headers.get("content-type") || "";
+    const modText = await modRes.text();
+    if (!modType.includes("text/javascript") || !modText.includes(marker)) {
+      throw new Error(`GET ${modPath} missing text/javascript content-type or expected export`);
+    }
   }
 
   const bootRes = await fetch(`${server.origin}/api/workspace/bootstrap`, { headers: authHeaders, signal: sig() });
@@ -284,9 +333,10 @@ async function verifyLiveServerAssets(server, deadlineAt) {
   if (!boot?.connection?.live) {
     throw new Error("GET /api/workspace/bootstrap reported connection.live !== true");
   }
+  return true;
 }
 
-async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, deadlineAt }) {
+async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, deadlineAt, requireUnstubbed = false }) {
   const remaining = () => {
     const left = deadlineAt - Date.now();
     if (left <= 0) throw new Error("Surface FPS probe exceeded internal deadline");
@@ -359,8 +409,9 @@ async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, 
       && data.opaqueReadbackCheckpoints === data.expectedReadbackCheckpoints
       && data.canvasWidth > 0 && data.canvasHeight > 0;
     const productionTranscriptVerified = Boolean(data.productionTranscriptVerified);
+    const nativeViewsServed = Boolean(data.nativeViewsServed);
     const browserPresentedVerified = pixelsVerified && Boolean(data.liveDomVerified)
-      && productionTranscriptVerified && cdpErrors.length === 0;
+      && productionTranscriptVerified && nativeViewsServed && cdpErrors.length === 0;
 
     return evaluateSurfaceFps({
       fps: e2eStats.fps,
@@ -378,6 +429,10 @@ async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, 
       surface_mode: "real_browser_cdp", browser_available: true,
       browser_presented: true, browser_presented_verified: browserPresentedVerified,
       production_transcript_verified: productionTranscriptVerified,
+      native_views_served: nativeViewsServed,
+      runtime_mode: server.ready?.runtime_mode ?? null,
+      sqlite_version: server.ready?.sqlite_version ?? null,
+      sqlite_stubbed: Boolean(server.ready?.sqlite_stubbed),
       browser_name: browserInfo.name, browser_version: session.browserVersion,
       live_server: true, live_http_verified: true, live_dom_verified: Boolean(data.liveDomVerified),
       pixels_verified: pixelsVerified, ink_pixels: data.inkPixels,
@@ -385,13 +440,13 @@ async function runRealBrowserCdp(server, browserInfo, { frames, warmup, minFps, 
       reused_dom_nodes: data.reusedDomNodes, tail_append_frames: data.tailAppendFrames,
       canvas_patch_frames: data.canvasPatchFrames,
       reason: cdpErrors.length ? cdpErrors[0] : undefined,
-    }, minFps);
+    }, minFps, { requireUnstubbed });
   } finally {
     await session.close();
   }
 }
 
-async function runLiveLoopbackHttpFallback(server, { frames, warmup, minFps, deadlineAt }) {
+async function runLiveLoopbackHttpFallback(server, { frames, warmup, minFps, deadlineAt, nativeViewsServed = false }) {
   // Honest browserless fallback: exercises live compose_local_runtime LoopbackGUI HTTP
   // surface.compile diffs at >= 120 Hz, and NEVER fabricates DOM or canvas counts.
   const headers = {
@@ -464,6 +519,10 @@ async function runLiveLoopbackHttpFallback(server, { frames, warmup, minFps, dea
     surface_mode: "live_loopback_http", browser_available: false,
     browser_presented: false, browser_presented_verified: false,
     production_transcript_verified: false,
+    native_views_served: Boolean(nativeViewsServed),
+    runtime_mode: server.ready?.runtime_mode ?? null,
+    sqlite_version: server.ready?.sqlite_version ?? null,
+    sqlite_stubbed: Boolean(server.ready?.sqlite_stubbed),
     live_server: true,
     live_http_verified: httpPatchFrames === frames && lastPlain.includes(String(100 + frames - 1)),
     live_dom_verified: false, pixels_verified: false,
@@ -492,23 +551,65 @@ export async function measureSurfaceFps({
       server_fetch_fps: 0, end_to_end_fps: 0, frames: 0, samples: 0, rounds: HONEST_ROUNDS,
       surface_mode: "error", browser_available: false, browser_presented: false,
       browser_presented_verified: false, production_transcript_verified: false,
+      native_views_served: false, sqlite_version: null, sqlite_stubbed: false,
       live_server: false, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
       reason: "browser_required_but_unavailable",
     }, minFps);
   }
-  const server = await startLiveGuiServer(REPO_ROOT, { env, startupTimeoutMs: Math.min(30_000, deadlineAt - Date.now()) });
+  const readyDir = mkdtempSync(join(tmpdir(), "recursion-gui-ready-"));
+  const readyFile = join(readyDir, "ready.json");
+  const serverEnv = { ...env, RECURSION_GUI_READY_FILE: readyFile };
+  if (mustHaveBrowser) {
+    delete serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB;
+  } else if (serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB === undefined) {
+    serverEnv.RECURSION_ALLOW_SQLITE_WAL_STUB = "1";
+  }
+  let server = null;
   try {
-    await verifyLiveServerAssets(server, deadlineAt);
+    try {
+      server = await startLiveGuiServer(REPO_ROOT, {
+        env: serverEnv,
+        startupTimeoutMs: Math.min(30_000, deadlineAt - Date.now()),
+      });
+    } catch (err) {
+      const failMeta = readReadyMeta(readyFile);
+      if (err instanceof Error && failMeta) {
+        err.runtimeMode = typeof failMeta.runtime_mode === "string" ? failMeta.runtime_mode : null;
+        err.sqliteVersion = typeof failMeta.sqlite_version === "string" ? failMeta.sqlite_version : null;
+        err.sqliteStubbed = Boolean(failMeta.sqlite_stubbed);
+      }
+      throw err;
+    }
+    if (!server.ready || typeof server.ready !== "object") {
+      server.ready = readReadyMeta(readyFile) ?? {};
+    }
+    if (mustHaveBrowser && (server.ready.sqlite_stubbed === true || server.ready.runtime_mode !== "compose_local_runtime")) {
+      return evaluateSurfaceFps({
+        fps: 0, frame_mean_ms: 0, frame_p50_ms: 0, frame_p95_ms: 0, frame_p99_ms: 0,
+        server_fetch_fps: 0, end_to_end_fps: 0, frames: 0, samples: 0, rounds: HONEST_ROUNDS,
+        surface_mode: "error", browser_available: Boolean(browserInfo), browser_presented: false,
+        browser_presented_verified: false, production_transcript_verified: false,
+        native_views_served: false,
+        runtime_mode: server.ready.runtime_mode ?? null,
+        sqlite_version: server.ready.sqlite_version ?? null,
+        sqlite_stubbed: Boolean(server.ready.sqlite_stubbed),
+        live_server: true, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
+        reason: server.ready.sqlite_stubbed === true ? "sqlite_wal_stubbed_refused" : "full_runtime_required",
+      }, minFps);
+    }
+    const nativeViewsServed = await verifyLiveServerAssets(server, deadlineAt);
     if (browserInfo) {
       return await runRealBrowserCdp(server, browserInfo, {
         frames: effectiveFrames, warmup: effectiveWarmup, minFps, deadlineAt,
+        requireUnstubbed: mustHaveBrowser,
       });
     }
     return await runLiveLoopbackHttpFallback(server, {
-      frames: effectiveFrames, warmup: effectiveWarmup, minFps, deadlineAt,
+      frames: effectiveFrames, warmup: effectiveWarmup, minFps, deadlineAt, nativeViewsServed,
     });
   } finally {
-    await server.close();
+    if (server) await server.close();
+    rmSync(readyDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 }
 
@@ -534,6 +635,10 @@ if (isEntrypoint()) {
       server_fetch_fps: 0, end_to_end_fps: 0, frames: 0, samples: 0, rounds: HONEST_ROUNDS,
       surface_mode: "error", browser_available: false, browser_presented: false,
       browser_presented_verified: false, production_transcript_verified: false,
+      native_views_served: false,
+      runtime_mode: typeof err?.runtimeMode === "string" ? err.runtimeMode : null,
+      sqlite_version: typeof err?.sqliteVersion === "string" ? err.sqliteVersion : null,
+      sqlite_stubbed: Boolean(err?.sqliteStubbed),
       live_server: false, live_http_verified: false, live_dom_verified: false, pixels_verified: false,
       reason: message,
     });

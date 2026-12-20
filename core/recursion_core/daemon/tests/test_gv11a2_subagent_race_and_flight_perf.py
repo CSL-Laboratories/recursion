@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 import tempfile
 import unittest
 from typing import Any
 
+from recursion_core.daemon._crossos_registry import DurableLocalRunRegistry
+from recursion_core.events import db as events_db
+from recursion_core.hostos.persistence import persistence_for
 from recursion_core.sessions._daemon_bridge import DaemonSessionsBridge
 from recursion_core.sessions.store import SessionStore
 from recursion_core.sessions.subagents import CrossFamilyOrchestrator
@@ -268,6 +272,91 @@ class _FlightStoreExactBudgetTests(unittest.TestCase):
             reseeded = FlightBundleStore(sd, budget_bytes=budget)
             reseeded.seed_from_disk()
             self.assertEqual(len(reseeded._index), store.bundle_count())
+
+
+class _EphemeralInProcessSyncTests(unittest.TestCase):
+    def test_ephemeral_wal_commit_scoped_strictly_to_in_process_and_restores_full(self) -> None:
+        if events_db.sqlite_wal_refusal() is not None:
+            self.skipTest("host sqlite triggers intentional WAL refusal")
+        with tempfile.TemporaryDirectory(prefix="gv11a2-sync-") as tmp:
+            base_dir = pathlib.Path(tmp) / "state"
+            base_dir.mkdir(parents=True)
+            if os.name != "nt":
+                os.chmod(base_dir, 0o700)
+                sd = base_dir
+            else:
+                sd = pathlib.Path(persistence_for("win32").verify_state_root(str(base_dir), create=True, repair=True).path)
+            reg = DurableLocalRunRegistry(sd)
+            try:
+                assert reg._conn is not None
+                orig_conn = reg._conn
+                seen_pragmas: list[tuple[str, int]] = []
+
+                class _SpyConn:
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(orig_conn, name)
+
+                    def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                        if sql.startswith("INSERT INTO crossos_runs"):
+                            lvl = int(orig_conn.execute("PRAGMA synchronous").fetchone()[0])
+                            seen_pragmas.append((args[0][0], lvl))
+                        return orig_conn.execute(sql, *args, **kwargs)
+
+                reg._conn = _SpyConn()  # type: ignore[assignment]
+
+                # 1. Unkeyed in-process starting/running uses NORMAL (1) and restores FULL (2).
+                r1 = reg.put({"run_id": "inproc-1", "tenant": "t1", "engine": "recursion_loop", "state": "starting"})
+                self.assertEqual(orig_conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+
+                # 2. Scoped bridge subagent in-process commit uses NORMAL (1) and restores FULL (2).
+                with reg.ephemeral_in_process_commit():
+                    reg.put({
+                        "run_id": "inproc-sub", "tenant": "t1", "engine": "recursion_loop", "state": "running",
+                        "cgroup": "/in-process/recursion-run-inproc-sub.service",
+                        "start_key": {"tenant": "t1", "client_key": "bridge:nonce:subagent:s1", "engine": "recursion_loop", "prompt_sha256": "a" * 64},
+                    })
+                self.assertEqual(orig_conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+
+                # 3. Caller-supplied client_key (even forged 'bridge:...' prefix) stays FULL (2).
+                reg.put({
+                    "run_id": "inproc-forged", "tenant": "t1", "engine": "recursion_loop", "state": "starting",
+                    "start_key": {"tenant": "t1", "client_key": "bridge:forged", "engine": "recursion_loop", "prompt_sha256": "b" * 64},
+                })
+
+                # 4. External engine stays FULL (2) even inside ephemeral_in_process_commit().
+                with reg.ephemeral_in_process_commit():
+                    reg.put({"run_id": "ext-1", "tenant": "t1", "engine": "codex", "state": "starting"})
+
+                # 5. Stopped record stays FULL (2) even for recursion_loop inside ephemeral scope.
+                r1_run = reg.put({**r1, "state": "running", "cgroup": "/in-process/recursion-run-inproc-1.service"})
+                with reg.ephemeral_in_process_commit():
+                    reg.put({
+                        **r1_run, "state": "stopped",
+                        "stop": {"requested": True, "outcome": "stopped", "reason": "empty"},
+                        "stop_attestation": {
+                            "proof": "empty", "cgroup": r1_run["cgroup"],
+                            "cgroup_marker": r1_run["cgroup_marker"],
+                            "member_ids": [], "generation": r1_run["generation"],
+                        },
+                    })
+
+                self.assertEqual(
+                    seen_pragmas,
+                    [("inproc-1", 1), ("inproc-sub", 1), ("inproc-forged", 2), ("ext-1", 2), ("inproc-1", 1), ("inproc-1", 2)],
+                )
+                self.assertEqual(orig_conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+                reg._conn = orig_conn
+            finally:
+                reg.close()
+
+            # Reopening after restart confirms every row persisted cleanly across daemon restart.
+            reg2 = DurableLocalRunRegistry(sd)
+            try:
+                ids = {r["run_id"] for r in reg2.list()}
+                self.assertEqual(ids, {"inproc-1", "inproc-sub", "inproc-forged", "ext-1"})
+                self.assertEqual(reg2.get("inproc-1")["state"], "stopped")
+            finally:
+                reg2.close()
 
 
 if __name__ == "__main__":

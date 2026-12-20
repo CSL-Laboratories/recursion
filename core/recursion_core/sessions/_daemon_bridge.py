@@ -8,6 +8,7 @@ cascading Stops back through DaemonControl's real run.start and run.stop paths.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import secrets
@@ -182,8 +183,15 @@ class DaemonSessionsBridge:
             self._issued_keys[client_key] = owner
         depth = getattr(self._tls, "internal_start", 0)
         self._tls.internal_start = depth + 1
+        ephemeral_fn = getattr(self._registry, "ephemeral_in_process_commit", None)
+        ephemeral_ctx = (
+            ephemeral_fn()
+            if owner[0] == "subagent" and callable(ephemeral_fn)
+            else contextlib.nullcontext()
+        )
         try:
-            answer = self._control.call("run.start", params)
+            with ephemeral_ctx:
+                answer = self._control.call("run.start", params)
         finally:
             self._tls.internal_start = depth
         result = answer if isinstance(answer, Mapping) else {"code": "start_failed", "detail": "invalid_answer"}

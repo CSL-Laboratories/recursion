@@ -217,6 +217,16 @@ class DaemonSessionsBridge:
         return answer if isinstance(answer, Mapping) else {"code": "pending"}
 
     # -- outbound callbacks wired into CrossFamilyOrchestrator ------------------------------------
+    def _run_starter_active(self, run_id: str) -> bool:
+        starter = getattr(self._control, "starter", None) if self._control is not None else None
+        active_fn = getattr(starter, "active", None)
+        if not callable(active_fn):
+            return False
+        try:
+            return active_fn(run_id) is True
+        except Exception:  # noqa: BLE001 - fail-open so broken starter hooks cannot stall completion
+            return False
+
     def start_subagent_run(self, launch_payload: dict[str, Any]) -> dict[str, Any]:
         root_tid = launch_payload.get("root_thread_id")
         ses = self.orchestrator.store.get_session_by_thread(root_tid) if type(root_tid) is str else None
@@ -238,7 +248,9 @@ class DaemonSessionsBridge:
             return {"run_id": child_run_id, "status": "stopped"}
         if run is not None:
             terminal, result, error = _subagent_outcome_for_run(run)
-            if terminal is not None:
+            if terminal is not None and not (
+                terminal == "completed" and run.get("result") is None and self._run_starter_active(child_run_id)
+            ):
                 return {"run_id": child_run_id, "status": terminal, "result": result, "error": error}
         if code == "start_unconfirmed":
             detail = answer.get("detail")
@@ -650,15 +662,27 @@ class DaemonSessionsBridge:
         terminal, result, error = _subagent_outcome_for_run(run)
         if terminal is None:
             return
-        # If this run came from a non-full view (e.g. run.list), enrich with full observed result/output once.
+        # If this run came from a non-full view or lacks a route result, check whether RouteStarter
+        # is still committing result.json before enriching once from the registry.
         rid = run.get("run_id")
-        if run.get("output") is None and type(rid) is str and self._registry is not None:
+        effective_run: Mapping[str, Any] = run
+        if (run.get("output") is None or run.get("result") is None) and type(rid) is str and self._registry is not None:
+            if terminal == "completed" and run.get("result") is None and self._run_starter_active(rid):
+                return
             try:
                 full_run = self._read_observed_run(rid, full=True)
             except Exception:  # noqa: BLE001 - best-effort enrichment
                 full_run = None
             if isinstance(full_run, Mapping):
+                effective_run = full_run
                 full_term, full_res, full_err = _subagent_outcome_for_run(full_run)
                 if full_term is not None:
                     terminal, result, error = full_term, full_res, full_err
+        if (
+            terminal == "completed"
+            and effective_run.get("result") is None
+            and type(rid) is str
+            and self._run_starter_active(rid)
+        ):
+            return
         self.orchestrator.store.complete_subagent(subagent_id, status=terminal, result=result, error=error)

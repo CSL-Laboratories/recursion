@@ -125,6 +125,8 @@ def _local_serve(argv, *, prog: str = f"{PROG} local-serve") -> int:
 
 def _handle_local_serve(args) -> int:
     argv = []
+    if getattr(args, "routes_config", None):
+        argv.extend(["--routes", args.routes_config])
     if getattr(args, "state_dir", None):
         argv.extend(["--state-dir", args.state_dir])
     if getattr(args, "runtime_dir", None):

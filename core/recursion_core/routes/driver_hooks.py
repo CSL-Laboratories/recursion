@@ -264,6 +264,21 @@ FACTORIES = {
 DIRECT_LOOP_FACTORIES = {"recursion_loop": recursion_loop_factory}
 
 
+def _make_cli_fleet_factory(engine: str):
+    """Construct the configured Grok Build variant without adding a fleet registration."""
+    if engine != "grok_build":
+        return FACTORIES[engine]
+
+    class GrokBuildAdapter(fleet.GrokAdapter):
+        engine = "grok_build"
+        fallback_scrub = fleet.profile_for("grok").scrub
+        fallback_key_names = (fleet.profile_for("grok").key_name,)
+
+    def factory(launcher, clock, credentials, environ, **options):
+        return GrokBuildAdapter(launcher, clock, credentials, environ, **options)
+    return factory
+
+
 def register_direct_loop(hooks) -> None:
     """Register the native in-process ``recursion_loop`` factory into ``hooks.engines``."""
     engines = getattr(hooks, "engines", None)

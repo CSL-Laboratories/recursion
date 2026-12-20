@@ -47,7 +47,6 @@ _SCHEMA_SQL = (
     "updated_at REAL NOT NULL);"
 )
 
-
 @dataclass(frozen=True)
 class CrossOSObservedRow:
     """Observation row matching ``DaemonControl._observe`` attributes."""
@@ -58,13 +57,11 @@ class CrossOSObservedRow:
     stop_requested: bool = False
     exit_code: int | None = None
 
-
 def _ensure_meta_columns(conn: sqlite3.Connection) -> None:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(crossos_run_meta)")}
     if "member_pids_json" not in cols:
         conn.execute("ALTER TABLE crossos_run_meta ADD COLUMN member_pids_json TEXT")
         conn.commit()
-
 
 def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
     uid = os.geteuid()
@@ -106,7 +103,6 @@ def _posix_verify_and_prepare_runs_db(folder: str, db_name: str) -> str:
         raise events_db.StoreError("store_unavailable", f"runs_db_open:{type(exc).__name__}") from None
     return db_path
 
-
 def _posix_tighten_sidecars(db_path: str) -> None:
     uid = os.geteuid()
     for suffix in ("", "-wal", "-shm"):
@@ -118,7 +114,6 @@ def _posix_tighten_sidecars(db_path: str) -> None:
         if not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077):
             with contextlib.suppress(OSError):
                 os.chmod(cand, 0o600)
-
 
 def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connection, str]:
     if events_db.fcntl is None and not is_native_win32():
@@ -176,7 +171,6 @@ def _open_runs_sqlite(state_dir: str | os.PathLike[str]) -> tuple[sqlite3.Connec
         raise events_db.StoreError("store_unavailable", f"runs_db_sqlite:{type(exc).__name__}") from None
     _posix_tighten_sidecars(db_path)
     return conn, db_path
-
 
 def adopt_persisted_process(
     *, run_id: str, cgroup: str, pid: int, create_time: str,
@@ -279,7 +273,6 @@ def adopt_persisted_process(
             return None, True  # Original process died and PID was reused by another process.
         return None, False
     return None, False
-
 
 class DurableLocalRunRegistry(InMemoryRunRegistry):
     """SQLite-backed durable ``RunRegistry`` preserving runs, client keys, and process metadata."""
@@ -634,6 +627,7 @@ class CrossOSExitReconciler:
             self._starter.restore_persisted_result(run_id, unk_res)
 
     def _record_natural_exit(self, run_id: str, cgroup: str, exit_code: int | None) -> None:
+        from ._crossos_daemon import enrich_natural_exit_result
         result_to_notify: dict[str, Any] | None = None
         with self._lock:
             rec = self._registry.get(run_id)
@@ -656,6 +650,13 @@ class CrossOSExitReconciler:
                 "state": "terminated", "detail": detail_obs, "unit": cgroup,
                 "stop_requested": False, "exit_code": exit_code,
             }
+            if getattr(self._starter, "has_active_route_worker", lambda _rid: False)(run_id) is True:
+                self._registry.save_observation(run_id, observed=observed, exit_code=exit_code)
+                return
+            with self._kill_tree._lock:
+                entry = self._kill_tree._runs.get(cgroup)
+                stdout = entry.stdout_bytes if entry is not None else None
+            result = enrich_natural_exit_result(getattr(self._starter, "_state_dir", None), run_id, result, stdout_bytes=stdout)
             self._registry.save_observation(run_id, observed=observed, result=result, exit_code=exit_code)
             result_to_notify = result
         if result_to_notify is not None:

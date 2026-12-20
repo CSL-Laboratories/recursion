@@ -633,6 +633,7 @@ function init() {
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
 else init();
+export { renderTranscript } from "/workspace/views.js";
 """
 
 APP_JS = RENDER_JS + _APP

@@ -230,8 +230,6 @@ class DaemonSessionsBridge:
                     self._run_states[run_id] = "stopped"
                 elif stop_info is not None and stop_info.get("code") == "pending":
                     self._run_states[run_id] = "stop_pending"
-                elif has_early:
-                    self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
                 else:
                     self._run_states[run_id] = _raw_run_state(run) if run is not None else "starting"
                 if owner[0] == "session_turn":
@@ -240,8 +238,12 @@ class DaemonSessionsBridge:
                         runs.append(run_id)
             self._issued_keys.pop(client_key, None)
         out = dict(result)
-        if has_early and (stop_info is None or stop_info.get("code") not in ("stopped", "pending")):
-            out["_early_result"] = early_result
+        if has_early and run_id is not None and (stop_info is None or stop_info.get("code") not in ("stopped", "pending")):
+            if self._run_daemon_is_terminal(run_id):
+                with self._lock:
+                    if self._run_states.get(run_id) != "stopped":
+                        self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
+                        out["_early_result"] = early_result
         return out
 
     def _call_run_stop(self, run_id: str) -> Mapping[str, Any]:

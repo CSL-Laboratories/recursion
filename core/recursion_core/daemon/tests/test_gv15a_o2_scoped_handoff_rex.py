@@ -39,11 +39,12 @@ from recursion_core.daemon.tests.test_gv14a_o1_start_rex_and_o2_scoped_spawn imp
     _wait_result_file,
     _wait_runs_settled,
 )
+from recursion_core.events import db as events_db
 from recursion_core.routes import contract as route_contract
 from recursion_core.sessions import hooks as session_hooks
 from recursion_core.sessions.store import MAX_THREAD_SUBAGENTS
 
-_HAS_SAFE_SQLITE = sqlite3.sqlite_version_info >= (3, 46, 0)
+_SQLITE_REFUSAL = events_db.sqlite_wal_refusal()
 _CORE_ROOT = str(Path(__file__).resolve().parents[3])
 
 
@@ -384,13 +385,31 @@ class TestGV15aEventDrivenBridgeAndDedup(unittest.TestCase):
         self.assertEqual(live_rec.status, "running")
         active_ids2 = [s.subagent_id for s in orch.store.descendant_subagents(root_id, active_only=True)]
         self.assertIn(sp_live["subagent_id"], active_ids2)
+        # 4b. Verify an undrained subagent transitions cleanly to completed once its worker drains.
+        sp_drain = orch.spawn_subagent({
+            "parent_run_id": root_id, "thread_id": root_id,
+            "target_engine": "recursion_loop", "role": "drains-later", "prompt": "slow-tool",
+        })
+        self.assertEqual(sp_drain["code"], "ok", sp_drain)
+        starter.emit_result(
+            sp_drain["child_run_id"],
+            route_contract.result(sp_drain["child_run_id"], None, text="drained-ok", events=[]),
+            terminal=False,
+        )
+        self.assertEqual(orch.store.get_subagent(sp_drain["subagent_id"]).status, "running")
+        starter._active.discard(sp_drain["child_run_id"])
+        starter._daemon.registry.set_row(sp_drain["child_run_id"], "terminated", "exit 0")
+        aw_drain = orch.await_subagent({"subagent_id": sp_drain["subagent_id"], "timeout_ms": 0})
+        self.assertEqual((aw_drain["code"], aw_drain["status"]), ("ok", "completed"))
+        self.assertEqual(aw_drain["result"]["text"], "drained-ok")
+
         stopped = orch.stop_thread(root_id)
         self.assertEqual(stopped["code"], "stopped", stopped)
         self.assertIn(sp_live["subagent_id"], stopped["stopped_subagents"])
         self.assertIn(sp_early_live["subagent_id"], stopped["stopped_subagents"])
 
 
-@unittest.skipUnless(_HAS_SAFE_SQLITE, "requires SQLite >= 3.46.0")
+@unittest.skipIf(_SQLITE_REFUSAL is not None, _SQLITE_REFUSAL or "sqlite wal refusal")
 class TestGV15aRealSpawnedCliO2HandoffLatency(unittest.TestCase):
     """End-to-end O2 latency proof from a real spawned CLI over restricted engine-MCP."""
 

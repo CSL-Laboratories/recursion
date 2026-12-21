@@ -119,6 +119,9 @@ class PlanSettings(NamedTuple):
 
 
 DEFAULT_SETTINGS = PlanSettings()
+_DEFAULT_UA_RE = re.compile(re.escape(DEFAULT_SETTINGS.client_name) + r"(?:/[A-Za-z0-9._-]+)?", re.ASCII)
+_LEAF_SCALAR_TYPES = (str, int, float, bool, type(None))
+_NON_STR_SCALAR_TYPES = (int, float, bool, type(None))
 _RANGES = (("min_anchor_tokens", 0, 1_000_000), ("bytes_per_token", 1, 64), ("max_blocks", 1, 1_000_000),
            ("max_request_bytes", 1, 1 << 31), ("max_headers", 0, 1024), ("max_header_value_bytes", 1, 1 << 20),
            ("max_ledger_records", 1, 1_000_000), ("lookback_blocks", 0, 4096))
@@ -131,6 +134,8 @@ def _whole(value: object, low: int, high: int) -> bool:
 def check_settings(settings: PlanSettings) -> PlanSettings:
     """``settings`` when every field is in range, or ``ValueError`` naming the field."""
 
+    if settings is DEFAULT_SETTINGS:
+        return settings
     if type(settings) is not PlanSettings:
         raise ValueError("settings must be a PlanSettings")
     s = settings
@@ -175,8 +180,12 @@ def own_user_agent(value: str, settings: PlanSettings = DEFAULT_SETTINGS) -> boo
     """True for ``client_name`` alone or ``client_name/version``, the version one token of ASCII letters, digits,
     ".", "_" and "-". Nothing may follow it, so no other client's token rides after the core's name."""
 
+    if type(value) is not str:
+        return False
+    if settings.client_name == DEFAULT_SETTINGS.client_name:
+        return _DEFAULT_UA_RE.fullmatch(value) is not None
     pattern = re.escape(settings.client_name) + r"(?:/[A-Za-z0-9._-]+)?"
-    return type(value) is str and re.fullmatch(pattern, value, re.ASCII) is not None
+    return re.fullmatch(pattern, value, re.ASCII) is not None
 
 
 def check_headers(headers: Mapping | Iterable, settings: PlanSettings = DEFAULT_SETTINGS) -> tuple:
@@ -232,32 +241,88 @@ def _schema(value: object, depth: int = 0) -> object:
 
     if depth > _MAX_DEPTH:
         raise ValueError("a tool definition nests too deep")
-    if isinstance(value, Mapping):
+    t = type(value)
+    if t in _LEAF_SCALAR_TYPES:
+        return value
+    if t is dict or isinstance(value, Mapping):
         out = {}
+        nd = depth + 1
         for key, item in value.items():
-            if key == "required" and isinstance(item, list):
+            it = type(item)
+            if key == "required" and (it is list or isinstance(item, list)):
                 out[key] = _required_in_order(item)
-            elif key in _SCHEMA_MAPS and isinstance(item, Mapping):
-                out[key] = {name: _schema(schema, depth + 2) for name, schema in item.items()}
+            elif key in _SCHEMA_MAPS and (it is dict or isinstance(item, Mapping)):
+                nd2 = depth + 2
+                out[key] = {name: _schema(schema, nd2) for name, schema in item.items()}
             elif key in _DATA_KEYS:
                 out[key] = item
+            elif it in _LEAF_SCALAR_TYPES:
+                if nd > _MAX_DEPTH:
+                    raise ValueError("a tool definition nests too deep")
+                out[key] = item
             else:
-                out[key] = _schema(item, depth + 1)
+                out[key] = _schema(item, nd)
         return out
-    if isinstance(value, list):
-        return [_schema(item, depth + 1) for item in value]
+    if t is list or isinstance(value, list):
+        nd = depth + 1
+        return [_schema(item, nd) for item in value]
     return value
 
 
 def _clock_in(value: object, depth: int = 0) -> bool:
     if depth > _MAX_DEPTH:
         return False   # canonical_text refuses the depth itself
+    t = type(value)
+    if t is str:
+        return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
+    if t in _NON_STR_SCALAR_TYPES:
+        return False
+    nd = depth + 1
+    if t is dict:
+        if nd > _MAX_DEPTH:
+            return False
+        search = _HEAD_CLOCK.search
+        for key, item in value.items():
+            if type(key) is str:
+                if len(key) >= 13 and search(key) is not None:
+                    return True
+            elif _clock_in(key, nd):
+                return True
+            it = type(item)
+            if it is str:
+                if len(item) >= 13 and search(item) is not None:
+                    return True
+            elif it in _NON_STR_SCALAR_TYPES:
+                continue
+            elif _clock_in(item, nd):
+                return True
+        return False
+    if t is list or t is tuple:
+        if nd > _MAX_DEPTH:
+            return False
+        search = _HEAD_CLOCK.search
+        for item in value:
+            it = type(item)
+            if it is str:
+                if len(item) >= 13 and search(item) is not None:
+                    return True
+            elif it in _NON_STR_SCALAR_TYPES:
+                continue
+            elif _clock_in(item, nd):
+                return True
+        return False
     if isinstance(value, str):
-        return _HEAD_CLOCK.search(value) is not None
+        return len(value) >= 13 and _HEAD_CLOCK.search(value) is not None
     if isinstance(value, Mapping):
-        return any(_clock_in(key, depth + 1) or _clock_in(item, depth + 1) for key, item in value.items())
+        for key, item in value.items():
+            if _clock_in(key, nd) or _clock_in(item, nd):
+                return True
+        return False
     if isinstance(value, (list, tuple)):
-        return any(_clock_in(item, depth + 1) for item in value)
+        for item in value:
+            if _clock_in(item, nd):
+                return True
+        return False
     return False
 
 
@@ -265,14 +330,36 @@ def _plain(value: object, depth: int = 0) -> bool:
     """True when every text in ``value``, keys included, is an exact ``str``: a subclass may read one way and be
     written another."""
 
+    t = type(value)
+    if t in _LEAF_SCALAR_TYPES:
+        return True
     if depth > _MAX_DEPTH:
         return True   # canonical_text refuses the depth itself
+    nd = depth + 1
+    if t is dict:
+        for key, item in value.items():
+            if type(key) is not str and not _plain(key, nd):
+                return False
+            if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
+                return False
+        return True
+    if t is list or t is tuple:
+        for item in value:
+            if type(item) not in _LEAF_SCALAR_TYPES and not _plain(item, nd):
+                return False
+        return True
     if isinstance(value, str):
-        return type(value) is str
+        return False
     if isinstance(value, Mapping):
-        return all(_plain(key, depth + 1) and _plain(item, depth + 1) for key, item in value.items())
+        for key, item in value.items():
+            if not _plain(key, nd) or not _plain(item, nd):
+                return False
+        return True
     if isinstance(value, (list, tuple)):
-        return all(_plain(item, depth + 1) for item in value)
+        for item in value:
+            if not _plain(item, nd):
+                return False
+        return True
     return True
 
 

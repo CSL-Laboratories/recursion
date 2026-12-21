@@ -28,6 +28,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime, timedelta
 import hashlib
 import hmac
+import json
 import re
 from types import MappingProxyType
 from typing import NamedTuple
@@ -157,27 +158,90 @@ def is_strict_rfc3339(value: str) -> bool:
     )
 
 
+_FAST_CANONICAL = json.JSONEncoder(
+    sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False,
+).encode
+_SAFE_INT_LIMIT = (1 << 53) - 1
+
+
+def _is_fast_canonical(value: object, depth: int = 0) -> bool:
+    if depth > 64:
+        return False
+    t = type(value)
+    if t is str:
+        return value.isascii()
+    if t is int:
+        return -_SAFE_INT_LIMIT <= value <= _SAFE_INT_LIMIT
+    if t is bool or value is None:
+        return True
+    nd = depth + 1
+    if t is dict:
+        if value and nd > 64:
+            return False
+        for k, v in value.items():
+            if type(k) is not str or not k.isascii():
+                return False
+            vt = type(v)
+            if vt is str:
+                if not v.isascii():
+                    return False
+            elif vt is int:
+                if not (-_SAFE_INT_LIMIT <= v <= _SAFE_INT_LIMIT):
+                    return False
+            elif vt is bool or v is None:
+                continue
+            elif not _is_fast_canonical(v, nd):
+                return False
+        return True
+    if t is list or t is tuple:
+        if value and nd > 64:
+            return False
+        for v in value:
+            vt = type(v)
+            if vt is str:
+                if not v.isascii():
+                    return False
+            elif vt is int:
+                if not (-_SAFE_INT_LIMIT <= v <= _SAFE_INT_LIMIT):
+                    return False
+            elif vt is bool or v is None:
+                continue
+            elif not _is_fast_canonical(v, nd):
+                return False
+        return True
+    return False
+
+
 def canonical(value: object) -> bytes:
+    if _is_fast_canonical(value):
+        return _FAST_CANONICAL(value).encode("utf-8")
     # Local import: loading this module does not load the control package (as routes/engines/opencode.py).
     from recursion_core.control.methods import canonical_text
     return canonical_text(value).encode("utf-8")
 
 
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+
+
 def _volatile_key(value: object, depth: int = 0) -> str | None:
-    if depth > 64:
+    t = type(value)
+    if t in _SCALAR_TYPES or depth > 64:
         return None   # canonical_text refuses the depth itself
-    if isinstance(value, Mapping):
+    nd = depth + 1
+    if t is dict or isinstance(value, Mapping):
         for key, item in value.items():
             if key in VOLATILE:
                 return key
-            found = _volatile_key(item, depth + 1)
-            if found is not None:
-                return found
-    elif isinstance(value, (list, tuple)):
+            if type(item) not in _SCALAR_TYPES:
+                found = _volatile_key(item, nd)
+                if found is not None:
+                    return found
+    elif t is list or t is tuple or isinstance(value, (list, tuple)):
         for item in value:
-            found = _volatile_key(item, depth + 1)
-            if found is not None:
-                return found
+            if type(item) not in _SCALAR_TYPES:
+                found = _volatile_key(item, nd)
+                if found is not None:
+                    return found
     return None
 
 

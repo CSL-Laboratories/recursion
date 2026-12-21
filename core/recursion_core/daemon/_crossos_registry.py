@@ -9,7 +9,6 @@ Win32 DACL / POSIX ``0600`` hardening. Emits ONLY canonical ``control/recovery.p
 from __future__ import annotations
 
 import contextlib
-import copy
 import json
 import logging
 import os
@@ -22,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested
+from recursion_core.control.registry import InMemoryRunRegistry, StaleGeneration, StopUnattested, _copy_record
 from recursion_core.daemon._crossos_killtree import CrossOSKillTree, TrackedRun
 from recursion_core.daemon._crossos_proc import (
     close_win32_job, darwin_pgroup_has_verified_descendant, linux_boot_id,
@@ -395,7 +394,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                             if not isinstance(rexc, sqlite3.Error):
                                 raise
                 if stopped_meta is not None:
-                    self._meta[rec["run_id"]] = copy.deepcopy(stopped_meta)
+                    self._meta[rec["run_id"]] = _copy_record(stopped_meta)
         super()._store(rec)
 
     def save_process_meta(
@@ -410,7 +409,7 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
             if observed is not None and not (
                 isinstance(prev_obs, dict) and prev_obs.get("state") in ("terminated", "lost_reboot")
             ):
-                cur["observed"] = copy.deepcopy(observed)
+                cur["observed"] = _copy_record(observed)
             if member_pids is not None:
                 cur["member_pids"] = list(member_pids)
                 cur["clean_shutdown"] = False
@@ -420,8 +419,10 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
 
     def save_member_pids(self, run_id: str, member_pids: list[tuple[int, str]], *, clean_shutdown: bool = False) -> None:
         with self._db_lock:
-            cur = dict(self._meta.get(run_id) or {"run_id": run_id})
-            cur["member_pids"], cur["clean_shutdown"] = list(member_pids), bool(clean_shutdown)
+            existing, norm, clean = self._meta.get(run_id), list(member_pids), bool(clean_shutdown)
+            if existing is not None and "member_pids" in existing and existing["member_pids"] == norm and bool(existing.get("clean_shutdown")) == clean: return
+            cur = dict(existing or {"run_id": run_id})
+            cur["member_pids"], cur["clean_shutdown"] = norm, clean
             self._persist_meta_locked(run_id, cur)
     def save_clean_shutdown(self, run_id: str, *, clean_shutdown: bool) -> None:
         with self._db_lock:
@@ -432,11 +433,9 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                          result: dict[str, Any] | None = None, exit_code: int | None = None) -> None:
         with self._db_lock:
             cur = dict(self._meta.get(run_id) or {"run_id": run_id})
-            cur["observed"] = copy.deepcopy(observed)
-            if result is not None:
-                cur["result"] = copy.deepcopy(result)
-            if exit_code is not None:
-                cur["exit_code"] = int(exit_code)
+            cur["observed"] = _copy_record(observed)
+            if result is not None: cur["result"] = _copy_record(result)
+            if exit_code is not None: cur["exit_code"] = int(exit_code)
             self._persist_meta_locked(run_id, cur)
 
     def _persist_meta_locked(self, run_id: str, cur: dict[str, Any], *, commit: bool = True) -> None:
@@ -474,15 +473,15 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
                 self._conn.rollback()
             raise events_db.StoreError("store_unavailable", f"runs_meta_write:{type(exc).__name__}") from None
         if commit:
-            self._meta[run_id] = copy.deepcopy(cur)
+            self._meta[run_id] = _copy_record(cur)
 
     def get_meta(self, run_id: str) -> dict[str, Any] | None:
         with self._db_lock:
             item = self._meta.get(run_id)
-            return copy.deepcopy(item) if item is not None else None
+            return _copy_record(item) if item is not None else None
     def all_meta(self) -> dict[str, dict[str, Any]]:
         with self._db_lock:
-            return {k: copy.deepcopy(v) for k, v in self._meta.items()}
+            return {k: _copy_record(v) for k, v in self._meta.items()}
     def has_stop_pending(self) -> bool:
         with self._lock:
             return any(rec.get("state") == "stop_pending" for rec in self._runs.values())
@@ -491,10 +490,8 @@ class DurableLocalRunRegistry(InMemoryRunRegistry):
         with self._db_lock:
             conn, self._conn = self._conn, None
             if conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                with contextlib.suppress(sqlite3.Error):
-                    conn.close()
+                with contextlib.suppress(sqlite3.Error): conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                with contextlib.suppress(sqlite3.Error): conn.close()
 
 
 class CrossOSExitReconciler:
@@ -740,9 +737,10 @@ class CrossOSExitReconciler:
 
     def reconcile_all(self) -> None:
         self._kill_tree.poll_all_natural_exits()
+        if not self._registry.has_stop_pending():
+            return
         for rec in self._registry.list():
-            if rec.get("state") == "stop_pending":
-                self._reconcile_pending_record(rec)
+            if rec.get("state") == "stop_pending": self._reconcile_pending_record(rec)
 
     def start(self) -> None:
         if self._thread is not None:
@@ -752,26 +750,22 @@ class CrossOSExitReconciler:
             tick = 0
             while not self._stop_event.wait(0.05):
                 if self._kill_tree.has_active_os_runs() or self._registry.has_stop_pending():
-                    with contextlib.suppress(Exception):
-                        self.reconcile_all()
+                    with contextlib.suppress(Exception): self.reconcile_all()
                     tick += 1
                     if tick % 5 == 0:
                         for rid, members in self._kill_tree.snapshot_win32_members().items():
                             if members is not None:
-                                with contextlib.suppress(Exception):
-                                    self._registry.save_member_pids(rid, members, clean_shutdown=False)
+                                with contextlib.suppress(Exception): self._registry.save_member_pids(rid, members, clean_shutdown=False)
         self._thread = threading.Thread(target=_loop, name="crossos-exit-reconciler", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
         t, self._thread = self._thread, None
-        if t is not None and t.is_alive():
-            t.join(timeout=2.0)
+        if t is not None and t.is_alive(): t.join(timeout=2.0)
         self._kill_tree.set_natural_exit_callback(None)
         self._kill_tree.set_unverified_exit_callback(None)
-        with self._lock:
-            self._on_stop_settled = None
+        with self._lock: self._on_stop_settled = None
 
 
 class CrossOSObservationRegistry:

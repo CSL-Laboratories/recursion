@@ -354,7 +354,7 @@ class InMemoryRunRegistry:
 
     def list(self) -> list[dict]:
         with self._lock:
-            return [copy.deepcopy(self._runs[k]) for k in sorted(self._runs)]
+            return [_copy_record(self._runs[k]) for k in sorted(self._runs)]
 
     def list_page(self, after: str | None, limit: int):
         """One ``run.list`` page without copying every run. Optional: ``RunRegistry`` does not name it, and the
@@ -401,7 +401,7 @@ class InMemoryRunRegistry:
         returned value is a copy of what was stored. ``stopped`` is terminal: a write that keeps the
         generation but changes the state back to running is a stale compare.
         """
-        rec = copy.deepcopy(record)
+        rec = _copy_record(record)
         rec["run_id"] = run_id
         rec["generation"] = expected_generation
         stored = self.put(rec)
@@ -480,7 +480,7 @@ class InMemoryRunRegistry:
             stored = self._apply(current, expected, record)
         if store:
             self._store(stored)
-        return copy.deepcopy(stored)
+        return _copy_record(stored)
 
     def _new_marker(self) -> str:
         self._marker += 1
@@ -504,7 +504,7 @@ class InMemoryRunRegistry:
         stored["cgroup_marker"] = self._new_marker()
 
     def _apply(self, current: dict | None, expected: int, record: dict) -> dict:
-        stored = copy.deepcopy(record)
+        stored = _copy_record(record)
         stored.pop("generation", None)
         if current is not None and current.get("state") == "stopped":
             if stored.get("cgroup") != current.get("cgroup"):
@@ -519,7 +519,7 @@ class InMemoryRunRegistry:
                 raise StopUnattested(stored["run_id"], "cgroup_changed")
             stored["cgroup"] = current["cgroup"]
             stored["cgroup_marker"] = current["cgroup_marker"]
-            stored["stop_attestation"] = copy.deepcopy(attestation)
+            stored["stop_attestation"] = _copy_record(attestation)
             stored["members"] = []
             stored["generation"] = expected + 1
             return stored
@@ -611,7 +611,7 @@ class InMemoryRunRegistry:
             for run_id in ids:  # a dangling index id is skipped; reap_orphans drops it
                 rec = self._runs.get(run_id)
                 if rec is not None:
-                    return copy.deepcopy(rec)
+                    return _copy_record(rec)
             return None
 
 

@@ -102,12 +102,12 @@ def build_plugin_effect(
     }
 
 
-def _gil_enabled(plugin_host: Any = None, gil_probe: Any = None) -> bool:
+def _gil_enabled(plugin_host: Any = None, gil_probe: Any = None, *, default_if_missing: bool = False) -> bool:
     probe = gil_probe if gil_probe is not None else getattr(plugin_host, "_gil", None)
     if probe is not None and callable(getattr(probe, "gil_enabled", None)):
         return bool(probe.gil_enabled())
     sys_probe = getattr(sys, "_is_gil_enabled", None)
-    return False if sys_probe is None else bool(sys_probe())
+    return default_if_missing if sys_probe is None else bool(sys_probe())
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,10 +192,12 @@ class PluginToolRegistry:
     def __init__(
         self, *, health: CoreHealth | None = None, gate: ApprovalGate | None = None,
         breaker: ConnectionBreaker | None = None, gil_probe: Any = None,
+        require_free_threaded: bool = False,
     ) -> None:
         self._lock = threading.RLock()
         self._health = CoreHealth() if health is None else health
         self._gate, self._breaker, self._gil_probe = gate, breaker, gil_probe
+        self._require_free_threaded = bool(require_free_threaded)
         self._tools: dict[tuple[str, str], RegisteredPluginTool] = {}
         self._by_mcp_name: dict[str, RegisteredPluginTool] = {}
         self._plugin_host: Any = None
@@ -204,9 +206,35 @@ class PluginToolRegistry:
     def health(self) -> CoreHealth:
         return self._health
 
+    @property
+    def require_free_threaded(self) -> bool:
+        with self._lock:
+            return self._require_free_threaded
+
+    @property
+    def plugin_host(self) -> Any:
+        with self._lock:
+            return self._plugin_host
+
+    def has_unmanaged_tools(self) -> bool:
+        with self._lock:
+            return any(not entry.host_managed for entry in self._by_mcp_name.values())
+
+    def _refuse_if_gil_enabled(self, where: str) -> bool:
+        with self._lock:
+            req_ft = self._require_free_threaded
+            host = self._plugin_host
+            probe = self._gil_probe
+            health = self._health
+        if req_ft and _gil_enabled(host, probe, default_if_missing=True):
+            health.poison(f"gil_enabled_{where}")
+            return True
+        return False
+
     def set_security(
         self, *, health: CoreHealth | None = None, gate: ApprovalGate | None = None,
         breaker: ConnectionBreaker | None = None, gil_probe: Any = None,
+        require_free_threaded: bool | None = None,
     ) -> None:
         with self._lock:
             if health is not None:
@@ -217,6 +245,8 @@ class PluginToolRegistry:
                 self._breaker = breaker
             if gil_probe is not None:
                 self._gil_probe = gil_probe
+            if require_free_threaded is not None:
+                self._require_free_threaded = bool(require_free_threaded)
 
     def register_tool(
         self, *, plugin_id: str, tool_name: str, handler: Callable[[dict[str, Any]], Any],
@@ -228,6 +258,11 @@ class PluginToolRegistry:
         read_only: bool = True, destructive: bool = False, host_managed: bool = False,
         required_host_permissions: Sequence[str] = (),
     ) -> RegisteredPluginTool:
+        if self._refuse_if_gil_enabled("on_plugin_register"):
+            raise SecurityRefused(
+                "core_poisoned_gil_enabled",
+                "plugin registration requires free-threaded Python (-X gil=0)",
+            )
         if type(plugin_id) is not str or not _ID_RE.fullmatch(plugin_id):
             raise ValueError("plugin_id must be a safe ASCII identifier")
         if type(tool_name) is not str or not _ID_RE.fullmatch(tool_name):
@@ -483,6 +518,11 @@ class PluginToolRegistry:
             self._health.require_healthy()
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
+        if self._refuse_if_gil_enabled("on_plugin_call"):
+            return self._deny(
+                "core_poisoned_gil_enabled",
+                "plugin execution requires free-threaded Python (-X gil=0)",
+            )
 
         entry: RegisteredPluginTool | None = None
         mcp_name, plugin_id, tool_name = params.get("mcp_name"), params.get("plugin_id"), params.get("tool_name")
@@ -544,6 +584,11 @@ class PluginToolRegistry:
             self._health.require_healthy()
         except SecurityRefused as exc:
             return self._deny(exc.code, exc.detail)
+        if self._refuse_if_gil_enabled("on_plugin_call"):
+            return self._deny(
+                "core_poisoned_gil_enabled",
+                "plugin execution requires free-threaded Python (-X gil=0)",
+            )
 
         try:
             encoded = json.dumps(raw_result, sort_keys=True, allow_nan=False).encode("utf-8")

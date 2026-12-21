@@ -151,6 +151,8 @@ def configure_local_doctor_parser(parser: argparse.ArgumentParser) -> None:
 
 def configure_local_serve_parser(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--routes", dest="routes_config", default=None, help="owner-only TOML or JSON routes file")
+    parser.add_argument("--config-dir", dest="config_dir", default=None,
+                        help="plugin config directory (default: $XDG_CONFIG_HOME/recursion or ~/.config/recursion)")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="durable state directory path")
     parser.add_argument("--runtime-dir", dest="runtime_dir", default=None, help="owner-only runtime directory path")
     parser.add_argument("--transport", default="auto", choices=("auto", "unix", "loopback_auth"),
@@ -265,8 +267,8 @@ def run_local_serve_cli(
         _ensure_parent_exists(state_dir)
         _ensure_parent_exists(runtime_dir)
         with compose_local_runtime(
-            state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, transport=args.transport,
-            with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
+            state_dir, runtime_dir, environ=environ, routes_config=args.routes_config, config_dir=args.config_dir,
+            transport=args.transport, with_gui=bool(args.with_gui), gui_port=int(args.gui_port),
         ) as rt:
             status_doc: dict[str, Any] = {
                 "code": "ok",

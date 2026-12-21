@@ -32,6 +32,8 @@ log = logging.getLogger(__name__)
 _ACTIVE_DAEMON_STATES = frozenset({"starting", "running"})
 _FAILED_DAEMON_STATES = frozenset({"start_failed", "failed", "lost_reboot"})
 _TERMINAL_DAEMON_STATES = frozenset({"stopped", "ended", "start_failed", "failed", "lost_reboot"})
+_IN_PROCESS_SUBAGENT_ENGINES = frozenset({"recursion_loop"})
+_MAX_EARLY_RESULTS = 256
 
 
 def _raw_run_state(run: Mapping[str, Any]) -> str:
@@ -131,6 +133,7 @@ class DaemonSessionsBridge:
         self._pending_aborted_runs: dict[str, list[str]] = {}
         self._run_states: dict[str, str] = {}
         self._pending_turn_sessions: dict[str, int] = {}
+        self._early_results: dict[str, Any] = {}
         self._attached = False
 
     def attach(self) -> None:
@@ -147,6 +150,10 @@ class DaemonSessionsBridge:
             adder = getattr(self._control, "add_run_observer", None)
             if callable(adder):
                 adder(self.on_run_event)
+            starter = getattr(self._control, "starter", None)
+            add_res = getattr(starter, "add_result_observer", None)
+            if callable(add_res):
+                add_res(self.on_run_result)
         if self._registry is not None:
             self.orchestrator.set_refresh_hook(self.refresh_from_registry)
 
@@ -156,12 +163,21 @@ class DaemonSessionsBridge:
                 return
             self._attached = False
         if self._control is not None:
+            starter = getattr(self._control, "starter", None)
+            rem_res = getattr(starter, "remove_result_observer", None)
+            if callable(rem_res):
+                try:
+                    rem_res(self.on_run_result)
+                except Exception:  # noqa: BLE001 - teardown stays non-throwing
+                    log.exception("failed to detach daemon result observer")
             remover = getattr(self._control, "remove_run_observer", None)
             if callable(remover):
                 try:
                     remover(self.on_run_event)
                 except Exception:  # noqa: BLE001 - teardown stays non-throwing
                     log.exception("failed to detach daemon run observer")
+        with self._lock:
+            self._early_results.clear()
         self.orchestrator.set_starter(None)
         self.orchestrator.set_turn_starter(None)
         self.orchestrator.set_stopper(None)
@@ -199,13 +215,23 @@ class DaemonSessionsBridge:
         run_id = _extract_run_id(result)
         code = result.get("code")
         stop_info = result.get("stop") if isinstance(result.get("stop"), Mapping) else None
+        early_result: Any = None
+        has_early = False
+        is_inproc_sub = owner[0] == "subagent" and engine in _IN_PROCESS_SUBAGENT_ENGINES
         with self._lock:
+            if run_id is not None and run_id in self._early_results:
+                popped = self._early_results.pop(run_id)
+                if is_inproc_sub and code in ("started", "start_unconfirmed"):
+                    early_result = popped
+                    has_early = True
             if run_id is not None and code in ("started", "start_unconfirmed"):
                 self._managed_runs[run_id] = owner
                 if stop_info is not None and stop_info.get("code") == "stopped":
                     self._run_states[run_id] = "stopped"
                 elif stop_info is not None and stop_info.get("code") == "pending":
                     self._run_states[run_id] = "stop_pending"
+                elif has_early:
+                    self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
                 else:
                     self._run_states[run_id] = _raw_run_state(run) if run is not None else "starting"
                 if owner[0] == "session_turn":
@@ -213,7 +239,10 @@ class DaemonSessionsBridge:
                     if run_id not in runs:
                         runs.append(run_id)
             self._issued_keys.pop(client_key, None)
-        return dict(result)
+        out = dict(result)
+        if has_early and (stop_info is None or stop_info.get("code") not in ("stopped", "pending")):
+            out["_early_result"] = early_result
+        return out
 
     def _call_run_stop(self, run_id: str) -> Mapping[str, Any]:
         depth = getattr(self._tls, "internal_stop", 0)
@@ -254,6 +283,11 @@ class DaemonSessionsBridge:
         stop_info = answer.get("stop") if isinstance(answer.get("stop"), Mapping) else None
         if stop_info is not None and stop_info.get("code") == "stopped":
             return {"run_id": child_run_id, "status": "stopped"}
+        if "_early_result" in answer:
+            synthetic = self._build_result_run_view(child_run_id, answer["_early_result"])
+            terminal, res_val, err_val = _subagent_outcome_for_run(synthetic)
+            if terminal is not None:
+                return {"run_id": child_run_id, "status": terminal, "result": res_val, "error": err_val}
         if run is not None:
             terminal, result, error = _subagent_outcome_for_run(run)
             if terminal is not None and not (
@@ -544,6 +578,53 @@ class DaemonSessionsBridge:
             if type(run_id) is str and run_id and code in ("stopped", "ended", "pending"):
                 self._apply_stop_code(run_id, code)
 
+    def _build_result_run_view(self, run_id: str, payload: Any) -> dict[str, Any]:
+        run_view: dict[str, Any] = {
+            "run_id": run_id, "state": "ended", "observed": {"state": "terminated"}, "result": payload,
+        }
+        out_reader = getattr(self._control, "_output", None) if self._control is not None else None
+        if callable(out_reader):
+            try:
+                out_val = out_reader(run_id, live=False)
+            except Exception:  # noqa: BLE001 - best-effort output capture
+                out_val = None
+            if out_val is not None:
+                run_view["output"] = out_val
+        return run_view
+
+    def on_run_result(self, run_id: Any, result: Any) -> None:
+        if type(run_id) is not str or not run_id:
+            return
+        payload = dict(result) if isinstance(result, Mapping) else result
+        with self._lock:
+            entry = self._managed_runs.get(run_id)
+            if entry is None:
+                if len(self._early_results) >= _MAX_EARLY_RESULTS:
+                    self._early_results.pop(next(iter(self._early_results)))
+                self._early_results[run_id] = payload
+                return
+            kind, target_id, _tenant = entry
+            if kind != "subagent":
+                return
+            if self._run_states.get(run_id) == "stopped":
+                return
+        sub = self.orchestrator.store.get_subagent(target_id)
+        if (
+            sub is None
+            or sub.target_engine not in _IN_PROCESS_SUBAGENT_ENGINES
+            or sub.status in TERMINAL_SUBAGENT_STATUSES
+            or sub.status == "stopping"
+        ):
+            return
+        with self._lock:
+            if self._run_states.get(run_id) == "stopped":
+                return
+            self._run_states[run_id] = _merge_run_state(self._run_states.get(run_id), "ended")
+        run_view = self._build_result_run_view(run_id, payload)
+        terminal, res_val, err_val = _subagent_outcome_for_run(run_view)
+        if terminal is not None:
+            self.orchestrator.store.complete_subagent(target_id, status=terminal, result=res_val, error=err_val)
+
     def _apply_stop_code(self, run_id: str, code: str) -> None:
         with self._lock:
             entry = self._managed_runs.get(run_id)
@@ -599,7 +680,7 @@ class DaemonSessionsBridge:
             if kind == "subagent":
                 self._sync_subagent_run(target_id, run)
             elif kind in ("session", "session_turn"):
-                self._recompute_session_status(target_id)
+                self._recompute_session_status(target_id, _observed={run_id: run})
             return
         engine = run.get("engine")
         if type(engine) is not str or engine not in ENGINE_FAMILIES:
@@ -614,12 +695,15 @@ class DaemonSessionsBridge:
                 return
         with self._lock:
             self._managed_runs[run_id] = ("session", run_id, tenant)
+            self._early_results.pop(run_id, None)
             runs = self._session_runs.setdefault(run_id, [])
             if run_id not in runs:
                 runs.append(run_id)
-        self._recompute_session_status(run_id)
+        self._recompute_session_status(run_id, _observed={run_id: run})
 
-    def _recompute_session_status(self, session_id: str) -> None:
+    def _recompute_session_status(
+        self, session_id: str, *, _observed: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
         with self._lock:
             if self._pending_turn_sessions.get(session_id, 0) > 0:
                 return
@@ -631,17 +715,18 @@ class DaemonSessionsBridge:
         states: list[str] = []
         for rid in run_ids:
             st: str | None = cached.get(rid)
-            if self._registry is not None:
+            found: Mapping[str, Any] | None = _observed.get(rid) if _observed is not None else None
+            if found is None and self._registry is not None:
                 try:
                     found = self._read_observed_run(rid, full=False)
                 except Exception:  # noqa: BLE001 - fall back to cached state
                     found = None
-                if isinstance(found, Mapping):
-                    merged = _merge_run_state(st, _raw_run_state(found))
-                    with self._lock:
-                        merged = _merge_run_state(self._run_states.get(rid), merged)
-                        self._run_states[rid] = merged
-                    st = merged
+            if isinstance(found, Mapping):
+                merged = _merge_run_state(st, _raw_run_state(found))
+                with self._lock:
+                    merged = _merge_run_state(self._run_states.get(rid), merged)
+                    self._run_states[rid] = merged
+                st = merged
             if st is not None:
                 states.append(st)
         if not states:

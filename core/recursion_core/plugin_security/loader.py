@@ -46,8 +46,10 @@ from .runtime import GilProbe
 
 __all__ = ["CoreHealth", "LoadedPlugin", "PluginLoader"]
 
-_RUNTIME_SANDBOXED = "python-sandboxed/1"
-_REAL_FILE_DIGEST = hashlib.file_digest
+_RUNTIME_SANDBOXED, _REAL_FILE_DIGEST, _REAL_COMPILE = "python-sandboxed/1", hashlib.file_digest, compile
+_REAL_PARSE_MANIFEST = parse_manifest
+_CODE_CACHE_LOCK, _CODE_CACHE, _CODE_CACHE_MAX = threading.Lock(), {}, 64
+_MANIFEST_CACHE: dict[bytes, Manifest] = {}
 
 PACKAGE_FILE_MISSING_TEXT = ("%s is listed in the signed manifest but is not a regular file in the plugin's folder: "
                              "install the package again from its source, or ask its developer for a whole package.")
@@ -135,19 +137,16 @@ def _finding(stage: str, code: str, severity: str, detail: str = "") -> dict:
 # Where the system opens a folder relative to another without following a link (POSIX), the walk holds
 # each folder open, so a folder swapped for a link between two steps is not followed either.
 _WALK_BY_FD = (os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
-               and os.stat in os.supports_follow_symlinks
-               and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
+               and os.stat in os.supports_follow_symlinks and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"))
 
 
 def _refuse_out_of_files(exc: OSError) -> None:
-    """A walk step that failed because the process has no open file left is not a missing or unreadable file."""
     if exc.errno in (errno.EMFILE, errno.ENFILE):
         raise Refused("package_open_files_exhausted",
                       PACKAGE_OPEN_FILES_EXHAUSTED_TEXT % errno.errorcode[exc.errno]) from None
 
 
 def _package_folder_present(directory: Path) -> bool:
-    """True when the package folder itself is a folder, not a symbolic link."""
     try:
         return stat.S_ISDIR((os.fstat(directory) if isinstance(directory, int) else directory.lstat()).st_mode)
     except OSError as exc:
@@ -201,36 +200,19 @@ def _package_file_present_by_fd(directory: Path, parents: list, name: str) -> bo
 # Listing a held folder by its descriptor as well: then the content and the unlisted checks below read the
 # same folders the presence check walked, and a folder swapped for a link between two steps is not followed.
 _LIST_BY_FD = _WALK_BY_FD and os.listdir in os.supports_fd
-_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-              | getattr(os, "O_NONBLOCK", 0))
-# O_NONBLOCK: a FIFO put in the place of a listed file opens at once and is then refused as not a regular file.
-_FILE_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
-               | getattr(os, "O_BINARY", 0))
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
+_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
 
 
 def _owned_by_operator(info: os.stat_result) -> bool:
-    """Owned by the user the loader runs as and not writable by a group or other users.
-
-    Where the system has no POSIX owner (no ``os.geteuid``: Windows) there is nothing to compare, and this is
-    True; the daemon itself refuses that system before it reads a plugin file.
-    """
-    if not hasattr(os, "geteuid"):
-        return True
-    return info.st_uid == os.geteuid() and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    return True if not hasattr(os, "geteuid") else (info.st_uid == os.geteuid() and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
 
 
 def _compiled_file_prefix() -> str | None:
-    """The folder outside every package where this interpreter keeps its compiled files, or None.
-
-    Read where the interpreter itself keeps it (``sys.pycache_prefix``), so PYTHONPYCACHEPREFIX, ``-X
-    pycache_prefix`` and a value set in the process all count. For a listed module Python imports a compiled
-    file from there in place of the checked source, and it checks nothing of who can write that folder.
-    """
     return getattr(sys, "pycache_prefix", None)
 
 
 def _named(rel: str) -> str:
-    """A folder as a refusal names it: its path with a slash, or the package folder itself."""
     return rel + "/" if rel else "the plugin's folder"
 
 
@@ -320,10 +302,7 @@ def read_verified_posix_file(
             raise Refused("plugin_file_too_large", f"{rel}: exceeds {max_bytes} bytes")
         chunks: list[bytes] = []
         total = 0
-        while True:
-            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
-            if not chunk:
-                break
+        while chunk := os.read(fd, min(65536, max_bytes + 1 - total)):
             total += len(chunk)
             if total > max_bytes:
                 raise Refused("plugin_file_too_large", f"{rel}: exceeds {max_bytes} bytes")
@@ -341,11 +320,7 @@ _PATH_JOIN = os.path.join
 
 def _entry_is_dir(entry: os.DirEntry[str]) -> bool:
     try:
-        if not entry.is_dir(follow_symlinks=False):
-            return False
-        if hasattr(entry, "is_junction") and entry.is_junction():
-            return False
-        return True
+        return entry.is_dir(follow_symlinks=False) and not (hasattr(entry, "is_junction") and entry.is_junction())
     except OSError:
         return False
 
@@ -404,7 +379,74 @@ class _PathTree:
         pass
 
 
-def _verify_package(directory: Path, files: tuple) -> None:
+@dataclass(frozen=True, slots=True)
+class _Win32PackageSnapshot:
+    """Kernel-verified Win32 package file bytes and directory listings from ``_load_plugins_win32``."""
+    files_bytes: dict[str, bytes]
+    dir_entries: dict[str, list[tuple[str, bool]]]
+
+
+def _check_unlisted(listed: dict, folders: set[str], get_entries) -> None:
+    pending = deque([""])
+    while pending:
+        rel = pending.popleft()
+        for name, is_folder in get_entries(rel):
+            child = rel + "/" + name if rel else name
+            if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+                continue
+            if child in folders and is_folder:
+                pending.append(child)
+                continue
+            raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % (child + "/" if is_folder else child))
+
+
+def _cache_put(cache: dict, key: object, value: object, limit: int) -> None:
+    with _CODE_CACHE_LOCK:
+        if key not in cache and len(cache) >= limit:
+            cache.pop(next(iter(cache)))
+        cache[key] = value
+
+
+def _parse_manifest_cached(manifest_bytes: bytes) -> Manifest:
+    if parse_manifest is not _REAL_PARSE_MANIFEST or type(manifest_bytes) is not bytes:
+        return parse_manifest(manifest_bytes)
+    if (manifest := _MANIFEST_CACHE.get(manifest_bytes)) is None:
+        manifest = _REAL_PARSE_MANIFEST(manifest_bytes)
+        _cache_put(_MANIFEST_CACHE, manifest_bytes, manifest, _CODE_CACHE_MAX)
+    return manifest
+
+
+def _compile_artifact(plugin_id: str, artifact: bytes) -> types.CodeType:
+    if compile is not _REAL_COMPILE:
+        return compile(artifact, "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+    key = (plugin_id, artifact)
+    if (code := _CODE_CACHE.get(key)) is None:
+        code = _REAL_COMPILE(artifact, "<plugin %s>" % plugin_id, "exec", dont_inherit=True)
+        _cache_put(_CODE_CACHE, key, code, _CODE_CACHE_MAX)
+    return code
+
+
+def _verify_snapshot(
+    snapshot: _Win32PackageSnapshot, files: tuple, listed: dict, folders: set[str],
+    verified_entry: bytes | None = None,
+) -> None:
+    for path, digest in files:
+        data = snapshot.files_bytes.get(path)
+        if data is None:
+            raise Refused("package_file_missing", PACKAGE_FILE_MISSING_TEXT % path)
+        if not (path == ENTRY_FILE and verified_entry is not None and data is verified_entry):
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise Refused("package_file_digest_mismatch", PACKAGE_FILE_DIGEST_MISMATCH_TEXT % path)
+    def _snap_entries(rel: str) -> list[tuple[str, bool]]:
+        if (entries := snapshot.dir_entries.get(rel)) is None:
+            raise Refused("package_file_untrusted", PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), "OSError"))
+        return entries
+    _check_unlisted(listed, folders, _snap_entries)
+
+
+def _verify_package(
+    directory: Path | int | _Win32PackageSnapshot, files: tuple, *, verified_entry: bytes | None = None,
+) -> None:
     """Refuse a signed version 1 package unless its folder holds exactly what the manifest lists, unchanged.
 
     Runs after the presence check and before any plugin code. Every listed file is read through a walk that
@@ -423,6 +465,9 @@ def _verify_package(directory: Path, files: tuple) -> None:
     """
     listed = dict(files)
     folders = {"/".join(path.split("/")[:depth]) for path in listed for depth in range(1, path.count("/") + 1)}
+    if isinstance(directory, _Win32PackageSnapshot):
+        _verify_snapshot(directory, files, listed, folders, verified_entry=verified_entry)
+        return
     tree = _FolderTree(directory) if _LIST_BY_FD or isinstance(directory, int) else _PathTree(directory)
     verified_folders: set[str] = set()
     try:
@@ -452,10 +497,7 @@ def _verify_package(directory: Path, files: tuple) -> None:
                     raise Refused("package_file_untrusted", PACKAGE_FILE_UNTRUSTED_TEXT % path)
                 if hashlib.file_digest is _REAL_FILE_DIGEST:
                     hasher = hashlib.sha256()
-                    while True:
-                        chunk = os.read(fd, 65536)
-                        if not chunk:
-                            break
+                    while chunk := os.read(fd, 65536):
                         hasher.update(chunk)
                     actual = hasher.hexdigest()
                 else:
@@ -471,45 +513,27 @@ def _verify_package(directory: Path, files: tuple) -> None:
             if actual != digest:
                 raise Refused("package_file_digest_mismatch", PACKAGE_FILE_DIGEST_MISMATCH_TEXT % path)
         iter_entries = getattr(tree, "iter_entries", None)
-        pending = deque([""])
-        while pending:
-            rel = pending.popleft()
-            if iter_entries is not None:
+        def _tree_entries(rel: str) -> list[tuple[str, bool]]:
+            try:
+                if iter_entries is not None:
+                    return iter_entries(rel)
+                names = tree.names(rel)
+            except OSError as exc:
+                _refuse_out_of_files(exc)
+                raise Refused("package_file_untrusted",
+                              PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
+            out: list[tuple[str, bool]] = []
+            for name in names:
+                child = rel + "/" + name if rel else name
+                if child in listed or (not rel and name in PACKAGE_ENVELOPE):
+                    out.append((name, False))
+                    continue
                 try:
-                    entries = iter_entries(rel)
-                except OSError as exc:
-                    _refuse_out_of_files(exc)
-                    raise Refused("package_file_untrusted",
-                                  PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
-                for name, is_folder in entries:
-                    child = rel + "/" + name if rel else name
-                    if child in listed or (not rel and name in PACKAGE_ENVELOPE):
-                        continue
-                    if child in folders and is_folder:
-                        pending.append(child)
-                        continue
-                    shown = child + "/" if is_folder else child
-                    raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % shown)
-            else:
-                try:
-                    names = tree.names(rel)
-                except OSError as exc:
-                    _refuse_out_of_files(exc)
-                    raise Refused("package_file_untrusted",
-                                  PACKAGE_FOLDER_UNREADABLE_TEXT % (_named(rel), type(exc).__name__)) from None
-                for name in names:
-                    child = rel + "/" + name if rel else name
-                    if child in listed or (not rel and name in PACKAGE_ENVELOPE):
-                        continue
-                    try:
-                        is_folder = tree.is_folder(child)
-                    except OSError:
-                        is_folder = False
-                    if child in folders and is_folder:
-                        pending.append(child)
-                        continue
-                    shown = child + "/" if is_folder else child
-                    raise Refused("package_file_unlisted", PACKAGE_FILE_UNLISTED_TEXT % shown)
+                    out.append((name, tree.is_folder(child)))
+                except OSError:
+                    out.append((name, False))
+            return out
+        _check_unlisted(listed, folders, _tree_entries)
     finally:
         tree.close()
 
@@ -524,6 +548,7 @@ class PluginLoader:
         self._gil = gil_probe if gil_probe is not None else GilProbe()
         self._lock = threading.Lock()
         self._active: dict[str, LoadedPlugin] = {}
+        self._verified_manifests: dict[tuple[bytes, str], tuple[frozenset, Manifest, str, str | None, str]] = {}
         self.last_findings: tuple = ()
 
     def permissions(self, plugin_id: str) -> tuple:
@@ -555,9 +580,23 @@ class PluginLoader:
         if type(kid) is not str or not kid.startswith("ed25519:"):
             raise Refused("invalid_key_id")
         with self._lock:
+            self._verified_manifests.clear()
             turned_off = self._order_off(kid)
             self._trust.revoke(kid)
             return turned_off
+
+    def verify_signed_manifest(self, manifest_bytes: bytes, signature: object) -> tuple[Manifest, str, str | None, str]:
+        """Parse ``manifest_bytes`` and classify ``signature`` against this loader's TrustStore."""
+        revoked_before = self._trust.revoked
+        manifest = _parse_manifest_cached(manifest_bytes)
+        trust, kid, reason = self._trust.classify(manifest, signature)
+        if type(manifest_bytes) is bytes and type(signature) is str:
+            with self._lock:
+                if self._trust.revoked is revoked_before:
+                    if len(self._verified_manifests) >= 8:
+                        self._verified_manifests.pop(next(iter(self._verified_manifests)))
+                    self._verified_manifests[(manifest_bytes, signature)] = (revoked_before, manifest, trust, kid, reason)
+        return manifest, trust, kid, reason
 
     def revocation_generation(self, kid: str) -> int | None:
         return self._trust.generation(kid)
@@ -592,10 +631,12 @@ class PluginLoader:
         if isinstance(package_dir, (str, os.PathLike)):
             package_dir = Path(package_dir)
         package_verified = False
-        # The daemon can supply None for a missing entry so a signed manifest can name it.
         if type(artifact) is not bytes and (artifact is not None or package_dir is None):
             raise Refused("artifact_not_bytes")
-        manifest = parse_manifest(manifest_bytes)
+        cached = self._verified_manifests.get((manifest_bytes, signature)) if (
+            type(manifest_bytes) is bytes and type(signature) is str) else None
+        manifest, cached_trust = (cached[1], cached[2:]) if (
+            cached is not None and cached[0] is self._trust.revoked) else (_parse_manifest_cached(manifest_bytes), None)
         findings.append(_finding("verify", "manifest_ok", "info", manifest.plugin_id))
         if manifest.runtime == RUNTIME_INPROCESS_RETIRING:
             findings.append(_finding("verify", "runtime_inprocess_retiring", "warn",
@@ -610,15 +651,18 @@ class PluginLoader:
                                      "contains it is built"))
         if artifact is not None and hashlib.sha256(artifact).hexdigest() != manifest.artifact_sha256:
             raise Refused("artifact_digest_mismatch")
-        trust, kid, reason = self._trust.classify(manifest, signature)
+        trust, kid, reason = self._trust.classify(manifest, signature) if cached_trust is None else cached_trust
         findings.append(_finding("verify", reason, "info" if trust == "signed" else "warn", trust))
         if trust == "signed":
-            if package_dir is not None and not _package_folder_present(package_dir):
+            is_snap = isinstance(package_dir, _Win32PackageSnapshot)
+            if package_dir is not None and not is_snap and not _package_folder_present(package_dir):
                 raise Refused("package_file_missing", PACKAGE_FOLDER_NOT_A_FOLDER_TEXT)
             for path, _ in manifest.files:
                 # Bytes alone can supply the entry. With a directory, require the listed file there too.
                 if package_dir is None:
                     present = path == ENTRY_FILE and artifact is not None
+                elif is_snap:
+                    present = (path != ENTRY_FILE or artifact is not None) and path in package_dir.files_bytes
                 else:
                     present = (path != ENTRY_FILE or artifact is not None) and _package_file_present(package_dir, path)
                 if not present:
@@ -626,7 +670,7 @@ class PluginLoader:
             # Presence first, as before, so a missing file is still named first; then the content of every
             # listed file and nothing unlisted, all before any plugin code runs.
             if package_dir is not None and manifest.names_every_file:
-                _verify_package(package_dir, manifest.files)
+                _verify_package(package_dir, manifest.files, verified_entry=artifact)
                 prefix = _compiled_file_prefix()
                 if prefix is not None:
                     raise Refused("package_compiled_file_prefix", PACKAGE_COMPILED_FILE_PREFIX_TEXT % prefix)
@@ -663,7 +707,7 @@ class PluginLoader:
         if manifest.dependency_lock_sha256 is None:
             findings.append(_finding("admit", "no_dependency_lock", "warn"))
         findings.append(_finding("admit", "effective_permissions", "info", ",".join(perms)))
-        return manifest, trust, kid, label, perms, package_verified
+        return manifest, trust, kid, label, perms, package_verified, dev_kid
 
     def load(self, manifest_bytes: bytes, signature: object, artifact: bytes | None,
              registry_label: str | None = None, *, package_dir: Path | None = None) -> LoadedPlugin:
@@ -683,11 +727,11 @@ class PluginLoader:
             self._health.require_healthy()
             findings: list[dict] = []
             try:
-                manifest, trust, kid, label, perms, package_verified = self._verify_admit(
+                manifest, trust, kid, label, perms, package_verified, dev_kid = self._verify_admit(
                     manifest_bytes, signature, artifact, registry_label, findings, package_dir)
                 if manifest.plugin_id in self._active:
                     raise Refused("plugin_already_active", manifest.plugin_id)
-                code = compile(artifact, "<plugin %s>" % manifest.plugin_id, "exec", dont_inherit=True)
+                code = _compile_artifact(manifest.plugin_id, artifact)
                 findings.append(_finding("stage", "compiled", "info"))
             except (Refused, SyntaxError, ValueError, RecursionError, MemoryError) as exc:
                 # No plugin code ran, but the rule is a GIL read after every load attempt.
@@ -702,7 +746,7 @@ class PluginLoader:
                 # would import it in place of the checked source. The setting is the interpreter's own and
                 # stays on for the process: the plugin's later imports are its own, outside this call.
                 sys.dont_write_bytecode = True
-            return self._activate(manifest, trust, kid, label, perms, code, findings, package_verified)
+            return self._activate(manifest, trust, kid, label, perms, code, findings, package_verified, dev_kid)
 
     def _gil_gate(self, name: str, findings: list) -> bool:
         """Read the GIL; if it is on, poison the core and drop every active plugin."""
@@ -715,7 +759,7 @@ class PluginLoader:
         return True
 
     def _activate(self, manifest: Manifest, trust, kid, label, perms, code, findings,
-                  package_verified: bool = False) -> LoadedPlugin:
+                  package_verified: bool = False, dev_kid: str | None = None) -> LoadedPlugin:
         before = set(sys.modules)
         module = types.ModuleType("csl_plugin_" + manifest.plugin_id.replace(".", "_").replace("-", "_"))
         failure: BaseException | None = None
@@ -724,7 +768,7 @@ class PluginLoader:
         except BaseException as exc:  # noqa: BLE001 - the GIL check must follow any outcome
             failure = exc
         finally:
-            for name in sorted(set(sys.modules) - before):
+            for name in sorted(sys.modules.keys() - before):
                 loaded_mod = sys.modules.get(name)
                 try:
                     mapping = object.__getattribute__(loaded_mod, "__dict__")
@@ -743,7 +787,7 @@ class PluginLoader:
             raise Refused("plugin_import_failed", type(failure).__name__) from None
         findings.append(_finding("active", "active", "info", "in_process_not_contained"))
         loaded = LoadedPlugin(manifest.plugin_id, manifest.artifact_sha256, trust, kid, label,
-                              perms, module, tuple(findings), key_id(manifest.developer_key), package_verified)
+                              perms, module, tuple(findings), dev_kid or key_id(manifest.developer_key), package_verified)
         self._active[manifest.plugin_id] = loaded
         self.last_findings = loaded.findings
         return loaded

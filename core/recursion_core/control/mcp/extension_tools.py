@@ -255,7 +255,7 @@ def extension_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
@@ -285,7 +285,7 @@ def extension_tool_table() -> tuple[Tool, ...]:
     """Build and schema-validate Tool entries for the three core harness extension tools."""
 
     if EXTENSION_TOOLS is _DEFAULT_EXT_TOOLS:
-        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_EXT_TEMPLATES)
+        return tuple(Tool(name, method, mcp_table._clone_dict(desc)) for name, method, desc in _CACHED_EXT_TEMPLATES)
     return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(EXTENSION_TOOLS, extension_descriptors))
 
 
@@ -300,7 +300,7 @@ def host_extension_descriptors() -> list[dict[str, Any]]:
                 "name": entry["name"],
                 "title": entry["title"],
                 "description": entry["description"],
-                "inputSchema": mcp_table._clone_json(entry["inputSchema"]),
+                "inputSchema": mcp_table._clone_dict(entry["inputSchema"]),
                 "annotations": annotations,
             }
         )
@@ -315,7 +315,7 @@ def host_extension_tool_table() -> tuple[Tool, ...]:
     """Build and schema-validate Tool entries for host persistence and computer-use tools."""
 
     if HOST_EXTENSION_TOOLS is _DEFAULT_HOST_EXT_TOOLS:
-        return tuple(Tool(name, method, mcp_table._clone_json(desc)) for name, method, desc in _CACHED_HOST_EXT_TEMPLATES)
+        return tuple(Tool(name, method, mcp_table._clone_dict(desc)) for name, method, desc in _CACHED_HOST_EXT_TEMPLATES)
     return tuple(Tool(name, method, desc) for name, method, desc in _build_static_templates(HOST_EXTENSION_TOOLS, host_extension_descriptors))
 
 
@@ -354,17 +354,18 @@ def _tools_from_exported_dicts(items: Any) -> list[Tool]:
         if isinstance(item, Tool):
             out.append(item)
             continue
-        if not isinstance(item, Mapping):
+        if type(item) is not dict and not isinstance(item, Mapping):
             continue
-        desc = item.get("descriptor") if isinstance(item.get("descriptor"), Mapping) else item
-        name = desc.get("name") if isinstance(desc, Mapping) else None
-        schema = desc.get("inputSchema") if isinstance(desc, Mapping) else None
-        if type(name) is not str or not name or not isinstance(schema, Mapping):
+        raw_desc = item.get("descriptor")
+        desc = raw_desc if (type(raw_desc) is dict or isinstance(raw_desc, Mapping)) else item
+        name = desc.get("name")
+        schema = desc.get("inputSchema")
+        if type(name) is not str or not name or (type(schema) is not dict and not isinstance(schema, Mapping)):
             continue
         if name in _LEGACY_NAMES or name in _CROSS_NAMES or name in _CORE_EXTENSION_NAMES or name in _HOST_EXTENSION_NAMES:
             continue
         try:
-            cloned = mcp_table._clone_json(dict(desc))
+            cloned = mcp_table._clone_dict(desc) if type(desc) is dict else mcp_table._clone_json(dict(desc))
             mcp_table._require_supported(cloned["inputSchema"], name)
             if cloned["inputSchema"].get("type") != "object":
                 continue

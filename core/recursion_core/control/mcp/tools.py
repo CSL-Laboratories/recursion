@@ -31,16 +31,47 @@ _TYPES = frozenset({"object", "string", "integer"})
 _ATOMIC_TYPES = (str, int, float, bool, type(None))
 
 
+def _clone_list(seq: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    append = out.append
+    for v in seq:
+        vt = type(v)
+        if vt is str or vt is int or vt is bool or v is None or vt is float:
+            append(v)
+        elif vt is dict:
+            append(_clone_dict(v))
+        elif vt is list:
+            append(_clone_list(v))
+        else:
+            append(_clone_json(v))
+    return out
+
+
+def _clone_dict(mapping: dict[Any, Any]) -> dict[Any, Any]:
+    out: dict[Any, Any] = {}
+    for k, v in mapping.items():
+        vt = type(v)
+        if vt is str or vt is int or vt is bool or v is None or vt is float:
+            out[k] = v
+        elif vt is dict:
+            out[k] = _clone_dict(v)
+        elif vt is list:
+            out[k] = _clone_list(v)
+        else:
+            out[k] = _clone_json(v)
+    return out
+
+
 def _clone_json(value: Any) -> Any:
     """Fast deep-clone for JSON schema/descriptor trees (100% isolated copy without deepcopy overhead)."""
 
     t = type(value)
-    if t in _ATOMIC_TYPES:
+    if t is str or t is int or t is bool or value is None or t is float:
         return value
     if t is dict:
-        return {k: _clone_json(v) for k, v in value.items()}
+        return _clone_dict(value)
     if t is list:
-        return [_clone_json(v) for v in value]
+        return _clone_list(value)
     if t is tuple:
         return tuple(_clone_json(v) for v in value)
     return copy.deepcopy(value)
@@ -69,10 +100,10 @@ def _require_supported(schema: Any, where: str) -> None:
     """Refuse a schema ``check_arguments`` would not check completely: an unknown keyword, or a known one
     whose value is not of the form it reads."""
 
-    if not isinstance(schema, Mapping):
+    if type(schema) is not dict and not isinstance(schema, Mapping):
         raise SchemaUnsupported(f"{where}: a schema must be an object")
-    unknown = set(schema) - _SUPPORTED
-    if unknown:
+    if not (schema.keys() <= _SUPPORTED):
+        unknown = set(schema) - _SUPPORTED
         raise SchemaUnsupported(f"{where}: unsupported keyword(s) {sorted(unknown)}")
     if schema.get("type") not in _TYPES:
         raise SchemaUnsupported(f"{where}: type must be one of {sorted(_TYPES)}")
@@ -87,10 +118,12 @@ def _require_supported(schema: Any, where: str) -> None:
     if "required" in schema and (not isinstance(schema["required"], list)
                                  or any(not isinstance(n, str) for n in schema["required"])):
         raise SchemaUnsupported(f"{where}: required must be a list of names")
-    if not isinstance(schema.get("properties", {}), Mapping):
-        raise SchemaUnsupported(f"{where}: properties must be an object")
-    for name, sub in schema.get("properties", {}).items():
-        _require_supported(sub, f"{where}.{name}")
+    if "properties" in schema:
+        props = schema["properties"]
+        if type(props) is not dict and not isinstance(props, Mapping):
+            raise SchemaUnsupported(f"{where}: properties must be an object")
+        for name, sub in props.items():
+            _require_supported(sub, f"{where}.{name}")
 
 
 def _build_legacy_templates() -> tuple[tuple[str, str, dict[str, Any]], ...]:
@@ -114,7 +147,7 @@ def tool_table() -> tuple[Tool, ...]:
     """The served tools, in the order control/mcp_tools.py lists them."""
 
     if mcp_tools.TOOLS is _DEFAULT_LEGACY_TOOLS and mcp_tools.descriptors is _DEFAULT_LEGACY_DESCRIPTORS:
-        return tuple(Tool(name, method, _clone_json(desc)) for name, method, desc in _CACHED_LEGACY_TEMPLATES)
+        return tuple(Tool(name, method, _clone_dict(desc)) for name, method, desc in _CACHED_LEGACY_TEMPLATES)
     return tuple(Tool(name, method, desc) for name, method, desc in _build_legacy_templates())
 
 

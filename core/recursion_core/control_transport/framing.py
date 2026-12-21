@@ -50,7 +50,7 @@ def decode_body(body: bytes) -> dict[str, Any]:
         # crash the worker when the reply (echoing the id) could not be encoded (Nov 12 review, finding 8). A
         # repeated key is refused as well: last-key-wins would let two readers of one frame see two requests.
         message = _strict_loads(body.decode("utf-8"))
-        if _SURROGATE_ESCAPE.search(body):
+        if b"\\u" in body and _SURROGATE_ESCAPE.search(body):
             json.dumps(message, ensure_ascii=False).encode("utf-8")   # a lone surrogate raises here
     except RecursionError:
         # A 1 MiB frame can nest ~500k deep; json.loads would raise RecursionError, which is
@@ -103,6 +103,42 @@ def read_frame(
     body = _recv_exact(sock, length, deadline)
     if body is None:
         raise FrameError("frame_truncated")
+    return decode_body(body)
+
+
+def read_frame_buffered(
+    sock: socket.socket, buf: bytearray, *, max_bytes: int = MAX_FRAME_BYTES, deadline: float | None = None
+) -> dict[str, Any] | None:
+    """Read one frame using a caller-owned receive buffer so header + body arrive in one ``recv``."""
+    while len(buf) < HEADER.size:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("frame_deadline")
+            sock.settimeout(remaining)
+        chunk = sock.recv(65536)
+        if not chunk:
+            if not buf:
+                return None
+            raise FrameError("frame_truncated")
+        buf.extend(chunk)
+    (length,) = HEADER.unpack_from(buf)
+    if length > max_bytes:
+        buf.clear()
+        raise FrameError("frame_too_large")
+    total = HEADER.size + length
+    while len(buf) < total:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("frame_deadline")
+            sock.settimeout(remaining)
+        chunk = sock.recv(min(65536, max(4096, total - len(buf))))
+        if not chunk:
+            raise FrameError("frame_truncated")
+        buf.extend(chunk)
+    body = bytes(buf[HEADER.size:total])
+    del buf[:total]
     return decode_body(body)
 
 

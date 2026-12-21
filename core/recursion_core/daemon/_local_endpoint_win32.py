@@ -17,6 +17,8 @@ Every native fast read verifies live kernel state on the opened directory and fi
 
 from __future__ import annotations
 
+import os
+import struct
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -30,17 +32,41 @@ _PROCESS_TOKEN_OWNER_SID: str | None = None
 _NATIVE_OWNERS_CACHE: dict[str, frozenset[str]] = {}
 _SDDL_CACHE: dict[str, str] = {}
 _DACL_CACHE: dict[tuple[str | None, str], bool] = {}
+_NORM_DIR_CACHE: dict[str, tuple[str, str, bool]] = {}
+_PAYLOAD_CACHE: dict[tuple[Any, bytes], dict[str, Any]] = {}
 _CACHE_MAX = 64
+_PAYLOAD_CACHE_MAX = 16
+_FLAT_TYPES = (str, int, float, bool, type(None))
 _SHARED_API: Any = None
+_WAPI_MOD: Any = None
+_CTYPES_MOD: Any = None
+_EP_MOD: Any = None
+_NT_EXTRA_INIT = False
+_NT_TLS = threading.local()
+_FILE_LIST_DIRECTORY = 0x00000001
+_STATUS_ACCESS_DENIED = 0xC0000022
+_STATUS_NO_MORE_FILES = 0x80000006
+_FILE_FULL_DIR_INFO_CLASS = 2
+_REPARSE_TAG_NAME_SURROGATE = 0x20000000  # IsReparseTagNameSurrogate (symlink, mount point, WSL/container links)
+_OBJECT_NAME_INFO_CLASS = 1
+
+
+def _get_wapi() -> Any:
+    global _WAPI_MOD
+    mod = _WAPI_MOD
+    if mod is None:
+        from recursion_core.win32 import _api as wapi
+
+        _WAPI_MOD = wapi
+        return wapi
+    return mod
 
 
 def _get_native_api() -> Any:
     global _SHARED_API
     api = _SHARED_API
     if api is None:
-        from recursion_core.win32 import _api as wapi
-
-        api = wapi.Api()
+        api = _get_wapi().Api()
         _SHARED_API = api
     return api
 
@@ -80,8 +106,7 @@ def _process_token_owner_sid() -> str | None:
 
 
 def cached_native_allowed_owners(user_sid: str) -> frozenset[str]:
-    with _CACHE_LOCK:
-        cached = _NATIVE_OWNERS_CACHE.get(user_sid)
+    cached = _NATIVE_OWNERS_CACHE.get(user_sid)
     if cached is not None:
         return cached
     owners = {wpaths._sid_key(user_sid)}
@@ -97,8 +122,7 @@ def cached_native_allowed_owners(user_sid: str) -> frozenset[str]:
 
 
 def cached_protected_sddl(user_sid: str) -> str:
-    with _CACHE_LOCK:
-        cached = _SDDL_CACHE.get(user_sid)
+    cached = _SDDL_CACHE.get(user_sid)
     if cached is not None:
         return cached
     result = wpaths.protected_sddl(user_sid)
@@ -111,8 +135,7 @@ def cached_protected_sddl(user_sid: str) -> str:
 
 def cached_user_only_dacl(dacl: str | None, user_sid: str) -> bool:
     key = (dacl, user_sid)
-    with _CACHE_LOCK:
-        cached = _DACL_CACHE.get(key)
+    cached = _DACL_CACHE.get(key)
     if cached is not None:
         return cached
     result = wpaths.user_only_dacl(dacl, user_sid)
@@ -121,6 +144,93 @@ def cached_user_only_dacl(dacl: str | None, user_sid: str) -> bool:
             _DACL_CACHE.pop(next(iter(_DACL_CACHE)))
         _DACL_CACHE[key] = result
     return result
+
+
+def _normalize_dir_cached(directory: str) -> tuple[str, str, bool]:
+    """Normalize a Windows directory path purely lexically and cache ``(norm_dir, drive, has_names)``."""
+    cached = _NORM_DIR_CACHE.get(directory)
+    if cached is not None:
+        return cached
+    norm_dir = wpaths.normalize_windows_path(directory)
+    root, names = wpaths.split_root(norm_dir)
+    drive = (root[4:6] if root.startswith("\\\\?\\") else root[:2])
+    entry = (norm_dir, drive, bool(names))
+    if len(directory) <= 512:
+        with _CACHE_LOCK:
+            if directory not in _NORM_DIR_CACHE and len(_NORM_DIR_CACHE) >= _CACHE_MAX:
+                _NORM_DIR_CACHE.pop(next(iter(_NORM_DIR_CACHE)))
+            _NORM_DIR_CACHE[directory] = entry
+    return entry
+
+
+def _ensure_nt_extras(wapi: Any) -> tuple[Any, Any]:
+    """Lazily prototype ``QueryDosDeviceW``, ``NtQueryObject``, and ``NtQueryDirectoryFile`` and return (ctypes, TLS)."""
+    global _NT_EXTRA_INIT, _CTYPES_MOD
+    ct = _CTYPES_MOD
+    if not _NT_EXTRA_INIT or ct is None:
+        import ctypes
+        from ctypes import wintypes
+
+        with _CACHE_LOCK:
+            if not _NT_EXTRA_INIT:
+                wapi._kernel32.QueryDosDeviceW.restype = wintypes.DWORD
+                wapi._kernel32.QueryDosDeviceW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+                wapi._ntdll.NtQueryObject.restype = ctypes.c_ulong
+                wapi._ntdll.NtQueryObject.argtypes = [
+                    wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+                ]
+                wapi._ntdll.NtQueryDirectoryFile.restype = ctypes.c_ulong
+                wapi._ntdll.NtQueryDirectoryFile.argtypes = [
+                    wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.POINTER(wapi._IO_STATUS_BLOCK), ctypes.c_void_p, ctypes.c_ulong,
+                    ctypes.c_int, ctypes.c_ubyte, ctypes.c_void_p, ctypes.c_ubyte,
+                ]
+                _CTYPES_MOD = ctypes
+                _NT_EXTRA_INIT = True
+        ct = ctypes
+    tls = _NT_TLS
+    if not hasattr(tls, "dos_buf"):
+        tls.dos_buf = ct.create_unicode_buffer(256)
+        tls.obj_buf = ct.create_string_buffer(1024)
+        tls.obj_len = ct.c_ulong(0)
+        tls.dir_buf = ct.create_string_buffer(4096)
+        tls.iosb = wapi._IO_STATUS_BLOCK()
+        tls.obj_us = wapi._UNICODE_STRING.from_buffer(tls.obj_buf)
+    return ct, tls
+
+
+def _fast_final_path_dos(real: Any, wapi: Any, handle: object, drive: str) -> str | None:
+    """Resolve live DOS final path via ``NtQueryObject`` + ``QueryDosDeviceW``, falling back to ``final_path_dos``."""
+    if not getattr(wapi, "_NATIVE_WIN32_DLLS", False) or "final_path_dos" in getattr(real, "__dict__", ()):
+        return real.final_path_dos(handle)
+    ct, tls = _ensure_nt_extras(wapi)
+    if len(drive) == 2 and drive[1] == ":" and wapi._kernel32.QueryDosDeviceW(drive, tls.dos_buf, 256):
+        dev = tls.dos_buf.value
+        if dev.startswith("\\Device\\"):
+            st = wapi._ntdll.NtQueryObject(handle, _OBJECT_NAME_INFO_CLASS, tls.obj_buf, 1024, ct.byref(tls.obj_len))
+            if st == 0:
+                us = tls.obj_us
+                if us.Buffer and us.Length:
+                    obj_name = ct.wstring_at(us.Buffer, us.Length >> 1)
+                    dlen = len(dev)
+                    if len(obj_name) > dlen and obj_name[dlen] == "\\" and obj_name[:dlen].lower() == dev.lower():
+                        return "\\\\?\\" + drive + obj_name[dlen:]
+    return real.final_path_dos(handle)
+
+
+def _parse_payload_cached(parse_payload: Callable[[bytes], dict[str, Any]], raw: bytes) -> dict[str, Any]:
+    """Parse live endpoint bytes, reusing validated flat primitive dicts for byte-identical payloads."""
+    key = (parse_payload, raw)
+    cached = _PAYLOAD_CACHE.get(key)
+    if cached is not None:
+        return dict(cached)
+    doc = parse_payload(raw)
+    if type(doc) is dict and all(type(k) is str and type(v) in _FLAT_TYPES for k, v in doc.items()):
+        with _CACHE_LOCK:
+            if key not in _PAYLOAD_CACHE and len(_PAYLOAD_CACHE) >= _PAYLOAD_CACHE_MAX:
+                _PAYLOAD_CACHE.pop(next(iter(_PAYLOAD_CACHE)))
+            _PAYLOAD_CACHE[key] = dict(doc)
+    return doc
 
 
 def _final_path_matches(real: Any, norm_dir: str, final_path: str | None) -> bool:
@@ -161,14 +271,13 @@ def fast_win32_read_verified_endpoint(
     max_bytes: int,
 ) -> tuple[dict[str, Any], tuple[int, int]] | None:
     """Fast native Win32 verified endpoint read; returns ``None`` to fall back to handle walk."""
-    from recursion_core.win32 import _api as wapi
+    wapi = _get_wapi()
 
     try:
-        norm_dir = wpaths.normalize_windows_path(directory)
-        _root, names = wpaths.split_root(norm_dir)
+        norm_dir, drive, has_names = _normalize_dir_cached(directory)
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
-    if not names:
+    if not has_names:
         raise InsecureSocketPath("cannot use a drive root as a control endpoint directory")
 
     dir_h = wapi._kernel32.CreateFileW(
@@ -187,8 +296,8 @@ def fast_win32_read_verified_endpoint(
     file_h: object | None = None
     try:
         try:
-            dir_is_dir, dir_is_reparse, _dir_links = real.file_info(dir_h)
-            final_path = real.final_path_dos(dir_h)
+            dir_is_dir, dir_is_reparse, _dir_links, dir_vol_serial, _dir_sz = real.file_meta(dir_h)
+            final_path = _fast_final_path_dos(real, wapi, dir_h, drive)
         except OSError:
             return None
         if dir_is_reparse or not dir_is_dir or not _final_path_matches(real, norm_dir, final_path):
@@ -229,12 +338,12 @@ def fast_win32_read_verified_endpoint(
             raise InsecureSocketPath("owner_mismatch")
         if links != 1:
             raise InsecureSocketPath("hard_linked")
-        if not real.local_volume(file_h):
+        if (ident[0] & 0xFFFFFFFF) != dir_vol_serial and not real.local_volume(file_h):
             raise InsecureSocketPath("volume_not_local")
         if not cached_user_only_dacl(file_dacl, sid):
             raise InsecureSocketPath("dacl_refused")
-        raw = real.read_handle_bounded(file_h, max_bytes)
-        return parse_payload(raw), ident
+        raw = real.read_handle_bounded(file_h, max_bytes, regular_file=True)
+        return _parse_payload_cached(parse_payload, raw), ident
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_endpoint_refused:{exc.reason}") from None
     except OSError as exc:
@@ -251,27 +360,31 @@ def _check_win32_component(name: str) -> str:
     return name
 
 
-def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, frozenset[str], int | None]:
+def win32_open_verified_directory(
+    directory: str, *, list_dir: bool = False,
+) -> tuple[Any, object, str, frozenset[str], int | None]:
     """Open ``directory`` on native Win32 verifying local volume, owner, non-reparse, and user-only DACL.
 
     Uses ``GetFinalPathNameByHandleW`` fast path when the path has no junction/symlink ancestors,
     and falls back to the root-to-leaf handle walk in ``_local_endpoint.win32_open_verified_dir``
     on any path mismatch. Caller must release the returned handle via ``real.release_handle(dir_h)``.
     """
-    from recursion_core.daemon import _local_endpoint as ep_mod
-    from recursion_core.win32 import _api as wapi
+    global _EP_MOD
+    wapi = _get_wapi()
 
     try:
-        norm_dir = wpaths.normalize_windows_path(directory)
-        _root, names = wpaths.split_root(norm_dir)
+        norm_dir, drive, has_names = _normalize_dir_cached(directory)
     except wpaths.Win32Refused as exc:
         raise InsecureSocketPath(f"win32_dir_refused:{exc.reason}") from None
-    if not names:
+    if not has_names:
         raise InsecureSocketPath("cannot use a drive root as a plugin directory")
 
+    access = wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE
+    if list_dir:
+        access |= _FILE_LIST_DIRECTORY | wapi.SYNCHRONIZE
     dir_h = wapi._kernel32.CreateFileW(
         norm_dir,
-        wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
+        access,
         wapi.FILE_SHARE_ALL,
         None,
         wapi.OPEN_EXISTING,
@@ -284,7 +397,7 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
         try:
             try:
                 dir_is_dir, dir_is_reparse, _dir_links, vol_serial, _sz = real.file_meta(dir_h)
-                final_path = real.final_path_dos(dir_h)
+                final_path = _fast_final_path_dos(real, wapi, dir_h, drive)
             except OSError:
                 final_path = None
                 dir_is_dir = False
@@ -308,6 +421,11 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
             if not keep_handle:
                 wapi._release(dir_h)
 
+    ep_mod = _EP_MOD
+    if ep_mod is None:
+        from recursion_core.daemon import _local_endpoint as ep_mod
+
+        _EP_MOD = ep_mod
     real, dir_h, sid, _sddl, _is_native = ep_mod.win32_open_verified_dir(directory, create=False, repair=False)
     try:
         _is_d, _is_r, _lks, vol_serial, _sz = real.file_meta(dir_h)
@@ -324,19 +442,23 @@ def win32_open_verified_subdir(
     allowed_owners: frozenset[str],
     *,
     verified_volume_serial: int | None = None,
+    list_dir: bool = False,
 ) -> object:
     """Open a child directory strictly relative to ``parent_h`` enforcing owner, local volume, non-reparse, and DACL."""
-    from recursion_core.win32 import _api as wapi
+    wapi = _get_wapi()
 
     leaf = _check_win32_component(name)
-    status, sub_h = wapi._nt_open(
-        parent_h,
-        leaf,
-        wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
-        wapi.FILE_OPEN,
-        wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT,
-        share=wapi.FILE_SHARE_ALL,
-    )
+    base_access = wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE
+    base_opts = wapi.FILE_DIRECTORY_FILE | wapi.FILE_OPEN_REPARSE_POINT
+    if list_dir:
+        status, sub_h = wapi._nt_open(
+            parent_h, leaf, base_access | _FILE_LIST_DIRECTORY | wapi.SYNCHRONIZE,
+            wapi.FILE_OPEN, base_opts | wapi.FILE_SYNCHRONOUS_IO_NONALERT, share=wapi.FILE_SHARE_ALL,
+        )
+        if sub_h is None and status == _STATUS_ACCESS_DENIED:
+            status, sub_h = wapi._nt_open(parent_h, leaf, base_access, wapi.FILE_OPEN, base_opts, share=wapi.FILE_SHARE_ALL)
+    else:
+        status, sub_h = wapi._nt_open(parent_h, leaf, base_access, wapi.FILE_OPEN, base_opts, share=wapi.FILE_SHARE_ALL)
     if sub_h is None:
         if status in (wapi.STATUS_OBJECT_NAME_NOT_FOUND, wapi.STATUS_OBJECT_PATH_NOT_FOUND):
             raise InsecureSocketPath("directory_missing")
@@ -380,7 +502,7 @@ def win32_read_verified_file_in_dir(
     verified_volume_serial: int | None = None,
 ) -> bytes | None:
     """Open and read a regular file strictly relative to ``dir_h`` enforcing owner, DACL, links == 1, and size cap."""
-    from recursion_core.win32 import _api as wapi
+    wapi = _get_wapi()
 
     name = _check_win32_component(leaf)
     status, file_h = wapi._nt_open(
@@ -417,3 +539,53 @@ def win32_read_verified_file_in_dir(
         return real.read_handle_bounded(file_h, max_bytes, hint_size=file_size, strict_limit=True)
     finally:
         wapi._release(file_h)
+
+
+def win32_list_verified_dir(
+    dir_h: object, *, fallback_path: str | None = None,
+) -> list[tuple[str, bool, bool]]:
+    """List sorted ``(name, is_real_dir, is_reparse)`` entries directly from a held Win32 directory handle."""
+    wapi = _get_wapi()
+    ct, tls = _ensure_nt_extras(wapi)
+    buf = tls.dir_buf
+    iosb = tls.iosb
+    entries: list[tuple[str, bool, bool]] = []
+    restart = 1
+    qdir = wapi._ntdll.NtQueryDirectoryFile
+    byref = ct.byref
+    unpack = struct.unpack_from
+    rep_flag = wapi.FILE_ATTRIBUTE_REPARSE_POINT
+    dir_flag = wapi.FILE_ATTRIBUTE_DIRECTORY
+    while True:
+        st = qdir(dir_h, None, None, None, byref(iosb), buf, 4096, _FILE_FULL_DIR_INFO_CLASS, 0, None, restart)
+        restart = 0
+        if st == _STATUS_NO_MORE_FILES:
+            break
+        if st == _STATUS_ACCESS_DENIED and fallback_path is not None:
+            with os.scandir(fallback_path) as it:
+                out: list[tuple[str, bool, bool]] = []
+                for e in it:
+                    is_rep = e.is_symlink() or (hasattr(e, "is_junction") and e.is_junction())
+                    is_d = (not is_rep) and e.is_dir(follow_symlinks=False)
+                    out.append((e.name, is_d, is_rep))
+            out.sort(key=lambda item: item[0])
+            return out
+        if st != 0:
+            raise wapi._status_error(st, "NtQueryDirectoryFile")
+        raw = buf.raw[: iosb.Information]
+        off = 0
+        while True:
+            nxt = unpack("<I", raw, off)[0]
+            attrs, nlen, ea_size = unpack("<III", raw, off + 56)
+            name = raw[off + 68 : off + 68 + nlen].decode("utf-16-le")
+            if name not in (".", ".."):
+                is_rep_raw = bool(attrs & rep_flag)
+                has_dir = bool(attrs & dir_flag)
+                is_rep = is_rep_raw and (has_dir or bool(ea_size & _REPARSE_TAG_NAME_SURROGATE))
+                is_d = has_dir and not is_rep_raw
+                entries.append((name, is_d, is_rep))
+            if nxt == 0:
+                break
+            off += nxt
+    entries.sort(key=lambda item: item[0])
+    return entries

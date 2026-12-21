@@ -24,11 +24,9 @@ _SURROGATE = re.compile("\\\\u[dD][89a-fA-F]|[\ud800-\udfff]")
 
 
 def _pairs(pairs):
-    out = {}
-    for key, value in pairs:
-        if key in out:
-            raise ValueError("duplicate_key")
-        out[key] = value
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate_key")
     return out
 
 
@@ -46,6 +44,6 @@ def _float(text):
 def loads(text):
     """One JSON text, strictly: a repeated key, a non-finite number or a lone surrogate raises ValueError."""
     value = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant, parse_float=_float)
-    if _SURROGATE.search(text):
+    if (not text.isascii() or "\\u" in text) and _SURROGATE.search(text):
         json.dumps(value, ensure_ascii=False).encode("utf-8")  # a lone surrogate raises UnicodeEncodeError here
     return value

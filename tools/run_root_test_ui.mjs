@@ -117,13 +117,66 @@ function writeJson(stream, payload) {
   stream.write(`${JSON.stringify(payload)}\n`);
 }
 
-export function delegateToRunner(runnerPath, argv, cwd) {
-  const res = spawnSync(process.execPath, [runnerPath, ...argv], { cwd, stdio: "inherit", env: process.env });
+function findDelegatedSummaryLines(rawOut) {
+  const endsWithNl = rawOut.endsWith("\n");
+  const lines = (endsWithNl ? rawOut.slice(0, -1) : rawOut).split(/\r?\n/);
+  let summaryIdx = -1;
+  let summaryObj = null;
+  let fpsIdx = -1;
+  let fpsObj = null;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    if (summaryIdx < 0 && parsed.probe === PROBE_NAME && typeof parsed.mode === "string") {
+      summaryIdx = i;
+      summaryObj = parsed;
+      continue;
+    }
+    if (summaryIdx >= 0 && parsed.probe === PROBE_NAME && parsed.metric === "fps") {
+      fpsIdx = i;
+      fpsObj = parsed;
+      break;
+    }
+  }
+  return { lines, endsWithNl, fpsIdx, fpsObj, summaryIdx, summaryObj };
+}
+
+export function delegateToRunner(runnerPath, argv, cwd, stdout = process.stdout, stderr = process.stderr) {
+  if (parseArgs(argv).mode !== "ci") {
+    const res = spawnSync(process.execPath, [runnerPath, ...argv], { cwd, stdio: "inherit", env: process.env });
+    if (res.error) {
+      stderr.write(`failed to launch delegated runner ${runnerPath}: ${res.error.message}\n`);
+      return 1;
+    }
+    return typeof res.status === "number" ? res.status : 1;
+  }
+  const res = spawnSync(process.execPath, [runnerPath, ...argv], { cwd, encoding: "utf8", env: process.env });
   if (res.error) {
-    process.stderr.write(`failed to launch delegated runner ${runnerPath}: ${res.error.message}\n`);
+    stderr.write(`failed to launch delegated runner ${runnerPath}: ${res.error.message}\n`);
     return 1;
   }
-  return typeof res.status === "number" ? res.status : 1;
+  if (res.stderr) stderr.write(res.stderr);
+  const childStatus = typeof res.status === "number" ? res.status : 1;
+  const rawOut = String(res.stdout || "");
+  const found = findDelegatedSummaryLines(rawOut);
+  if (found.fpsObj && found.fpsObj.sqlite_stubbed === true && found.summaryObj !== null) {
+    const allowSqliteStub = String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
+    const rewritten = allowSqliteStub
+      ? { ...found.summaryObj, sqlite_stubbed: true }
+      : { ...found.summaryObj, sqlite_stubbed: true, passed: false, reason: "fps_probe_sqlite_stubbed" };
+    found.lines[found.summaryIdx] = JSON.stringify(rewritten);
+    stdout.write(`${found.lines.join("\n")}${found.endsWithNl ? "\n" : ""}`);
+    return allowSqliteStub ? childStatus : 1;
+  }
+  if (rawOut) stdout.write(rawOut);
+  return childStatus;
 }
 
 function failedFpsMetrics(reason) {
@@ -158,7 +211,7 @@ function parseLastJsonLine(text) {
   return null;
 }
 
-function validateFpsMetrics(raw) {
+function validateFpsMetrics(raw, options = {}) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
   }
@@ -172,7 +225,18 @@ function validateFpsMetrics(raw) {
     && raw.unit === "hz" && raw.fps_unit === "hz"
     && typeof raw.passed === "boolean";
   if (!shapeOk) {
-    return { ok: false, reason: "fps_metrics_invalid", metrics: failedFpsMetrics("fps_metrics_invalid") };
+    const reason = typeof raw.reason === "string" && raw.reason ? raw.reason : "fps_metrics_invalid";
+    const metrics = typeof raw.reason === "string" && raw.reason
+      ? { ...failedFpsMetrics(reason), ...raw, passed: false, reason }
+      : failedFpsMetrics(reason);
+    return { ok: false, reason, metrics };
+  }
+  if (raw.sqlite_stubbed === true && options.allowSqliteStub !== true) {
+    return {
+      ok: false,
+      reason: "fps_probe_sqlite_stubbed",
+      metrics: { ...raw, passed: false, reason: "fps_probe_sqlite_stubbed" },
+    };
   }
   const meetsFps = raw.fps >= MIN_SURFACE_FPS;
   const passed = meetsFps && raw.passed === true;
@@ -182,8 +246,9 @@ function validateFpsMetrics(raw) {
 }
 
 function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = 60_000) {
+  const allowSqliteStub = String(process.env.RECURSION_ALLOW_SQLITE_WAL_STUB ?? "") === "1";
   if (typeof measureFps === "function") {
-    return validateFpsMetrics(measureFps());
+    return validateFpsMetrics(measureFps(), { allowSqliteStub });
   }
   const full = join(root, MEASURE_FPS_RELPATH);
   if (!existsSync(full)) {
@@ -200,7 +265,7 @@ function runOfflineSurfaceFps(root, stderr, measureFps = null, timeoutMs = 60_00
     if (res.stderr) stderr.write(res.stderr);
     return { ok: false, reason: "fps_probe_malformed_json", metrics: failedFpsMetrics("fps_probe_malformed_json") };
   }
-  const checked = validateFpsMetrics(parsed);
+  const checked = validateFpsMetrics(parsed, { allowSqliteStub });
   if (res.status !== 0 && checked.ok) {
     return {
       ok: false,
@@ -250,6 +315,7 @@ export function runOfflineCi(repoRoot = REPO_ROOT, stdout = process.stdout, stde
     && suites.length > 0
     && fpsCheck.ok;
   const summary = { probe: PROBE_NAME, mode: "ci", e2e_checked: e2eChecked, js_suites: jsPassed, passed };
+  if (fpsCheck.metrics.sqlite_stubbed === true) summary.sqlite_stubbed = true;
   if (!passed) summary.failures = failures;
   writeJson(stdout, summary);
   return passed ? 0 : 1;
@@ -261,7 +327,7 @@ export function runRootTestUi(
 ) {
   const callerCwd = resolveCallerCwd(cwd);
   const delegated = resolveDelegatedRunner(repoRoot, delegatePath);
-  if (delegated !== null) return delegateToRunner(delegated, argv, callerCwd);
+  if (delegated !== null) return delegateToRunner(delegated, argv, callerCwd, stdout, stderr);
   const parsed = parseArgs(argv);
   if (parsed.mode === "error") {
     writeJson(stderr, { probe: PROBE_NAME, mode: "error", passed: false, reason: parsed.reason, argument: parsed.argument });

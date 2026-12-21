@@ -16,14 +16,23 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[4]
+_CORE_ROOT = str(REPO / "core")
+if _CORE_ROOT not in sys.path:
+    sys.path.insert(0, _CORE_ROOT)
+
+from recursion_core.events import db as events_db
+
 ROOT_PKG = REPO / "package.json"
 ROOT_RUNNER = REPO / "tools" / "run_root_test_ui.mjs"
+MEASURE_FPS = REPO / "desktop" / "tests" / "measure_surface_fps.mjs"
 E2E_DIR = REPO / "desktop" / "tests" / "e2e"
 E2E_PINNED = [
     "check_e2e_a11y.mjs",
@@ -50,12 +59,34 @@ def _git_blob(relpath: str) -> bytes | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def _last_json_line(text: str) -> dict:
-    for line in reversed(text.splitlines()):
+def _json_lines(text: str) -> list[dict]:
+    out = []
+    for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
-            return json.loads(stripped)
+            out.append(json.loads(stripped))
+    return out
+
+
+def _last_json_line(text: str) -> dict:
+    lines = _json_lines(text)
+    if lines:
+        return lines[-1]
     raise AssertionError(f"no JSON object line found in output:\n{text}")
+
+
+def _ui_child_env(*, allow_wal_stub: bool = False) -> tuple[dict[str, str], bool]:
+    env = dict(os.environ)
+    env["PYTHON"] = sys.executable
+    env.pop("RECURSION_ALLOW_SQLITE_WAL_STUB", None)
+    native_sqlite = ".".join(str(part) for part in sqlite3.sqlite_version_info)
+    needs_wal_stub = (
+        events_db.sqlite_wal_refusal() is not None
+        or events_db.sqlite_wal_affected(native_sqlite)
+    )
+    if allow_wal_stub and needs_wal_stub:
+        env["RECURSION_ALLOW_SQLITE_WAL_STUB"] = "1"
+    return env, needs_wal_stub
 
 
 class RootPackageTestUiContractTest(unittest.TestCase):
@@ -102,43 +133,87 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
     def test_node_runner_and_npm_run_test_ui_ci_succeed(self) -> None:
         node = self._require_node()
         npm = self._require_npm()
+        strict_env, needs_wal_stub = _ui_child_env(allow_wal_stub=False)
+        run_env, _ = _ui_child_env(allow_wal_stub=True)
+
+        if needs_wal_stub:
+            probe_strict = subprocess.run(
+                [node, str(MEASURE_FPS)],
+                cwd=str(REPO),
+                env=strict_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertNotEqual(0, probe_strict.returncode, probe_strict.stdout + probe_strict.stderr)
+            probe_obj = _last_json_line(probe_strict.stdout)
+            self.assertIs(False, probe_obj["passed"])
+            self.assertIs(False, probe_obj["sqlite_stubbed"])
+            self.assertEqual("store_sqlite_wal_bug", probe_obj["reason"])
+
+            direct_strict = subprocess.run(
+                [node, str(ROOT_RUNNER), "--ci"],
+                cwd=str(REPO),
+                env=strict_env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+            self.assertNotEqual(0, direct_strict.returncode, direct_strict.stdout + direct_strict.stderr)
+            strict_lines = _json_lines(direct_strict.stdout)
+            self.assertGreaterEqual(len(strict_lines), 2, direct_strict.stdout)
+            self.assertIs(False, strict_lines[-2]["passed"])
+            self.assertFalse(strict_lines[-2].get("sqlite_stubbed", False))
+            self.assertEqual("store_sqlite_wal_bug", strict_lines[-2]["reason"])
+            self.assertIs(False, strict_lines[-1]["passed"])
+            self.assertEqual("store_sqlite_wal_bug", strict_lines[-1]["reason"])
 
         # Direct node invocation with --ci.
         direct = subprocess.run(
             [node, str(ROOT_RUNNER), "--ci"],
             cwd=str(REPO),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
         self.assertEqual(0, direct.returncode, direct.stdout + direct.stderr)
-        direct_obj = _last_json_line(direct.stdout)
-        self.assertEqual(
-            {
-                "probe": "interactive_agent_human_surface",
-                "mode": "ci",
-                "e2e_checked": 4,
-                "js_suites": 12,
-                "passed": True,
-            },
-            direct_obj,
-        )
+        direct_lines = _json_lines(direct.stdout)
+        self.assertGreaterEqual(len(direct_lines), 2, direct.stdout)
+        direct_fps, direct_obj = direct_lines[-2], direct_lines[-1]
+        self.assertIs(True, direct_fps["passed"])
+        self.assertIs(needs_wal_stub, direct_fps["sqlite_stubbed"])
+        expected_summary = {
+            "probe": "interactive_agent_human_surface",
+            "mode": "ci",
+            "e2e_checked": 4,
+            "js_suites": 12,
+            "passed": True,
+        }
+        if needs_wal_stub:
+            expected_summary["sqlite_stubbed"] = True
+        self.assertEqual(expected_summary, direct_obj)
 
         # Repo-root npm run test:ui -- --ci invocation.
         npm_run = subprocess.run(
             [npm, "run", "test:ui", "--", "--ci"],
             cwd=str(REPO),
+            env=run_env,
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
         self.assertEqual(0, npm_run.returncode, npm_run.stdout + npm_run.stderr)
-        npm_obj = _last_json_line(npm_run.stdout)
-        self.assertTrue(npm_obj["passed"])
-        self.assertEqual(4, npm_obj["e2e_checked"])
-        self.assertEqual(12, npm_obj["js_suites"])
+        npm_lines = _json_lines(npm_run.stdout)
+        self.assertGreaterEqual(len(npm_lines), 2, npm_run.stdout)
+        npm_fps, npm_obj = npm_lines[-2], npm_lines[-1]
+        self.assertIs(True, npm_fps["passed"])
+        self.assertIs(needs_wal_stub, npm_fps["sqlite_stubbed"])
+        self.assertEqual(expected_summary, npm_obj)
 
     def test_unknown_flag_and_browser_mode_without_evaluator_fail_closed(self) -> None:
         node = self._require_node()
@@ -261,6 +336,33 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
             self.assertEqual(["--python", "py", "--out", "../o", "--marker", "out.json", "--exit", "7"], recorded["argv"])
             self.assertEqual(os.path.realpath(str(caller_dir)), os.path.realpath(recorded["cwd"]))
 
+            # Delegated --ci stubbed output must be rejected without explicit opt-in and flagged when opted in.
+            stub_runner = tmp_path / "desktop" / "tests" / "run_test_ui.mjs"
+            stub_runner.write_text(
+                "console.log(JSON.stringify({ probe: 'interactive_agent_human_surface', metric: 'fps', fps: 240, value: 240, passed: true, sqlite_stubbed: true }));\n"
+                "console.log(JSON.stringify({ probe: 'interactive_agent_human_surface', mode: 'ci', e2e_checked: 4, js_suites: 12, passed: true }));\n",
+                encoding="utf-8",
+            )
+            ci_script = (
+                f"import {{ runRootTestUi }} from {json.dumps(ROOT_RUNNER.as_uri())};\n"
+                f"process.exit(runRootTestUi(['--ci'], {{ repoRoot: {json.dumps(str(tmp_path))}, cwd: {json.dumps(str(caller_dir))} }}));\n"
+            )
+            no_opt = dict(os.environ)
+            no_opt.pop("RECURSION_ALLOW_SQLITE_WAL_STUB", None)
+            refused = subprocess.run([node, "--input-type=module", "-e", ci_script], cwd=str(REPO), env=no_opt, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(1, refused.returncode, refused.stdout + refused.stderr)
+            refused_sum = _json_lines(refused.stdout)[-1]
+            self.assertEqual((False, True, "fps_probe_sqlite_stubbed"), (refused_sum["passed"], refused_sum["sqlite_stubbed"], refused_sum["reason"]))
+
+            opted = dict(no_opt, RECURSION_ALLOW_SQLITE_WAL_STUB="1")
+            allowed = subprocess.run([node, "--input-type=module", "-e", ci_script], cwd=str(REPO), env=opted, capture_output=True, text=True, timeout=60, check=False)
+            self.assertEqual(0, allowed.returncode, allowed.stdout + allowed.stderr)
+            allowed_sum = _json_lines(allowed.stdout)[-1]
+            self.assertEqual({
+                "probe": "interactive_agent_human_surface", "mode": "ci",
+                "e2e_checked": 4, "js_suites": 12, "passed": True, "sqlite_stubbed": True,
+            }, allowed_sum)
+
     def test_init_cwd_honored_only_under_npm_test_ui_lifecycle(self) -> None:
         node = self._require_node()
         with tempfile.TemporaryDirectory(prefix="root-ui-initcwd-") as tmp_dir:
@@ -320,18 +422,30 @@ class RootPackageTestUiLiveExecutionTest(unittest.TestCase):
                     self.assertEqual(2, bogus.returncode, bogus.stdout + bogus.stderr)
                     self.assertEqual("unknown_argument", _last_json_line(bogus.stderr)["reason"])
 
+                run_env, needs_wal_stub = _ui_child_env(allow_wal_stub=True)
                 ci = subprocess.run(
                     [node, str(linked_runner), "--ci"],
                     cwd=str(link_repo),
+                    env=run_env,
                     capture_output=True,
                     text=True,
                     timeout=120,
                     check=False,
                 )
                 self.assertEqual(0, ci.returncode, ci.stdout + ci.stderr)
-                obj = _last_json_line(ci.stdout)
-                self.assertTrue(obj["passed"])
-                self.assertEqual((4, 12), (obj["e2e_checked"], obj["js_suites"]))
+                ci_lines = _json_lines(ci.stdout)
+                self.assertGreaterEqual(len(ci_lines), 2, ci.stdout)
+                self.assertIs(needs_wal_stub, ci_lines[-2]["sqlite_stubbed"])
+                expected_ci = {
+                    "probe": "interactive_agent_human_surface",
+                    "mode": "ci",
+                    "e2e_checked": 4,
+                    "js_suites": 12,
+                    "passed": True,
+                }
+                if needs_wal_stub:
+                    expected_ci["sqlite_stubbed"] = True
+                self.assertEqual(expected_ci, ci_lines[-1])
             finally:
                 if is_junction and link_repo.exists():
                     os.rmdir(link_repo)

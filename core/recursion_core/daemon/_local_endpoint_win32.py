@@ -3,9 +3,11 @@
 Zero Windows DLLs are imported at module load time so POSIX/macOS hosts stay unaffected.
 Every native fast read verifies live kernel state on the opened directory and file handles:
 * ``GetFinalPathNameByHandleW(VOLUME_NAME_DOS)`` matches the normalized directory path
-  case-insensitively and the directory itself is not a reparse point (any mismatch,
-  junction/symlink ancestor, 8.3 path, or missing directory falls back cleanly to the
-  handle-by-handle ancestor walk in ``_local_endpoint.win32_open_verified_dir``).
+  case-insensitively (with live ``GetLongPathNameW`` expansion restricted solely to
+  8.3 ``~`` components, which never resolves reparse points) and the directory itself
+  is not a reparse point (any mismatch, junction/symlink ancestor, or missing directory
+  falls back cleanly to the handle-by-handle ancestor walk in
+  ``_local_endpoint.win32_open_verified_dir``).
 * Directory owner, local fixed volume, and strict single-ACE user-only DACL are verified live.
 * The endpoint leaf is opened strictly relative to ``dir_h`` via ``NtCreateFile`` with
   ``FILE_OPEN_REPARSE_POINT`` (100% TOCTOU-proof).
@@ -121,6 +123,37 @@ def cached_user_only_dacl(dacl: str | None, user_sid: str) -> bool:
     return result
 
 
+def _final_path_matches(real: Any, norm_dir: str, final_path: str | None) -> bool:
+    """Return True iff ``final_path`` matches ``norm_dir`` without traversing any reparse point."""
+    if final_path is None:
+        return False
+    expected_final = norm_dir if norm_dir.startswith("\\\\?\\") else ("\\\\?\\" + norm_dir)
+    if final_path.lower() == expected_final.lower():
+        return True
+    if "~" not in norm_dir:
+        return False
+    root, names = wpaths.split_root(norm_dir)
+    last_tilde = max((idx for idx, part in enumerate(names) if "~" in part), default=-1)
+    if last_tilde < 0:
+        return False
+    short_prefix = root + "\\".join(names[: last_tilde + 1])
+    long_prefix = real.long_path_name(short_prefix)
+    if long_prefix is None:
+        return False
+    try:
+        long_root, long_names = wpaths.split_root(wpaths.normalize_windows_path(long_prefix))
+    except wpaths.Win32Refused:
+        return False
+    if long_root.lower() != root.lower() or len(long_names) != last_tilde + 1:
+        return False
+    for orig_part, exp_part in zip(names[: last_tilde + 1], long_names):
+        if orig_part.lower() != exp_part.lower() and "~" not in orig_part:
+            return False
+    drive_root = root[4:] if root.startswith("\\\\?\\") else root
+    expected_long = "\\\\?\\" + drive_root + "\\".join(long_names + names[last_tilde + 1 :])
+    return final_path.lower() == expected_long.lower()
+
+
 def fast_win32_read_verified_endpoint(
     directory: str,
     leaf: str,
@@ -138,7 +171,6 @@ def fast_win32_read_verified_endpoint(
     if not names:
         raise InsecureSocketPath("cannot use a drive root as a control endpoint directory")
 
-    expected_final = norm_dir if norm_dir.startswith("\\\\?\\") else ("\\\\?\\" + norm_dir)
     dir_h = wapi._kernel32.CreateFileW(
         norm_dir,
         wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
@@ -159,7 +191,7 @@ def fast_win32_read_verified_endpoint(
             final_path = real.final_path_dos(dir_h)
         except OSError:
             return None
-        if dir_is_reparse or not dir_is_dir or final_path is None or final_path.lower() != expected_final.lower():
+        if dir_is_reparse or not dir_is_dir or not _final_path_matches(real, norm_dir, final_path):
             return None
 
         sid = real.current_user_sid()
@@ -237,7 +269,6 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
     if not names:
         raise InsecureSocketPath("cannot use a drive root as a plugin directory")
 
-    expected_final = norm_dir if norm_dir.startswith("\\\\?\\") else ("\\\\?\\" + norm_dir)
     dir_h = wapi._kernel32.CreateFileW(
         norm_dir,
         wapi.FILE_READ_ATTRIBUTES | wapi.READ_CONTROL | wapi.FILE_TRAVERSE,
@@ -259,7 +290,7 @@ def win32_open_verified_directory(directory: str) -> tuple[Any, object, str, fro
                 dir_is_dir = False
                 dir_is_reparse = True
                 vol_serial = None
-            if not dir_is_reparse and dir_is_dir and final_path is not None and final_path.lower() == expected_final.lower():
+            if not dir_is_reparse and dir_is_dir and _final_path_matches(real, norm_dir, final_path):
                 sid = real.current_user_sid()
                 allowed_owners = cached_native_allowed_owners(sid)
                 dir_owner, dir_dacl = real.read_security_cached(dir_h)

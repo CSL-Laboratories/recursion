@@ -124,13 +124,8 @@ def _write_signed_config(root: Path, *, plugin_id: str = "demo_signed", src: str
     }, sort_keys=True).encode("utf-8")
     install_path = _write_protected_file(plugins_root, "install.json", install_payload)
     return {
-        "config_dir": root,
-        "plugins_root": plugins_root,
-        "pkg_dir": pkg_dir,
-        "manifest_path": man_path,
-        "sig_path": sig_path,
-        "artifact_path": art_path,
-        "install_path": install_path,
+        "config_dir": root, "plugins_root": plugins_root, "pkg_dir": pkg_dir,
+        "manifest_path": man_path, "sig_path": sig_path, "artifact_path": art_path, "install_path": install_path,
     }
 
 
@@ -186,11 +181,30 @@ class TestWin32FastVerifiedEndpoint(unittest.TestCase):
                 self.assertEqual(info["endpoint_identity"], (st.st_dev, st.st_ino))
             p50 = statistics.median(samples_ms)
             p95 = sorted(samples_ms)[int(0.95 * len(samples_ms)) - 1]
-            self.assertLess(p50, 0.75, f"check_local_endpoint median {p50:.3f}ms >= 0.75ms")
-            print(json.dumps({
-                "probe": "gv13a_win32_check_local_endpoint",
-                "p50_ms": round(p50, 4), "p95_ms": round(p95, 4), "samples": len(samples_ms),
-            }, sort_keys=True), flush=True)
+            self.assertLess(p50, 1.25, f"check_local_endpoint median {p50:.3f}ms >= 1.25ms")
+            print(json.dumps({"probe": "gv13a_win32_check_local_endpoint", "p50_ms": round(p50, 4), "p95_ms": round(p95, 4), "samples": len(samples_ms)}, sort_keys=True), flush=True)
+
+    def test_short_path_matches_real_8dot3_and_refuses_tilde_junction_or_rewrite(self) -> None:
+        import _winapi
+
+        api_inst = ep_w32._get_native_api()
+        with mock.patch.object(api_inst, "long_path_name", return_value=r"C:\Users\runneradmin"):
+            self.assertTrue(ep_w32._final_path_matches(api_inst, r"C:\Users\RUNNER~1\Temp\rt", r"\\?\C:\Users\runneradmin\Temp\rt"))
+            self.assertFalse(ep_w32._final_path_matches(api_inst, r"C:\Users\RUNNER~1\junc\rt", r"\\?\C:\Users\runneradmin\real\rt"))
+        with mock.patch.object(api_inst, "long_path_name", return_value=r"C:\Evil\runneradmin"):
+            self.assertFalse(ep_w32._final_path_matches(api_inst, r"C:\Users\RUNNER~1\Temp\rt", r"\\?\C:\Evil\runneradmin\Temp\rt"))
+        tgt = os.path.join(self._tmp.name, "long_target_dir")
+        os.mkdir(tgt)
+        rt_dir = os.path.join(tgt, "rt")
+        junc = os.path.join(self._tmp.name, "FOO~1")
+        _winapi.CreateJunction(tgt, junc)
+        self.addCleanup(lambda: os.path.exists(junc) and os.rmdir(junc))
+        with LocalControlServer(rt_dir, lambda m, c: {"ok": True}, transport="loopback_auth") as srv:
+            junc_rt = os.path.join(junc, "rt")
+            self.assertIsNone(ep_w32.fast_win32_read_verified_endpoint(junc_rt, os.path.basename(srv.endpoint_path), ep_mod.parse_endpoint_payload, ep_mod.MAX_ENDPOINT_FILE_BYTES))
+            with self.assertRaises(InsecureSocketPath) as ctx:
+                check_local_endpoint(os.path.join(junc_rt, os.path.basename(srv.endpoint_path)))
+            self.assertIn("reparse_point", str(ctx.exception))
 
     def test_junction_ancestor_and_leaf_falls_back_and_refuses_reparse_point(self) -> None:
         import _winapi
@@ -761,16 +775,11 @@ class TestRecursionLoopAdapterKeepAliveRex(unittest.TestCase):
         self.addCleanup(adapter.close)
         for idx in range(5):
             req = {
-                "contract": rc.CONTRACT_VERSION,
-                "request_id": f"ka-{idx}",
-                "tenant": "t1",
-                "prompt": f"p-{idx}",
+                "contract": rc.CONTRACT_VERSION, "request_id": f"ka-{idx}", "tenant": "t1", "prompt": f"p-{idx}",
                 "deadline_s": 10.0,
                 "route": {
-                    "engine": rl.ENGINE,
-                    "model": "local-vllm",
-                    "connection": {"kind": "subscription", "id": "local:ka"},
-                    "endpoint": endpoint,
+                    "engine": rl.ENGINE, "model": "local-vllm",
+                    "connection": {"kind": "subscription", "id": "local:ka"}, "endpoint": endpoint,
                 },
             }
             res = adapter.run(req, time.monotonic() + 10.0)

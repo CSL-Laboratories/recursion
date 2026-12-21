@@ -218,6 +218,8 @@ def _prototypes() -> None:
     _kernel32.GetFinalPathNameByHandleW.argtypes = [
         wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
     ]
+    _kernel32.GetLongPathNameW.restype = wintypes.DWORD
+    _kernel32.GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
     _kernel32.ReadFile.restype = wintypes.BOOL
     _kernel32.ReadFile.argtypes = [
         wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
@@ -593,6 +595,22 @@ class Api:
             size = needed + 1
             buf = ctypes.create_unicode_buffer(size)
             needed = int(_kernel32.GetFinalPathNameByHandleW(handle, buf, size, VOLUME_NAME_DOS))
+            if needed == 0 or needed >= size:
+                return None
+        return buf.value
+
+    def long_path_name(self, path: str) -> str | None:
+        """Expand 8.3 short path components via ``GetLongPathNameW`` without resolving reparse points."""
+
+        size = max(512, len(path) + 64)
+        buf = ctypes.create_unicode_buffer(size)
+        needed = int(_kernel32.GetLongPathNameW(path, buf, size))
+        if needed == 0:
+            return None
+        if needed >= size:
+            size = needed + 1
+            buf = ctypes.create_unicode_buffer(size)
+            needed = int(_kernel32.GetLongPathNameW(path, buf, size))
             if needed == 0 or needed >= size:
                 return None
         return buf.value

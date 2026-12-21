@@ -477,7 +477,7 @@ def load_crossos_signed_plugins(
     Enforces ``GilProbe`` (refusing ``core_poisoned_gil_enabled`` on GIL builds), kernel-verified
     ownership and permissions on ``plugins/``, ``install.json``, and every package file (Win32
     owner + strict user-only DACL + non-reparse + ``links == 1`` on Windows; POSIX
-    ``plugin_directory_verdict`` + ``_read_owned`` with ``dir_fd``/``O_NOFOLLOW`` on POSIX/macOS),
+    ``plugin_directory_verdict`` + ``read_verified_posix_file`` with ``dir_fd``/``O_NOFOLLOW`` on POSIX/macOS),
     strict ``install.json`` validation, Ed25519 signature verification before any plugin code
     executes, full ``PluginLoader`` package/manifest/digest/grant verification, and optional
     ``PluginToolRegistry`` binding.
